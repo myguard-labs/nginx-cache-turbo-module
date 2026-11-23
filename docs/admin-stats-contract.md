@@ -1,29 +1,47 @@
 # Current admin statistics contract
 
 `ci/tests/stats-contract.json` records the ordered JSON keys and Prometheus
-families, including HELP and TYPE. The JSON renderer emits a compact object and
-newline; Prometheus emits HELP, TYPE and one zone-labelled sample per family.
-The admin location's effective `lock_ttl` occurs only in JSON. `cost_ms` maps
-to `cache_turbo_regen_cost_ms`; `breaker_state` is a string in JSON and 0, 1,
-or 2 in Prometheus. Other Prometheus names use the JSON key with the
-`cache_turbo_` prefix and, for counters, `_total` suffix. This describes the
-current output, including the historical TYPE choices.
+families, including HELP and TYPE. The JSON renderer emits a compact object
+and newline; legacy Prometheus families emit HELP, TYPE and one zone-labelled
+sample per family. The `vhost_registry` fixture section freezes the additional
+registry JSON structure and metric HELP, TYPE, label order and fixed values.
+The admin location's effective `lock_ttl` occurs only in JSON.
+`cost_ms` maps to `cache_turbo_regen_cost_ms`; `breaker_state` is a string in
+JSON and 0, 1, or 2 in Prometheus. `alloc_failures` maps to
+`cache_turbo_zone_alloc_failures_total`. Other Prometheus names use the JSON
+key with the `cache_turbo_` prefix and, for counters, `_total` suffix. This
+describes the current output, including the historical TYPE choices.
 
-A scrape reads counters separately, not as a globally atomic snapshot.
-The capacity scalars `used_bytes`, `zone_reserved_bytes`, `zone_size_bytes` and `entries`
-are sampled together under the slab mutex in O(1) time, then rendered after
-unlock. `zone_size_bytes` is the full configured mapping; reserved bytes are
-that size minus wholly free slab pages. Reserved bytes include allocator
-metadata, fixed zone allocations and bin slack, while the existing used gauge
-keeps its payload/metadata charge semantics. `entries` counts resident L1 nodes,
-including cached entries, miss counters/single-flight stubs and Vary markers.
-It changes only when a new node is linked or a resident node is finally removed;
-body allocations, replacements and temporary LRU moves do not add entries.
-Failed allocations add no entries; eviction on the allocation path can reduce
-occupancy. Reloads retain the shared tally. Empty, full and reloaded zones
-satisfy `used_bytes <= zone_reserved_bytes <= zone_size_bytes`. GET and
-HEAD, including the legacy `autotune=1` query, do not force autotuning. A scrape
-reads the breaker's stored state; it does not advance an expired OPEN breaker.
+A scrape reads counters separately, not as a globally atomic snapshot. The
+capacity scalars `used_bytes`, `zone_reserved_bytes`, `zone_size_bytes`,
+`entries` and the `alloc_failures` counter are sampled together under the slab
+mutex in O(1) time, then rendered after unlock. `zone_size_bytes` is the full
+configured mapping; reserved bytes are that size minus wholly free slab pages.
+Reserved bytes include allocator metadata, fixed zone allocations and bin
+slack, while the existing used gauge keeps its payload/metadata charge
+semantics. `entries` counts resident L1 nodes, including cached entries, miss
+counters/single-flight stubs and Vary markers. It changes only when a new node
+is linked or a resident node is finally removed; body allocations,
+replacements and temporary LRU moves do not add entries. Failed allocations
+add no entries; eviction on the allocation path can reduce occupancy. Reloads
+retain the shared tally. Empty, full and reloaded zones satisfy `used_bytes <=
+zone_reserved_bytes <= zone_size_bytes`. GET and HEAD, including the legacy
+`autotune=1` query, do not force autotuning. A scrape reads the breaker's
+stored state; it does not advance an expired OPEN breaker.
+
+`alloc_failures` counts payload/metadata allocation funnels that return NULL
+once eviction retries are exhausted. A failed slab attempt followed by a
+successful retry adds zero; one terminal failure adds exactly one regardless of
+the number of retries. A request can encounter several independent funnels,
+including fail-open stub/counter/memo allocation, so this is not a failed-request
+count. Fixed zone-init allocations are excluded. Failed allocation creates no
+resident node, but legitimate retry eviction can reduce `entries`. S24 emulates
+a terminal failure through the same accounting path, without slab calls or
+eviction. GET/HEAD scrapes only copy the counter under the existing capacity
+mutex hold. A fresh mapping/full restart starts at zero; reload retains it.
+It is a plain mutex-protected `ngx_uint_t` with unsigned native-width wrap to
+zero at its maximum, without saturation; the module's existing platform-width
+restrictions still apply.
 
 The zone directive accepts a nonempty nginx configuration token. The nginx
 configuration parser determines which bytes can be represented. Quoted tokens
@@ -37,7 +55,7 @@ punctuation and an ordinary name, plus empty-name rejection.
 
 A private typed descriptor table supplies names, historical HELP/TYPE, source
 member offsets and per-format order. One bounded snapshot contains the backend
-stats and the admin location's effective `lock_ttl`; it adds no shared state.
+stats, the admin location's effective `lock_ttl` and registry samples.
 The renderer first measures descriptor prose, escaped labels and full atomic or
 signed time widths, then allocates once and bounds every append. Overflow or a
 short buffer fails closed without sending partial JSON or exposition. This
@@ -81,6 +99,7 @@ completeness calculations are not writers.
 | bg_inflight | `module:warm_one` (bounded reservation and error unwind), `bginflight_cleanup` (subrequest pool cleanup) |
 | sketch_gen, sketch_bumps, admission_refused | `shm:sketch_halve`, `shm_sketch_bump`, `shm_admit`, respectively |
 | used_bytes | `shm:shm_alloc_evict` (successful allocation), `shm_free_locked` (free or underflow clamp) |
+| alloc_failures | `shm:shm_alloc_evict` (terminal NULL after retries, including S24) |
 | markers | `shm:shm_store_marker` (new marker), `shm_evict_one` (both LRU branches), `shm_drop_locked` |
 | lock_ttl | `conf:lock_ttl_conf` parses and clamps; `conf:merge_presets` sets the effective admin-location configuration |
 
@@ -105,8 +124,9 @@ operation on overflow. Nginx's `ngx_atomic_t` is a volatile unsigned atomic word
 its precise width follows the nginx platform. The module rejects a 32-bit
 pointer layout and asserts sufficient atomic width for its breaker word
 (`module.h` packed-probe layout guard), so do not infer support for a 32-bit
-build. `sketch_gen`, `sketch_bumps`, and `admission_refused` are mutex-protected
-`ngx_uint_t` counters and wrap modulo that unsigned native width; sketch aging
+build. `sketch_gen`, `sketch_bumps`, `admission_refused`, and `alloc_failures`
+are mutex-protected `ngx_uint_t` counters and wrap modulo that unsigned native
+width; sketch aging
 resets the cursor, not `sketch_gen` or the lifetime `sketch_bumps` value.
 
 `markers` is an atomic live gauge: insertion adds and actual removal subtracts;
@@ -141,3 +161,68 @@ it has configuration/clamp semantics rather than counter wrap semantics. None
 of these individually read fields form a globally atomic snapshot, and the
 unlocked diagnostics do not establish a concurrency-consistent capacity
 inequality.
+
+## Configured vhost identities
+
+`cache_turbo_zone name=NAME SIZE [admission=on|off] [vhosts=N]` accepts
+`vhosts=0..1024`, default 64. Options may appear in either order; duplicate
+options are errors. Zero disables vhost registration and automatic-name length
+validation.
+
+The server-only `cache_turbo_vhost IDENTITY;` overrides the effective core
+server name. It accepts one static literal of 1..255 bytes, with no dollar
+byte; duplicate directives are errors even when registration is disabled.
+Otherwise enabled cache bindings use nginx's derived `server_name` bytes,
+including core lowercasing, stripped leading dot, regex tilde and pattern,
+or the empty default name. The automatic identity is limited to 255 bytes
+only for eligible bindings with registration enabled. Admin-only and cache-off
+locations do not register identities. Names are never taken from request
+Host, SNI, URI, captures or variables. Equal bytes in the same zone share
+one pending configuration binding; zones remain independent.
+
+## Registry export
+
+JSON appends `vhost_registry_drops` (unsigned counter) and `vhosts` (array)
+after the legacy scalars. Each retained slot has `vhost` (canonical identity),
+`requests` (`hit`, `miss`) and `backend_errors`. The fixed backend objects are
+`origin` (`transport`, `http_5xx`), `redis` and `memcached` (each `connect`,
+`timeout`, `protocol`, `auth_tls`, `backoff`, `other`). Every counter is emitted,
+including zero. Slots remain in registration order after removal from a newer
+configuration, until mapping teardown on restart. Disabled registration emits
+an empty array and zero drops. Scrapes never register or rename identities.
+
+The three additional counter families and their exact HELP strings are:
+
+<!-- markdownlint-disable MD013 -- fixed public family declarations -->
+
+| Family | Labels in wire order | HELP |
+| --- | --- | --- |
+| `cache_turbo_vhost_registry_drops_total` | `zone` | Canonical vhost identities refused by the bounded registry. |
+| `cache_turbo_vhost_requests_total` | `zone`, `vhost`, `result` | Cache requests by canonical vhost and result. |
+| `cache_turbo_vhost_backend_errors_total` | `zone`, `vhost`, `backend`, `reason` | Backend errors by canonical vhost, backend and reason. |
+
+<!-- markdownlint-enable MD013 -->
+
+`result` is exactly `hit` or `miss`; backend/reason pairs are the fixed JSON
+pairs above. Drops have one sample per zone, including disabled zones. Empty
+registries still emit HELP and TYPE for all three families. OpenMetrics uses
+the same samples followed by exactly one `# EOF` line.
+
+On each scrape an aligned request-pool allocation is bounded by configured
+capacity (at most 1024). Under the zone mutex the exporter captures count,
+drops and slot/identity references together. Shared slots and identity bytes
+are immutable and remain mapped throughout old-worker requests, so references
+remain valid across a concurrent reload. After unlock it loads each native
+atomic counter once into the request snapshot. Both budget measurement and
+writing use that snapshot; formatting takes no shared mutex. These independent
+counter samples are not a transaction or simultaneous across fields. A later
+registry append belongs to the next scrape. The exact writer measures every
+fixed series and escaped label at full counter width, checks size arithmetic,
+and refuses overflow or short buffers. Allocation failures return 500 without
+a partial response. GET and HEAD compute the same bytes and Content-Length;
+the shared sender suppresses the HEAD body.
+
+The focused schema and admin writer tests exercise this source contract and
+its allocation/error paths. Zero counters do not establish request/backend
+attribution; native Host/SNI, reload and concurrent-worker export acceptance
+remain separate feature gates.

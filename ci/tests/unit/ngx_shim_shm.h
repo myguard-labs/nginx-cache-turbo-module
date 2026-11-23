@@ -417,6 +417,10 @@ extern ngx_test_cycle_t  *ngx_cycle;
 #endif
 
 extern long        ngx_test_slab_budget;   /* -1 = unlimited */
+/* Independent finite failures: zero disables; frees replenish neither control.
+ * Attempts count every slab call, whether it succeeds or fails. */
+extern ngx_uint_t  ngx_test_slab_failures_remaining;
+extern ngx_uint_t  ngx_test_slab_attempts;
 extern ngx_uint_t  ngx_test_slab_live;     /* outstanding allocations */
 extern ngx_uint_t  ngx_test_lock_depth;    /* must be 0 between entry points */
 extern ngx_uint_t  ngx_test_lock_count;
@@ -481,6 +485,11 @@ ngx_slab_alloc_locked(ngx_slab_pool_t *pool, size_t size)
 
     (void) pool;
 
+    ngx_test_slab_attempts++;
+    if (ngx_test_slab_failures_remaining != 0) {
+        ngx_test_slab_failures_remaining--;
+        return NULL;
+    }
     if (ngx_test_slab_budget == 0) {
         return NULL;
     }

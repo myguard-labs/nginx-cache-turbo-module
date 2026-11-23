@@ -164,6 +164,52 @@ ngx_http_cache_turbo_probe_zone_reset(void)
 }
 
 
+/* Registry observation only: no registration, counter writes or config changes.
+ * The production mutex protects the published table across master/worker
+ * processes. Hex labels preserve exact bytes without a second JSON escaper. */
+static u_char *
+ngx_http_cache_turbo_probe_registry(u_char *buf, u_char *last,
+    ngx_shm_zone_t *zone, ngx_http_cache_turbo_zone_t *z)
+{
+    ngx_http_cache_turbo_shctx_t *sh;
+    ngx_http_cache_turbo_vhost_slot_t *slot;
+    ngx_uint_t i;
+    uintptr_t start, end, address, label;
+
+    sh = ngx_http_cache_turbo_zone_sh(z);
+    start = (uintptr_t) zone->shm.addr;
+    end = start + zone->shm.size;
+    ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
+    buf = ngx_slprintf(buf, last,
+                      ",\"registry\":{\"capacity\":%ui,\"count\":%ui"
+                      ",\"drops\":%uA,\"used_bytes\":%uA"
+                      ",\"table\":\"%p\",\"slots\":[",
+                      sh->vhost_capacity, sh->vhost_count,
+                      ngx_atomic_fetch_add(&sh->vhost_registry_drops, 0),
+                      (ngx_atomic_uint_t) sh->used_bytes, sh->vhost_slots);
+    for (i = 0; i < sh->vhost_count; i++) {
+        slot = sh->vhost_slots[i];
+        address = (uintptr_t) slot;
+        label = (uintptr_t) slot->identity.data;
+        buf = ngx_slprintf(buf, last,
+                          "%s{\"pointer\":\"%p\",\"shared\":%ui,\"label\":\"",
+                          i ? "," : "", slot,
+                          (ngx_uint_t) (address >= start && address < end
+                          && sizeof(*slot) <= end - address
+                          && label >= start && label <= end
+                          && slot->identity.len <= end - label));
+        if ((size_t) (last - buf) >= slot->identity.len * 2) {
+            buf = ngx_hex_dump(buf, slot->identity.data, slot->identity.len);
+        }
+        buf = ngx_slprintf(buf, last, "\",\"hits\":%uA,\"misses\":%uA}",
+                          ngx_atomic_fetch_add(&slot->hits, 0),
+                          ngx_atomic_fetch_add(&slot->misses, 0));
+    }
+    ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
+    return ngx_slprintf(buf, last, "]}");
+}
+
+
 /*
  * Append this module's shared counters to the probe's "zone" object.
  *
@@ -172,8 +218,8 @@ ngx_http_cache_turbo_probe_zone_reset(void)
  * brace, renders only through ngx_slprintf against `last`, and returns the new
  * `last`. Called WITHOUT the slab mutex held -- the hook owns its own locking.
  *
- * WHY NO LOCK IS TAKEN HERE
- *   Every field read below is an ngx_atomic_t read through
+ * SCALAR AND REGISTRY SNAPSHOTS
+ *   Each scalar below is an ngx_atomic_t read through
  *   ngx_atomic_fetch_add(&f, 0), which is the module's own established
  *   spelling for "atomic load" (purge.c:169, module.c:1973, admin.c:332). Not
  *   one of them is part of a multi-word invariant that a reader must see
@@ -181,7 +227,8 @@ ngx_http_cache_turbo_probe_zone_reset(void)
  *   that the atomics do not already. Taking it would be worse than useless: it
  *   would serialise the probe against the very request traffic the fanout is
  *   trying to observe, and the counters would then be sampled at moments the
- *   lens itself created.
+ *   lens itself created. The appended registry snapshot takes its production
+ *   mutex because its published table/count form a multi-word invariant.
  *
  * WHICH FIELDS, AND WHICH INVARIANT FORM EACH ONE FEEDS
  *
@@ -263,13 +310,14 @@ ngx_http_cache_turbo_probe_zone_render(u_char *buf, u_char *last,
     digest = (inflight * 31 + hits * 131 + misses * 8191 + lookups * 65521)
              & 0x7fffffff;
 
-    return ngx_slprintf(buf, last,
+    buf = ngx_slprintf(buf, last,
                         ",\"varidx_inflight\":%ui"
                         ",\"hits\":%ui"
                         ",\"misses\":%ui"
                         ",\"lookups\":%ui"
                         ",\"ct_digest\":%ui",
                         inflight, hits, misses, lookups, digest);
+    return ngx_http_cache_turbo_probe_registry(buf, last, zone, z);
 }
 
 
@@ -423,9 +471,10 @@ ngx_http_cache_turbo_probe(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
  * Content handler: render the probe snapshot as JSON.
  *
  * Buffer sizing: NGX_TEST_PROBE_JSON_MAX covers the generic document; the zone
- * name is rendered escaped (up to 6x raw, \u00XX being the longest expansion)
- * and this hook appends five decimal integers. 256 bytes for the hook is far
- * past five ngx_uint_t at their widest. Undersizing truncates the JSON --
+ * name is rendered escaped (up to 6x raw, \u00XX being the longest expansion).
+ * Registry space covers 1024 slots with 255-byte hex labels and fixed fields;
+ * the trailing allowance covers scalar counters and configuration pointers.
+ * Undersizing truncates the JSON --
  * ngx_slprintf stops at `last` -- which surfaces as a parse error on EVERY
  * case rather than a wrong assertion on one, so it is deliberately oversized.
  */
@@ -437,6 +486,7 @@ ngx_http_cache_turbo_probe_handler(ngx_http_request_t *r)
     ngx_int_t     rc;
     ngx_buf_t    *b;
     ngx_chain_t   out;
+    ngx_http_cache_turbo_loc_conf_t *lcf;
 
     if (!(r->method & (NGX_HTTP_GET|NGX_HTTP_HEAD))) {
         return NGX_HTTP_NOT_ALLOWED;
@@ -474,7 +524,8 @@ ngx_http_cache_turbo_probe_handler(ngx_http_request_t *r)
      */
     (void) ngx_test_probe_arm(ngx_http_cache_turbo_probe_zone, &r->args);
 
-    size = NGX_TEST_PROBE_JSON_MAX + 256;
+    /* 1024 slots, each at most 255 hex-encoded bytes plus fixed fields. */
+    size = NGX_TEST_PROBE_JSON_MAX + 1024 * 768 + 256;
     if (ngx_http_cache_turbo_probe_zone != NULL) {
         size += ngx_http_cache_turbo_probe_zone->shm.name.len * 6 + 64;
     }
@@ -486,6 +537,14 @@ ngx_http_cache_turbo_probe_handler(ngx_http_request_t *r)
 
     last = ngx_test_probe_json(buf, buf + size,
                                ngx_http_cache_turbo_probe_zone);
+    if (last == buf || last[-1] != '}') {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+    lcf = ngx_http_get_module_loc_conf(r, ngx_http_cache_turbo_module);
+    last = ngx_slprintf(last - 1, buf + size,
+                       ",\"binding\":\"%p\",\"cycle_pool\":\"%p\"}",
+                       lcf->vhost_binding ? lcf->vhost_binding->slot : NULL,
+                       ngx_cycle->pool);
     len = (size_t) (last - buf);
 
     r->headers_out.status = NGX_HTTP_OK;

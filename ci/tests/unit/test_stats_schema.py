@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Compile the shipped renderer and compare it to the frozen independent contract."""
+import hashlib
 import json
 import os
 import re
@@ -29,6 +30,7 @@ def run(output: Path) -> None:
 #include <time.h>
 typedef unsigned char u_char;
 typedef uintptr_t ngx_atomic_uint_t;
+typedef volatile uintptr_t ngx_atomic_t;
 typedef uintptr_t ngx_uint_t;
 typedef intptr_t ngx_int_t;
 typedef intptr_t ngx_flag_t;
@@ -54,6 +56,10 @@ typedef struct { size_t len; u_char *data; } ngx_str_t;
             if not definition.rstrip().endswith("\\"):
                 break
             index += 1
+    registry_start = module.index("/* Fixed backend reasons;")
+    registry_end = module.index("} ngx_http_cache_turbo_vhost_slot_t;", registry_start)
+    registry_end += len("} ngx_http_cache_turbo_vhost_slot_t;")
+    shim += module[registry_start:registry_end] + "\n"
     shim += constants + "\n" + struct + "\n" + shm[state_start:state_end] + "\n"
     shim += "static void seed_stats(ngx_http_cache_turbo_stats_t *st, int maximum) {\n"
     for i, key in enumerate(contract["json_keys"][:-1]):
@@ -67,44 +73,103 @@ typedef struct { size_t len; u_char *data; } ngx_str_t;
         *(["--coverage"] if os.environ.get("COVERAGE") == "1" else []),
         "-I" + str(output), "-I" + str(ROOT / "src"),
         str(ROOT / "ci/tests/unit/test_stats_schema.c"), "-o", str(binary)]
+    header = output / "ngx_http_cache_turbo_stats_schema.h"
+    header = header if header.exists() else ROOT / "src/ngx_http_cache_turbo_stats_schema.h"
+    inputs = [ROOT / "src/ngx_http_cache_turbo_module.h", ROOT / "src/ngx_http_cache_turbo_shm.c",
+              ROOT / "ci/tests/stats-contract.json", ROOT / "ci/tests/unit/test_stats_schema.c",
+              Path(__file__), header, output / "stats_test_types.h"]
+    manifest = {"inputs": {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs},
+                "compile": command}
     print("compile:", shlex.join(command), flush=True)
     subprocess.run(command, check=True)
     info = binary.stat()
     print(f"binary={binary} mtime_ns={info.st_mtime_ns} size={info.st_size}", flush=True)
+    manifest["binary"] = {"path": str(binary), "mtime_ns": info.st_mtime_ns,
+                          "size": info.st_size, "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}
+    (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    assert [f["labels"] for f in contract["vhost_registry"]["families"]] == [
+        ["zone"], ["zone", "vhost", "result"], ["zone", "vhost", "backend", "reason"]]
     labels = ("", "main", "a-b.c_1", 'a"b', "a\\b", "a\nb", '"\\\n' * 1024)
-    for mode in ("sequence", "max", "min", "state0", "state1", "state2", "state3"):
-        for label in labels:
-            result = subprocess.run([str(binary), mode, label], check=False,
-                                    capture_output=True, text=True)
-            assert result.returncode == 0, result.stderr
-            body, prometheus = result.stdout.split("\n", 1)
-            values = json.loads(body)
-            assert list(values) == contract["json_keys"], "JSON descriptor names/order/count changed"
-            expected: str | int
-            for i, key in enumerate(contract["json_keys"]):
-                if key == "breaker_state":
-                    state = int(mode[-1]) if mode.startswith("state") else 2
-                    expected = ("closed", "open", "half-open", "unknown")[state]
-                elif key == "lock_ttl":
-                    expected = -(2**63) if mode == "min" else 2**63 - 1
+    cases = [(mode, label, 0) for mode in
+             ("sequence", "max", "min", "state0", "state1", "state2", "state3") for label in labels]
+    cases += [(mode, label, count) for count in (1, 64, 1024)
+              for mode in ("zero", "sequence", "max")
+              for label in ("", "main", "__controls255", "__escape255")]
+    measurements = []
+    for mode, label, count in cases:
+        result = subprocess.run([str(binary), mode, label, str(count)], check=False,
+                                capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        budgets = [list(map(int, line.split()[1:])) for line in result.stderr.splitlines()
+                   if line.startswith("STATS_BUDGET ")]
+        assert len(budgets) == 2, "JSON and Prometheus budgets not measured"
+        measurements.append({"mode": mode, "label": label, "count": count, "budgets": budgets})
+        body, prometheus = result.stdout.split("\n", 1)
+        values = json.loads(body)
+        assert list(values) == contract["json_keys"] + contract["vhost_registry"]["json_keys"], "JSON descriptor names/order/count changed"
+        expected: str | int
+        for i, key in enumerate(contract["json_keys"]):
+            if key == "breaker_state":
+                state = int(mode[-1]) if mode.startswith("state") else 2
+                expected = ("closed", "open", "half-open", "unknown")[state]
+            elif key == "lock_ttl":
+                expected = -(2**63) if mode == "min" else 2**63 - 1
+            else:
+                expected = 2**64 - 1 if mode == "max" else i + 1
+            assert type(values[key]) is type(expected) and values[key] == expected, \
+                f"JSON value/type changed: {key}"
+        registry = contract["vhost_registry"]
+        assert values["vhost_registry_drops"] == (2**64 - 1 if mode == "max" and count else count)
+        assert len(values["vhosts"]) == count
+        vlabel = {"__controls255": "\x01" * 255, "__escape255": '"' * 255}.get(label, label)
+        for slot_index, slot in enumerate(values["vhosts"]):
+            assert list(slot) == registry["slot_keys"]
+            assert slot["vhost"] == (f"main-{slot_index:04d}" if count > 1 and label == "main" else vlabel)
+            expected_values = [0 if mode == "zero" else 2**64 - 1 if mode == "max"
+                               else slot_index * 100 + k + 1 for k in range(16)]
+            assert list(slot["requests"]) == registry["requests"]
+            assert list(slot["requests"].values()) == expected_values[:2]
+            assert list(slot["backend_errors"]) == list(registry["backend_errors"])
+            offset = 2
+            for backend, reasons in registry["backend_errors"].items():
+                assert list(slot["backend_errors"][backend]) == reasons
+                assert list(slot["backend_errors"][backend].values()) == expected_values[offset:offset + len(reasons)]
+                offset += len(reasons)
+        assert body == json.dumps(values, separators=(",", ":")), "JSON bytes changed"
+        escaped = label.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        lines: list[str] = []
+        for family in contract["prometheus_families"]:
+            name = family["name"]
+            key = name.removeprefix("cache_turbo_").removesuffix("_total")
+            if key == "regen_cost_ms":
+                key = "cost_ms"
+            elif key == "zone_alloc_failures":
+                key = "alloc_failures"
+            value = values[key] if key != "breaker_state" else state
+            lines.extend((f"# HELP {name} {family['help']}\n",
+                          f"# TYPE {name} {family['type']}\n",
+                          f'{name}{{zone="{escaped}"}} {value}\n'))
+        def esc(text: str) -> str:
+            return text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        for f, family in enumerate(registry["families"]):
+            name = family["name"]
+            lines.extend((f"# HELP {name} {family['help']}\n",
+                          f"# TYPE {name} {family['type']}\n"))
+            if f == 0:
+                lines.append(f'{name}{{zone="{escaped}"}} {values["vhost_registry_drops"]}\n')
+                continue
+            for slot in values["vhosts"]:
+                prefix = f'{name}{{zone="{escaped}",vhost="{esc(slot["vhost"])}"'
+                if f == 1:
+                    for result_name, value in slot["requests"].items():
+                        lines.append(f'{prefix},result="{result_name}"}} {value}\n')
                 else:
-                    expected = 2**64 - 1 if mode == "max" else i + 1
-                assert type(values[key]) is type(expected) and values[key] == expected, \
-                    f"JSON value/type changed: {key}"
-            assert body == json.dumps(values, separators=(",", ":")), "JSON bytes changed"
-            escaped = label.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
-            lines: list[str] = []
-            for family in contract["prometheus_families"]:
-                name = family["name"]
-                key = name.removeprefix("cache_turbo_").removesuffix("_total")
-                if key == "regen_cost_ms":
-                    key = "cost_ms"
-                value = values[key] if key != "breaker_state" else state
-                lines.extend((f"# HELP {name} {family['help']}\n",
-                              f"# TYPE {name} {family['type']}\n",
-                              f'{name}{{zone="{escaped}"}} {value}\n'))
-            assert prometheus == "".join(lines), "Prometheus descriptor bytes/value/escaping changed"
-    print("stats-schema: 49 cases passed; exact contract, max/min, escaping, short/overflow bounds")
+                    for backend, reasons in slot["backend_errors"].items():
+                        for reason, value in reasons.items():
+                            lines.append(f'{prefix},backend="{backend}",reason="{reason}"}} {value}\n')
+        assert prometheus == "".join(lines), "Prometheus descriptor bytes/value/escaping changed"
+    (output / "budgets.json").write_text(json.dumps(measurements, indent=2) + "\n")
+    print(f"stats-schema: {len(cases)} cases passed; legacy + registry contract, 0/1/64/1024 slots, max/min, escaping, short/overflow bounds")
 
 
 if __name__ == "__main__":

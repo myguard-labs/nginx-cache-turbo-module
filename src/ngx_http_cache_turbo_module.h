@@ -802,10 +802,42 @@ typedef struct {
     ((ngx_atomic_uint_t) (ngx_atomic_int_t) -1)
 
 
+/* Fixed backend reasons; no request-selected labels or registration. */
+typedef struct {
+    ngx_atomic_t             connect;
+    ngx_atomic_t             timeout;
+    ngx_atomic_t             protocol;
+    ngx_atomic_t             auth_tls;
+    ngx_atomic_t             backoff;
+    ngx_atomic_t             other;
+} ngx_http_cache_turbo_vhost_backend_t;
+
+/* Shared-owned slot; exact identity bytes follow this allocation. The slot
+ * and its bytes never move, reset or recycle while the mapping lives. */
+typedef struct {
+    ngx_str_t                identity;
+    ngx_atomic_t             hits;
+    ngx_atomic_t             misses;
+    ngx_atomic_t             origin_transport;
+    ngx_atomic_t             origin_http_5xx;
+    ngx_http_cache_turbo_vhost_backend_t redis;
+    ngx_http_cache_turbo_vhost_backend_t memcached;
+} ngx_http_cache_turbo_vhost_slot_t;
+
+
 /* Shared-memory zone state: rbtree of cached objects + LRU + stats. */
 typedef struct ngx_http_cache_turbo_shctx_s {
     ngx_rbtree_t             rbtree;
     ngx_rbtree_node_t        sentinel;
+
+    /* Config/init only: the zone mutex protects append publication of table,
+     * count and drops. Readers of the table must take that same mutex; request
+     * paths use only their precached immutable slot pointer. No slot is freed
+     * until mapping teardown, including slots absent from a newer config. */
+    ngx_http_cache_turbo_vhost_slot_t **vhost_slots;
+    ngx_uint_t               vhost_capacity;
+    ngx_uint_t               vhost_count;
+    ngx_atomic_t             vhost_registry_drops;
 
     /* S8: the PROBATION queue. Named `lru` still because when
      * cache_turbo_scan_resistant is off this is the ONLY populated queue and
@@ -1386,6 +1418,11 @@ typedef struct ngx_http_cache_turbo_shctx_s {
      * which is precisely what P4-2-s3 needs a number for. Plain field, not an
      * atomic: every access is under the shpool mutex. */
     ngx_uint_t               used_bytes;
+    /* Failed payload/metadata allocation funnels, once after exhausted retries
+     * (including S24 terminal emulation), not failed requests or slab attempts.
+     * Read/write under the slab mutex. Fresh mapping resets to zero; reload
+     * retains it. Unsigned native-width arithmetic wraps modulo ngx_uint_t. */
+    ngx_uint_t               alloc_failures;
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
     && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
     /* O4.4-i: lifetime count of breaker-fallback ARMINGS, bumped inside the
@@ -1515,6 +1552,18 @@ typedef struct {
 #define NGX_HTTP_CACHE_TURBO_STRIPES  1
 
 
+/* Configuration-pool pending identity only. R2 owns shared publication and
+ * slot lifetime; slot stays NULL until that registry successfully binds. */
+typedef struct {
+    ngx_str_t                identity;
+    ngx_http_cache_turbo_vhost_slot_t *slot;
+} ngx_http_cache_turbo_vhost_binding_t;
+
+typedef struct {
+    ngx_str_t                vhost_override;
+} ngx_http_cache_turbo_srv_conf_t;
+
+
 typedef struct {
     /* P4-2-s3b: the stripe array. Exactly NGX_HTTP_CACHE_TURBO_STRIPES (== 1)
      * elements today. Reach it ONLY through ngx_http_cache_turbo_stripe_of()
@@ -1547,6 +1596,8 @@ typedef struct {
      * cf->pool-resident, copied into shctx_t.admission by init_zone(). 0 =
      * off, the shipped default. */
     ngx_uint_t               admission;
+    ngx_uint_t               vhost_capacity;  /* config only: default 64 */
+    ngx_array_t             *vhost_pending;   /* binding pointers, cf->pool */
 } ngx_http_cache_turbo_zone_t;
 
 
@@ -1630,6 +1681,7 @@ typedef struct {
     ngx_atomic_uint_t   admission_refused;
     /* P4-2-s3a: live used-bytes gauge, see the shctx_t field. */
     ngx_atomic_uint_t   used_bytes;
+    ngx_atomic_uint_t   alloc_failures; /* same locked sample; see shctx_t */
     /* Capacity scalars sampled with used_bytes under the slab mutex. */
     ngx_atomic_uint_t   zone_size_bytes;
     ngx_atomic_uint_t   zone_reserved_bytes;
@@ -1780,6 +1832,7 @@ typedef struct {
 typedef struct {
     ngx_flag_t               enable;
     ngx_shm_zone_t          *shm_zone;
+    ngx_http_cache_turbo_vhost_binding_t *vhost_binding; /* pending, not inherited */
     ngx_http_complex_value_t *key;        /* cache key expression           */
 
     /*
@@ -3702,6 +3755,8 @@ extern const ngx_http_cache_turbo_band_t  ngx_http_cache_turbo_bands[];
  * ngx_http_cache_turbo_module.c for size. These were `static` in module.c and
  * are now shared; new module.c call sites of breaker_should_consult /
  * redis_build_ssl are unaffected -- only the storage class changed. */
+char *ngx_http_cache_turbo_vhost(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
 char *ngx_http_cache_turbo_merge_loc_conf(ngx_conf_t *cf, void *parent,
     void *child);
 char *ngx_http_cache_turbo_redis_conf(ngx_conf_t *cf, ngx_command_t *cmd,

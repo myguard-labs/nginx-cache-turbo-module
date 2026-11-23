@@ -10,6 +10,7 @@
 
 #include "ngx_http_cache_turbo_module.h"
 #include "ngx_http_cache_turbo_stats_schema.h"
+#include "ngx_http_cache_turbo_negotiate.h"
 
 /* R5-1 (perf-microtier-hitpath): default-hide every symbol this TU defines
  * so a module-internal call becomes a direct call instead of a PLT-indirect
@@ -506,18 +507,148 @@ ngx_http_cache_turbo_admin_purge_dispatch(ngx_http_request_t *r,
 }
 
 
-/* The descriptor walk measures full type widths before the only allocation.
- * Rendering is bounded independently; never send a truncated representation. */
+/* The query is terminal. Otherwise report every list part and header to the
+ * shared parser budgets, stopping when a traversal budget is exceeded. */
+static ct_stats_format_t
+ngx_http_cache_turbo_admin_stats_select(ngx_http_request_t *r)
+{
+    ct_stats_negotiate_t  selection;
+    ngx_list_part_t      *part;
+    ngx_table_elt_t      *headers;
+    ngx_uint_t           i;
+
+    ct_stats_negotiate_init(&selection, r->args.data, r->args.len);
+    if (!ct_negotiate_active(&selection)) {
+        return ct_stats_negotiate_final(&selection);
+    }
+
+    for (part = &r->headers_in.headers.part; part != NULL; part = part->next) {
+        if (!ct_stats_negotiate_part(&selection)) {
+            break;
+        }
+        headers = part->elts;
+        for (i = 0; i < part->nelts; i++) {
+            if (!ct_stats_negotiate_header(&selection,
+                    headers[i].key.data, headers[i].key.len,
+                    headers[i].value.data, headers[i].value.len))
+            {
+                return ct_stats_negotiate_final(&selection);
+            }
+        }
+    }
+    return ct_stats_negotiate_final(&selection);
+}
+
+
+/* Configured capacity is immutable on reload. Allocate before locking;
+ * capture count, drops and stable label/slot references together. Slots live
+ * until mapping teardown, including for old workers after reload. Sample each
+ * independent atomic once after unlock; rendering uses only saved values. */
+static ngx_int_t
+ngx_http_cache_turbo_admin_stats_registry(ngx_http_request_t *r,
+    ngx_http_cache_turbo_zone_t *z, ngx_http_cache_turbo_stats_snapshot_t *snapshot)
+{
+    ngx_http_cache_turbo_shctx_t *sh;
+    ngx_http_cache_turbo_stats_vhost_t *slots;
+    const ngx_http_cache_turbo_vhost_slot_t *source;
+    const ngx_atomic_t *counter;
+    ngx_uint_t i, j, capacity;
+    ngx_int_t rc;
+
+    snapshot->vhost_count = 0;
+    snapshot->vhost_registry_drops = 0;
+    snapshot->vhosts = NULL;
+    capacity = z->vhost_capacity;
+    if (capacity > (size_t) -1 / sizeof(*slots)
+        || capacity > CT_STATS_VHOST_MAX)
+    {
+        return NGX_ERROR;
+    }
+    if (capacity == 0) {
+        return NGX_OK;
+    }
+    slots = ngx_palloc(r->pool, capacity * sizeof(*slots));
+    if (slots == NULL) {
+        return NGX_ERROR;
+    }
+    sh = ngx_http_cache_turbo_zone_sh(z);
+    rc = NGX_ERROR;
+    ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
+    if (sh->vhost_count <= capacity
+        && (sh->vhost_count == 0 || sh->vhost_slots != NULL))
+    {
+        snapshot->vhost_count = sh->vhost_count;
+        snapshot->vhost_registry_drops = sh->vhost_registry_drops;
+        for (i = 0; i < sh->vhost_count; i++) {
+            source = sh->vhost_slots[i];
+            if (source == NULL || source->identity.len > CT_STATS_VHOST_LABEL_MAX
+                || (source->identity.len != 0 && source->identity.data == NULL))
+            {
+                goto unlock;
+            }
+            slots[i].source = source;
+            slots[i].identity = source->identity;
+        }
+        rc = NGX_OK;
+    }
+unlock:
+    ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
+    if (rc != NGX_OK) {
+        return rc;
+    }
+    snapshot->vhosts = slots;
+    for (i = 0; i < snapshot->vhost_count; i++) {
+        for (j = 0; j < CT_STATS_VHOST_COUNTERS; j++) {
+            counter = (const ngx_atomic_t *) ((const u_char *) slots[i].source
+                + ngx_http_cache_turbo_stats_vhost_counters[j].offset);
+            slots[i].values[j] = *counter;
+        }
+    }
+    return NGX_OK;
+}
+
+
+/* Retain the legacy renderer's exact bytes. The same bounded writer measures
+ * and appends the OpenMetrics terminator, including its overflow/short check. */
+static ngx_int_t
+ngx_http_cache_turbo_admin_stats_frame(
+    const ngx_http_cache_turbo_stats_snapshot_t *snapshot, ngx_str_t zone,
+    ct_stats_format_t format, ngx_flag_t measure, u_char *data, size_t capacity,
+    size_t *length)
+{
+    ngx_http_cache_turbo_stats_writer_t  w;
+    ngx_int_t                          rc;
+
+    rc = ngx_http_cache_turbo_stats_render(snapshot, zone,
+             format != CT_STATS_JSON, measure, data, capacity, length);
+    if (rc != NGX_OK) {
+        return rc;
+    }
+    if (format == CT_STATS_OPENMETRICS) {
+        w.data = data;
+        w.len = *length;
+        w.capacity = capacity;
+        w.error = NGX_OK;
+        CT_STATS_LITERAL(&w, "# EOF\n");
+        *length = w.len;
+        return w.error;
+    }
+    return NGX_OK;
+}
+
+
+/* Measure full type widths before allocation; never send a truncated body. */
 static ngx_int_t
 ngx_http_cache_turbo_admin_stats_reply(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf,
-    const ngx_http_cache_turbo_stats_snapshot_t *snapshot, ngx_flag_t prometheus)
+    const ngx_http_cache_turbo_stats_snapshot_t *snapshot, ct_stats_format_t format)
 {
-    ngx_str_t  body, zone;
-    size_t     capacity;
+    ngx_str_t         body, zone;
+    size_t            capacity;
+    ngx_table_elt_t   *vary;
 
     zone = clcf->admin_zone->shm.name;
-    if (ngx_http_cache_turbo_stats_render(snapshot, zone, prometheus, 1,
+    if (ngx_http_cache_turbo_admin_stats_frame(snapshot, zone, format, 1,
                                          NULL, (size_t) -1, &capacity) != NGX_OK)
     {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
@@ -526,12 +657,30 @@ ngx_http_cache_turbo_admin_stats_reply(ngx_http_request_t *r,
     if (body.data == NULL) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
-    if (ngx_http_cache_turbo_stats_render(snapshot, zone, prometheus, 0,
+    if (ngx_http_cache_turbo_admin_stats_frame(snapshot, zone, format, 0,
                                          body.data, capacity, &body.len) != NGX_OK)
     {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
-    if (prometheus) {
+
+    /* Separate Vary fields combine as a comma list, retaining existing tokens. */
+    vary = ngx_list_push(&r->headers_out.headers);
+    if (vary == NULL) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+    vary->hash = 1;
+#if (nginx_version >= 1023000)
+    vary->next = NULL;
+#endif
+    ngx_str_set(&vary->key, "Vary");
+    ngx_str_set(&vary->value, "Accept");
+
+    if (format == CT_STATS_OPENMETRICS) {
+        return ngx_http_cache_turbo_send_body(r, NGX_HTTP_OK, &body,
+            "application/openmetrics-text; version=1.0.0; charset=utf-8",
+            sizeof("application/openmetrics-text; version=1.0.0; charset=utf-8") - 1);
+    }
+    if (format == CT_STATS_PROMETHEUS) {
         return ngx_http_cache_turbo_send_body(r, NGX_HTTP_OK, &body,
             "text/plain; version=0.0.4; charset=utf-8",
             sizeof("text/plain; version=0.0.4; charset=utf-8") - 1);
@@ -540,35 +689,31 @@ ngx_http_cache_turbo_admin_stats_reply(ngx_http_request_t *r,
 }
 
 
-/* Stats dispatch. The only force path is an unsafe-method action=value command
- * from admin_handler; GET/HEAD stay read-only even if they carry the legacy
- * ?autotune=1 query. `?format=prometheus` renders the Prometheus text
- * exposition format (for a scrape) instead of JSON. Snapshot the counters
- * through the L1 backend rather than reading the live shctx here. */
+/* Stats dispatch. Validate the complete query before snapshot/autotune work.
+ * Only admin_handler's existing unsafe-method action can force autotune;
+ * GET/HEAD remain read-only, including the legacy ?autotune=1 query. */
 static ngx_int_t
 ngx_http_cache_turbo_admin_stats_dispatch(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *z,
     ngx_uint_t force_autotune)
 {
     ngx_http_cache_turbo_stats_snapshot_t  snapshot;
-    ngx_str_t                             arg;
+    ct_stats_format_t                      format;
 
+    format = ngx_http_cache_turbo_admin_stats_select(r);
+    if (format == CT_STATS_INVALID_QUERY) {
+        return NGX_HTTP_BAD_REQUEST;
+    }
     if (force_autotune) {
         ngx_http_cache_turbo_autotune_force(z);
     }
 
     clcf->l1->stats(z, &snapshot.stats);
     snapshot.lock_ttl = clcf->lock_ttl;
-
-    if (r->args.len
-        && ngx_http_arg(r, (u_char *) "format", 6, &arg) == NGX_OK
-        && arg.len == sizeof("prometheus") - 1
-        && ngx_strncmp(arg.data, "prometheus", arg.len) == 0)
-    {
-        return ngx_http_cache_turbo_admin_stats_reply(r, clcf, &snapshot, 1);
+    if (ngx_http_cache_turbo_admin_stats_registry(r, z, &snapshot) != NGX_OK) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
-
-    return ngx_http_cache_turbo_admin_stats_reply(r, clcf, &snapshot, 0);
+    return ngx_http_cache_turbo_admin_stats_reply(r, clcf, &snapshot, format);
 }
 
 

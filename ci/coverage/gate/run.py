@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Run the maintained changed-coverage consumer from the repository root.
+
+The host tool is not provisioned by this project; portable provisioning and
+coverage provenance are separate work. Unsafe Git names cannot be attributed
+reliably by the consumer and therefore fail closed.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+
+CONSUMER = '/opt/myguard/tools/changed-coverage'
+SAFE_PATH = re.compile(rb'[A-Za-z0-9_./-]+\Z')
+
+
+def run(root, base, profile, mode, consumer=CONSUMER):
+    root = os.path.realpath(root)
+    try:
+        def git(*args):
+            return subprocess.run(['git', '-C', root, *args], check=True, capture_output=True).stdout
+
+        fork = git('merge-base', base, 'HEAD').strip().decode('ascii')
+        statuses = git('diff', '--name-status', '-z', '--find-renames', fork, '--').split(b'\0')
+        if any(re.fullmatch(rb'R[0-9]+', item) for item in statuses):
+            raise ValueError('unsafe rename attribution')
+        if any(item.startswith(b'-\t-\t') for item in git('diff', '--numstat', '-z', fork, '--').split(b'\0')):
+            raise ValueError('unsafe binary diff attribution')
+        untracked = git('ls-files', '-o', '--exclude-standard', '-z')
+        paths = git('diff', '--name-only', '-z', fork, '--') + untracked
+        if any(not SAFE_PATH.fullmatch(path) for path in paths.split(b'\0') if path):
+            raise ValueError('unsafe Git path attribution')
+        for path in paths.split(b'\0'):
+            if path and os.path.islink(os.path.join(os.fsencode(root), path)):
+                raise ValueError('unsafe symlink attribution')
+        for path in untracked.split(b'\0'):
+            if path:
+                full = os.path.join(os.fsencode(root), path)
+                if os.path.islink(full) or not os.path.isfile(full):
+                    raise ValueError('unsafe untracked file attribution')
+                with open(full, 'rb') as source:
+                    if b'\0' in source.read(8192):
+                        raise ValueError('unsafe binary file attribution')
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        done = subprocess.run([consumer, '--root', root, '--base', base, '--profile', os.path.abspath(profile), '--mode', mode], cwd=root, env=env, capture_output=True, text=True, check=False)
+        result = json.loads(done.stdout)
+        codes = {'pass': 0, 'not_applicable': 0, 'gaps': 1, 'unavailable': 2}
+        if not isinstance(result, dict) or not isinstance(result.get('status'), str) or result['status'] not in codes or done.returncode != codes[result['status']]:
+            raise ValueError('invalid consumer result or exit status')
+        return result, done.returncode
+    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError) as err:
+        return {'status': 'unavailable', 'reason': str(err)}, 2
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--root', required=True)
+    parser.add_argument('--base', required=True)
+    parser.add_argument('--profile', required=True)
+    parser.add_argument('--mode', choices=('stable', 'branch'), required=True)
+    args = parser.parse_args()
+    result, code = run(args.root, args.base, args.profile, args.mode)
+    print(json.dumps(result, indent=2))
+    return code
+
+
+if __name__ == '__main__':
+    sys.exit(main())

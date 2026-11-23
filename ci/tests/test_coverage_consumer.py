@@ -1,0 +1,164 @@
+"""Integration with the pinned host consumer, using disposable repositories."""
+import hashlib
+import importlib.util
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+CONSUMER = Path('/opt/myguard/tools/changed-coverage')
+CONSUMER_SHA256 = '290223d74ab43406e56ab1a3f9a84d7d3e64b92ad559968183e8f56ca914410e'
+spec = importlib.util.spec_from_file_location('coverage_run', ROOT / 'ci/coverage/gate/run.py')
+runner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runner)
+
+
+def git(root, *args):
+    return subprocess.run(['git', '-C', str(root), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+@pytest.fixture
+def repo(tmp_path):
+    assert hashlib.sha256(CONSUMER.read_bytes()).hexdigest() == CONSUMER_SHA256
+    git(tmp_path, 'init', '-q')
+    git(tmp_path, 'config', 'user.name', 'Fixture')
+    git(tmp_path, 'config', 'user.email', 'fixture@example.invalid')
+    (tmp_path / 'src').mkdir()
+    (tmp_path / 'src/a.c').write_text('int a;\nint b;\n')
+    (tmp_path / 'ci/coverage/gate').mkdir(parents=True)
+    shutil.copy(ROOT / 'ci/coverage/gate/gate.py', tmp_path / 'ci/coverage/gate/gate.py')
+    git(tmp_path, 'add', '.')
+    git(tmp_path, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base')
+    return tmp_path
+
+
+def report(repo, counts=(1, 1), branch=1, path='src/a.c'):
+    doc = {'gcovr/format_version': '0.6', 'files': [{'file': path, 'functions': [], 'lines': [
+        {'line_number': 1, 'count': counts[0], 'branches': []},
+        {'line_number': 2, 'count': counts[1], 'branches': [{'blockno': 0, 'count': branch, 'fallthrough': False, 'throw': False}]},
+    ]}]}
+    target = repo.parent / (repo.name + '-report.json')
+    target.write_text(json.dumps(doc))
+    return target
+
+
+def check(repo, profile, mode='branch', consumer=CONSUMER):
+    return runner.run(repo, 'HEAD', profile, mode, str(consumer))
+
+
+def change(repo):
+    (repo / 'src/a.c').write_text('int a;\nint changed;\n')
+
+
+def test_repeated_consumer_does_not_create_bytecode(repo, monkeypatch):
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    change(repo)
+    profile = report(repo)
+    for _ in range(2):
+        result, code = check(repo, profile)
+        assert code == 0 and result["status"] == "pass", result
+        assert not (repo / "ci/coverage/gate/__pycache__").exists()
+
+
+def test_changed_branch_pass_and_gap(repo):
+    change(repo)
+    profile = report(repo)
+    result, code = check(repo, profile)
+    assert code == 0 and result['status'] == 'pass', result
+    report(repo, branch=0)
+    result, code = check(repo, profile)
+    assert code == 1 and any('src/a.c:2: branch 0' in gap for gap in result['gaps'])
+
+
+def test_changed_line_gap_and_outside_advisory(repo):
+    change(repo)
+    profile = report(repo, counts=(0, 0))
+    result, code = check(repo, profile)
+    assert code == 1 and any('src/a.c:2: line' in gap for gap in result['gaps'])
+    assert any('src/a.c:1: line' in gap for gap in result['outside_diff'])
+    report(repo, counts=(0, 1))
+    result, code = check(repo, profile)
+    assert code == 0 and result['status'] == 'pass' and result['outside_diff']
+
+
+def test_not_applicable_and_deletion(repo):
+    assert check(repo, repo / 'absent')[0]['status'] == 'not_applicable'
+    (repo / 'src/a.c').unlink()
+    result, code = check(repo, repo / 'absent')
+    assert code == 0 and result['status'] == 'not_applicable'
+
+
+@pytest.mark.parametrize('content', [None, '{'])
+def test_bad_report_unavailable(repo, content):
+    change(repo)
+    profile = repo.parent / (repo.name + '-report.json')
+    if content is not None:
+        profile.write_text(content)
+    result, code = check(repo, profile)
+    assert code == 2 and result['status'] == 'unavailable'
+
+
+def test_missing_executable_file(repo):
+    change(repo)
+    profile = report(repo)
+    profile.write_text(json.dumps({'gcovr/format_version': '0.6', 'files': []}))
+    result, code = check(repo, profile)
+    assert code == 1 and 'absent from the report' in result['gaps'][0]
+
+
+def test_untracked_and_rename(repo):
+    (repo / 'src/new.c').write_text('int new_file;\n')
+    profile = report(repo, path='src/new.c')
+    result, code = check(repo, profile)
+    assert code == 0 and result['files'] == ['src/new.c']
+    (repo / 'src/new.c').unlink()
+    git(repo, 'mv', 'src/a.c', 'src/moved.c')
+    profile = report(repo, path='src/moved.c')
+    result, code = check(repo, profile)
+    assert code == 2 and result['status'] == 'unavailable'
+
+
+def test_unsafe_path_unavailable(repo):
+    (repo / 'src/bad:name.c').write_text('int bad;\n')
+    result, code = check(repo, repo / 'absent')
+    assert code == 2 and result['status'] == 'unavailable'
+
+
+def test_consumer_failure_unavailable(repo, tmp_path):
+    bad = tmp_path / 'failed-consumer'
+    bad.write_text('#!/bin/sh\nexit 7\n')
+    bad.chmod(0o755)
+    result, code = check(repo, repo / 'absent', consumer=bad)
+    assert code == 2 and result['status'] == 'unavailable'
+
+
+def test_binary_path_unavailable(repo):
+    (repo / 'src/a.c').write_bytes(b'int a;\x00binary\n')
+    result, code = check(repo, repo / 'absent')
+    assert code == 2 and result['status'] == 'unavailable'
+
+
+def test_malformed_consumer_output_unavailable(repo, tmp_path):
+    bad = tmp_path / 'malformed-consumer'
+    bad.write_text('#!/bin/sh\nprintf invalid\n')
+    bad.chmod(0o755)
+    result, code = check(repo, repo / 'absent', consumer=bad)
+    assert code == 2 and result['status'] == 'unavailable'
+
+
+def test_symlink_path_unavailable(repo):
+    (repo / 'src/link.c').symlink_to('a.c')
+    result, code = check(repo, repo / 'absent')
+    assert code == 2 and result['status'] == 'unavailable'
+
+
+@pytest.mark.parametrize('document', [{}, {'status': None}, {'status': []}, {'status': {}}])
+def test_malformed_consumer_status_unavailable(repo, tmp_path, document):
+    bad = tmp_path / 'bad-status-consumer'
+    bad.write_text('#!/bin/sh\nprintf %s ' + "'" + json.dumps(document) + "'")
+    bad.chmod(0o755)
+    result, code = check(repo, repo / 'absent', consumer=bad)
+    assert code == 2 and result['status'] == 'unavailable'

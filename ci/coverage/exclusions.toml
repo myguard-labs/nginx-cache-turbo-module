@@ -1,0 +1,9 @@
+# Version 1: each [[exclusions]] entry identifies one exact owned site.
+# Required: path (canonical repo-relative C/header), line (positive integer),
+# modes (stable and/or branch), reason (genuine unreachability), owner, and
+# expires (TOML date). Optional branch is the zero-based reported branch index;
+# branch exclusions use modes = ["branch"]. Duplicate or stale sites fail.
+# Exclusions are checked against selected report sites; complete absent-file
+# validation requires the future driver. No blanket or coverage-driven waivers.
+version = 1
+exclusions = []

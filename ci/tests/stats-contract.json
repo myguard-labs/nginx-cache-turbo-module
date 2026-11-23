@@ -39,6 +39,7 @@
     "zone_size_bytes",
     "zone_reserved_bytes",
     "entries",
+    "alloc_failures",
     "lock_ttl"
   ],
   "prometheus_families": [
@@ -236,6 +237,11 @@
       "name": "cache_turbo_entries",
       "help": "Resident L1 nodes in this zone, including entries, counters and Vary markers.",
       "type": "gauge"
+    },
+    {
+      "name": "cache_turbo_zone_alloc_failures_total",
+      "help": "Payload and metadata allocations that failed after eviction retries were exhausted.",
+      "type": "counter"
     }
   ],
   "json_types": {
@@ -278,6 +284,77 @@
     "zone_size_bytes": "integer",
     "zone_reserved_bytes": "integer",
     "entries": "integer",
+    "alloc_failures": "integer",
     "lock_ttl": "integer"
+  },
+  "vhost_registry": {
+    "json_keys": [
+      "vhost_registry_drops",
+      "vhosts"
+    ],
+    "slot_keys": [
+      "vhost",
+      "requests",
+      "backend_errors"
+    ],
+    "requests": [
+      "hit",
+      "miss"
+    ],
+    "backend_errors": {
+      "origin": [
+        "transport",
+        "http_5xx"
+      ],
+      "redis": [
+        "connect",
+        "timeout",
+        "protocol",
+        "auth_tls",
+        "backoff",
+        "other"
+      ],
+      "memcached": [
+        "connect",
+        "timeout",
+        "protocol",
+        "auth_tls",
+        "backoff",
+        "other"
+      ]
+    },
+    "max_slots": 1024,
+    "max_label_bytes": 255,
+    "families": [
+      {
+        "name": "cache_turbo_vhost_registry_drops_total",
+        "help": "Canonical vhost identities refused by the bounded registry.",
+        "type": "counter",
+        "labels": [
+          "zone"
+        ]
+      },
+      {
+        "name": "cache_turbo_vhost_requests_total",
+        "help": "Cache requests by canonical vhost and result.",
+        "type": "counter",
+        "labels": [
+          "zone",
+          "vhost",
+          "result"
+        ]
+      },
+      {
+        "name": "cache_turbo_vhost_backend_errors_total",
+        "help": "Backend errors by canonical vhost, backend and reason.",
+        "type": "counter",
+        "labels": [
+          "zone",
+          "vhost",
+          "backend",
+          "reason"
+        ]
+      }
+    ]
   }
 }

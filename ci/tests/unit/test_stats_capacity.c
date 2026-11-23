@@ -13,7 +13,7 @@ static union {
     u_char mapping[65536];
 } memory;
 static shctx_t shared;
-static ngx_uint_t current_used, current_free, current_entries;
+static ngx_uint_t current_used, current_free, current_entries, current_failures;
 static unsigned locks, unlocks;
 
 void
@@ -25,6 +25,7 @@ ngx_shmtx_lock(ngx_shmtx_t *mutex)
     memory.pool.pfree = current_free;
     shared.used_bytes = current_used;
     shared.n_entries = current_entries;
+    shared.alloc_failures = current_failures;
 }
 
 void
@@ -36,6 +37,7 @@ ngx_shmtx_unlock(ngx_shmtx_t *mutex)
     memory.pool.pfree = 0;
     shared.used_bytes = sizeof(memory.mapping);
     shared.n_entries = (ngx_uint_t) -1;
+    shared.alloc_failures = (ngx_uint_t) -1;
 }
 
 static void
@@ -48,6 +50,8 @@ sample(ngx_http_cache_turbo_zone_t *zone, const char *name,
     memset(&snapshot, 0xa5, sizeof(snapshot));
     current_used = used;
     current_entries = entries;
+    current_failures = entries + 7;
+    shared.alloc_failures = (ngx_uint_t) -2;
     current_free = free_pages;
     shared.hits = 17;
     shared.markers = 3;
@@ -59,6 +63,7 @@ sample(ngx_http_cache_turbo_zone_t *zone, const char *name,
     assert(snapshot.used_bytes <= snapshot.zone_reserved_bytes);
     assert(snapshot.used_bytes == used);
     assert(snapshot.entries == entries);
+    assert(snapshot.alloc_failures == current_failures);
     assert(snapshot.zone_reserved_bytes <= snapshot.zone_size_bytes);
     assert(snapshot.hits == 17 && snapshot.markers == 3);
     printf("capacity: %s used=%lu reserved=%lu size=%lu; locked scalar snapshot\n",

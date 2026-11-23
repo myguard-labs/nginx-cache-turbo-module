@@ -5,6 +5,24 @@
 #ifndef NGX_HTTP_CACHE_TURBO_STATS_SCHEMA_H
 #define NGX_HTTP_CACHE_TURBO_STATS_SCHEMA_H
 
+/* Registry snapshot states: empty -> captured -> sampled -> rendered. Only the
+ * admin request owns this pool allocation. Under the zone mutex, capture the
+ * published count, drops and immutable slot/label references together. Equal-
+ * capacity reloads only append; mappings outlive draining workers and requests,
+ * so those references remain valid after unlock. Sample each atomic once after
+ * unlock, then measurement and writing use only saved values. Independent
+ * counters are not a transaction. Failure ends the scrape without a partial
+ * body, registration or request accounting. */
+#define CT_STATS_VHOST_MAX 1024
+#define CT_STATS_VHOST_LABEL_MAX 255
+#define CT_STATS_VHOST_COUNTERS 16
+
+typedef struct {
+    const ngx_http_cache_turbo_vhost_slot_t *source;
+    ngx_str_t                               identity;
+    ngx_atomic_uint_t                       values[CT_STATS_VHOST_COUNTERS];
+} ngx_http_cache_turbo_stats_vhost_t;
+
 /* Private admin schema. Order is JSON order; prom_order preserves the legacy
  * Prometheus order. No shared-memory layout or request-path state changes.
  * The backend fills stats once; counters sampled separately are not a
@@ -12,6 +30,9 @@
 typedef struct {
     ngx_http_cache_turbo_stats_t  stats;
     time_t                        lock_ttl;
+    ngx_uint_t                    vhost_count;
+    ngx_atomic_uint_t             vhost_registry_drops;
+    ngx_http_cache_turbo_stats_vhost_t *vhosts;
 } ngx_http_cache_turbo_stats_snapshot_t;
 
 typedef enum {
@@ -188,12 +209,61 @@ ngx_http_cache_turbo_stats_descriptors[] = {
       ngx_string("cache_turbo_entries"),
       ngx_string("Resident L1 nodes in this zone, including entries, counters and Vary markers."),
       CT_STATS_GAUGE, offsetof(ngx_http_cache_turbo_stats_t, entries), 38 },
+    { ngx_string("alloc_failures"),
+      ngx_string("cache_turbo_zone_alloc_failures_total"),
+      ngx_string("Payload and metadata allocations that failed after eviction retries were exhausted."),
+      CT_STATS_COUNTER, offsetof(ngx_http_cache_turbo_stats_t, alloc_failures), 39 },
     { ngx_string("lock_ttl"), ngx_null_string, ngx_null_string,
       CT_STATS_TIME, 0, 0 }
 };
 
 #define CT_STATS_COUNT (sizeof(ngx_http_cache_turbo_stats_descriptors) \
                         / sizeof(ngx_http_cache_turbo_stats_descriptors[0]))
+
+typedef struct {
+    ngx_str_t name;
+    size_t    offset;
+} ngx_http_cache_turbo_stats_vhost_counter_t;
+
+static const ngx_http_cache_turbo_stats_vhost_counter_t
+ngx_http_cache_turbo_stats_vhost_counters[CT_STATS_VHOST_COUNTERS] = {
+    { ngx_string("hit"), offsetof(ngx_http_cache_turbo_vhost_slot_t, hits) },
+    { ngx_string("miss"), offsetof(ngx_http_cache_turbo_vhost_slot_t, misses) },
+    { ngx_string("transport"), offsetof(ngx_http_cache_turbo_vhost_slot_t, origin_transport) },
+    { ngx_string("http_5xx"), offsetof(ngx_http_cache_turbo_vhost_slot_t, origin_http_5xx) },
+    { ngx_string("connect"), offsetof(ngx_http_cache_turbo_vhost_slot_t, redis.connect) },
+    { ngx_string("timeout"), offsetof(ngx_http_cache_turbo_vhost_slot_t, redis.timeout) },
+    { ngx_string("protocol"), offsetof(ngx_http_cache_turbo_vhost_slot_t, redis.protocol) },
+    { ngx_string("auth_tls"), offsetof(ngx_http_cache_turbo_vhost_slot_t, redis.auth_tls) },
+    { ngx_string("backoff"), offsetof(ngx_http_cache_turbo_vhost_slot_t, redis.backoff) },
+    { ngx_string("other"), offsetof(ngx_http_cache_turbo_vhost_slot_t, redis.other) },
+    { ngx_string("connect"), offsetof(ngx_http_cache_turbo_vhost_slot_t, memcached.connect) },
+    { ngx_string("timeout"), offsetof(ngx_http_cache_turbo_vhost_slot_t, memcached.timeout) },
+    { ngx_string("protocol"), offsetof(ngx_http_cache_turbo_vhost_slot_t, memcached.protocol) },
+    { ngx_string("auth_tls"), offsetof(ngx_http_cache_turbo_vhost_slot_t, memcached.auth_tls) },
+    { ngx_string("backoff"), offsetof(ngx_http_cache_turbo_vhost_slot_t, memcached.backoff) },
+    { ngx_string("other"), offsetof(ngx_http_cache_turbo_vhost_slot_t, memcached.other) },
+};
+
+static const struct {
+    ngx_str_t name;
+    ngx_uint_t first, count;
+} ngx_http_cache_turbo_stats_backends[] = {
+    { ngx_string("origin"), 2, 2 },
+    { ngx_string("redis"), 4, 6 },
+    { ngx_string("memcached"), 10, 6 }
+};
+
+static const struct {
+    ngx_str_t name, help;
+} ngx_http_cache_turbo_stats_vhost_families[] = {
+    { ngx_string("cache_turbo_vhost_registry_drops_total"),
+      ngx_string("Canonical vhost identities refused by the bounded registry.") },
+    { ngx_string("cache_turbo_vhost_requests_total"),
+      ngx_string("Cache requests by canonical vhost and result.") },
+    { ngx_string("cache_turbo_vhost_backend_errors_total"),
+      ngx_string("Backend errors by canonical vhost, backend and reason.") }
+};
 
 /* Shared count/write primitive: a NULL destination measures the exact bytes.
  * Both paths check size_t arithmetic; short buffers fail without an overrun. */
@@ -208,7 +278,7 @@ static void
 ngx_http_cache_turbo_stats_write(ngx_http_cache_turbo_stats_writer_t *w,
     const void *data, size_t len)
 {
-    if (w->error || len > w->capacity - w->len) {
+    if (w->error || w->len > w->capacity || len > w->capacity - w->len) {
         w->error = NGX_ERROR;
         return;
     }
@@ -293,6 +363,142 @@ ngx_http_cache_turbo_stats_value(
     return value;
 }
 
+/* The registry uses the same checked writer and full-width measurement. */
+static void
+ngx_http_cache_turbo_stats_vhost_number(ngx_http_cache_turbo_stats_writer_t *w,
+    ngx_atomic_uint_t value, ngx_flag_t measure)
+{
+    if (measure) {
+        ngx_http_cache_turbo_stats_write(w, NULL, NGX_ATOMIC_T_LEN);
+    } else {
+        ngx_http_cache_turbo_stats_number(w, value);
+    }
+}
+
+static void
+ngx_http_cache_turbo_stats_vhost_json_counter(
+    ngx_http_cache_turbo_stats_writer_t *w,
+    const ngx_http_cache_turbo_stats_vhost_t *slot, ngx_uint_t counter,
+    ngx_flag_t measure)
+{
+    CT_STATS_LITERAL(w, "\"");
+    ngx_http_cache_turbo_stats_escape(w,
+        ngx_http_cache_turbo_stats_vhost_counters[counter].name, 1);
+    CT_STATS_LITERAL(w, "\":");
+    ngx_http_cache_turbo_stats_vhost_number(w, slot->values[counter], measure);
+}
+
+static void
+ngx_http_cache_turbo_stats_vhosts_json(ngx_http_cache_turbo_stats_writer_t *w,
+    const ngx_http_cache_turbo_stats_snapshot_t *snapshot, ngx_flag_t measure)
+{
+    ngx_uint_t i, b, j, first;
+    const ngx_http_cache_turbo_stats_vhost_t *slot;
+
+    CT_STATS_LITERAL(w, ",\"vhost_registry_drops\":");
+    ngx_http_cache_turbo_stats_vhost_number(w, snapshot->vhost_registry_drops, measure);
+    CT_STATS_LITERAL(w, ",\"vhosts\":[");
+    for (i = 0; i < snapshot->vhost_count; i++) {
+        slot = &snapshot->vhosts[i];
+        if (i != 0) { CT_STATS_LITERAL(w, ","); }
+        CT_STATS_LITERAL(w, "{\"vhost\":\"");
+        ngx_http_cache_turbo_stats_escape(w, slot->identity, 1);
+        CT_STATS_LITERAL(w, "\",\"requests\":{");
+        ngx_http_cache_turbo_stats_vhost_json_counter(w, slot, 0, measure);
+        CT_STATS_LITERAL(w, ",");
+        ngx_http_cache_turbo_stats_vhost_json_counter(w, slot, 1, measure);
+        CT_STATS_LITERAL(w, "},\"backend_errors\":{");
+        for (b = 0; b < 3; b++) {
+            if (b != 0) { CT_STATS_LITERAL(w, ","); }
+            CT_STATS_LITERAL(w, "\"");
+            ngx_http_cache_turbo_stats_escape(w,
+                ngx_http_cache_turbo_stats_backends[b].name, 1);
+            CT_STATS_LITERAL(w, "\":{");
+            first = ngx_http_cache_turbo_stats_backends[b].first;
+            for (j = 0; j < ngx_http_cache_turbo_stats_backends[b].count; j++) {
+                if (j != 0) { CT_STATS_LITERAL(w, ","); }
+                ngx_http_cache_turbo_stats_vhost_json_counter(w, slot, first + j, measure);
+            }
+            CT_STATS_LITERAL(w, "}");
+        }
+        CT_STATS_LITERAL(w, "}}");
+    }
+    CT_STATS_LITERAL(w, "]");
+}
+
+static void
+ngx_http_cache_turbo_stats_vhost_sample(ngx_http_cache_turbo_stats_writer_t *w,
+    ngx_str_t zone, const ngx_http_cache_turbo_stats_vhost_t *slot,
+    ngx_uint_t family, ngx_uint_t counter, ngx_uint_t backend,
+    ngx_atomic_uint_t drops, ngx_flag_t measure)
+{
+    ngx_str_t name = ngx_http_cache_turbo_stats_vhost_families[family].name;
+
+    ngx_http_cache_turbo_stats_write(w, name.data, name.len);
+    CT_STATS_LITERAL(w, "{zone=\"");
+    ngx_http_cache_turbo_stats_escape(w, zone, 0);
+    if (slot != NULL) {
+        CT_STATS_LITERAL(w, "\",vhost=\"");
+        ngx_http_cache_turbo_stats_escape(w, slot->identity, 0);
+        if (family == 2) {
+            CT_STATS_LITERAL(w, "\",backend=\"");
+            ngx_http_cache_turbo_stats_escape(w,
+                ngx_http_cache_turbo_stats_backends[backend].name, 0);
+            CT_STATS_LITERAL(w, "\",reason=\"");
+        } else {
+            CT_STATS_LITERAL(w, "\",result=\"");
+        }
+        ngx_http_cache_turbo_stats_escape(w,
+            ngx_http_cache_turbo_stats_vhost_counters[counter].name, 0);
+    }
+    CT_STATS_LITERAL(w, "\"} ");
+    ngx_http_cache_turbo_stats_vhost_number(w,
+        slot == NULL ? drops : slot->values[counter], measure);
+    CT_STATS_LITERAL(w, "\n");
+}
+
+static void
+ngx_http_cache_turbo_stats_vhosts_prom(ngx_http_cache_turbo_stats_writer_t *w,
+    const ngx_http_cache_turbo_stats_snapshot_t *snapshot, ngx_str_t zone,
+    ngx_flag_t measure)
+{
+    ngx_uint_t f, i, b, j;
+    ngx_str_t name, help;
+
+    for (f = 0; f < 3; f++) {
+        name = ngx_http_cache_turbo_stats_vhost_families[f].name;
+        help = ngx_http_cache_turbo_stats_vhost_families[f].help;
+        CT_STATS_LITERAL(w, "# HELP ");
+        ngx_http_cache_turbo_stats_write(w, name.data, name.len);
+        CT_STATS_LITERAL(w, " ");
+        ngx_http_cache_turbo_stats_write(w, help.data, help.len);
+        CT_STATS_LITERAL(w, "\n# TYPE ");
+        ngx_http_cache_turbo_stats_write(w, name.data, name.len);
+        CT_STATS_LITERAL(w, " counter\n");
+        if (f == 0) {
+            ngx_http_cache_turbo_stats_vhost_sample(w, zone, NULL, f, 0, 0,
+                snapshot->vhost_registry_drops, measure);
+            continue;
+        }
+        for (i = 0; i < snapshot->vhost_count; i++) {
+            if (f == 1) {
+                for (j = 0; j < 2; j++) {
+                    ngx_http_cache_turbo_stats_vhost_sample(w, zone,
+                        &snapshot->vhosts[i], f, j, 0, 0, measure);
+                }
+            } else {
+                for (b = 0; b < 3; b++) {
+                    for (j = 0; j < ngx_http_cache_turbo_stats_backends[b].count; j++) {
+                        ngx_http_cache_turbo_stats_vhost_sample(w, zone,
+                            &snapshot->vhosts[i], f,
+                            ngx_http_cache_turbo_stats_backends[b].first + j, b, 0, measure);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /* One walk drives bounds and rendering. Bounds use full atomic/time widths,
  * not current values, and exact escaped label lengths. This avoids a second
  * hand-maintained prose skeleton or metric multiplier. */
@@ -310,6 +516,19 @@ ngx_http_cache_turbo_stats_render(
     size_t                                       i, count;
     uintmax_t                                    seconds;
 
+    if (snapshot->vhost_count > CT_STATS_VHOST_MAX
+        || (snapshot->vhost_count != 0 && snapshot->vhosts == NULL))
+    {
+        return NGX_ERROR;
+    }
+    for (i = 0; i < snapshot->vhost_count; i++) {
+        if (snapshot->vhosts[i].identity.len > CT_STATS_VHOST_LABEL_MAX
+            || (snapshot->vhosts[i].identity.len != 0
+                && snapshot->vhosts[i].identity.data == NULL))
+        {
+            return NGX_ERROR;
+        }
+    }
     w.data = data;
     w.len = 0;
     w.capacity = capacity;
@@ -399,7 +618,10 @@ ngx_http_cache_turbo_stats_render(
             CT_STATS_LITERAL(&w, "\n");
         }
     }
-    if (!prometheus) {
+    if (prometheus) {
+        ngx_http_cache_turbo_stats_vhosts_prom(&w, snapshot, zone, measure);
+    } else {
+        ngx_http_cache_turbo_stats_vhosts_json(&w, snapshot, measure);
         CT_STATS_LITERAL(&w, "}\n");
     }
     *length = w.len;

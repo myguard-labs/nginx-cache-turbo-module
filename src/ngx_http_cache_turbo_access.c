@@ -247,6 +247,11 @@ ngx_http_cache_turbo_decline_ambiguous_request(ngx_http_request_t *r,
 
     z = clcf->shm_zone->data;
     (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->misses, 1);
+    if (clcf->vhost_binding != NULL
+        && clcf->vhost_binding->slot != NULL)
+    {
+        (void) ngx_atomic_fetch_add(&clcf->vhost_binding->slot->misses, 1);
+    }
     (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->bypasses, 1);
 
     if (has_body) {
@@ -456,6 +461,11 @@ ngx_http_cache_turbo_access_prologue(ngx_http_request_t *r,
              * native cache must keep deferring to us on this URL. */
             ctx->status = NGX_HTTP_CACHE_TURBO_ST_BYPASS;
             (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->misses, 1);
+            if (clcf->vhost_binding != NULL
+                && clcf->vhost_binding->slot != NULL)
+            {
+                (void) ngx_atomic_fetch_add(&clcf->vhost_binding->slot->misses, 1);
+            }
             (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->bypasses, 1);
             ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                            "cache_turbo: bypass-stale \"%V\" -> origin "
@@ -475,6 +485,11 @@ ngx_http_cache_turbo_access_prologue(ngx_http_request_t *r,
         ctx->ct_active = 0;
         ctx->status = NGX_HTTP_CACHE_TURBO_ST_BYPASS;
         (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->misses, 1);
+        if (clcf->vhost_binding != NULL
+            && clcf->vhost_binding->slot != NULL)
+        {
+            (void) ngx_atomic_fetch_add(&clcf->vhost_binding->slot->misses, 1);
+        }
         (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->bypasses, 1);
         ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                        "cache_turbo: auto-classify dynamic \"%V\" -> origin",
@@ -535,6 +550,11 @@ ngx_http_cache_turbo_access_prologue(ngx_http_request_t *r,
              * the pcalloc default). EXPIRED is reserved for the case where we
              * DID find a cached entry but it was past its serveable window. */
             (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->misses, 1);
+            if (clcf->vhost_binding != NULL
+                && clcf->vhost_binding->slot != NULL)
+            {
+                (void) ngx_atomic_fetch_add(&clcf->vhost_binding->slot->misses, 1);
+            }
             ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                            "cache_turbo: request revalidate + only-if-cached "
                            "\"%V\" -> 504", &r->uri);
@@ -558,6 +578,11 @@ ngx_http_cache_turbo_access_prologue(ngx_http_request_t *r,
                            "\"%V\" -> honour cache", &r->uri);
         } else {
             (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->misses, 1);
+            if (clcf->vhost_binding != NULL
+                && clcf->vhost_binding->slot != NULL)
+            {
+                (void) ngx_atomic_fetch_add(&clcf->vhost_binding->slot->misses, 1);
+            }
             ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                            "cache_turbo: request no-cache \"%V\" -> origin "
                            "(revalidate)", &r->uri);
@@ -616,6 +641,11 @@ ngx_http_cache_turbo_access_prologue(ngx_http_request_t *r,
                        "cache_turbo: bypass \"%V\" key=%ui -> origin",
                        &r->uri, (ngx_uint_t) hash);
         (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->misses, 1);
+        if (clcf->vhost_binding != NULL
+            && clcf->vhost_binding->slot != NULL)
+        {
+            (void) ngx_atomic_fetch_add(&clcf->vhost_binding->slot->misses, 1);
+        }
         (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->bypasses, 1);
         ctx->status = NGX_HTTP_CACHE_TURBO_ST_BYPASS;
         return NGX_DECLINED;
@@ -1088,6 +1118,11 @@ ngx_http_cache_turbo_access_l1_serve_fresh(ngx_http_request_t *r,
     ngx_http_cache_turbo_varidx_reissue(r, clcf, ctx, z, hash);
 
     (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->hits, 1);
+    if (clcf->vhost_binding != NULL
+        && clcf->vhost_binding->slot != NULL)
+    {
+        (void) ngx_atomic_fetch_add(&clcf->vhost_binding->slot->hits, 1);
+    }
     ngx_log_debug3(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "cache_turbo: L1 HIT (fresh) \"%V\" key=%ui len=%uz",
                    &r->uri, (ngx_uint_t) hash, body_len);
@@ -2680,6 +2715,11 @@ ngx_http_cache_turbo_access_l2_promote_serve(ngx_http_request_t *r,
     }
 
     (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->hits, 1);
+    if (clcf->vhost_binding != NULL
+        && clcf->vhost_binding->slot != NULL)
+    {
+        (void) ngx_atomic_fetch_add(&clcf->vhost_binding->slot->hits, 1);
+    }
     (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->l2_hits, 1);
     ngx_log_debug3(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "cache_turbo: L2 HIT \"%V\" key=%ui len=%uz "
@@ -3115,6 +3155,11 @@ ngx_http_cache_turbo_access_breaker_gate(ngx_http_request_t *r,
              * so it does not touch breaker_serves (S7.1) -- that counter is
              * bumped only at the two ACT_SERVE delivery sites above. */
             (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->misses, 1);
+            if (clcf->vhost_binding != NULL
+                && clcf->vhost_binding->slot != NULL)
+            {
+                (void) ngx_atomic_fetch_add(&clcf->vhost_binding->slot->misses, 1);
+            }
             ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                            "cache_turbo: breaker OPEN, no body \"%V\" key=%ui "
                            "-> 503", &r->uri, (ngx_uint_t) hash);
@@ -3168,6 +3213,11 @@ ngx_http_cache_turbo_access_min_uses(ngx_http_request_t *r,
              * header filter checks min_uses_skip before capturing). */
             ctx->min_uses_skip = 1;
             (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->misses, 1);
+            if (clcf->vhost_binding != NULL
+                && clcf->vhost_binding->slot != NULL)
+            {
+                (void) ngx_atomic_fetch_add(&clcf->vhost_binding->slot->misses, 1);
+            }
             (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->min_uses_skips, 1);
             ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                            "cache_turbo: below min_uses \"%V\" key=%ui -> origin "
@@ -3213,6 +3263,11 @@ ngx_http_cache_turbo_cold_resume_locked(ngx_http_request_t *r,
      * single-flight and regenerate now (codex). */
     if (ctx->lock_result == NGX_OK || ctx->lock_result == NGX_ERROR) {
         (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->misses, 1);
+        if (clcf->vhost_binding != NULL
+            && clcf->vhost_binding->slot != NULL)
+        {
+            (void) ngx_atomic_fetch_add(&clcf->vhost_binding->slot->misses, 1);
+        }
         ngx_http_cache_turbo_cold_mark_winner(r, ctx, z,
                                               ctx->pending_l1_owner);
         ngx_log_debug3(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
@@ -3314,6 +3369,11 @@ ngx_http_cache_turbo_access_cold(ngx_http_request_t *r,
                  * run (see resolve_miss()'s contract). */
                 ctx->min_uses_skip = 1;
                 (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->misses, 1);
+                if (clcf->vhost_binding != NULL
+                    && clcf->vhost_binding->slot != NULL)
+                {
+                    (void) ngx_atomic_fetch_add(&clcf->vhost_binding->slot->misses, 1);
+                }
                 (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->min_uses_skips, 1);
                 ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                                "cache_turbo: below min_uses \"%V\" key=%ui -> "
@@ -3348,6 +3408,11 @@ ngx_http_cache_turbo_access_cold(ngx_http_request_t *r,
                  * reference it already owns instead of leaking it. */
                 if (fresh_data != NULL && !ctx->req_reval) {
                     (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->hits, 1);
+                    if (clcf->vhost_binding != NULL
+                        && clcf->vhost_binding->slot != NULL)
+                    {
+                        (void) ngx_atomic_fetch_add(&clcf->vhost_binding->slot->hits, 1);
+                    }
                     ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                                    "cache_turbo: cold-miss raced to FRESH \"%V\" "
                                    "key=%ui -> serve", &r->uri, (ngx_uint_t) hash);
@@ -3367,6 +3432,11 @@ ngx_http_cache_turbo_access_cold(ngx_http_request_t *r,
                 /* vanished again (fresh_data NULL -- claim_locked() found no
                  * fresh entry this pass), or blocked by RFC-1: go to origin */
                 (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->misses, 1);
+                if (clcf->vhost_binding != NULL
+                    && clcf->vhost_binding->slot != NULL)
+                {
+                    (void) ngx_atomic_fetch_add(&clcf->vhost_binding->slot->misses, 1);
+                }
 
                 *out_rc = NGX_DECLINED;
                 return NGX_DONE;
@@ -3403,6 +3473,11 @@ ngx_http_cache_turbo_access_cold(ngx_http_request_t *r,
                 ngx_http_cache_turbo_blob_acquire(body);
                 ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
                 (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->hits, 1);
+                if (clcf->vhost_binding != NULL
+                    && clcf->vhost_binding->slot != NULL)
+                {
+                    (void) ngx_atomic_fetch_add(&clcf->vhost_binding->slot->hits, 1);
+                }
                 ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                                "cache_turbo: cold-miss raced to FRESH \"%V\" "
                                "key=%ui -> serve", &r->uri, (ngx_uint_t) hash);
@@ -3415,6 +3490,11 @@ ngx_http_cache_turbo_access_cold(ngx_http_request_t *r,
             ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
             /* vanished again (evicted/expired in the race): go to origin */
             (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->misses, 1);
+            if (clcf->vhost_binding != NULL
+                && clcf->vhost_binding->slot != NULL)
+            {
+                (void) ngx_atomic_fetch_add(&clcf->vhost_binding->slot->misses, 1);
+            }
 
             *out_rc = NGX_DECLINED;
             return NGX_DONE;
@@ -3463,6 +3543,11 @@ ngx_http_cache_turbo_access_cold(ngx_http_request_t *r,
         }
 
         (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->misses, 1);
+        if (clcf->vhost_binding != NULL
+            && clcf->vhost_binding->slot != NULL)
+        {
+            (void) ngx_atomic_fetch_add(&clcf->vhost_binding->slot->misses, 1);
+        }
         ngx_http_cache_turbo_cold_mark_winner(r, ctx, z, claim_owner);
         ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                        "cache_turbo: cold-miss single-box WON \"%V\" key=%ui "
@@ -3646,6 +3731,11 @@ ngx_http_cache_turbo_access_handler(ngx_http_request_t *r)
 
     /* true miss (cache_turbo_lock off): mark for capture, run to the origin */
     (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->misses, 1);
+    if (clcf->vhost_binding != NULL
+        && clcf->vhost_binding->slot != NULL)
+    {
+        (void) ngx_atomic_fetch_add(&clcf->vhost_binding->slot->misses, 1);
+    }
     ngx_http_cache_turbo_head_store_warm(r, clcf, ctx);
 
     ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
@@ -3703,6 +3793,11 @@ ngx_http_cache_turbo_cold_wait(ngx_http_request_t *r,
     if (ctx->wait_polled && ctx->l2_present_unserveable) {
         ctx->waiting = 0;
         (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->misses, 1);
+        if (clcf->vhost_binding != NULL
+            && clcf->vhost_binding->slot != NULL)
+        {
+            (void) ngx_atomic_fetch_add(&clcf->vhost_binding->slot->misses, 1);
+        }
         ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                        "cache_turbo: cold-wait sees L2 filled-but-unserveable "
                        "\"%V\" -> origin", &r->uri);
@@ -3752,6 +3847,11 @@ ngx_http_cache_turbo_cold_wait(ngx_http_request_t *r,
          * the wait for any remaining readers. Bounded by lock_timeout. */
         ctx->waiting = 0;
         (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->misses, 1);
+        if (clcf->vhost_binding != NULL
+            && clcf->vhost_binding->slot != NULL)
+        {
+            (void) ngx_atomic_fetch_add(&clcf->vhost_binding->slot->misses, 1);
+        }
         ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                        "cache_turbo: cold-miss wait timeout \"%V\" -> origin",
                        &r->uri);

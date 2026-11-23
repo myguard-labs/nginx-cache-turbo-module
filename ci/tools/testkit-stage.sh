@@ -534,10 +534,20 @@ if command -v eatmydata >/dev/null 2>&1; then
     MAKE="eatmydata make"
 fi
 
+# Record the exact existing configure recipe only for an admitted capture.
+capture_configure() {
+    if [ "${CT_COVERAGE_CONFIGURE_HOOK:-}" = 1 ]; then
+        env -u OPENROUTER_API_KEY PYTHONDONTWRITEBYTECODE=1 python3 "$ROOT/ci/coverage/gate/capture.py" \
+            configure "$CT_COVERAGE_CAPTURE" -- "$@"
+    else
+        "$@"
+    fi
+}
+
 echo "==> configuring ($FLAVOR $VERSION, ref probe + cache_turbo)"
 (
     cd "$BUILDDIR"
-    ./configure --with-cc="$WITH_CC" "${CONFIGURE_ARGS[@]}"
+    capture_configure ./configure --with-cc="$WITH_CC" "${CONFIGURE_ARGS[@]}"
 ) || die "configure failed"
 
 # Scope the clang core-only nonnull-attribute exclusion: put the check back on

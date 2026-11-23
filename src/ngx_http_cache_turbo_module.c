@@ -79,6 +79,7 @@ static ngx_uint_t ngx_http_cache_turbo_restore_alloc_fails(
 /* ngx_http_cache_turbo_send_json declared non-static in
  * ngx_http_cache_turbo_module.h (shared with admin.c). */
 
+static void *ngx_http_cache_turbo_create_srv_conf(ngx_conf_t *cf);
 static void *ngx_http_cache_turbo_create_loc_conf(ngx_conf_t *cf);
 /* ngx_http_cache_turbo_zone/_backend/_cache_control/_key/_valid_conf/_tag/
  * _require_header/_stale_mult/_min_uses/_breaker_open_conf/_scan_resistant/
@@ -152,9 +153,16 @@ const ngx_http_cache_turbo_band_t  ngx_http_cache_turbo_bands[] = {
 static ngx_command_t  ngx_http_cache_turbo_commands[] = {
 
     { ngx_string("cache_turbo_zone"),
-      NGX_HTTP_MAIN_CONF|NGX_CONF_TAKE23,   /* P4-1b: optional admission=on|off */
+      NGX_HTTP_MAIN_CONF|NGX_CONF_2MORE,
       ngx_http_cache_turbo_zone,
       0,
+      0,
+      NULL },
+
+    { ngx_string("cache_turbo_vhost"),
+      NGX_HTTP_SRV_CONF|NGX_CONF_TAKE1,
+      ngx_http_cache_turbo_vhost,
+      NGX_HTTP_SRV_CONF_OFFSET,
       0,
       NULL },
 
@@ -716,7 +724,7 @@ static ngx_http_module_t  ngx_http_cache_turbo_module_ctx = {
     NULL,                                  /* create main configuration */
     NULL,                                  /* init main configuration */
 
-    NULL,                                  /* create server configuration */
+    ngx_http_cache_turbo_create_srv_conf, /* create server configuration */
     NULL,                                  /* merge server configuration */
 
     ngx_http_cache_turbo_create_loc_conf,  /* create location configuration */
@@ -5700,6 +5708,13 @@ ngx_http_cache_turbo_add_variables(ngx_conf_t *cf)
 }
 
 
+
+
+static void *
+ngx_http_cache_turbo_create_srv_conf(ngx_conf_t *cf)
+{
+    return ngx_pcalloc(cf->pool, sizeof(ngx_http_cache_turbo_srv_conf_t));
+}
 
 
 static void *

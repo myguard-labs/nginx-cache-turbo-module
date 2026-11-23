@@ -108,6 +108,183 @@ ngx_http_cache_turbo_rbtree_insert_value(ngx_rbtree_node_t *temp,
 }
 
 
+/* Registry states: fresh -> disabled or initialized; initialized -> staged
+ * extension -> published append. Only init/config enters here. The zone mutex
+ * protects the complete slot/count/drop publication, including old-worker
+ * snapshots. All allocations precede publication; failure frees only staged
+ * storage. A later zone failure may retain this zone's published reservations
+ * in a reused mapping. Old slots/counters and config-pool strings are never
+ * repurposed. No request registration, reclamation or payload accounting. */
+static ngx_flag_t
+ngx_http_cache_turbo_vhost_same(ngx_str_t *a, ngx_str_t *b)
+{
+    return a->len == b->len
+           && (a->len == 0 || ngx_memcmp(a->data, b->data, a->len) == 0);
+}
+
+
+static ngx_http_cache_turbo_vhost_slot_t *
+ngx_http_cache_turbo_vhost_find(ngx_http_cache_turbo_vhost_slot_t **slots,
+    ngx_uint_t count, ngx_str_t *identity)
+{
+    ngx_uint_t i;
+
+    for (i = 0; i < count; i++) {
+        if (ngx_http_cache_turbo_vhost_same(&slots[i]->identity, identity)) {
+            return slots[i];
+        }
+    }
+    return NULL;
+}
+
+
+/* The collector already deduplicates bindings. Keep refusal dedup explicit
+ * here too, so a distinct identity is counted only once per config attempt. */
+static ngx_flag_t
+ngx_http_cache_turbo_vhost_first(ngx_http_cache_turbo_vhost_binding_t **pending,
+    ngx_uint_t i)
+{
+    ngx_uint_t j;
+
+    for (j = 0; j < i; j++) {
+        if (ngx_http_cache_turbo_vhost_same(&pending[j]->identity,
+                                          &pending[i]->identity))
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+
+static ngx_int_t
+ngx_http_cache_turbo_vhost_validate(ngx_http_cache_turbo_zone_t *ctx)
+{
+    ngx_http_cache_turbo_vhost_binding_t **pending;
+    ngx_uint_t i;
+
+    if (ctx->vhost_capacity > NGX_MAX_SIZE_T_VALUE / sizeof(void *)
+        || ctx->vhost_capacity > 1024)
+    {
+        return NGX_ERROR;
+    }
+    if (ctx->vhost_pending == NULL) {
+        return NGX_OK;
+    }
+    pending = ctx->vhost_pending->elts;
+    for (i = 0; i < ctx->vhost_pending->nelts; i++) {
+        if (pending[i] == NULL
+            || pending[i]->identity.len > NGX_MAX_SIZE_T_VALUE
+                 - sizeof(ngx_http_cache_turbo_vhost_slot_t)
+            || pending[i]->identity.len > 255
+            || (pending[i]->identity.len && pending[i]->identity.data == NULL))
+        {
+            return NGX_ERROR;
+        }
+    }
+    return NGX_OK;
+}
+
+
+/* Caller holds the zone mutex. No fallible operation follows publication. */
+static ngx_int_t
+ngx_http_cache_turbo_vhost_register_locked(ngx_http_cache_turbo_zone_t *ctx)
+{
+    ngx_http_cache_turbo_vhost_slot_t *staged[1024], **slots, *slot;
+    ngx_http_cache_turbo_vhost_binding_t **pending;
+    ngx_uint_t i, count, old_count, nelts, drops;
+    ngx_http_cache_turbo_shctx_t *sh = ngx_http_cache_turbo_zone_sh(ctx);
+    ngx_slab_pool_t *pool = ngx_http_cache_turbo_zone_pool(ctx);
+
+    old_count = sh->vhost_count;
+    count = old_count;
+    slots = sh->vhost_slots;
+    if (slots == NULL) {
+        slots = ngx_slab_alloc_locked(pool,
+                           ctx->vhost_capacity * sizeof(*slots));
+        if (slots == NULL) {
+            return NGX_ERROR;
+        }
+    }
+    for (i = 0; i < count; i++) {
+        staged[i] = slots[i];
+    }
+    nelts = ctx->vhost_pending ? ctx->vhost_pending->nelts : 0;
+    pending = ctx->vhost_pending ? ctx->vhost_pending->elts : NULL;
+    drops = 0;
+    for (i = 0; i < nelts; i++) {
+        /* Match before the capacity check: a full registry still binds old
+         * identities, including labels removed by an earlier configuration. */
+        if (ngx_http_cache_turbo_vhost_find(staged, count,
+                                          &pending[i]->identity))
+        {
+            continue;
+        }
+        if (count == ctx->vhost_capacity) {
+            drops += ngx_http_cache_turbo_vhost_first(pending, i);
+            continue;
+        }
+        slot = ngx_slab_alloc_locked(pool,
+                                  sizeof(*slot) + pending[i]->identity.len);
+        if (slot == NULL) {
+            while (count > old_count) {
+                ngx_slab_free_locked(pool, staged[--count]);
+            }
+            if (sh->vhost_slots == NULL) {
+                ngx_slab_free_locked(pool, slots);
+            }
+            return NGX_ERROR;
+        }
+        ngx_memzero(slot, sizeof(*slot));
+        slot->identity.len = pending[i]->identity.len;
+        slot->identity.data = (u_char *) (slot + 1);
+        if (slot->identity.len) {
+            ngx_memcpy(slot->identity.data, pending[i]->identity.data,
+                       slot->identity.len);
+        }
+        staged[count++] = slot;
+    }
+
+    for (i = old_count; i < count; i++) {
+        slots[i] = staged[i];
+    }
+    sh->vhost_slots = slots;
+    sh->vhost_count = count;
+    (void) ngx_atomic_fetch_add(&sh->vhost_registry_drops, drops);
+    for (i = 0; i < nelts; i++) {
+        pending[i]->slot = ngx_http_cache_turbo_vhost_find(staged, count,
+                                                        &pending[i]->identity);
+    }
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_cache_turbo_vhost_bind(ngx_shm_zone_t *shm_zone)
+{
+    ngx_http_cache_turbo_zone_t *ctx = shm_zone->data;
+    ngx_http_cache_turbo_shctx_t *sh;
+    ngx_int_t rc;
+
+    sh = ngx_http_cache_turbo_zone_sh(ctx);
+    if (sh->vhost_capacity != ctx->vhost_capacity) {
+        ngx_log_error(NGX_LOG_EMERG, shm_zone->shm.log, 0,
+                      "cache_turbo: vhosts capacity change requires restart");
+        return NGX_ERROR;
+    }
+    if (ngx_http_cache_turbo_vhost_validate(ctx) != NGX_OK) {
+        return NGX_ERROR;
+    }
+    if (ctx->vhost_capacity == 0) {
+        return NGX_OK;  /* R1 leaves every disabled location binding NULL. */
+    }
+    ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(ctx));
+    rc = ngx_http_cache_turbo_vhost_register_locked(ctx);
+    ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(ctx));
+    return rc;
+}
+
+
 ngx_int_t
 ngx_http_cache_turbo_shm_init_zone(ngx_shm_zone_t *shm_zone, void *data)
 {
@@ -137,6 +314,9 @@ ngx_http_cache_turbo_shm_init_zone(ngx_shm_zone_t *shm_zone, void *data)
          * the worst way: the neighbouring protected_pct IS re-read per request
          * from clcf and does follow a reload, so an operator flipping both saw
          * one take effect and had no cue the other had not. */
+        if (ngx_http_cache_turbo_vhost_bind(shm_zone) != NGX_OK) {
+            return NGX_ERROR;
+        }
         st->sh->admission = ctx->admission;
         return NGX_OK;
     }
@@ -145,6 +325,9 @@ ngx_http_cache_turbo_shm_init_zone(ngx_shm_zone_t *shm_zone, void *data)
 
     if (shm_zone->shm.exists) {
         st->sh = st->shpool->data;
+        if (ngx_http_cache_turbo_vhost_bind(shm_zone) != NGX_OK) {
+            return NGX_ERROR;
+        }
         st->sh->admission = ctx->admission;    /* same as above */
         return NGX_OK;
     }
@@ -177,6 +360,10 @@ ngx_http_cache_turbo_shm_init_zone(ngx_shm_zone_t *shm_zone, void *data)
      * ngx_slab_calloc free-list reuse away from ceasing to hold. The set is
      * kept complete mechanically by ci/tools/lint-carve-init.sh, which fails
      * the build when a member is declared without an initialiser here. */
+    st->sh->vhost_slots = NULL;
+    st->sh->vhost_capacity = ctx->vhost_capacity;
+    st->sh->vhost_count = 0;
+    st->sh->vhost_registry_drops = 0;
     st->sh->hits = 0;
     st->sh->misses = 0;
     st->sh->stale_serves = 0;
@@ -306,6 +493,7 @@ ngx_http_cache_turbo_shm_init_zone(ngx_shm_zone_t *shm_zone, void *data)
      * including it would put a constant floor under the gauge that no eviction
      * or purge can ever return to baseline. */
     st->sh->used_bytes = 0;
+    st->sh->alloc_failures = 0;
 
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
     && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
@@ -322,6 +510,13 @@ ngx_http_cache_turbo_shm_init_zone(ngx_shm_zone_t *shm_zone, void *data)
     st->sh->breaker_wedge_observed = 0;
     st->sh->test_hash_crc32_mismatch = 0;
 #endif
+
+    if (ngx_http_cache_turbo_vhost_bind(shm_zone) != NGX_OK) {
+        ngx_slab_free(st->shpool, st->sh);
+        st->shpool->data = NULL;
+        st->sh = NULL;
+        return NGX_ERROR;
+    }
 
     {
         ngx_uint_t  width, w, bytes;
@@ -1430,7 +1625,8 @@ ngx_http_cache_turbo_shm_alloc_evict(ngx_http_cache_turbo_zone_t *z, size_t size
         if (*fc != NGX_HTTP_CACHE_TURBO_FAULT_DISARMED) {
             if (*fc == 0) {
                 *fc = NGX_HTTP_CACHE_TURBO_FAULT_DISARMED;
-                return NULL;
+                p = NULL;
+                goto allocation_done;
             }
             (*fc)--;
         }
@@ -1443,6 +1639,9 @@ ngx_http_cache_turbo_shm_alloc_evict(ngx_http_cache_turbo_zone_t *z, size_t size
         p = ngx_slab_alloc_locked(ngx_http_cache_turbo_zone_pool(z), size);
     }
 
+#ifdef NGX_TEST_HARNESS
+allocation_done:
+#endif
     /* P4-2-s3a: this is the SOLE allocation funnel for cached payload+metadata
      * (every node alloc and, via blob_alloc(), every body alloc goes through
      * here), so charging the used-bytes gauge here -- and discharging it in
@@ -1451,6 +1650,11 @@ ngx_http_cache_turbo_shm_alloc_evict(ngx_http_cache_turbo_zone_t *z, size_t size
      * same as every other z->sh field that is not an atomic. */
     if (p != NULL) {
         ngx_http_cache_turbo_zone_sh(z)->used_bytes += size;
+
+    } else {
+        /* One failed funnel, after every retry; a recovered slab NULL counts
+         * nothing. S24 reaches this same terminal arm without evicting. */
+        ngx_http_cache_turbo_zone_sh(z)->alloc_failures++;
     }
 
     return p;
@@ -2171,7 +2375,7 @@ ngx_http_cache_turbo_shm_stats(ngx_http_cache_turbo_zone_t *z,
 
     /* One O(1) capacity sample. pfree counts wholly free slab pages;
      * reserved includes pool metadata, fixed zone allocations and bin slack.
-     * used_bytes and n_entries change under this same mutex, so these
+     * used_bytes, n_entries and alloc_failures share this mutex, so these
      * scalars describe one allocator instant even across worker reloads.
      * Nothing shared escapes the lock; the admin renders this copy later. */
     ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
@@ -2182,6 +2386,8 @@ ngx_http_cache_turbo_shm_stats(ngx_http_cache_turbo_zone_t *z,
         - ngx_http_cache_turbo_zone_pool(z)->pfree * ngx_pagesize;
     out->used_bytes = (ngx_atomic_uint_t) ngx_http_cache_turbo_zone_sh(z)->used_bytes;
     out->entries = (ngx_atomic_uint_t) ngx_http_cache_turbo_zone_sh(z)->n_entries;
+    out->alloc_failures = (ngx_atomic_uint_t)
+        ngx_http_cache_turbo_zone_sh(z)->alloc_failures;
     ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
     out->markers    = ngx_http_cache_turbo_zone_sh(z)->markers;
 }

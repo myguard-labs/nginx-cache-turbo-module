@@ -1547,6 +1547,96 @@ ngx_http_cache_turbo_require_auto_vary_for_key_encoded_origin(ngx_conf_t *cf,
     return NGX_CONF_OK;
 }
 
+/* Collect after every final location validation, before nginx splits named
+ * and regex location queues. Never inherit a parent's effective identity. */
+static char *
+ngx_http_cache_turbo_vhost_collect(ngx_conf_t *cf,
+    ngx_http_cache_turbo_loc_conf_t *conf)
+{
+    ngx_http_cache_turbo_zone_t           *z;
+    ngx_http_cache_turbo_srv_conf_t       *scf;
+    ngx_http_core_srv_conf_t              *cscf;
+    ngx_http_cache_turbo_vhost_binding_t **pending, *binding;
+    ngx_str_t                             identity;
+    ngx_uint_t                            i;
+
+    conf->vhost_binding = NULL;
+    if (!conf->enable || conf->shm_zone == NULL) {
+        return NGX_CONF_OK;
+    }
+    z = conf->shm_zone->data;
+    if (z == NULL) {
+        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
+            "cache_turbo: unresolved vhost zone");
+    }
+    if (z->vhost_capacity == 0) {
+        return NGX_CONF_OK;
+    }
+    scf = ngx_http_conf_get_module_srv_conf(cf, ngx_http_cache_turbo_module);
+    cscf = ngx_http_conf_get_module_srv_conf(cf, ngx_http_core_module);
+    identity = scf->vhost_override.data ? scf->vhost_override : cscf->server_name;
+    if (identity.len > 255) {
+        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
+            "cache_turbo: effective vhost identity exceeds 255 bytes");
+    }
+    if (z->vhost_pending == NULL) {
+        z->vhost_pending = ngx_array_create(cf->pool, 4, sizeof(binding));
+        if (z->vhost_pending == NULL) {
+            return NGX_CONF_ERROR;
+        }
+    }
+    pending = z->vhost_pending->elts;
+    for (i = 0; i < z->vhost_pending->nelts; i++) {
+        binding = pending[i];
+        if (binding->identity.len == identity.len
+            && (identity.len == 0
+                || ngx_memcmp(binding->identity.data, identity.data,
+                              identity.len) == 0))
+        {
+            conf->vhost_binding = binding;
+            return NGX_CONF_OK;
+        }
+    }
+    binding = ngx_pcalloc(cf->pool, sizeof(*binding));
+    if (binding == NULL) {
+        return NGX_CONF_ERROR;
+    }
+    /* Derived core names and directive strings belong to cf->pool. R2 must
+     * copy these bytes into shared-owned storage before pool retirement. */
+    binding->identity = identity;
+    pending = ngx_array_push(z->vhost_pending);
+    if (pending == NULL) {
+        return NGX_CONF_ERROR;
+    }
+    *pending = binding;
+    conf->vhost_binding = binding;
+    return NGX_CONF_OK;
+}
+
+
+char *
+ngx_http_cache_turbo_vhost(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_http_cache_turbo_srv_conf_t *scf = conf;
+    ngx_str_t                      *value;
+
+    (void) cmd;
+    value = cf->args->elts;
+    if (scf->vhost_override.data != NULL) {
+        return "is duplicate";
+    }
+    if (value[1].len == 0 || value[1].len > 255
+        || ngx_strlchr(value[1].data, value[1].data + value[1].len, '$') != NULL)
+    {
+        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
+            "cache_turbo_vhost requires a static identity of 1..255 bytes "
+            "without dollar signs");
+    }
+    scf->vhost_override = value[1];
+    return NGX_CONF_OK;
+}
+
+
 char *
 ngx_http_cache_turbo_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 {
@@ -1578,7 +1668,7 @@ ngx_http_cache_turbo_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
         return NGX_CONF_ERROR;
     }
 
-    return NGX_CONF_OK;
+    return ngx_http_cache_turbo_vhost_collect(cf, conf);
 }
 
 
@@ -1593,6 +1683,51 @@ ngx_http_cache_turbo_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
  * non-static: ngx_http_cache_turbo_commands[] in module.c still
  * references them as function pointers, so they are declared in
  * ngx_http_cache_turbo_internal.h. */
+
+/* Keep the option grammar separate from zone allocation/publication. The
+ * seen flags belong only to this directive invocation. */
+static char *
+ngx_http_cache_turbo_zone_option(ngx_conf_t *cf,
+    ngx_http_cache_turbo_zone_t *ctx, ngx_str_t *value, ngx_uint_t *seen)
+{
+    ngx_int_t  capacity;
+
+    if (value->len >= 10
+        && ngx_strncmp(value->data, "admission=", 10) == 0)
+    {
+        if (seen[0]++) {
+            return "duplicate admission parameter";
+        }
+        if (value->len == 12
+            && ngx_strncmp(value->data + 10, "on", 2) == 0)
+        {
+            ctx->admission = 1;
+        } else if (value->len == 13
+                   && ngx_strncmp(value->data + 10, "off", 3) == 0)
+        {
+            ctx->admission = 0;
+        } else {
+            return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
+                "cache_turbo_zone: bad admission value \"%V\": expected "
+                "\"on\" or \"off\"", value);
+        }
+    } else if (value->len >= 7
+               && ngx_strncmp(value->data, "vhosts=", 7) == 0)
+    {
+        if (seen[1]++) {
+            return "duplicate vhosts parameter";
+        }
+        capacity = ngx_atoi(value->data + 7, value->len - 7);
+        if (capacity == NGX_ERROR || capacity > 1024) {
+            return "invalid vhosts parameter (expected 0..1024)";
+        }
+        ctx->vhost_capacity = (ngx_uint_t) capacity;
+    } else {
+        return "unknown cache_turbo_zone parameter";
+    }
+    return NGX_CONF_OK;
+}
+
 
 char *
 /* cache_turbo_zone name=NAME SIZE [admission=on|off]
@@ -1649,33 +1784,16 @@ ngx_http_cache_turbo_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         return NGX_CONF_ERROR;
     }
 
-    /* P4-1b: optional `admission=on|off`. OFF unless asked for -- see the
-     * directive comment above for why the default does not flip. Range-checked
-     * by hand for the same reason cache_turbo_scan_resistant is (a silently
-     * coerced value makes the config mean something other than what it says);
-     * anything that is not exactly "on" or "off" is a config ERROR. */
-    if (cf->args->nelts == 4) {
+    ctx->vhost_capacity = 64;
+    {
+        ngx_uint_t  i, seen[2] = { 0, 0 };
+        char       *rc;
 
-        if (ngx_strncmp(value[3].data, "admission=", 10) != 0) {
-            return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
-                "cache_turbo_zone: unknown parameter \"%V\" (expected "
-                "admission=on or admission=off)", &value[3]);
-        }
-
-        if (value[3].len == sizeof("admission=on") - 1
-            && ngx_strncmp(value[3].data + 10, "on", 2) == 0)
-        {
-            ctx->admission = 1;
-
-        } else if (value[3].len == sizeof("admission=off") - 1
-                   && ngx_strncmp(value[3].data + 10, "off", 3) == 0)
-        {
-            ctx->admission = 0;
-
-        } else {
-            return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
-                "cache_turbo_zone: bad admission value \"%V\": expected "
-                "\"on\" or \"off\"", &value[3]);
+        for (i = 3; i < cf->args->nelts; i++) {
+            rc = ngx_http_cache_turbo_zone_option(cf, ctx, &value[i], seen);
+            if (rc != NGX_CONF_OK) {
+                return rc;
+            }
         }
     }
 

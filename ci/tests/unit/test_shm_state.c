@@ -30,6 +30,7 @@
 #include <signal.h>
 #include <unistd.h>
 
+#define NGX_TEST_HARNESS 1
 #include "ngx_shim_shm.h"
 
 /* MIRROR side of the layout guard. layout_check.c asserts the REAL nginx
@@ -53,6 +54,8 @@ static ngx_test_cycle_t  g_cycle = { NULL };
 ngx_test_cycle_t  *ngx_cycle = &g_cycle;
 
 long        ngx_test_slab_budget = -1;
+ngx_uint_t  ngx_test_slab_failures_remaining = 0;
+ngx_uint_t  ngx_test_slab_attempts = 0;
 ngx_uint_t  ngx_test_slab_live   = 0;
 ngx_uint_t  ngx_test_lock_depth  = 0;
 ngx_uint_t  ngx_test_lock_count  = 0;
@@ -73,6 +76,8 @@ static int       purge_test_refill_observed_arm;
 /* --- the node/zone types under test.
  * Sliced from the shipped header so the layout cannot drift from production;
  * see extract_shm.sh, which also pins the two NODE_* constants. */
+#define NGX_HTTP_CACHE_TURBO_FAULT_DISARMED \
+    ((ngx_atomic_uint_t) (ngx_atomic_int_t) -1)
 #define NGX_HTTP_CACHE_TURBO_NODE_ENTRY    0
 #define NGX_HTTP_CACHE_TURBO_NODE_COUNTER  1
 #define NGX_HTTP_CACHE_TURBO_NODE_MARKER   2
@@ -246,6 +251,8 @@ typedef struct {
     ngx_uint_t          admission_refused;
     /* P4-2-s3a used-bytes gauge. Plain in production too -- mutex-held. */
     ngx_uint_t          used_bytes;
+    ngx_uint_t          alloc_failures;
+    ngx_atomic_t        fault_slab_countdown;
     ngx_atomic_t        breaker_wedge_observed; /* H-2/O4.4-j, TEST_FAULTS-gated
                                                  * in the real header; mirrored
                                                  * unconditionally here since
@@ -520,6 +527,9 @@ zone_reset(void)
      * ORIGIN differs, and nothing in the lease arithmetic depends on it. */
 
     ngx_test_slab_budget = -1;
+    ngx_test_slab_failures_remaining = 0;
+    ngx_test_slab_attempts = 0;
+    g_sh.fault_slab_countdown = NGX_HTTP_CACHE_TURBO_FAULT_DISARMED;
     ngx_test_lock_depth  = 0;
     ngx_test_lock_count  = 0;
     ngx_test_alerts      = 0;   /* P4-2-s3a: per-test used_bytes ALERT tally */
@@ -6516,16 +6526,266 @@ test_stats_entries_transitions(void)
 }
 
 
+/* Calls into the real extracted funnel/caller with its production lock held.
+ * The finite shim failures discriminate recovered NULLs from terminal failure;
+ * the persistent budget still fails every retry, including after frees. */
+static void *
+stats_failure_alloc(size_t size)
+{
+    void *p;
+
+    ngx_shmtx_lock(&g_pool.mutex);
+    p = ngx_http_cache_turbo_shm_alloc_evict(&g_zone, size);
+    ngx_shmtx_unlock(&g_pool.mutex);
+    return p;
+}
+
+static void
+stats_failure_free(void *p, size_t size)
+{
+    ngx_shmtx_lock(&g_pool.mutex);
+    ngx_http_cache_turbo_shm_free_locked(&g_zone, p, size);
+    ngx_shmtx_unlock(&g_pool.mutex);
+}
+
+static ngx_int_t
+stats_failure_store(int keyn)
+{
+    u_char body[] = "capacity-failure";
+    ngx_int_t rc;
+
+    ngx_shmtx_lock(&g_pool.mutex);
+    rc = ngx_http_cache_turbo_shm_store_locked(&g_zone, mkkey(keyn),
+             ngx_crc32_short(mkkey(keyn), 32), body, sizeof(body), 60, 0,
+             NULL, NULL);
+    ngx_shmtx_unlock(&g_pool.mutex);
+    return rc;
+}
+
+static void
+stats_failure_empty(void)
+{
+    CHECK(g_sh.n_entries == 0 && g_sh.used_bytes == 0
+          && ngx_test_slab_live == 0,
+          "failures: no leaked bytes or phantom entries");
+    CHECK(ngx_test_lock_balanced(), "failures: no leaked slab lock");
+    CHECK(ngx_test_alerts == 0, "failures: charge/free pairs never underflow");
+}
+
+static void
+test_stats_allocation_failures(void)
+{
+    void *p, *q;
+    ngx_http_cache_turbo_node_t *ctn;
+    ngx_http_cache_turbo_zone_t reloaded;
+    u_char *old_body;
+    ngx_uint_t retries, i, used, entries, attempts;
+    uint64_t owner;
+
+    printf("stats failures: terminal-only, retries, callers, S24 and wrap\n");
+    zone_reset();
+    CHECK(g_sh.alloc_failures == 0, "failures: fresh zone starts at zero");
+    p = stats_failure_alloc(37);
+    REQUIRE(p != NULL, "failures: direct success");
+    CHECK(ngx_test_slab_attempts == 1 && g_sh.evictions == 0
+          && g_sh.alloc_failures == 0 && g_sh.used_bytes == 37,
+          "failures: direct success has one attempt and no failure");
+    stats_failure_free(p, 37);
+    stats_failure_empty();
+
+    zone_reset();
+    ngx_test_slab_fail_after(0);
+    CHECK(stats_failure_alloc(37) == NULL, "failures: empty terminal NULL");
+    CHECK(g_sh.alloc_failures == 1 && ngx_test_slab_attempts == 1
+          && g_sh.evictions == 0,
+          "terminal allocation failure counted exactly once (empty)");
+    stats_failure_empty();
+    reloaded = g_zone;
+    CHECK(ngx_http_cache_turbo_zone_sh(&reloaded)->alloc_failures == 1,
+          "failures: reload retains terminal total");
+
+    for (retries = 1; retries <= 2; retries++) {
+        zone_reset();
+        for (i = 0; i < retries; i++) {
+            REQUIRE(stats_failure_store((int) i) == NGX_OK,
+                    "failures: seed exact retry victims");
+        }
+        REQUIRE(g_sh.n_entries == retries && ngx_test_slab_live == 2 * retries,
+                "failures: victims are real resident node/blob allocations");
+        ngx_test_slab_attempts = 0;
+        ngx_test_slab_failures_remaining = retries;
+        p = stats_failure_alloc(37);
+        REQUIRE(p != NULL, "failures: recovered allocation returns storage");
+        CHECK(g_sh.alloc_failures == 0,
+              "successful retry must not increment alloc_failures");
+        CHECK(ngx_test_slab_attempts == retries + 1
+              && ngx_test_slab_failures_remaining == 0
+              && g_sh.evictions == retries,
+              "failures: each failed attempt evicts once before recovery");
+        CHECK(g_sh.n_entries == 0 && g_sh.used_bytes == 37
+              && ngx_test_slab_live == 1,
+              "failures: recovery frees victims and charges only result");
+        stats_failure_free(p, 37);
+        stats_failure_empty();
+    }
+
+    zone_reset();
+    REQUIRE(stats_failure_store(0) == NGX_OK && stats_failure_store(1) == NGX_OK,
+            "failures: seed two exhausted-retry victims");
+    ngx_test_slab_attempts = 0;
+    ngx_test_slab_fail_after(0);
+    CHECK(stats_failure_alloc(37) == NULL, "failures: exhausted retries NULL");
+    CHECK(ngx_test_slab_attempts == 3 && g_sh.evictions == 2,
+          "failures: persistent budget survives both victim frees");
+    CHECK(g_sh.alloc_failures == 1,
+          "terminal allocation failure counted exactly once (exhausted retries)");
+    stats_failure_empty();
+
+    /* budget=0 fails the new node; budget=1 fails its body after node success. */
+    for (i = 0; i <= 1; i++) {
+        zone_reset();
+        ngx_test_slab_fail_after((long) i);
+        CHECK(stats_failure_store(0) == NGX_ERROR,
+              "failures: new node/body failure returns error");
+        CHECK(g_sh.alloc_failures == 1 && ngx_test_slab_attempts == i + 1,
+              "failures: new node/body terminal NULL counted once");
+        CHECK(find(0) == NULL, "failures: unlinked temporary node rolled back");
+        stats_failure_empty();
+    }
+
+    zone_reset();
+    REQUIRE(stats_failure_store(0) == NGX_OK, "failures: seed detached refresh");
+    ctn = find(0);
+    REQUIRE(ctn != NULL, "failures: original refresh node reachable");
+    ngx_shmtx_lock(&g_pool.mutex);
+    ngx_http_cache_turbo_lru_unlink(&g_zone, ctn);
+    ctn->seg = NGX_HTTP_CACHE_TURBO_SEG_PROTECTED;
+    ngx_http_cache_turbo_lru_link_head(&g_zone, ctn);
+    ngx_shmtx_unlock(&g_pool.mutex);
+    old_body = ctn->data;
+    used = g_sh.used_bytes;
+    ngx_test_slab_attempts = 0;
+    ngx_test_slab_fail_after(0);
+    CHECK(stats_failure_store(0) == NGX_ERROR,
+          "failures: detached refresh body allocation fails");
+    CHECK(g_sh.alloc_failures == 1 && ngx_test_slab_attempts == 1,
+          "failures: detached refresh counted once");
+    CHECK(find(0) == ctn && ctn->data == old_body
+          && memcmp(old_body, "capacity-failure", sizeof("capacity-failure")) == 0
+          && ctn->seg == NGX_HTTP_CACHE_TURBO_SEG_PROTECTED
+          && ngx_queue_head(&g_sh.lru_protected) == &ctn->lru
+          && g_sh.n_protected == 1 && g_sh.n_entries == 1
+          && g_sh.used_bytes == used && g_sh.evictions == 0
+          && ngx_test_slab_live == 2,
+          "failures: refresh retains old node/body and original protected segment");
+    CHECK(ngx_test_lock_balanced() && ngx_test_alerts == 0,
+          "failures: detached refresh balances lock and charges");
+
+    zone_reset();
+    ngx_test_slab_fail_after(0);
+    owner = 123;
+    CHECK(ngx_http_cache_turbo_shm_claim(&g_zone, mkkey(0),
+              ngx_crc32_short(mkkey(0), 32), 5, &owner)
+              == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER && owner == 0,
+          "failures: claim still fails open without an owner");
+    CHECK(g_sh.alloc_failures == 1 && ngx_test_slab_attempts == 1,
+          "failures: fail-open claim counts its failed funnel");
+    stats_failure_empty();
+    zone_reset();
+    ngx_test_slab_fail_after(0);
+    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, mkkey(0),
+              ngx_crc32_short(mkkey(0), 32), 2, 0) == NGX_OK,
+          "failures: min-uses counter still fails open");
+    CHECK(g_sh.alloc_failures == 1 && ngx_test_slab_attempts == 1,
+          "failures: fail-open counter counts its failed funnel");
+    stats_failure_empty();
+    zone_reset();
+    ngx_test_slab_fail_after(0);
+    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, mkkey(0),
+        ngx_crc32_short(mkkey(0), 32), 60);
+    CHECK(g_sh.alloc_failures == 1 && ngx_test_slab_attempts == 1,
+          "failures: fail-open memo counts its failed funnel");
+    stats_failure_empty();
+
+    zone_reset();
+    sketch_attach();
+    g_sh.admission = 1;
+    admit_seat_victim(0, 12);
+    REQUIRE(ngx_http_cache_turbo_shm_admit(&g_zone,
+                ngx_crc32_short(mkkey(1), 32)) == 0,
+            "failures: fixture must refuse cold candidate");
+    attempts = ngx_test_slab_attempts;
+    CHECK(stats_failure_store(1) == NGX_DECLINED,
+          "failures: admission policy refuses before allocator");
+    CHECK(g_sh.alloc_failures == 0 && ngx_test_slab_attempts == attempts,
+          "failures: admission refusal is not allocation failure");
+    CHECK(ngx_test_lock_balanced(), "failures: refusal releases mutex");
+
+    zone_reset();
+    REQUIRE(stats_failure_store(0) == NGX_OK, "failures: seed S24 no-eviction witness");
+    used = g_sh.used_bytes;
+    entries = g_sh.n_entries;
+    ngx_test_slab_attempts = 0;
+    g_sh.fault_slab_countdown = 0;
+    CHECK(stats_failure_alloc(37) == NULL, "failures: S24 next funnel fails");
+    CHECK(g_sh.alloc_failures == 1,
+          "injected terminal failure counted exactly once");
+    CHECK(ngx_test_slab_attempts == 0 && g_sh.evictions == 0
+          && g_sh.used_bytes == used && g_sh.n_entries == entries
+          && find(0) != NULL
+          && g_sh.fault_slab_countdown == NGX_HTTP_CACHE_TURBO_FAULT_DISARMED,
+          "failures: S24 disarms without allocator, eviction or occupancy change");
+    p = stats_failure_alloc(37);
+    REQUIRE(p != NULL, "failures: S24 self-disarmed next allocation succeeds");
+    CHECK(g_sh.alloc_failures == 1 && ngx_test_slab_attempts == 1
+          && g_sh.used_bytes == used + 37,
+          "failures: post-S24 success adds no failure");
+    stats_failure_free(p, 37);
+
+    zone_reset();
+    g_sh.fault_slab_countdown = 1;
+    p = stats_failure_alloc(37);
+    REQUIRE(p != NULL, "failures: S24 countdown first funnel succeeds");
+    CHECK(g_sh.alloc_failures == 0 && g_sh.fault_slab_countdown == 0,
+          "failures: S24 positive countdown only decrements");
+    CHECK(stats_failure_alloc(37) == NULL && g_sh.alloc_failures == 1
+          && ngx_test_slab_attempts == 1 && g_sh.used_bytes == 37,
+          "failures: S24 second funnel alone raises total");
+    q = stats_failure_alloc(37);
+    REQUIRE(q != NULL, "failures: S24 countdown third funnel succeeds");
+    CHECK(g_sh.alloc_failures == 1 && ngx_test_slab_attempts == 2
+          && g_sh.fault_slab_countdown == NGX_HTTP_CACHE_TURBO_FAULT_DISARMED,
+          "failures: S24 countdown failure never repeats");
+    stats_failure_free(p, 37);
+    stats_failure_free(q, 37);
+    stats_failure_empty();
+
+    zone_reset();
+    ngx_shmtx_lock(&g_pool.mutex);
+    g_sh.alloc_failures = (ngx_uint_t) -1;
+    ngx_shmtx_unlock(&g_pool.mutex);
+    ngx_test_slab_fail_after(0);
+    CHECK(stats_failure_alloc(37) == NULL && g_sh.alloc_failures == 0,
+          "failures: native unsigned maximum wraps to zero exactly once");
+    stats_failure_empty();
+}
+
+
 int
 main(void)
 {
     memset(&g_sh, 0, sizeof(g_sh));
     zone_reset();
 
+    if (getenv("CT_STATS_FAILURES_ONLY") != NULL) {
+        test_stats_allocation_failures();
+        goto finished;
+    }
     test_stats_entries_transitions();
     if (getenv("CT_STATS_ENTRIES_ONLY") != NULL) {
         goto finished;
     }
+    test_stats_allocation_failures();
 
     test_s8_evict_terminates_on_empty_queues();
     test_purge_all_zero_snapshot_detects_queue_skew();

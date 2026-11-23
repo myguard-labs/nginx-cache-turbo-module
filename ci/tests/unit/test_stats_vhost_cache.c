@@ -1,0 +1,345 @@
+/* Copyright (C) 2026 Thijs Eilander
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Production update blocks plus complete hot-hit/min-uses/NX-resume/handler
+ * bodies. Other phase bodies are controlled seams, not native cache proof. */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <limits.h>
+
+typedef unsigned char u_char;
+typedef unsigned long ngx_uint_t;
+typedef long ngx_int_t;
+typedef volatile unsigned long ngx_atomic_t;
+typedef struct { size_t len; u_char *data; } ngx_str_t;
+#define ngx_atomic_fetch_add(value, add) __sync_fetch_and_add(value, add)
+#define NGX_OK 0
+#define NGX_ERROR -1
+#define NGX_AGAIN -2
+#define NGX_DONE -4
+#define NGX_DECLINED -5
+#define NGX_HTTP_CACHE_TURBO_SR_NONE 0
+#define ngx_log_debug1(level, log, err, fmt, a) ((void) (a))
+#define ngx_log_debug2(level, log, err, fmt, a, b) ((void) (a), (void) (b))
+#define ngx_log_debug3(level, log, err, fmt, a, b, c) \
+    ((void) (a), (void) (b), (void) (c))
+#include "cache_types.h"
+
+typedef struct { ngx_atomic_t hits, misses, min_uses_skips; } ngx_http_cache_turbo_zone_t;
+typedef struct {
+    ngx_uint_t min_uses_passed, min_uses_skip, lock_done;
+    ngx_int_t lock_result;
+    uint64_t pending_l1_owner;
+    u_char key_hash[32];
+} ngx_http_cache_turbo_ctx_t;
+typedef struct { u_char *data; size_t len; } ngx_http_cache_turbo_node_t;
+typedef struct {
+    ngx_int_t (*count_miss)(ngx_http_cache_turbo_zone_t *, u_char *, uint32_t,
+                           ngx_uint_t, time_t);
+} test_l1_t;
+typedef struct {
+    ngx_http_cache_turbo_vhost_binding_t *vhost_binding;
+    ngx_uint_t scan_resistant_pct, min_uses, lock;
+    time_t min_uses_window;
+    test_l1_t *l1;
+} ngx_http_cache_turbo_loc_conf_t;
+typedef struct {
+    ngx_http_cache_turbo_loc_conf_t *conf;
+    ngx_str_t uri;
+} ngx_http_request_t;
+#define ngx_http_cache_turbo_zone_sh(z) (z)
+#define ngx_http_get_module_loc_conf(r, module) ((r)->conf)
+#define ngx_http_cache_turbo_zone_mutex(z) (z)
+
+static ngx_http_cache_turbo_vhost_slot_t *wrong_slot;
+static ngx_uint_t acquires, touches, unlocks, reissues, serves, warms, winners, waits;
+static ngx_int_t count_result, phase_result, phase_rc, phase_id, phase_calls, miss_accounts;
+static ngx_http_cache_turbo_ctx_t context;
+static ngx_http_cache_turbo_zone_t zone;
+static ngx_http_cache_turbo_node_t node;
+static ngx_uint_t prologue_calls;
+static ngx_int_t ngx_http_cache_turbo_access_l1_serve_fresh(ngx_http_request_t *,
+    ngx_http_cache_turbo_loc_conf_t *, ngx_http_cache_turbo_ctx_t *,
+    ngx_http_cache_turbo_zone_t *, ngx_http_cache_turbo_node_t *, time_t,
+    uint32_t, ngx_int_t *);
+
+#include "cache_blocks.h"
+
+static void ngx_http_cache_turbo_blob_acquire(u_char *body) { (void) body; acquires++; }
+static void ngx_http_cache_turbo_shm_touch_lru(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_node_t *n, time_t now, ngx_uint_t pct, uint32_t hash)
+{ (void) z; (void) n; (void) now; (void) pct; (void) hash; touches++; }
+static void ngx_shmtx_unlock(ngx_http_cache_turbo_zone_t *z) { (void) z; unlocks++; }
+static void ngx_http_cache_turbo_varidx_reissue(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *c, ngx_http_cache_turbo_ctx_t *x,
+    ngx_http_cache_turbo_zone_t *z, uint32_t h)
+{ (void) r; (void) c; (void) x; (void) z; (void) h; reissues++; }
+static ngx_int_t ngx_http_cache_turbo_serve(ngx_http_request_t *r, u_char *body,
+    size_t len, ngx_uint_t stale, ngx_http_cache_turbo_zone_t *z, u_char *ref,
+    ngx_uint_t reason)
+{ (void) r; (void) body; (void) len; (void) stale; (void) z; (void) ref;
+  (void) reason; serves++; return NGX_OK; }
+static void ngx_http_cache_turbo_cold_mark_winner(ngx_http_request_t *r,
+    ngx_http_cache_turbo_ctx_t *x, ngx_http_cache_turbo_zone_t *z, uint64_t owner)
+{ (void) r; (void) x; (void) z; (void) owner; winners++; }
+static ngx_int_t ngx_http_cache_turbo_cold_wait(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *c, ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_ctx_t *x)
+{ (void) r; (void) c; (void) z; (void) x; waits++; return NGX_AGAIN; }
+static ngx_int_t count_miss(ngx_http_cache_turbo_zone_t *z, u_char *key,
+    uint32_t hash, ngx_uint_t min, time_t window)
+{ (void) z; (void) key; (void) hash; (void) min; (void) window; return count_result; }
+static ngx_int_t ngx_http_cache_turbo_access_prologue(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *c, ngx_http_cache_turbo_ctx_t **x,
+    ngx_http_cache_turbo_zone_t **z, uint32_t *h)
+{ (void) r; (void) c; prologue_calls++; *x = &context; *z = &zone; *h = 42;
+  return phase_id == -1 ? phase_rc : NGX_OK; }
+static void ngx_http_cache_turbo_head_store_warm(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *c, ngx_http_cache_turbo_ctx_t *x)
+{ (void) r; (void) c; (void) x; warms++; }
+static ngx_int_t phase(ngx_http_request_t *r, ngx_http_cache_turbo_loc_conf_t *c,
+    ngx_http_cache_turbo_ctx_t *x, ngx_http_cache_turbo_zone_t *z, uint32_t h,
+    ngx_int_t *rc, int id)
+{
+    (void) r; (void) x; (void) h; phase_calls++;
+    if (id != phase_id) { return NGX_DECLINED; }
+    if (phase_result >= 0) { sites[phase_result](c, z); }
+    *rc = phase_rc;
+    return NGX_DONE;
+}
+static ngx_int_t ngx_http_cache_turbo_access_l1(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *c, ngx_http_cache_turbo_ctx_t *x,
+    ngx_http_cache_turbo_zone_t *z, uint32_t *h, ngx_int_t *rc)
+{
+    if (phase_id == 0 && phase_result == 6) {
+        phase_calls++;
+        return ngx_http_cache_turbo_access_l1_serve_fresh(r, c, x, z, &node, 0, *h, rc);
+    }
+    return phase(r, c, x, z, *h, rc, 0);
+}
+#define DEFINE_PHASE(name, id) \
+static ngx_int_t ngx_http_cache_turbo_##name(ngx_http_request_t *r, \
+    ngx_http_cache_turbo_loc_conf_t *c, ngx_http_cache_turbo_ctx_t *x, \
+    ngx_http_cache_turbo_zone_t *z, uint32_t h, ngx_int_t *rc) \
+{ return phase(r, c, x, z, h, rc, id); }
+DEFINE_PHASE(access_l2, 1)
+DEFINE_PHASE(access_only_if_cached, 2)
+DEFINE_PHASE(access_breaker_gate, 3)
+/* The complete min-uses body is exercised below; handler routing uses it too. */
+static ngx_int_t ngx_http_cache_turbo_access_min_uses(ngx_http_request_t *,
+    ngx_http_cache_turbo_loc_conf_t *, ngx_http_cache_turbo_ctx_t *,
+    ngx_http_cache_turbo_zone_t *, uint32_t, ngx_int_t *);
+DEFINE_PHASE(access_cold, 5)
+static void ngx_http_cache_turbo_access_l2_miss_account(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *c, ngx_http_cache_turbo_ctx_t *x,
+    ngx_http_cache_turbo_zone_t *z, uint32_t h)
+{ (void) r; (void) c; (void) x; (void) z; (void) h; miss_accounts++; }
+
+#include "cache_bodies.h"
+
+static unsigned checks;
+#define CHECK(test, name) do { checks++; if (!(test)) { \
+    fprintf(stderr, "FAIL %s (site=%d): %s\n", __func__, site, name); exit(1); \
+} } while (0)
+
+static void blocks(void)
+{
+    ngx_http_cache_turbo_vhost_slot_t slots[3], before[3];
+    ngx_http_cache_turbo_vhost_binding_t bindings[2] = {0};
+    ngx_http_cache_turbo_loc_conf_t conf = {0};
+    ngx_http_cache_turbo_zone_t z;
+    int site, mode;
+    for (site = 0; site < (int) (sizeof(sites) / sizeof(sites[0])); site++) {
+        for (mode = 0; mode < 5; mode++) {
+            memset(slots, 0, sizeof(slots)); memset(&z, 0, sizeof(z));
+            slots[0].hits = 11; slots[0].misses = 13;
+            slots[1].hits = 17; slots[1].misses = 19;
+            bindings[0].slot = &slots[0]; bindings[1].slot = &slots[1];
+            conf.vhost_binding = mode < 2 ? &bindings[mode] : &bindings[0];
+            if (mode == 2) { conf.vhost_binding = NULL; }
+            if (mode >= 3) { bindings[0].slot = NULL; } /* disabled / overflow */
+            memcpy(before, slots, sizeof(slots)); wrong_slot = &slots[2];
+            sites[site](&conf, &z);
+            CHECK(z.hits == (unsigned long) hit_sites[site]
+                  && z.misses == (unsigned long) !hit_sites[site], "legacy-zone-delta");
+            if (mode < 2) {
+                if (hit_sites[site]) { before[mode].hits++; }
+                else { before[mode].misses++; }
+            }
+            CHECK(memcmp(slots, before, sizeof(slots)) == 0,
+                  "bound-slot-exact-hit-miss-delta-and-other-slot-unchanged");
+        }
+        memset(slots, 0, sizeof(slots)); memset(&z, 0, sizeof(z));
+        bindings[0].slot = &slots[0]; conf.vhost_binding = &bindings[0];
+        slots[0].hits = slots[0].misses = ULONG_MAX;
+        z.hits = z.misses = ULONG_MAX;
+        sites[site](&conf, &z);
+        CHECK(slots[0].hits == (hit_sites[site] ? 0 : ULONG_MAX)
+              && slots[0].misses == (hit_sites[site] ? ULONG_MAX : 0), "atomic-width-wrap");
+    }
+}
+
+static void routing(void)
+{
+    ngx_http_cache_turbo_vhost_slot_t slots[2];
+    ngx_http_cache_turbo_vhost_binding_t binding = {0};
+    test_l1_t l1 = {count_miss};
+    ngx_http_cache_turbo_loc_conf_t conf = {0};
+    ngx_http_request_t r = {&conf, {0, NULL}};
+    ngx_int_t rc;
+    int site, which;
+    conf.vhost_binding = &binding; conf.l1 = &l1;
+    /* Exercise real handler early returns with the actual hot-hit body and
+     * each other terminal phase. Park/error/stale seams must not fall into
+     * the true-miss tail, including on repeated park/resume handler entry. */
+    for (site = -1; site < 6; site++) {
+        if (site == 4) { continue; } /* complete min-uses tested separately */
+        for (which = 0; which < 2; which++) {
+            memset(slots, 0, sizeof(slots)); memset(&zone, 0, sizeof(zone));
+            memset(&context, 0, sizeof(context));
+            binding.slot = &slots[which]; phase_id = site;
+            phase_result = site == 0 ? 6 : site == 1 ? 7 : site == 3 ? 8 : -1;
+            phase_rc = site == -1 || site == 5 ? NGX_AGAIN : NGX_OK;
+            prologue_calls = acquires = touches = unlocks = reissues = serves = warms = 0;
+            phase_calls = miss_accounts = 0;
+            rc = ngx_http_cache_turbo_access_handler(&r);
+            CHECK(rc == phase_rc, "terminal-return-preserved");
+            CHECK(slots[which].hits == (unsigned long) (site == 0 || site == 1)
+                  && slots[which].misses == (unsigned long) (site == 3),
+                  "terminal-phase-no-double-count");
+            CHECK(slots[1 - which].hits == 0 && slots[1 - which].misses == 0,
+                  "handler-other-vhost-unchanged");
+            CHECK(prologue_calls == 1, "one-prologue-per-entry");
+            if (site == 0) {
+                CHECK(acquires == 1 && touches == 1 && unlocks == 1
+                      && reissues == 1 && serves == 1, "hot-hit-existing-operations-preserved");
+                CHECK(phase_calls == 1 && miss_accounts == 0 && warms == 0,
+                      "hot-hit-stops-before-miss-phases");
+            }
+            if (phase_rc == NGX_AGAIN) {
+                (void) ngx_http_cache_turbo_access_handler(&r);
+                CHECK(slots[which].hits == 0 && slots[which].misses == 0,
+                      "park-reentry-is-not-terminal-miss");
+            }
+        }
+    }
+    for (site = 0; site < 2; site++) {
+        memset(slots, 0, sizeof(slots)); memset(&zone, 0, sizeof(zone));
+        memset(&context, 0, sizeof(context)); binding.slot = &slots[site];
+        phase_id = 99; warms = 0;
+        CHECK(ngx_http_cache_turbo_access_handler(&r) == NGX_DECLINED,
+              "true-miss-return-preserved");
+        CHECK(zone.misses == 1 && slots[site].misses == 1
+              && slots[1 - site].misses == 0 && warms == 1, "true-miss-counted-once");
+        conf.min_uses = 2; count_result = NGX_DECLINED;
+        memset(&zone, 0, sizeof(zone)); slots[site].misses = 0;
+        CHECK(ngx_http_cache_turbo_access_handler(&r) == NGX_DECLINED,
+              "min-uses-terminal-return");
+        CHECK(zone.misses == 1 && zone.min_uses_skips == 1
+              && slots[site].misses == 1, "min-uses-no-true-miss-double-count");
+        count_result = NGX_OK; memset(&context, 0, sizeof(context));
+        (void) ngx_http_cache_turbo_access_handler(&r);
+        CHECK(slots[site].misses == 2 && context.min_uses_passed == 1,
+              "min-uses-threshold-falls-through-once");
+        conf.min_uses = 0;
+        context.lock_result = NGX_OK; winners = waits = 0;
+        CHECK(ngx_http_cache_turbo_cold_resume_locked(&r, &conf, &zone, &context, 0)
+              == NGX_DECLINED, "NX-winner-terminal-miss");
+        context.lock_result = NGX_ERROR;
+        (void) ngx_http_cache_turbo_cold_resume_locked(&r, &conf, &zone, &context, 0);
+        CHECK(slots[site].misses == 4 && winners == 2, "NX-error-degrades-to-one-miss");
+        context.lock_result = NGX_DECLINED;
+        CHECK(ngx_http_cache_turbo_cold_resume_locked(&r, &conf, &zone, &context, 0)
+              == NGX_AGAIN && slots[site].misses == 4 && waits == 1,
+              "NX-loser-park-not-counted");
+    }
+}
+
+
+
+static void gates(void)
+{
+    ngx_http_cache_turbo_vhost_slot_t slots[2];
+    ngx_http_cache_turbo_vhost_binding_t binding = {0};
+    test_l1_t l1 = {count_miss};
+    ngx_http_cache_turbo_loc_conf_t conf = {0};
+    ngx_http_request_t r = {&conf, {0, NULL}};
+    ngx_int_t rc;
+    int site, mode;
+    conf.l1 = &l1;
+    for (site = 0; site < 4; site++) {
+        for (mode = 0; mode < 4; mode++) {
+            memset(slots, 0, sizeof(slots)); memset(&zone, 0, sizeof(zone));
+            memset(&context, 0, sizeof(context));
+            binding.slot = mode < 2 ? &slots[mode] : NULL;
+            conf.vhost_binding = mode == 2 ? NULL : &binding;
+            conf.min_uses = 1; conf.lock = 0;
+            if (site == 0) {
+                CHECK(ngx_http_cache_turbo_access_l1_serve_fresh(
+                      &r, &conf, &context, &zone, &node, 0, 0, &rc) == NGX_DONE,
+                      "complete-hot-hit-terminal");
+            } else if (site == 1) {
+                conf.min_uses = 2; count_result = NGX_DECLINED;
+                CHECK(ngx_http_cache_turbo_access_min_uses(
+                      &r, &conf, &context, &zone, 0, &rc) == NGX_DONE
+                      && rc == NGX_DECLINED && context.min_uses_skip == 1,
+                      "min-uses-terminal-miss");
+            } else if (site == 2) {
+                context.lock_result = NGX_OK;
+                CHECK(ngx_http_cache_turbo_cold_resume_locked(
+                      &r, &conf, &zone, &context, 0) == NGX_DECLINED,
+                      "NX-winner-terminal-miss");
+            } else {
+                phase_id = 99;
+                CHECK(ngx_http_cache_turbo_access_handler(&r) == NGX_DECLINED,
+                      "complete-handler-true-miss");
+            }
+            CHECK(zone.hits == (unsigned long) (site == 0)
+                  && zone.misses == (unsigned long) (site != 0), "complete-body-zone-delta");
+            if (mode < 2) {
+                CHECK(slots[mode].hits == (unsigned long) (site == 0)
+                      && slots[mode].misses == (unsigned long) (site != 0),
+                      "complete-body-bound-slot-delta");
+                CHECK(slots[1 - mode].hits == 0 && slots[1 - mode].misses == 0,
+                      "complete-body-independent-slot");
+            } else {
+                CHECK(slots[0].hits == 0 && slots[0].misses == 0
+                      && slots[1].hits == 0 && slots[1].misses == 0,
+                      "complete-body-disabled-overflow-no-update");
+            }
+        }
+    }
+    /* Real min-uses nonterminal gates and NX park/error: no speculative miss
+     * at threshold, already passed, lock-on or parked; outage degrades once. */
+    for (site = 0; site < 5; site++) {
+        memset(slots, 0, sizeof(slots)); memset(&zone, 0, sizeof(zone));
+        memset(&context, 0, sizeof(context));
+        binding.slot = &slots[0]; conf.vhost_binding = &binding;
+        conf.min_uses = site == 0 ? 1 : 2; conf.lock = site == 4;
+        context.min_uses_passed = site == 1; context.lock_done = site == 2;
+        count_result = NGX_OK;
+        CHECK(ngx_http_cache_turbo_access_min_uses(
+              &r, &conf, &context, &zone, 0, &rc) == NGX_DECLINED,
+              "min-uses-nonterminal-return");
+        CHECK(zone.misses == 0 && slots[0].misses == 0,
+              "min-uses-nonterminal-no-double-count");
+    }
+    for (site = 0; site < 2; site++) {
+        memset(&zone, 0, sizeof(zone)); slots[0].misses = 0; waits = winners = 0;
+        context.lock_result = site == 0 ? NGX_DECLINED : NGX_ERROR;
+        rc = ngx_http_cache_turbo_cold_resume_locked(&r, &conf, &zone, &context, 0);
+        CHECK(rc == (site == 0 ? NGX_AGAIN : NGX_DECLINED), "NX-resume-result");
+        CHECK(zone.misses == (unsigned long) site && slots[0].misses == (unsigned long) site
+              && winners == (unsigned long) site && waits == (unsigned long) !site,
+              "NX-park-no-count-outage-once");
+    }
+}
+
+int main(void)
+{
+    blocks(); routing(); gates();
+    printf("vhost cache accounting: %u checks passed; 20 sites, 4 complete bodies\n", checks);
+    return 0;
+}

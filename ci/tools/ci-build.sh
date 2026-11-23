@@ -315,8 +315,18 @@ if command -v eatmydata >/dev/null 2>&1; then
     MAKE="eatmydata make"
 fi
 
+# Record the exact existing configure recipe only for an admitted capture.
+capture_configure() {
+    if [ "${CT_COVERAGE_CONFIGURE_HOOK:-}" = 1 ]; then
+        env -u OPENROUTER_API_KEY PYTHONDONTWRITEBYTECODE=1 python3 "$MODULE_DIR/ci/coverage/gate/capture.py" \
+            configure "$CT_COVERAGE_CAPTURE" -- "$@"
+    else
+        "$@"
+    fi
+}
+
 cd "$ROOT/$DIR"
-./configure \
+capture_configure ./configure \
     --with-compat \
     --with-threads \
     $WITH_DEBUG \

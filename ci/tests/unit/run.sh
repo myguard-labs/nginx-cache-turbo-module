@@ -55,6 +55,12 @@ bash "$DIR/extract_cc_delta.sh"
 	-o "$DIR/test_cc_delta_narrow_time"
 "$DIR/test_cc_delta_narrow_time"
 
+# --- bounded raw-query and repeated Accept selection ---------------------
+python3 "$DIR/test_stats_negotiate.py"
+python3 "$DIR/test_stats_adapter.py"
+python3 "$DIR/test_stats_vhost_registry.py"
+python3 "$DIR/test_stats_vhost_cache.py"
+
 # --- capacity sampling: one bounded slab-locked snapshot -----------------
 if [ "${COVERAGE:-0}" = 1 ]; then
     CAPACITY_TEST_OUT="${CAPACITY_TEST_OUT:-$DIR/stats-capacity-coverage}" \

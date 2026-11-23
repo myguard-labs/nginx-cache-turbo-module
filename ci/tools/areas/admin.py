@@ -2354,6 +2354,8 @@ def test_admin_wire_contract(ng: Nginx) -> None:
         key = name.removeprefix("cache_turbo_").removesuffix("_total")
         if key == "regen_cost_ms":
             key = "cost_ms"
+        elif key == "zone_alloc_failures":
+            key = "alloc_failures"
         value = values[key]
         if key == "breaker_state":
             value = {"closed": 0, "open": 1, "half-open": 2}[value]
@@ -2583,6 +2585,7 @@ def test_admin_stats_capacity(ng: Nginx) -> None:
             assert 0 <= values["used_bytes"] <= values["zone_reserved_bytes"] \
                 <= values["zone_size_bytes"], f"invalid allocator sample: {values}"
             assert type(values["entries"]) is int and 0 <= values["entries"] <= values["used_bytes"]
+            assert type(values["alloc_failures"]) is int and values["alloc_failures"] >= 0
             return values
 
         try:
@@ -2595,19 +2598,21 @@ def test_admin_stats_capacity(ng: Nginx) -> None:
             else:
                 raise AssertionError("isolated capacity server did not start")
             assert empty["used_bytes"] == 0 and empty["zone_reserved_bytes"] > 0
-            assert empty["entries"] == 0
+            assert empty["entries"] == 0 and empty["alloc_failures"] == 0
             status, body, _ = fetch(port, "/c/first")
             assert status == 200 and len(body) == 65536
             populated = stats()
             assert populated["used_bytes"] > 0
             assert populated["entries"] == 1
+            assert populated["alloc_failures"] == empty["alloc_failures"]
             assert populated["zone_reserved_bytes"] > empty["zone_reserved_bytes"]
             # A distinct-key working set exceeds the entire zone, forcing eviction.
             for index in range(24):
                 assert fetch(port, f"/c/key-{index}")[0] == 200
-                stats()
+                assert stats()["alloc_failures"] == empty["alloc_failures"]
             evicted = stats()
             assert evicted["evictions"] > populated["evictions"]
+            assert evicted["alloc_failures"] == empty["alloc_failures"]
             # The object fits max_size but cannot fit the zone even after eviction.
             status, body, _ = fetch(port, "/c/big")
             assert status == 200 and len(body) == 2 * 1024 * 1024
@@ -2617,16 +2622,32 @@ def test_admin_stats_capacity(ng: Nginx) -> None:
             for _ in range(100):
                 exhausted = stats()
                 if (exhausted["evictions"] > evicted["evictions"]
-                        and exhausted["used_bytes"] < evicted["used_bytes"]):
+                        and exhausted["used_bytes"] < evicted["used_bytes"]
+                        and exhausted["alloc_failures"] == evicted["alloc_failures"] + 1):
                     break
                 time.sleep(0.05)
             else:
                 raise AssertionError("capacity exhaustion did not evict and release bytes")
             assert exhausted["evictions"] > evicted["evictions"]
             assert exhausted["used_bytes"] < evicted["used_bytes"]
+            assert exhausted["alloc_failures"] == evicted["alloc_failures"] + 1
             # Refill before reload; a new cycle must retain the same slab mapping.
             assert fetch(port, "/c/reload")[0] == 200
+            # A delivered MISS body can precede its L1 store; a counted cold
+            # stub is not completion. This fixture has no L2 or origin X-Cache:
+            # an exact-body HIT proves the stored L1 blob is readable.
+            deadline = time.monotonic() + 5
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise AssertionError("capacity refill did not complete L1 storage before reload")
+                status, body, headers = fetch(port, "/c/reload", timeout=remaining)
+                assert status == 200 and body == "c" * 65536, "invalid capacity refill response"
+                if headers.get("x-cache") == "HIT":
+                    break
+                time.sleep(min(0.05, max(0, deadline - time.monotonic())))
             before = stats()
+            assert before["alloc_failures"] == exhausted["alloc_failures"]
             children = pathlib.Path(f"/proc/{process.pid}/task/{process.pid}/children")
             old_workers = set(children.read_text(encoding="ascii").split())
             assert old_workers
@@ -2639,12 +2660,18 @@ def test_admin_stats_capacity(ng: Nginx) -> None:
             else:
                 raise AssertionError("capacity reload did not replace workers")
             after = stats()
-            for key in ("used_bytes", "zone_reserved_bytes", "zone_size_bytes", "entries"):
+            for key in ("used_bytes", "zone_reserved_bytes", "zone_size_bytes", "entries",
+                        "alloc_failures"):
                 assert after[key] == before[key], f"reload changed {key}"
             status, exposition, _ = fetch(port, "/stats?format=prometheus")
             assert status == 200
             for key in ("used_bytes", "zone_reserved_bytes", "zone_size_bytes", "entries"):
                 assert f'cache_turbo_{key}{{zone="capacity"}} {after[key]}\n' in exposition
+            assert (f'cache_turbo_zone_alloc_failures_total{{zone="capacity"}} '
+                    f'{after["alloc_failures"]}\n') in exposition
+            # Reading either representation, including HEAD, must not count failures.
+            assert fetch(port, "/stats", method="HEAD")[0] == 200
+            assert stats()["alloc_failures"] == after["alloc_failures"]
             print("capacity live: empty/populated/evicted/exhausted/reload passed")
         finally:
             process.send_signal(signal.SIGQUIT)

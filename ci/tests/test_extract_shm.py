@@ -1,0 +1,517 @@
+"""Inert fixtures for the maintained SHM extractor's runtime object binding."""
+
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location(
+    "extract_shm_capture", ROOT / "ci/coverage/gate/capture.py"
+)
+capture = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(capture)
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, sort_keys=True) + "\n")
+
+
+def same_mtime_write(path, data):
+    times = path.stat()
+    path.write_bytes(data)
+    os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))
+
+
+@pytest.fixture
+def extractor(tmp_path):
+    root = tmp_path / "module with spaces"
+    unit = root / "ci/tests/unit"
+    unit.mkdir(parents=True)
+    shutil.copytree(ROOT / "src", root / "src")
+    for name in ("extract_shm.sh", "test_shm_state.c"):
+        shutil.copy2(ROOT / "ci/tests/unit" / name, unit / name)
+    gate = root / "ci/coverage/gate"
+    gate.mkdir(parents=True)
+    for name in ("capture.py", "seal.py"):
+        shutil.copy2(ROOT / "ci/coverage/gate" / name, gate / name)
+    tree = tmp_path / "fresh runtime with spaces"
+    src = tree / "src"
+    src.mkdir(parents=True)
+    objs = tree / "objs"
+    obj = objs / "addon/src/ngx_http_cache_turbo_module.o"
+    obj.parent.mkdir(parents=True)
+    # These are deliberately inert bytes, never a host-built/executed object.
+    obj.write_bytes(b"fresh runtime object witness\n")
+    notes = obj.with_suffix(".gcno")
+    notes.write_bytes(b"fresh notes witness\n")
+    header = objs / "ngx_auto_config.h"
+    header.write_text("#define NGX_TEST_CONFIG 1\n")
+    bindir = tmp_path / "tools with spaces"
+    bindir.mkdir()
+    compiler = bindir / "cc"
+    compiler.write_text("#!/bin/sh\necho 'inert compiler must not run' >&2\nexit 91\n")
+    compiler.chmod(0o755)
+    pahole = bindir / "pahole"
+    pahole.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "with Path(os.environ['SHM_CALLS']).open('a') as stream:\n"
+        "    stream.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "if sys.argv[1:5] != ['-F', 'dwarf', '-C', 'ngx_http_cache_turbo_node_t']:\n"
+        "    raise SystemExit(92)\n"
+        "obj = Path(sys.argv[5])\n"
+        "if not obj.is_file():\n"
+        "    raise SystemExit(93)\n"
+        "if os.environ.get('SHM_REPLACE'):\n"
+        "    target = Path(os.environ['SHM_REPLACE'])\n"
+        "    target.write_bytes(b'replaced during pahole\\n')\n"
+        "if os.environ.get('SHM_SIZE', '200') != 'empty':\n"
+        "    print('struct { /* size: ' + os.environ.get('SHM_SIZE', '200') + ', cachelines: 4 */ };')\n"
+        "if os.environ.get('SHM_PAHOLE_ERROR'):\n"
+        "    print('pahole witness error', file=sys.stderr)\n"
+        "    raise SystemExit(37)\n"
+    )
+    pahole.chmod(0o755)
+    run = tmp_path / "capture with spaces"
+    (run / "records").mkdir(parents=True)
+    (run / "logs").mkdir()
+    source = root / "src/ngx_http_cache_turbo_module.c"
+    module_header = root / "src/ngx_http_cache_turbo_module.h"
+    entry = {
+        "id": "module",
+        "source": str(source),
+        "directory": str(tree),
+        "arguments": [
+            str(compiler),
+            "--coverage",
+            "-g",
+            "-c",
+            str(source),
+            "-o",
+            str(obj),
+        ],
+        "output": str(obj),
+        "notes": str(notes),
+        "counters": str(obj.with_suffix(".gcda")),
+        "kind": "object",
+        "report_sources": [str(source)],
+        "selected_steps": ["runtime-tests"],
+    }
+    configure_source = tree / "configure"
+    configure_source.write_text("inert configure input\n")
+    configure = {
+        "directory": str(tree),
+        "arguments": [str(configure_source), "--with-debug"],
+        "inputs": {str(configure_source): capture._hash(configure_source)},
+        "generated": [str(header)],
+    }
+    plan = {
+        "source_root": str(root),
+        "profiles": [
+            {
+                "id": "runtime",
+                "configure": configure,
+                "compiles": [entry],
+            }
+        ],
+        "tools": {
+            "compiler": {"path": str(compiler), "sha256": capture._hash(compiler)}
+        },
+    }
+    result = {"argv": entry["arguments"], "directory": str(tree), "returncode": 0}
+    for stream in ("stdout", "stderr"):
+        log = run / "logs" / stream
+        log.write_bytes(b"")
+        result[stream] = str(log)
+        result[stream + "_sha256"] = capture._hash(log)
+    record = {
+        "entry": entry,
+        "phase": "runtime",
+        "result": result,
+        "dependencies": [
+            {str(p): capture._hash(p) for p in (source, module_header, header)},
+            [],
+            [],
+        ],
+        "output": capture._hash(obj),
+        "notes": capture._hash(notes),
+    }
+    receipt = (
+        run / "records" / ("compile-" + capture._key(["runtime", entry]) + ".json")
+    )
+    write_json(receipt, record)
+    state = run / "state.json"
+    write_json(state, {"plan": plan, "plan_hash": capture._key(plan)})
+    config_result = dict(result, argv=configure["arguments"])
+    probe_result = dict(config_result, returncode=1)
+    for stream in ("stdout", "stderr"):
+        log = run / "logs" / ("probe-" + stream)
+        log.write_bytes(b"")
+        probe_result[stream] = str(log)
+        probe_result[stream + "_sha256"] = capture._hash(log)
+    probe_receipt = run / "records/configure-probe.json"
+    write_json(probe_receipt, {"result": probe_result, "source": None, "outputs": []})
+    config_record = {
+        "entry": configure,
+        "result": config_result,
+        "generated": {str(header): capture._hash(header)},
+        "probes": [str(probe_receipt)],
+    }
+    config_receipt = (
+        run
+        / "records"
+        / ("configure-" + capture._key(["runtime", configure]) + ".json")
+    )
+    write_json(config_receipt, config_record)
+    # A usable old-build object is always present, including rejection cases.
+    decoy = root / ".build/nginx-old/objs/addon/src/ngx_http_cache_turbo_module.o"
+    decoy.parent.mkdir(parents=True)
+    decoy.write_bytes(b"old build decoy\n")
+    calls = tmp_path / "pahole-calls.jsonl"
+    env = {
+        "PATH": str(bindir) + os.pathsep + "/usr/bin:/bin",
+        "LC_ALL": "C",
+        "CT_COVERAGE_CAPTURE": str(run),
+        "NGINX_SRC": str(src),
+        "NGINX_OBJS": str(objs),
+        "SHM_CALLS": str(calls),
+    }
+    return {
+        "root": root,
+        "unit": unit,
+        "obj": obj,
+        "notes": notes,
+        "header": header,
+        "source": source,
+        "module_header": module_header,
+        "tree": tree,
+        "compiler": compiler,
+        "pahole": pahole,
+        "decoy": decoy,
+        "record": record,
+        "receipt": receipt,
+        "plan": plan,
+        "state": state,
+        "config_source": configure_source,
+        "config_record": config_record,
+        "config_receipt": config_receipt,
+        "probe_receipt": probe_receipt,
+        "env": env,
+        "calls": calls,
+    }
+
+
+def run_extractor(fixture):
+    done = subprocess.run(
+        ["/bin/bash", str(fixture["unit"] / "extract_shm.sh")],
+        cwd=fixture["unit"],
+        env=fixture["env"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    fixture["done"] = done
+    return done
+
+
+def calls(fixture):
+    if not fixture["calls"].exists():
+        return []
+    return [json.loads(line) for line in fixture["calls"].read_text().splitlines()]
+
+
+@pytest.mark.parametrize("size", [129, 200, 256])
+def test_fresh_runtime_object_with_spaces(extractor, size):
+    extractor["env"]["SHM_SIZE"] = str(size)
+    done = run_extractor(extractor)
+    assert done.returncode == 0, done.stderr
+    assert calls(extractor) == [
+        ["-F", "dwarf", "-C", "ngx_http_cache_turbo_node_t", str(extractor["obj"])]
+    ]
+    generated = (extractor["unit"] / "generated_shm.inc").read_text()
+    assert "ngx_http_cache_turbo_shm_lookup(" in generated
+    assert str(extractor["source"].parent / "ngx_http_cache_turbo_shm.c") in generated
+
+
+@pytest.mark.parametrize("size", [0, 128, 257, "empty"])
+def test_size_bounds_and_missing_measurement(extractor, size):
+    extractor["env"]["SHM_SIZE"] = str(size)
+    done = run_extractor(extractor)
+    assert done.returncode == 1
+    expected = "could not measure" if size == "empty" else "256B slab class"
+    assert expected in done.stderr
+    assert len(calls(extractor)) == 1
+    assert not (extractor["unit"] / "generated_shm.inc").exists()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "missing-object",
+        "empty-object",
+        "unreadable-object",
+        "directory-object",
+        "symlink-object",
+        "stale-object",
+        "stale-notes",
+        "stale-source",
+        "stale-header",
+        "stale-module-header",
+        "missing-receipt",
+        "missing-state",
+        "bad-plan-hash",
+        "wrong-phase",
+        "wrong-entry",
+        "wrong-output-hash",
+        "wrong-notes-hash",
+        "wrong-argv",
+        "wrong-cwd",
+        "compiler-error",
+        "compiler-changed",
+        "log-changed",
+        "source-omitted",
+        "header-omitted",
+        "module-header-omitted",
+        "malformed-dependency-shape",
+        "missing-nginx-src",
+        "missing-nginx-objs",
+        "old-nginx-src",
+        "old-nginx-objs",
+        "alias-nginx-objs",
+        "symlink-nginx-objs",
+        "undeclared-object",
+        "duplicate-object",
+        "wrong-source",
+        "wrong-kind",
+        "wrong-directory",
+        "wrong-compiler",
+        "wrong-source-root",
+        "unlisted-config",
+        "malformed-receipt",
+        "duplicate-json-key",
+        "missing-config-receipt",
+        "wrong-config-entry",
+        "config-result-error",
+        "config-argv",
+        "config-cwd",
+        "stale-config-input",
+        "stale-config-header-receipt",
+        "empty-config-probes",
+        "missing-config-probe",
+        "stale-config-probe-log",
+        "configure-active",
+        "configure-invalid",
+    ],
+)
+def test_fresh_object_rejections_cannot_use_old_build(extractor, change):
+    f = extractor
+    record, plan = f["record"], f["plan"]
+    runtime = plan["profiles"][0]
+    entry = runtime["compiles"][0]
+    if change == "missing-object":
+        f["obj"].unlink()
+    elif change == "empty-object":
+        f["obj"].write_bytes(b"")
+    elif change == "unreadable-object":
+        f["obj"].chmod(0)
+    elif change == "directory-object":
+        f["obj"].unlink()
+        f["obj"].mkdir()
+    elif change == "symlink-object":
+        f["obj"].unlink()
+        f["obj"].symlink_to(f["decoy"])
+    elif change in (
+        "stale-object",
+        "stale-notes",
+        "stale-source",
+        "stale-header",
+        "stale-module-header",
+    ):
+        name = change.removeprefix("stale-").replace("-", "_")
+        path = f["obj" if name == "object" else name]
+        same_mtime_write(path, path.read_bytes() + b"\n/* stale */\n")
+    elif change == "missing-receipt":
+        f["receipt"].unlink()
+    elif change == "missing-state":
+        f["state"].unlink()
+    elif change == "bad-plan-hash":
+        write_json(f["state"], {"plan": plan, "plan_hash": "0" * 64})
+    elif change == "wrong-phase":
+        record["phase"] = "unit"
+    elif change == "wrong-entry":
+        record["entry"] = dict(entry, id="forged")
+    elif change in ("wrong-output-hash", "wrong-notes-hash"):
+        record["output" if change == "wrong-output-hash" else "notes"] = "0" * 64
+    elif change == "wrong-argv":
+        record["result"]["argv"] = [str(f["compiler"]), "--version"]
+    elif change == "wrong-cwd":
+        record["result"]["directory"] = str(f["root"])
+    elif change == "compiler-error":
+        record["result"]["returncode"] = 37
+    elif change == "compiler-changed":
+        same_mtime_write(f["compiler"], b"changed compiler\n")
+    elif change == "log-changed":
+        Path(record["result"]["stderr"]).write_bytes(b"compiler error\n")
+    elif change in ("source-omitted", "header-omitted", "module-header-omitted"):
+        del record["dependencies"][0][
+            str(f[change.removesuffix("-omitted").replace("-", "_")])
+        ]
+    elif change == "malformed-dependency-shape":
+        record["dependencies"] = record["dependencies"][:2]
+    elif change.startswith("missing-nginx-"):
+        del f["env"][change.removeprefix("missing-").upper().replace("-", "_")]
+    elif change in ("old-nginx-src", "old-nginx-objs"):
+        f["env"][change.removeprefix("old-").upper().replace("-", "_")] = str(
+            f["root"] / ".build/nginx-old" / change.rsplit("-", 1)[1]
+        )
+    elif change == "alias-nginx-objs":
+        f["env"]["NGINX_OBJS"] += "/../objs"
+    elif change == "symlink-nginx-objs":
+        alias = f["tree"] / "alias"
+        alias.symlink_to(f["tree"] / "objs", target_is_directory=True)
+        f["env"]["NGINX_OBJS"] = str(alias)
+    elif change == "undeclared-object":
+        runtime["compiles"] = []
+    elif change == "duplicate-object":
+        runtime["compiles"].append(dict(entry))
+    elif change in ("wrong-source", "wrong-kind", "wrong-directory", "wrong-compiler"):
+        if change == "wrong-compiler":
+            entry["arguments"][0] = "/bin/false"
+        else:
+            field = change.removeprefix("wrong-")
+            entry[field] = {
+                "source": str(f["module_header"]),
+                "kind": "binary",
+                "directory": str(f["root"]),
+            }[field]
+    elif change == "wrong-source-root":
+        plan["source_root"] = str(f["tree"])
+    elif change == "unlisted-config":
+        runtime["configure"]["generated"] = []
+    elif change == "malformed-receipt":
+        f["receipt"].write_text('{"entry":')
+    elif change == "duplicate-json-key":
+        f["receipt"].write_text('{"phase":"runtime",' + json.dumps(record)[1:])
+    elif change == "missing-config-receipt":
+        f["config_receipt"].unlink()
+    elif change == "wrong-config-entry":
+        f["config_record"]["entry"] = dict(
+            runtime["configure"], directory=str(f["root"])
+        )
+    elif change == "config-result-error":
+        f["config_record"]["result"]["returncode"] = 37
+    elif change == "config-argv":
+        f["config_record"]["result"]["argv"] = ["wrong"]
+    elif change == "config-cwd":
+        f["config_record"]["result"]["directory"] = str(f["root"])
+    elif change == "stale-config-input":
+        same_mtime_write(f["config_source"], b"stale configure input\n")
+    elif change == "stale-config-header-receipt":
+        f["config_record"]["generated"][str(f["header"])] = "0" * 64
+    elif change == "empty-config-probes":
+        f["config_record"]["probes"] = []
+    elif change == "missing-config-probe":
+        f["probe_receipt"].unlink()
+    elif change == "stale-config-probe-log":
+        Path(json.loads(f["probe_receipt"].read_text())["result"]["stderr"]).write_text(
+            "stale probe log"
+        )
+    elif change in ("configure-active", "configure-invalid"):
+        write_json(f["state"].parent / (change + ".json"), {"phase": "runtime"})
+    else:
+        raise AssertionError(change)
+    if change != "missing-config-receipt":
+        write_json(f["config_receipt"], f["config_record"])
+    if change not in ("missing-receipt", "malformed-receipt", "duplicate-json-key"):
+        # Plan changes move the authoritative receipt pathname. Leave the
+        # original receipt as a decoy to prove it cannot satisfy the new key.
+        if change in (
+            "wrong-source",
+            "wrong-kind",
+            "wrong-directory",
+            "wrong-compiler",
+        ):
+            f["receipt"] = f["receipt"].with_name(
+                "compile-" + capture._key(["runtime", entry]) + ".json"
+            )
+        write_json(f["receipt"], record)
+    if change not in ("missing-state", "bad-plan-hash"):
+        write_json(f["state"], {"plan": plan, "plan_hash": capture._key(plan)})
+    run = f["state"].parent
+    before = {str(p): p.read_bytes() for p in run.rglob("*") if p.is_file()}
+    done = run_extractor(f)
+    assert {str(p): p.read_bytes() for p in run.rglob("*") if p.is_file()} == before
+    assert done.returncode == 1, f"fresh object rejection {change}: {done.stderr}"
+    assert "fresh SHM object unavailable:" in done.stderr
+    assert calls(f) == [], f"invalid fresh object reached pahole: {change}"
+    assert not (f["unit"] / "generated_shm.inc").exists()
+
+
+@pytest.mark.parametrize("target", ["obj", "notes", "header", "source"])
+def test_replaced_during_pahole_rejected(extractor, target):
+    extractor["env"]["SHM_REPLACE"] = str(extractor[target])
+    done = run_extractor(extractor)
+    assert done.returncode == 1
+    assert "fresh SHM object unavailable:" in done.stderr
+    assert len(calls(extractor)) == 1
+    assert not (extractor["unit"] / "generated_shm.inc").exists()
+
+
+def test_pahole_error_with_valid_size_still_fails(extractor):
+    extractor["env"]["SHM_PAHOLE_ERROR"] = "1"
+    done = run_extractor(extractor)
+    assert done.returncode == 1
+    assert "pahole witness error" in done.stderr
+    assert "pahole failed to measure" in done.stderr
+    assert len(calls(extractor)) == 1
+
+
+def test_missing_pahole_fails(extractor):
+    extractor["pahole"].unlink()
+    tool_dir = extractor["compiler"].parent
+    for name in ("dirname", "realpath", "grep", "head", "sed", "tr", "awk"):
+        (tool_dir / name).symlink_to(shutil.which(name))
+    extractor["env"]["PATH"] = str(tool_dir)
+    done = run_extractor(extractor)
+    assert done.returncode == 1
+    assert "pahole not found" in done.stderr
+    assert calls(extractor) == []
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_ordinary_extractor_compatibility(extractor, explicit):
+    del extractor["env"]["CT_COVERAGE_CAPTURE"]
+    if not explicit:
+        del extractor["env"]["NGINX_SRC"]
+        del extractor["env"]["NGINX_OBJS"]
+    done = run_extractor(extractor)
+    assert done.returncode == 0, done.stderr
+    obj = extractor["obj"] if explicit else extractor["decoy"]
+    assert Path(calls(extractor)[0][-1]).resolve() == obj
+
+
+def test_explicit_ordinary_missing_object_cannot_use_decoy(extractor):
+    del extractor["env"]["CT_COVERAGE_CAPTURE"]
+    extractor["obj"].unlink()
+    done = run_extractor(extractor)
+    assert done.returncode == 1
+    assert "could not measure" in done.stderr
+    assert calls(extractor) == []
+
+
+def test_auxiliary_step_reads_receipt_without_mutating_markers(extractor):
+    run = extractor["state"].parent
+    active = run / "step-active.json"
+    write_json(active, {"id": "snapshot-controls"})
+    before = active.read_bytes()
+    done = run_extractor(extractor)
+    assert done.returncode == 0, done.stderr
+    assert active.read_bytes() == before
+    assert not list(run.glob("*-invalid.json"))

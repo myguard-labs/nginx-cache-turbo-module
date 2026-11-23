@@ -14,14 +14,41 @@ main(int argc, char **argv)
     ngx_str_t zone, text;
     size_t budget, length, short_length, i;
     u_char *buffer, escaped[64];
+    char (*slot_labels)[256];
     ngx_atomic_uint_t value;
     ngx_flag_t prometheus;
     const u_char controls[] = {0, 1, 9, 10, 13, 31, '"', '\\', 'x'};
+    u_char worst[255];
+    ngx_uint_t count, j;
     const char expected[] = "\\u0000\\u0001\\u0009\\n\\u000d\\u001f\\\"\\\\x";
 
-    assert(argc == 3);
+    assert(argc == 4);
+    count = (ngx_uint_t) strtoul(argv[3], NULL, 10);
+    assert(count <= 1024);
+    snapshot.vhost_count = count;
+    snapshot.vhost_registry_drops = strcmp(argv[1], "max") == 0 && count ? (ngx_atomic_uint_t) -1 : count;
+    snapshot.vhosts = calloc(count, sizeof(*snapshot.vhosts));
+    assert(count == 0 || snapshot.vhosts != NULL);
     zone.data = (u_char *) argv[2];
     zone.len = strlen(argv[2]);
+    slot_labels = calloc(count, sizeof(*slot_labels));
+    assert(count == 0 || slot_labels != NULL);
+    for (i = 0; i < count; i++) {
+        snapshot.vhosts[i].identity = zone;
+        if (count > 1 && strcmp(argv[2], "main") == 0) {
+            int n = snprintf(slot_labels[i], sizeof(slot_labels[i]), "main-%04zu", i);
+            assert(n > 0 && (size_t) n < sizeof(slot_labels[i]));
+            snapshot.vhosts[i].identity = (ngx_str_t) {(size_t) n, (u_char *) slot_labels[i]};
+        }
+        if (strcmp(argv[2], "__controls255") == 0 || strcmp(argv[2], "__escape255") == 0) {
+            memset(worst, strcmp(argv[2], "__controls255") == 0 ? 1 : '"', sizeof(worst));
+            snapshot.vhosts[i].identity = (ngx_str_t) {sizeof(worst), worst};
+        }
+        for (j = 0; j < CT_STATS_VHOST_COUNTERS; j++) {
+            snapshot.vhosts[i].values[j] = strcmp(argv[1], "zero") == 0 ? 0
+                : strcmp(argv[1], "max") == 0 ? (ngx_atomic_uint_t) -1 : i * 100 + j + 1;
+        }
+    }
     /* Independent fixture assignment uses the real extracted struct members,
      * not descriptor offsets, so an incorrect offset cannot verify itself. */
     seed_stats(&snapshot.stats, strcmp(argv[1], "max") == 0);
@@ -59,6 +86,7 @@ main(int argc, char **argv)
         assert(ngx_http_cache_turbo_stats_render(&snapshot, zone, prometheus, 0,
                    buffer, budget, &length) == NGX_OK);
         assert(length <= budget);
+        fprintf(stderr, "STATS_BUDGET %u %zu %zu\n", (unsigned) prometheus, budget, length);
         for (i = budget; i < budget + 16; i++) {
             assert(buffer[i] == 0xa5);
         }
@@ -75,5 +103,29 @@ main(int argc, char **argv)
                    NULL, 0, &short_length) == NGX_ERROR);
         free(buffer);
     }
+    free(slot_labels);
+    free(snapshot.vhosts);
+    snapshot.vhosts = NULL; snapshot.vhost_count = 1;
+    assert(ngx_http_cache_turbo_stats_render(&snapshot, zone, 0, 1,
+               NULL, SIZE_MAX, &budget) == NGX_ERROR);
+    snapshot.vhost_count = 1025;
+    assert(ngx_http_cache_turbo_stats_render(&snapshot, zone, 0, 1,
+               NULL, SIZE_MAX, &budget) == NGX_ERROR);
+    snapshot.vhost_count = 1;
+    { ngx_http_cache_turbo_stats_vhost_t bad = {0};
+      snapshot.vhosts = &bad;
+      bad.identity.len = 256;
+      assert(ngx_http_cache_turbo_stats_render(&snapshot, zone, 0, 1,
+                 NULL, SIZE_MAX, &budget) == NGX_ERROR);
+      bad.identity.len = 1;
+      assert(ngx_http_cache_turbo_stats_render(&snapshot, zone, 0, 1,
+                 NULL, SIZE_MAX, &budget) == NGX_ERROR);
+    }
+    writer = (ngx_http_cache_turbo_stats_writer_t) {escaped, 1, 0, 0};
+    ngx_http_cache_turbo_stats_write(&writer, "x", 1);
+    assert(writer.error == NGX_ERROR && writer.len == 1);
+    writer = (ngx_http_cache_turbo_stats_writer_t) {escaped, 0, sizeof(escaped), 0};
+    ngx_http_cache_turbo_stats_write(&writer, NULL, 1);
+    assert(writer.error == NGX_ERROR && writer.len == 0);
     return 0;
 }

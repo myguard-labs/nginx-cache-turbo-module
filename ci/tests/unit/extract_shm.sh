@@ -175,6 +175,16 @@ extract_define() {
     ' "$file" | tr -d '[:space:]'
 }
 
+# S24: compare the complete multiline sentinel with the actual header.
+# A zeroed mirror would accidentally arm every first allocation.
+fault_hdr=$(extract_define NGX_HTTP_CACHE_TURBO_FAULT_DISARMED "$HDR")
+fault_test=$(extract_define NGX_HTTP_CACHE_TURBO_FAULT_DISARMED \
+    "$UNIT_DIR/test_shm_state.c")
+if [ -z "$fault_hdr" ] || [ "$fault_hdr" != "$fault_test" ]; then
+    echo "fault slab DISARMED sentinel drifted between module.h and test" >&2
+    exit 1
+fi
+
 check_probe_layout() {
     hdr_expr=$(extract_define \
         'NGX_HTTP_CACHE_TURBO_BREAKER_PROBE_WORD_BITS' "$HDR")
@@ -221,6 +231,99 @@ check_probe_layout
 # shrinks below 128B, the check fails loudly. Adding fields that change the size
 # within the 256B class is permitted; leaving this check as-is (it will now cover
 # a wider range) is the right behaviour.
+# Capture already records the runtime compiler's exact output and dependencies.
+# Reuse that receipt read-only: a selected pathname alone cannot detect an old
+# object copied into the fresh tree, or a dependency changed with its mtime kept.
+check_node_object() {
+    env -u OPENROUTER_API_KEY PYTHONDONTWRITEBYTECODE=1 python3 - \
+        "$UNIT_DIR/../../.." "$1" <<'PYTHON'
+import importlib.util
+import os
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1]).resolve()
+spec = importlib.util.spec_from_file_location(
+    "shm_capture", root / "ci/coverage/gate/capture.py"
+)
+capture = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(capture)
+try:
+    directory, state = capture._state(os.environ["CT_COVERAGE_CAPTURE"])
+    plan = state["plan"]
+    obj = capture._path(sys.argv[2])
+    src = capture._path(os.environ["NGINX_SRC"])
+    objs = capture._path(os.environ["NGINX_OBJS"])
+    runtime, = (p for p in plan["profiles"] if p["id"] == "runtime")
+    configure = runtime["configure"]
+    tree = capture._path(configure["directory"])
+    header = objs / "ngx_auto_config.h"
+    if (
+        plan["source_root"] != str(root)
+        or src != tree / "src"
+        or objs != tree / "objs"
+        or obj != objs / "addon/src/ngx_http_cache_turbo_module.o"
+        or str(header) not in configure["generated"]
+    ):
+        raise ValueError("selected SHM object differs from fresh runtime inventory")
+    # Reading the runtime object is also needed during auxiliary extraction.
+    # Keep _configured's successful-configure predicates without its candidate
+    # action marker writes or auxiliary-control prohibition.
+    if any((directory / name).exists() for name in ("configure-active.json", "configure-invalid.json")):
+        raise ValueError("SHM object configure boundary is active or invalid")
+    configured = capture._json(
+        directory / "records" / ("configure-" + capture._key(["runtime", configure]) + ".json")
+    )
+    if (
+        configured["entry"] != configure
+        or configured["result"]["argv"] != configure["arguments"]
+        or configured["result"]["directory"] != configure["directory"]
+    ):
+        raise ValueError("SHM object configure receipt mismatch")
+    capture._successful(configured["result"])
+    capture._configure_inputs(configure)
+    if configured["generated"] != {name: capture._hash(name) for name in configure["generated"]}:
+        raise ValueError("SHM object configured outputs changed")
+    if not configured["probes"]:
+        raise ValueError("SHM object configure lacks recorded compiler probes")
+    for receipt in configured["probes"]:
+        probe = capture._json(receipt)
+        capture._successful(dict(probe["result"], returncode=0))
+    entry, = (e for e in runtime["compiles"] if e["output"] == str(obj))
+    if (
+        entry["source"] != str(root / "src/ngx_http_cache_turbo_module.c")
+        or entry["kind"] != "object"
+        or entry["directory"] != str(tree)
+        or entry["arguments"][0] != plan["tools"]["compiler"]["path"]
+    ):
+        raise ValueError("SHM object compile declaration differs from runtime")
+    key = capture._key(["runtime", entry])
+    record = capture._json(directory / "records" / ("compile-" + key + ".json"))
+    if (
+        record["entry"] != entry
+        or record["phase"] != "runtime"
+        or record["result"]["argv"] != entry["arguments"]
+        or record["result"]["directory"] != entry["directory"]
+        or record["output"] != capture._hash(obj)
+        or not obj.stat().st_size
+        or record["notes"] != capture._hash(entry["notes"])
+    ):
+        raise ValueError("fresh SHM object compile receipt mismatch")
+    capture._successful(record["result"])
+    tool = plan["tools"]["compiler"]
+    if capture._tool_hash(tool["path"]) != tool["sha256"]:
+        raise ValueError("SHM object compiler identity changed")
+    dependencies, _includes, _predefines = record["dependencies"]
+    required = {entry["source"], str(header), str(root / "src/ngx_http_cache_turbo_module.h")}
+    if not required <= dependencies.keys():
+        raise ValueError("SHM object source/configuration dependencies omitted")
+    if dependencies != {name: capture._hash(name) for name in dependencies}:
+        raise ValueError("fresh SHM object dependency changed")
+except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
+    raise SystemExit("fresh SHM object unavailable: " + str(exc)) from exc
+PYTHON
+}
+
 check_node_size() {
     # pahole (dwarves package) is a required CI dependency -- see the
     # "Install build dependencies" step in .github/workflows/build-test.yml.
@@ -233,14 +336,21 @@ check_node_size() {
         return 1
     fi
 
-    # Find the struct size from pahole output in one of the compiled objects.
-    # The struct is only in one TU at most, so try a few.
-    # REPO-relative, not cwd-relative: this script runs under `make -C
-    # ci/tests/unit`, whose cwd is ci/tests/unit, not the repo root where
-    # ci-build.sh writes .build/. A ./.build/... glob from that cwd matches
-    # nothing and the loop falls straight through to the "not found" error.
-    for obj in "$UNIT_DIR"/../../../.build/nginx-*/objs/addon/src/ngx_http_cache_turbo_module.o; do
-        if [ ! -f "$obj" ]; then
+    local obj size layout
+    local -a objects
+    if [ -n "${CT_COVERAGE_CAPTURE:-}" ] || [ -n "${NGINX_OBJS:-}" ]; then
+        # An explicit tree is authoritative; an old .build object cannot rescue
+        # a missing or invalid object in it. Capture also verifies its receipt.
+        objects=("${NGINX_OBJS:-}/addon/src/ngx_http_cache_turbo_module.o")
+    else
+        # Preserve ordinary callers that rely on the repo-relative build search.
+        objects=("$UNIT_DIR"/../../../.build/nginx-*/objs/addon/src/ngx_http_cache_turbo_module.o)
+    fi
+    for obj in "${objects[@]}"; do
+        if [ -n "${CT_COVERAGE_CAPTURE:-}" ]; then
+            check_node_object "$obj" || return 1
+        fi
+        if [ ! -f "$obj" ] || [ ! -r "$obj" ] || [ ! -s "$obj" ]; then
             continue
         fi
         # -F dwarf: this object has no .BTF section (only clang/pahole's BTF
@@ -248,9 +358,15 @@ check_node_size() {
         # with no size line and the loop silently tries the next object.
         # DWARF is always present from a normal -g compile, so pin the
         # source format explicitly rather than relying on pahole's fallback.
-        size=$(pahole -F dwarf -C ngx_http_cache_turbo_node_t "$obj" 2>/dev/null \
-               | grep "/\* size:" | head -1 \
-               | sed -E 's/.*size:[[:space:]]*([0-9]+).*/\1/')
+        if ! layout=$(pahole -F dwarf -C ngx_http_cache_turbo_node_t "$obj"); then
+            echo "✗ pahole failed to measure ngx_http_cache_turbo_node_t in $obj" >&2
+            return 1
+        fi
+        if [ -n "${CT_COVERAGE_CAPTURE:-}" ]; then
+            check_node_object "$obj" || return 1
+        fi
+        size=$(printf '%s\n' "$layout" | sed -nE \
+            's;^.*/\* size:[[:space:]]*([0-9]+)[,[:space:]].*;\1;p' | head -1)
         if [ -n "$size" ]; then
             # Ensure the node fits in the 256B slab class (>128, <=256).
             # A node that grows past 256B moves to the 512B class and is a
