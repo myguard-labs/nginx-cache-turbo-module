@@ -42,6 +42,18 @@ ci/tools/areas/breaker.py	build	@area breaker
 ci/tools/areas/core.py	build	@area core
 ci/tools/areas/faults.py	build	@area faults
 ci/tools/areas/http.py	build	@area http
+ci/tools/areas/hostile_l2.py	build	@area hostile_l2
+ci/tools/areas/hostile_l2.py|ci/tests/test_hostile_l2.py	none	python3 -m pytest -q ci/tests/test_hostile_l2.py
+ci/tools/areas/hostile_l2_tls.py	build	@area hostile_l2_tls
+ci/tools/areas/hostile_l2_tls.py|ci/tests/test_hostile_l2_tls.py	none	python3 -m pytest -q ci/tests/test_hostile_l2_tls.py
+ci/tools/areas/hostile_http.py	build	@area hostile_http
+ci/tools/areas/hostile_http.py|ci/tests/test_hostile_http.py	none	python3 -m pytest -q ci/tests/test_hostile_http.py
+ci/tools/areas/hostile_http2.py	build	@area hostile_http2
+ci/tools/areas/hostile_http2.py|ci/tests/test_hostile_http2.py	none	python3 -m pytest -q ci/tests/test_hostile_http2.py
+ci/tools/areas/hostile_bounds.py	build	@area hostile_bounds
+ci/tools/areas/hostile_bounds.py|ci/tests/test_hostile_bounds.py	none	python3 -m pytest -q ci/tests/test_hostile_bounds.py
+ci/tools/areas/hostile_origin.py	build	@area hostile_origin
+ci/tools/areas/hostile_origin.py|ci/tests/test_hostile_origin.py	none	python3 -m pytest -q ci/tests/test_hostile_origin.py
 ci/tools/areas/l2.py	build	@area l2
 ci/tools/areas/policy.py	build	@area policy
 ci/tools/areas/tune.py	build	@area tune
@@ -100,7 +112,8 @@ ci/tests/unit/test_vary_encoding_collapse.c	none	ut vary_encoding_collapse -
 ci/tests/unit/test_vary_marker_fastpath.c	none	ut vary_marker_fastpath -
 ci/tools/ci-gate-verdict.py|ci/tests/test_ci_gate_verdict.py|.github/workflows/ci.yml	none	python3 ci/tests/test_ci_gate_verdict.py
 ci/tests/test_fault_gate.py|ci/tools/fault_only_tests.py|ci/tools/lint-fault-gate.py	none	python3 ci/tests/test_fault_gate.py
-
+ci/tools/check-hardening.sh|ci/tests/test_check_hardening.py	none	python3 ci/tests/test_check_hardening.py
+ci/tools/ci_guard_lifecycle.py|ci/tools/ci_child_observer.py|ci/tools/ci_hang_capture.py|ci/tools/ci-hang-guard.sh|ci/tests/test_guard_lifecycle.py|ci/tests/test_child_termination.py|ci/tests/test_hang_guard_capture.py|ci/tests/test_workflow_outcome.py	none	python3 -m unittest ci.tests.test_guard_lifecycle ci.tests.test_child_termination ci.tests.test_hang_guard_capture ci.tests.test_workflow_outcome
 src/ngx_http_cache_turbo_stats_schema.h|ci/tests/unit/test_stats_schema.c|ci/tests/unit/test_stats_schema.py	none	python3 ci/tests/unit/test_stats_schema.py
 ci/tools/areas/admin.py|ci/tests/test_admin_stats_config.py	none	python3 ci/tests/test_admin_stats_config.py
 ci/tests/unit/test_stats_capacity.c|ci/tests/unit/test_stats_capacity.py	none	python3 ci/tests/unit/test_stats_capacity.py

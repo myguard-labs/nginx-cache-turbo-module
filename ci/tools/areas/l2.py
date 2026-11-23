@@ -47,7 +47,7 @@ from test_runtime_base import (
     _redis_conns_received,
 )
 
-from areas.core import _fault_alloc_config, _FaultAlloc
+from areas.core import _fault_alloc_config, _FaultAlloc, _no_origin_delay
 
 
 def test_redis_param_reject_keeps_own_diagnostic(ng: Nginx) -> None:
@@ -2003,9 +2003,12 @@ def test_l2_tag_purge_large(ng: Nginx, origin: Origin,
          f"(SCARD={redis.cli('SCARD', tag_key('news'))})")
 
     n = 350                                        # ~25 KiB of members
-    for i in range(n):
-        s, _, _ = fetch(ng.port, f"/l2t/big-{i}")  # miss -> store + tag
-        assert s == 200, f"prime /l2t/big-{i} status {s}"
+    # Serial prime loop: no single-flight/lock/burst/TTL oracle, so run it
+    # against a zero-delay origin (suite baseline restored after the loop).
+    with _no_origin_delay(origin):
+        for i in range(n):
+            s, _, _ = fetch(ng.port, f"/l2t/big-{i}")  # miss -> store + tag
+            assert s == 200, f"prime /l2t/big-{i} status {s}"
     assert wait_for(lambda: redis.cli("SCARD", tag_key("news")) == str(n),
                     timeout=10.0), \
         f"expected {n} members in 'news', got {redis.cli('SCARD', tag_key('news'))}"
@@ -3465,7 +3468,7 @@ def test_cross_node_won_stale_body(ng: Nginx, origin: Origin,
     (2) the background refresh still lands and a later read sees the NEW
     generation, i.e. the entry is still evictable/replaceable afterward --
     a leaked reference from this arm would pin the OLD generation forever."""
-    uri = "/lock/won"
+    uri = "/lock2/won"
     redis.cli("DEL", l2_key(uri), lock_key(uri))
 
     # nginx strips the /lock/ prefix before proxying, so the origin logs
@@ -3488,7 +3491,12 @@ def test_cross_node_won_stale_body(ng: Nginx, origin: Origin,
     assert wait_for(lambda: origin.hits_for(slug) >= 1, timeout=2.0), \
         "prime phase never registered its own origin contact"
 
-    time.sleep(2.5)                     # stale (fresh=2s), still < 8s window
+    # /lock2/ is cache_turbo_valid 2s. The prime's L1 store second s precedes
+    # the L2 EXISTS observed above (L1 store before L2 SET), so fresh_until =
+    # s+2 <= floor(t_obs)+2, and after sleeping 2.05s from t_obs ngx_time() >=
+    # s+2: not fresh, i.e. STALE (an event-loop wakeup refreshes ngx_time; the
+    # fixture sets no timer_resolution). Still << the 16s stale window.
+    time.sleep(2.05)
     drain_origin(origin)                # absorb any stray async bg before counting
     base = origin.hits_for(slug)
 
@@ -3532,6 +3540,14 @@ def test_cross_node_won_stale_body(ng: Nginx, origin: Origin,
         f"[base={base} now={origin.hits_for(slug)} global={origin.hits} " \
         f"x_cache={h1.get('x-cache')!r}]"
 
+    # HIT-window argument (CT-FLAKE-XNODE-HIT-WINDOW): freshness is
+    # `ngx_time() < fresh_until`, fresh_until = (store second) + valid, on a
+    # one-second clock. The refreshed generation stored at wall time t has
+    # fresh_until = floor(t)+2 > t+1, so it reports x-cache HIT for >= 1s
+    # whatever fraction of the second it landed in. At valid 1s that window was
+    # floor(t)+1-t in (0,1], and when t sat at the end of a second it fell
+    # below the 0.1s poll, leaving only STALE-with-new-body reads. The HIT
+    # assertion is kept as is; STALE is NOT accepted.
     def _got_refreshed() -> bool:
         _, b, h = fetch(ng.port, uri)
         return b != body0 and h.get("x-cache") == "HIT"
@@ -3569,16 +3585,16 @@ def test_lock_self_heal(ng: Nginx, origin: Origin, redis: RedisServer) -> None:
     assert wait_for(lambda: redis.cli("EXISTS", l2_key(uri)) == "1"), \
         "prime never wrote L2"
 
-    time.sleep(2.4)                                # now stale (fresh=2s)
+    time.sleep(1.4)                                # now stale (fresh=1s)
 
-    # A peer node 'holds' the regen lock (set now that the key is stale, PX 2500
-    # > lock_ttl 2000), then crashes — the lock is freed only by PX expiry.
-    redis.cli("SET", lock_key(uri), "peer-node", "PX", "2500")
+    # A peer node 'holds' the regen lock (set now that the key is stale, PX 2000
+    # > lock_ttl 1000), then crashes — the lock is freed only by PX expiry.
+    redis.cli("SET", lock_key(uri), "peer-node", "PX", "2000")
     drain_origin(origin)           # absorb any stray async bg before counting
     base = origin.hits
 
     # Phase 1 — lock held by the peer: refresh attempts lose the NX, so reads
-    # serve stale and origin is NOT hit. Short, well inside the 2.5s PX.
+    # serve stale and origin is NOT hit. Short, well inside the 2s PX.
     for _ in range(6):
         s, _, _ = fetch(ng.port, uri)
         assert s == 200, f"stale read status {s}"
@@ -3587,7 +3603,7 @@ def test_lock_self_heal(ng: Nginx, origin: Origin, redis: RedisServer) -> None:
         f"origin was hit while the lock was held by a peer ({origin.hits - base})"
 
     # Phase 2 — let the peer's lock PX-expire (and with it, past this node's own
-    # 2s local lock), then read: a node self-heals by acquiring the freed NX and
+    # 1s local lock), then read: a node self-heals by acquiring the freed NX and
     # regenerating exactly once. Still inside the 8s stale window.
     assert wait_for(lambda: redis.cli("EXISTS", lock_key(uri)) == "0",
                     timeout=4.0), "foreign lock never PX-expired"
@@ -3624,7 +3640,7 @@ def test_lock_redis_outage_fallback(ng: Nginx, origin: Origin,
     Here the lock channel never even completes: Redis is stopped between the
     prime and the stale read, so the NX attempt itself gets ECONNREFUSED
     (immediate, deterministic — no timeout hang, since this is a plain TCP
-    connect failure, not a slow-loris). Uses /lock/ (cache_turbo_lock off
+    connect failure, not a slow-loris). Uses /lock1/ (cache_turbo_lock off
     isolates the stale-path NX under test, same as test_multinode_lock).
 
     Readers are BARRIER-SYNCHRONISED and concurrent, which is what makes the
@@ -3652,14 +3668,14 @@ def test_lock_redis_outage_fallback(ng: Nginx, origin: Origin,
     2. The refresh dice is driven by ngx_time(), which has ONE-SECOND
        granularity (swr.c: `elapsed = now - fresh_until`, threshold =
        elapsed/window * beta). At elapsed == 0 the threshold is 0 and the dice
-       CANNOT fire, whatever beta is. sleep(2.4) puts the first read ~0.4s past
+       CANNOT fire, whatever beta is. sleep(1.4) (fresh=1s) puts the first read ~0.4s past
        fresh_until, i.e. still elapsed == 0 for up to ~0.6s more; the barrier
        burst then rides the wait_for below rather than assuming an instant regen.
        Do not "optimise" the wait_for into a fixed short sleep -- a burst that
        lands entirely inside elapsed == 0 legitimately produces zero regens until
        the clock ticks."""
     slug = f"redis-outage-{time.time_ns()}"
-    uri = f"/lock/{slug}"
+    uri = f"/lock1/{slug}"
     redis.cli("DEL", l2_key(uri), lock_key(uri))
 
     s, _body_a, h = fetch(ng.port, uri)             # prime -> origin -> L1 + L2
@@ -3667,7 +3683,7 @@ def test_lock_redis_outage_fallback(ng: Nginx, origin: Origin,
     assert wait_for(lambda: redis.cli("EXISTS", l2_key(uri)) == "1"), \
         "prime never wrote L2"
 
-    time.sleep(2.4)                                # now stale (fresh=2s)
+    time.sleep(1.4)                                # now stale (fresh=1s)
 
     # Simulate the outage: Redis goes away mid-flight, AFTER the prime succeeded
     # and BEFORE any refresh's lock NX is attempted. Every subsequent lock
@@ -4627,8 +4643,8 @@ def _redis_lock_abort_site(redis: RedisServer, valid_s: int = 1,
     The dice is what would make this flaky. should_refresh() compares
     elapsed/window * beta with a random number, and elapsed counts whole seconds
     past fresh_until, so it is 0 at first and then can never win. Beta 10000 over
-    the 7s window beats the dice outright from elapsed 1, which waiting 2s after
-    priming guarantees for every key; /lock/'s beta 5000 over 6s would lose about
+    the 7s window beats the dice outright from elapsed 1, which the stale wait
+    below guarantees for every key; /lock/'s beta 5000 over 6s would lose about
     one roll in six there. A stale_mult of 8 leaves the 6s the keys need.
     A caller that needs longer passes a larger valid_s (stale_mult is capped at
     8) with beta scaled by the same factor, so elapsed 1 still beats the dice
@@ -4639,7 +4655,24 @@ def _redis_lock_abort_site(redis: RedisServer, valid_s: int = 1,
         return b"*6\r\n$3\r\nSET\r\n$%d\r\n%s\r\n" % (len(raw), raw)
 
     def go_stale_and_lose_lock(rig: AbortRig) -> None:
-        time.sleep(valid_s + 1.0)
+        # Wait to a clock-second deadline, not a fixed span. The store
+        # (shm_store_locked) sets fresh_until = ngx_time() + valid_s, and
+        # ngx_http_cache_turbo_should_refresh
+        # (src/ngx_http_cache_turbo_swr.c:99) rolls elapsed = ngx_time() -
+        # fresh_until in whole seconds. Every key's L1 store runs before its
+        # L2 SET (body_filter_store_tail), and _prime
+        # saw each L2 key before calling us, so each store's ngx_time() is at
+        # most floor(t_ref). Once time.time() reaches floor(t_ref) + valid_s + 1,
+        # every later request wakes nginx from epoll_wait, so ngx_time() is at
+        # least that second and elapsed >= 1 for every key, whatever second
+        # the store fell in and however slow the host is. A slow host only
+        # adds to elapsed. The loop re-reads the wall clock, the one both
+        # sides use, so no margin carries the proof; the 0.02s keeps the
+        # deadline off the exact second edge.
+        t_ref = time.time()
+        deadline = math.floor(t_ref) + valid_s + 1 + 0.02
+        while (left := deadline - time.time()) > 0:
+            time.sleep(left)
         for uri in rig.uris:
             redis.cli("SET", lock_key(uri), "peer-node", "PX", "60000")
 
@@ -4743,8 +4776,8 @@ def _cold_wait_abort_site(origin: Origin) -> AbortSite:
     serves from L1. Nothing is primed: the park needs a miss.
 
     One leader and one aborting waiter per key, keys one at a time, so a crash
-    belongs to the key that caused it. The leader's 0.6s origin delay gives the
-    waiter about six polls, so "before" lands before its first wake and "after"
+    belongs to the key that caused it. The leader's 0.35s origin delay gives the
+    waiter about three polls, so "before" lands before its first wake and "after"
     lands in a re-park, both well ahead of the fill.
     """
     return AbortSite(
@@ -4758,7 +4791,7 @@ def _cold_wait_abort_site(origin: Origin) -> AbortSite:
         arrange=lambda rig: None,
         prime=False,
         origin_proxy=True,
-        proxy_delay=0.6,
+        proxy_delay=0.35,
         server_extra="location = /_ab_status { cache_turbo_admin abort; }",
         origin_hits=1,
     )
@@ -5469,7 +5502,7 @@ def test_l2_shutdown_redis_lock_early_teardown(
     # worker exits before the timer, and no timeout line is logged. (A GET or
     # lock op never ends by its own timeout once the request is freed.)
     run_shutdown_test(
-        ng, origin, _redis_lock_abort_site(redis, valid_s=4, beta=40000,
+        ng, origin, _redis_lock_abort_site(redis, valid_s=2, beta=20000,
                                            timeout=own_timeout_ms()),
         "early_teardown")
 

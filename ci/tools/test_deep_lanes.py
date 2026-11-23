@@ -4,8 +4,10 @@
 """Check Deep's retained inventory and execute its lane verdict controls.
 
 Inventory hashes cover original commands, step environments, actions and inputs.
-Only lane wiring (paths, resolved matrix values and the explicit fuzz partition)
-normalizes away. --baseline proves the manifest against a pre-regroup workflow.
+Only lane wiring (paths, resolved matrix values and the registry-derived fuzz
+partition) and comments in the fuzz step normalize away. The manifest is checked
+against the current --workflow; after an intentional workflow edit, regenerate it
+from that same workflow with --write-inventory.
 The local runner models GitHub outcome guards; it does not run runtime checks.
 """
 
@@ -46,20 +48,19 @@ PARSER = argparse.ArgumentParser(description=__doc__)
 PARSER.add_argument(
     "--workflow", type=Path, default=ROOT / ".github/workflows/ci-deep.yml"
 )
-PARSER.add_argument("--baseline", type=Path)
 PARSER.add_argument("--write-inventory", type=Path)
 ARGS, REST = PARSER.parse_known_args()
-WORKFLOW = yaml.safe_load(ARGS.workflow.read_text())
+WORKFLOW = yaml.safe_load(ARGS.workflow.read_text(encoding="utf-8"))
 MANIFEST = ROOT / "ci/tools/deep-check-inventory.json"
 
 
-def protected(step, group, original_env=None):
+def protected(step, group):
     """Canonicalize only the documented lane-wiring substitutions."""
     data = {
         key: step[key] for key in ("run", "uses", "with", "env", "shell") if key in step
     }
     data = json.loads(json.dumps(data))
-    env = {**(original_env or {}), **data.get("env", {})}
+    env = dict(data.get("env", {}))
     for key in ("TEST_BASE_PORT", "BUILD_ROOT", "FUZZ_JOBS"):
         env.pop(key, None)
     if env:
@@ -85,6 +86,17 @@ def protected(step, group, original_env=None):
         run = run.replace('build=".build/', 'build="${BUILD_ROOT}/')
         if step["name"].endswith("Fuzz targets concurrently"):
             run = re.sub(r"bash run-concurrent.sh[^\n]*", "bash run-concurrent.sh", run)
+            # The registry-derived partition (specs/guard/mapfile lines) is lane
+            # wiring, like the explicit list it replaced, and comments carry no
+            # behaviour; test_fuzz_partition_reaches_the_runner executes the
+            # guard and checks the arguments the runner receives instead.
+            run = re.sub(
+                r'^[ \t]*(#[^\n]*|specs=[^\n]*|\[ -n "\$specs" \][^\n]*'
+                r"|mapfile -t specs[^\n]*)\n",
+                "",
+                run,
+                flags=re.MULTILINE,
+            )
         data["run"] = run
     for key, value in data.get("env", {}).items():
         if isinstance(value, str):
@@ -96,39 +108,22 @@ def protected(step, group, original_env=None):
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
-def inventory(document, original=False):
+def inventory(document):
     records = {}
     for lane, groups in LANES.items():
         for group in groups:
-            if original:
-                source = (
-                    "build-flavors"
-                    if group.startswith("compat-")
-                    else "fuzz"
-                    if group.startswith("fuzz-")
-                    else group
+            steps = [
+                s
+                for s in document["jobs"][lane]["steps"]
+                if s["name"].startswith(group + " / ")
+                and not s["name"].endswith(
+                    ("Isolate build outputs", "Reset previous check environment")
                 )
-                job = document["jobs"][source]
-                steps = [
-                    s
-                    for s in job["steps"]
-                    if s["name"] not in ("Checkout module", "Notify Discord on failure")
-                ]
-                env = job.get("env", {})
-            else:
-                steps = [
-                    s
-                    for s in document["jobs"][lane]["steps"]
-                    if s["name"].startswith(group + " / ")
-                    and not s["name"].endswith(
-                        ("Isolate build outputs", "Reset previous check environment")
-                    )
-                ]
-                env = None
+            ]
             records[group] = [
                 {
                     "name": s["name"].split(" / ", 1)[-1],
-                    "sha256": protected(s, group, env),
+                    "sha256": protected(s, group),
                 }
                 for s in steps
             ]
@@ -169,7 +164,7 @@ def verdict(job, outcomes):
         output = Path(tmp) / "output"
         summary = Path(tmp) / "summary"
         script = Path(tmp) / "verdict.py"
-        script.write_text(step["run"])
+        script.write_text(step["run"], encoding="utf-8")
         python3 = shutil.which("python3")
         if not python3:
             raise RuntimeError("python3 is required for the verdict control")
@@ -194,10 +189,67 @@ def verdict(job, outcomes):
             capture_output=True,
             check=False,
         )
-        return result.returncode, output.read_text(), summary.read_text(), result.stdout
+        return (
+            result.returncode,
+            output.read_text(encoding="utf-8"),
+            summary.read_text(encoding="utf-8"),
+            result.stdout,
+        )
+
+
+def failed_checks(output):
+    """Return the verdict's failed= value; a missing key is a contract break."""
+    if not output.startswith("failed="):
+        raise AssertionError("verdict output lacks failed= prefix: " + repr(output))
+    return output.removeprefix("failed=").strip()
+
+
+def notify_step(job):
+    """Find the Discord notification step by name, not by position."""
+    return next(s for s in job["steps"] if s["name"].startswith("Notify Discord"))
 
 
 class DeepLanes(unittest.TestCase):
+    def test_workflow_loaded(self):
+        # Probe selected by test_reads_are_utf8 under a non-UTF-8 locale.
+        self.assertIn("jobs", WORKFLOW)
+
+    def test_reads_are_utf8(self):
+        # Without explicit encodings the C locale decodes the workflow as ASCII.
+        with tempfile.TemporaryDirectory() as tmp:
+            workflow = Path(tmp) / "wf.yml"
+            workflow.write_text("jobs:\n  x: sch\u00f6n\n", encoding="utf-8")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-X",
+                    "utf8=0",
+                    str(Path(__file__).resolve()),
+                    "--workflow",
+                    str(workflow),
+                    "DeepLanes.test_workflow_loaded",
+                ],
+                env={
+                    **os.environ,
+                    "LC_ALL": "C",
+                    "PYTHONCOERCECLOCALE": "0",
+                    "PYTHONUTF8": "0",
+                },
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_verdict_prefix_and_notify_lookup_controls(self):
+        self.assertEqual(failed_checks("failed=a (failure)\n"), "a (failure)")
+        with self.assertRaises(AssertionError):
+            failed_checks("fail=a (failure)\n")
+        job = {"steps": [{"name": "Notify Discord on lane failure"}, {"name": "x"}]}
+        self.assertEqual(notify_step(job)["name"], "Notify Discord on lane failure")
+        with self.assertRaises(StopIteration):
+            notify_step({"steps": [{"name": "x"}]})
+
     def test_workflow_sync_stamps(self):
         # Use the shipped predicate (ci/tools/sync-stamp.sh:151-157), so the
         # focused pre-review controls catch generated metadata drift too.
@@ -211,12 +263,8 @@ class DeepLanes(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_original_inventory(self):
-        expected = json.loads(MANIFEST.read_text())
+        expected = json.loads(MANIFEST.read_text(encoding="utf-8"))
         self.assertEqual(inventory(WORKFLOW), expected)
-        if ARGS.baseline:
-            self.assertEqual(
-                inventory(yaml.safe_load(ARGS.baseline.read_text()), True), expected
-            )
 
     def test_soak_uses_full_allocation_sweep(self):
         step = next(
@@ -235,11 +283,12 @@ class DeepLanes(unittest.TestCase):
                 "#!/usr/bin/python3\n"
                 "import json, os, sys\n"
                 "with open(os.environ['RECORD'], 'w') as output:\n"
-                "    json.dump([os.environ.get('CT_ALLOC_SWEEP'), sys.argv[1:]], output)\n"
+                "    json.dump([os.environ.get('CT_ALLOC_SWEEP'), sys.argv[1:]], output)\n",
+                encoding="utf-8",
             )
             stub.chmod(0o755)
             fuser = root / "fuser"
-            fuser.write_text("#!/bin/sh\nexit 0\n")
+            fuser.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             fuser.chmod(0o755)
             env = {
                 **os.environ,
@@ -259,7 +308,7 @@ class DeepLanes(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            sweep, arguments = json.loads(record.read_text())
+            sweep, arguments = json.loads(record.read_text(encoding="utf-8"))
             self.assertEqual(sweep, "full")
             self.assertEqual(arguments[0], "ci/tools/test_runtime.py")
             self.assertIn("--fault-injection", arguments)
@@ -274,28 +323,127 @@ class DeepLanes(unittest.TestCase):
             WORKFLOW["concurrency"],
             {"group": "ci-deep-${{ github.ref }}", "cancel-in-progress": False},
         )
-        for lane, targets in {
-            "D-fuzz-a": [
-                "fuzz_resp_parser:corpus:fuzz.dict",
-                "fuzz_norm_args:corpus_norm_args:",
-                "fuzz_mc_parser:corpus_mc:fuzz_mc.dict",
-            ],
-            "D-fuzz-b": ["fuzz_auto_classify:corpus_auto:", "fuzz_blob:corpus_blob:"],
-        }.items():
+        # Always the checked-in registry: drop any inherited override.
+        env = {k: v for k, v in os.environ.items() if k != "FUZZ_TARGETS_TSV"}
+
+        def specs(part):
+            return subprocess.run(
+                ["bash", str(ROOT / "ci/fuzz/targets.sh"), "specs", part],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=env,
+            ).stdout.split()
+
+        registry = specs("all")
+        half = (len(registry) + 1) // 2
+        for lane, part in {"D-fuzz-a": "a", "D-fuzz-b": "b"}.items():
             job = WORKFLOW["jobs"][lane]
-            self.assertEqual(
-                job["timeout-minutes"],
-                "${{ inputs.fuzz_seconds > 3600 && 420 || 180 }}",
-            )
             step = next(
                 s
                 for s in job["steps"]
                 if s["name"].endswith("Fuzz targets concurrently")
             )
+            # The lane derives its targets from the registry: no hard-coded list.
+            self.assertIn("targets.sh specs " + part, step["run"])
+            self.assertNotIn("fuzz_resp_parser", step["run"])
             self.assertEqual(
-                step["run"].split("bash run-concurrent.sh ")[1].strip().split(), targets
+                {"a": registry[:half], "b": registry[half:]}[part], specs(part)
             )
             self.assertEqual(step["env"]["FUZZ_JOBS"], "3")
+            self.assert_fuzz_timeout(
+                job, len(specs(part)), int(step["env"]["FUZZ_JOBS"])
+            )
+
+    def assert_fuzz_timeout(self, job, targets, jobs):
+        """Each lane fits ceil(targets/jobs) sequential waves of the full per-target
+        budget plus the non-fuzz steps, at the smallest and the largest input."""
+        match = re.fullmatch(
+            r"\$\{\{ inputs\.fuzz_seconds > (\d+) && (\d+) \|\| (\d+) \}\}",
+            job["timeout-minutes"],
+        )
+        self.assertIsNotNone(match, job["timeout-minutes"])
+        threshold, long_limit, short_limit = map(int, match.groups())
+        waves = -(-targets // jobs)
+        overhead = 120  # setup, corpus merge and (lane a) coverage, minutes
+        # fuzz_seconds is capped at 14400 by the "Select fuzz duration" step.
+        for seconds in (3600, 3601, 14400):
+            limit = long_limit if seconds > threshold else short_limit
+            self.assertGreaterEqual(
+                limit,
+                waves * seconds / 60 + overhead,
+                f"{waves} wave(s) of {seconds}s do not fit {limit}m",
+            )
+        # An unset input (schedule) resolves to the short limit and 3600s.
+        self.assertGreaterEqual(short_limit, waves * 60 + overhead)
+
+    def test_fuzz_partition_reaches_the_runner(self):
+        """Run each lane's real step with a stub run-concurrent.sh and compare the
+        arguments it receives with the registry partition."""
+        env = {k: v for k, v in os.environ.items() if k != "FUZZ_TARGETS_TSV"}
+        fuzz = ROOT / "ci/fuzz"
+        for lane, part in {"D-fuzz-a": "a", "D-fuzz-b": "b"}.items():
+            step = next(
+                s
+                for s in WORKFLOW["jobs"][lane]["steps"]
+                if s["name"].endswith("Fuzz targets concurrently")
+            )
+            expected = subprocess.run(
+                ["bash", str(fuzz / "targets.sh"), "specs", part],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=env,
+            ).stdout.split()
+            with self.subTest(lane=lane), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                (work / "ci/fuzz").mkdir(parents=True)
+                for entry in fuzz.iterdir():
+                    if entry.name != "run-concurrent.sh":
+                        (work / "ci/fuzz" / entry.name).symlink_to(entry)
+                record = work / "args"
+                (work / "ci/fuzz/run-concurrent.sh").write_text(
+                    '#!/bin/sh\nprintf "%s\\n" "$@" > "$RECORD"\n', encoding="utf-8"
+                )
+                result = subprocess.run(
+                    ["bash", "-e", "-c", step["run"]],
+                    cwd=work,
+                    env={**env, "RECORD": str(record)},
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(record.read_text(encoding="utf-8").split(), expected)
+                # Negative control: a registry the step cannot list stops the lane
+                # before the runner is reached.
+                record.unlink()
+                result = subprocess.run(
+                    ["bash", "-e", "-c", step["run"]],
+                    cwd=work,
+                    env={
+                        **env,
+                        "RECORD": str(record),
+                        "FUZZ_TARGETS_TSV": str(work / "missing.tsv"),
+                    },
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(record.exists(), "runner ran with no target list")
+
+    def test_fuzz_manifest_digests_match(self):
+        manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        digest = {
+            g: next(
+                r["sha256"]
+                for r in manifest[g]
+                if r["name"] == "Fuzz targets concurrently"
+            )
+            for g in ("fuzz-a", "fuzz-b")
+        }
+        self.assertEqual(digest["fuzz-a"], digest["fuzz-b"])
 
     def test_actions_and_private_outputs(self):
         for lane, job in WORKFLOW["jobs"].items():
@@ -424,9 +572,11 @@ class DeepLanes(unittest.TestCase):
                         )
                         archive = build / "nginx-1.31.3.tar.gz"
                         self.assertTrue(archive.is_symlink())
-                        archive.write_text("verified source fixture")
+                        archive.write_text("verified source fixture", encoding="utf-8")
                         self.assertEqual(
-                            (workspace / ".build/nginx-1.31.3.tar.gz").read_text(),
+                            (workspace / ".build/nginx-1.31.3.tar.gz").read_text(
+                                encoding="utf-8"
+                            ),
                             "verified source fixture",
                         )
                 if step["name"].endswith("Reset previous check environment"):
@@ -441,7 +591,9 @@ class DeepLanes(unittest.TestCase):
                         self.assertEqual(
                             dict(
                                 line.split("=", 1)
-                                for line in output.read_text().splitlines()
+                                for line in output.read_text(
+                                    encoding="utf-8"
+                                ).splitlines()
                             ),
                             dict.fromkeys(
                                 (
@@ -458,7 +610,7 @@ class DeepLanes(unittest.TestCase):
 
     def test_one_notification_names_checks_and_escapes_payload(self):
         for lane, job in WORKFLOW["jobs"].items():
-            step = job["steps"][-1]
+            step = notify_step(job)
             with tempfile.TemporaryDirectory() as tmp:
                 bindir = Path(tmp)
                 curl = bindir / "curl"
@@ -466,7 +618,8 @@ class DeepLanes(unittest.TestCase):
                 curl.write_text(
                     "#!/usr/bin/env python3\nimport json, os, sys\n"
                     "with open(os.environ['CAPTURE'], 'a') as out:\n"
-                    "    out.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                    "    out.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+                    encoding="utf-8",
                 )
                 curl.chmod(0o755)
                 env = {
@@ -487,7 +640,7 @@ class DeepLanes(unittest.TestCase):
                     check=True,
                     capture_output=True,
                 )
-                calls = capture.read_text().splitlines()
+                calls = capture.read_text(encoding="utf-8").splitlines()
                 self.assertEqual(len(calls), 1)
                 args = json.loads(calls[0])
                 content = json.loads(args[args.index("-d") + 1])["content"]
@@ -496,14 +649,14 @@ class DeepLanes(unittest.TestCase):
                 # Checkout failure produces the largest prerequisite-skip list.
                 rc, output, summary, _ = verdict(job, simulate(job, "checkout"))
                 self.assertEqual(rc, 1)
-                env["FAILED_CHECKS"] = output.removeprefix("failed=").strip()
+                env["FAILED_CHECKS"] = failed_checks(output)
                 subprocess.run(
                     ["bash", "-euo", "pipefail", "-c", step["run"]],
                     env=env,
                     check=True,
                     capture_output=True,
                 )
-                calls = capture.read_text().splitlines()
+                calls = capture.read_text(encoding="utf-8").splitlines()
                 self.assertEqual(len(calls), 2)
                 args = json.loads(calls[-1])
                 content = json.loads(args[args.index("-d") + 1])["content"]
@@ -525,7 +678,9 @@ class DeepLanes(unittest.TestCase):
                     check=True,
                     capture_output=True,
                 )
-                self.assertEqual(len(capture.read_text().splitlines()), 2)
+                self.assertEqual(
+                    len(capture.read_text(encoding="utf-8").splitlines()), 2
+                )
 
     def test_analyzer_advisory_is_accounted_and_independent(self):
         job = WORKFLOW["jobs"]["D-compat"]
@@ -553,7 +708,9 @@ class DeepLanes(unittest.TestCase):
         self.assertEqual(verdict(job, missing)[0], 1)
         with tempfile.TemporaryDirectory() as tmp:
             stub = Path(tmp) / "bash"
-            stub.write_text('#!/bin/sh\necho analyzer-ran\nexit "$STUB_EXIT"\n')
+            stub.write_text(
+                '#!/bin/sh\necho analyzer-ran\nexit "$STUB_EXIT"\n', encoding="utf-8"
+            )
             stub.chmod(0o755)
             for exit_code in ("0", "1"):
                 result = subprocess.run(
@@ -605,13 +762,13 @@ class DeepLanes(unittest.TestCase):
 
 if __name__ == "__main__":
     if ARGS.write_inventory:
-        if ARGS.baseline is None:
-            PARSER.error("--write-inventory needs --baseline")
         ARGS.write_inventory.write_text(
             json.dumps(
-                inventory(yaml.safe_load(ARGS.baseline.read_text()), True), indent=2
+                inventory(WORKFLOW),
+                indent=2,
             )
-            + "\n"
+            + "\n",
+            encoding="utf-8",
         )
     else:
         unittest.main(argv=[sys.argv[0], *REST])

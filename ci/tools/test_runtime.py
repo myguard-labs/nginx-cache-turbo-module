@@ -26,6 +26,12 @@ from areas.admin import *
 from areas.breaker import *
 from areas.core import *
 from areas.faults import *
+from areas.hostile_bounds import *
+from areas.hostile_http import *
+from areas.hostile_http2 import *
+from areas.hostile_l2 import *
+from areas.hostile_l2_tls import *
+from areas.hostile_origin import *
 from areas.http import *
 from areas.l2 import *
 from areas.policy import *
@@ -326,15 +332,15 @@ def run_all(ng: Nginx, origin: Origin,
     test_many_headers_survive_list_part_spill(ng)
     test_admin_purge_post_with_body(ng)
     test_concurrent_hits_no_deadlock(ng)
-    test_lru_eviction(ng)
-    test_evict_blind_negative_control_closed_breaker_evicts_normally(ng)  # S231-EVICT-BLIND, must run BEFORE the breaker trips
+    test_lru_eviction(ng, origin)
+    test_evict_blind_negative_control_closed_breaker_evicts_normally(ng, origin)  # S231-EVICT-BLIND, must run BEFORE the breaker trips
     test_evict_blind_second_chance(ng, origin)                    # S231-EVICT-BLIND
-    test_p1_coarse_lru_splice_keeps_hot_key_resident(ng)
-    test_s8_scan_resistant_keeps_hot_key(ng)
-    test_s8_default_on_is_scan_resistant(ng)
-    test_s8_explicit_off_restores_flat_lru(ng)
-    test_s8_reload_on_to_off_drains_protected(ng)
-    test_s8_scan_still_stores_and_evicts(ng)
+    test_p1_coarse_lru_splice_keeps_hot_key_resident(ng, origin)
+    test_s8_scan_resistant_keeps_hot_key(ng, origin)
+    test_s8_default_on_is_scan_resistant(ng, origin)
+    test_s8_explicit_off_restores_flat_lru(ng, origin)
+    test_s8_reload_on_to_off_drains_protected(ng, origin)
+    test_s8_scan_still_stores_and_evicts(ng, origin)
     test_admin_wire_contract(ng)
     test_admin_stats_capacity(ng)
     test_admin_raw_zone_labels(ng)
@@ -404,6 +410,13 @@ def run_all(ng: Nginx, origin: Origin,
     test_use_stale_403_429(ng, origin)                      # S4.2 non-5xx tokens
     test_use_stale_error_transport_only(ng, origin)         # P5-5 transport-vs-origin 5xx
     test_hostile_origin_framing_matrix(ng, origin)          # HOSTILE-ORIGIN-MATRIX
+    test_hostile_l2_matrix(ng)                              # HARD-L2
+    test_hostile_l2_tls_matrix(ng)                          # HARD-L4
+    test_hostile_http_matrix(ng)                            # HARD-R1
+    test_hostile_http2_matrix(ng)                           # HARD-R2
+    test_hostile_bounds_matrix(ng)                          # HARD-R4
+    if redis is not None:
+        test_hostile_origin_replay_matrix(ng, redis)        # HARD-O1
     test_keep_stale_no_reaper_lru_only_reclaim(ng, origin)  # S2.3 no-reaper contract
     test_5xx_never_overwrites_cached_body(ng, origin)       # O6/S3.1 5xx-never-clobbers
     test_5xx_cta_bypass_never_overwrites_cached_body(ng, origin)  # AUD-5XX-CTA
@@ -446,6 +459,7 @@ def run_all(ng: Nginx, origin: Origin,
     test_auto_vary_cookie_uncacheable(ng, origin)
     test_auto_vary_mixed_refused_wins(ng, origin)
     test_auto_vary_off_ignores_vary(ng, origin)
+    test_auto_vary_l1_only_warm_marker_stays_hit(ng, origin)
     test_auto_vary_shipped_default_splits_encoding(ng, origin)
     test_auto_vary_shipped_default_cookie_refused(ng, origin)
     test_preset_window_differs(ng, origin)
@@ -728,7 +742,7 @@ def run_all(ng: Nginx, origin: Origin,
     # 4000-request eviction churn keeps the workers busy, so placing it before a
     # timing-sensitive test (e.g. stale-if-error's ~0.8s bg-refresh window) can
     # starve that window under the slow ASan build. Here it can't perturb others.
-    test_perf7_zero_copy_serve_under_eviction(ng)
+    test_perf7_zero_copy_serve_under_eviction(ng, origin)
     test_shm_refresh_under_pressure(ng)
     test_admin_all_zero_does_not_purge(ng)
     test_admin_purge_all(ng)   # last: it empties the zone

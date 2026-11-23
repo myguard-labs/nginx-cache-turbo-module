@@ -38,7 +38,8 @@ class CallerOutcomeTests(unittest.TestCase):
                 runtime.run_all(types.SimpleNamespace(fault_injection=bits[-1]), object(), *refs)
             self.assertEqual(runtime._expected_roots(source, config), seen)
         # These additions extend the current roster; the historical 588-call
-        # qualification remains evidence for its original caller only.
+        # qualification remains evidence for its original caller only. The
+        # non-stats roster is pinned at main's 595.
         stats_roots = (
             "test_admin_wire_contract",
             "test_admin_stats_capacity",
@@ -48,7 +49,7 @@ class CallerOutcomeTests(unittest.TestCase):
         )
         for name in stats_roots:
             self.assertEqual(full.count(name), 1, name)
-        self.assertEqual(len([name for name in full if name not in stats_roots]), 588)
+        self.assertEqual(len([name for name in full if name not in stats_roots]), 595)
 
     def test_manifest_rejects_unsupported_inactive_branch(self):
         source = b"def run_all():\n    if redis is not None:\n        arbitrary()\n"

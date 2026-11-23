@@ -9,9 +9,12 @@ star-imports this module, so every test stays reachable as
 
 from __future__ import annotations
 
+import collections.abc
+import contextlib
 import http.client
 import socket
 import struct
+from typing import TYPE_CHECKING
 
 # Underscore-prefixed names are NOT re-exported by `import *`, so the
 # private helpers this module actually calls are imported explicitly.
@@ -24,6 +27,25 @@ from test_runtime_base import (
     _errlog_window_start,
     _fetch_keepalive,
 )
+
+if TYPE_CHECKING:
+    # Star imports do not re-export names test_runtime_base merely imported
+    # (no __all__), so the Origin annotation needs its defining module for
+    # mypy. Type-only: no runtime import, no change to the module load path.
+    from origin import Origin
+
+
+@contextlib.contextmanager
+def _no_origin_delay(origin: Origin) -> collections.abc.Iterator[None]:
+    """Serial fill/flood/classification loops with no single-flight,
+    lock_waits, burst or TTL oracle across the span run against a zero-delay
+    origin and ALWAYS restore the suite baseline via reset_delay() (never a
+    hardcoded 0.0: a leaked 0.0 voids every later burst test)."""
+    origin.delay = 0.0
+    try:
+        yield
+    finally:
+        origin.reset_delay()
 
 
 def test_nocache_breaker_open_honours_cache(ng: Nginx, origin: Origin) -> None:
@@ -109,55 +131,56 @@ def test_hostile_origin_framing_matrix(ng: Nginx, origin: Origin) -> None:
 
     may_store_complete_body = {"surplus-bytes", "103-sequence"}
 
-    for method, case in cases:
-        path = f"/c/hostile-origin/{case}"
-        non_200_statuses = {0, 204, 304, 502, 504}
-        if case == "103-sequence":
-            # nginx 1.22 can surface the leading informational response as the
-            # final status; it still must not store or replay the response.
-            non_200_statuses.add(103)
-        try:
-            status, body, headers = fetch_raw(ng.port, path, method=method)
-        except (http.client.HTTPException, OSError, TimeoutError) as exc:
-            status, body, headers = 0, f"{type(exc).__name__}: {exc}", {}
+    with _no_origin_delay(origin):
+        for method, case in cases:
+            path = f"/c/hostile-origin/{case}"
+            non_200_statuses = {0, 204, 304, 502, 504}
+            if case == "103-sequence":
+                # nginx 1.22 can surface the leading informational response as the
+                # final status; it still must not store or replay the response.
+                non_200_statuses.add(103)
+            try:
+                status, body, headers = fetch_raw(ng.port, path, method=method)
+            except (http.client.HTTPException, OSError, TimeoutError) as exc:
+                status, body, headers = 0, f"{type(exc).__name__}: {exc}", {}
 
-        assert headers.get("x-cache") != "HIT", \
-            f"{case}: first hostile request was served from cache: {headers}"
-        if status == 200:
-            assert "hostile-" not in body and "HELLOJUNK" not in body, \
-                f"{case}: hostile upstream bytes reached client: {body!r}"
-        else:
-            assert status in non_200_statuses, \
-                f"{case}: unexpected hostile status {status}, body={body!r}"
+            assert headers.get("x-cache") != "HIT", \
+                f"{case}: first hostile request was served from cache: {headers}"
+            if status == 200:
+                assert "hostile-" not in body and "HELLOJUNK" not in body, \
+                    f"{case}: hostile upstream bytes reached client: {body!r}"
+            else:
+                assert status in non_200_statuses, \
+                    f"{case}: unexpected hostile status {status}, body={body!r}"
 
-        try:
-            retry_status, retry_body, retry_headers = fetch_raw(
-                ng.port, path, method=method)
-        except (http.client.HTTPException, OSError, TimeoutError) as exc:
-            retry_status = 0
-            retry_body = f"{type(exc).__name__}: {exc}"
-            retry_headers = {}
-        if case not in may_store_complete_body:
-            assert retry_headers.get("x-cache") != "HIT", \
-                f"{case}: malformed upstream response was stored and replayed"
-        if retry_status == 200:
-            assert "hostile-" not in retry_body and "HELLOJUNK" not in retry_body, \
-                f"{case}: replayed hostile upstream bytes: {retry_body!r}"
-        else:
-            assert retry_status in non_200_statuses, \
-                f"{case}: unexpected retry status {retry_status}"
+            try:
+                retry_status, retry_body, retry_headers = fetch_raw(
+                    ng.port, path, method=method)
+            except (http.client.HTTPException, OSError, TimeoutError) as exc:
+                retry_status = 0
+                retry_body = f"{type(exc).__name__}: {exc}"
+                retry_headers = {}
+            if case not in may_store_complete_body:
+                assert retry_headers.get("x-cache") != "HIT", \
+                    f"{case}: malformed upstream response was stored and replayed"
+            if retry_status == 200:
+                assert "hostile-" not in retry_body and "HELLOJUNK" not in retry_body, \
+                    f"{case}: replayed hostile upstream bytes: {retry_body!r}"
+            else:
+                assert retry_status in non_200_statuses, \
+                    f"{case}: unexpected retry status {retry_status}"
 
-        conn = http.client.HTTPConnection(
-            "127.0.0.1", ng.port, timeout=HTTP_TIMEOUT)
-        try:
-            ok, ok_body, ok_headers = _fetch_keepalive(
-                conn, f"/c/hostile-clean-follow-{case}")
-            assert ok == 200 and ok_body, \
-                f"{case}: clean follow-up failed: {ok} {ok_body!r}"
-            assert ok_headers.get("x-cache") != "HIT", \
-                f"{case}: follow-up unexpectedly reused cache state"
-        finally:
-            conn.close()
+            conn = http.client.HTTPConnection(
+                "127.0.0.1", ng.port, timeout=HTTP_TIMEOUT)
+            try:
+                ok, ok_body, ok_headers = _fetch_keepalive(
+                    conn, f"/c/hostile-clean-follow-{case}")
+                assert ok == 200 and ok_body, \
+                    f"{case}: clean follow-up failed: {ok} {ok_body!r}"
+                assert ok_headers.get("x-cache") != "HIT", \
+                    f"{case}: follow-up unexpectedly reused cache state"
+            finally:
+                conn.close()
 
     drain_origin(origin)
 
@@ -1586,7 +1609,7 @@ def test_plain_5xx_releases_miss_lock(ng: Nginx, origin: Origin) -> None:
     s0, b0, _ = fetch(ng.port, path)
     assert s0 == 200 and b0, f"prime failed: {s0} {b0!r}"
 
-    time.sleep(2.5)     # past fresh (1s) + stale window: fully expired
+    time.sleep(1.3)     # past fresh (1s, stale_mult 1 = no stale window): fully expired (TTL+0.3)
     origin.fail = True
     try:
         s1, _, _ = fetch(ng.port, path, timeout=10.0)
@@ -1974,18 +1997,18 @@ def test_use_stale_error_transport_only(ng: Nginx, origin: Origin) -> None:
 
 def test_keep_stale_loses_to_response_sie(ng: Nginx, origin: Origin) -> None:
     """S2.2 / D-1: a HONORED response stale-if-error wins over
-    cache_turbo_keep_stale when both are available -- NOT max(). /keepstalewins/
-    has keep_stale 1h (3600s) configured; the "sieshort" request-suffix marker
+    cache_turbo_keep_stale when both are available -- NOT max(). /keepstalewins2/
+    (/keepstalewins/ with stale_mult 2, CI-L10d-T3b) has keep_stale 1h (3600s) configured; the "sieshort" request-suffix marker
     makes the origin emit stale-if-error=5 for this request, a short-window
     sibling of the "sieserve" convention used by /sieserve/ (deliberately past
-    the location's own stale window -- stale_mult default 4 x 1s fresh = 4s --
+    the location's own stale window -- stale_mult 2 x 1s fresh = 2s --
     so phase 1 below lands inside the SIE window, not the ordinary stale one).
     If the precedence were max(), sie_window would be ttl+3600 and a request
     timed at ttl+~7.5s (well past the response SIE window but nowhere near the
     keep_stale window) would still serve stale. The correct precedence
     (response SIE wins outright, keep_stale is not consulted at all) makes that
     same request surface the dead origin's error instead."""
-    s0, b0, _ = fetch(ng.port, "/keepstalewins/sieshort-p1")
+    s0, b0, _ = fetch(ng.port, "/keepstalewins2/sieshort-p1")
     assert s0 == 200 and b0, f"prime failed: {s0} {b0!r}"
 
     # Phase 1 -- past the ordinary stale window (4s) but inside the response's
@@ -1993,11 +2016,12 @@ def test_keep_stale_loses_to_response_sie(ng: Nginx, origin: Origin) -> None:
     # NB this assertion is NOT the discriminating one: it passes identically
     # whether the precedence is "response SIE wins" (window ~6s) or a max()
     # bug (window ~3601s). It only establishes that a window exists at all.
-    time.sleep(4.6)     # past fresh (1s) and the 4s stale window: fully expired,
-                        # but still inside the sie window (1+5=6s)
+    time.sleep(2.3)     # past fresh (1s) and the 2s stale window (/keepstalewins2/,
+                        # stale_mult 2; TTL window + 0.3): fully expired, but still
+                        # inside the sie window (1+5=6s)
     origin.fail = True
     try:
-        s, b, h = fetch(ng.port, "/keepstalewins/sieshort-p1")
+        s, b, h = fetch(ng.port, "/keepstalewins2/sieshort-p1")
         assert s == 200, f"within response-SIE window served {s}, expected 200"
         assert b == b0, f"served {b!r}, expected stale {b0!r}"
         assert h.get("x-cache") == "STALE-IF-ERROR", \
@@ -2019,10 +2043,11 @@ def test_keep_stale_loses_to_response_sie(ng: Nginx, origin: Origin) -> None:
     # deadline is free -- keep_stale runs to 3600s, so any time between 6s and
     # 3600s discriminates identically. The margin is deliberate; this box runs
     # loaded and a 0.5s cushion turns a correct test into a flake.
-    time.sleep(2.9)    # ~7.5s total since the store: response SIE expired
+    time.sleep(3.4)    # 2.3 + >=0.6 (drain_origin settle in phase 1) + 3.4 = >=6.3s since
+                       # the store: response SIE (1+5=6s) expired, +0.3
     origin.fail = True
     try:
-        s2, _, h2 = fetch(ng.port, "/keepstalewins/sieshort-p1")
+        s2, _, h2 = fetch(ng.port, "/keepstalewins2/sieshort-p1")
         # 503 (not 502): origin.fail returns an upstream 503, which passes
         # through once no serve-on-error window covers the request.
         # origin.drop is the transport-level failure that yields 502.
@@ -2065,7 +2090,8 @@ def test_5xx_never_overwrites_cached_body(ng: Nginx, origin: Origin) -> None:
     s0, b0, _ = fetch(ng.port, "/noclobber/x")
     assert s0 == 200 and b0, f"prime failed: {s0} {b0!r}"
 
-    time.sleep(2.5)     # past fresh (1s), well inside stale window (fresh+4=5s)
+    time.sleep(2.3)     # whole-second dice: needs now-fresh_until >= 1s, i.e. 2s after the
+                        # store worst case (+0.3); still well inside stale window (5s)
     origin.fail = True
     try:
         # The stale-but-serveable dice winner regenerates inline (background_
@@ -2231,8 +2257,9 @@ def test_keep_stale_no_reaper_lru_only_reclaim(ng: Nginx, origin: Origin) -> Non
     # Phase 2: force real LRU/max_size eviction in the SAME tiny zone by
     # flooding it with enough distinct keys to overflow 64k. The original key
     # must be gone afterward -- reclaim happens, just via capacity, not time.
-    for i in range(120):
-        fetch(ng.port, f"/ksev/flood-{i}")
+    with _no_origin_delay(origin):
+        for i in range(120):
+            fetch(ng.port, f"/ksev/flood-{i}")
 
     s2, b2, h2 = fetch(ng.port, key)
     assert s2 == 200, f"post-flood {key} -> {s2}"
@@ -2628,7 +2655,7 @@ def _evblind_trip_breaker(ng: Nginx, origin: Origin) -> None:
 
 
 def test_evict_blind_negative_control_closed_breaker_evicts_normally(
-        ng: Nginx) -> None:
+        ng: Nginx, origin: Origin) -> None:
     """S231-EVICT-BLIND negative control: with the breaker CLOSED (its
     default state -- this test runs standalone against evblindz and never
     trips it), a live-SIE-shaped entry gets NO second chance at all -- it is
@@ -2651,9 +2678,10 @@ def test_evict_blind_negative_control_closed_breaker_evicts_normally(
     s, _, h = fetch(ng.port, tracked)
     assert s == 200, f"control: tracked-key store returned {s}"
 
-    for i in range(120):
-        s, _, _ = fetch(ng.port, f"/evblind/sieserve/control-fill-{i}")
-        assert s == 200, f"control: fill key {i} returned {s}"
+    with _no_origin_delay(origin):
+        for i in range(120):
+            s, _, _ = fetch(ng.port, f"/evblind/sieserve/control-fill-{i}")
+            assert s == 200, f"control: fill key {i} returned {s}"
 
     s, _, h = fetch(ng.port, tracked)
     st = h.get("x-ct-status", "")
@@ -2696,9 +2724,10 @@ def test_evict_blind_second_chance(ng: Nginx, origin: Origin) -> None:
     # Fill the (tiny, 64k) zone first, all while the breaker is still CLOSED
     # (the only state a virgin key can be stored in at all) -- this is what
     # exercises real eviction/second-chance churn under ordinary conditions.
-    for i in range(120):
-        s, _, _ = fetch(ng.port, f"/evblind/sieserve/fill1-{i}")
-        assert s == 200, f"evblind: fill wave key {i} returned {s}"
+    with _no_origin_delay(origin):
+        for i in range(120):
+            s, _, _ = fetch(ng.port, f"/evblind/sieserve/fill1-{i}")
+            assert s == 200, f"evblind: fill wave key {i} returned {s}"
 
     # Store the tracked key LAST, so it is the most-recently-used entry and
     # therefore still resident (not yet aged to the LRU tail) when the

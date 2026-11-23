@@ -1,4 +1,4 @@
-# sync-sha: 3909c04e0793de75862dbc3a19734bda6354aa2b939b74d32e0f068895b45f66
+# sync-sha: 21eae32e853ed80c7430e7ce7a7bc48a7f0e70f14ced8fc2ba10e382381a0a98
 name: Static
 
 # Lane L-static (CI-L5): lint, validation, security scanners, fuzz regression
@@ -223,6 +223,14 @@ jobs:
           AST_GREP_ESSENTIALS: ${{ github.workspace }}/.essentials
           LINT_ONLY: nginx astgrep astgrep-essentials sh python perl yaml spelling semgrep-pin ci-runners ci-ports ci-cadence ci-secrets sync-stamp docs-drift shm-lock stripe-seam atomic-ordering carve-init suite-docs resume-order park-contract
         run: ci/linter/run-all.sh
+      # checksec is needed by ci/tests/test_check_hardening.py and by the
+      # hardened-build check below; check-hardening.sh fails (never skips) without it.
+      - name: Install checksec
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y checksec
+          checksec --version | head -1
       - name: Python unit tests (ci/tests)
         # ci/tests/*.py (breadcrumb guard, abort-fixture accounting, pre-commit
         # selector) were run by no workflow. A venv keeps pytest off the system
@@ -430,7 +438,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential ccache curl eatmydata flawfinder clang-tidy \
+          sudo apt-get install -y build-essential ccache clang curl eatmydata flawfinder clang-tidy \
             libpcre2-dev libssl-dev mold python3 python3-pip pipx zlib1g-dev
           # semgrep: isolate via pipx (PEP 668 blocks a bare pip3 install into the
           # system Python on the Ubuntu 24.04 self-hosted runner). Fall back to a
@@ -450,6 +458,7 @@ jobs:
           bash ci/tools/test-analysis-controls.sh
           python3 ci/tests/unit/test_compile_capture.py
           python3 ci/tests/unit/test_fanalyzer_gate.py
+          python3 ci/tests/unit/test_warning_baseline_gate.py
       - name: gitleaks
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -534,6 +543,21 @@ jobs:
           set -o pipefail
           python3 ci/tools/fanalyzer_gate.py "$GITHUB_WORKSPACE" compile_commands.json \
             ci/tools/fanalyzer-baseline.json 2>&1 | tee fanalyzer.log
+      # Warning baseline (HARD-B2): the eight parser files recompiled with the
+      # recorded build argv under gcc AND clang plus -Wconversion
+      # -Wsign-conversion -Wshadow -Wvla -Wimplicit-fallthrough -Wcast-qual.
+      # Any warning not in ci/tools/warning-baseline.json fails; a fixed one
+      # passes and says so. Baseline keys carry no line numbers. Regenerate (on
+      # the runner image, warning sets are compiler-version specific):
+      #   python3 ci/tools/warning_baseline_gate.py --update . \
+      #     compile_commands.json ci/tools/warning-baseline.json
+      - name: Parser-file warning baseline (gcc + clang)
+        if: ${{ inputs.code }}
+        run: |
+          set -o pipefail
+          python3 ci/tools/warning_baseline_gate.py "$GITHUB_WORKSPACE" \
+            compile_commands.json ci/tools/warning-baseline.json 2>&1 \
+            | tee warning-baseline.log
       - name: semgrep (gate on >=WARNING)
         run: |
           set -euo pipefail
@@ -555,6 +579,39 @@ jobs:
           #
           # pipefail likewise: without it `tee` supplies the status.
           ci/linter/run-semgrep.sh "$GITHUB_WORKSPACE/src/" 2>&1 | tee semgrep.log
+      # Hardened build (HARD-B1): the module and nginx built the way a hardened
+      # distro package is (ci-build.sh `hardened` flavor), a runtime smoke on
+      # that exact .so, then ci/tools/check-hardening.sh (readelf + checksec)
+      # asserts full RELRO, canary, NX, FORTIFY (*_chk symbols present), no RWX
+      # segment and no executable stack. The build lives under RUNNER_TEMP so
+      # the .build/ auto-discovery of the unit suite never picks it up. Port
+      # band 19456 is shared with the testkit stage below; steps are sequential.
+      # The negative controls (plain, no-now, no-checksec) run in ci/tests.
+      - name: Build hardened module and run runtime smoke
+        if: ${{ inputs.code }}
+        env:
+          TEST_BASE_PORT: 19456
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/hardened-build"
+          for p in $(seq "$TEST_BASE_PORT" $((TEST_BASE_PORT + 63))); do
+            fuser -k -TERM "${p}/tcp" 2>/dev/null || true
+          done
+          BUILD_ROOT="$root" bash ci/tools/ci-build.sh nginx "$NGINX_VERSION" hardened
+          objs="$root/nginx-${NGINX_VERSION}/objs"
+          python3 ci/tools/run_named.py \
+            --nginx-binary "$objs/nginx" \
+            --module "$objs/ngx_http_cache_turbo_module.so" \
+            --port "$TEST_BASE_PORT" \
+            --fault-injection \
+            test_miss_then_hit test_post_passthrough_uncached \
+            test_surrogate_key_emit_on_miss_and_hit
+      - name: Check hardening properties of the hardened module
+        if: ${{ inputs.code }}
+        run: |
+          set -euo pipefail
+          bash ci/tools/check-hardening.sh \
+            "$RUNNER_TEMP/hardened-build/nginx-${NGINX_VERSION}/objs/ngx_http_cache_turbo_module.so"
       - name: Upload reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -564,6 +621,7 @@ jobs:
             ${{ github.workspace }}/flawfinder.log
             ${{ github.workspace }}/clang-tidy.log
             ${{ github.workspace }}/fanalyzer.log
+            ${{ github.workspace }}/warning-baseline.log
             ${{ github.workspace }}/semgrep.log
           retention-days: 14
 
@@ -599,10 +657,20 @@ jobs:
           cd ci/fuzz
           total=0
           failed=0
-          for dir in regressions/*/; do
-            bin="$(basename "$dir")"
+          # Target list from the registry ci/fuzz/targets.tsv (shared with the
+          # "Run each target 60s" step and Deep). Iterating regressions/*/
+          # instead would silently skip a deleted target directory.
+          bash targets.sh validate
+          # Own assignment so a failing or empty `names` stops the gate rather
+          # than leaving the loop with nothing to replay.
+          names="$(bash targets.sh names)" || { echo "::error::cannot list fuzz targets"; exit 1; }
+          [ -n "$names" ] || { echo "::error::no fuzz targets in the registry"; exit 1; }
+          for bin in $names; do
+            dir="regressions/$bin/"
+            [ -d "$dir" ] || { echo "❌ $bin: regressions directory $dir is missing"; failed=$((failed + 1)); continue; }
             [ -x "./$bin" ] || { echo "❌ no such fuzz target: $bin"; exit 1; }
-            # Real units only; README.md and an empty dir are both fine.
+            # Real units only: README.md is not one. An empty target fails
+            # below, so this gate cannot go vacuous again.
             n=0
             bad=0
             for unit in $(find "$dir" -type f ! -name 'README.md' | sort); do
@@ -623,23 +691,19 @@ jobs:
               fi
             done
             if [ "$n" -eq 0 ]; then
-              echo "— $bin: no recorded regressions"
+              # Fail closed: every target keeps at least one pinned unit
+              # (regressions/README.md). A deleted unit must not read as a pass.
+              failed=$((failed + 1))
+              echo "❌ $bin: no recorded regressions (every target needs >= 1 unit)"
             elif [ "$bad" -eq 0 ]; then
               echo "✓ $bin: all $n replayed clean"
             fi
           done
-          [ "$failed" -eq 0 ] || { echo "❌ $failed recorded regression(s) reproduce"; exit 1; }
-          if [ "$total" -eq 0 ]; then
-            # Loud, not a failure: an empty regressions/ tree is the documented
-            # normal state for targets that have never crashed (see
-            # regressions/README.md). But a step that silently replays nothing
-            # reads exactly like a step that replayed something and passed —
-            # make the no-op explicit so this gate cannot go vacuous unnoticed.
-            echo "⚠ replayed 0 recorded regression(s) across all targets — this step is"
-            echo "  currently a no-op (no crash has ever been recorded; see regressions/README.md)"
-          else
-            echo "replayed $total recorded regression(s) across all targets, all clean"
-          fi
+          [ "$failed" -eq 0 ] || {
+            echo "❌ $failed regression target failure(s) (reproducing, missing or empty)"
+            exit 1
+          }
+          echo "replayed $total recorded regression(s) across all targets, all clean"
       # Name carries the literal, not ${{ env.FUZZ_SECONDS }}: the run: block
       # below is the single consumer of that value, and a step name is not
       # worth an expression. Update both together if the budget changes.
@@ -649,11 +713,9 @@ jobs:
           set -euo pipefail
           cd ci/fuzz
           # target:corpus:dict — dict empty where a token dictionary does not help.
-          targets="fuzz_resp_parser:corpus:fuzz.dict \
-                   fuzz_norm_args:corpus_norm_args: \
-                   fuzz_mc_parser:corpus_mc:fuzz_mc.dict \
-                   fuzz_auto_classify:corpus_auto: \
-                   fuzz_blob:corpus_blob:"
+          # Registry: ci/fuzz/targets.tsv via targets.sh.
+          targets="$(bash targets.sh specs all)" || { echo "::error::cannot list fuzz targets"; exit 1; }
+          [ -n "$targets" ] || { echo "::error::no fuzz targets in the registry"; exit 1; }
           for t in $targets; do
             bin="${t%%:*}"; rest="${t#*:}"; corp="${rest%%:*}"; dict="${rest#*:}"
             echo "=== $bin over $corp (${FUZZ_SECONDS}s)${dict:+ dict=$dict} ==="
