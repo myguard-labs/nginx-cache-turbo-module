@@ -206,6 +206,7 @@ fi
 
 step "apt-get"
 NEED=()
+apt_updated=0
 for e in "${APT_TOOLS[@]}"; do
     tool="${e%%:*}"; pkg="${e##*:}"
     if [ "$FORCE" -eq 1 ] || ! have "$tool"; then NEED+=("$pkg"); fi
@@ -217,6 +218,7 @@ done
 if [ "${#NEED[@]}" -gt 0 ]; then
     echo "installing: ${NEED[*]}"
     $SUDO apt-get update -qq || rc=1
+    apt_updated=1
     $SUDO apt-get install -y --no-install-recommends "${NEED[@]}" || rc=1
 else
     echo "nothing to do"
@@ -228,6 +230,9 @@ if [ "$FORCE" -eq 1 ] || ! have_libclang; then
     clang_major="$("${SIZEOF_POINTER_CLANG-clang}" -dumpversion 2>/dev/null)"
     clang_major="${clang_major%%.*}"
     if [[ "$clang_major" =~ ^[0-9]+$ ]]; then
+        if [ "$apt_updated" -eq 0 ]; then
+            $SUDO apt-get update -qq || rc=1
+        fi
         $SUDO apt-get install -y --no-install-recommends "libclang1-${clang_major}" || rc=1
     else
         echo "cannot determine clang major for libclang installation" >&2

@@ -4,12 +4,14 @@ from pathlib import Path
 import pytest
 
 SPEC = importlib.util.spec_from_file_location('coverage_gate', Path(__file__).parents[1] / 'coverage/gate/gate.py')
+if SPEC is None or SPEC.loader is None:
+    raise ImportError('cannot load coverage gate module')
 gate = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(gate)
 
 
-@pytest.fixture
-def project(tmp_path, monkeypatch):
+@pytest.fixture(name='project')
+def project_fixture(tmp_path, monkeypatch):
     (tmp_path / 'src').mkdir()
     (tmp_path / 'src/a.c').write_text('a')
     (tmp_path / 'src/b.h').write_text('b')
@@ -67,7 +69,7 @@ def test_duplicate_file_and_line(project):
 
 @pytest.mark.parametrize('bad', [None, {}, {'gcovr/format_version': '0.5', 'files': []},
                                   {'gcovr/format_version': '0.6', 'files': None}])
-def test_bad_document(project, bad):
+def test_bad_document(bad):
     with pytest.raises((ValueError, TypeError)):
         gate.parse_profile(bad)
 
@@ -81,14 +83,15 @@ def test_bad_document(project, bad):
     lambda f: f['lines'][0]['branches'][0].update(blockno=-1),
     lambda f: f['lines'][0]['branches'][0].update(throw=0),
 ])
-def test_invalid_unowned_records(project, change):
+@pytest.mark.usefixtures('project')
+def test_invalid_unowned_records(change):
     item = file('other.c', [line(branches=[branch(1)])])
     change(item)
     with pytest.raises((ValueError, TypeError)):
         gate.parse_profile(profile(item))
 
 
-def test_trailing_separator_rejected(project):
+def test_trailing_separator_rejected():
     with pytest.raises(ValueError, match='trailing separator'):
         gate.parse_profile(profile(file('src/a.c/')))
 
@@ -108,7 +111,8 @@ def test_non_regular_and_unsupported_paths(project):
     lambda f: f['lines'][0].update(branches={}),
     lambda f: f['lines'][0].update(branches=[None]),
 ])
-def test_more_invalid_line_boundaries(project, change):
+@pytest.mark.usefixtures('project')
+def test_more_invalid_line_boundaries(change):
     item = file('src/a.c', [line()])
     change(item)
     with pytest.raises((ValueError, TypeError)):

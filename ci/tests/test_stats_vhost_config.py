@@ -229,6 +229,7 @@ def main():
     parser.add_argument("--module", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    args.output = args.output.resolve()
     rows = []
     cases = configuration_cases()
     validate_case_names(cases)
@@ -267,7 +268,8 @@ def main():
         }
         rows.append(row)
         (args.output / "results.json").write_text(json.dumps(rows, indent=2) + "\n")
-        assert (result.returncode == 0) == success, (name, result.stdout, result.stderr)
+        assert result.returncode == (0 if success else 1), (name, result.returncode,
+                                                           result.stdout, result.stderr)
         if name == "legacy-bad-admission":
             assert (
                 'cache_turbo_zone: bad admission value "admission=maybe"'

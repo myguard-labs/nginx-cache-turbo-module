@@ -24,8 +24,13 @@ def run(root, base, profile, mode, consumer=CONSUMER):
 
         fork = git('merge-base', base, 'HEAD').strip().decode('ascii')
         statuses = git('diff', '--name-status', '-z', '--find-renames', fork, '--').split(b'\0')
-        if any(re.fullmatch(rb'R[0-9]+', item) for item in statuses):
-            raise ValueError('unsafe rename attribution')
+        fields = iter(statuses[:-1])
+        for status in fields:
+            if re.fullmatch(rb'R[0-9]+', status):
+                raise ValueError('unsafe rename attribution')
+            next(fields)  # path
+            if status.startswith(b'C'):
+                next(fields)  # copy destination
         if any(item.startswith(b'-\t-\t') for item in git('diff', '--numstat', '-z', fork, '--').split(b'\0')):
             raise ValueError('unsafe binary diff attribution')
         untracked = git('ls-files', '-o', '--exclude-standard', '-z')

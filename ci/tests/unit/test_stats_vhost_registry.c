@@ -42,7 +42,7 @@ typedef struct { void *data; ngx_shm_t shm; } ngx_shm_zone_t;
 
 static unsigned checks, failures;
 #define CHECK(name,condition) do { checks++; if (!(condition)) { \
-    fprintf(stderr,"FAIL %s at %s:%d\n",name,__FILE__,__LINE__); exit(1); \
+    (void) fprintf(stderr,"FAIL %s at %s:%d\n",name,__FILE__,__LINE__); exit(1); \
 } } while (0)
 static unsigned diagnostics;
 #define ngx_log_error(...) ((void) diagnostics++)
@@ -108,7 +108,8 @@ static void config_init(config_t *c,ngx_slab_pool_t *pool,unsigned capacity,unsi
     for(i=0;i<n;i++) {
         p[i]=calloc(1,sizeof(**p)); CHECK("binding-allocated",p[i]);
         p[i]->identity.data=malloc(256); CHECK("label-allocated",p[i]->identity.data);
-        p[i]->identity.len=(size_t)snprintf((char *)p[i]->identity.data,256,"vhost-%u",i);
+        int len=snprintf((char *)p[i]->identity.data,256,"vhost-%u",i);
+        CHECK("label-format",len>0 && len<256); p[i]->identity.len=(size_t)len;
     }
 }
 static ngx_http_cache_turbo_vhost_binding_t *binding(config_t *c,unsigned i) {
@@ -285,6 +286,6 @@ int main(void) {
     capacities(); labels_and_reload(); capacity_changes(); allocation_failures();
     validation_failures(); disabled_reload(); later_zone_failure();
     CHECK("all-allocations-owned-and-freed",live==0);
-    printf("registry: %u checks PASS; %u injected allocation failures; all three init paths\n",checks,failures);
+    (void) printf("registry: %u checks PASS; %u injected allocation failures; all three init paths\n",checks,failures);
     return 0;
 }

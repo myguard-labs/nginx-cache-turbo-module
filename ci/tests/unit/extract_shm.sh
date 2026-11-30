@@ -360,7 +360,10 @@ check_node_size() {
         # source format explicitly rather than relying on pahole's fallback.
         if ! layout=$(pahole -F dwarf -C ngx_http_cache_turbo_node_t "$obj"); then
             echo "✗ pahole failed to measure ngx_http_cache_turbo_node_t in $obj" >&2
-            return 1
+            if [ -n "${CT_COVERAGE_CAPTURE:-}" ] || [ -n "${NGINX_OBJS:-}" ]; then
+                return 1
+            fi
+            continue
         fi
         if [ -n "${CT_COVERAGE_CAPTURE:-}" ]; then
             check_node_object "$obj" || return 1

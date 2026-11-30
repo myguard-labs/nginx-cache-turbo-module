@@ -64,7 +64,7 @@ def main() -> int:
                  "body.data, capacity, &body.len)"):
         if text not in reply:
             failures.append(f"admin must measure, allocate and render the same bound: {text}")
-    if re.search(r"capacity\s*[-+*/]?=|capacity\s*(?:--|\+\+)", reply):
+    if re.search(r"capacity\s*(?:=(?!=)|[-+*/]=)|capacity\s*(?:--|\+\+)", reply):
         failures.append("admin must not adjust the derived capacity")
     for failure in failures:
         print(f"lint-admin-buffer-budget: {failure}", file=sys.stderr)

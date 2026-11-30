@@ -77,7 +77,7 @@ static char content_type[128];
 static const char *only_case;
 
 #define CHECK(name, condition) do { assertions++; if (!(condition)) { \
-    fprintf(stderr, "FAIL: %s (line %d)\n", name, __LINE__); exit(1); } } while (0)
+    (void) fprintf(stderr, "FAIL: %s (line %d)\n", name, __LINE__); exit(1); } } while (0)
 
 static void *ngx_pnalloc(void *pool, size_t n)
 {
@@ -282,6 +282,10 @@ static void framing_cases(void)
         slots[i].identity = (ngx_str_t) {sizeof(label), label};
         for (j = 0; j < CT_STATS_VHOST_COUNTERS; j++) { slots[i].values[j] = (ngx_atomic_uint_t) -1; }
     }
+    CHECK("renderer-negative-mode", ngx_http_cache_turbo_stats_render(&snap, zone,
+          -1, 1, NULL, SIZE_MAX, &length) == NGX_ERROR);
+    CHECK("renderer-unknown-mode", ngx_http_cache_turbo_stats_render(&snap, zone,
+          CT_STATS_TEXT_OPENMETRICS + 1, 1, NULL, SIZE_MAX, &length) == NGX_ERROR);
     snap.vhosts = slots;
     snap.vhost_registry_drops = (ngx_atomic_uint_t) -1;
     snap.lock_ttl = (time_t) INT64_MIN;
@@ -291,7 +295,9 @@ static void framing_cases(void)
         CHECK("frame-measure", ngx_http_cache_turbo_admin_stats_frame(&snap, zone, format,
               1, NULL, SIZE_MAX, &budget) == NGX_OK);
         CHECK("frame-legacy-measure", ngx_http_cache_turbo_stats_render(&snap, zone,
-              format != CT_STATS_JSON, 1, NULL, SIZE_MAX, &legacy_budget) == NGX_OK);
+              format == CT_STATS_OPENMETRICS ? CT_STATS_TEXT_OPENMETRICS
+                                           : format != CT_STATS_JSON,
+              1, NULL, SIZE_MAX, &legacy_budget) == NGX_OK);
         CHECK("frame-measured-eof", budget == legacy_budget + (format == CT_STATS_OPENMETRICS ? 6 : 0));
         buffer = malloc(budget + 16); legacy = malloc(budget + 16);
         CHECK("frame-test-allocation", buffer != NULL && legacy != NULL);
@@ -299,7 +305,9 @@ static void framing_cases(void)
         CHECK("frame-render", ngx_http_cache_turbo_admin_stats_frame(&snap, zone, format,
               0, buffer, budget, &length) == NGX_OK && length <= budget);
         CHECK("frame-legacy-render", ngx_http_cache_turbo_stats_render(&snap, zone,
-              format != CT_STATS_JSON, 0, legacy, budget, &legacy_length) == NGX_OK);
+              format == CT_STATS_OPENMETRICS ? CT_STATS_TEXT_OPENMETRICS
+                                           : format != CT_STATS_JSON,
+              0, legacy, budget, &legacy_length) == NGX_OK);
         if (format == CT_STATS_OPENMETRICS) {
             CHECK("openmetrics-exact-eof", length == legacy_length + 6
                   && memcmp(buffer, legacy, legacy_length) == 0
@@ -323,7 +331,7 @@ static void framing_cases(void)
               format, 1, NULL, budget - 1, &short_length) == NGX_ERROR);
         CHECK("frame-zero-capacity", ngx_http_cache_turbo_admin_stats_frame(&snap, zone,
               format, 1, NULL, 0, &short_length) == NGX_ERROR);
-        printf("stats-frame-budget: count=%u format=%u capacity=%zu actual=%zu\n",
+        (void) printf("stats-frame-budget: count=%u format=%u capacity=%zu actual=%zu\n",
                counts[c], (unsigned) format, budget, length);
         free(buffer); free(legacy);
       }
@@ -346,7 +354,7 @@ static void registry_cases(void)
 
     for (i = 0; i < 1024; i++) {
         table[i] = &source[i];
-        snprintf((char *) labels[i], sizeof(labels[i]), "v%04u", i);
+        CHECK("label-format", snprintf((char *) labels[i], sizeof(labels[i]), "v%04u", i) == 5);
         source[i].identity = (ngx_str_t) {5, labels[i]};
         source[i].hits = i + 1; source[i].misses = i + 2;
         source[i].origin_transport = i + 3; source[i].origin_http_5xx = i + 4;
@@ -515,11 +523,25 @@ static void dispatch_cases(void)
 int main(int argc, char **argv)
 {
     only_case = argc > 1 ? argv[1] : "all";
+    if (strcmp(only_case, "prometheus-body") == 0
+        || strcmp(only_case, "openmetrics-body") == 0) {
+        ngx_http_cache_turbo_stats_snapshot_t snap = {0};
+        ngx_http_cache_turbo_stats_vhost_t slot = {0};
+        u_char body[32768]; size_t length;
+        slot.identity = str("example.test"); slot.values[0] = 17;
+        snap.vhosts = &slot; snap.vhost_count = 1; snap.vhost_registry_drops = 3;
+        CHECK("exposition-render", ngx_http_cache_turbo_admin_stats_frame(&snap,
+              str("zone"), strcmp(only_case, "openmetrics-body") == 0
+              ? CT_STATS_OPENMETRICS : CT_STATS_PROMETHEUS,
+              0, body, sizeof(body), &length) == NGX_OK);
+        CHECK("exposition-write", fwrite(body, 1, length, stdout) == length);
+        return 0;
+    }
     if (strcmp(only_case, "all") == 0 || strcmp(only_case, "selection") == 0) { selection_cases(); }
     if (strcmp(only_case, "all") == 0 || strcmp(only_case, "framing") == 0) { framing_cases(); }
     if (strcmp(only_case, "all") == 0 || strcmp(only_case, "dispatch") == 0) { dispatch_cases(); }
     if (strcmp(only_case, "all") == 0 || strcmp(only_case, "registry") == 0) { registry_cases(); }
     CHECK("cases-discovered", assertions > 1);
-    printf("stats-adapter: %u assertions, size_t=%zu bits, case=%s\n", assertions, sizeof(size_t) * 8, only_case);
+    (void) printf("stats-adapter: %u assertions, size_t=%zu bits, case=%s\n", assertions, sizeof(size_t) * 8, only_case);
     return 0;
 }

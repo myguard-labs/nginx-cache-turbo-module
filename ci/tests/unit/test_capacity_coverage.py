@@ -12,6 +12,21 @@ UNIT = Path(__file__).resolve().parent
 ROOT = UNIT.parents[2]
 
 
+def assert_compiler_failure(section: str, env: dict[str, str], base: Path) -> None:
+    marker = base / "compiler-invoked"
+    compiler = base / "failing-compiler"
+    compiler.write_text('#!/bin/sh\nprintf "invoked\\n" > "$COMPILER_MARKER"\nexit 73\n')
+    compiler.chmod(0o755)
+    env = env.copy()
+    env.update(CC=str(compiler), COVERAGE="1", CAPACITY_TEST_OUT=str(base / "error"),
+               COMPILER_MARKER=str(marker))
+    failed = subprocess.run(["bash", "-eu", "-c", section], env=env, capture_output=True, text=True,
+                            check=False)
+    assert marker.read_text() == "invoked\n" if marker.exists() else False, "compiler was not invoked"
+    assert failed.returncode == 1, f"unexpected runner exit: {failed.returncode}"
+    assert "returned non-zero exit status 73" in failed.stderr, "compiler failure was not reported"
+
+
 def main() -> None:
     runner = (UNIT / "run.sh").read_text()
     section = runner.split("# --- capacity sampling:", 1)[1].split("\n", 1)[1].split("# --- auto-Vary", 1)[0]
@@ -49,9 +64,7 @@ def main() -> None:
         env["COVERAGE"] = "1"
         subprocess.run(["python3", str(UNIT / "test_stats_capacity.py")], env=env, check=True)
         assert not list(scratch.iterdir()), "standalone capacity output was not cleaned"
-        env.update(CC="/bin/false", COVERAGE="1", CAPACITY_TEST_OUT=str(base / "error"))
-        failed = subprocess.run(["bash", "-eu", "-c", section], env=env, capture_output=True, check=False)
-        assert failed.returncode != 0, "compiler failure was ignored"
+        assert_compiler_failure(section, env, base)
         print("capacity coverage: discovery, override, cleanup and compiler error passed")
 
 

@@ -20,19 +20,18 @@ class StatsConfigTests(unittest.TestCase):
     def check_mode(self, module):
         ng = types.SimpleNamespace(module=module, binary=pathlib.Path("/fixture/nginx"),
                                    runner=["/fixture/runner"], port=20990, origin_port=20991)
+        def inspect(command):
+            config = pathlib.Path(command[command.index("-c") + 1]).read_text(encoding="utf-8")
+            self.assertNotIn("load_module None", config)
+            if module is None:
+                self.assertNotIn("load_module", config)
+            else:
+                self.assertEqual(config.count(f"load_module {module};\n"), 1)
+            self.assertEqual(command[:2], ng.runner + [str(ng.binary)])
+            return config
+
         for name in ("test_admin_raw_zone_labels", "test_admin_stats_reload_restart"):
             with self.subTest(fixture=name, module=module):
-
-                def inspect(command):
-                    config = pathlib.Path(command[command.index("-c") + 1]).read_text()
-                    self.assertNotIn("load_module None", config)
-                    if module is None:
-                        self.assertNotIn("load_module", config)
-                    else:
-                        self.assertEqual(config.count(f"load_module {module};\n"), 1)
-                    self.assertEqual(command[:2], ng.runner + [str(ng.binary)])
-                    return config
-
                 def config_check(command, **kwargs):
                     config = inspect(command)
                     self.assertEqual(command[-1], "-t")
@@ -71,7 +70,7 @@ class StatsFramingTests(unittest.TestCase):
     @staticmethod
     def exposition(zone):
         contract = json.loads((pathlib.Path(__file__).resolve().parent /
-                               "stats-contract.json").read_text())
+                               "stats-contract.json").read_text(encoding="utf-8"))
         escaped = zone.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
         blocks = []
         for family in contract["prometheus_families"]:
@@ -79,6 +78,12 @@ class StatsFramingTests(unittest.TestCase):
             blocks.append(f"# HELP {name} {family['help']}\n"
                           f"# TYPE {name} {family['type']}\n"
                           f'{name}{{zone="{escaped}"}} 0\n')
+        # Registry families follow; an admin-only zone has no vhost samples.
+        for family in contract["vhost_registry"]["families"]:
+            name = family["name"]
+            sample = f'{name}{{zone="{escaped}"}} 0\n' if family["labels"] == ["zone"] else ""
+            blocks.append(f"# HELP {name} {family['help']}\n"
+                          f"# TYPE {name} {family['type']}\n" + sample)
         return blocks
 
     def test_current_families_and_escaped_labels(self):

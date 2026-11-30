@@ -1,0 +1,50 @@
+"""Frozen exposition bytes plus an independent OpenMetrics 1.0 parser."""
+
+import importlib.util
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(scope="module")
+def exposition_binary(tmp_path_factory):
+    spec = importlib.util.spec_from_file_location(
+        "stats_adapter_build", ROOT / "ci/tests/unit/test_stats_adapter.py"
+    )
+    adapter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(adapter)
+    output = tmp_path_factory.mktemp("stats-exposition")
+    adapter.run(output)
+    return output / "test_stats_adapter"
+
+
+def body(binary, mode):
+    return subprocess.check_output([str(binary), mode + "-body"], text=True)
+
+
+@pytest.mark.parametrize("mode", ["prometheus", "openmetrics"], ids=str)
+def test_frozen_exposition_bytes(exposition_binary, mode):
+    expected = (ROOT / "ci/tests/fixtures" / f"stats-{mode}.txt").read_text()
+    assert body(exposition_binary, mode) == expected, f"{mode} frozen exposition changed"
+
+
+def test_openmetrics_strict_parser(exposition_binary):
+    parser = pytest.importorskip("prometheus_client.openmetrics.parser")
+    families = list(parser.text_string_to_metric_families(body(exposition_binary, "openmetrics")))
+    assert len(families) == 43
+    by_name = {family.name: family for family in families}
+    for name, sample_name in (
+        ("cache_turbo_hits", "cache_turbo_hits_total"),
+        ("cache_turbo_vhost_registry_drops", "cache_turbo_vhost_registry_drops_total"),
+        ("cache_turbo_vhost_requests", "cache_turbo_vhost_requests_total"),
+        ("cache_turbo_vhost_backend_errors", "cache_turbo_vhost_backend_errors_total"),
+    ):
+        assert by_name[name].type == "counter"
+        assert {sample.name for sample in by_name[name].samples} == {sample_name}
+    # The historical metadata must fail this independent parser, proving it
+    # discriminates the advertised OpenMetrics counter-family contract.
+    with pytest.raises(ValueError, match="Clashing name"):
+        list(parser.text_string_to_metric_families(body(exposition_binary, "prometheus") + "# EOF\n"))

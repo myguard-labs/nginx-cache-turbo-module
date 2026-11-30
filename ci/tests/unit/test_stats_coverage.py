@@ -45,7 +45,9 @@ def main() -> None:
         assert schema and any(line["count"] > 0 for line in schema[0]["lines"]), \
             "production schema missing from coverage report"
         if os.environ.get("EVIDENCE_REPORT"):
-            Path(os.environ["EVIDENCE_REPORT"]).write_text(report.read_text())
+            Path(os.environ["EVIDENCE_REPORT"]).write_text(
+                report.read_text(encoding="utf-8"), encoding="utf-8"
+            )
         env.update(COVERAGE="0", STATS_TEST_OUT=str(base / "plain"))
         subprocess.run(["python3", str(UNIT / "test_stats_schema.py")], env=env, check=True)
         assert "--coverage" not in json.loads(argv.read_text()), "COVERAGE=0 unexpectedly instrumented"

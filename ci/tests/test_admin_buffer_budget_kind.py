@@ -18,6 +18,7 @@ SCHEMA = Path("src/ngx_http_cache_turbo_stats_schema.h")
 
 class DescriptorKindTest(unittest.TestCase):
     def setUp(self):
+        # unittest cleanups span setUp and the test; a with block cannot.  # pylint: disable=R1732
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -34,6 +35,11 @@ class DescriptorKindTest(unittest.TestCase):
         return subprocess.run([sys.executable, str(self.root / "ci/tools/lint-admin-buffer-budget.py")],
                               capture_output=True, text=True, check=False)
 
+    def test_setup_cleanup_removes_temporary_directory(self):
+        temp_path = self.temp.name
+        self.doCleanups()
+        self.assertFalse(Path(temp_path).exists())
+
     def change_kind(self, key, kind):
         path = self.root / SCHEMA
         schema = path.read_text()
@@ -44,6 +50,13 @@ class DescriptorKindTest(unittest.TestCase):
                                  schema, count=1, flags=re.DOTALL)
         self.assertEqual(count, 1)
         path.write_text(changed)
+
+    def add_to_reply(self, statement):
+        path = self.root / "src/ngx_http_cache_turbo_admin.c"
+        admin = path.read_text()
+        anchor = "    zone = clcf->admin_zone->shm.name;\n"
+        self.assertEqual(admin.count(anchor), 1)
+        path.write_text(admin.replace(anchor, anchor + statement + "\n", 1))
 
     def test_baseline_accepts_counter_gauge_and_breaker_state(self):
         result = self.run_linter()
@@ -67,6 +80,35 @@ class DescriptorKindTest(unittest.TestCase):
         result = self.run_linter()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("hits: unrecognized descriptor type STATE", result.stderr)
+
+    def test_capacity_comparisons_are_not_writes(self):
+        path = self.root / "src/ngx_http_cache_turbo_admin.c"
+        original = path.read_text()
+        for operator in ("==", "!=", "<", "<=", ">", ">="):
+            with self.subTest(operator=operator):
+                path.write_text(original)
+                self.add_to_reply(
+                    f"    if (capacity {operator} 0) {{ return NGX_ERROR; }}")
+                result = self.run_linter()
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_capacity_assignment_is_rejected(self):
+        self.add_to_reply("    capacity = capacity;")
+        result = self.run_linter()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("admin must not adjust the derived capacity", result.stderr)
+
+    def test_capacity_compound_assignment_is_rejected(self):
+        self.add_to_reply("    capacity += 1;")
+        result = self.run_linter()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("admin must not adjust the derived capacity", result.stderr)
+
+    def test_capacity_increment_is_rejected(self):
+        self.add_to_reply("    capacity++;")
+        result = self.run_linter()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("admin must not adjust the derived capacity", result.stderr)
 
 
 if __name__ == "__main__":

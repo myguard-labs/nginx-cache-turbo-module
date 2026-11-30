@@ -89,6 +89,19 @@ def frozen_bodies(values: dict, zone: str) -> dict[str, bytes]:
         assert all(type(value) is int and value >= 0 for value in counters)
     label = metric_label(zone)
     lines: list[str] = []
+    om_lines: list[str] = []
+
+    def metadata(name: str, help_text: str, kind: str) -> None:
+        # OpenMetrics names a counter family without its `_total` sample
+        # suffix; legacy Prometheus text keeps the suffixed name.
+        family = name.removesuffix("_total") if kind == "counter" else name
+        lines.extend((f"# HELP {name} {help_text}\n", f"# TYPE {name} {kind}\n"))
+        om_lines.extend((f"# HELP {family} {help_text}\n", f"# TYPE {family} {kind}\n"))
+
+    def sample(text: str) -> None:
+        lines.append(text)
+        om_lines.append(text)
+
     for family in CONTRACT["prometheus_families"]:
         name = family["name"]
         key = name.removeprefix("cache_turbo_").removesuffix("_total")
@@ -96,27 +109,26 @@ def frozen_bodies(values: dict, zone: str) -> dict[str, bytes]:
         value = values[key]
         if key == "breaker_state":
             value = {"closed": 0, "open": 1, "half-open": 2}[value]
-        lines.extend((f"# HELP {name} {family['help']}\n",
-                      f"# TYPE {name} {family['type']}\n",
-                      f'{name}{{zone="{label}"}} {value}\n'))
+        metadata(name, family["help"], family["type"])
+        sample(f'{name}{{zone="{label}"}} {value}\n')
     for family in registry["families"]:
         name = family["name"]
-        lines.extend((f"# HELP {name} {family['help']}\n", f"# TYPE {name} {family['type']}\n"))
+        metadata(name, family["help"], family["type"])
         if family["labels"] == ["zone"]:
-            lines.append(f'{name}{{zone="{label}"}} {values["vhost_registry_drops"]}\n')
+            sample(f'{name}{{zone="{label}"}} {values["vhost_registry_drops"]}\n')
             continue
         for slot in values["vhosts"]:
             tags = f'zone="{label}",vhost="{metric_label(slot["vhost"])}"'
             if family["labels"][-1] == "result":
                 for result, value in slot["requests"].items():
-                    lines.append(f'{name}{{{tags},result="{result}"}} {value}\n')
+                    sample(f'{name}{{{tags},result="{result}"}} {value}\n')
             else:
                 for backend, reasons in slot["backend_errors"].items():
                     for reason, value in reasons.items():
-                        lines.append(f'{name}{{{tags},backend="{backend}",reason="{reason}"}} {value}\n')
-    prom = "".join(lines).encode()
+                        sample(f'{name}{{{tags},backend="{backend}",reason="{reason}"}} {value}\n')
     return {"json": (json.dumps(values, separators=(",", ":")) + "\n").encode(),
-            "prometheus": prom, "openmetrics": prom + b"# EOF\n"}
+            "prometheus": "".join(lines).encode(),
+            "openmetrics": ("".join(om_lines) + "# EOF\n").encode()}
 
 
 def check_body(name: str, status: int, body: bytes, ctype: str,
@@ -277,6 +289,11 @@ def methods(port: int) -> None:
                  "after_beta": after["autotuned_beta"], "cost_ms": before["cost_ms"], "misses": before["misses"]})
 
 
+def nginx_quote(path: Path) -> str:
+    """Quote a filesystem path as one nginx configuration argument."""
+    return '"' + str(path.resolve()).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nginx-binary", type=Path, required=True)
@@ -291,11 +308,11 @@ def main() -> None:
     args.output.mkdir(parents=True, exist_ok=False)
     (args.output / "logs").mkdir()
     config = args.output.resolve() / "nginx.conf"
-    load_module = f"load_module {args.testkit_module.resolve()};\n" if args.testkit_module else ""
-    load_module += f"load_module {args.module.resolve()};\n" if args.module else ""
+    load_module = f"load_module {nginx_quote(args.testkit_module)};\n" if args.testkit_module else ""
+    load_module += f"load_module {nginx_quote(args.module)};\n" if args.module else ""
     config.write_text(load_module + f'''
-        daemon off; master_process off; pid {args.output.resolve()}/nginx.pid;
-        error_log {args.output.resolve()}/error.log info;
+        daemon off; master_process off; pid {nginx_quote(args.output / "nginx.pid")};
+        error_log {nginx_quote(args.output / "error.log")} info;
         events {{ worker_connections 256; }}
         http {{ access_log off; client_header_buffer_size 32k;
           large_client_header_buffers 8 32k;
@@ -332,6 +349,7 @@ def main() -> None:
             checked = subprocess.run(command + ["-t"], stdout=log, stderr=log,
                                      env=config_check_env(), check=False)
             assert checked.returncode == 0, "native-config-check"
+            # Keep nginx alive through endpoint checks; the outer finally records termination.  # pylint: disable=R1732
             process = subprocess.Popen(command, stdout=log, stderr=log)
             deadline = time.monotonic() + 10
             while True:
@@ -359,18 +377,25 @@ def main() -> None:
                                kind, escaped_expected)
                 methods(args.port)
             (args.output / "responses.json").write_text(json.dumps(ROWS, indent=2) + "\n")
-            print(f"stats-endpoint: PASS {args.case}; {len(ROWS)} response witnesses", flush=True)
     finally:
-        if process is not None:
-            process.terminate()
-            process.wait(timeout=10)
-        origin.stop()
-        (args.output / "cleanup.json").write_text(json.dumps({"nginx_pid": process.pid if process else None,
-            "nginx_returncode": process.returncode if process else None,
-            "origin_stopped": origin._thread is None}) + "\n")
+        try:
+            if process is not None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+        finally:
+            origin.stop()
+            (args.output / "cleanup.json").write_text(json.dumps({"nginx_pid": process.pid if process else None,
+                "nginx_returncode": process.returncode if process else None,
+                # This fixture's cleanup contract is that stop clears Origin's thread handle.  # pylint: disable=W0212
+                "origin_stopped": origin._thread is None}) + "\n")
     errors = (args.output / "error.log").read_text() + (args.output / "stderr.log").read_text()
     for marker in ("[alert]", "[emerg]", "AddressSanitizer", "runtime error:"):
         assert marker not in errors, ("clean-native-log", marker)
+    print(f"stats-endpoint: PASS {args.case}; {len(ROWS)} response witnesses", flush=True)
 
 
 if __name__ == "__main__":

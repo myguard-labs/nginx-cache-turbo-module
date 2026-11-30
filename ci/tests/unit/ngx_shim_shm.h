@@ -452,7 +452,7 @@ ngx_test_unlock_barrier_wait_locked(int phase, const char *participant)
 
     if (clock_gettime(CLOCK_REALTIME, &deadline) != 0) {
         ngx_test_unlock_barrier_timed_out = 1;
-        fprintf(stderr, "  ✗ purge barrier %s could not read clock\n",
+        (void) fprintf(stderr, "  ✗ purge barrier %s could not read clock\n",
                 participant);
         return -1;
     }
@@ -464,7 +464,7 @@ ngx_test_unlock_barrier_wait_locked(int phase, const char *participant)
                                     &deadline);
         if (rc != 0) {
             ngx_test_unlock_barrier_timed_out = 1;
-            fprintf(stderr,
+            (void) fprintf(stderr,
                     "  ✗ purge barrier %s timed out waiting for phase %d"
                     " (pthread rc=%d)\n",
                     participant, phase, rc);
@@ -509,10 +509,19 @@ ngx_slab_alloc_locked(ngx_slab_pool_t *pool, size_t size)
     return p;
 }
 
+static inline void ngx_shmtx_lock(ngx_shmtx_t *mtx);
+static inline void ngx_shmtx_unlock(ngx_shmtx_t *mtx);
+
 static inline void *
 ngx_slab_alloc(ngx_slab_pool_t *pool, size_t size)
 {
-    return ngx_slab_alloc_locked(pool, size);
+    void  *p;
+
+    ngx_shmtx_lock(&pool->mutex);
+    p = ngx_slab_alloc_locked(pool, size);
+    ngx_shmtx_unlock(&pool->mutex);
+
+    return p;
 }
 
 static inline void

@@ -35,6 +35,7 @@ def production_functions():
 
 
 def run(output):
+    output = output.resolve()
     generated, source, module = production_functions()
     mutation = os.environ.get("VHOST_CONFIG_MUTATION", "")
     changes = {

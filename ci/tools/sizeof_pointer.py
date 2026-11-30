@@ -24,6 +24,7 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+from typing import ClassVar
 
 RULE = "c-memcpy-sizeof-pointer"
 CANDIDATES = f"""id: {RULE}
@@ -46,19 +47,19 @@ class Uncertain(Exception):
 
 
 class CXString(ct.Structure):
-    _fields_ = [("data", ct.c_void_p), ("flags", ct.c_uint)]
+    _fields_: ClassVar[list] = [("data", ct.c_void_p), ("flags", ct.c_uint)]
 
 
 class CXCursor(ct.Structure):
-    _fields_ = [("kind", ct.c_uint), ("xdata", ct.c_int), ("data", ct.c_void_p * 3)]
+    _fields_: ClassVar[list] = [("kind", ct.c_uint), ("xdata", ct.c_int), ("data", ct.c_void_p * 3)]
 
 
 class CXType(ct.Structure):
-    _fields_ = [("kind", ct.c_uint), ("data", ct.c_void_p * 2)]
+    _fields_: ClassVar[list] = [("kind", ct.c_uint), ("data", ct.c_void_p * 2)]
 
 
 class CXLocation(ct.Structure):
-    _fields_ = [("data", ct.c_void_p * 2), ("offset", ct.c_uint)]
+    _fields_: ClassVar[list] = [("data", ct.c_void_p * 2), ("offset", ct.c_uint)]
 
 
 class Clang:
@@ -195,11 +196,54 @@ def include_args():
         raise Uncertain("no configured nginx tree; set NGX_SRC_TREE (as for carve-init)")
     tree = max(usable, key=lambda t: (t / "objs/Makefile").stat().st_mtime).resolve()
     makefile = (tree / "objs/Makefile").read_text()
-    match = re.search(r"^ALL_INCS =((?:[^\n]*\\\n)*[^\n]*)", makefile, re.M)
+    match = re.search(r"^ALL_INCS =((?:[^\n]*\\\n)*[^\n]*)", makefile, re.MULTILINE)
     if not match:
         raise Uncertain(f"{tree}: ALL_INCS missing")
-    words = shlex.split(match[1].replace("\\\n", " "))
+    assignments = re.findall(r"^(?:override\s+)?CFLAGS\s*([:+?!]?=)", makefile, re.MULTILINE)
+    if assignments != ["="]:
+        raise Uncertain(f"{tree}: unsupported CFLAGS assignments")
+    flags_match = re.search(r"^CFLAGS\s*=((?:[^\n]*\\\n)*[^\n]*)", makefile, re.MULTILINE)
+    if not flags_match:
+        raise Uncertain(f"{tree}: CFLAGS missing")
+    flags_text = flags_match[1].replace("\\\n", " ")
+    if "$" in flags_text or "`" in flags_text:
+        raise Uncertain(f"{tree}: unsupported CFLAGS expansion")
+    flags = shlex.split(flags_text)
     args = []
+    path_options = ("-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "--sysroot")
+    no_arg = {"-pipe", "-pthread", "-fno-omit-frame-pointer", "-funwind-tables",
+              "-fomit-frame-pointer", "-fno-unwind-tables", "-funsigned-char",
+              "-fsigned-char", "-fshort-enums", "-fno-short-enums"}
+    i = 0
+    while i < len(flags):
+        word = flags[i]
+        option = next((o for o in path_options if word == o or
+                       (o == "-I" and word.startswith("-I") and len(word) > 2) or
+                       (o == "--sysroot" and word.startswith("--sysroot="))), None)
+        if option:
+            if word == option:
+                i += 1
+                if i == len(flags) or flags[i].startswith("-"):
+                    raise Uncertain(f"{tree}: missing path for {option}")
+                value = flags[i]
+            else:
+                value = word[len(option):].lstrip("=")
+            if not value:
+                raise Uncertain(f"{tree}: missing path for {option}")
+            args.extend([option, str((tree / value).resolve())])
+        elif word in ("-D", "-U"):
+            i += 1
+            if i == len(flags) or flags[i].startswith("-"):
+                raise Uncertain(f"{tree}: missing argument for {word}")
+            args.extend([word, flags[i]])
+        elif (word in no_arg or re.fullmatch(r"-[DU].+|-O(?:[0-3sgz]|fast)?|-g[0-9]?|-W[A-Za-z0-9_=,+.-]*|-std=[A-Za-z0-9+._-]+", word)):
+            args.append(word)
+        else:
+            raise Uncertain(f"{tree}: unsupported CFLAGS entry {word!r}")
+        i += 1
+    words = shlex.split(match[1].replace("\\\n", " "))
+    if not words:
+        raise Uncertain(f"{tree}: ALL_INCS empty")
     i = 0
     while i < len(words):
         word = words[i]
@@ -211,8 +255,6 @@ def include_args():
         else:
             raise Uncertain(f"{tree}: unsupported ALL_INCS entry {word!r}")
         i += 1
-    if not args:
-        raise Uncertain(f"{tree}: ALL_INCS empty")
     return [*args, "-I", str(Path("src").resolve())]
 
 

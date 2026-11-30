@@ -793,6 +793,11 @@ ngx_http_cache_turbo_key_cookie_queue(ngx_array_t *slots, ngx_str_t *name,
 {
     ngx_http_cache_turbo_key_cookie_slot_t  *slot;
 
+    /* The key framing stores the name length in four bytes. */
+    if (name->len > UINT32_MAX) {
+        return NGX_ERROR;
+    }
+
     slot = ngx_array_push(slots);
     if (slot == NULL) {
         return NGX_ERROR;
@@ -5247,6 +5252,10 @@ ngx_http_cache_turbo_normalized_args_variable(ngx_http_request_t *r,
         if (*p == '&') {
             n++;
         }
+    }
+
+    if (n > NGX_MAX_SIZE_T_VALUE / sizeof(ngx_str_t)) {
+        return NGX_ERROR;
     }
 
     /* ngx_str_t array needs pointer alignment -> ngx_palloc, NEVER ngx_pnalloc

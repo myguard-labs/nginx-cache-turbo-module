@@ -89,10 +89,14 @@ class CallerOutcomeTests(unittest.TestCase):
         for mode in ("success", "inner", "incomplete", "exception", "io"):
             journal = []
 
-            def instrument(origin, timings, facade, recorder, journal=journal):
+            def instrument(origin, timings, facade, recorder, journal=journal):  # pylint: disable=W0102,W0613
+                # Retain the patched runtime callback signature; only recorder is used here.
+                # Snapshot the per-iteration journal for the patched caller.
                 journal.append(recorder)
 
-            def run(*args, journal=journal, mode=mode):
+            def run(*args, journal=journal, mode=mode):  # pylint: disable=W0102,W0613
+                # Retain the patched runtime callback signature.
+                # Snapshot the per-iteration journal and mode for the patched run.
                 j = journal[0]
                 if j is None:
                     return
@@ -263,7 +267,8 @@ class CallerOutcomeTests(unittest.TestCase):
         def test_probe():
             observed.append("called")
 
-        def run(*args):
+        def run(*args):  # pylint: disable=W0613
+            # Accept the arguments passed by the patched runtime call site.
             runtime.test_probe()
 
         modules = [

@@ -84,6 +84,7 @@ def production():
 
 
 def run(output):
+    output = output.resolve()
     types, implementation = production()
     mutation = os.environ.get("REGISTRY_MUTATION", "")
     changes = {

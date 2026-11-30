@@ -2,6 +2,7 @@
 import hashlib
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -11,9 +12,18 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 CONSUMER = Path('/opt/myguard/tools/changed-coverage')
 CONSUMER_SHA256 = '290223d74ab43406e56ab1a3f9a84d7d3e64b92ad559968183e8f56ca914410e'
+def load_runner(spec):
+    if spec is None:
+        raise ImportError('unable to load coverage runner spec')
+    if spec.loader is None:
+        raise ImportError('coverage runner spec has no loader')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 spec = importlib.util.spec_from_file_location('coverage_run', ROOT / 'ci/coverage/gate/run.py')
-runner = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(runner)
+runner = load_runner(spec)
 
 
 def git(root, *args):
@@ -21,7 +31,10 @@ def git(root, *args):
 
 
 @pytest.fixture
-def repo(tmp_path):
+def repo(tmp_path, monkeypatch):
+    for key in os.environ:
+        if key.startswith('GIT_'):
+            monkeypatch.delenv(key)
     assert hashlib.sha256(CONSUMER.read_bytes()).hexdigest() == CONSUMER_SHA256
     git(tmp_path, 'init', '-q')
     git(tmp_path, 'config', 'user.name', 'Fixture')
@@ -118,7 +131,18 @@ def test_untracked_and_rename(repo):
     git(repo, 'mv', 'src/a.c', 'src/moved.c')
     profile = report(repo, path='src/moved.c')
     result, code = check(repo, profile)
-    assert code == 2 and result['status'] == 'unavailable'
+    assert code == 2 and result == {'status': 'unavailable', 'reason': 'unsafe rename attribution'}
+
+
+@pytest.mark.parametrize('name', ['R0', 'R100', 'R999'])
+def test_status_like_filename_is_not_a_rename(repo, name):
+    path = repo / name
+    path.write_text('before\n')
+    git(repo, 'add', name)
+    git(repo, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'add filename')
+    path.write_text('after\n')
+    result, code = check(repo, repo / 'absent')
+    assert code == 0 and result['status'] == 'not_applicable', result
 
 
 def test_unsafe_path_unavailable(repo):
@@ -129,10 +153,11 @@ def test_unsafe_path_unavailable(repo):
 
 def test_consumer_failure_unavailable(repo, tmp_path):
     bad = tmp_path / 'failed-consumer'
-    bad.write_text('#!/bin/sh\nexit 7\n')
+    bad.write_text("#!/bin/sh\nprintf '%s' '{\"status\":\"pass\"}'\nexit 7\n")
     bad.chmod(0o755)
     result, code = check(repo, repo / 'absent', consumer=bad)
     assert code == 2 and result['status'] == 'unavailable'
+    assert result['reason'] == 'invalid consumer result or exit status'
 
 
 def test_binary_path_unavailable(repo):
@@ -162,3 +187,35 @@ def test_malformed_consumer_status_unavailable(repo, tmp_path, document):
     bad.chmod(0o755)
     result, code = check(repo, repo / 'absent', consumer=bad)
     assert code == 2 and result['status'] == 'unavailable'
+
+
+def test_repo_ignores_inherited_git_environment(tmp_path_factory, monkeypatch, request):
+    sentinel = tmp_path_factory.mktemp('sentinel')
+    clean_env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+    subprocess.run(['git', 'init', '-q', str(sentinel)], check=True, env=clean_env)
+    config = sentinel / '.git/config'
+    original = config.read_bytes()
+    index = sentinel / 'external-index'
+    monkeypatch.setenv('GIT_DIR', str(sentinel / '.git'))
+    monkeypatch.setenv('GIT_WORK_TREE', str(sentinel))
+    monkeypatch.setenv('GIT_INDEX_FILE', str(index))
+    fixture = request.getfixturevalue('repo')
+    assert (fixture / '.git').is_dir()
+    assert config.read_bytes() == original
+    assert not index.exists()
+    assert git(fixture, 'rev-parse', '--show-toplevel') == str(fixture)
+
+
+def test_loaderless_spec_is_rejected_before_module_creation(monkeypatch):
+    spec = importlib.machinery.ModuleSpec('coverage_run', loader=None)
+    called = False
+
+    def unexpected_module_from_spec(_spec):
+        nonlocal called
+        called = True
+        raise AssertionError('module_from_spec must not run without a loader')
+
+    monkeypatch.setattr(importlib.util, 'module_from_spec', unexpected_module_from_spec)
+    with pytest.raises(ImportError, match='coverage runner spec has no loader'):
+        load_runner(spec)
+    assert not called

@@ -206,7 +206,10 @@ The three additional counter families and their exact HELP strings are:
 `result` is exactly `hit` or `miss`; backend/reason pairs are the fixed JSON
 pairs above. Drops have one sample per zone, including disabled zones. Empty
 registries still emit HELP and TYPE for all three families. OpenMetrics uses
-the same samples followed by exactly one `# EOF` line.
+the same samples followed by exactly one `# EOF` line, but its `# HELP` and
+`# TYPE` lines name each counter family without the `_total` suffix (for
+example `cache_turbo_vhost_requests`); samples keep the `_total` name.
+Prometheus text keeps the suffixed name on HELP and TYPE.
 
 On each scrape an aligned request-pool allocation is bounded by configured
 capacity (at most 1024). Under the zone mutex the exporter captures count,

@@ -24,8 +24,13 @@ from pathlib import Path
 _SPEC = importlib.util.spec_from_file_location(
     "coverage_fixture_seal", Path(__file__).with_name("seal.py")
 )
+if _SPEC is None:
+    raise ImportError("unable to create coverage seal module spec")
 _seal = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(_seal)
+_LOADER = _SPEC.loader
+if _LOADER is None:
+    raise ImportError("coverage seal module spec has no loader")
+_LOADER.exec_module(_seal)
 
 
 def _snapshot(root, identity):
@@ -60,17 +65,17 @@ def assemble_fixture_seal(root: Path, inventory_json: bytes) -> bytes:
         resolved = root.resolve(strict=True)
         if not root.is_absolute() or root != resolved or not resolved.is_dir():
             raise ValueError("source_root: expected canonical directory")
-        document = _seal._document(
+        document = _seal._document(  # pylint: disable=protected-access
             inventory_json, "schema_version identity", "inventory"
         )
         identity = copy.deepcopy(document["identity"])
-        _seal._object(identity, "source_root candidate base config files", "identity")
+        _seal._object(identity, "source_root candidate base config files", "identity")  # pylint: disable=protected-access
         if not isinstance(identity["files"], list):
             raise ValueError("identity.files: expected inventory")  # noqa: TRY004
         for item in identity["files"]:
-            _seal._object(item, "path roles", "identity.files")
+            _seal._object(item, "path roles", "identity.files")  # pylint: disable=protected-access
             item["sha256"] = "0" * 64
-        _seal._identity(identity, root, "identity")
+        _seal._identity(identity, root, "identity")  # pylint: disable=protected-access
         before = _snapshot(root, identity)
         after = _snapshot(root, identity)
         if before != after:
@@ -192,13 +197,14 @@ UNIT_REPORTS = {
 
 
 def _json(path):
-    data = Path(path).read_bytes()
+    with Path(path).open("rb") as stream:
+        data = stream.read(LIMIT + 1)
     if len(data) > LIMIT:
         raise ValueError("capture JSON exceeds size limit")
     return json.loads(
         data.decode("utf-8"),
-        object_pairs_hook=_seal._pairs,
-        parse_constant=_seal._constant,
+        object_pairs_hook=_seal._pairs,  # pylint: disable=protected-access
+        parse_constant=_seal._constant,  # pylint: disable=protected-access
     )
 
 
@@ -263,10 +269,19 @@ def _git(root, *args):
 
 def _candidate(root):
     paths = _git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z")
+    deleted = set(_git(root, "ls-files", "--deleted", "-z").decode("utf-8").split("\0"))
     files = {}
     for name in paths.decode("utf-8").split("\0"):
         if name:
-            files[str(_path(str(root / name)))] = _hash(root / name)
+            path = _path(str(root / name))
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                if name in deleted:
+                    # The binary diff and raw index below still bind deletions.
+                    continue
+                raise
+            files[str(path)] = _hash(path)
     index = Path(_git(root, "rev-parse", "--git-path", "index").decode().strip())
     if not index.is_absolute():
         index = root / index
@@ -285,7 +300,7 @@ def _key(value):
 
 def _validate_build_input(plan, entry):
     """Admit only the two shipped noncoverage Makefile object templates."""
-    _seal._object(
+    _seal._object(  # pylint: disable=protected-access
         entry, "id source directory arguments output link_only kind", "build_input"
     )
     _argv(entry["arguments"])
@@ -392,7 +407,7 @@ def _validate_report_scope(plan, profile, entry):
     ):
         raise ValueError("unsupported unit-only source/vector/report association")
     identity = entry.get("unit_identity")
-    _seal._object(identity, "source_site rationale test_step", "unit_identity")
+    _seal._object(identity, "source_site rationale test_step", "unit_identity")  # pylint: disable=protected-access
     if (
         identity["source_site"] != f"ci/tests/unit/run.sh:{site}"
         or identity["rationale"] != rationale
@@ -419,18 +434,18 @@ def _unit_records(document, root, entry):
 def _validate_inactive(plan, profile, entry):
     """A finite declaration, never a classification learned from absent counters."""
     identity = entry["inactive_identity"]
-    _seal._object(
+    _seal._object(  # pylint: disable=protected-access
         identity,
         "configuration dependencies macros_sha256 preprocessed_sha256 links",
         "inactive_identity",
     )
-    configure = profile.get("configure")
+    configure_entry = profile.get("configure")
     root = Path(plan["source_root"])
     source, output = _path(entry["source"]), _path(entry["output"])
     if (
         profile["id"] not in ("runtime", "testkit")
-        or configure is None
-        or identity["configuration"] != _key([plan["identity"]["config"], configure])
+        or configure_entry is None
+        or identity["configuration"] != _key([plan["identity"]["config"], configure_entry])
         or entry["kind"] != "object"
         or output.suffix != ".o"
         or entry["notes"] != str(output.with_suffix(".gcno"))
@@ -467,9 +482,9 @@ def _validate_inactive(plan, profile, entry):
         ):
             raise ValueError("inactive probe lacks independently inventoried source")
     elif (
-        source.parent != Path(configure["directory"]) / "objs"
+        source.parent != Path(configure_entry["directory"]) / "objs"
         or source.name not in ("ngx_modules.c", "ngx_http_cache_turbo_module_modules.c")
-        or str(source) not in configure["generated"]
+        or str(source) not in configure_entry["generated"]
     ):
         raise ValueError("source outside finite inactive configure-generated class")
     for path, digest in dependencies.items():
@@ -491,7 +506,7 @@ def _validate_inactive(plan, profile, entry):
 
 def _registration_content(source):
     """Recognize the two nginx configure data-only registration templates."""
-    text = re.sub(r"\s+", "", Path(source).read_text())
+    text = re.sub(r"\s+", "", Path(source).read_text(encoding="utf-8"))
     names = re.findall(r"externngx_module_t(ngx_[a-z0-9_]+_module);", text)
     if not names or len(names) != len(set(names)):
         raise ValueError("invalid inactive registration declarations")
@@ -526,9 +541,9 @@ def _inactive_preprocess_argv(entry, macros):
 def _inactive_inputs(directory, plan, phase, entry, key):
     identity = entry["inactive_identity"]
     _configured(directory, plan, phase)
-    configure = _configure_entry(plan, phase)
+    configure_entry = _configure_entry(plan, phase)
     receipt = (
-        directory / "records" / ("configure-" + _key([phase, configure]) + ".json")
+        directory / "records" / ("configure-" + _key([phase, configure_entry]) + ".json")
     )
     proof = {"configure_receipt": _hash(receipt)}
     for field, macros in (("macros", True), ("preprocessed", False)):
@@ -556,7 +571,7 @@ def _inactive_object(directory, plan, entry):
         _successful(result, diagnostics=True)
         if result["argv"] != [plan["tools"][tool]["path"], "--version"]:
             raise ValueError("inactive tool version receipt mismatch")
-        first = Path(result["stdout"]).read_text().splitlines()[0]
+        first = Path(result["stdout"]).read_text(encoding="utf-8").splitlines()[0]
         match = re.search(r"(?:^|\s)(14\.([0-9])\.[0-9]+)$", first)
         if match is None:
             raise ValueError("unsupported inactive GCC notes version")
@@ -587,18 +602,18 @@ def _inactive_object(directory, plan, entry):
         or struct.unpack_from("<H", data, size - 12)[0] != size
     ):
         raise ValueError("inactive output is not a supported relocatable ELF object")
-    start = struct.unpack_from("<Q" if bits == 2 else "<I", data, offset)[0]
+    section_start = struct.unpack_from("<Q" if bits == 2 else "<I", data, offset)[0]
     stride = struct.unpack_from("<H", data, entsize)[0]
     number = struct.unpack_from("<H", data, count)[0]
     if (
         stride != (64 if bits == 2 else 40)
         or not number
-        or start < size
-        or start + stride * number > len(data)
+        or section_start < size
+        or section_start + stride * number > len(data)
     ):
         raise ValueError("invalid inactive ELF section table")
     executable = False
-    for pos in range(start, start + stride * number, stride):
+    for pos in range(section_start, section_start + stride * number, stride):
         flags = struct.unpack_from("<Q" if bits == 2 else "<I", data, pos + 8)[0]
         length = struct.unpack_from(
             "<Q" if bits == 2 else "<I", data, pos + (32 if bits == 2 else 20)
@@ -614,19 +629,19 @@ def _inactive_object(directory, plan, entry):
 
 def _inactive_verify(directory, plan, phase, entry, proof):
     identity = entry["inactive_identity"]
-    configure = _configure_entry(plan, phase)
+    configure_entry = _configure_entry(plan, phase)
     receipt = (
-        directory / "records" / ("configure-" + _key([phase, configure]) + ".json")
+        directory / "records" / ("configure-" + _key([phase, configure_entry]) + ".json")
     )
     if proof["configure_receipt"] != _hash(receipt) or os.path.lexists(
         entry["counters"]
     ):
         raise ValueError("inactive configure receipt changed or unexpected counters")
     if Path(entry["source"]).name == "ngx_http_cache_turbo_probe.c":
-        macros = Path(proof["macros"]["stdout"]).read_text()
+        macros = Path(proof["macros"]["stdout"]).read_text(encoding="utf-8")
         if re.search(r"^#\s*define\s+NGX_TEST_HARNESS\b", macros, re.MULTILINE):
             raise ValueError("inactive runtime probe has live testkit macro")
-        if "#ifdef NGX_TEST_HARNESS" not in Path(entry["source"]).read_text():
+        if "#ifdef NGX_TEST_HARNESS" not in Path(entry["source"]).read_text(encoding="utf-8"):
             raise ValueError("inactive runtime probe guard missing")
     else:
         _registration_content(entry["source"])
@@ -650,7 +665,7 @@ def _inactive_gcov(result, entry, version):
         + entry["counters"]
         + ":cannot open data file, assuming not executed\n"
     )
-    if Path(result["stderr"]).read_text() != expected or _json(result["stdout"]) != {
+    if Path(result["stderr"]).read_text(encoding="utf-8") != expected or _json(result["stdout"]) != {
         "format_version": "2",
         "gcc_version": version,
         "current_working_directory": entry["directory"],
@@ -663,7 +678,7 @@ def _inactive_gcov(result, entry, version):
 
 
 def _validate(plan):
-    _seal._object(
+    _seal._object(  # pylint: disable=protected-access
         plan,
         "schema_version source_root identity inputs profiles merge tools platform",
         "plan",
@@ -673,19 +688,19 @@ def _validate(plan):
     root = _path(plan["source_root"])
     if not root.is_dir() or plan["platform"] not in ("unix64", "unix32"):
         raise ValueError("invalid source root or ABI platform")
-    _seal._object(plan["identity"], "candidate base config", "plan.identity")
-    _seal._object(
+    _seal._object(plan["identity"], "candidate base config", "plan.identity")  # pylint: disable=protected-access
+    _seal._object(  # pylint: disable=protected-access
         plan["tools"], "compiler linker gcov gcovr dependency_extractor", "tools"
     )
     for tool in plan["tools"].values():
-        _seal._object(tool, "path sha256", "tool")
+        _seal._object(tool, "path sha256", "tool")  # pylint: disable=protected-access
         if _tool_hash(tool["path"]) != tool["sha256"]:
             raise ValueError("pinned tool identity mismatch")
     if not isinstance(plan["inputs"], list) or not plan["inputs"]:
         raise ValueError("missing independently inventoried inputs")
     paths, roles = set(), set()
     for item in plan["inputs"]:
-        _seal._object(item, "path sha256 roles", "input")
+        _seal._object(item, "path sha256 roles", "input")  # pylint: disable=protected-access
         path = _path(item["path"])
         if str(path) in paths or _hash(path) != item["sha256"]:
             raise ValueError("duplicate or mismatched input")
@@ -722,7 +737,7 @@ def _validate(plan):
     outputs, step_ids = set(), set()
     for profile in profiles:
         fields = "id compiles links steps report"
-        _seal._object(
+        _seal._object(  # pylint: disable=protected-access
             profile,
             fields
             + (" configure" if "configure" in profile else "")
@@ -744,26 +759,26 @@ def _validate(plan):
                     raise ValueError("duplicate build output or input/output overlap")
                 outputs.add(name)
         if "configure" in profile:
-            configure = profile["configure"]
-            _seal._object(
-                configure, "directory arguments inputs generated", "configure"
+            configure_entry = profile["configure"]
+            _seal._object(  # pylint: disable=protected-access
+                configure_entry, "directory arguments inputs generated", "configure"
             )
-            build = _path(configure["directory"])
-            _argv(configure["arguments"])
-            if profile["id"] == "unit" or configure["arguments"][0] != "./configure":
+            build = _path(configure_entry["directory"])
+            _argv(configure_entry["arguments"])
+            if profile["id"] == "unit" or configure_entry["arguments"][0] != "./configure":
                 raise ValueError("reserved configure phase/command boundary")
-            if not isinstance(configure["inputs"], dict) or not configure["inputs"]:
+            if not isinstance(configure_entry["inputs"], dict) or not configure_entry["inputs"]:
                 raise ValueError("missing configure input identity")
-            for name, digest in configure["inputs"].items():
+            for name, digest in configure_entry["inputs"].items():
                 _path(name)
                 if (
                     not isinstance(digest, str)
                     or re.fullmatch(r"[0-9a-f]{64}", digest) is None
                 ):
                     raise ValueError("invalid configure input identity")
-            if str(build / "configure") not in configure["inputs"]:
+            if str(build / "configure") not in configure_entry["inputs"]:
                 raise ValueError("configure script omitted from input identity")
-            generated = configure["generated"]
+            generated = configure_entry["generated"]
             if not isinstance(generated, list) or any(
                 not isinstance(name, str) for name in generated
             ):
@@ -785,14 +800,14 @@ def _validate(plan):
                     not _path(name).is_relative_to(build)
                     or name in outputs
                     or name in paths
-                    or name in configure["inputs"]
+                    or name in configure_entry["inputs"]
                 ):
                     raise ValueError("duplicate/overlapping configure output")
                 outputs.add(name)
         if not isinstance(profile["compiles"], list) or not profile["compiles"]:
             raise ValueError("missing expected compilations")
         for entry in profile["compiles"]:
-            _seal._object(
+            _seal._object(  # pylint: disable=protected-access
                 entry,
                 "source directory arguments output kind notes counters report_sources zero_branch_allowed link_only"
                 + (" report_scope" if "report_scope" in entry else "")
@@ -850,7 +865,7 @@ def _validate(plan):
         ):
             raise ValueError("missing expected link inventory")
         for link in profile["links"]:
-            _seal._object(link, "directory arguments output inputs", "link")
+            _seal._object(link, "directory arguments output inputs", "link")  # pylint: disable=protected-access
             _path(link["directory"])
             _argv(link["arguments"])
             if (
@@ -893,8 +908,8 @@ def _validate(plan):
         if not isinstance(profile["steps"], list) or not profile["steps"]:
             raise ValueError("missing selected execution steps")
         for step in profile["steps"]:
-            _seal._object(step, "id argv", "step")
-            _seal._string(step["id"], "step.id")
+            _seal._object(step, "id argv", "step")  # pylint: disable=protected-access
+            _seal._string(step["id"], "step.id")  # pylint: disable=protected-access
             _argv(step["argv"])
             if step["id"] in CONTROL_SCRIPTS:
                 expected = [
@@ -908,10 +923,10 @@ def _validate(plan):
             if step["id"] in step_ids:
                 raise ValueError("duplicate execution step")
             step_ids.add(step["id"])
-        report = profile["report"]
-        _seal._object(report, "path arguments", "report")
-        _argv(report["arguments"])
-        name = str(_path(report["path"]))
+        report_spec = profile["report"]
+        _seal._object(report_spec, "path arguments", "report")  # pylint: disable=protected-access
+        _argv(report_spec["arguments"])
+        name = str(_path(report_spec["path"]))
         if name in outputs or name in paths:
             raise ValueError("duplicate report path")
         outputs.add(name)
@@ -935,7 +950,7 @@ def _validate(plan):
                 raise ValueError(
                     "link input outside profile compilation/static inventory"
                 )
-    _seal._object(plan["merge"], "path arguments", "merge")
+    _seal._object(plan["merge"], "path arguments", "merge")  # pylint: disable=protected-access
     _argv(plan["merge"]["arguments"])
     name = str(_path(plan["merge"]["path"]))
     if name in outputs or name in paths:
@@ -951,7 +966,7 @@ def _validate(plan):
             for role in sorted(_seal.REQUIRED)
         ],
     )
-    _seal._identity(check, root, "plan.identity")
+    _seal._identity(check, root, "plan.identity")  # pylint: disable=protected-access
     config = plan["identity"]["config"]
     steps = [step for profile in profiles for step in profile["steps"]]
     if config["selected_tests"] != [s["id"] for s in steps] or config[
@@ -977,6 +992,17 @@ def start(plan_path, directory):
     directory = _path(str(directory))
     if directory.exists() or any(Path(path).exists() for path in outputs):
         raise ValueError("capture/output/counter paths must be fresh and absent")
+    if directory.is_relative_to(root):
+        # The capture writes must stay outside the complete source census.
+        # A trailing slash asks Git about the directory, not a matching file.
+        try:
+            _git(root, "check-ignore", "--", directory.relative_to(root).as_posix() + "/")
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode != 1:
+                raise
+            raise ValueError(
+                "capture directory must be outside source_root or Git-ignored"
+            ) from exc
     for profile in plan["profiles"]:
         for entry in profile.get("build_inputs", []):
             _build_input_clean(entry)
@@ -1023,7 +1049,7 @@ def start(plan_path, directory):
             root,
         )
         _successful(result, diagnostics=True)
-        text = Path(result["stdout"]).read_text().splitlines()
+        text = Path(result["stdout"]).read_text(encoding="utf-8").splitlines()
         if not text:
             raise ValueError("missing tool version output")
         expected = plan["identity"]["config"].get(name + "_version")
@@ -1037,7 +1063,8 @@ def start(plan_path, directory):
         shim.write_text(
             "#!/bin/sh\nexec env -u OPENROUTER_API_KEY PYTHONDONTWRITEBYTECODE=1 "
             + shlex.join([sys.executable, script, action, str(directory)])
-            + ' "$@"\n'
+            + ' "$@"\n',
+            encoding="utf-8",
         )
         shim.chmod(0o700)
 
@@ -1115,6 +1142,15 @@ def _evidence(path, result):
     ]
 
 
+def _counter_snapshot(path):
+    """Observe writes, including identical-byte rewrites, without clearing counts."""
+    path = Path(path)
+    if not path.exists():
+        return None
+    info = path.stat()
+    return [_hash(path), info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns]
+
+
 def execute(directory, identifier, argv):
     directory, state = _state(directory)
     phase = os.environ.get("CT_COVERAGE_PHASE")
@@ -1146,9 +1182,28 @@ def execute(directory, identifier, argv):
         if _tool_hash(tool["path"]) != tool["sha256"]:
             raise ValueError("auxiliary control compiler identity changed")
         overrides = {"CC": tool["path"]}
+    unit_counters = {
+        entry["counters"]: _counter_snapshot(entry["counters"])
+        for profile in state["plan"]["profiles"]
+        if profile["id"] == phase
+        for entry in profile["compiles"]
+        if entry.get("report_scope") == "unit-only"
+        and entry["unit_identity"]["test_step"] == identifier
+    }
+    # Unit-only counters have one designated writer step. Mark only metadata:
+    # a same-byte rewrite within one filesystem clock tick must remain visible.
+    # Like the capture as a whole, this assumes no concurrent unrelated writer.
+    counter_times = {}
     active = directory / "step-active.json"
     _write(active, {"phase": phase, "id": identifier, "argv": argv})
+    succeeded = False
     try:
+        for name, before in unit_counters.items():
+            if before is not None:
+                info = Path(name).stat()
+                counter_times[name] = (info.st_atime_ns, info.st_mtime_ns)
+                os.utime(name, ns=(info.st_atime_ns, 0))
+                unit_counters[name] = _counter_snapshot(name)
         result = _run(
             directory,
             _key(["step", identifier]),
@@ -1156,11 +1211,30 @@ def execute(directory, identifier, argv):
             state["plan"]["source_root"],
             overrides,
         )
+        succeeded = result["returncode"] == 0
     finally:
-        active.unlink()
+        try:
+            counter_after = {name: _counter_snapshot(name) for name in unit_counters}
+        finally:
+            try:
+                for name, times in counter_times.items():
+                    # Restore untouched/error paths without clearing counts.
+                    if Path(name).exists() and (
+                        not succeeded or Path(name).stat().st_mtime_ns == 0
+                    ):
+                        os.utime(name, ns=times)
+            finally:
+                active.unlink()
+    if unit_counters:
+        result["unit_counters"] = {
+            name: [before, counter_after[name]]
+            for name, before in unit_counters.items()
+        }
     _write(directory / "records" / ("step-" + _key(identifier) + ".json"), result)
     for stream in ("stdout", "stderr"):
-        getattr(sys, stream).write(Path(result[stream]).read_text(errors="replace"))
+        getattr(sys, stream).write(
+            Path(result[stream]).read_text(encoding="utf-8", errors="replace")
+        )
     _successful(result)
     if (directory / "control-invalid.json").exists():
         raise ValueError("candidate action violated auxiliary control boundary")
@@ -1294,7 +1368,9 @@ def configure(directory, argv):
         record["generated"] = {name: _hash(name) for name in entry["generated"]}
     _write(path, record)
     for stream in ("stdout", "stderr"):
-        getattr(sys, stream).write(Path(result[stream]).read_text(errors="replace"))
+        getattr(sys, stream).write(
+            Path(result[stream]).read_text(encoding="utf-8", errors="replace")
+        )
     _successful(result)
     _configured(directory, plan, phase)
 
@@ -1367,7 +1443,9 @@ def _configure_probe(directory, plan, phase, argv):
                 )
     _write(receipt, {"result": result, "source": saved_source, "outputs": outputs})
     for stream in ("stdout", "stderr"):
-        getattr(sys, stream).write(Path(result[stream]).read_text(errors="replace"))
+        getattr(sys, stream).write(
+            Path(result[stream]).read_text(encoding="utf-8", errors="replace")
+        )
     return result["returncode"]
 
 
@@ -1425,7 +1503,7 @@ def _build_input_record(directory, plan, entry):
     record = _json(path)
     lock = path.with_suffix(".lock")
     if (
-        lock.read_text() != _key(record)
+        lock.read_text(encoding="utf-8") != _key(record)
         or record["entry"] != entry
         or record["phase"] != "unit"
         or record["result"]["argv"] != entry["arguments"]
@@ -1501,7 +1579,7 @@ def _build_input_compile(directory, plan, entry, argv):
         "output": output,
     }
     _write(path, record)
-    lock.write_text(_key(record))
+    lock.write_text(_key(record), encoding="utf-8")
     return 0
 
 
@@ -1571,7 +1649,7 @@ def compiler(directory, arguments):
             link["directory"],
         )
         _successful(probe, diagnostics=True)
-        selected = Path(probe["stdout"]).read_text().strip()
+        selected = Path(probe["stdout"]).read_text(encoding="utf-8").strip()
         resolved = shutil.which(selected)
         linker = plan["tools"]["linker"]
         if (
@@ -1768,6 +1846,7 @@ def checkpoint(directory, phase):
         raise ValueError("invalid capture phase")
     (profile,) = profiles
     expected_records = {}
+    step_results = {}
     artifacts = _configured(directory, plan, phase)
     for step in profile["steps"]:
         path = directory / "records" / ("step-" + _key(step["id"]) + ".json")
@@ -1775,6 +1854,7 @@ def checkpoint(directory, phase):
         if result["argv"] != step["argv"]:
             raise ValueError("selected test result mismatch")
         _successful(result)
+        step_results[step["id"]] = result
         artifacts.extend(_evidence(path, result))
     for entry in profile.get("build_inputs", []):
         path, record = _build_input_record(directory, plan, entry)
@@ -1869,6 +1949,26 @@ def checkpoint(directory, phase):
             artifacts.append(
                 {"path": entry[field], "sha256": _hash(entry[field]), "roles": [role]}
             )
+        if entry.get("report_scope") == "unit-only":
+            witnesses = step_results[entry["unit_identity"]["test_step"]].get(
+                "unit_counters", {}
+            )
+            witness = (
+                witnesses.get(entry["counters"])
+                if isinstance(witnesses, dict)
+                else None
+            )
+            if (
+                not isinstance(witness, list)
+                or len(witness) != 2
+                or witness[0] == witness[1]
+                or not isinstance(witness[1], list)
+                or len(witness[1]) != 5
+                or witness[1][0] != _hash(entry["counters"])
+            ):
+                raise ValueError(
+                    "unit-only counter lacks designated selected test update"
+                )
         gcov = plan["tools"]["gcov"]
         if _tool_hash(gcov["path"]) != gcov["sha256"]:
             raise ValueError("gcov identity changed")

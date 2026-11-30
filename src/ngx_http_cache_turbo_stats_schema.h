@@ -457,16 +457,23 @@ ngx_http_cache_turbo_stats_vhost_sample(ngx_http_cache_turbo_stats_writer_t *w,
     CT_STATS_LITERAL(w, "\n");
 }
 
+/* Text modes preserve legacy Prometheus metadata and OpenMetrics family names. */
+#define CT_STATS_TEXT_PROMETHEUS 1
+#define CT_STATS_TEXT_OPENMETRICS 2
+
 static void
 ngx_http_cache_turbo_stats_vhosts_prom(ngx_http_cache_turbo_stats_writer_t *w,
     const ngx_http_cache_turbo_stats_snapshot_t *snapshot, ngx_str_t zone,
-    ngx_flag_t measure)
+    ngx_flag_t measure, ngx_flag_t openmetrics)
 {
     ngx_uint_t f, i, b, j;
     ngx_str_t name, help;
 
     for (f = 0; f < 3; f++) {
         name = ngx_http_cache_turbo_stats_vhost_families[f].name;
+        if (openmetrics) {
+            name.len -= sizeof("_total") - 1;
+        }
         help = ngx_http_cache_turbo_stats_vhost_families[f].help;
         CT_STATS_LITERAL(w, "# HELP ");
         ngx_http_cache_turbo_stats_write(w, name.data, name.len);
@@ -511,11 +518,14 @@ ngx_http_cache_turbo_stats_render(
     const ngx_http_cache_turbo_stats_descriptor_t *d, *ordered[CT_STATS_COUNT];
     ngx_http_cache_turbo_stats_writer_t           w;
     ngx_atomic_uint_t                            value;
-    ngx_str_t                                    state;
+    ngx_str_t                                    state, family;
     const char                                  *name;
     size_t                                       i, count;
     uintmax_t                                    seconds;
 
+    if (prometheus < 0 || prometheus > CT_STATS_TEXT_OPENMETRICS) {
+        return NGX_ERROR;
+    }
     if (snapshot->vhost_count > CT_STATS_VHOST_MAX
         || (snapshot->vhost_count != 0 && snapshot->vhosts == NULL))
     {
@@ -558,12 +568,18 @@ ngx_http_cache_turbo_stats_render(
     for (i = 0; i < count; i++) {
         d = ordered[i];
         if (prometheus) {
+            family = d->prom_name;
+            if (prometheus == CT_STATS_TEXT_OPENMETRICS
+                && d->kind == CT_STATS_COUNTER)
+            {
+                family.len -= sizeof("_total") - 1;
+            }
             CT_STATS_LITERAL(&w, "# HELP ");
-            ngx_http_cache_turbo_stats_write(&w, d->prom_name.data, d->prom_name.len);
+            ngx_http_cache_turbo_stats_write(&w, family.data, family.len);
             CT_STATS_LITERAL(&w, " ");
             ngx_http_cache_turbo_stats_write(&w, d->help.data, d->help.len);
             CT_STATS_LITERAL(&w, "\n# TYPE ");
-            ngx_http_cache_turbo_stats_write(&w, d->prom_name.data, d->prom_name.len);
+            ngx_http_cache_turbo_stats_write(&w, family.data, family.len);
             if (d->kind == CT_STATS_COUNTER) {
                 CT_STATS_LITERAL(&w, " counter\n");
             } else {
@@ -619,7 +635,8 @@ ngx_http_cache_turbo_stats_render(
         }
     }
     if (prometheus) {
-        ngx_http_cache_turbo_stats_vhosts_prom(&w, snapshot, zone, measure);
+        ngx_http_cache_turbo_stats_vhosts_prom(&w, snapshot, zone, measure,
+            prometheus == CT_STATS_TEXT_OPENMETRICS);
     } else {
         ngx_http_cache_turbo_stats_vhosts_json(&w, snapshot, measure);
         CT_STATS_LITERAL(&w, "}\n");

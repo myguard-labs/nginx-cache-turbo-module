@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 def run(output: Path) -> None:
+    output = output.resolve()
     module = (ROOT / "src/ngx_http_cache_turbo_module.h").read_text()
     source = (ROOT / "src/ngx_http_cache_turbo_shm.c").read_text()
     end = module.index("} ngx_http_cache_turbo_stats_t;")

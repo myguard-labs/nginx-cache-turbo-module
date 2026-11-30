@@ -134,6 +134,7 @@ def production():
 
 
 def run(output):
+    output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     types, blocks, bodies, census = production()
     generated = {

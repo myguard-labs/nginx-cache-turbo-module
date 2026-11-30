@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <stddef.h>
 typedef unsigned char u_char;
 typedef uintptr_t ngx_uint_t;
 typedef intptr_t ngx_int_t;
@@ -31,16 +32,23 @@ static int ngx_http_cache_turbo_module=0;
 #define vhost_get_ngx_http_cache_turbo_module(cf) ((cf)->scf)
 #define vhost_get_ngx_http_core_module(cf) ((cf)->cscf)
 static size_t ngx_pagesize=4096;
-static unsigned char arena[262144];
-static size_t used;
+/* Allocated storage provides struct alignment and has no declared type. */
+#define POOL_BYTES 262144
+static void *allocations[POOL_BYTES / 16];
+static size_t used, allocation_count;
 static int alloc_calls, fail_alloc, fail_push, fail_shared;
 static ngx_shm_zone_t shared;
 static void *ngx_pcalloc(void *pool,size_t n) {
     (void)pool;
     if (++alloc_calls==fail_alloc) return NULL;
+    if (n>POOL_BYTES-used || allocation_count>=POOL_BYTES/16) abort();
     n=(n+15)&~(size_t)15;
-    if (used+n>sizeof(arena)) abort();
-    void *p=arena+used;used+=n;memset(p,0,n);return p;
+    if (n>POOL_BYTES-used) abort();
+    void *p=calloc(1,n ? n : 1);
+    if (!p) return NULL;
+    allocations[allocation_count++]=p;
+    used+=n;
+    return p;
 }
 static ngx_array_t *ngx_array_create(void *pool,ngx_uint_t count,size_t size) {
     (void)count;
@@ -71,7 +79,31 @@ static void ngx_http_cache_turbo_shm_init_zone(void) {}
 static int checks;
 #define CHECK(condition,name) do {checks++;if(!(condition)){(void)fprintf(stderr,"FAIL %s\n",name);exit(1);}} while(0)
 static ngx_str_t str(const char *s) {ngx_str_t v={strlen(s),(u_char *)s};return v;}
-static void reset(void) {used=0;alloc_calls=fail_alloc=fail_push=fail_shared=0;memset(&shared,0,sizeof(shared));}
+static void reset(void) {
+    while (allocation_count) {
+        free(allocations[--allocation_count]);
+        allocations[allocation_count]=NULL;
+    }
+    used=0;alloc_calls=fail_alloc=fail_push=fail_shared=0;memset(&shared,0,sizeof(shared));
+}
+static void test_pool_storage(void) {
+    reset();
+    CHECK(ngx_pcalloc(NULL,1)!=NULL,"pool-odd-allocation");
+    max_align_t *aligned=ngx_pcalloc(NULL,sizeof(*aligned));
+    CHECK(aligned!=NULL && (uintptr_t)aligned % _Alignof(max_align_t)==0,"pool-base-alignment");
+    ngx_array_t *array=ngx_pcalloc(NULL,sizeof(*array));
+    CHECK(array!=NULL && array->elts==NULL && array->nelts==0,"pool-zeroed-struct");
+    array->nelts=7;
+    CHECK(array->nelts==7,"pool-typed-write");
+    fail_alloc=4;
+    CHECK(ngx_pcalloc(NULL,1)==NULL && alloc_calls==4,"pool-injection-order");
+    CHECK(array->nelts==7,"pool-oom-preserves-live-block");
+    reset();
+    CHECK(ngx_pcalloc(NULL,POOL_BYTES)!=NULL,"pool-exact-byte-budget");
+    reset();
+    CHECK(ngx_pcalloc(NULL,0)!=NULL,"pool-zero-size");
+    reset();
+}
 static void test_zone_options(void) {
     ngx_str_t args[8];ngx_array_t arguments={args,3};ngx_http_cache_turbo_srv_conf_t scf={0};ngx_http_core_srv_conf_t cscf={0};ngx_conf_t cf={NULL,&arguments,&scf,&cscf};
     reset();CHECK(ngx_http_cache_turbo_create_srv_conf(&cf)!=NULL,"server-conf-create");
@@ -100,13 +132,15 @@ static void test_identity_bindings(void) {
     longname[255]='a';cscf.server_name=str(longname);scf.vhost_override=(ngx_str_t){0};CHECK(ngx_http_cache_turbo_vhost_collect(&cf,&loc)==NGX_CONF_OK && loc.vhost_binding==NULL,"disabled0-skips-automatic-bound");zone.vhost_capacity=64;CHECK(ngx_http_cache_turbo_vhost_collect(&cf,&loc)!=NGX_CONF_OK,"automatic256-rejected");longname[255]=0;cscf.server_name=str(longname);CHECK(ngx_http_cache_turbo_vhost_collect(&cf,&loc)==NGX_CONF_OK,"automatic255");
     const char *identities[]={"mixed.example","mixed.examplf","*.mixed.example","~^MiXeD[.]example$",""};
     for(int i=0;i<5;i++){cscf.server_name=str(identities[i]);CHECK(ngx_http_cache_turbo_vhost_collect(&cf,&loc)==NGX_CONF_OK,"canonical-collect");CHECK(loc.vhost_binding->identity.len==strlen(identities[i]) && !memcmp(loc.vhost_binding->identity.data,identities[i],strlen(identities[i])),"canonical-own-server");CHECK(loc.vhost_binding->slot==NULL,"pending-slot-null");ngx_http_cache_turbo_vhost_binding_t *b=loc.vhost_binding;CHECK(ngx_http_cache_turbo_vhost_collect(&cf,&loc)==NGX_CONF_OK && loc.vhost_binding==b,"dedup-exact");}
-    scf.vhost_override=str("manual");CHECK(ngx_http_cache_turbo_vhost_collect(&cf,&loc)==NGX_CONF_OK && loc.vhost_binding->identity.len==6,"override-wins");
+    scf.vhost_override=str("manual");CHECK(ngx_http_cache_turbo_vhost_collect(&cf,&loc)==NGX_CONF_OK && loc.vhost_binding->identity.len==6 && !memcmp(loc.vhost_binding->identity.data,"manual",6),"override-wins");
     for(int failure=1;failure<=3;failure++){reset();zone.vhost_pending=NULL;fail_alloc=failure;CHECK(ngx_http_cache_turbo_vhost_collect(&cf,&loc)!=NGX_CONF_OK,"pending-oom");CHECK(loc.vhost_binding==NULL,"oom-destination-null");}
     reset();zone.vhost_pending=NULL;fail_push=1;CHECK(ngx_http_cache_turbo_vhost_collect(&cf,&loc)!=NGX_CONF_OK,"pending-push-oom");CHECK(loc.vhost_binding==NULL,"push-destination-null");
 }
 
 int main(void) {
+    test_pool_storage();
     test_zone_options();
     test_identity_bindings();
+    reset();
     return printf("vhost config: %d checks passed\n",checks) < 0 ? 1 : 0;
 }

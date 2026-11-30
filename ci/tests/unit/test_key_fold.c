@@ -44,7 +44,7 @@ static int checks   = 0;
         checks++;                                                            \
         if (!(cond)) {                                                       \
             failures++;                                                      \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, (msg));  \
+            (void) fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, (msg)); \
         }                                                                    \
     } while (0)
 
@@ -295,6 +295,26 @@ test_zero_cookies_unchanged(void)
           "zero folded cookies must not change the digest");
 }
 
+static void
+test_name_length_width(void)
+{
+    ngx_array_t  slots;
+    ngx_str_t    name = S("x"), value = S("v");
+
+    CHECK(ngx_array_init(&slots, ngx_shim_request.pool, 4,
+                         sizeof(ngx_http_cache_turbo_key_cookie_slot_t)) == NGX_OK,
+          "width test array init");
+    name.len = UINT32_MAX;
+    CHECK(ngx_http_cache_turbo_key_cookie_queue(&slots, &name, &value) == NGX_OK,
+          "largest representable name length is accepted");
+#if SIZE_MAX > UINT32_MAX
+    name.len = (size_t) UINT32_MAX + 1;
+    CHECK(ngx_http_cache_turbo_key_cookie_queue(&slots, &name, &value) == NGX_ERROR,
+          "unrepresentable name length is rejected");
+    CHECK(slots.nelts == 1, "rejected name does not alter the queue");
+#endif
+}
+
 int
 main(void)
 {
@@ -303,7 +323,8 @@ main(void)
     test_oversize_part();
     test_order_matters();
     test_zero_cookies_unchanged();
+    test_name_length_width();
 
-    fprintf(stderr, "%d checks, %d failures\n", checks, failures);
+    (void) fprintf(stderr, "%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

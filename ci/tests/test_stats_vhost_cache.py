@@ -79,6 +79,7 @@ class CacheServer(Server):
         require(status == 200, "cache-native-json-status", status)
         values = json.loads(body)
         actual = {row["vhost"]: row["requests"] for row in values["vhosts"]}
+        require(len(actual) == len(values["vhosts"]), "cache-native-unique-vhosts")
         require(actual == self.expected, "cache-native-exact-vhost-delta",
                 {"actual": actual, "expected": self.expected})
         require(values["hits"] == self.zone["hit"]
@@ -174,8 +175,10 @@ def lifecycle(args):
             require(re.search(rf"\[debug\] {server.process.pid}#\d+: free: {before['cycle_pool']}, unused:",
                               (server.root / "error.log").read_text()),
                     "cache-native-master-old-config-pool-destroyed")
-        server.complete(held.pop(0), "/cache/seed", "alpha", "hit", before["pid"])
-        server.complete(held.pop(0), "/cache/old-miss", "alpha", "miss", before["pid"])
+        server.complete(held[0], "/cache/seed", "alpha", "hit", before["pid"])
+        held.pop(0)
+        server.complete(held[0], "/cache/old-miss", "alpha", "miss", before["pid"])
+        held.pop(0)
         wait_for(lambda: before["pid"] not in children(server.process.pid), "cache-native-old-retired")
         server.request("/cache/old-miss", "beta", "hit")
         server.request("/cache/new-miss", "alpha", "miss", host="s1.test", route="r1")
@@ -194,16 +197,25 @@ def routing(args):
     server = CacheServer(args, "host-sni")
     server.tls = True
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-addext", "subjectAltName=DNS:s0.test,DNS:s1.test,DNS:unknown.invalid",
                     "-subj", "/CN=fixture.test", "-keyout", str(server.root / "key.pem"),
                     "-out", str(server.root / "cert.pem")], check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
+    context.load_verify_locations(cafile=server.root / "cert.pem")
+    # Cover each fixture SNI while preserving the deliberate Host/SNI mismatches.
     labels = ['default"canonical\\label', "second"]
     try:
         server.configure(labels, 4)
         server.start()
+        with socket.create_connection(("127.0.0.1", server.tls_port), timeout=5) as connection:
+            try:
+                with context.wrap_socket(connection, server_hostname="outside.invalid"):
+                    pass
+            except ssl.SSLCertVerificationError as error:
+                require(error.verify_code == 62, "cache-native-tls-hostname-mismatch", error)
+            else:
+                require(False, "cache-native-tls-wrong-hostname-accepted")
         cases = [("forged.invalid", None, None, labels[0], "r0"),
                  ("alias1.test", None, None, "second", "r1"),
                  ("s0.test", context, "s1.test", labels[0], "r0"),

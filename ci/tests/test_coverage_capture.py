@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import hashlib
 import importlib.util
@@ -14,11 +15,38 @@ from test_coverage_seal import encode, seal
 
 pytest_plugins = ["test_coverage_seal"]
 
-SPEC = importlib.util.spec_from_file_location(
-    "capture", Path(__file__).parents[1] / "coverage/gate/capture.py"
+def _load_capture(spec_factory=importlib.util.spec_from_file_location):
+    spec = spec_factory("capture", Path(__file__).parents[1] / "coverage/gate/capture.py")
+    if spec is None:
+        raise ImportError("unable to create capture module spec")
+    loader = spec.loader
+    if loader is None:
+        raise ImportError("capture module spec has no loader")
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+capture = _load_capture()
+
+
+@pytest.mark.parametrize(
+    ("spec", "message"),
+    [
+        (None, "unable to create capture module spec"),
+        (importlib.machinery.ModuleSpec("capture", None), "capture module spec has no loader"),
+    ],
+    ids=["missing-spec", "missing-loader"],
 )
-capture = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(capture)
+def test_capture_loader_rejects_incomplete_spec_before_module_creation(
+    spec, message, monkeypatch
+):
+    created = []
+    monkeypatch.setattr(importlib.util, "module_from_spec", lambda value: created.append(value))
+
+    with pytest.raises(ImportError, match=message):
+        _load_capture(lambda *_args: spec)
+    assert created == []
 
 
 def inventory(bundle):
@@ -420,7 +448,10 @@ def campaign(tmp_path, monkeypatch):
         if checkpoint:
             capture.checkpoint(run, phase)
 
-    def complete():
+    def complete(directory=None):
+        nonlocal run
+        if directory is not None:
+            run = directory
         for phase in capture.PROFILES:
             produce(phase)
         monkeypatch.setenv("CT_COVERAGE_PHASE", "merge")
@@ -662,12 +693,28 @@ def test_producer_required_input_rejection(campaign, role, mode):
         doc["dependencies"][0] = {}
         record.write_text(json.dumps(doc))
     else:
-        record = (
-            run / "records" / ("compile-" + capture._key(["runtime", entry]) + ".json")
+        capture.checkpoint(run, "runtime")
+        artifacts = capture._json(run / "records/runtime.json")["artifacts"]
+        expected_role = {"output": "module", "notes": "gcno", "counters": "gcda"}[role]
+        assert any(
+            artifact["path"] == entry[role] and expected_role in artifact["roles"]
+            for artifact in artifacts
         )
-        record.unlink()
+        return
     with pytest.raises((ValueError, OSError), match="."):
         capture.checkpoint(run, "runtime")
+
+
+def test_producer_missing_compile_receipt(campaign):
+    campaign["begin"]()
+    campaign["produce"]("runtime", checkpoint=False)
+    entry = campaign["plan"]["profiles"][0]["compiles"][0]
+    record = campaign["run"] / "records" / (
+        "compile-" + capture._key(["runtime", entry]) + ".json"
+    )
+    record.unlink()
+    with pytest.raises(OSError):
+        capture.checkpoint(campaign["run"], "runtime")
 
 
 def test_producer_module_completeness_control(campaign):
@@ -1635,8 +1682,20 @@ def test_command_evidence_and_secret_environment(tmp_path, monkeypatch):
     assert os.environ["CC"] == "/fixture/original"
 
 
-def test_actual_dependency_predicate_rejects_unsupported_driver(campaign):
-    path = Path("/opt/myguard/tools/review_lint_native.py")
+@pytest.fixture
+def actual_dependency_extractor():
+    path = Path(os.environ.get("CT_TEST_DEPENDENCY_EXTRACTOR",
+                               "/opt/myguard/tools/review_lint_native.py")).resolve()
+    if not path.is_file():
+        pytest.skip(f"actual dependency extractor unavailable: {path}; "
+                    "set CT_TEST_DEPENDENCY_EXTRACTOR to the maintained extractor")
+    return path
+
+
+def test_actual_dependency_predicate_rejects_unsupported_driver(
+    campaign, actual_dependency_extractor
+):
+    path = actual_dependency_extractor
     plan = campaign["plan"]
     plan["tools"]["dependency_extractor"] = {
         "path": str(path),
@@ -1797,26 +1856,25 @@ def test_compiler_execution_boundaries(campaign, monkeypatch, change):
         arguments = ["--coverage", "unplanned.c"]
     elif change == "tool":
         Path(campaign["plan"]["tools"]["compiler"]["path"]).write_text("changed")
-    elif change in ("dependency", "source-omitted"):
-        calls = 0
+    elif change == "dependency":
+        original_run = capture._run
 
-        def dependencies(_plan, item):
-            nonlocal calls
-            calls += 1
-            return (
-                {item["source"]: "0" * 64}
-                if change == "dependency" and calls == 2
-                else {},
-                [],
-                [],
-            )
+        def run_with_drift(*args, **kwargs):
+            result = original_run(*args, **kwargs)
+            Path(entry["source"]).write_text("changed during compile")
+            return result
 
-        monkeypatch.setattr(capture, "_dependencies", dependencies)
+        monkeypatch.setattr(capture, "_run", run_with_drift)
+    elif change == "source-omitted":
+        monkeypatch.setattr(capture, "_dependencies", lambda *_args: ({}, [], []))
     elif change == "failure":
         campaign["settings"]["returncode"] = 1
-    with pytest.raises(
-        ValueError, match="unplanned|association|identity|command failed"
-    ):
+    diagnostic = (
+        "compiler dependency identity mismatch|dependency bytes changed during compilation"
+        if change == "dependency"
+        else "unplanned|association|identity|command failed"
+    )
+    with pytest.raises(ValueError, match=diagnostic):
         capture.compiler(campaign["run"], arguments)
 
 
@@ -1942,6 +2000,7 @@ def test_read_only_candidate_snapshot(tmp_path, monkeypatch, absolute_index):
     index.write_text("index")
     replies = {
         ("ls-files", "--cached", "--others", "--exclude-standard", "-z"): b"source.c\0",
+        ("ls-files", "--deleted", "-z"): b"",
         ("rev-parse", "--git-path", "index"): str(index).encode()
         if absolute_index
         else b"index\n",
@@ -2054,7 +2113,7 @@ def test_profile_checkpoint_retains_every_identity(campaign, change):
     ids=str,
 )
 def test_finish_requires_complete_current_closure(
-    campaign, change, monkeypatch, tmp_path
+    campaign, change, tmp_path
 ):
     if change == "merge-inputs":
         campaign["plan"]["merge"]["arguments"] = campaign["plan"]["merge"]["arguments"][
@@ -2121,7 +2180,7 @@ def test_multiple_expected_objects_are_merged_not_discovered(campaign):
     assert runtime["records"][entry["source"]]["1"] == [4, [2, 2]]
 
 
-def test_noncoverage_probe_and_read_only_git(tmp_path, campaign, monkeypatch):
+def test_noncoverage_probe_and_read_only_git(campaign, monkeypatch):
     campaign["begin"]()
     calls = []
 
@@ -2140,6 +2199,93 @@ def test_noncoverage_probe_and_read_only_git(tmp_path, campaign, monkeypatch):
 
 def test_direct_git_probe_is_read_only(tmp_path):
     assert capture._git(tmp_path, "--version").startswith(b"git version ")
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b'{"value":1}',
+        b'{"value":1}' + b" " * 5,
+        b'{"value":1}' + b" " * 6,
+        b'{"value":1}' + b" " * 128,
+    ],
+    ids=["below-limit", "exact-limit", "one-over-limit", "far-over-limit"],
+)
+def test_json_read_is_bounded(tmp_path, monkeypatch, data):
+    path = tmp_path / "bounded.json"
+    path.write_bytes(data)
+    monkeypatch.setattr(capture, "LIMIT", 16)
+    original_open = Path.open
+    reads = []
+    streams = []
+
+    class ReadSpy:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def read(self, size=-1):
+            assert 0 <= size <= capture.LIMIT + 1, "capture JSON read must be bounded"
+            result = self.stream.read(size)
+            reads.append((size, len(result)))
+            return result
+
+    @contextlib.contextmanager
+    def open_spy(item, mode="r", *args, **kwargs):
+        assert item == path
+        assert mode == "rb"
+        with original_open(item, mode, *args, **kwargs) as stream:
+            streams.append(stream)
+            yield ReadSpy(stream)
+
+    monkeypatch.setattr(Path, "open", open_spy)
+    if len(data) > capture.LIMIT:
+        with pytest.raises(ValueError, match="^capture JSON exceeds size limit$"):
+            capture._json(path)
+    else:
+        assert capture._json(path) == {"value": 1}
+    assert reads == [(17, min(len(data), 17))]
+    assert len(streams) == 1
+    assert streams[0].closed
+
+
+@pytest.mark.parametrize(
+    ("data", "error", "message"),
+    [
+        (b"", json.JSONDecodeError, "Expecting value"),
+        (b"{", json.JSONDecodeError, "Expecting property name"),
+        (b'{"x":1,"x":2}', ValueError, "duplicate JSON key: x"),
+        (b"NaN", ValueError, "nonfinite JSON constant: NaN"),
+        (b"Infinity", ValueError, "nonfinite JSON constant: Infinity"),
+        (b"-Infinity", ValueError, "nonfinite JSON constant: -Infinity"),
+        (b'"\xff"', UnicodeDecodeError, "utf-8"),
+    ],
+    ids=[
+        "empty", "truncated", "duplicate-key", "nan", "infinity",
+        "negative-infinity", "invalid-utf8",
+    ],
+)
+def test_json_strict_errors(tmp_path, data, error, message):
+    path = tmp_path / "invalid.json"
+    path.write_bytes(data)
+    with pytest.raises(error, match=message):
+        capture._json(path)
+
+
+def test_json_valid_utf8(tmp_path):
+    path = tmp_path / "unicode.json"
+    path.write_bytes(b'{"value":"\xc3\xa9"}')
+    assert capture._json(path) == {"value": "\u00e9"}
+
+
+@pytest.mark.parametrize("kind", ["missing", "directory"], ids=str)
+def test_json_filesystem_errors(tmp_path, kind):
+    path = tmp_path / "unreadable.json"
+    error = FileNotFoundError
+    if kind == "directory":
+        path.mkdir()
+        error = IsADirectoryError
+    with pytest.raises(error, match="unreadable.json"):
+        capture._json(path)
 
 
 def test_input_size_regular_file_and_tool_bounds(tmp_path, monkeypatch):
@@ -2490,7 +2636,7 @@ pathlib.Path(str(output) + '.gcno').write_text('fixture probe notes')
     return campaign
 
 
-def test_configure_mutable_autotest_reproducer(configured_campaign, monkeypatch):
+def test_configure_mutable_autotest_reproducer(configured_campaign):
     """The same retained argv now works only inside the exact configure hook."""
     campaign = configured_campaign
     campaign["begin"]()
@@ -3156,7 +3302,10 @@ def test_unit_build_input_must_start_absent(build_input_campaign, when):
         c["begin"]()
     Path(entry["output"]).write_text("old object")
     with pytest.raises(ValueError, match="fresh|reused"):
-        c["begin"]() if when == "start" else c["build"](entry)
+        if when == "start":
+            c["begin"]()
+        else:
+            c["build"](entry)
 
 
 @pytest.mark.parametrize(
@@ -3553,7 +3702,10 @@ def test_unit_build_input_rejects_preexisting_coverage(
         c["begin"]()
     Path(entry["output"]).with_suffix(suffix).write_text("stale")
     with pytest.raises(ValueError, match="unexpected notes/counters"):
-        c["begin"]() if when == "start" else c["build"](entry)
+        if when == "start":
+            c["begin"]()
+        else:
+            c["build"](entry)
 
 
 @pytest.mark.parametrize(
@@ -3750,7 +3902,7 @@ def unit_report_campaign(campaign, monkeypatch, request):
     config = plan["identity"]["config"]
     config["selected_tests"] = [s["id"] for p in plan["profiles"] for s in p["steps"]]
     config["test_commands"] = [s["argv"] for p in plan["profiles"] for s in p["steps"]]
-    controls = {"count": 3, "document": None, "skip_binary": False}
+    controls = {"count": 3, "document": None, "skip_binary": False, "keep_counter": False}
     original_run, original_deps = capture._run, capture._dependencies
 
     def document():
@@ -3779,10 +3931,13 @@ def unit_report_campaign(campaign, monkeypatch, request):
         if key.startswith("gcov-") and argv[-1] == entry["counters"]:
             Path(result["stdout"]).write_text(json.dumps(document()))
         elif argv == ["fixture-test", "unit"]:
-            Path(entry["counters"]).unlink()
+            if not controls["keep_counter"]:
+                Path(entry["counters"]).unlink()
         elif argv == profile["steps"][-1]["argv"]:
             if not controls["skip_binary"]:
-                Path(entry["counters"]).write_text("fresh binary execution fixture")
+                Path(entry["counters"]).write_text(
+                    controls.get("counter_text", "fresh binary execution fixture")
+                )
         elif argv[0] == plan["tools"]["gcovr"]["path"] and "--json" in argv:
             report_path = Path(argv[argv.index("--json") + 1])
             multiplier = 3 if "--add-tracefile" in argv else 1
@@ -4035,12 +4190,99 @@ def test_unit_only_does_not_accept_counter_from_other_selected_test(
 ):
     c = unit_report_campaign
     c["unit_controls"]["skip_binary"] = True
+    c["unit_controls"]["keep_counter"] = True
     c["begin"]()
     c["produce"]("unit", checkpoint=False)
-    # A successful selected receipt alone earns no executable counter credit.
-    assert not Path(c["entry"]["counters"]).exists()
-    with pytest.raises(OSError, match="No such file"):
+    assert Path(c["entry"]["counters"]).read_text() == "fresh:unit"
+    with pytest.raises(ValueError, match="counter.*selected test"):
         capture.checkpoint(c["run"], "unit")
+
+
+@pytest.mark.parametrize("same_bytes", [False, True], ids=["cumulative", "same-bytes"])
+def test_unit_only_designated_counter_update(unit_report_campaign, same_bytes):
+    c = unit_report_campaign
+    c["unit_controls"]["keep_counter"] = True
+    if same_bytes:
+        c["unit_controls"]["counter_text"] = "fresh:unit"
+    c["begin"]()
+    c["produce"]("unit")
+    result = capture._json(
+        c["run"] / ("records/step-" + capture._key("unit-binary") + ".json")
+    )
+    before, after = result["unit_counters"][c["entry"]["counters"]]
+    assert before is not None
+    assert before != after
+    assert (before[0] == after[0]) is same_bytes
+    assert after[0] == capture._hash(c["entry"]["counters"])
+
+
+@pytest.mark.parametrize(
+    "change", ["missing", "malformed", "unchanged", "post-step"], ids=str
+)
+def test_unit_only_counter_witness_rejection_and_restoration(
+    unit_report_campaign, change
+):
+    c = unit_report_campaign
+    c["begin"]()
+    c["produce"]("unit", checkpoint=False)
+    receipt = c["run"] / ("records/step-" + capture._key("unit-binary") + ".json")
+    original = receipt.read_bytes()
+    counter = Path(c["entry"]["counters"])
+    counter_bytes = counter.read_bytes()
+    result = json.loads(original)
+    if change == "missing":
+        del result["unit_counters"]
+    elif change == "malformed":
+        result["unit_counters"] = []
+    elif change == "unchanged":
+        witness = result["unit_counters"][str(counter)]
+        witness[0] = witness[1]
+    else:
+        counter.write_bytes(b"counter from a later selected test")
+    receipt.write_text(json.dumps(result))
+    with pytest.raises(ValueError, match="counter.*selected test"):
+        capture.checkpoint(c["run"], "unit")
+    receipt.write_bytes(original)
+    counter.write_bytes(counter_bytes)
+    capture.checkpoint(c["run"], "unit")
+
+
+@pytest.mark.parametrize("failure", ["skipped", "returncode", "exception"], ids=str)
+def test_unit_only_counter_marker_restored(unit_report_campaign, monkeypatch, failure):
+    c = unit_report_campaign
+    c["unit_controls"].update(keep_counter=True, skip_binary=True)
+    c["begin"]()
+    c["produce"]("unit", checkpoint=False)
+    counter = Path(c["entry"]["counters"])
+    original_bytes, info = counter.read_bytes(), counter.stat()
+    (c["run"] / ("records/step-" + capture._key("unit-binary") + ".json")).unlink()
+    original_run = capture._run
+
+    def invoke(directory, key, argv, cwd, overrides=None):
+        if argv == [c["entry"]["output"]]:
+            assert counter.stat().st_mtime_ns == 0
+            assert counter.read_bytes() == original_bytes
+            if failure != "skipped":
+                os.utime(counter, ns=(info.st_atime_ns, info.st_mtime_ns + 1))
+            if failure == "exception":
+                raise ValueError("fixture execution exception")
+        result = original_run(directory, key, argv, cwd, overrides)
+        if failure == "returncode":
+            result["returncode"] = 1
+        return result
+
+    monkeypatch.setattr(capture, "_run", invoke)
+    if failure == "skipped":
+        capture.execute(c["run"], "unit-binary", [c["entry"]["output"]])
+        with pytest.raises(ValueError, match="counter.*selected test"):
+            capture.checkpoint(c["run"], "unit")
+    else:
+        with pytest.raises(ValueError, match="execution exception|command failed"):
+            capture.execute(c["run"], "unit-binary", [c["entry"]["output"]])
+    assert counter.read_bytes() == original_bytes
+    assert counter.stat().st_mtime_ns == info.st_mtime_ns
+    assert counter.stat().st_atime_ns == info.st_atime_ns
+    assert not (c["run"] / "step-active.json").exists()
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["default", "explicit"])
@@ -4935,3 +5177,180 @@ def test_inactive_checkpoint_dependency_receipt_reject_restore(
         log.rename(rejected / log.name)
     receipt.write_bytes(original)
     capture.checkpoint(c["run"], "runtime")
+
+
+@pytest.fixture
+def candidate_repo(tmp_path):
+    """A disposable real index/diff, with no dependency on host Git identity."""
+    def git(*args):
+        return capture._git(tmp_path, *args)
+
+    git("init", "--quiet")
+    source = tmp_path / "tracked.c"
+    source.write_text("baseline\n")
+    git("add", "tracked.c")
+    # Only fixture history, never a delivery commit.
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--quiet", "--no-gpg-sign", "-m", "fixture")
+    return tmp_path, source, git
+
+
+def test_candidate_unstaged_deletion_binds_diff_and_index(candidate_repo):
+    root, source, git = candidate_repo
+    before = capture._candidate(root)
+    assert before["files"] == {str(source): capture._hash(source)}
+    source.unlink()
+    deleted = capture._candidate(root)
+    assert deleted["files"] == {}
+    assert deleted["index"] == before["index"]
+    assert deleted["diff"] != before["diff"]
+    assert deleted["diff"] == hashlib.sha256(git("diff", "--binary", "HEAD")).hexdigest()
+    git("add", "-u")
+    staged = capture._candidate(root)
+    assert staged["files"] == {}
+    assert staged["index"] != deleted["index"]
+    assert staged["diff"] == deleted["diff"]
+
+
+@pytest.mark.parametrize("kind", ["symlink", "dangling-symlink", "directory"], ids=str)
+def test_candidate_deleted_path_replacements_still_rejected(candidate_repo, kind):
+    root, source, _git = candidate_repo
+    source.unlink()
+    if kind == "directory":
+        source.mkdir()
+    else:
+        target = root / "target"
+        if kind == "symlink":
+            target.write_text("target")
+        source.symlink_to(target)
+    with pytest.raises(ValueError, match="canonical absolute|bounded regular"):
+        capture._candidate(root)
+
+
+def test_candidate_unreported_missing_file_is_error(tmp_path, monkeypatch):
+    replies = {
+        ("ls-files", "--cached", "--others", "--exclude-standard", "-z"): b"lost.c\0",
+        ("ls-files", "--deleted", "-z"): b"",
+    }
+    monkeypatch.setattr(capture, "_git", lambda _root, *args: replies[args])
+    with pytest.raises(FileNotFoundError, match="lost.c"):
+        capture._candidate(tmp_path)
+
+
+def test_actual_dependency_extractor_missing_is_explicit(tmp_path, monkeypatch):
+    monkeypatch.setenv("CT_TEST_DEPENDENCY_EXTRACTOR", str(tmp_path / "missing.py"))
+    with pytest.raises(pytest.skip.Exception, match="actual dependency extractor unavailable"):
+        actual_dependency_extractor.__wrapped__()
+
+
+def test_actual_dependency_extractor_configured_path(tmp_path, monkeypatch):
+    path = tmp_path / "extractor.py"
+    path.write_text("# dependency prerequisite witness\n")
+    monkeypatch.setenv("CT_TEST_DEPENDENCY_EXTRACTOR", str(path))
+    assert actual_dependency_extractor.__wrapped__() == path
+
+
+@pytest.fixture
+def git_campaign(campaign, monkeypatch):
+    """Use the real Git census with the source-only execution simulator."""
+    for name in (
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    real = runpy.run_path(capture.__file__)
+    monkeypatch.setattr(capture, "_git", real["_git"])
+    monkeypatch.setattr(capture, "_candidate", real["_candidate"])
+    root = campaign["root"]
+    capture._git(root, "init", "--quiet")
+    capture._git(root, "add", "src/module.c")
+    capture._git(
+        root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--quiet", "--no-gpg-sign", "-m", "fixture",
+    )
+    before = capture._candidate(root)
+    plan = campaign["plan"]
+    plan["identity"]["candidate"] = {
+        "head": before["head"], "merge_base": before["head"],
+    }
+    plan["identity"]["base"]["head"] = before["head"]
+    for item in plan["inputs"]:
+        if item["roles"] == ["binary_diff"]:
+            Path(item["path"]).write_bytes(capture._git(root, "diff", "--binary", "HEAD"))
+        elif item["roles"] == ["raw_index"]:
+            Path(item["path"]).write_bytes((root / ".git/index").read_bytes())
+        item["sha256"] = capture._hash(item["path"])
+    return campaign
+
+
+@pytest.mark.parametrize("layout", ["direct", "nested", "negated"])
+def test_capture_directory_rejects_unignored_before_side_effects(git_campaign, layout):
+    c = git_campaign
+    root = c["root"]
+    relative = "new-parent/capture" if layout == "nested" else ".coverage-capture"
+    if layout == "negated":
+        (root / ".git/info/exclude").write_text(".coverage-capture/\n!.coverage-capture/\n")
+    run = root / relative
+    before = capture._candidate(root)
+    c["path"].write_text(json.dumps(c["plan"]))
+    with pytest.raises(ValueError, match="capture directory must be outside source_root or Git-ignored"):
+        capture.start(c["path"], run)
+    assert not (root / relative.split("/")[0]).exists()
+    assert c["calls"] == []
+    assert capture._candidate(root) == before
+
+
+@pytest.mark.parametrize("layout", ["external", "prefix-sibling", "ignored", "ignored-parent"])
+def test_capture_directory_valid_layout_preserves_candidate(git_campaign, layout):
+    c = git_campaign
+    root = c["root"]
+    if layout == "external":
+        run = c["run"]
+    elif layout == "prefix-sibling":
+        run = root.with_name(root.name + "-capture")
+    else:
+        (root / ".git/info/exclude").write_text(".coverage-capture/\n")
+        run = root / ".coverage-capture"
+        if layout == "ignored-parent":
+            run /= "nested/capture"
+    c["path"].write_text(json.dumps(c["plan"]))
+    before = capture._candidate(root)
+    capture.start(c["path"], run)
+    assert (run / "state.json").is_file()
+    assert (run / "records/versions.json").is_file()
+    assert capture._candidate(root) == before
+    c["complete"](run)
+    result = capture.finish(run)
+    assert json.loads(result)["before"] == json.loads(result)["after"]
+    assert (run / "producer-inventory.json").is_file()
+    assert capture._candidate(root) == before
+
+
+def test_capture_directory_git_error_is_not_ignored(campaign, monkeypatch):
+    c = campaign
+    run = c["root"] / ".coverage-capture"
+    c["path"].write_text(json.dumps(c["plan"]))
+
+    def fail(*args):
+        raise subprocess.CalledProcessError(128, args)
+
+    monkeypatch.setattr(capture, "_git", fail)
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        capture.start(c["path"], run)
+    assert error.value.returncode == 128
+    assert not run.exists()
+    assert c["calls"] == []
+
+
+@pytest.mark.parametrize("change", ["tracked", "untracked"])
+def test_ignored_capture_directory_retains_complete_source_census(git_campaign, change):
+    c = git_campaign
+    root = c["root"]
+    (root / ".git/info/exclude").write_text(".coverage-capture/\n")
+    run = root / ".coverage-capture"
+    c["path"].write_text(json.dumps(c["plan"]))
+    capture.start(c["path"], run)
+    source = root / ("src/module.c" if change == "tracked" else "new-source.c")
+    source.write_text("changed\n")
+    with pytest.raises(ValueError, match="candidate source/index identity changed during capture"):
+        capture.finish(run)

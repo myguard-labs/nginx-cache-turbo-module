@@ -15,7 +15,7 @@ check(int ok, const char *name)
 {
     checks++;
     if (!ok) {
-        fprintf(stderr, "FAIL: %s\n", name);
+        (void) fprintf(stderr, "FAIL: %s\n", name);
         exit(1);
     }
 }
@@ -371,7 +371,7 @@ main(int argc, char **argv)
         query_precedence(); query_byte_limit(); aggregate_member_limit();
         aggregate_byte_limit(); aggregate_member_reset(); queries(); media(); limits();
     }
-    printf("stats-negotiate: %u assertions passed; size_t=%zu bits\n", checks,
+    (void) printf("stats-negotiate: %u assertions passed; size_t=%zu bits\n", checks,
            sizeof(size_t) * 8);
     return 0;
 }

@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 
 SPEC = importlib.util.spec_from_file_location('seal', Path(__file__).parents[1] / 'coverage/gate/seal.py')
+if SPEC is None or SPEC.loader is None:
+    raise ImportError('cannot load coverage seal module')
 seal = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(seal)
 
@@ -16,8 +18,8 @@ def encode(value):
     return json.dumps(value).encode()
 
 
-@pytest.fixture
-def bundle(tmp_path):
+@pytest.fixture(name="bundle")
+def coverage_bundle(tmp_path):
     roles = sorted(seal.REQUIRED | {'untracked', 'generated'})
     files = []
     for role in roles:
@@ -67,9 +69,21 @@ def test_manifest_schema(bundle, field, value):
         check(bundle)
 
 
-@pytest.mark.parametrize('data', [b'{"schema_version":1,"schema_version":1}', b'\xff', b'{', b'NaN'])
-def test_invalid_json(bundle, data):
-    with pytest.raises(ValueError):
+@pytest.mark.parametrize('kind,diagnostic', [
+    ('duplicate', 'duplicate JSON key'), ('nonfinite', 'nonfinite JSON constant'),
+    ('encoding', 'utf-8'), ('syntax', 'Expecting'),
+])
+def test_invalid_json(bundle, kind, diagnostic):
+    data = encode(bundle[1])
+    if kind == 'duplicate':
+        data = data.replace(b'"schema_version": 1', b'"schema_version": 1, "schema_version": 1', 1)
+    elif kind == 'nonfinite':
+        data = data.replace(b'"compiler_version": "gcc"', b'"compiler_version": NaN', 1)
+    elif kind == 'encoding':
+        data = b'\xff'
+    else:
+        data = b'{'
+    with pytest.raises(ValueError, match=diagnostic):
         seal.verify_seal(bundle[0], data, encode(bundle[2]))
 
 
@@ -81,8 +95,9 @@ def test_invalid_json(bundle, data):
     ('config', 'merge_recipe', ''),
 ])
 def test_identity_fields(bundle, section, field, value):
-    bundle[1]['before'][section][field] = value
-    with pytest.raises(ValueError):
+    for identity in (bundle[1]['before'], bundle[1]['after'], bundle[2]['identity']):
+        identity[section][field] = value
+    with pytest.raises(ValueError, match=rf'before\.{section}\.{field}:'):
         check(bundle)
 
 
@@ -119,8 +134,9 @@ def test_removed_dependency_from_both_snapshots(bundle):
 
 @pytest.mark.parametrize('path', ['/absolute', '../escape', 'a/../b', 'a//b', 'a/', './a', 'a\\b', 'a\x00b'])
 def test_bad_path(bundle, path):
-    bundle[1]['before']['files'][0]['path'] = path
-    with pytest.raises(ValueError, match='path'):
+    for identity in (bundle[1]['before'], bundle[1]['after'], bundle[2]['identity']):
+        identity['files'][0]['path'] = path
+    with pytest.raises(ValueError, match=r'before\.files: invalid path'):
         check(bundle)
 
 
@@ -141,7 +157,15 @@ def test_inventory_schema(bundle, change):
         files[0]['roles'] = ['tracked', 'untracked']
     else:
         files[:] = [x for x in files if x['path'] != 'gcno']
-    with pytest.raises(ValueError):
+    bundle[1]['after']['files'] = copy.deepcopy(files)
+    bundle[2]['identity']['files'] = copy.deepcopy(files)
+    diagnostic = {
+        'duplicate_path': 'duplicate or unsorted path', 'duplicate_role': 'invalid roles',
+        'unknown_role': 'invalid roles', 'bad_hash': 'invalid sha256',
+        'missing_field': 'invalid fields', 'conflict': 'conflicting roles',
+        'missing_role': 'required role gcno',
+    }[change]
+    with pytest.raises(ValueError, match=diagnostic):
         check(bundle)
 
 

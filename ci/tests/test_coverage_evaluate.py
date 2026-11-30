@@ -5,6 +5,10 @@ from pathlib import Path
 import pytest
 
 SPEC = importlib.util.spec_from_file_location('coverage_gate', Path(__file__).parents[1] / 'coverage/gate/gate.py')
+if SPEC is None:
+    raise ImportError('could not create coverage_gate module spec')
+if SPEC.loader is None:
+    raise ImportError('coverage_gate module spec has no loader')
 gate = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(gate)
 
@@ -37,7 +41,8 @@ def test_covered_branches(project):
     assert run(project, {1: 1}, {1: [1, 2]}) == []
 
 
-def test_required_rationale(project):
+@pytest.mark.usefixtures('project')
+def test_required_rationale():
     _, problems = gate.load_exclusions({'version': 1, 'exclusions': [exclusion()]}, 'stable')
     assert problems == []
 
@@ -74,11 +79,11 @@ def test_exact_exclusions(project):
     [exclusion(modes=['unknown'])], [exclusion(branch=0, modes=['stable'])],
     [exclusion(expires='9999-01-01')], [exclusion(owner=None)],
 ])
-def test_invalid_exclusions(project, entries):
+def test_invalid_exclusions(entries):
     _, problems = gate.load_exclusions({'version': 1, 'exclusions': entries}, 'branch')
     assert problems and all('exclusion' in problem for problem in problems)
 
 
-def test_invalid_schema_and_mode(project):
+def test_invalid_schema_and_mode():
     assert gate.load_exclusions({}, 'stable')[1]
     assert gate.load_exclusions({'version': 1, 'exclusions': []}, 'other')[1]

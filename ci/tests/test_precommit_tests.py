@@ -11,6 +11,7 @@ purpose-built map whose commands just echo a marker, so "ran / did not run" is
 observable without any build. Real-map cases use --dry-run only.
 """
 
+import fnmatch
 import os
 import pathlib
 import re
@@ -50,6 +51,7 @@ class FakeRepo(unittest.TestCase):
     )
 
     def setUp(self):
+        # unittest cleanups span setUp and the test; a with block cannot.  # pylint: disable=R1732
         self._td = tempfile.TemporaryDirectory()
         self.addCleanup(self._td.cleanup)
         self.root = pathlib.Path(self._td.name)
@@ -251,9 +253,19 @@ class MapCompleteness(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_removed_src_row_fails(self):
+        # Drop every row whose glob list covers access.c, including the
+        # multi-glob rows, so the file is left with no coverage at all.
+        target = "src/ngx_http_cache_turbo_access.c"
+
+        def covers(ln):
+            if not ln.strip() or ln.startswith("#") or "\t" not in ln:
+                return False
+            globs = ln.split("\t", 1)[0].split("|")
+            return any(fnmatch.fnmatchcase(target, g) for g in globs)
+
         with tempfile.TemporaryDirectory() as td:
             kept = [ln for ln in REAL_MAP.read_text().splitlines(keepends=True)
-                    if not ln.startswith("src/ngx_http_cache_turbo_access.c\t")]
+                    if not covers(ln)]
             self.assertLess(len(kept), len(REAL_MAP.read_text().splitlines()))
             m = pathlib.Path(td) / "map.tsv"
             m.write_text("".join(kept))
@@ -304,6 +316,7 @@ class AreaL2(unittest.TestCase):
     )
 
     def setUp(self):
+        # unittest cleanups span setUp and the test; a with block cannot.  # pylint: disable=R1732
         self._td = tempfile.TemporaryDirectory()
         self.addCleanup(self._td.cleanup)
         self.root = pathlib.Path(self._td.name)

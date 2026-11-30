@@ -2153,7 +2153,8 @@ def test_l2_cross_instance_fill(ng: Nginx, origin: Origin,
         assert hb.get("x-cache") == "HIT", \
             f"B X-Cache={hb.get('x-cache')} (expected an L2-fill HIT)"
         if origin.hits != origin_after_a:
-            recent = [(round(t, 2), p) for t, p in origin._paths[-15:]]
+            # This failure-only diagnostic reads Origin's documented ring buffer.
+            recent = [(round(t, 2), p) for t, p in origin._paths[-15:]]  # pylint: disable=protected-access
             raise AssertionError(
                 f"origin was hit on the L2 fill ({origin.hits} vs "
                 f"{origin_after_a}); recent origin paths: {recent}")
@@ -2328,6 +2329,42 @@ def test_admin_lock_ttl_oversized_reads_back_clamped(ng: Nginx) -> None:
     )
 
 
+def _fetch_head_wire(port: int, path: str):
+    """Read the complete response, including any forbidden HEAD body bytes."""
+    import email.parser
+    import socket
+
+    with socket.create_connection(("127.0.0.1", port), timeout=HTTP_TIMEOUT) as conn:
+        conn.sendall(f"HEAD {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii"))
+        chunks = []
+        while chunk := conn.recv(65536):
+            chunks.append(chunk)
+    head, separator, body = b"".join(chunks).partition(b"\r\n\r\n")
+    assert separator, "incomplete HEAD response headers"
+    status_line, _, header_lines = head.partition(b"\r\n")
+    status = int(status_line.split()[1])
+    headers = email.parser.BytesParser().parsebytes(header_lines + b"\r\n\r\n")
+    return status, body, {key.lower(): value for key, value in headers.items()}
+
+
+def _stop_admin_server(process, sig=None):
+    """Stop and reap an isolated server, escalating a timed-out shutdown."""
+    import subprocess
+
+    try:
+        if sig is None:
+            process.terminate()
+        else:
+            process.send_signal(sig)
+    except ProcessLookupError:
+        pass
+    try:
+        return process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        return process.wait()
+
+
 def test_admin_wire_contract(ng: Nginx) -> None:
     """Freeze both ordered stats representations and safe scrape behavior."""
     import json
@@ -2340,7 +2377,17 @@ def test_admin_wire_contract(ng: Nginx) -> None:
     status, body, headers = fetch(ng.port, "/_cache")
     assert status == 200 and headers["content-type"].startswith("application/json")
     values = json.loads(body)
-    assert list(values) == contract["json_keys"], "JSON field order or names changed"
+    registry = contract["vhost_registry"]
+    # The registry export is appended after the legacy scalars
+    # (docs/admin-stats-contract.md "Registry export").
+    assert list(values) == contract["json_keys"] + registry["json_keys"], \
+        "JSON field order or names changed"
+    assert type(values["vhost_registry_drops"]) is int
+    assert type(values["vhosts"]) is list
+    for slot in values["vhosts"]:
+        assert list(slot) == registry["slot_keys"], "vhost slot keys changed"
+        assert list(slot["requests"]) == registry["requests"]
+        assert list(slot["backend_errors"]) == list(registry["backend_errors"])
     assert list(contract["json_types"]) == contract["json_keys"]
     for key, expected_type in contract["json_types"].items():
         actual_type = str if expected_type == "string" else int
@@ -2362,14 +2409,33 @@ def test_admin_wire_contract(ng: Nginx) -> None:
         lines.extend((f"# HELP {name} {family['help']}\n",
                       f"# TYPE {name} {family['type']}\n",
                       f'{name}{{zone="main"}} {value}\n'))
+    for family in registry["families"]:
+        name = family["name"]
+        lines.extend((f"# HELP {name} {family['help']}\n",
+                      f"# TYPE {name} {family['type']}\n"))
+        if family["labels"] == ["zone"]:
+            lines.append(f'{name}{{zone="main"}} {values["vhost_registry_drops"]}\n')
+            continue
+        for slot in values["vhosts"]:
+            vhost = (slot["vhost"].replace("\\", "\\\\").replace('"', '\\"')
+                     .replace("\n", "\\n"))
+            tags = f'zone="main",vhost="{vhost}"'
+            if family["labels"][-1] == "result":
+                lines.extend(f'{name}{{{tags},result="{result}"}} {value}\n'
+                             for result, value in slot["requests"].items())
+                continue
+            for backend, reasons in slot["backend_errors"].items():
+                lines.extend(
+                    f'{name}{{{tags},backend="{backend}",reason="{reason}"}} {value}\n'
+                    for reason, value in reasons.items())
     expected = "".join(lines)
     status, actual, headers = fetch(ng.port, "/_cache?format=prometheus")
     assert status == 200 and headers["content-type"] == "text/plain; version=0.0.4; charset=utf-8"
     assert actual == expected, "Prometheus bytes or snapshot values changed"
     for suffix, content_type in (("", "application/json"),
                                  ("?format=prometheus", "text/plain")):
-        status, head, headers = fetch(ng.port, "/_cache" + suffix, method="HEAD")
-        assert status == 200 and head == "" and headers["content-type"].startswith(content_type)
+        status, head, headers = _fetch_head_wire(ng.port, "/_cache" + suffix)
+        assert status == 200 and head == b"" and headers["content-type"].startswith(content_type)
     for suffix in ("", "?autotune=1", "?format=prometheus&autotune=1"):
         status, repeated, _ = fetch(ng.port, "/_cache" + suffix)
         assert status == 200
@@ -2395,39 +2461,55 @@ def test_admin_expired_breaker_scrape(ng: Nginx, origin: Origin) -> None:
                                ("HEAD", "?format=prometheus"),
                                ("GET", "?format=prometheus&autotune=1"),
                                ("GET", "")):
-            status, body, _ = fetch(ng.port, "/_cache_o45" + suffix, method=method)
+            status, body, _ = (_fetch_head_wire(ng.port, "/_cache_o45" + suffix)
+                               if method == "HEAD" else fetch(ng.port, "/_cache_o45" + suffix))
             assert status == 200
             if method == "HEAD":
-                assert body == ""
+                assert body == b""
             elif "prometheus" in suffix:
                 assert 'cache_turbo_breaker_state{zone="o45z"} 1\n' in body
             else:
                 assert body == before, "expired OPEN scrape changed shared state"
+        hits_before_probe = origin.hits_for("c239-expired")
+        status, _, _ = fetch(ng.port, "/o45/c239-expired")
+        assert status != 200, "expired breaker probe did not reach failing origin"
+        assert origin.hits_for("c239-expired") == hits_before_probe + 1, \
+            "expired breaker probe did not reach origin"
     finally:
         origin.fail = False
         drain_origin(origin)
 
 
 def _assert_admin_stats_framing(body: str, zone: str) -> None:
-    """Require each frozen family once, in order, with one escaped sample."""
+    """Require each frozen family once, in order, with one escaped zone sample.
+
+    The vhost registry families follow the legacy ones. Admin-only locations
+    register no identity, so per-vhost families carry no samples here.
+    """
     import json
     import re
     from pathlib import Path
 
     contract = json.loads((Path(__file__).resolve().parents[2] / "tests" /
                            "stats-contract.json").read_text())
-    families = contract["prometheus_families"]
+    families = contract["prometheus_families"] + contract["vhost_registry"]["families"]
+    zone_only = [family.get("labels", ["zone"]) == ["zone"] for family in families]
     lines = body.splitlines(keepends=True)
-    assert len(lines) == len(families) * 3, "label broke exposition framing"
+    assert len(lines) == 2 * len(families) + sum(zone_only), "label broke exposition framing"
     escaped = zone.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
-    for index, family in enumerate(families):
+    cursor = 0
+    for family, sampled in zip(families, zone_only, strict=True):
         name = family["name"]
-        help_line, type_line, sample = lines[index * 3:index * 3 + 3]
+        help_line, type_line = lines[cursor:cursor + 2]
+        cursor += 2
         assert help_line == f"# HELP {name} {family['help']}\n", "HELP framing changed"
         assert type_line == f"# TYPE {name} {family['type']}\n", "TYPE framing changed"
+        if not sampled:
+            continue
         prefix = f'{name}{{zone="{escaped}"}} '
-        assert re.fullmatch(re.escape(prefix) + r"[0-9]+\n", sample), \
+        assert re.fullmatch(re.escape(prefix) + r"[0-9]+\n", lines[cursor]), \
             "sample name, escaped label or framing changed"
+        cursor += 1
 
 
 def test_admin_raw_zone_labels(ng: Nginx) -> None:
@@ -2473,8 +2555,7 @@ def test_admin_raw_zone_labels(ng: Nginx) -> None:
                 assert f'cache_turbo_hits_total{{zone="{escaped}"}} 0\n' in body
                 _assert_admin_stats_framing(body, name)
             finally:
-                process.terminate()
-                process.wait(timeout=10)
+                _stop_admin_server(process)
 
 
 def test_admin_stats_reload_restart(ng: Nginx) -> None:
@@ -2503,15 +2584,17 @@ def test_admin_stats_reload_restart(ng: Nginx) -> None:
         def start():
             process = subprocess.Popen(command, stdout=subprocess.DEVNULL,
                                        stderr=subprocess.DEVNULL)
-            for _ in range(50):
-                try:
-                    if fetch(port, "/stats")[0] == 200:
-                        return process
-                except OSError:
-                    time.sleep(0.05)
-            process.terminate()
-            process.wait(timeout=10)
-            raise AssertionError("isolated nginx did not start")
+            try:
+                for _ in range(50):
+                    try:
+                        if fetch(port, "/stats")[0] == 200:
+                            return process
+                    except OSError:
+                        time.sleep(0.05)
+                raise AssertionError("isolated nginx did not start")
+            except BaseException:
+                _stop_admin_server(process)
+                raise
 
         def stats():
             status, body, _ = fetch(port, "/stats")
@@ -2537,14 +2620,12 @@ def test_admin_stats_reload_restart(ng: Nginx) -> None:
                 raise AssertionError("reload did not replace workers")
             after = stats()
             assert after["hits"] == before["hits"] and after["misses"] == before["misses"]
-            process.terminate()
-            process.wait(timeout=10)
+            _stop_admin_server(process)
             process = start()
             fresh = stats()
             assert fresh["hits"] == 0 and fresh["misses"] == 0
         finally:
-            process.terminate()
-            process.wait(timeout=10)
+            _stop_admin_server(process)
 
 def test_admin_stats_capacity(ng: Nginx) -> None:
     """Real slab capacity stays bounded through eviction, exhaustion and reload."""
@@ -2674,10 +2755,13 @@ def test_admin_stats_capacity(ng: Nginx) -> None:
             assert stats()["alloc_failures"] == after["alloc_failures"]
             print("capacity live: empty/populated/evicted/exhausted/reload passed")
         finally:
-            process.send_signal(signal.SIGQUIT)
-            returncode = process.wait(timeout=10)
-            log = (root / "error.log").read_text() + (root / "stderr.log").read_text()
-            assert returncode == 0, f"capacity server exit {returncode}: {log}"
-            assert "AddressSanitizer" not in log and "runtime error:" not in log, log
-            assert "used_bytes underflow" not in log, log
-            assert "entries underflow" not in log, log
+            import sys
+
+            failed = sys.exc_info()[0] is not None
+            returncode = _stop_admin_server(process, signal.SIGQUIT)
+            if not failed:
+                log = (root / "error.log").read_text() + (root / "stderr.log").read_text()
+                assert returncode == 0, f"capacity server exit {returncode}: {log}"
+                assert "AddressSanitizer" not in log and "runtime error:" not in log, log
+                assert "used_bytes underflow" not in log, log
+                assert "entries underflow" not in log, log

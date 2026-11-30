@@ -1005,7 +1005,8 @@ def _main(args, report) -> int:
                     continue
                 try:
                     fixture.stop()
-                except BaseException as error:
+                # Attempt every cleanup; retain the first error unless the body already failed.
+                except BaseException as error:  # pylint: disable=broad-exception-caught
                     if cleanup_error is None:
                         cleanup_error = error
                     traceback.print_exception(type(error), error, error.__traceback__)

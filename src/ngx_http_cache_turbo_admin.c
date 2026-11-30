@@ -620,7 +620,9 @@ ngx_http_cache_turbo_admin_stats_frame(
     ngx_int_t                          rc;
 
     rc = ngx_http_cache_turbo_stats_render(snapshot, zone,
-             format != CT_STATS_JSON, measure, data, capacity, length);
+             format == CT_STATS_OPENMETRICS ? CT_STATS_TEXT_OPENMETRICS
+                                           : format != CT_STATS_JSON,
+             measure, data, capacity, length);
     if (rc != NGX_OK) {
         return rc;
     }

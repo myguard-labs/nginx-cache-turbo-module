@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 def run(output: Path) -> None:
+    output = output.resolve()
     contract = json.loads((ROOT / "ci/tests/stats-contract.json").read_text())
     module = (ROOT / "src/ngx_http_cache_turbo_module.h").read_text()
     shm = (ROOT / "src/ngx_http_cache_turbo_shm.c").read_text()

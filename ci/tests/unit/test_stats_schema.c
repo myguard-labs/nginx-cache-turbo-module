@@ -86,7 +86,9 @@ main(int argc, char **argv)
         assert(ngx_http_cache_turbo_stats_render(&snapshot, zone, prometheus, 0,
                    buffer, budget, &length) == NGX_OK);
         assert(length <= budget);
-        fprintf(stderr, "STATS_BUDGET %u %zu %zu\n", (unsigned) prometheus, budget, length);
+        if (fprintf(stderr, "STATS_BUDGET %u %zu %zu\n", (unsigned) prometheus, budget, length) < 0) {
+            return 1;
+        }
         for (i = budget; i < budget + 16; i++) {
             assert(buffer[i] == 0xa5);
         }

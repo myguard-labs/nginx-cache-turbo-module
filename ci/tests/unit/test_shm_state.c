@@ -6025,39 +6025,50 @@ test_p4_1b_fails_open_three_ways(void)
     zone_reset();
     sketch_attach();
     g_sh.admission = 1;
-    {   /* Make the arm ABLE TO FAIL. Without the guard, ngx_queue_data() on
-         * the empty head yields a bogus "node" overlapping shctx_t, and its
-         * node.key is whatever bytes sit there. Bump the sketch for exactly
-         * that derived key so the phantom victim reads HOT while the
-         * candidate stays cold -- then a missing guard refuses and this arm
-         * goes red. With no such priming the phantom estimate is 0 too, `0 <
-         * 0` admits by accident, and the arm proves nothing.
+    {
+        /* A declared node supplies the bounds, alignment, effective type and
+         * lifetime for this scalar read. Never recover a node from g_sh.lru's
+         * empty sentinel: the sentinel is not embedded in a node allocation.
+         * This priming is a fixture check, not a model of shm_admit()'s victim
+         * hash. P4-1b-FAIL-OPEN in extract_shm.sh pins the empty-queue guard.
          *
-         * C4: deliberately still `phantom->node.key`, NOT the
-         * ngx_crc32_short(victim->key, 32) a guard-removed shm_admit() would
-         * actually compute post-widening. `phantom` is sentinel-arithmetic,
-         * not a real allocation -- node.key sits at a small, in-bounds
-         * offset from it (this arm already relies on that landing inside
-         * g_sh/g_zone/g_pool's global storage), but `key[32]` sits far
-         * enough past it that reading it here is a genuine ASan
-         * global-buffer-overflow, proven experimentally. This arm's job is
-         * only to prove the EMPTY-QUEUE GUARD ITSELF is load-bearing (any
-         * consistent nonzero priming does that); it is not required to
-         * mirror shm_admit()'s post-widening victim_freq computation
-         * exactly, and the P4-1b-FAIL-OPEN canary in extract_shm.sh (not
-         * this priming) is what actually pins the guard's presence. */
-        ngx_http_cache_turbo_node_t  *phantom =
-            ngx_queue_data(ngx_queue_last(&g_sh.lru),
-                           ngx_http_cache_turbo_node_t, lru);
-        ngx_uint_t  b;
+         * Keep the uint32_t conversion: node.key is a wide integer, and the
+         * sketch consumes its LOW word. Literal expectations independently
+         * cover zero, the uint32_t maximum, the first discarded high bit, the
+         * full-width maximum and different nonzero high/low words. */
+        static const struct {
+            uint64_t  key;
+            uint32_t  low;
+        } cases[] = {
+            { UINT64_C(0),                  UINT32_C(0) },
+            { UINT64_C(0xffffffff),         UINT32_C(0xffffffff) },
+            { UINT64_C(0x100000000),        UINT32_C(0) },
+            { UINT64_C(0xffffffffffffffff), UINT32_C(0xffffffff) },
+            { UINT64_C(0x12345678abcdef01), UINT32_C(0xabcdef01) }
+        };
+        ngx_http_cache_turbo_node_t   priming_node = { 0 };
+        ngx_http_cache_turbo_node_t  *phantom = &priming_node;
+        ngx_uint_t                   i, b;
 
-        for (b = 0; b < NGX_HTTP_CACHE_TURBO_SKETCH_MAX; b++) {
-            test_sketch_bump((uint32_t) phantom->node.key);
+        for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            sketch_attach();
+            priming_node.node.key = cases[i].key;
+            for (b = 0; b < NGX_HTTP_CACHE_TURBO_SKETCH_MAX; b++) {
+                test_sketch_bump((uint32_t) phantom->node.key);
+            }
+            CHECK(test_sketch_estimate(cases[i].low)
+                      == NGX_HTTP_CACHE_TURBO_SKETCH_MAX,
+                  "P4-1b: low-word priming must reach the literal expected hash");
+            CHECK(test_sketch_estimate(0xdeadbeefu) == 0,
+                  "P4-1b: the empty-queue candidate must remain cold");
+            CHECK(ngx_queue_empty(&g_sh.lru),
+                  "fixture: probation should be empty");
+            CHECK(ngx_http_cache_turbo_shm_admit(&g_zone, 0xdeadbeefu) == 1,
+                  "P4-1b: an empty probation queue must admit -- no victim exists");
+            CHECK(g_sh.admission_refused == 0,
+                  "P4-1b: empty probation must not count a refusal");
         }
     }
-    CHECK(ngx_queue_empty(&g_sh.lru), "fixture: probation should be empty");
-    CHECK(ngx_http_cache_turbo_shm_admit(&g_zone, 0xdeadbeefu) == 1,
-          "P4-1b: an empty probation queue must admit -- no victim exists");
 
     /* (2') And specifically NOT by falling through to the PROTECTED tail: an
      * all-protected zone must stay fillable. Same shape as the (b') arm of
@@ -6499,15 +6510,23 @@ test_stats_entries_transitions(void)
         ngx_crc32_short(mkkey(0), 32), owner);
     CHECK(g_sh.n_entries == 0, "entries: unstub decrements once");
 
-    /* Force the all-SIE-spared fallback branch with one genuine live body.
-     * mk_charged_entry charges both allocations; update its SIE timestamps. */
+    /* Two live entries reveal the spare before the fallback takes the tail. */
     ctn = mk_charged_entry(0, CTB5_HDR_LEN);
     REQUIRE(ctn != NULL, "entries: live-SIE fallback fixture created");
+    put_u64_le(ctn->data + 24, (uint64_t) ngx_test_now);
+    put_u32_le(ctn->data + 40, 60);
+    ctn = mk_charged_entry(1, CTB5_HDR_LEN);
+    REQUIRE(ctn != NULL, "entries: newer live-SIE fixture created");
     put_u64_le(ctn->data + 24, (uint64_t) ngx_test_now);
     put_u32_le(ctn->data + 40, 60);
     g_sh.breaker_state = NGX_HTTP_CACHE_TURBO_BREAKER_OPEN;
     CHECK(ngx_http_cache_turbo_shm_evict_one(&g_zone) == 1,
           "entries: all-spared fallback eviction succeeds");
+    CHECK(find(0) == NULL && find(1) == ctn && ctn->sie_spared == 1
+          && g_sh.n_entries == 1,
+          "entries: fallback evicts oldest after sparing the survivor");
+    CHECK(ngx_http_cache_turbo_shm_evict_one(&g_zone) == 1,
+          "entries: previously spared survivor is evictable");
     CHECK(g_sh.n_entries == 0 && g_sh.used_bytes == 0,
           "entries: fallback eviction decrements once");
     g_sh.breaker_state = NGX_HTTP_CACHE_TURBO_BREAKER_CLOSED;
@@ -6771,21 +6790,98 @@ test_stats_allocation_failures(void)
 }
 
 
+/* The public slab API owns the mutex; *_locked callers already own it. */
+static void
+test_slab_alloc_lock_contract(void)
+{
+    ngx_slab_pool_t  pool = { { 0 } };
+    ngx_uint_t      mode, attempts, live, locks;
+    void           *p;
+    int             rc;
+
+    printf("SLAB-LOCK: public allocator owns and releases the zone mutex\n");
+    for (mode = 0; mode < 5; mode++) {
+        ngx_test_slab_budget = mode == 2 ? 0 : mode == 4 ? 1 : -1;
+        ngx_test_slab_failures_remaining = mode == 3 ? 1 : 0;
+        attempts = ngx_test_slab_attempts;
+        live = ngx_test_slab_live;
+        locks = ngx_test_lock_count;
+
+        p = ngx_slab_alloc(&pool, mode == 1 ? 0 : 16);
+        CHECK(ngx_test_lock_count == locks + 1,
+              "public slab allocation must take the zone mutex once");
+        CHECK(ngx_test_lock_balanced(),
+              "public slab allocation must release the zone mutex");
+        rc = pthread_mutex_trylock(&ngx_test_shmtx);
+        REQUIRE(rc == 0, "public slab allocation left the real mutex locked");
+        (void) pthread_mutex_unlock(&ngx_test_shmtx);
+        CHECK(ngx_test_slab_attempts == attempts + 1,
+              "public slab allocation must attempt exactly once");
+        if (mode == 2 || mode == 3) {
+            CHECK(p == NULL, "public slab allocation must propagate failure");
+        } else if (mode != 1) {
+            CHECK(p != NULL, "public slab allocation must return its allocation");
+        }
+        CHECK(ngx_test_slab_live == live + (p != NULL),
+              "public slab allocation must preserve live accounting");
+        if (mode == 3) {
+            CHECK(ngx_test_slab_failures_remaining == 0,
+                  "public slab allocation must consume one finite failure");
+        }
+        if (mode == 4) {
+            CHECK(ngx_test_slab_budget == 0,
+                  "public slab allocation must consume the last budget slot");
+        }
+        ngx_shmtx_lock(&pool.mutex);
+        ngx_slab_free_locked(&pool, p);
+        ngx_shmtx_unlock(&pool.mutex);
+        CHECK(ngx_test_slab_live == live,
+              "public slab allocation fixture must not leak");
+    }
+
+    ngx_test_slab_budget = -1;
+    ngx_shmtx_lock(&pool.mutex);
+    locks = ngx_test_lock_count;
+    p = ngx_slab_alloc_locked(&pool, 16);
+    CHECK(p != NULL, "caller-locked slab allocation must still succeed");
+    CHECK(ngx_test_lock_count == locks && ngx_test_lock_depth == 1,
+          "caller-locked slab allocation must preserve caller ownership");
+    ngx_slab_free_locked(&pool, p);
+    ngx_shmtx_unlock(&pool.mutex);
+    CHECK(ngx_test_lock_balanced(), "caller-locked fixture must release mutex");
+}
+
 int
 main(void)
 {
     memset(&g_sh, 0, sizeof(g_sh));
     zone_reset();
 
-    if (getenv("CT_STATS_FAILURES_ONLY") != NULL) {
-        test_stats_allocation_failures();
+    if (getenv("CT_ADMISSION_FAIL_OPEN_ONLY") != NULL) {
+        test_p4_1b_fails_open_three_ways();
         goto finished;
     }
+
+    test_slab_alloc_lock_contract();
+    if (getenv("CT_SLAB_LOCK_ONLY") != NULL) {
+        goto finished;
+    }
+
+    if (getenv("CT_STATS_FAILURES_ONLY") != NULL) {
+        watchdog_arm("allocation failure tests must terminate");
+        test_stats_allocation_failures();
+        watchdog_disarm();
+        goto finished;
+    }
+    watchdog_arm("occupancy tests must terminate");
     test_stats_entries_transitions();
+    watchdog_disarm();
     if (getenv("CT_STATS_ENTRIES_ONLY") != NULL) {
         goto finished;
     }
+    watchdog_arm("allocation failure tests must terminate");
     test_stats_allocation_failures();
+    watchdog_disarm();
 
     test_s8_evict_terminates_on_empty_queues();
     test_purge_all_zero_snapshot_detects_queue_skew();

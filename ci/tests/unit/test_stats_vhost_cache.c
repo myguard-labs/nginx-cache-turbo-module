@@ -59,7 +59,7 @@ static ngx_int_t count_result, phase_result, phase_rc, phase_id, phase_calls, mi
 static ngx_http_cache_turbo_ctx_t context;
 static ngx_http_cache_turbo_zone_t zone;
 static ngx_http_cache_turbo_node_t node;
-static ngx_uint_t prologue_calls;
+static ngx_uint_t prologue_calls, count_miss_calls;
 static ngx_int_t ngx_http_cache_turbo_access_l1_serve_fresh(ngx_http_request_t *,
     ngx_http_cache_turbo_loc_conf_t *, ngx_http_cache_turbo_ctx_t *,
     ngx_http_cache_turbo_zone_t *, ngx_http_cache_turbo_node_t *, time_t,
@@ -90,7 +90,8 @@ static ngx_int_t ngx_http_cache_turbo_cold_wait(ngx_http_request_t *r,
 { (void) r; (void) c; (void) z; (void) x; waits++; return NGX_AGAIN; }
 static ngx_int_t count_miss(ngx_http_cache_turbo_zone_t *z, u_char *key,
     uint32_t hash, ngx_uint_t min, time_t window)
-{ (void) z; (void) key; (void) hash; (void) min; (void) window; return count_result; }
+{ (void) z; (void) key; (void) hash; (void) min; (void) window;
+  count_miss_calls++; return count_result; }
 static ngx_int_t ngx_http_cache_turbo_access_prologue(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *c, ngx_http_cache_turbo_ctx_t **x,
     ngx_http_cache_turbo_zone_t **z, uint32_t *h)
@@ -141,7 +142,7 @@ static void ngx_http_cache_turbo_access_l2_miss_account(ngx_http_request_t *r,
 
 static unsigned checks;
 #define CHECK(test, name) do { checks++; if (!(test)) { \
-    fprintf(stderr, "FAIL %s (site=%d): %s\n", __func__, site, name); exit(1); \
+    (void) fprintf(stderr, "FAIL %s (site=%d): %s\n", __func__, site, name); exit(1); \
 } } while (0)
 
 static void blocks(void)
@@ -313,19 +314,28 @@ static void gates(void)
     }
     /* Real min-uses nonterminal gates and NX park/error: no speculative miss
      * at threshold, already passed, lock-on or parked; outage degrades once. */
-    for (site = 0; site < 5; site++) {
+    for (site = 0; site < 6; site++) {
         memset(slots, 0, sizeof(slots)); memset(&zone, 0, sizeof(zone));
         memset(&context, 0, sizeof(context));
         binding.slot = &slots[0]; conf.vhost_binding = &binding;
-        conf.min_uses = site == 0 ? 1 : 2; conf.lock = site == 4;
+        conf.min_uses = site == 0 ? 1 : site == 5 ? 0 : 2; conf.lock = site == 4;
         context.min_uses_passed = site == 1; context.lock_done = site == 2;
-        count_result = NGX_OK;
+        count_result = NGX_OK; count_miss_calls = 0;
         CHECK(ngx_http_cache_turbo_access_min_uses(
               &r, &conf, &context, &zone, 0, &rc) == NGX_DECLINED,
               "min-uses-nonterminal-return");
         CHECK(zone.misses == 0 && slots[0].misses == 0,
               "min-uses-nonterminal-no-double-count");
+        CHECK(count_miss_calls == (unsigned long) (site == 3),
+              "min-uses-bypass-skips-count-miss");
     }
+    /* An error result still calls the counter once and falls through. */
+    conf.min_uses = 2; conf.lock = 0; memset(&context, 0, sizeof(context));
+    count_result = NGX_ERROR; count_miss_calls = 0;
+    CHECK(ngx_http_cache_turbo_access_min_uses(
+          &r, &conf, &context, &zone, 0, &rc) == NGX_DECLINED
+          && count_miss_calls == 1 && context.min_uses_passed == 1,
+          "min-uses-counter-error-falls-through");
     for (site = 0; site < 2; site++) {
         memset(&zone, 0, sizeof(zone)); slots[0].misses = 0; waits = winners = 0;
         context.lock_result = site == 0 ? NGX_DECLINED : NGX_ERROR;
@@ -340,6 +350,6 @@ static void gates(void)
 int main(void)
 {
     blocks(); routing(); gates();
-    printf("vhost cache accounting: %u checks passed; 20 sites, 4 complete bodies\n", checks);
+    (void) printf("vhost cache accounting: %u checks passed; 20 sites, 4 complete bodies\n", checks);
     return 0;
 }

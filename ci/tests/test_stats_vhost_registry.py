@@ -61,7 +61,7 @@ class Server:
 
     def __init__(self, args, name):
         self.args = args
-        self.root = args.output / name
+        self.root = (args.output / name).resolve()
         self.root.mkdir()
         (self.root / "logs").mkdir()
         self.config = self.root / "nginx.conf"
@@ -74,6 +74,8 @@ class Server:
         self.tls = False
         self.process = None
         self.observations = []
+        # Every label that has fronted /probe; their slots keep bypass misses.
+        self.probed = set()
 
     def configure(self, labels, capacity):
         option = "" if capacity is None else f" vhosts={capacity}"
@@ -88,6 +90,8 @@ class Server:
                 if index == 0
                 else ""
             )
+            if index == 0:
+                self.probed.add(label)
             tls = f"listen 127.0.0.1:{self.tls_port} ssl;" if self.tls else ""
             servers.append(
                 f"server {{ listen 127.0.0.1:{self.port}; {tls} "
@@ -98,15 +102,16 @@ class Server:
                 "}"
             )
         level = "debug" if self.args.require_pool_retirement_log else "notice"
+        prefix = str(self.root).replace("\\", "\\\\").replace('"', '\\"')
         text = (
             f"load_module {self.args.testkit_module};\n"
             f"load_module {self.args.module};\n"
             "daemon off; master_process on; worker_processes 1;\n"
-            f"pid {self.root}/nginx.pid; error_log stderr {level};\n"
+            f'pid "{prefix}/nginx.pid"; error_log stderr {level};\n'
             "events { worker_connections 64; }\n"
             "http { access_log off; client_header_timeout 30s; "
             "keepalive_timeout 0; "
-            + (f"ssl_certificate {self.root}/cert.pem; ssl_certificate_key {self.root}/key.pem; "
+            + (f'ssl_certificate "{prefix}/cert.pem"; ssl_certificate_key "{prefix}/key.pem"; '
                if self.tls else "")
             + " ".join(servers)
             + f" cache_turbo_zone name=main 4m{option}; }}\n"
@@ -123,6 +128,7 @@ class Server:
                 [str(self.args.nginx_binary), "-p", str(self.root), "-c", str(self.config)],
                 stdout=subprocess.DEVNULL,
                 stderr=log,
+                start_new_session=True,
             )
         wait_for(lambda: children(self.process.pid), "worker-started")
         return self.snapshot()
@@ -145,13 +151,17 @@ class Server:
 
     def hold(self, path="/probe", method="GET", accept="application/json"):
         connection = socket.create_connection(("127.0.0.1", self.port), timeout=5)
-        connection.sendall(
-            (f"{method} {path} HTTP/1.1\r\nHost: s0.test\r\nConnection: close\r\n"
-             f"Accept: {accept}\r\nX-Held: yes\r\n").encode()
-        )
-        # A complete concurrent probe proves the worker has run the event loop
-        # after the partial header was delivered; the active connection remains.
-        self.snapshot()
+        try:
+            connection.sendall(
+                (f"{method} {path} HTTP/1.1\r\nHost: s0.test\r\nConnection: close\r\n"
+                 f"Accept: {accept}\r\nX-Held: yes\r\n").encode()
+            )
+            # A complete concurrent probe proves the worker has run the event loop
+            # after the partial header was delivered; the active connection remains.
+            self.snapshot()
+        except BaseException:
+            connection.close()
+            raise
         return connection
 
     def reload(self, labels, capacity, reject=False):
@@ -201,7 +211,10 @@ class Server:
         try:
             self.process.communicate(timeout=15)
         except subprocess.TimeoutExpired:
-            self.process.kill()
+            try:
+                os.killpg(self.process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass  # The process group exited while the timeout was handled.
             self.process.communicate()
             raise AssertionError("fixture-shutdown: graceful master did not exit") from None
         stderr = (self.root / "error.log").read_bytes()
@@ -226,7 +239,14 @@ class Server:
         )
 
 
-def registry(snapshot, labels, capacity, drops, assertion):
+def registry(snapshot, labels, capacity, drops, assertion, probe, probed):
+    """Check registry shape; only /probe bypasses may attribute vhost misses.
+
+    `probe` is the serving configuration's probe-server label, registered or
+    not. Its bypassed /probe request counts one vhost miss before the snapshot
+    renders (docs/admin-stats-contract.md misses row). `probed` holds every
+    label that has fronted /probe, whose slots keep earlier misses.
+    """
     result = snapshot["zone"]["registry"]
     expected = [label.encode().hex() for label in labels]
     require(result["capacity"] == capacity, assertion + "-capacity", result)
@@ -237,7 +257,11 @@ def registry(snapshot, labels, capacity, drops, assertion):
     require(bool(int(result["table"], 16)) == bool(capacity), "bounded-registry-table")
     for row in result["slots"]:
         require(row["shared"] == 1, "shared-owned-label", row)
-        require(row["hits"] == row["misses"] == 0, "no-request-attribution", row)
+        require(row["hits"] == 0, "no-hit-attribution", row)
+        if row["label"] == probe.encode().hex():
+            require(row["misses"] >= 1, "probe-bypass-miss-attribution", row)
+        elif row["label"] not in {label.encode().hex() for label in probed}:
+            require(row["misses"] == 0, "no-request-attribution", row)
     return {row["label"]: row["pointer"] for row in result["slots"]}
 
 
@@ -306,13 +330,16 @@ def lifecycle(args):
     try:
         server.configure(["alpha", "alpha", "beta"], 4)
         before = server.start()
-        original = registry(before, ["alpha", "beta"], 4, 0, "fresh-dedup")
+        original = registry(
+            before, ["alpha", "beta"], 4, 0, "fresh-dedup", "alpha", server.probed
+        )
         require(before["binding"] == original[b"alpha".hex()], "fresh-bound-before-serving")
         if args.require_pool_retirement_log:
             # Establish a second recorded cycle before testing its retirement.
             before = server.reload(["alpha", "alpha", "beta"], 4)
             require(
-                registry(before, ["alpha", "beta"], 4, 0, "warm-reload") == original,
+                registry(before, ["alpha", "beta"], 4, 0, "warm-reload", "alpha",
+                         server.probed) == original,
                 "warm-reload-retains-slots",
             )
             wait_for(
@@ -327,7 +354,9 @@ def lifecycle(args):
                 exports.append((server.hold(path, method, accept), kind, method))
         old_pid = before["pid"]
         new = server.reload(["beta", "gamma", "gamma"], 4)
-        pointers = registry(new, ["alpha", "beta", "gamma"], 4, 0, "reload-append")
+        pointers = registry(
+            new, ["alpha", "beta", "gamma"], 4, 0, "reload-append", "beta", server.probed
+        )
         require(all(pointers[k] == v for k, v in original.items()), "retained-slot-address")
         require(new["binding"] == original[b"beta".hex()], "reordered-existing-binding")
         require(
@@ -362,21 +391,24 @@ def lifecycle(args):
         require(old["cycle_pool"] == before["cycle_pool"], "held-old-config-pool")
         require(old["binding"] == before["binding"], "held-old-config-binding")
         require(
-            registry(old, ["alpha", "beta", "gamma"], 4, 0, "cross-process-publication")
+            registry(old, ["alpha", "beta", "gamma"], 4, 0, "cross-process-publication", "alpha",
+                     server.probed)
             == pointers,
             "cross-process-same-slab",
         )
         wait_for(lambda: old_pid not in children(server.process.pid), "old-worker-retired")
         full = server.reload(["alpha", "beta", "gamma", "delta", "epsilon", "epsilon"], 4)
         retained = registry(
-            full, ["alpha", "beta", "gamma", "delta"], 4, 1, "overflow-distinct-dedup"
+            full, ["alpha", "beta", "gamma", "delta"], 4, 1, "overflow-distinct-dedup", "alpha",
+            server.probed,
         )
         public_export(server, ["alpha", "beta", "gamma", "delta"], 1)
         require(all(retained[k] == v for k, v in pointers.items()), "retired-config-label-lifetime")
         require(full["binding"] == before["binding"], "returned-label-original-binding")
         again = server.reload(["gamma", "epsilon", "epsilon", "zeta"], 4)
         require(
-            registry(again, ["alpha", "beta", "gamma", "delta"], 4, 3, "drop-retention")
+            registry(again, ["alpha", "beta", "gamma", "delta"], 4, 3, "drop-retention", "gamma",
+                     server.probed)
             == retained,
             "overflow-no-registry-growth",
         )
@@ -390,6 +422,8 @@ def lifecycle(args):
                     4,
                     3,
                     "changed-capacity-state-retained",
+                    "gamma",
+                    server.probed,
                 )
                 == retained,
                 "failed-reload-retains-slots",
@@ -412,7 +446,8 @@ def boundary(args, capacity):
         server.configure(labels + [labels[0], "overflow", "overflow"], capacity)
         first = server.start()
         accepted = labels if effective else []
-        pointers = registry(first, accepted, effective, int(effective > 0), "boundary")
+        pointers = registry(first, accepted, effective, int(effective > 0), "boundary", labels[0],
+                            server.probed)
         public_export(server, accepted, int(effective > 0))
         if effective:
             require(first["binding"] == pointers[labels[0].encode().hex()], "boundary-binding")
@@ -420,7 +455,8 @@ def boundary(args, capacity):
             require(int(first["binding"], 16) == 0, "disabled-null-binding")
         second = server.reload(["overflow", labels[0], labels[0]], capacity)
         require(
-            registry(second, accepted, effective, 2 if effective else 0, "boundary-reload")
+            registry(second, accepted, effective, 2 if effective else 0, "boundary-reload",
+                     "overflow", server.probed)
             == pointers,
             "full-registry-retained",
         )
@@ -432,7 +468,8 @@ def boundary(args, capacity):
             )
         if effective == 0:
             server.reload(labels, 1, reject=True)
-            registry(server.snapshot(), [], 0, 0, "zero-transition-retained")
+            registry(server.snapshot(), [], 0, 0, "zero-transition-retained", "overflow",
+                     server.probed)
     finally:
         server.stop()
 
@@ -456,7 +493,7 @@ def routing(args):
     try:
         server.configure(labels, 4)
         initial = server.start()
-        pointers = registry(initial, labels, 4, 0, "routing-initial")
+        pointers = registry(initial, labels, 4, 0, "routing-initial", labels[0], server.probed)
         cases = [("s0.test", "r0"), ("alias1.test", "r1"), ("s2.test", "r2")]
         cases += [(f"forged-{index}.invalid", "r0") for index in range(8)]
         for host, route in cases:
@@ -472,7 +509,8 @@ def routing(args):
                           sni=sni, target="http://s2.test/stats")
         status, _, _ = raw(server.port, "/stats", host="invalid host")
         require(status == 400, "invalid-host-rejected", status)
-        require(registry(server.snapshot(), labels, 4, 0, "routing-final") == pointers,
+        require(registry(server.snapshot(), labels, 4, 0, "routing-final", labels[0],
+                         server.probed) == pointers,
                 "routing-no-slot-growth")
         public_export(server, labels, 0)
     finally:

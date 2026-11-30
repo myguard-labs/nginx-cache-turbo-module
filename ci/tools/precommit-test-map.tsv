@@ -102,6 +102,7 @@ ci/tests/unit/test_frame_scan.c	none	make -C ci/tests/unit --no-print-directory 
 ci/tests/unit/test_mc_parse.c	none	make -C ci/tests/unit --no-print-directory check-mc-parse
 ci/tests/unit/test_ae_class_guard.c	none	make -C ci/tests/unit --no-print-directory check-ae-class-guard
 ci/tests/unit/test_shm_state.c|ci/tests/unit/layout_check.c|ci/tests/unit/layout_expect.h|ci/tests/unit/extract_shm.sh|ci/tests/unit/ngx_shim_shm.h|ci/tests/unit/Makefile	build	@make-check
+ci/tests/unit/check_admission_empty_fixture.py	build	bash ci/tests/unit/extract_shm.sh && python3 ci/tests/unit/check_admission_empty_fixture.py --nginx-src "$NGX_SRC" --nginx-objs "$NGX_OBJS" --output "$PCT_TMP/admission-empty-fixture"
 
 # --- fuzz and linter trees -------------------------------------------------
 ci/fuzz/*	clang	@fuzz-replay

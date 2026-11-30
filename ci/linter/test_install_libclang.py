@@ -14,7 +14,8 @@ INSTALLER = ROOT / "ci/linter/install-linters.sh"
 
 class InstallerLibclangTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        # unittest cleanups must span setUp and the test; a with block cannot.
+        self.tmp = tempfile.TemporaryDirectory()  # pylint: disable=R1732
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
         self.bin = root / "bin"
@@ -71,7 +72,10 @@ ctypes.CDLL = load
         self.stub(
             "apt-get",
             """echo "$*" >> "$APT_LOG"
-case "$*" in *libclang1-91*|*libclang1-92*) [ "${APT_REPAIR:-yes}" = no ] || echo usable > "$LIBCLANG_STATE";; esac
+[ "${APT_FAIL:-}" != "$1" ] || exit 1
+for arg in "$@"; do
+    case "$arg" in libclang1-91|libclang1-92) [ "${APT_REPAIR:-yes}" = no ] || echo usable > "$LIBCLANG_STATE";; esac
+done
 exit 0""",
         )
         self.env = dict(
@@ -136,6 +140,32 @@ exit 0""",
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("libclang1-92", self.log.read_text())
         self.assertNotIn("libclang1-91", self.log.read_text())
+
+    def test_libclang_install_refreshes_index_first(self):
+        result = self.run_installer("missing")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            self.log.read_text().splitlines(),
+            ["update -qq", "install -y --no-install-recommends libclang1-91"],
+        )
+
+    def test_apt_stub_requires_exact_package_argument(self):
+        for package in ("libclang1-910", "prefix-libclang1-91", "libclang1-92-suffix"):
+            with self.subTest(package=package):
+                self.state.write_text("missing")
+                subprocess.run(
+                    [str(self.bin / "apt-get"), "install", package],
+                    env=self.env,
+                    check=True,
+                )
+                self.assertEqual(self.state.read_text(), "missing")
+
+    def test_apt_failures_are_reported(self):
+        for failure in ("update", "install"):
+            with self.subTest(failure=failure):
+                self.env["APT_FAIL"] = failure
+                result = self.run_installer("missing")
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_provision_and_recheck(self):
         for state in ("missing", "unusable"):

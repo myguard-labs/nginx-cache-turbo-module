@@ -8,13 +8,14 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-FILES = ("parse", "evaluate", "consumer", "seal")
+FILES = ("parse", "evaluate", "consumer", "seal", "capture")
 SELECTOR = "ci/tests/*.py"
 
 
 def selected_nodes(root, paths):
     env = os.environ.copy()
     env.pop("OPENROUTER_API_KEY", None)
+    env.pop("PYTEST_ADDOPTS", None)
     env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", *paths],
@@ -87,3 +88,12 @@ def test_zero_collected_file_is_rejected(fixture_repo):
     (fixture_repo / "ci/tests/test_coverage_parse.py").write_text("# no tests\n")
     with pytest.raises(AssertionError, match="missing collected test:.*test_coverage_parse"):
         require_nodes(fixture_nodes(fixture_repo), ["ci/tests/test_coverage_parse.py::test_parse_selected"])
+
+
+def test_child_collection_ignores_parent_filter(fixture_repo, monkeypatch):
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-k no_generated_test_matches")
+    require_nodes(fixture_nodes(fixture_repo), ["ci/tests/test_coverage_parse.py::test_parse_selected"])
+
+
+def test_capture_is_in_census():
+    assert "capture" in FILES

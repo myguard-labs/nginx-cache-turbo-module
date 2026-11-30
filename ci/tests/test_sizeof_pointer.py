@@ -26,6 +26,7 @@ typedef int array_t[8];
 
 class SizeofPointerTests(unittest.TestCase):
     def setUp(self):
+        # unittest cleanups span setUp and the test; a with block cannot.  # pylint: disable=R1732
         self.temp = tempfile.TemporaryDirectory(prefix="sizeof-pointer-test-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -160,6 +161,52 @@ class SizeofPointerTests(unittest.TestCase):
 
     def test_missing_compiler_is_uncertainty(self):
         self.env["SIZEOF_POINTER_CLANG"] = "no-such-sizeof-pointer-clang"
+        self.run_check("void f(void *d,void *s) { int value=0; memcpy(d,s,sizeof(value)); }", 2)
+
+    def configured_tree(self, flags):
+        tree = self.root / "nginx"
+        (tree / "objs").mkdir(parents=True, exist_ok=True)
+        (tree / "src/core").mkdir(parents=True, exist_ok=True)
+        (tree / "src/core/ngx_config.h").touch()
+        (tree / "objs/Makefile").write_text(
+            f"CFLAGS = {flags}\nALL_INCS = -I src/core\n"
+        )
+        self.env["NGX_SRC_TREE"] = str(tree)
+        return tree
+
+    def test_configured_flags_control_operand_type(self):
+        tree = self.configured_tree("-include config.h -DSELECT_POINTER=1 -O2 -Wall")
+        (tree / "config.h").write_text("typedef char *configured_t;\n")
+        self.run_check("""#ifdef SELECT_POINTER
+            typedef configured_t selected_t;
+            #else
+            typedef int selected_t;
+            #endif
+            void f(void *d, void *s) { selected_t value=0; memcpy(d,s,sizeof(value)); }
+            """, 1)
+
+    def test_configured_flags_scalar_and_unsupported(self):
+        self.configured_tree("-DSELECT_SCALAR=1")
+        self.run_check("""#ifdef SELECT_SCALAR
+            void f(void *d, void *s) { int value=0; memcpy(d,s,sizeof(value)); }
+            #endif""")
+        for flags in ("$(UNKNOWN)", "@flags.rsp", "-include", "-o output"):
+            with self.subTest(flags=flags):
+                self.configured_tree(flags)
+                self.run_check("void f(void *d,void *s) { int value=0; memcpy(d,s,sizeof(value)); }", 2)
+
+    def test_empty_include_set_with_flags_is_uncertainty(self):
+        tree = self.configured_tree("-DSELECT_SCALAR=1")
+        (tree / "objs/Makefile").write_text("CFLAGS = -DSELECT_SCALAR=1\nALL_INCS =\n")
+        output = self.run_check(
+            "void f(void *d,void *s) { int value=0; memcpy(d,s,sizeof(value)); }", 2
+        )
+        self.assertIn("ALL_INCS empty", output)
+
+    def test_multiple_configured_flag_assignments_are_uncertainty(self):
+        tree = self.configured_tree("-DSELECT_SCALAR=1")
+        with (tree / "objs/Makefile").open("a") as makefile:
+            makefile.write("CFLAGS += -DSELECT_POINTER=1\n")
         self.run_check("void f(void *d,void *s) { int value=0; memcpy(d,s,sizeof(value)); }", 2)
 
     def test_missing_configured_tree_is_uncertainty(self):

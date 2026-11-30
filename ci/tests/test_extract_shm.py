@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location(
     "extract_shm_capture", ROOT / "ci/coverage/gate/capture.py"
 )
+if SPEC is None or SPEC.loader is None:
+    raise ImportError("cannot load extract_shm_capture")
 capture = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(capture)
 
@@ -28,8 +30,8 @@ def same_mtime_write(path, data):
     os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))
 
 
-@pytest.fixture
-def extractor(tmp_path):
+@pytest.fixture(name="extractor")
+def _extractor_fixture(tmp_path):
     root = tmp_path / "module with spaces"
     unit = root / "ci/tests/unit"
     unit.mkdir(parents=True)
@@ -74,6 +76,9 @@ def extractor(tmp_path):
         "    target.write_bytes(b'replaced during pahole\\n')\n"
         "if os.environ.get('SHM_SIZE', '200') != 'empty':\n"
         "    print('struct { /* size: ' + os.environ.get('SHM_SIZE', '200') + ', cachelines: 4 */ };')\n"
+        "if os.environ.get('SHM_REJECT_BAD_DWARF') and obj.read_bytes().startswith(b'bad dwarf'):\n"
+        "    print('unreadable dwarf witness', file=sys.stderr)\n"
+        "    raise SystemExit(37)\n"
         "if os.environ.get('SHM_PAHOLE_ERROR'):\n"
         "    print('pahole witness error', file=sys.stderr)\n"
         "    raise SystemExit(37)\n"
@@ -150,6 +155,11 @@ def extractor(tmp_path):
     state = run / "state.json"
     write_json(state, {"plan": plan, "plan_hash": capture._key(plan)})
     config_result = dict(result, argv=configure["arguments"])
+    for stream in ("stdout", "stderr"):
+        log = run / "logs" / ("configure-" + stream)
+        log.write_bytes(b"")
+        config_result[stream] = str(log)
+        config_result[stream + "_sha256"] = capture._hash(log)
     probe_result = dict(config_result, returncode=1)
     for stream in ("stdout", "stderr"):
         log = run / "logs" / ("probe-" + stream)
@@ -174,14 +184,14 @@ def extractor(tmp_path):
     decoy = root / ".build/nginx-old/objs/addon/src/ngx_http_cache_turbo_module.o"
     decoy.parent.mkdir(parents=True)
     decoy.write_bytes(b"old build decoy\n")
-    calls = tmp_path / "pahole-calls.jsonl"
+    call_log_path = tmp_path / "pahole-calls.jsonl"
     env = {
         "PATH": str(bindir) + os.pathsep + "/usr/bin:/bin",
         "LC_ALL": "C",
         "CT_COVERAGE_CAPTURE": str(run),
         "NGINX_SRC": str(src),
         "NGINX_OBJS": str(objs),
-        "SHM_CALLS": str(calls),
+        "SHM_CALLS": str(call_log_path),
     }
     return {
         "root": root,
@@ -204,7 +214,7 @@ def extractor(tmp_path):
         "config_receipt": config_receipt,
         "probe_receipt": probe_receipt,
         "env": env,
-        "calls": calls,
+        "calls": call_log_path,
     }
 
 
@@ -225,6 +235,14 @@ def calls(fixture):
     if not fixture["calls"].exists():
         return []
     return [json.loads(line) for line in fixture["calls"].read_text().splitlines()]
+
+
+def test_configure_and_compile_receipts_use_distinct_logs(extractor):
+    for stream in ("stdout", "stderr"):
+        assert (
+            extractor["record"]["result"][stream]
+            != extractor["config_record"]["result"][stream]
+        )
 
 
 @pytest.mark.parametrize("size", [129, 200, 256])
@@ -320,6 +338,8 @@ def test_fresh_object_rejections_cannot_use_old_build(extractor, change):
     elif change == "empty-object":
         f["obj"].write_bytes(b"")
     elif change == "unreadable-object":
+        if os.geteuid() == 0:
+            pytest.skip("root can read objects without permission bits")
         f["obj"].chmod(0)
     elif change == "directory-object":
         f["obj"].unlink()
@@ -427,6 +447,11 @@ def test_fresh_object_rejections_cannot_use_old_build(extractor, change):
         write_json(f["state"].parent / (change + ".json"), {"phase": "runtime"})
     else:
         raise AssertionError(change)
+    if change == "unlisted-config":
+        f["config_receipt"] = f["config_receipt"].with_name(
+            "configure-" + capture._key(["runtime", runtime["configure"]]) + ".json"
+        )
+        f["config_record"]["generated"] = {}
     if change != "missing-config-receipt":
         write_json(f["config_receipt"], f["config_record"])
     if change not in ("missing-receipt", "malformed-receipt", "duplicate-json-key"):
@@ -450,6 +475,8 @@ def test_fresh_object_rejections_cannot_use_old_build(extractor, change):
     assert {str(p): p.read_bytes() for p in run.rglob("*") if p.is_file()} == before
     assert done.returncode == 1, f"fresh object rejection {change}: {done.stderr}"
     assert "fresh SHM object unavailable:" in done.stderr
+    if change == "unlisted-config":
+        assert "selected SHM object differs from fresh runtime inventory" in done.stderr
     assert calls(f) == [], f"invalid fresh object reached pahole: {change}"
     assert not (f["unit"] / "generated_shm.inc").exists()
 
@@ -515,3 +542,38 @@ def test_auxiliary_step_reads_receipt_without_mutating_markers(extractor):
     assert done.returncode == 0, done.stderr
     assert active.read_bytes() == before
     assert not list(run.glob("*-invalid.json"))
+
+
+def test_ordinary_bad_dwarf_falls_back(extractor):
+    del extractor["env"]["CT_COVERAGE_CAPTURE"]
+    del extractor["env"]["NGINX_OBJS"]
+    del extractor["env"]["NGINX_SRC"]
+    first = extractor["root"] / ".build/nginx-first/objs/addon/src/ngx_http_cache_turbo_module.o"
+    first.parent.mkdir(parents=True)
+    first.write_bytes(b"bad dwarf witness")
+    extractor["env"]["SHM_REJECT_BAD_DWARF"] = "1"
+    done = run_extractor(extractor)
+    assert done.returncode == 0, done.stderr
+    assert [Path(call[-1]).resolve() for call in calls(extractor)] == [first, extractor["decoy"]]
+
+
+def test_explicit_bad_dwarf_cannot_fall_back(extractor):
+    del extractor["env"]["CT_COVERAGE_CAPTURE"]
+    extractor["obj"].write_bytes(b"bad dwarf witness")
+    extractor["env"]["SHM_REJECT_BAD_DWARF"] = "1"
+    done = run_extractor(extractor)
+    assert done.returncode == 1
+    assert "pahole failed to measure" in done.stderr
+    assert [Path(call[-1]).resolve() for call in calls(extractor)] == [extractor["obj"]]
+
+
+def test_ordinary_exhausted_bad_dwarf_fails(extractor):
+    del extractor["env"]["CT_COVERAGE_CAPTURE"]
+    del extractor["env"]["NGINX_OBJS"]
+    del extractor["env"]["NGINX_SRC"]
+    extractor["decoy"].write_bytes(b"bad dwarf witness")
+    extractor["env"]["SHM_REJECT_BAD_DWARF"] = "1"
+    done = run_extractor(extractor)
+    assert done.returncode == 1
+    assert "could not measure" in done.stderr
+    assert [Path(call[-1]).resolve() for call in calls(extractor)] == [extractor["decoy"]]
