@@ -90,7 +90,6 @@ def _extractor_fixture(tmp_path):
     source = root / "src/ngx_http_cache_turbo_module.c"
     module_header = root / "src/ngx_http_cache_turbo_module.h"
     entry = {
-        "id": "module",
         "source": str(source),
         "directory": str(tree),
         "arguments": [
@@ -107,13 +106,14 @@ def _extractor_fixture(tmp_path):
         "counters": str(obj.with_suffix(".gcda")),
         "kind": "object",
         "report_sources": [str(source)],
-        "selected_steps": ["runtime-tests"],
+        "zero_branch_allowed": False,
+        "link_only": [],
     }
     configure_source = tree / "configure"
     configure_source.write_text("inert configure input\n")
     configure = {
         "directory": str(tree),
-        "arguments": [str(configure_source), "--with-debug"],
+        "arguments": ["./configure", "--with-debug"],
         "inputs": {str(configure_source): capture._hash(configure_source)},
         "generated": [str(header)],
     }
@@ -235,6 +235,18 @@ def calls(fixture):
     if not fixture["calls"].exists():
         return []
     return [json.loads(line) for line in fixture["calls"].read_text().splitlines()]
+
+
+def test_fixture_plan_has_producer_admission_shape(extractor):
+    """The fixture tracks capture.py admission: exact compile keys, ./configure."""
+    plan = extractor["plan"]
+    (profile,) = plan["profiles"]
+    (compile_entry,) = profile["compiles"]
+    assert set(compile_entry) == {
+        "source", "directory", "arguments", "output", "kind", "notes", "counters",
+        "report_sources", "zero_branch_allowed", "link_only",
+    }
+    assert profile["configure"]["arguments"][0] == "./configure"
 
 
 def test_configure_and_compile_receipts_use_distinct_logs(extractor):

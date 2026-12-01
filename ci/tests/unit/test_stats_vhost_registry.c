@@ -209,6 +209,8 @@ static void capacity_changes(void) {
 }
 static void allocation_failures(void) {
     unsigned site,path;
+    /* Explicit capacity (vhost_capacity_implicit == 0) keeps the strict
+     * fresh-mapping contract: any registry allocation failure fails startup. */
     for(site=1;site<=6;site++) {
         ngx_slab_pool_t pool={0}; config_t c; unsigned before=live;
         config_init(&c,&pool,3,3); attempts=0; fail_at=site;
@@ -250,6 +252,48 @@ static void allocation_failures(void) {
               && binding(&next,1)->slot!=NULL && shared(&old)->vhost_count==2
               && shared(&old)->vhost_registry_drops==1);
         config_free(&old); config_free(&next); pool_free(&pool);
+    }
+}
+/* Implicit default capacity (`vhosts=` absent): a fresh mapping whose slab
+ * cannot hold the table or a slot drops identities as a reload does and keeps
+ * startup; allocation_failures() above keeps explicit capacity strict. */
+static void implicit_default(void) {
+    unsigned site,i;
+    for(site=1;site<=6;site++) {
+        ngx_slab_pool_t pool={0}; config_t c,next; unsigned before=live;
+        config_init(&c,&pool,3,3); c.ctx.vhost_capacity_implicit=1; attempts=0; fail_at=site;
+        CHECK("implicit-fresh-result",ngx_http_cache_turbo_shm_init_zone(&c.zone,NULL)==(site==1?NGX_ERROR:NGX_OK));
+        fail_at=0;
+        if(site==1) {
+            CHECK("implicit-shctx-failure-no-leak",live==before && pool.data==NULL);
+            config_free(&c); pool_free(&pool); continue;
+        }
+        CHECK("implicit-mapping-published",pool.data==shared(&c) && shared(&c)->vhost_capacity==3);
+        if(site==2) {
+            CHECK("implicit-table-failure-unpublished",shared(&c)->vhost_slots==NULL && shared(&c)->vhost_count==0);
+            CHECK("implicit-table-failure-drops",shared(&c)->vhost_registry_drops==3);
+            for(i=0;i<3;i++) CHECK("implicit-table-failure-unbound",binding(&c,i)->slot==NULL);
+            CHECK("implicit-table-failure-live",live==before+2 && shared(&c)->sketch!=NULL);
+        } else if(site<6) {
+            CHECK("implicit-slot-failure-drop",shared(&c)->vhost_count==2 && shared(&c)->vhost_registry_drops==1);
+            CHECK("implicit-slot-failure-unbound",binding(&c,site-3)->slot==NULL);
+            for(i=0;i<3;i++) if(i!=site-3) CHECK("implicit-slot-failure-others-bound",binding(&c,i)->slot!=NULL);
+            CHECK("implicit-slot-failure-live",live==before+5);
+        } else {
+            CHECK("implicit-sketch-optional",shared(&c)->sketch==NULL && shared(&c)->vhost_count==3
+                  && shared(&c)->vhost_registry_drops==0);
+        }
+        /* The next configuration load retries what the fresh mapping dropped. */
+        config_init(&next,&pool,3,3); next.ctx.vhost_capacity_implicit=1;
+        CHECK("implicit-retry",ngx_http_cache_turbo_shm_init_zone(&next.zone,&c.ctx)==NGX_OK);
+        CHECK("implicit-retry-binds",shared(&next)->vhost_count==3 && shared(&next)->vhost_slots!=NULL
+              && shared(&next)->vhost_registry_drops==(site==2?3:site<6?1:0));
+        for(i=0;i<3;i++) {
+            ngx_http_cache_turbo_vhost_slot_t *s=binding(&next,i)->slot;
+            CHECK("implicit-retry-bound",s!=NULL && s->identity.len==binding(&next,i)->identity.len
+                  && memcmp(s->identity.data,binding(&next,i)->identity.data,s->identity.len)==0);
+        }
+        config_free(&c); config_free(&next); pool_free(&pool);
     }
 }
 static void validation_failures(void) {
@@ -300,7 +344,7 @@ static void later_zone_failure(void) {
     config_free(&a); config_free(&b); config_free(&na); config_free(&nb); pool_free(&pa); pool_free(&pb);
 }
 int main(void) {
-    capacities(); labels_and_reload(); capacity_changes(); allocation_failures();
+    capacities(); labels_and_reload(); capacity_changes(); allocation_failures(); implicit_default();
     validation_failures(); disabled_reload(); later_zone_failure();
     CHECK("all-allocations-owned-and-freed",live==0);
     (void) printf("registry: %u checks PASS; %u injected allocation failures; all three init paths\n",checks,failures);

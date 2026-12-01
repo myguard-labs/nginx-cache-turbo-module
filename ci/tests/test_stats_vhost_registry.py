@@ -96,7 +96,7 @@ class Server:
         # Every label that has fronted /probe; their slots keep bypass misses.
         self.probed = set()
 
-    def configure(self, labels, capacity):
+    def configure(self, labels, capacity, size="4m"):
         option = "" if capacity is None else f" vhosts={capacity}"
         servers = []
         for index, label in enumerate(labels):
@@ -135,7 +135,7 @@ class Server:
             + (f'ssl_certificate "{prefix}/cert.pem"; ssl_certificate_key "{prefix}/key.pem"; '
                if self.tls else "")
             + " ".join(servers)
-            + f" cache_turbo_zone name=main 4m{option}; }}\n"
+            + f" cache_turbo_zone name=main {size}{option}; }}\n"
         )
         self.config.write_text(text)
         number = len(list(self.root.glob("generation-*.conf")))
@@ -153,6 +153,28 @@ class Server:
             )
         wait_for(lambda: children(self.process.pid), "worker-started")
         return self.snapshot()
+
+    def start_fails(self):
+        """A startup the configuration must refuse: the master exits non-zero."""
+        with (self.root / "error.log").open("ab") as log:
+            self.process = subprocess.Popen(  # pylint: disable=consider-using-with
+                [str(self.args.nginx_binary), "-p", str(self.root), "-c", str(self.config)],
+                stdout=subprocess.DEVNULL,
+                stderr=log,
+                start_new_session=True,
+            )
+        try:
+            self.process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            self.process.send_signal(signal.SIGQUIT)
+            self.process.wait(timeout=15)
+            raise AssertionError("startup-refused: master kept running") from None
+        finally:
+            if owned_group_alive(self.process.pid):
+                os.killpg(self.process.pid, signal.SIGKILL)
+        self.process.communicate()
+        require(self.process.returncode != 0, "startup-refused-exit", self.process.returncode)
+        return (self.root / "error.log").read_bytes()
 
     def snapshot(self):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
@@ -510,6 +532,36 @@ def boundary(args, capacity):
         server.stop()
 
 
+def small_zone(args):
+    """A minimum-size zone cannot hold 64 distinct 255-byte identities."""
+    labels = [f"z{index:03}" + "x" * 251 for index in range(64)]
+    server = Server(args, "small-zone-default")
+    try:
+        # Without `vhosts=` the fresh mapping drops what the slab cannot hold
+        # and the cache still starts, as it did before the registry existed.
+        server.configure(labels, None, size="32k")
+        result = server.start()["zone"]["registry"]
+        stored = [row["label"] for row in result["slots"]]
+        require(result["capacity"] == 64, "small-zone-capacity", result["capacity"])
+        require(result["count"] == len(stored) < 64, "small-zone-partial", result["count"])
+        require(len(set(stored)) == len(stored)
+                and set(stored) <= {label.encode().hex() for label in labels},
+                "small-zone-configured-labels", stored)
+        require(result["drops"] == 64 - result["count"], "small-zone-drops", result["drops"])
+        status, body, _ = raw(server.port, "/stats", host="s0.test")
+        require(status == 200, "small-zone-export-status", status)
+        values = json.loads(body)
+        require(values["vhost_registry_drops"] == result["drops"]
+                and len(values["vhosts"]) == result["count"], "small-zone-export", values)
+    finally:
+        server.stop()
+    # An explicit `vhosts=` keeps the strict contract: startup fails.
+    strict = Server(args, "small-zone-explicit")
+    strict.configure(labels, 64, size="32k")
+    log = strict.start_fails()
+    require(b"ngx_slab_alloc() failed: no memory" in log, "small-zone-explicit-slab", log[-2000:])
+
+
 def routing(args):
     server = Server(args, "host-sni")
     server.tls = True
@@ -576,8 +628,9 @@ def main():
     lifecycle(args)
     for capacity in (0, 1, None, 1024):
         boundary(args, capacity)
+    small_zone(args)
     routing(args)
-    (args.output / "result.json").write_text(json.dumps({"status": "PASS", "cases": 6}) + "\n")
+    (args.output / "result.json").write_text(json.dumps({"status": "PASS", "cases": 7}) + "\n")
     print("native vhost registry: public export, Host/SNI, lifecycle, capacities PASS")
 
 

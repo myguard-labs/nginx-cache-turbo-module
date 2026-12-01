@@ -2,11 +2,26 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """Focused controls for the native cache fixture's own oracles and cleanup."""
 
+import importlib.util
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import test_stats_vhost_cache as fixture
+
+
+def _load_fixture():
+    # By path: ci/tests/unit/test_stats_vhost_cache.py shares the module name.
+    spec = importlib.util.spec_from_file_location(
+        "stats_vhost_cache_fixture", Path(__file__).with_name("test_stats_vhost_cache.py"))
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load stats_vhost_cache_fixture")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+fixture = _load_fixture()
 
 
 @pytest.mark.parametrize("labels", [[], ["alpha"], ["alpha", "beta"]])

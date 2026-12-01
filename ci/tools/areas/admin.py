@@ -2526,7 +2526,7 @@ def test_admin_raw_zone_labels(ng: Nginx) -> None:
             root = pathlib.Path(directory)
             (root / "logs").mkdir()
             config = root / "nginx.conf"
-            port = ng.port + 55
+            port = ng.port + PORT_OFFSETS["admin_zone_names"]
             config.write_text(
                 f"{load}pid {root}/nginx.pid;\ndaemon off;\n"
                 f'events {{}}\nhttp {{ cache_turbo_zone "name={token}" 1m; '
@@ -2576,7 +2576,7 @@ def test_admin_stats_reload_restart(ng: Nginx) -> None:
         root = pathlib.Path(directory)
         (root / "logs").mkdir()
         config = root / "nginx.conf"
-        port = ng.port + 56
+        port = ng.port + PORT_OFFSETS["admin_reload"]
         config.write_text(
             f"{load}pid {root}/nginx.pid;\ndaemon off;\n"
             "events {}\nhttp { cache_turbo_zone name=contract 1m; "
@@ -2649,22 +2649,26 @@ def test_admin_stats_capacity(ng: Nginx) -> None:
     load = f"load_module {ng.module};\n" if ng.module else ""
     with tempfile.TemporaryDirectory(prefix="stats-capacity-") as directory:
         root = pathlib.Path(directory)
+        # mkdtemp is 0700: a root-started nginx drops its workers' privileges
+        # and they must still traverse to the static files below.
+        root.chmod(0o755)
         (root / "logs").mkdir()
         (root / "body").write_bytes(b"c" * 65536)
         (root / "big").write_bytes(b"x" * (2 * 1024 * 1024))
         config = root / "nginx.conf"
-        port = ng.port + 58
+        port = ng.port + PORT_OFFSETS["admin_capacity"]
+        origin_port = ng.port + PORT_OFFSETS["admin_capacity_origin"]
         config.write_text(
             f"{load}pid {root}/nginx.pid; daemon off; worker_processes 2;\n"
             f"error_log {root}/error.log notice;\nevents {{}}\nhttp {{ "
             f"access_log off; cache_turbo_zone name=capacity 1m; "
-            f"server {{ listen 127.0.0.1:{port + 1}; root {root}; "
+            f"server {{ listen 127.0.0.1:{origin_port}; root {root}; "
             "location / { try_files /body =404; } location = /big {} } "
             f"server {{ listen 127.0.0.1:{port}; location /stats "
             "{ cache_turbo_admin capacity; } location /c/ { "
             "cache_turbo capacity; cache_turbo_key $request_uri; "
             "cache_turbo_valid 1h; cache_turbo_max_size 4m; "
-            f"proxy_pass http://127.0.0.1:{port + 1}/; }} }} }}\n")
+            f"proxy_pass http://127.0.0.1:{origin_port}/; }} }} }}\n")
         command = ng.runner + [str(ng.binary), "-p", directory, "-c", str(config)]
         with (root / "stderr.log").open("w") as stderr:
             process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=stderr)

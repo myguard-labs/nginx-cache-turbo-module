@@ -1768,6 +1768,7 @@ ngx_http_cache_turbo_zone_option(ngx_conf_t *cf,
             return "invalid vhosts parameter (expected 0..1024)";
         }
         ctx->vhost_capacity = (ngx_uint_t) capacity;
+        ctx->vhost_capacity_implicit = 0;
     } else {
         return "unknown cache_turbo_zone parameter";
     }
@@ -1835,6 +1836,7 @@ ngx_http_cache_turbo_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     }
 
     ctx->vhost_capacity = 64;
+    ctx->vhost_capacity_implicit = 1;
     {
         ngx_uint_t  i, seen[2] = { 0, 0 };
         char       *rc;

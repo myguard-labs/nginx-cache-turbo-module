@@ -60,7 +60,7 @@ def main() -> int:
     strings = "(" + literal + r"(?:\s*" + literal + ")*)"
     pattern = (r'\{ ngx_string\(' + strings + r'\),\s*ngx_string\(' + strings
                + r'\),\s*ngx_string\(' + strings + r'\),\s*CT_STATS_(\w+),\s*'
-               r'offsetof\(ngx_http_cache_turbo_stats_t, (\w+)\), (\d+) \}')
+               r'offsetof\(ngx_http_cache_turbo_stats_t, (\w+)\), (0|[1-9][0-9]*) \}')
     # One ordered pass binds the time-only row to its real table position.
     time_row = (r'\{ ngx_string\(("[a-z_]+")\), ngx_null_string, ngx_null_string,\s*'
                 r'CT_STATS_TIME, 0, 0 \}')
@@ -119,10 +119,15 @@ def main() -> int:
             failures.append(f"missing schema bound invariant: {text}")
     reply = admin[admin.index("ngx_http_cache_turbo_admin_stats_reply("):
                   admin.index("/* Stats dispatch.")]
-    for text in ("NULL, (size_t) -1, &capacity)", "ngx_pnalloc(r->pool, capacity)",
-                 "body.data, capacity, &body.len)"):
-        if text not in reply:
-            failures.append(f"admin must measure, allocate and render the same bound: {text}")
+    # Measure into NULL (measure=1), allocate that bound, then render into the
+    # real buffer (measure=0): the writer rejects a measuring call with a buffer.
+    frame = r"ngx_http_cache_turbo_admin_stats_frame\(snapshot, zone, format, "
+    for label, text in (
+            ("measure into NULL", frame + r"1,\s*NULL, \(size_t\) -1, &capacity\)"),
+            ("render into body.data", frame + r"0,\s*body\.data, capacity, &body\.len\)"),
+            ("allocate the measured bound", r"ngx_pnalloc\(r->pool, capacity\)")):
+        if re.search(text, reply) is None:
+            failures.append(f"admin must measure, allocate and render the same bound: {label}")
     # Plain and every compound assignment (arithmetic, bitwise, shift);
     # comparisons such as <=, >=, == and != are reads.
     if re.search(r"capacity\s*(?:=(?!=)|(?:[-+*/%&|^]|<<|>>)=)|capacity\s*(?:--|\+\+)"

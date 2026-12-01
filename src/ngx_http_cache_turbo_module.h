@@ -1597,6 +1597,9 @@ typedef struct {
      * off, the shipped default. */
     ngx_uint_t               admission;
     ngx_uint_t               vhost_capacity;  /* config only: default 64 */
+    /* Config only: 1 when `vhosts=` was absent. A fresh mapping then drops
+     * identities on slab exhaustion instead of failing startup. */
+    ngx_uint_t               vhost_capacity_implicit;
     ngx_array_t             *vhost_pending;   /* binding pointers, cf->pool */
 } ngx_http_cache_turbo_zone_t;
 

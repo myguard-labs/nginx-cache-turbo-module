@@ -87,6 +87,11 @@ PORT_OFFSETS: dict[str, int] = {
     "hostile_l2_memcached": 36,
     "hostile_l2_harvest": 37,
     "hostile_l2_origin": 39,
+    # areas/admin.py: short-lived one-purpose nginx instances.
+    "admin_zone_names": 55,      # test_admin_raw_zone_labels()
+    "admin_reload": 56,          # test_admin_stats_reload_restart() isolated server
+    "admin_capacity": 58,        # test_admin_stats_capacity() stats + cache server
+    "admin_capacity_origin": 59,  # test_admin_stats_capacity() static origin
 }
 
 

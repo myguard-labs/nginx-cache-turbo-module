@@ -167,7 +167,10 @@ inequality.
 `cache_turbo_zone name=NAME SIZE [admission=on|off] [vhosts=N]` accepts
 `vhosts=0..1024`, default 64. Options may appear in either order; duplicate
 options are errors. Zero disables vhost registration and automatic-name length
-validation. `NAME` must be well-formed UTF-8.
+validation. `NAME` must be well-formed UTF-8. Without `vhosts=`, a fresh
+mapping whose slab cannot hold the default registry drops the identities that
+do not fit and the cache still starts; an explicit `vhosts=N`, including
+`vhosts=64`, makes that startup fail instead.
 
 A changed `vhosts=` value takes effect only with a new shared mapping. When
 nginx reuses the mapping on reload (same zone name and `SIZE`), the reload is
@@ -223,10 +226,12 @@ to origin and counts as a vhost `miss`; the legacy zone `hits` counter keeps its
 existing classification. Drops have one sample per zone, including disabled zones. A drop
 counts one refused distinct identity per configuration load (start or reload).
 An identity is refused when the registry is at capacity, or on a reload that
-reuses the mapping when the slab has no room for its slot: cached entries own
-that memory, so the reload proceeds without evicting entries and leaves the
-identity unbound. A fresh mapping that cannot hold its slots still fails
-startup. Drops count per configuration load,
+reuses the mapping when the slab has no room for its slot or the registry
+table: cached entries own that memory, so the reload proceeds without evicting
+entries and leaves the identity unbound. A fresh mapping without `vhosts=`
+refuses identities the same way when its slab runs out. A fresh mapping with an
+explicit `vhosts=N` that cannot hold its slots still fails startup. Drops count
+per configuration load,
 not distinct identities over the zone lifetime: an identity that stays
 unregistered adds one drop on every later reload. A reload that a later zone
 rejects still keeps the slots and drops this zone already registered. Empty

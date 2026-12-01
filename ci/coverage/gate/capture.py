@@ -759,6 +759,9 @@ def _validate(plan):
             # any profile runs. Zero base reports stays a pending capture.
             if role in roles:
                 raise ValueError(f"{role}: singleton input role declared twice")
+        if {"tracked", "untracked"} <= set(item["roles"]):
+            # The seal rejects this pair; refuse it before any profile runs.
+            raise ValueError("input declares conflicting tracked and untracked roles")
         roles.update(item["roles"])
     # Producer capture can precede the separate baseline qualification. A
     # declared base report remains mandatory and hash-bound like every input.
@@ -1934,6 +1937,12 @@ def report(directory, arguments):
         plan["source_root"],
         _gcov_environment(gcov["path"]),
     )
+    # Replay the retained streams before validation, as execute() does, so
+    # the gcovr summary and any diagnostic or threshold message stay visible.
+    for stream in ("stdout", "stderr"):
+        getattr(sys, stream).write(
+            Path(result[stream]).read_text(encoding="utf-8", errors="replace")
+        )
     _report_successful(result)
     _write(
         directory / "records" / ("report-" + str(phase) + ".json"),
@@ -1957,6 +1966,7 @@ def _records(document, root, expected, owner_root=None):
         if not isinstance(lines, list) or not lines or not source["functions"]:
             raise ValueError("missing executable production instrumentation")
         branches = {}
+        groups = set()
         for line in lines:
             if (
                 type(line.get("line_number")) is not int
@@ -1967,11 +1977,30 @@ def _records(document, root, expected, owner_root=None):
             ):
                 raise ValueError("malformed executable coverage record")
             number = line["line_number"]
-            if number in branches:
+            # GCC groups per function: two functions starting on one physical
+            # line yield one record each. A repeat inside the same function
+            # group (or any repeat without a producer function) stays a
+            # duplicate.
+            group = (number, line.get("function_name"))
+            if (
+                group in groups
+                or (number, None) in groups
+                or (number in branches and not isinstance(group[1], str))
+            ):
                 raise ValueError("duplicate executable line")
+            groups.add(group)
             values = [b.get("count") for b in line["branches"]]
             if any(type(value) is not int or value < 0 for value in values):
                 raise ValueError("invalid emitted branch counters")
+            if number in branches:
+                old_count, old_values = branches[number]
+                if len(old_values) != len(values):
+                    raise ValueError("incompatible emitted branch topology")
+                branches[number] = (
+                    old_count + line["count"],
+                    [a + b for a, b in zip(old_values, values, strict=True)],
+                )
+                continue
             branches[number] = (line["count"], values)
         records[path] = branches
     if set(records) != set(expected):
@@ -2153,6 +2182,8 @@ def checkpoint(directory, phase):
                 entry["counters"],
             ],
             entry["directory"],
+            # The inactive-object check compares gcov's exact English text.
+            {"LC_ALL": "C"},
         )
         if inactive_version is None:
             _successful(result, diagnostics=True)

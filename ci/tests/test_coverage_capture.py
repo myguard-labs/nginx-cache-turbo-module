@@ -702,6 +702,109 @@ def test_singleton_input_role_declared_twice_rejected_at_start(campaign, role):
 
 
 @pytest.mark.parametrize(
+    "added,accepted",
+    [("untracked", False), ("dependency", True)],
+    ids=["tracked-untracked", "dependency-tracked"],
+)
+def test_conflicting_source_roles_rejected_at_start(campaign, added, accepted):
+    # The census compares the union of tracked+untracked, so it passes, but
+    # the seal rejects the pair; start() must refuse it before any profile
+    # runs, while compatible pairs stay valid.
+    item = next(i for i in campaign["plan"]["inputs"] if "tracked" in i["roles"])
+    item["roles"] = sorted({*item["roles"], added})
+    if accepted:
+        campaign["begin"]()
+        return
+    with pytest.raises(ValueError, match="conflicting tracked and untracked"):
+        campaign["begin"]()
+    assert not campaign["run"].exists()
+    assert not any(c[0].startswith("gcov-") for c in campaign["calls"])
+
+
+@pytest.mark.parametrize("failed", [False, True], ids=["summary", "threshold"])
+def test_report_replays_gcovr_streams(campaign, monkeypatch, capsys, failed):
+    inner = capture._run
+
+    def noisy(directory, key, argv, cwd, overrides=None):
+        result = inner(directory, key, argv, cwd, overrides)
+        if key.startswith("report-"):
+            Path(result["stdout"]).write_text("lines: 91.0% summary\n")
+            result["stdout_sha256"] = capture._hash(result["stdout"])
+            if failed:
+                Path(result["stderr"]).write_text(
+                    "(ERROR) failed minimum line coverage (80.0% < 90.0%)\n"
+                )
+                result["stderr_sha256"] = capture._hash(result["stderr"])
+                result["returncode"] = 2
+        return result
+
+    campaign["begin"]()
+    monkeypatch.setattr(capture, "_run", noisy)
+    phase = capture.PROFILES[0]
+    profile = next(p for p in campaign["plan"]["profiles"] if p["id"] == phase)
+    monkeypatch.setenv("CT_COVERAGE_PHASE", phase)
+    for entry in profile["compiles"]:
+        capture.compiler(campaign["run"], entry["arguments"][1:])
+    for link in profile["links"]:
+        capture.compiler(campaign["run"], link["arguments"][1:])
+    for step in profile["steps"]:
+        capture.execute(campaign["run"], step["id"], step["argv"])
+    capsys.readouterr()
+    if failed:
+        with pytest.raises(ValueError, match="diagnostics lost"):
+            capture.report(campaign["run"], profile["report"]["arguments"])
+        assert not (campaign["run"] / "records" / ("report-" + phase + ".json")).exists()
+    else:
+        capture.report(campaign["run"], profile["report"]["arguments"])
+    shown = capsys.readouterr()
+    assert "lines: 91.0% summary" in shown.out
+    assert ("failed minimum line coverage" in shown.err) is failed
+
+
+def test_checkpoint_gcov_runs_in_c_locale(campaign):
+    campaign["begin"]()
+    campaign["produce"](capture.PROFILES[0])
+    gcov_calls = [c for c in campaign["calls"] if c[0].startswith("gcov-")]
+    assert gcov_calls
+    assert all((c[3] or {}).get("LC_ALL") == "C" for c in gcov_calls)
+
+
+@pytest.mark.parametrize(
+    "change,expected",
+    [("two-functions", (5, [3, 3])), ("same-function", None), ("nameless", None)],
+    ids=str,
+)
+def test_gcc_per_function_records_on_shared_line(campaign, change, expected):
+    doc = campaign["document"]()
+    source = doc["files"][0]
+    path = str(Path(source["file"]).resolve())
+
+    def line(name, count, branches):
+        entry = {
+            "line_number": 7,
+            "count": count,
+            "branches": [{"count": b} for b in branches],
+        }
+        if name:
+            entry["function_name"] = name
+        return entry
+
+    records = {
+        "two-functions": [line("f", 2, [1, 1]), line("g", 3, [2, 2])],
+        "same-function": [line("f", 2, [1, 1]), line("f", 3, [2, 2])],
+        "nameless": [line(None, 2, [1, 1]), line(None, 3, [2, 2])],
+    }[change]
+    source["lines"] = records
+    wanted = {path: {}}
+    if expected is None:
+        with pytest.raises(ValueError, match="duplicate executable line"):
+            capture._records(doc, campaign["root"], wanted)
+        return
+    got = capture._records(doc, campaign["root"], wanted)
+    assert got == {path: {7: expected}}
+
+
+@pytest.mark.parametrize(
     "role", ["output", "notes", "counters", "source", "result"], ids=str
 )
 @pytest.mark.parametrize("mode", ["missing", "omitted"], ids=str)

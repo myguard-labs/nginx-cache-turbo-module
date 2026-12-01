@@ -24,9 +24,13 @@ def main() -> None:
                            "if os.environ.get('DROP_COVERAGE') == '1':\n"
                            "    args = [a for a in args if a != '--coverage']\n"
                            "    open(os.environ['ARGV_LOG'], 'w').write(json.dumps(args))\n"
-                           "os.execvp('cc', ['cc'] + args)\n")
+                           "import shlex\n"
+                           "real = shlex.split(os.environ.get('WRAPPED_CC') or 'cc')\n"
+                           "os.execvp(real[0], real + args)\n")
         wrapper.chmod(0o755)
         env = os.environ.copy()
+        # Keep the caller's selected compiler behind the wrapper; cc is only the default.
+        env["WRAPPED_CC"] = os.environ.get("CC", "")
         # test_stats_schema.py shlex-splits CC; the checkout path may hold spaces.
         env.update(CC=shlex.quote(str(wrapper)), UNIT_CFLAGS="-DTEST_COVERAGE_SENTINEL=1",
                    COVERAGE="1", STATS_TEST_OUT=str(output), ARGV_LOG=str(argv))

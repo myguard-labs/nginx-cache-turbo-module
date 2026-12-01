@@ -137,6 +137,50 @@ class DescriptorKindTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("admin must not adjust the derived capacity", result.stderr)
 
+    def test_octal_descriptor_order_is_rejected(self):
+        # C reads 010 as 8, which duplicates min_uses_skips; the lint must not read 10.
+        path = self.root / SCHEMA
+        schema = path.read_text()
+        old = "offsetof(ngx_http_cache_turbo_stats_t, bypasses), 10 }"
+        self.assertEqual(schema.count(old), 1)
+        for spelling in ("010", "00", "08"):
+            with self.subTest(spelling=spelling):
+                path.write_text(schema.replace(old, old.replace("10 }", spelling + " }"), 1))
+                result = self.run_linter()
+                self.assertNotEqual(result.returncode, 0, spelling)
+                self.assertIn("unparsed descriptor entry:", result.stderr)
+
+    def test_zero_descriptor_order_spelling_still_parses(self):
+        result = self.run_linter()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("CT_STATS_COUNTER, offsetof(ngx_http_cache_turbo_stats_t, hits), 0 }",
+                      (self.root / SCHEMA).read_text())
+
+    def edit_frame_modes(self, first, second):
+        path = self.root / "src/ngx_http_cache_turbo_admin.c"
+        admin = (ROOT / "src/ngx_http_cache_turbo_admin.c").read_text()
+        a = "ngx_http_cache_turbo_admin_stats_frame(snapshot, zone, format, 1,"
+        b = "ngx_http_cache_turbo_admin_stats_frame(snapshot, zone, format, 0,"
+        self.assertEqual((admin.count(a), admin.count(b)), (1, 1))
+        # Tokens first: swapping 1 and 0 in place would rematch the other call.
+        admin = admin.replace(a, "@FIRST@").replace(b, "@SECOND@")
+        path.write_text(admin.replace("@FIRST@", a[:-2] + f"{first},")
+                        .replace("@SECOND@", b[:-2] + f"{second},"))
+
+    def test_frame_call_modes_are_bound(self):
+        for first, second in ((1, 1), (0, 0), (0, 1)):
+            with self.subTest(first=first, second=second):
+                self.edit_frame_modes(first, second)
+                result = self.run_linter()
+                self.assertNotEqual(result.returncode, 0, (first, second))
+                self.assertIn("admin must measure, allocate and render the same bound",
+                              result.stderr)
+
+    def test_frame_call_modes_passing_control(self):
+        self.edit_frame_modes(1, 0)
+        result = self.run_linter()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_time_row_is_read_in_table_order(self):
         path = self.root / SCHEMA
         schema = path.read_text()

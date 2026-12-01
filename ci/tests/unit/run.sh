@@ -56,8 +56,17 @@ bash "$DIR/extract_cc_delta.sh"
 "$DIR/test_cc_delta_narrow_time"
 
 # --- bounded raw-query and repeated Accept selection ---------------------
-python3 "$DIR/test_stats_negotiate.py"
-python3 "$DIR/test_stats_adapter.py"
+# Coverage runs keep both drivers' profiles under $DIR (the report scans it);
+# caller overrides win and plain runs stay temporary.
+if [ "${COVERAGE:-0}" = 1 ]; then
+	STATS_NEGOTIATE_TEST_OUT="${STATS_NEGOTIATE_TEST_OUT:-$DIR/capture-negotiate}" \
+		python3 "$DIR/test_stats_negotiate.py"
+	STATS_ADAPTER_TEST_OUT="${STATS_ADAPTER_TEST_OUT:-$DIR/capture-adapter}" \
+		python3 "$DIR/test_stats_adapter.py"
+else
+	python3 "$DIR/test_stats_negotiate.py"
+	python3 "$DIR/test_stats_adapter.py"
+fi
 python3 "$DIR/test_stats_vhost_registry.py"
 python3 "$DIR/test_stats_vhost_cache.py"
 

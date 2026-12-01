@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 CHECKER = ROOT / "ci/tools/sizeof_pointer.py"
@@ -34,7 +35,6 @@ class SizeofPointerTests(unittest.TestCase):
         self.env = os.environ.copy()
         self.env.pop("OPENROUTER_API_KEY", None)
         self.env["NGX_SRC_TREE"] = "-"
-        self.env.pop("SIZEOF_POINTER_CLANG", None)
         for key in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_COMMON_DIR"):
             self.env.pop(key, None)
 
@@ -158,6 +158,13 @@ class SizeofPointerTests(unittest.TestCase):
             void f(void *d, void *s) { int *p; memcpy(d,s,sizeof(p)); }
             #endif
         """, 1)
+
+    def test_inherited_compiler_selection_is_kept(self):
+        with mock.patch.dict(os.environ, {"SIZEOF_POINTER_CLANG": "selected-clang"}):
+            other = type(self)("test_safe_complete_objects")
+            other.setUp()
+            self.addCleanup(other.doCleanups)
+            self.assertEqual(other.env["SIZEOF_POINTER_CLANG"], "selected-clang")
 
     def test_missing_compiler_is_uncertainty(self):
         self.env["SIZEOF_POINTER_CLANG"] = "no-such-sizeof-pointer-clang"

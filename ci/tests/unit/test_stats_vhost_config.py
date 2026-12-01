@@ -46,6 +46,7 @@ def run(output):
     changes = {
         "upperbound": ("capacity > 1024", "capacity > 2048"),
         "disabled0": ("z->vhost_capacity == 0", "0"),
+        "explicit_flag": ("ctx->vhost_capacity_implicit = 0;", "(void) 0;"),
         "variable": (
             "ngx_strlchr(value[1].data, value[1].data + value[1].len, '$') != NULL",
             "((void) ngx_strlchr(value[1].data, value[1].data + value[1].len, '$'), 0)",

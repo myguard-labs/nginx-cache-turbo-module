@@ -14,7 +14,7 @@ typedef struct { void *elts; ngx_uint_t nelts; } ngx_array_t;
 typedef struct { ngx_str_t identity; void *slot; } ngx_http_cache_turbo_vhost_binding_t;
 typedef struct { ngx_str_t vhost_override; } ngx_http_cache_turbo_srv_conf_t;
 typedef struct { ngx_str_t server_name; } ngx_http_core_srv_conf_t;
-typedef struct { ngx_uint_t admission, vhost_capacity; ngx_array_t *vhost_pending; } ngx_http_cache_turbo_zone_t;
+typedef struct { ngx_uint_t admission, vhost_capacity, vhost_capacity_implicit; ngx_array_t *vhost_pending; } ngx_http_cache_turbo_zone_t;
 typedef struct { void *data; void *init; } ngx_shm_zone_t;
 typedef struct { int enable; ngx_shm_zone_t *shm_zone; ngx_http_cache_turbo_vhost_binding_t *vhost_binding; } ngx_http_cache_turbo_loc_conf_t;
 typedef struct { void *pool; ngx_array_t *args; ngx_http_cache_turbo_srv_conf_t *scf; ngx_http_core_srv_conf_t *cscf; } ngx_conf_t;
@@ -110,13 +110,13 @@ static void test_zone_options(void) {
     reset();fail_alloc=1;CHECK(ngx_http_cache_turbo_create_srv_conf(&cf)==NULL,"server-conf-oom");
     args[0]=str("cache_turbo_zone");args[1]=str("name=main");args[2]=str("1m");
     const char *valid[]={"vhosts=0","vhosts=1","vhosts=64","vhosts=1024","vhosts=0001"};int capacities[]={0,1,64,1024,1};
-    reset();CHECK(ngx_http_cache_turbo_zone(&cf,NULL,NULL)==NGX_CONF_OK,"default-parse");CHECK(((ngx_http_cache_turbo_zone_t *)shared.data)->vhost_capacity==64,"default64");
-    for(int i=0;i<5;i++){reset();arguments.nelts=4;args[3]=str(valid[i]);CHECK(ngx_http_cache_turbo_zone(&cf,NULL,NULL)==NGX_CONF_OK,"capacity-valid");CHECK(((ngx_http_cache_turbo_zone_t *)shared.data)->vhost_capacity==(ngx_uint_t)capacities[i],"capacity-exact");}
+    reset();CHECK(ngx_http_cache_turbo_zone(&cf,NULL,NULL)==NGX_CONF_OK,"default-parse");CHECK(((ngx_http_cache_turbo_zone_t *)shared.data)->vhost_capacity==64,"default64");CHECK(((ngx_http_cache_turbo_zone_t *)shared.data)->vhost_capacity_implicit==1,"default-implicit");
+    for(int i=0;i<5;i++){reset();arguments.nelts=4;args[3]=str(valid[i]);CHECK(ngx_http_cache_turbo_zone(&cf,NULL,NULL)==NGX_CONF_OK,"capacity-valid");CHECK(((ngx_http_cache_turbo_zone_t *)shared.data)->vhost_capacity==(ngx_uint_t)capacities[i],"capacity-exact");CHECK(((ngx_http_cache_turbo_zone_t *)shared.data)->vhost_capacity_implicit==0,"explicit-capacity");}
     const char *bad[]={"vhosts=1025","vhosts=-1","vhosts=","vhosts=1x","vhosts=999999999999999999999","vhosts=+1","unknown=x","admission=maybe","admission=xx","admission=xxx","foo"};
     for(int i=0;i<11;i++){reset();args[3]=str(bad[i]);CHECK(ngx_http_cache_turbo_zone(&cf,NULL,NULL)!=NGX_CONF_OK,i==0?"upperbound1025":"bad-option");}
     reset();arguments.nelts=5;args[3]=str("vhosts=1");args[4]=str("vhosts=2");CHECK(ngx_http_cache_turbo_zone(&cf,NULL,NULL)!=NGX_CONF_OK,"duplicate-vhosts");
     reset();args[3]=str("admission=on");args[4]=str("admission=off");CHECK(ngx_http_cache_turbo_zone(&cf,NULL,NULL)!=NGX_CONF_OK,"duplicate-admission");
-    for(int order=0;order<2;order++){reset();args[3]=str(order?"admission=off":"vhosts=1");args[4]=str(order?"vhosts=1":"admission=on");CHECK(ngx_http_cache_turbo_zone(&cf,NULL,NULL)==NGX_CONF_OK,"option-order");CHECK(((ngx_http_cache_turbo_zone_t *)shared.data)->admission==(ngx_uint_t)!order,"admission-exact");}
+    for(int order=0;order<2;order++){reset();args[3]=str(order?"admission=off":"vhosts=1");args[4]=str(order?"vhosts=1":"admission=on");CHECK(ngx_http_cache_turbo_zone(&cf,NULL,NULL)==NGX_CONF_OK,"option-order");CHECK(((ngx_http_cache_turbo_zone_t *)shared.data)->admission==(ngx_uint_t)!order,"admission-exact");CHECK(((ngx_http_cache_turbo_zone_t *)shared.data)->vhost_capacity_implicit==0,"explicit-any-order");}
     reset();arguments.nelts=3;args[1]=str("");CHECK(ngx_http_cache_turbo_zone(&cf,NULL,NULL)!=NGX_CONF_OK,"empty-zone");args[1]=str("main");args[2]=str("bad");CHECK(ngx_http_cache_turbo_zone(&cf,NULL,NULL)!=NGX_CONF_OK,"bad-size");args[2]=str("1k");CHECK(ngx_http_cache_turbo_zone(&cf,NULL,NULL)!=NGX_CONF_OK,"small-zone");args[2]=str("1m");args[1]=str("other=main");CHECK(ngx_http_cache_turbo_zone(&cf,NULL,NULL)==NGX_CONF_OK,"legacy-equals-name");args[1]=str("main");
     reset();fail_alloc=1;CHECK(ngx_http_cache_turbo_zone(&cf,NULL,NULL)!=NGX_CONF_OK,"zone-oom");reset();fail_shared=1;CHECK(ngx_http_cache_turbo_zone(&cf,NULL,NULL)!=NGX_CONF_OK,"shared-add-failure");reset();shared.data=&scf;CHECK(ngx_http_cache_turbo_zone(&cf,NULL,NULL)!=NGX_CONF_OK,"duplicate-zone");
 }

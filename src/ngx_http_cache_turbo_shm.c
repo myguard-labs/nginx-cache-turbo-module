@@ -175,25 +175,40 @@ ngx_http_cache_turbo_vhost_register_locked(ngx_http_cache_turbo_zone_t *ctx,
 {
     ngx_http_cache_turbo_vhost_slot_t *staged[1024], **slots, *slot;
     ngx_http_cache_turbo_vhost_binding_t **pending;
-    ngx_uint_t i, count, old_count, nelts, drops;
+    ngx_uint_t i, count, old_count, nelts, drops, lenient;
     ngx_http_cache_turbo_shctx_t *sh = ngx_http_cache_turbo_zone_sh(ctx);
     ngx_slab_pool_t *pool = ngx_http_cache_turbo_zone_pool(ctx);
 
+    /* Cached entries own the slab of a reused mapping, and an implicit
+     * default registry must not fail a fresh mapping that would start without
+     * it. Both leave identities unbound and count them as drops; the next
+     * configuration load retries them. Only an explicit `vhosts=` on a fresh
+     * mapping fails startup when the slab cannot hold the registry. */
+    lenient = reused || ctx->vhost_capacity_implicit;
+    nelts = ctx->vhost_pending ? ctx->vhost_pending->nelts : 0;
+    pending = ctx->vhost_pending ? ctx->vhost_pending->elts : NULL;
     old_count = sh->vhost_count;
     count = old_count;
     slots = sh->vhost_slots;
     if (slots == NULL) {
         slots = ngx_slab_alloc_locked(pool,
                            ctx->vhost_capacity * sizeof(*slots));
-        if (slots == NULL) {
+        if (slots == NULL && !lenient) {
             return NGX_ERROR;
+        }
+        if (slots == NULL) {
+            /* No table means no slots yet (count == 0): every pending
+             * identity, distinct after collection, stays unbound. */
+            (void) ngx_atomic_fetch_add(&sh->vhost_registry_drops, nelts);
+            for (i = 0; i < nelts; i++) {
+                pending[i]->slot = NULL;
+            }
+            return NGX_OK;
         }
     }
     for (i = 0; i < count; i++) {
         staged[i] = slots[i];
     }
-    nelts = ctx->vhost_pending ? ctx->vhost_pending->nelts : 0;
-    pending = ctx->vhost_pending ? ctx->vhost_pending->elts : NULL;
     drops = 0;
     for (i = 0; i < nelts; i++) {
         /* Match before the capacity check: a full registry still binds old
@@ -212,10 +227,9 @@ ngx_http_cache_turbo_vhost_register_locked(ngx_http_cache_turbo_zone_t *ctx,
         }
         slot = ngx_slab_alloc_locked(pool,
                                   sizeof(*slot) + pending[i]->identity.len);
-        if (slot == NULL && reused) {
-            /* Cached entries own the slab of a live mapping. Leave this
-             * identity unbound instead of failing the reload or evicting
-             * entries; the next configuration load retries it. */
+        if (slot == NULL && lenient) {
+            /* Leave this identity unbound instead of failing the load or
+             * evicting entries; the next configuration load retries it. */
             drops++;
             continue;
         }
