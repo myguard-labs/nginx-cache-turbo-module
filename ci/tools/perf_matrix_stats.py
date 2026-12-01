@@ -264,6 +264,8 @@ def _size_entry(size, samples, idle, opts):
     if min(nb, nc) < opts["min_pairs"]:
         reasons.append(f"fewer than {opts['min_pairs']} pairs (base={nb} cand={nc})")
     reasons.extend(_idle_reasons(size, idle, opts))
+    if not idle and not opts.get("allow_no_idle"):
+        reasons.append("no idle evidence recorded (pass --allow-no-idle to accept that)")
     entry = {"pairs": min(nb, nc), "passes": passes}
     stat = "INCONCLUSIVE"
     if nb and nc:
@@ -332,6 +334,7 @@ def main(argv):
     a = sub.add_parser("analyze")
     a.add_argument("--samples", required=True)
     a.add_argument("--idle", default=None)
+    a.add_argument("--allow-no-idle", action="store_true")
     a.add_argument("--out")
     a.add_argument("--threads", type=int, required=True)
     a.add_argument("--wrk-cpu-count", type=int, required=True)
@@ -377,6 +380,7 @@ def main(argv):
             "margin_pct": args.margin_pct,
             "mad_mult": args.mad_mult,
             "min_pairs": args.min_pairs,
+            "allow_no_idle": args.allow_no_idle,
         }
         result, code = analyze(load_samples(args.samples), load_idle(args.idle), opts)
     except (ValueError, OSError) as e:

@@ -14,13 +14,16 @@
 #       --cand-bin NGINX [--cand-module SO] [--out DIR] [--pairs 8] \
 #       [--sizes "tiny medium"] [--dry-run]
 #   ci/tools/perf-matrix.sh --from-samples samples.tsv [--idle idle.tsv] \
-#       [--out DIR]
+#       [--allow-no-idle] [--out DIR]
 #
 # --dry-run prints the planned order and the bench.sh invocation of every
 # sample without starting nginx or wrk (binaries are not required to exist).
 # --from-samples skips the benchmark and runs only the median/MAD/verdict
 # computation over recorded samples.tsv (columns: size side pair rps p50 p99
-# wrk_cpu_pct hits misses stale); same exit codes as a live run.
+# wrk_cpu_pct hits misses stale); same exit codes as a live run. Without idle
+# evidence (no --idle, or an empty file) the verdict is INCONCLUSIVE (3), also
+# over a REGRESSION, as with any other INCONCLUSIVE reason; --allow-no-idle
+# explicitly accepts the missing evidence (the JSON keeps its idle_note).
 #
 # Env (defaults = the C382 shape):
 #   SERVER_CPU=2  WRK_CPUS=4,6,8,10  DURATION=10  WARMUP=2  CONC=32
@@ -59,7 +62,7 @@ IDLE_WINDOW="${IDLE_WINDOW:-1}"
 SETTLE="${SETTLE:-1}"
 
 BASE_BIN="" BASE_MODULE="" CAND_BIN="" CAND_MODULE=""
-OUT="" PAIRS=8 SIZES_LIST="tiny medium" DRY_RUN=0 FROM_SAMPLES="" FROM_IDLE=""
+OUT="" PAIRS=8 SIZES_LIST="tiny medium" DRY_RUN=0 FROM_SAMPLES="" FROM_IDLE="" ALLOW_NO_IDLE=0
 
 die() {
     echo "perf-matrix: $*" >&2
@@ -67,7 +70,7 @@ die() {
 }
 
 while [ "$#" -gt 0 ]; do
-    if [ "$1" != --dry-run ] && [ "$#" -lt 2 ]; then die "$1 needs a value"; fi
+    if [ "$1" != --dry-run ] && [ "$1" != --allow-no-idle ] && [ "$#" -lt 2 ]; then die "$1 needs a value"; fi
     case "$1" in
         --base-bin)
             BASE_BIN="$2"
@@ -109,6 +112,10 @@ while [ "$#" -gt 0 ]; do
             FROM_IDLE="$2"
             shift 2
             ;;
+        --allow-no-idle)
+            ALLOW_NO_IDLE=1
+            shift
+            ;;
         *) die "unknown argument: $1" ;;
     esac
 done
@@ -128,6 +135,7 @@ if [ -n "$FROM_SAMPLES" ]; then
     fi
     idle_args=()
     [ -n "$FROM_IDLE" ] && idle_args=(--idle "$FROM_IDLE")
+    [ "$ALLOW_NO_IDLE" = 1 ] && idle_args+=(--allow-no-idle)
     rc=0
     python3 -I -B "$STATS" analyze --samples "$FROM_SAMPLES" ${idle_args[@]+"${idle_args[@]}"} \
         ${out_args[@]+"${out_args[@]}"} "${ANALYZE_OPTS[@]}" || rc=$?

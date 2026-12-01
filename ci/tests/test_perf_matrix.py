@@ -28,6 +28,7 @@ OPTS = {
     "margin_pct": 3.0,
     "mad_mult": 3.0,
     "min_pairs": 3,
+    "allow_no_idle": True,
 }
 
 
@@ -140,6 +141,19 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertIn("cpu2", res["sizes"]["tiny"]["inconclusive_reasons"][0])
 
+    def test_no_idle_evidence_is_inconclusive_unless_allowed(self):
+        strict = dict(OPTS, allow_no_idle=False)
+        res, code = pm.analyze(matrix(BASE, BASE), [], strict)
+        self.assertEqual((res["verdict"], code), ("INCONCLUSIVE", 3))
+        self.assertIn("no idle evidence", res["sizes"]["tiny"]["inconclusive_reasons"][0])
+        self.assertIn("idle_note", res)
+        res, code = pm.analyze(matrix(BASE, BASE), [], OPTS)
+        self.assertEqual((res["verdict"], code), ("PASS", 0))
+        self.assertIn("idle_note", res)
+        # precedence: missing idle evidence beats a REGRESSION, like any reason
+        res, code = pm.analyze(matrix(BASE, [x * 0.9 for x in BASE]), [], strict)
+        self.assertEqual((res["sizes"]["tiny"]["statistical_verdict"], code), ("REGRESSION", 3))
+
     def test_idle_at_threshold_is_clean(self):
         idle = [{"sample": "tiny/base/pair0", "kind": "pre", "cpu": 2, "busy_pct": 10.0}]
         self.assertEqual(self.run_it(matrix(BASE, BASE), idle)[1], 0)
@@ -238,7 +252,7 @@ class CliTests(unittest.TestCase):
                 )
             )
             out = Path(d) / "m.json"
-            common = ["analyze", "--samples", str(tsv), "--threads", "4"]
+            common = ["analyze", "--samples", str(tsv), "--threads", "4", "--allow-no-idle"]
             p = self.cli(*common, "--wrk-cpu-count", "4", "--out", str(out))
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(json.loads(out.read_text())["verdict"], "PASS")
@@ -386,13 +400,47 @@ class WrapperTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             ok = self.write_tsv(d, matrix(BASE, BASE))
             out = Path(d) / "o"
-            p = self.run_wrapper("--from-samples", str(ok), "--out", str(out))
+            p = self.run_wrapper("--from-samples", str(ok), "--allow-no-idle", "--out", str(out))
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(json.loads((out / "matrix.json").read_text())["verdict"], "PASS")
             bad = self.write_tsv(d, matrix(BASE, [x * 0.9 for x in BASE]))
-            self.assertEqual(self.run_wrapper("--from-samples", str(bad)).returncode, 1)
+            self.assertEqual(self.run_wrapper("--from-samples", str(bad), "--allow-no-idle").returncode, 1)
             masked = self.write_tsv(d, matrix(BASE, BASE, cpu=399.0))
-            self.assertEqual(self.run_wrapper("--from-samples", str(masked)).returncode, 3)
+            self.assertEqual(self.run_wrapper("--from-samples", str(masked), "--allow-no-idle").returncode, 3)
+
+    def test_from_samples_idle_evidence(self):
+        with tempfile.TemporaryDirectory() as d:
+            ok = self.write_tsv(d, matrix(BASE, BASE))
+            # (a) no idle evidence: INCONCLUSIVE, reason names it
+            out = Path(d) / "o"
+            p = self.run_wrapper("--from-samples", str(ok), "--out", str(out))
+            self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+            doc = json.loads((out / "matrix.json").read_text())
+            self.assertEqual(doc["verdict"], "INCONCLUSIVE")
+            self.assertIn("no idle evidence", doc["sizes"]["tiny"]["inconclusive_reasons"][0])
+            self.assertIn("idle_note", doc)
+            # an empty idle file is the same as none
+            empty = Path(d) / "empty.tsv"
+            empty.write_text("")
+            p = self.run_wrapper("--from-samples", str(ok), "--idle", str(empty))
+            self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+            # (b) explicit opt-out: PASS
+            p = self.run_wrapper("--from-samples", str(ok), "--allow-no-idle")
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            # (c) clean idle file passes without the flag
+            idle = Path(d) / "idle.tsv"
+            idle.write_text("tiny/base/pair0\tpre\t2\t1.00\n")
+            p = self.run_wrapper("--from-samples", str(ok), "--idle", str(idle))
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            # (d) FAIL set: REGRESSION with the opt-out, INCONCLUSIVE without
+            bad = self.write_tsv(d, matrix(BASE, [x * 0.9 for x in BASE]))
+            self.assertEqual(self.run_wrapper("--from-samples", str(bad), "--allow-no-idle").returncode, 1)
+            self.assertEqual(self.run_wrapper("--from-samples", str(bad)).returncode, 3)
+            self.assertEqual(self.run_wrapper("--from-samples", str(bad), "--idle", str(idle)).returncode, 1)
+            # (d) malformed input stays a usage error, flag or not
+            junk = Path(d) / "junk.tsv"
+            junk.write_text("tiny\tbase\n")
+            self.assertEqual(self.run_wrapper("--from-samples", str(junk), "--allow-no-idle").returncode, 2)
 
     def test_from_samples_malformed(self):
         with tempfile.TemporaryDirectory() as d:
