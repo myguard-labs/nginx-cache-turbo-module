@@ -68,14 +68,22 @@ typedef struct { size_t len; u_char *data; } ngx_str_t;
     shim += "}\n"
     (output / "stats_test_types.h").write_text(shim)
     binary = output / "test_stats_schema"
+    # A replacement renderer header in the output directory is compiled only
+    # under an explicit mutation switch; a header retained there from an
+    # earlier mutation run must never shadow the current source renderer.
+    mutation = os.environ.get("STATS_SCHEMA_MUTATION") == "1"
+    header = output / "ngx_http_cache_turbo_stats_schema.h"
+    if mutation and not header.exists():
+        raise SystemExit(f"STATS_SCHEMA_MUTATION=1 needs {header}")
+    if not mutation:
+        header = ROOT / "src/ngx_http_cache_turbo_stats_schema.h"
+    includes = ["-I" + str(output), "-I" + str(ROOT / "src")]
     command = shlex.split(os.environ.get("CC", "cc")) + [
         "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
         *shlex.split(os.environ.get("UNIT_CFLAGS", "")),
         *(["--coverage"] if os.environ.get("COVERAGE") == "1" else []),
-        "-I" + str(output), "-I" + str(ROOT / "src"),
+        *(includes if mutation else includes[::-1]),
         str(ROOT / "ci/tests/unit/test_stats_schema.c"), "-o", str(binary)]
-    header = output / "ngx_http_cache_turbo_stats_schema.h"
-    header = header if header.exists() else ROOT / "src/ngx_http_cache_turbo_stats_schema.h"
     inputs = [ROOT / "src/ngx_http_cache_turbo_module.h", ROOT / "src/ngx_http_cache_turbo_shm.c",
               ROOT / "ci/tests/stats-contract.json", ROOT / "ci/tests/unit/test_stats_schema.c",
               Path(__file__), header, output / "stats_test_types.h"]
@@ -121,6 +129,7 @@ typedef struct { size_t len; u_char *data; } ngx_str_t;
                 f"JSON value/type changed: {key}"
         registry = contract["vhost_registry"]
         assert values["vhost_registry_drops"] == (2**64 - 1 if mode == "max" and count else count)
+        assert isinstance(values["vhosts"], list), "vhosts must render as a JSON array"
         assert len(values["vhosts"]) == count
         vlabel = {"__controls255": "\x01" * 255, "__escape255": '"' * 255}.get(label, label)
         for slot_index, slot in enumerate(values["vhosts"]):

@@ -137,7 +137,8 @@ ct_stats_negotiate_init(ct_stats_negotiate_t *st,
         while (name < end && query[name] != '=') {
             name++;
         }
-        if (!ct_negotiate_equal(query + start, name - start, "format", 6, 0)) {
+        /* Key case folds like ngx_http_arg(); values stay case-sensitive. */
+        if (!ct_negotiate_equal(query + start, name - start, "format", 6, 1)) {
             continue;
         }
         if (seen++) {

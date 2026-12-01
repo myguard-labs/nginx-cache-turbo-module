@@ -14,7 +14,7 @@ import ssl
 import subprocess
 from pathlib import Path
 
-from test_stats_endpoint import frozen_bodies, raw
+from test_stats_endpoint import frozen_bodies, nginx_quote, raw
 from test_stats_vhost_registry import Server, children, require, wait_for
 
 
@@ -53,12 +53,13 @@ class CacheServer(Server):
                 f"proxy_pass http://127.0.0.1:{self.origin_port}; }} }}"
             )
         level = "debug" if self.args.require_pool_retirement_log else "notice"
-        cert = (f"ssl_certificate {self.root}/cert.pem; "
-                f"ssl_certificate_key {self.root}/key.pem; " if self.tls else "")
+        cert = (f"ssl_certificate {nginx_quote(self.root / 'cert.pem')}; "
+                f"ssl_certificate_key {nginx_quote(self.root / 'key.pem')}; " if self.tls else "")
         text = (
-            f"load_module {self.args.testkit_module};\nload_module {self.args.module};\n"
+            f"load_module {nginx_quote(self.args.testkit_module)};\n"
+            f"load_module {nginx_quote(self.args.module)};\n"
             "daemon off; master_process on; worker_processes 1;\n"
-            f"pid {self.root}/nginx.pid; error_log stderr {level};\n"
+            f"pid {nginx_quote(self.root / 'nginx.pid')}; error_log stderr {level};\n"
             "events { worker_connections 128; }\n"
             "http { access_log off; keepalive_timeout 0; client_header_timeout 30s; "
             + cert + f"cache_turbo_zone name=main 4m vhosts={capacity}; "

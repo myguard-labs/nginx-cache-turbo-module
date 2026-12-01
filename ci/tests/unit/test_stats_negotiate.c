@@ -159,14 +159,15 @@ static void
 queries(void)
 {
     static const char *const ignored[] = {
-        "", "foo=bar", "&&", "%66ormat=json", "FORMAT=prometheus",
-        "xformat=prometheus", "format+name=json", "x=1;format=prometheus"
+        "", "foo=bar", "&&", "%66ormat=json", "xformat=prometheus",
+        "format+name=json", "x=1;format=prometheus"
     };
     static const char *const invalid[] = {
         "format", "format=", "format=unknown", "format=JSON", "format=%6ason",
         "format=json&format=json", "format=json&x=1&format=prometheus",
         "format=json&format", "format=bad&format=json", "format=json=",
-        "format=json+", "format=json;", "format=json%00", "format=json%20"
+        "format=json+", "format=json;", "format=json%00", "format=json%20",
+        "FORMAT=PROMETHEUS", "Format=Json", "format=json&FORMAT=prometheus"
     };
     size_t i;
     ct_stats_negotiate_t s;
@@ -180,6 +181,10 @@ queries(void)
         check(select_format(invalid[i], OM) == CT_STATS_INVALID_QUERY,
               "raw-invalid-query");
     }
+    /* The key folds case like the base ngx_http_arg() dispatch. */
+    check(select_format("FORMAT=prometheus", OM) == CT_STATS_PROMETHEUS,
+          "query-key-upper");
+    check(select_format("Format=json", OM) == CT_STATS_JSON, "query-key-mixed");
     check(select_format("&x=1&&format=prometheus&&x=2&", "bad")
           == CT_STATS_PROMETHEUS, "raw-ignored-neighbors");
     ct_stats_negotiate_init(&s, query + 1, sizeof(query) - 2);

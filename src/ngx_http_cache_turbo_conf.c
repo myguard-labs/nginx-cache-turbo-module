@@ -1547,6 +1547,48 @@ ngx_http_cache_turbo_require_auto_vary_for_key_encoded_origin(ngx_conf_t *cf,
     return NGX_CONF_OK;
 }
 
+/* Exported labels reach strict JSON and OpenMetrics decoders byte for byte,
+ * so configuration rejects anything but well-formed UTF-8 (RFC 3629: no
+ * overlong forms, surrogates or code points above U+10FFFF). */
+static ngx_uint_t
+ngx_http_cache_turbo_utf8_valid(u_char *p, size_t len)
+{
+    u_char      *last, c;
+    ngx_uint_t   n, cp, min;
+
+    last = p + len;
+    while (p < last) {
+        c = *p++;
+        if (c < 0x80) {
+            continue;
+        }
+        if (c >= 0xc2 && c <= 0xdf) {
+            n = 1; cp = c & 0x1f; min = 0x80;
+        } else if ((c & 0xf0) == 0xe0) {
+            n = 2; cp = c & 0x0f; min = 0x800;
+        } else if (c >= 0xf0 && c <= 0xf4) {
+            n = 3; cp = c & 0x07; min = 0x10000;
+        } else {
+            return 0;
+        }
+        if ((size_t) (last - p) < n) {
+            return 0;
+        }
+        while (n--) {
+            c = *p++;
+            if ((c & 0xc0) != 0x80) {
+                return 0;
+            }
+            cp = (cp << 6) | (c & 0x3f);
+        }
+        if (cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+
 /* Collect after every final location validation, before nginx splits named
  * and regex location queues. Never inherit a parent's effective identity. */
 static char *
@@ -1578,6 +1620,10 @@ ngx_http_cache_turbo_vhost_collect(ngx_conf_t *cf,
     if (identity.len > 255) {
         return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
             "cache_turbo: effective vhost identity exceeds 255 bytes");
+    }
+    if (!ngx_http_cache_turbo_utf8_valid(identity.data, identity.len)) {
+        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
+            "cache_turbo: effective vhost identity is not valid UTF-8");
     }
     if (z->vhost_pending == NULL) {
         z->vhost_pending = ngx_array_create(cf->pool, 4, sizeof(binding));
@@ -1770,6 +1816,10 @@ ngx_http_cache_turbo_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     if (name.len == 0) {
         return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
                            "invalid cache_turbo_zone name");
+    }
+    if (!ngx_http_cache_turbo_utf8_valid(name.data, name.len)) {
+        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
+                           "cache_turbo_zone name is not valid UTF-8");
     }
 
     s = value[2];

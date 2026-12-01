@@ -149,6 +149,9 @@ def evaluate(records, root, _unused, _also_unused, mode, exclusions):
     stats = {'lines': 0, 'branches': 0}
     if mode not in ('stable', 'branch'):
         return ['exclusion: invalid mode'], stats
+    # classify() accepts canonical paths under the resolved root; key the
+    # exclusion lookup against that same root, not an aliased spelling.
+    root = os.path.realpath(root)
     by_rel = {}
     for path, record in records.items():
         if classify(path, root) != 'owned':

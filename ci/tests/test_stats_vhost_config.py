@@ -11,6 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from test_runtime_base import config_check_env  # pylint: disable=wrong-import-position
+from test_stats_endpoint import nginx_quote  # pylint: disable=wrong-import-position
 
 # The repository tools directory must precede this import.
 
@@ -241,8 +242,9 @@ def main():
         config = directory / "nginx.conf"
         # The declaration follows references deliberately; real merge resolves it.
         config.write_text(
-            f"load_module {args.module};\npid {directory}/nginx.pid;\n"
-            f"error_log {directory}/error.log notice;\nevents {{}}\n"
+            f"load_module {nginx_quote(args.module)};\n"
+            f"pid {nginx_quote(directory / 'nginx.pid')};\n"
+            f"error_log {nginx_quote(directory / 'error.log')} notice;\nevents {{}}\n"
             "http { server_names_hash_bucket_size 1024; "
             + server
             + f" cache_turbo_zone name=main 1m {options}; }}\n"

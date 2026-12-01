@@ -150,10 +150,9 @@ static void capacities(void) {
         ngx_slab_pool_t pool={0}; config_t c;
         unsigned n=caps[t] ? caps[t]+3 : 0;
         config_init(&c,&pool,caps[t],n);
-        if(n) label(&c,n-1,binding(&c,n-2)->identity.data,binding(&c,n-2)->identity.len);
         CHECK("capacity-init",ngx_http_cache_turbo_shm_init_zone(&c.zone,NULL)==NGX_OK);
         CHECK("capacity-exact-count",shared(&c)->vhost_count==caps[t]);
-        CHECK("overflow-distinct-dedup",shared(&c)->vhost_registry_drops==(caps[t]?2:0));
+        CHECK("overflow-distinct-count",shared(&c)->vhost_registry_drops==(caps[t]?3:0));
         CHECK("capacity-retained",shared(&c)->vhost_capacity==caps[t]);
         CHECK("no-payload-charge",shared(&c)->used_bytes==0 && shared(&c)->alloc_failures==0);
         for(i=0;i<caps[t];i++) { CHECK("admitted-binding",binding(&c,i)->slot==shared(&c)->vhost_slots[i]); counters_zero(binding(&c,i)->slot); }
@@ -177,11 +176,11 @@ static void labels_and_reload(void) {
           && memcmp(binding(&old,4)->slot->identity.data,long_label,255)==0);
     CHECK("shared-owned-label",a->identity.data!=binding(&old,0)->identity.data);
     a->hits=91; b->redis.timeout=37; shared(&old)->used_bytes=123; shared(&old)->hits=19;
-    config_init(&next,&pool,4,4); label(&next,0,second,sizeof(second));
-    label(&next,1,first,sizeof(first)); label(&next,3,"vhost-2",7);
+    config_init(&next,&pool,4,3); label(&next,0,second,sizeof(second));
+    label(&next,1,first,sizeof(first));
     CHECK("reload-octx",ngx_http_cache_turbo_shm_init_zone(&next.zone,&old.ctx)==NGX_OK);
     CHECK("full-existing-match",binding(&next,0)->slot==b && binding(&next,1)->slot==a);
-    CHECK("reload-duplicate-refusal",shared(&next)->vhost_registry_drops==1);
+    CHECK("reload-distinct-refusal",shared(&next)->vhost_registry_drops==1);
     CHECK("removed-slot-retained",shared(&next)->vhost_count==4 && shared(&next)->vhost_slots[2]==empty);
     CHECK("repeat-refusal-attempt",ngx_http_cache_turbo_shm_init_zone(&next.zone,&old.ctx)==NGX_OK
           && shared(&next)->vhost_registry_drops==2);

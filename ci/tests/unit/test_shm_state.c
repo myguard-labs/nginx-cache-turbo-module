@@ -59,6 +59,7 @@ ngx_uint_t  ngx_test_slab_attempts = 0;
 ngx_uint_t  ngx_test_slab_live   = 0;
 ngx_uint_t  ngx_test_lock_depth  = 0;
 ngx_uint_t  ngx_test_lock_count  = 0;
+ngx_uint_t  ngx_test_slab_lock_depth_at_attempt = 0;
 /* C1: the one real mutex every ngx_shmtx_lock() in the shim takes. */
 pthread_mutex_t  ngx_test_shmtx = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t  ngx_test_unlock_barrier_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -6806,10 +6807,13 @@ test_slab_alloc_lock_contract(void)
         attempts = ngx_test_slab_attempts;
         live = ngx_test_slab_live;
         locks = ngx_test_lock_count;
+        ngx_test_slab_lock_depth_at_attempt = (ngx_uint_t) -1;
 
         p = ngx_slab_alloc(&pool, mode == 1 ? 0 : 16);
         CHECK(ngx_test_lock_count == locks + 1,
               "public slab allocation must take the zone mutex once");
+        CHECK(ngx_test_slab_lock_depth_at_attempt == 1,
+              "public slab allocation must hold the zone mutex while allocating");
         CHECK(ngx_test_lock_balanced(),
               "public slab allocation must release the zone mutex");
         rc = pthread_mutex_trylock(&ngx_test_shmtx);
@@ -6842,8 +6846,11 @@ test_slab_alloc_lock_contract(void)
     ngx_test_slab_budget = -1;
     ngx_shmtx_lock(&pool.mutex);
     locks = ngx_test_lock_count;
+    ngx_test_slab_lock_depth_at_attempt = (ngx_uint_t) -1;
     p = ngx_slab_alloc_locked(&pool, 16);
     CHECK(p != NULL, "caller-locked slab allocation must still succeed");
+    CHECK(ngx_test_slab_lock_depth_at_attempt == 1,
+          "caller-locked slab allocation must run under the caller's mutex");
     CHECK(ngx_test_lock_count == locks && ngx_test_lock_depth == 1,
           "caller-locked slab allocation must preserve caller ownership");
     ngx_slab_free_locked(&pool, p);
@@ -6862,7 +6869,10 @@ main(void)
         goto finished;
     }
 
+    /* A caller-locked allocator that relocks would self-deadlock here. */
+    watchdog_arm("slab lock contract must terminate");
     test_slab_alloc_lock_contract();
+    watchdog_disarm();
     if (getenv("CT_SLAB_LOCK_ONLY") != NULL) {
         goto finished;
     }

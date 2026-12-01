@@ -167,7 +167,14 @@ inequality.
 `cache_turbo_zone name=NAME SIZE [admission=on|off] [vhosts=N]` accepts
 `vhosts=0..1024`, default 64. Options may appear in either order; duplicate
 options are errors. Zero disables vhost registration and automatic-name length
-validation.
+validation. `NAME` must be well-formed UTF-8.
+
+A changed `vhosts=` value takes effect only with a new shared mapping. When
+nginx reuses the mapping on reload (same zone name and `SIZE`), the reload is
+rejected with "vhosts capacity change requires restart" and the old
+configuration keeps running; restart instead. When the reload also changes
+`SIZE`, nginx creates a new mapping: the new capacity applies, and that
+zone's counters and retained registry slots start from zero, as on restart.
 
 The server-only `cache_turbo_vhost IDENTITY;` overrides the effective core
 server name. It accepts one static literal of 1..255 bytes, with no dollar
@@ -177,8 +184,11 @@ including core lowercasing, stripped leading dot, regex tilde and pattern,
 or the empty default name. The automatic identity is limited to 255 bytes
 only for eligible bindings with registration enabled. Admin-only and cache-off
 locations do not register identities. Names are never taken from request
-Host, SNI, URI, captures or variables. Equal bytes in the same zone share
-one pending configuration binding; zones remain independent.
+Host, SNI, URI, captures or variables. The effective identity must be
+well-formed UTF-8 (no overlong forms, surrogates or code points above
+U+10FFFF); otherwise configuration fails. Valid bytes are kept byte for byte.
+Equal bytes in the same zone share one pending configuration binding; zones
+remain independent.
 
 ## Registry export
 
@@ -188,7 +198,8 @@ after the legacy scalars. Each retained slot has `vhost` (canonical identity),
 `origin` (`transport`, `http_5xx`), `redis` and `memcached` (each `connect`,
 `timeout`, `protocol`, `auth_tls`, `backoff`, `other`). Every counter is emitted,
 including zero. Slots remain in registration order after removal from a newer
-configuration, until mapping teardown on restart. Disabled registration emits
+configuration, until a new mapping replaces the zone (restart, or a reload
+that changes the zone `SIZE`). Disabled registration emits
 an empty array and zero drops. Scrapes never register or rename identities.
 
 The three additional counter families and their exact HELP strings are:
@@ -204,7 +215,11 @@ The three additional counter families and their exact HELP strings are:
 <!-- markdownlint-enable MD013 -->
 
 `result` is exactly `hit` or `miss`; backend/reason pairs are the fixed JSON
-pairs above. Drops have one sample per zone, including disabled zones. Empty
+pairs above. Drops have one sample per zone, including disabled zones. A drop
+counts one refused distinct identity per configuration load (start or reload),
+not distinct identities over the zone lifetime: an identity that stays
+unregistered adds one drop on every later reload. A reload that a later zone
+rejects still keeps the slots and drops this zone already registered. Empty
 registries still emit HELP and TYPE for all three families. OpenMetrics uses
 the same samples followed by exactly one `# EOF` line, but its `# HELP` and
 `# TYPE` lines name each counter family without the `_total` suffix (for

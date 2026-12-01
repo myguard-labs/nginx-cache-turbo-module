@@ -110,6 +110,33 @@ class DescriptorKindTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("admin must not adjust the derived capacity", result.stderr)
 
+    def test_capacity_prefix_updates_are_rejected(self):
+        path = self.root / "src/ngx_http_cache_turbo_admin.c"
+        original = path.read_text()
+        for statement in ("    ++capacity;", "    --capacity;", "    (void) ++ capacity;"):
+            with self.subTest(statement=statement):
+                path.write_text(original)
+                self.add_to_reply(statement)
+                result = self.run_linter()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("admin must not adjust the derived capacity", result.stderr)
+
+    def test_time_row_is_read_in_table_order(self):
+        path = self.root / SCHEMA
+        schema = path.read_text()
+        row = ('    { ngx_string("lock_ttl"), ngx_null_string, ngx_null_string,\n'
+               '      CT_STATS_TIME, 0, 0 }\n')
+        first = '    { ngx_string("hits"),'
+        self.assertEqual(schema.count(row), 1)
+        self.assertEqual(schema.count(first), 1)
+        moved = schema.replace(row, "", 1).replace(first, row + first, 1)
+        # The required-text bind still finds the row; only order catches the move.
+        path.write_text(moved.replace("0, 0 }\n    { ngx_string(\"hits\")",
+                                      "0, 0 },\n    { ngx_string(\"hits\")", 1))
+        result = self.run_linter()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("JSON descriptor names/order/count differ", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

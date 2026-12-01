@@ -24,7 +24,7 @@ def load_runner():
 @pytest.fixture
 def scenario(tmp_path, monkeypatch):
     runner = load_runner()
-    state = {"events": [], "dirty": False, "timeout": False, "failure": False}
+    state = {"events": [], "dirty": False, "timeout": False, "failure": False, "returncode": 0}
     output = tmp_path / 'out "quoted" space'
 
     class Origin:
@@ -52,7 +52,7 @@ def scenario(tmp_path, monkeypatch):
             state["events"].append("wait")
             if timeout and state["timeout"]:
                 raise subprocess.TimeoutExpired("nginx", timeout)
-            self.returncode = -9 if state["timeout"] else 0
+            self.returncode = -9 if state["timeout"] else state["returncode"]
 
         def kill(self):
             state["events"].append("kill")
@@ -108,7 +108,9 @@ def test_timeout_kills_reaps_and_stops_origin(scenario, failure):
         with pytest.raises(ValueError, match="execution failed"):
             runner.main()
     else:
-        runner.main()
+        # A forced kill after the stop timeout is not a clean exit.
+        with pytest.raises(AssertionError, match="native-exit"):
+            runner.main()
     assert state["events"] == ["start", "terminate", "wait", "kill", "wait", "stop"]
     assert json.loads((output / "cleanup.json").read_text())["origin_stopped"] is True
 
@@ -127,3 +129,13 @@ def test_clean_log_prints_pass(scenario, capsys):
     runner.main()
     assert "stats-endpoint: PASS framing-eof" in capsys.readouterr().out
     assert state["events"] == ["start", "terminate", "wait", "stop"]
+
+
+@pytest.mark.parametrize("returncode", [-11, -6, 1])
+def test_abnormal_exit_fails_without_pass(scenario, capsys, returncode):
+    runner, state, output = scenario
+    state["returncode"] = returncode
+    with pytest.raises(AssertionError, match="native-exit"):
+        runner.main()
+    assert "PASS" not in capsys.readouterr().out
+    assert json.loads((output / "cleanup.json").read_text())["nginx_returncode"] == returncode

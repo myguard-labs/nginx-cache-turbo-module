@@ -16,6 +16,11 @@ def production_functions():
     source = ROOT / "src/ngx_http_cache_turbo_conf.c"
     text = source.read_text()
     snippets = []
+    marker = "static ngx_uint_t\nngx_http_cache_turbo_utf8_valid("
+    start = text.index(marker)
+    end = text.index("\n}", start) + 2
+    line = text[:start].count("\n") + 1
+    snippets.append(f'#line {line} "{source}"\n' + text[start:end])
     for name in ("vhost_collect", "vhost", "zone_option", "zone"):
         marker = "\nngx_http_cache_turbo_" + name + "("
         start = text.index(marker) + 1
@@ -45,6 +50,7 @@ def run(output):
             "ngx_strlchr(value[1].data, value[1].data + value[1].len, '$') != NULL",
             "((void) ngx_strlchr(value[1].data, value[1].data + value[1].len, '$'), 0)",
         ),
+        "utf8": ("cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)", "0"),
         "canonical": (
             "binding->identity = identity;",
             "binding->identity = scf->vhost_override;",

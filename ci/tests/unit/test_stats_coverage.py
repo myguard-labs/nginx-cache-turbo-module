@@ -34,7 +34,8 @@ def main() -> None:
         assert "-DTEST_COVERAGE_SENTINEL=1" in args, "renderer compiler lost UNIT_CFLAGS"
         assert list(output.glob("*.gcno")), "missing retained gcno"
         assert list(output.glob("*.gcda")), "missing retained gcda"
-        scan = base / "empty" if os.environ.get("EXCLUDE_OUTPUT") == "1" else UNIT
+        # Scan only this invocation's tree: UNIT may retain other runs' profiles.
+        scan = base / "empty" if os.environ.get("EXCLUDE_OUTPUT") == "1" else base
         scan.mkdir(exist_ok=True)
         report = base / "coverage.json"
         subprocess.run(["gcovr", str(scan), "--root", str(ROOT), "--filter", str(ROOT / "src") + "/",

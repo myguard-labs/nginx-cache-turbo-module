@@ -110,16 +110,32 @@ main(int argc, char **argv)
     snapshot.vhosts = NULL; snapshot.vhost_count = 1;
     assert(ngx_http_cache_turbo_stats_render(&snapshot, zone, 0, 1,
                NULL, SIZE_MAX, &budget) == NGX_ERROR);
+    /* Count limit with valid backing storage, so only the limit can fail. */
+    snapshot.vhosts = calloc(1025, sizeof(*snapshot.vhosts));
+    assert(snapshot.vhosts != NULL);
+    for (i = 0; i < 1025; i++) {
+        snapshot.vhosts[i].identity = (ngx_str_t) {1, (u_char *) "v"};
+    }
+    snapshot.vhost_count = 1024;
+    assert(ngx_http_cache_turbo_stats_render(&snapshot, zone, 0, 1,
+               NULL, SIZE_MAX, &budget) == NGX_OK);
     snapshot.vhost_count = 1025;
     assert(ngx_http_cache_turbo_stats_render(&snapshot, zone, 0, 1,
                NULL, SIZE_MAX, &budget) == NGX_ERROR);
+    free(snapshot.vhosts);
     snapshot.vhost_count = 1;
     { ngx_http_cache_turbo_stats_vhost_t bad = {0};
+      static u_char label[256];
+      memset(label, 'v', sizeof(label));
       snapshot.vhosts = &bad;
+      /* Label limit with real label bytes, so only the limit can fail. */
+      bad.identity = (ngx_str_t) {255, label};
+      assert(ngx_http_cache_turbo_stats_render(&snapshot, zone, 0, 1,
+                 NULL, SIZE_MAX, &budget) == NGX_OK);
       bad.identity.len = 256;
       assert(ngx_http_cache_turbo_stats_render(&snapshot, zone, 0, 1,
                  NULL, SIZE_MAX, &budget) == NGX_ERROR);
-      bad.identity.len = 1;
+      bad.identity = (ngx_str_t) {1, NULL};
       assert(ngx_http_cache_turbo_stats_render(&snapshot, zone, 0, 1,
                  NULL, SIZE_MAX, &budget) == NGX_ERROR);
     }

@@ -23,14 +23,23 @@ def main() -> int:
     pattern = (r'\{ ngx_string\(' + strings + r'\),\s*ngx_string\(' + strings
                + r'\),\s*ngx_string\(' + strings + r'\),\s*CT_STATS_(\w+),\s*'
                r'offsetof\(ngx_http_cache_turbo_stats_t, (\w+)\), (\d+) \}')
+    # One ordered pass binds the time-only row to its real table position.
+    time_row = (r'\{ ngx_string\(("[a-z_]+")\), ngx_null_string, ngx_null_string,\s*'
+                r'CT_STATS_TIME, 0, 0 \}')
+    rows = []
+    keys = []
     try:
-        rows = [tuple("".join(json.loads(token) for token in re.findall(literal, value))
-                      for value in row[:3]) + row[3:]
-                for row in re.findall(pattern, schema)]
+        for match in re.finditer(pattern + "|" + time_row, schema):
+            if match[7] is not None:
+                keys.append(json.loads(match[7]))
+                continue
+            row = tuple("".join(json.loads(token) for token in re.findall(literal, value))
+                        for value in match.groups()[:3]) + match.groups()[3:6]
+            rows.append(row)
+            keys.append(row[0])
     except json.JSONDecodeError:
         print("lint-admin-buffer-budget: unsupported descriptor string escape", file=sys.stderr)
         return 1
-    keys = [row[0] for row in rows] + ["lock_ttl"]
     if keys != contract["json_keys"]:
         failures.append("JSON descriptor names/order/count differ from frozen contract")
     families = []
@@ -64,7 +73,8 @@ def main() -> int:
                  "body.data, capacity, &body.len)"):
         if text not in reply:
             failures.append(f"admin must measure, allocate and render the same bound: {text}")
-    if re.search(r"capacity\s*(?:=(?!=)|[-+*/]=)|capacity\s*(?:--|\+\+)", reply):
+    if re.search(r"capacity\s*(?:=(?!=)|[-+*/]=)|capacity\s*(?:--|\+\+)"
+                 r"|(?:--|\+\+)\s*capacity\b", reply):
         failures.append("admin must not adjust the derived capacity")
     for failure in failures:
         print(f"lint-admin-buffer-budget: {failure}", file=sys.stderr)

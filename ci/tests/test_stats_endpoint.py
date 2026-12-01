@@ -175,15 +175,17 @@ def selection(port: int, expected: dict[str, bytes]) -> None:
         status, body, headers = fetch_dup(port, "/stats" + ("?" + query if query else ""), list(fields))
         check_body(name, status, body.encode(), headers["content-type"], kind, expected)
 
-    for query in ("", "x=1", "%66ormat=prometheus", "FORMAT=prometheus", "xformat=json", "&&x=1&&"):
+    for query in ("", "x=1", "%66ormat=prometheus", "xformat=json", "&&x=1&&"):
         check("query-default:" + query, query)
     for query, kind in (("format=json", "json"), ("format=prometheus", "prometheus"),
+                        ("FORMAT=prometheus", "prometheus"), ("Format=json", "json"),
                         ("x=1&format=prometheus&&y=2", "prometheus")):
         for accept in (OM, OM + ",", OM + ";q=1;x=" + "a" * 8193):
             check("query-override:" + query, query, [("Accept", accept)], kind)
     invalid = ("format", "format=", "format=unknown", "format=JSON", "format=%6ason",
                "format=json=", "format=json+", "format=json;x=1", "format=json&format=json",
-               "format=prometheus&x=1&format=json", "format=json&format")
+               "format=prometheus&x=1&format=json", "format=json&format",
+               "FORMAT=PROMETHEUS", "format=json&FORMAT=prometheus")
     for query in invalid:
         status, _, _ = fetch_dup(port, "/stats?" + query, [("Accept", OM)])
         assert status == 400, ("query-invalid", query, status)
@@ -343,6 +345,7 @@ def main() -> None:
             sock.close()
     origin = Origin(args.port + 1, delay=0.04)
     process = None
+    forced = False
     origin.start()
     try:
         with (args.output / "stderr.log").open("wb") as log:
@@ -384,6 +387,7 @@ def main() -> None:
                 try:
                     process.wait(timeout=10)
                 except subprocess.TimeoutExpired:
+                    forced = True
                     process.kill()
                     process.wait()
         finally:
@@ -392,6 +396,11 @@ def main() -> None:
                 "nginx_returncode": process.returncode if process else None,
                 # This fixture's cleanup contract is that stop clears Origin's thread handle.  # pylint: disable=W0212
                 "origin_stopped": origin._thread is None}) + "\n")
+    # Reached only when the checks succeeded, so an earlier failure is never
+    # masked. SIGTERM is a graceful stop: the master exits 0. A crash or a
+    # forced kill after the stop timeout is a failure.
+    assert process is not None and not forced and process.returncode == 0, (
+        "native-exit", process.returncode if process else None, forced)
     errors = (args.output / "error.log").read_text() + (args.output / "stderr.log").read_text()
     for marker in ("[alert]", "[emerg]", "AddressSanitizer", "runtime error:"):
         assert marker not in errors, ("clean-native-log", marker)

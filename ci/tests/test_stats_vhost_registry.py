@@ -156,8 +156,13 @@ class Server:
                 (f"{method} {path} HTTP/1.1\r\nHost: s0.test\r\nConnection: close\r\n"
                  f"Accept: {accept}\r\nX-Held: yes\r\n").encode()
             )
-            # A complete concurrent probe proves the worker has run the event loop
-            # after the partial header was delivered; the active connection remains.
+            # Ordering, not a separate witness: the single worker (multi_accept
+            # off, no deferred accept) accepts this connection first, and its
+            # already-queued bytes are read in the next event-loop pass. The
+            # probe below is accepted no earlier than that pass and can only be
+            # read and answered in a later one, so a complete probe response
+            # implies the held partial header was read; the connection stays
+            # active rather than idle.
             self.snapshot()
         except BaseException:
             connection.close()
@@ -217,6 +222,13 @@ class Server:
                 pass  # The process group exited while the timeout was handled.
             self.process.communicate()
             raise AssertionError("fixture-shutdown: graceful master did not exit") from None
+        if self.process.returncode != 0:
+            # An abnormal master exit can leave reparented workers; they stay
+            # in the owned session's process group, so reap the group.
+            try:
+                os.killpg(self.process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass  # The group already exited with its master.
         stderr = (self.root / "error.log").read_bytes()
         (self.root / "stderr.log").write_bytes(stderr)
         require(self.process.returncode == 0, "master-clean-exit", self.process.returncode)

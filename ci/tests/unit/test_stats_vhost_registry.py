@@ -66,7 +66,6 @@ def production():
             (
                 "vhost_same",
                 "vhost_find",
-                "vhost_first",
                 "vhost_validate",
                 "vhost_register_locked",
                 "vhost_bind",
@@ -89,10 +88,7 @@ def run(output):
     mutation = os.environ.get("REGISTRY_MUTATION", "")
     changes = {
         "capacity": ("sh->vhost_capacity != ctx->vhost_capacity", "((void) sh, 0)"),
-        "dedup": (
-            "drops += ngx_http_cache_turbo_vhost_first(pending, i);",
-            "drops += 1 + 0 * ngx_http_cache_turbo_vhost_first(pending, i);",
-        ),
+        "drops": ("            drops++;", "            (void) drops;"),
         "reset": ("old_count = sh->vhost_count;", "old_count = 0;"),
         "early_publish": (
             "staged[count++] = slot;",

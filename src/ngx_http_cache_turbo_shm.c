@@ -138,25 +138,6 @@ ngx_http_cache_turbo_vhost_find(ngx_http_cache_turbo_vhost_slot_t **slots,
 }
 
 
-/* The collector already deduplicates bindings. Keep refusal dedup explicit
- * here too, so a distinct identity is counted only once per config attempt. */
-static ngx_flag_t
-ngx_http_cache_turbo_vhost_first(ngx_http_cache_turbo_vhost_binding_t **pending,
-    ngx_uint_t i)
-{
-    ngx_uint_t j;
-
-    for (j = 0; j < i; j++) {
-        if (ngx_http_cache_turbo_vhost_same(&pending[j]->identity,
-                                          &pending[i]->identity))
-        {
-            return 0;
-        }
-    }
-    return 1;
-}
-
-
 static ngx_int_t
 ngx_http_cache_turbo_vhost_validate(ngx_http_cache_turbo_zone_t *ctx)
 {
@@ -221,7 +202,10 @@ ngx_http_cache_turbo_vhost_register_locked(ngx_http_cache_turbo_zone_t *ctx)
             continue;
         }
         if (count == ctx->vhost_capacity) {
-            drops += ngx_http_cache_turbo_vhost_first(pending, i);
+            /* The collector deduplicates pending identities before init, so
+             * each refusal is one distinct identity; no rescan under the
+             * zone mutex. */
+            drops++;
             continue;
         }
         slot = ngx_slab_alloc_locked(pool,

@@ -424,6 +424,8 @@ extern ngx_uint_t  ngx_test_slab_attempts;
 extern ngx_uint_t  ngx_test_slab_live;     /* outstanding allocations */
 extern ngx_uint_t  ngx_test_lock_depth;    /* must be 0 between entry points */
 extern ngx_uint_t  ngx_test_lock_count;
+/* Zone-mutex depth observed inside the most recent slab allocation attempt. */
+extern ngx_uint_t  ngx_test_slab_lock_depth_at_attempt;
 
 /* The one real mutex behind every ngx_shmtx_lock() below. Defined in
  * test_shm_state.c, the sole TU that includes this shim. */
@@ -486,6 +488,7 @@ ngx_slab_alloc_locked(ngx_slab_pool_t *pool, size_t size)
     (void) pool;
 
     ngx_test_slab_attempts++;
+    ngx_test_slab_lock_depth_at_attempt = ngx_test_lock_depth;
     if (ngx_test_slab_failures_remaining != 0) {
         ngx_test_slab_failures_remaining--;
         return NULL;

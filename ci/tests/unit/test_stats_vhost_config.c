@@ -137,10 +137,35 @@ static void test_identity_bindings(void) {
     reset();zone.vhost_pending=NULL;fail_push=1;CHECK(ngx_http_cache_turbo_vhost_collect(&cf,&loc)!=NGX_CONF_OK,"pending-push-oom");CHECK(loc.vhost_binding==NULL,"push-destination-null");
 }
 
+static void test_utf8_labels(void) {
+    ngx_str_t args[8];ngx_array_t arguments={args,3};ngx_http_cache_turbo_srv_conf_t scf={0};ngx_http_core_srv_conf_t cscf={0};ngx_conf_t cf={NULL,&arguments,&scf,&cscf};
+    /* Valid: ASCII, 2/3/4-byte forms and the U+10FFFF / U+E000 edges. */
+    const char *good[]={"plain","bar\xc3\xa9","\xe2\x82\xac","\xf0\x9f\x98\x80","\xf4\x8f\xbf\xbf","\xee\x80\x80","a\\\"b\n"};
+    /* Invalid: Latin-1 byte, overlong, surrogates, above U+10FFFF, truncated,
+     * stray continuation and the never-valid lead bytes. */
+    const char *bad[]={"\xe9","x\xe9y","\xc0\xaf","\xc1\xbf","\xe0\x80\xaf","\xed\xa0\x80","\xed\xbf\xbf","\xf4\x90\x80\x80","\xf5\x80\x80\x80","\xe2\x82","\xf0\x9f\x98","\x80","\xc3\x28","\xff"};
+    for(unsigned i=0;i<sizeof(good)/sizeof(*good);i++){
+        CHECK(ngx_http_cache_turbo_utf8_valid((u_char *)good[i],strlen(good[i]))==1,"utf8-valid");
+        reset();arguments.nelts=3;args[0]=str("cache_turbo_zone");args[1]=str(good[i]);args[2]=str("1m");CHECK(ngx_http_cache_turbo_zone(&cf,NULL,NULL)==NGX_CONF_OK,"zone-utf8-accepted");
+    }
+    for(unsigned i=0;i<sizeof(bad)/sizeof(*bad);i++){
+        CHECK(ngx_http_cache_turbo_utf8_valid((u_char *)bad[i],strlen(bad[i]))==0,"utf8-invalid");
+        reset();arguments.nelts=3;args[0]=str("cache_turbo_zone");args[1]=str(bad[i]);args[2]=str("1m");CHECK(ngx_http_cache_turbo_zone(&cf,NULL,NULL)!=NGX_CONF_OK,"zone-utf8-rejected");
+    }
+    reset();args[1]=str("name=bar\xe9");CHECK(ngx_http_cache_turbo_zone(&cf,NULL,NULL)!=NGX_CONF_OK,"zone-name-option-utf8-rejected");
+    ngx_http_cache_turbo_zone_t zone={0};ngx_shm_zone_t shm={&zone,NULL};ngx_http_cache_turbo_loc_conf_t loc={0};
+    zone.vhost_capacity=64;loc.enable=1;loc.shm_zone=&shm;
+    reset();scf.vhost_override=str("bar\xe9");cscf.server_name=str("ok.example");CHECK(ngx_http_cache_turbo_vhost_collect(&cf,&loc)!=NGX_CONF_OK && zone.vhost_pending==NULL,"override-utf8-rejected");
+    reset();scf.vhost_override=(ngx_str_t){0};cscf.server_name=str("\xed\xa0\x80.example");CHECK(ngx_http_cache_turbo_vhost_collect(&cf,&loc)!=NGX_CONF_OK && zone.vhost_pending==NULL,"server-name-utf8-rejected");
+    reset();cscf.server_name=str("bar\xc3\xa9.example");CHECK(ngx_http_cache_turbo_vhost_collect(&cf,&loc)==NGX_CONF_OK && loc.vhost_binding->identity.len==13 && !memcmp(loc.vhost_binding->identity.data,"bar\xc3\xa9.example",13),"server-name-utf8-byte-exact");
+    reset();zone.vhost_pending=NULL;zone.vhost_capacity=0;cscf.server_name=str("\xe9");CHECK(ngx_http_cache_turbo_vhost_collect(&cf,&loc)==NGX_CONF_OK && loc.vhost_binding==NULL,"disabled-skips-utf8");
+}
+
 int main(void) {
     test_pool_storage();
     test_zone_options();
     test_identity_bindings();
+    test_utf8_labels();
     reset();
     return printf("vhost config: %d checks passed\n",checks) < 0 ? 1 : 0;
 }

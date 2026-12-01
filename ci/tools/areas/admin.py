@@ -2555,7 +2555,12 @@ def test_admin_raw_zone_labels(ng: Nginx) -> None:
                 assert f'cache_turbo_hits_total{{zone="{escaped}"}} 0\n' in body
                 _assert_admin_stats_framing(body, name)
             finally:
-                _stop_admin_server(process)
+                import sys
+
+                failed = sys.exc_info()[0] is not None
+                returncode = _stop_admin_server(process)
+                if not failed:
+                    assert returncode == 0, f"zone {token!r} server exit {returncode}"
 
 
 def test_admin_stats_reload_restart(ng: Nginx) -> None:
@@ -2620,12 +2625,18 @@ def test_admin_stats_reload_restart(ng: Nginx) -> None:
                 raise AssertionError("reload did not replace workers")
             after = stats()
             assert after["hits"] == before["hits"] and after["misses"] == before["misses"]
-            _stop_admin_server(process)
+            returncode = _stop_admin_server(process)
+            assert returncode == 0, f"reloaded server exit {returncode}"
             process = start()
             fresh = stats()
             assert fresh["hits"] == 0 and fresh["misses"] == 0
         finally:
-            _stop_admin_server(process)
+            import sys
+
+            failed = sys.exc_info()[0] is not None
+            returncode = _stop_admin_server(process)
+            if not failed:
+                assert returncode == 0, f"restarted server exit {returncode}"
 
 def test_admin_stats_capacity(ng: Nginx) -> None:
     """Real slab capacity stays bounded through eviction, exhaustion and reload."""

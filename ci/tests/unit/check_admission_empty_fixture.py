@@ -25,6 +25,58 @@ def identity(path):
             "bytes": len(data), "mtime_ns": path.stat().st_mtime_ns}
 
 
+def depfile_prerequisites(text):
+    """Decode the prerequisites of a compiler-written one-rule Make depfile.
+
+    GCC (libcpp mkdeps.cc) writes N backslashes followed by a space or tab
+    as 2N+1 backslashes and that blank, "#" as "\\#" and "$" as "$$";
+    other backslashes stay literal. Shell word splitting keeps "$$", so
+    decode Make quoting instead.
+    """
+    text = text.replace("\\\n", " ")
+    separator = text.find(": ")
+    if separator < 0:
+        separator = text.rindex(":")
+    body, words, word, index = text[separator + 1:], [], [], 0
+    while index < len(body):
+        char = body[index]
+        pair = body[index:index + 2]
+        if char == "\\":
+            end = index
+            while end < len(body) and body[end] == "\\":
+                end += 1
+            run = end - index
+            if end < len(body) and body[end] in " \t":
+                word.append("\\" * (run // 2))
+                if run % 2:
+                    word.append(body[end])
+                    end += 1
+                index = end
+                continue
+            # Keep all but the last backslash; it may still quote a "#".
+            word.append("\\" * (run - 1))
+            index = end - 1
+            pair = body[index:index + 2]
+        if pair == "\\#":
+            word.append("#")
+            index += 2
+            continue
+        if pair == "$$":
+            word.append("$")
+            index += 2
+            continue
+        if char in " \t\r\n":
+            if word:
+                words.append("".join(word))
+                word = []
+        else:
+            word.append(char)
+        index += 1
+    if word:
+        words.append("".join(word))
+    return words
+
+
 def json_sha256(value):
     payload = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(payload).hexdigest()
@@ -178,7 +230,7 @@ def main():
 
     dependencies = set()
     for dep in output.rglob("*.d"):
-        words = shlex.split(dep.read_text().replace("\\\n", " ").split(":", 1)[1])
+        words = depfile_prerequisites(dep.read_text())
         dependencies.update(str(Path(word).resolve()) for word in words)
     manifest = {"inputs": [identity(unit / name) for name in (
         "test_shm_state.c", "check_admission_empty_fixture.py",

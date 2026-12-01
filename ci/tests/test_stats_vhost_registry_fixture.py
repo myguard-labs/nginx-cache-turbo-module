@@ -81,3 +81,19 @@ def test_timeout_handles_already_exited_group(monkeypatch):
     with pytest.raises(AssertionError, match="fixture-shutdown"):
         server.stop()
     assert server.process.communicate.call_count == 2
+
+
+@pytest.mark.parametrize("returncode", [1, -11])
+def test_abnormal_master_exit_kills_owned_group(tmp_path, monkeypatch, returncode):
+    server = registry.Server.__new__(registry.Server)
+    server.root = tmp_path
+    (tmp_path / "error.log").write_text("")
+    server.process = Mock(pid=4321, returncode=returncode)
+    server.process.poll.return_value = returncode
+    server.process.communicate.return_value = (None, None)
+    killpg = Mock()
+    monkeypatch.setattr(registry.os, "killpg", killpg)
+    with pytest.raises(AssertionError, match="master-clean-exit"):
+        server.stop()
+    server.process.send_signal.assert_not_called()
+    killpg.assert_called_once_with(4321, signal.SIGKILL)

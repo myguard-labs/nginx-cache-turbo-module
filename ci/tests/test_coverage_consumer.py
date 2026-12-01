@@ -47,6 +47,11 @@ def repo(tmp_path, monkeypatch):
     git(tmp_path, 'init', '-q')
     git(tmp_path, 'config', 'user.name', 'Fixture')
     git(tmp_path, 'config', 'user.email', 'fixture@example.invalid')
+    # A repository-local hooksPath overrides a developer's global one, so a
+    # host pre-commit hook cannot block the fixture commits.
+    hooks = tmp_path / '.git/fixture-hooks'
+    hooks.mkdir()
+    git(tmp_path, 'config', 'core.hooksPath', str(hooks))
     (tmp_path / 'src').mkdir()
     (tmp_path / 'src/a.c').write_text('int a;\nint b;\n')
     (tmp_path / 'ci/coverage/gate').mkdir(parents=True)
@@ -227,3 +232,17 @@ def test_loaderless_spec_is_rejected_before_module_creation(monkeypatch):
     with pytest.raises(ImportError, match='coverage runner spec has no loader'):
         load_runner(spec)
     assert not called
+
+
+def test_repo_ignores_global_hooks(tmp_path_factory, monkeypatch, request):
+    home = tmp_path_factory.mktemp('home')
+    hooks = home / 'hooks'
+    hooks.mkdir()
+    hook = hooks / 'pre-commit'
+    hook.write_text('#!/bin/sh\nexit 1\n')
+    hook.chmod(0o755)
+    (home / '.gitconfig').write_text(f'[core]\n\thooksPath = {hooks}\n')
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.delenv('XDG_CONFIG_HOME', raising=False)
+    fixture = request.getfixturevalue('repo')
+    assert git(fixture, 'rev-list', '--count', 'HEAD') == '1'

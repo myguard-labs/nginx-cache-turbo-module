@@ -87,3 +87,12 @@ def test_invalid_exclusions(entries):
 def test_invalid_schema_and_mode():
     assert gate.load_exclusions({}, 'stable')[1]
     assert gate.load_exclusions({'version': 1, 'exclusions': []}, 'other')[1]
+
+
+def test_exclusion_matches_through_aliased_root(project, tmp_path_factory):
+    alias = tmp_path_factory.mktemp('alias') / 'root'
+    alias.symlink_to(project)
+    records = {str(project / 'src/a.c'): {'lines': {1: 1, 2: 0}, 'branches': {}}}
+    problems = gate.evaluate(records, str(alias), {}, [], 'stable',
+                             {'src/a.c': [{'line': 2}]})[0]
+    assert problems == []

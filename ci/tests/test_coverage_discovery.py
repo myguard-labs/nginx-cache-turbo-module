@@ -10,6 +10,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 FILES = ("parse", "evaluate", "consumer", "seal", "capture")
 SELECTOR = "ci/tests/*.py"
+NEUTRAL_OPTIONS = ("-q", "-qq", "-v", "-vv")
 
 
 def selected_nodes(root, paths):
@@ -34,9 +35,38 @@ def require_nodes(nodes, expected):
         assert node in nodes, f"missing collected test: {node}"
 
 
-def selected_paths(root):
+def workflow_selector(text):
+    """Return the path selector of the one uncommented pytest command.
+
+    Options other than verbosity and "-p" may narrow selection (--deselect,
+    --ignore, -k, -m), which a path-only selector would silently drop, so
+    reject them instead.
+    """
+    commands = [
+        line.split("#", 1)[0].strip()
+        for line in text.splitlines()
+        if not line.strip().startswith("#")
+    ]
+    commands = [command for command in commands if " -m pytest " in command]
+    assert len(commands) == 1, commands
+    tokens = commands[0].split(" -m pytest ", 1)[1].split()
+    selectors, skip = [], False
+    for token in tokens:
+        if skip:
+            skip = False
+        elif token == "-p":
+            skip = True
+        elif not token.startswith("-"):
+            selectors.append(token)
+        elif token not in NEUTRAL_OPTIONS:
+            raise AssertionError(f"unsupported pytest option in workflow: {token}")
+    assert selectors, commands[0]
+    return " ".join(selectors)
+
+
+def selected_paths(root, selector=SELECTOR):
     result = subprocess.run(
-        ["bash", "-c", "printf '%s\\n' " + SELECTOR],
+        ["bash", "-c", "printf '%s\\n' " + selector],
         cwd=root,
         capture_output=True,
         text=True,
@@ -47,13 +77,33 @@ def selected_paths(root):
 
 def test_static_workflow_selects_existing_coverage_tests():
     workflow = (ROOT / ".github/workflows/static.yml").read_text()
-    assert ' -m pytest -q -p no:cacheprovider ci/tests/*.py' in workflow
-    selected = set(selected_paths(ROOT))
+    selected = set(selected_paths(ROOT, workflow_selector(workflow)))
     paths = [f"ci/tests/test_coverage_{name}.py" for name in FILES]
     assert set(paths) <= selected
     nodes = selected_nodes(ROOT, paths)
     for path in paths:
         assert any(node.startswith(path + "::") for node in nodes), path
+
+
+def test_workflow_selector_ignores_commented_command():
+    text = (
+        "      run: |\n"
+        "        # python3 -m pytest -q -p no:cacheprovider ci/tests/*.py\n"
+        "        python3 -m pytest -q -p no:cacheprovider ci/tests/test_other.py\n"
+    )
+    assert workflow_selector(text) == "ci/tests/test_other.py"
+    selected = set(selected_paths(ROOT, workflow_selector(text)))
+    assert "ci/tests/test_coverage_parse.py" not in selected
+
+
+@pytest.mark.parametrize(
+    "option",
+    ["--deselect=ci/tests/test_coverage_capture.py", "--ignore=ci/tests", "-k capture", "-m slow"],
+)
+def test_workflow_selector_rejects_selection_options(option):
+    text = f"        python3 -m pytest -q -p no:cacheprovider {option} ci/tests/*.py\n"
+    with pytest.raises(AssertionError, match="unsupported pytest option"):
+        workflow_selector(text)
 
 
 @pytest.fixture

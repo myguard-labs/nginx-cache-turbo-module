@@ -1109,6 +1109,7 @@ def _run(directory, key, argv, cwd, overrides=None):
                 "TEST_BASE_PORT",
                 "TEST_NGINX_TIMEOUT",
                 "CT_NO_CCACHE",
+                "GCOV",
                 "GCOV_PREFIX",
                 "GCOV_PREFIX_STRIP",
                 "LC_ALL",
@@ -1763,6 +1764,12 @@ def compiler(directory, arguments):
     return 0
 
 
+def _gcov_environment(path):
+    """Bind the pinned gcov for gcovr, which honours $GCOV when
+    --gcov-executable is absent and shlex-splits it as a command line."""
+    return {"GCOV": shlex.quote(path)}
+
+
 def report(directory, arguments):
     directory, state = _state(directory)
     plan = state["plan"]
@@ -1773,7 +1780,12 @@ def report(directory, arguments):
     if expected is None or arguments != expected["arguments"]:
         raise ValueError("unplanned report invocation")
     tool = plan["tools"]["gcovr"]
-    if _tool_hash(tool["path"]) != tool["sha256"] or Path(expected["path"]).exists():
+    gcov = plan["tools"]["gcov"]
+    if (
+        _tool_hash(tool["path"]) != tool["sha256"]
+        or _tool_hash(gcov["path"]) != gcov["sha256"]
+        or Path(expected["path"]).exists()
+    ):
         raise ValueError("report tool changed or stale report reused")
     if phase == "merge":
         inputs = [
@@ -1792,6 +1804,7 @@ def report(directory, arguments):
         "report-" + str(phase),
         [tool["path"], *arguments],
         plan["source_root"],
+        _gcov_environment(gcov["path"]),
     )
     _successful(result, diagnostics=True)
     _write(
@@ -1964,7 +1977,9 @@ def checkpoint(directory, phase):
                 or witness[0] == witness[1]
                 or not isinstance(witness[1], list)
                 or len(witness[1]) != 5
-                or witness[1][0] != _hash(entry["counters"])
+                # Full snapshot: a later identical-byte rewrite changes
+                # mtime/ctime and must not pass as the designated write.
+                or witness[1] != _counter_snapshot(entry["counters"])
             ):
                 raise ValueError(
                     "unit-only counter lacks designated selected test update"

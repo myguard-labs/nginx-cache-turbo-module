@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import runpy
+import shlex
 import struct
 import subprocess
 import sys
@@ -1876,6 +1877,41 @@ def test_compiler_execution_boundaries(campaign, monkeypatch, change):
     )
     with pytest.raises(ValueError, match=diagnostic):
         capture.compiler(campaign["run"], arguments)
+
+
+def test_report_binds_pinned_gcov(campaign, monkeypatch):
+    campaign["begin"]()
+    monkeypatch.setenv("GCOV", "/foreign/gcov")
+    campaign["produce"](capture.PROFILES[0], checkpoint=False)
+    gcov = campaign["plan"]["tools"]["gcov"]["path"]
+    reports = [call for call in campaign["calls"] if call[0].startswith("report-")]
+    assert reports and all(call[3] == capture._gcov_environment(gcov) for call in reports)
+    assert all(shlex.split(call[3]["GCOV"]) == [gcov] for call in reports)
+
+
+@pytest.mark.parametrize("path", ["/opt/gcc 14/bin/gcov", "/opt/it's/gcov", "/usr/bin/gcov"])
+def test_gcov_environment_survives_gcovr_split(path):
+    assert shlex.split(capture._gcov_environment(path)["GCOV"]) == [path]
+
+
+def test_run_records_gcov_binding(tmp_path, monkeypatch):
+    (tmp_path / "logs").mkdir()
+    monkeypatch.setenv("GCOV", "/foreign/gcov")
+    result = capture._run(tmp_path, "probe", ["true"], tmp_path, {"GCOV": "/pinned/gcov"})
+    assert result["environment"]["GCOV"] == "/pinned/gcov"
+
+
+def test_report_rejects_changed_gcov(campaign, monkeypatch):
+    campaign["begin"]()
+    profile = campaign["plan"]["profiles"][0]
+    monkeypatch.setenv("CT_COVERAGE_PHASE", profile["id"])
+    real = capture._tool_hash
+    gcov = campaign["plan"]["tools"]["gcov"]["path"]
+    monkeypatch.setattr(
+        capture, "_tool_hash", lambda path: "0" * 64 if path == gcov else real(path)
+    )
+    with pytest.raises(ValueError, match="report tool changed"):
+        capture.report(campaign["run"], profile["report"]["arguments"])
 
 
 @pytest.mark.parametrize("change", ["missing", "argv", "stale", "diagnostic"], ids=str)
@@ -4181,6 +4217,11 @@ def test_unit_only_lifecycle_rejection_and_restoration(unit_report_campaign, cha
         capture.checkpoint(c["run"], "unit")
     target.write_bytes(original)
     os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
+    if change == "counters":
+        # A recreated counter (new inode/ctime) is not the designated write.
+        with pytest.raises(ValueError, match="counter.*selected test"):
+            capture.checkpoint(c["run"], "unit")
+        return
     capture.checkpoint(c["run"], "unit")
     assert (c["run"] / "records/unit.json").is_file()
 
@@ -4216,8 +4257,17 @@ def test_unit_only_designated_counter_update(unit_report_campaign, same_bytes):
     assert after[0] == capture._hash(c["entry"]["counters"])
 
 
+def _rewrite_counter(counter, data):
+    """Rewrite bytes with an mtime distinct from the step's even in one clock tick."""
+    before = counter.stat().st_mtime_ns
+    counter.write_bytes(data)
+    os.utime(counter, ns=(counter.stat().st_atime_ns, max(before, counter.stat().st_mtime_ns) + 1))
+
+
 @pytest.mark.parametrize(
-    "change", ["missing", "malformed", "unchanged", "post-step"], ids=str
+    "change",
+    ["missing", "malformed", "unchanged", "post-step", "post-step-same-bytes"],
+    ids=str,
 )
 def test_unit_only_counter_witness_rejection_and_restoration(
     unit_report_campaign, change
@@ -4237,13 +4287,21 @@ def test_unit_only_counter_witness_rejection_and_restoration(
     elif change == "unchanged":
         witness = result["unit_counters"][str(counter)]
         witness[0] = witness[1]
-    else:
+    elif change == "post-step":
         counter.write_bytes(b"counter from a later selected test")
+    else:
+        _rewrite_counter(counter, counter_bytes)
     receipt.write_text(json.dumps(result))
     with pytest.raises(ValueError, match="counter.*selected test"):
         capture.checkpoint(c["run"], "unit")
     receipt.write_bytes(original)
-    counter.write_bytes(counter_bytes)
+    if change.startswith("post-step"):
+        # Restoring the bytes is itself a later rewrite: the designated step
+        # is no longer the last writer, so the witness stays rejected.
+        _rewrite_counter(counter, counter_bytes)
+        with pytest.raises(ValueError, match="counter.*selected test"):
+            capture.checkpoint(c["run"], "unit")
+        return
     capture.checkpoint(c["run"], "unit")
 
 
@@ -4320,6 +4378,11 @@ def test_unit_only_empty_instrumentation_is_rejected(unit_report_campaign, field
     with pytest.raises(ValueError, match="nonempty notes/counters"):
         capture.checkpoint(c["run"], "unit")
     target.write_bytes(original)
+    if field == "counters":
+        # Restored bytes are a later rewrite, not the designated step's write.
+        with pytest.raises(ValueError, match="counter.*selected test"):
+            capture.checkpoint(c["run"], "unit")
+        return
     if field == "notes":
         record["notes"] = capture._hash(target)
         record_path.write_text(json.dumps(record))
