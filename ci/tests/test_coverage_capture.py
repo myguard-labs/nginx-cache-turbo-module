@@ -7,6 +7,7 @@ import os
 import re
 import runpy
 import shlex
+import shutil
 import struct
 import subprocess
 import sys
@@ -2051,6 +2052,52 @@ def test_run_records_gcov_binding(tmp_path, monkeypatch):
     assert result["environment"]["GCOV"] == "/pinned/gcov"
 
 
+# Mirrors colorlog under gcovr 7.2: a present FORCE_COLOR colours even a
+# redirected stderr and outranks NO_COLOR.
+COLORLOG_STAND_IN = (
+    "import os, sys\n"
+    "color = 'FORCE_COLOR' in os.environ\n"
+    "for line in ('(INFO) Reading coverage data...', '(INFO) Writing coverage report...'):\n"
+    "    sys.stderr.write(('\\033[34m' + line + '\\033[0m' if color else line) + '\\n')\n"
+)
+
+
+@pytest.mark.parametrize("tool", ["stand-in", "gcovr"], ids=str)
+@pytest.mark.parametrize("force", ["1", ""], ids=["force-1", "force-empty"])
+def test_report_disables_forced_colour(tmp_path, monkeypatch, tool, force):
+    # An inherited FORCE_COLOR must not turn gcovr's progress into ANSI bytes
+    # that _report_successful() then rejects as a lost diagnostic.
+    (tmp_path / "logs").mkdir()
+    if tool == "gcovr":
+        gcovr = shutil.which("gcovr")
+        if gcovr is None:
+            pytest.skip("gcovr is not installed")
+        argv = [gcovr, "--root", str(tmp_path), "--json", str(tmp_path / "r.json")]
+    else:
+        argv = [sys.executable, "-c", COLORLOG_STAND_IN]
+    monkeypatch.setenv("FORCE_COLOR", force)
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    result = capture._run(
+        tmp_path, "report-colour", argv, tmp_path, capture._gcov_environment("/usr/bin/gcov")
+    )
+    assert b"\033" not in Path(result["stderr"]).read_bytes()
+    capture._report_successful(result)
+    assert result["environment"]["FORCE_COLOR"] is None
+    assert result["environment"]["NO_COLOR"] == "1"
+    assert os.environ["FORCE_COLOR"] == force
+
+
+def test_run_override_none_removes_variable(tmp_path, monkeypatch):
+    (tmp_path / "logs").mkdir()
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    command = [sys.executable, "-c", 'import os; assert "FORCE_COLOR" not in os.environ']
+    capture._successful(capture._run(tmp_path, "unset", command, tmp_path, {"FORCE_COLOR": None}))
+    # Without the override the variable is inherited (control for the assertion).
+    inherited = capture._run(tmp_path, "inherited", command, tmp_path)
+    assert inherited["returncode"] != 0
+    assert inherited["environment"]["FORCE_COLOR"] == "1"
+
+
 def test_report_rejects_changed_gcov(campaign, monkeypatch):
     campaign["begin"]()
     profile = campaign["plan"]["profiles"][0]
@@ -2788,6 +2835,130 @@ def test_failed_materialization_does_not_block_retry(campaign, monkeypatch, fail
     assert before == {
         p: p.read_bytes() for p in (campaign["run"] / "bundle").rglob("*") if p.is_file()
     }
+
+
+def _bundle_bytes(run):
+    bundle = run / "bundle"
+    return {str(p.relative_to(bundle)): p.read_bytes() for p in bundle.rglob("*") if p.is_file()}
+
+
+def _interrupt_finalization(campaign, monkeypatch, stage):
+    """Fail finish() after it published the bundle, before inventory or seal."""
+    target = "_snapshot" if stage == "inventory" else "assemble_fixture_seal"
+    original = getattr(capture, target)
+    armed = {"on": True}
+
+    def interrupted(root, *args):
+        if armed["on"] and Path(root) == campaign["run"] / "bundle":
+            armed["on"] = False
+            raise OSError(28, "No space left on device")
+        return original(root, *args)
+
+    monkeypatch.setattr(capture, target, interrupted)
+    with pytest.raises(OSError, match="No space left"):
+        capture.finish(campaign["run"])
+    assert not armed["on"]
+    # The interrupted attempt already published its bundle.
+    assert any((campaign["run"] / "bundle").iterdir())
+    assert not (campaign["run"] / "seal.json").exists()
+
+
+@pytest.mark.parametrize("stage", ["inventory", "seal"], ids=str)
+def test_finish_resumes_interrupted_finalization(campaign, monkeypatch, stage):
+    # A failure after publication (ENOSPC, kill) must leave finish() retryable:
+    # the retry adopts the byte-identical bundle and writes inventory and seal.
+    campaign["begin"]()
+    campaign["complete"]()
+    _interrupt_finalization(campaign, monkeypatch, stage)
+    assert (campaign["run"] / "producer-inventory.json").exists() == (stage == "seal")
+    published = _bundle_bytes(campaign["run"])
+    result = capture.finish(campaign["run"])
+    seal.verify_seal(
+        campaign["run"] / "bundle", result, encode(trusted_materialized_identity(campaign))
+    )
+    assert (campaign["run"] / "seal.json").read_bytes() == result
+    assert _bundle_bytes(campaign["run"]) == published
+    inventory = json.loads((campaign["run"] / "producer-inventory.json").read_text())
+    assert inventory["identity"]["source_root"] == str(campaign["run"] / "bundle")
+    assert sorted(p.name for p in campaign["run"].iterdir() if p.name.startswith(("bundle", "."))) == [
+        "bundle"
+    ]
+    # Once complete, the capture is still never finished again.
+    with pytest.raises(ValueError, match="already finished"):
+        capture.finish(campaign["run"])
+    assert _bundle_bytes(campaign["run"]) == published
+
+
+def test_finish_resumes_pending_inventory(campaign, monkeypatch):
+    plan = campaign["plan"]
+    base_input = next(i for i in plan["inputs"] if "base_report" in i["roles"])
+    plan["inputs"].remove(base_input)
+    Path(base_input["path"]).unlink()
+    campaign["begin"]()
+    campaign["complete"]()
+    _interrupt_finalization(campaign, monkeypatch, "inventory")
+    assert capture.finish(campaign["run"]) is None
+    inventory = json.loads((campaign["run"] / "producer-inventory.json").read_text())
+    assert inventory["seal_status"] == "pending-required-base-report"
+    # Bundle + inventory is the complete pending capture.
+    with pytest.raises(ValueError, match="already finished"):
+        capture.finish(campaign["run"])
+
+
+@pytest.mark.parametrize("damage", ["changed", "extra", "inventory", "orphan-seal"], ids=str)
+def test_finish_resume_refuses_foreign_state(campaign, monkeypatch, damage):
+    # Resume adopts only the bundle this capture would publish, never another.
+    campaign["begin"]()
+    campaign["complete"]()
+    run = campaign["run"]
+    _interrupt_finalization(campaign, monkeypatch, "seal" if damage == "inventory" else "inventory")
+    if damage == "changed":
+        (run / "bundle" / "paths.json").write_text("{}\n")
+    elif damage == "extra":
+        (run / "bundle" / "inputs" / "foreign").write_text("x")
+    elif damage == "inventory":
+        (run / "producer-inventory.json").write_text("{}\n")
+    else:
+        (run / "seal.json").write_text("{}")
+    before = _bundle_bytes(run)
+    diagnostic = {
+        "changed": "differs from this capture",
+        "extra": "differs from this capture",
+        "inventory": "does not describe the published bundle",
+        "orphan-seal": "inconsistent capture finalization",
+    }[damage]
+    with pytest.raises(ValueError, match=diagnostic):
+        capture.finish(run)
+    assert _bundle_bytes(run) == before
+    assert sorted(p.name for p in run.iterdir() if p.name.startswith("bundle.")) == []
+
+
+def test_finish_refuses_inventory_without_bundle(campaign):
+    campaign["begin"]()
+    campaign["complete"]()
+    (campaign["run"] / "producer-inventory.json").write_text("{}\n")
+    with pytest.raises(ValueError, match="inconsistent capture finalization"):
+        capture.finish(campaign["run"])
+    assert not any((campaign["run"] / "bundle").iterdir())
+
+
+def test_publish_exposes_only_complete_files(tmp_path, monkeypatch):
+    target = tmp_path / "seal.json"
+
+    def failing(descriptor):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(capture.os, "fsync", failing)
+    with pytest.raises(OSError, match="No space left"):
+        capture._publish(target, b"sealed")
+    assert list(tmp_path.iterdir()) == []
+    monkeypatch.undo()
+    capture._publish(target, b"sealed")
+    assert target.read_bytes() == b"sealed"
+    with pytest.raises(FileExistsError):
+        capture._publish(target, b"other")
+    assert target.read_bytes() == b"sealed"
+    assert list(tmp_path.iterdir()) == [target]
 
 
 def test_capture_main_entry_reports_unavailable(tmp_path, monkeypatch, capsys):

@@ -19,6 +19,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 _SPEC = importlib.util.spec_from_file_location(
@@ -1075,11 +1076,18 @@ def start(plan_path, directory):
 
 
 def _run(directory, key, argv, cwd, overrides=None):
-    """Retain complete command output and exit; large/failed output is not proof."""
+    """Retain complete command output and exit; large/failed output is not proof.
+
+    An override value of None removes that variable from the child environment.
+    """
     _argv(argv)
     environment = os.environ.copy()
     environment.pop("OPENROUTER_API_KEY", None)
-    environment.update(overrides or {})
+    for name, value in (overrides or {}).items():
+        if value is None:
+            environment.pop(name, None)
+        else:
+            environment[name] = value
     stdout, stderr = (
         directory / "logs" / (key + ".out"),
         directory / "logs" / (key + ".err"),
@@ -1119,6 +1127,8 @@ def _run(directory, key, argv, cwd, overrides=None):
                 "GCOV_PREFIX_STRIP",
                 "LC_ALL",
                 "LANG",
+                "FORCE_COLOR",
+                "NO_COLOR",
             )
         },
     }
@@ -1834,8 +1844,13 @@ def compiler(directory, arguments):
 
 def _gcov_environment(path):
     """Bind the pinned gcov for gcovr, which honours $GCOV when
-    --gcov-executable is absent and shlex-splits it as a command line."""
-    return {"GCOV": shlex.quote(path)}
+    --gcov-executable is absent and shlex-splits it as a command line.
+
+    gcovr 7.2 logs through colorlog, which colours even a redirected stderr
+    whenever FORCE_COLOR is present (it outranks NO_COLOR); those ANSI bytes
+    would fail the exact progress-line check in _report_successful().
+    """
+    return {"GCOV": shlex.quote(path), "FORCE_COLOR": None, "NO_COLOR": "1"}
 
 
 def _gcov_option(path):
@@ -2235,8 +2250,16 @@ def finish(directory):
         ),
     }
     bundle = directory / "bundle"
-    if any(bundle.iterdir()) or (directory / "producer-inventory.json").exists():
+    inventory_path = directory / "producer-inventory.json"
+    seal_path = directory / "seal.json"
+    pending = receipt["seal_status"] == "pending-required-base-report"
+    # Inventory and seal are published atomically after the bundle, so a
+    # complete capture is bundle + inventory (+ seal unless pending).
+    if inventory_path.exists() and (pending or seal_path.exists()):
         raise ValueError("capture already finished; its bundle is never replaced")
+    published = any(bundle.iterdir())
+    if seal_path.exists() or (inventory_path.exists() and not published):
+        raise ValueError("inconsistent capture finalization state")
     # Materialize into a private attempt directory and publish it as the
     # bundle only after every copy is rechecked, so a failed attempt leaves
     # nothing behind that blocks the operator's retry.
@@ -2250,31 +2273,84 @@ def finish(directory):
             attempt += 1
     try:
         files = _materialize(staging, receipt, artifacts)
+        if published:
+            # An earlier finish() published the bundle and stopped before its
+            # inventory/seal: resume only from a byte-identical bundle, never
+            # replacing it.
+            _same_tree(staging, bundle)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
-    staging.replace(bundle)
+    if published:
+        shutil.rmtree(staging)
+    else:
+        staging.replace(bundle)
     files["paths.json"] = {"path": "paths.json", "roles": ["generated"]}
     identity = copy.deepcopy(plan["identity"])
     identity.update(source_root=str(bundle), files=[files[k] for k in sorted(files)])
-    _write(
-        directory / "producer-inventory.json",
+    inventory = _encode(
         {
             "schema_version": 1,
             "seal_status": receipt["seal_status"],
             "identity": _snapshot(bundle, identity),
-        },
+        }
     )
-    if receipt["seal_status"] == "pending-required-base-report":
+    if not inventory_path.exists():
+        _publish(inventory_path, inventory)
+    elif inventory_path.read_bytes() != inventory:
+        raise ValueError("producer inventory does not describe the published bundle")
+    if pending:
         return None
     manifest = assemble_fixture_seal(
         bundle, json.dumps({"schema_version": 1, "identity": identity}).encode()
     )
-    with (directory / "seal.json").open("xb") as stream:
-        stream.write(manifest)
+    _publish(seal_path, manifest)
     # No expected.json is emitted. Hashing this same output again cannot create
     # the independent trusted expectations required by verify_seal().
     return manifest
+
+
+def _encode(value):
+    """The exact bytes _write() stores for value."""
+    return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode(
+        "utf-8"
+    )
+
+
+def _publish(path, data):
+    """Expose path only with its complete, synced bytes; never replace it."""
+    descriptor, temporary = tempfile.mkstemp(
+        prefix="." + path.name + ".", suffix=".tmp", dir=path.parent
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary, path)
+    finally:
+        os.unlink(temporary)
+
+
+def _same_tree(left, right):
+    """Raise unless both directories hold the same regular files and bytes."""
+
+    def listing(root):
+        entries = {}
+        for parent, directories, names in os.walk(root):
+            for name in directories + names:
+                path = Path(parent) / name
+                mode = path.lstat().st_mode
+                if stat.S_ISDIR(mode):
+                    entries[str(path.relative_to(root))] = None
+                elif stat.S_ISREG(mode):
+                    entries[str(path.relative_to(root))] = path.read_bytes()
+                else:
+                    raise ValueError("published bundle holds a non-regular file")
+        return entries
+
+    if listing(left) != listing(right):
+        raise ValueError("published bundle differs from this capture")
 
 
 def _materialize(bundle, receipt, artifacts):
