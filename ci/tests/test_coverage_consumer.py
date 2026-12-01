@@ -13,14 +13,20 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 CONSUMER = Path(os.environ.get('CHANGED_COVERAGE', '/opt/myguard/tools/changed-coverage'))
 CONSUMER_SHA256 = '290223d74ab43406e56ab1a3f9a84d7d3e64b92ad559968183e8f56ca914410e'
-# Mark instead of a module-level skip so the tests stay collected (the static
-# lane's discovery check requires nodes from every coverage test file) and
-# skip with this reason on runners without the superrepo consumer.
-pytestmark = pytest.mark.skipif(
-    not CONSUMER.is_file(),
-    reason=f'pinned host consumer {CONSUMER} not found '
-    '(superrepo tools/changed-coverage; set CHANGED_COVERAGE to its path)',
-)
+# Only tests that run the pinned consumer request this fixture, so the
+# runner's own guards and fake-consumer tests still run on runners without the
+# superrepo tool. Every test stays collected either way (the static lane's
+# discovery check requires nodes from every coverage test file).
+host_consumer = pytest.mark.usefixtures('pinned_consumer')
+
+
+@pytest.fixture
+def pinned_consumer():
+    if not CONSUMER.is_file():
+        pytest.skip(f'pinned host consumer {CONSUMER} not found '
+                    '(superrepo tools/changed-coverage; set CHANGED_COVERAGE to its path)')
+    assert hashlib.sha256(CONSUMER.read_bytes()).hexdigest() == CONSUMER_SHA256
+    return CONSUMER
 
 
 def load_runner(spec):
@@ -46,7 +52,6 @@ def repo(tmp_path, monkeypatch):
     for key in os.environ:
         if key.startswith('GIT_'):
             monkeypatch.delenv(key)
-    assert hashlib.sha256(CONSUMER.read_bytes()).hexdigest() == CONSUMER_SHA256
     git(tmp_path, 'init', '-q')
     git(tmp_path, 'config', 'user.name', 'Fixture')
     git(tmp_path, 'config', 'user.email', 'fixture@example.invalid')
@@ -82,6 +87,7 @@ def change(repo):
     (repo / 'src/a.c').write_text('int a;\nint changed;\n')
 
 
+@host_consumer
 def test_repeated_consumer_does_not_create_bytecode(repo, monkeypatch):
     monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
     change(repo)
@@ -92,6 +98,7 @@ def test_repeated_consumer_does_not_create_bytecode(repo, monkeypatch):
         assert not (repo / "ci/coverage/gate/__pycache__").exists()
 
 
+@host_consumer
 def test_changed_branch_pass_and_gap(repo):
     change(repo)
     profile = report(repo)
@@ -102,6 +109,7 @@ def test_changed_branch_pass_and_gap(repo):
     assert code == 1 and any('src/a.c:2: branch 0' in gap for gap in result['gaps'])
 
 
+@host_consumer
 def test_changed_line_gap_and_outside_advisory(repo):
     change(repo)
     profile = report(repo, counts=(0, 0))
@@ -113,6 +121,7 @@ def test_changed_line_gap_and_outside_advisory(repo):
     assert code == 0 and result['status'] == 'pass' and result['outside_diff']
 
 
+@host_consumer
 def test_not_applicable_and_deletion(repo):
     assert check(repo, repo / 'absent')[0]['status'] == 'not_applicable'
     (repo / 'src/a.c').unlink()
@@ -120,6 +129,7 @@ def test_not_applicable_and_deletion(repo):
     assert code == 0 and result['status'] == 'not_applicable'
 
 
+@host_consumer
 @pytest.mark.parametrize('content', [None, '{'])
 def test_bad_report_unavailable(repo, content):
     change(repo)
@@ -130,6 +140,7 @@ def test_bad_report_unavailable(repo, content):
     assert code == 2 and result['status'] == 'unavailable'
 
 
+@host_consumer
 def test_missing_executable_file(repo):
     change(repo)
     profile = report(repo)
@@ -138,6 +149,7 @@ def test_missing_executable_file(repo):
     assert code == 1 and 'absent from the report' in result['gaps'][0]
 
 
+@host_consumer
 def test_untracked_and_rename(repo):
     (repo / 'src/new.c').write_text('int new_file;\n')
     profile = report(repo, path='src/new.c')
@@ -150,6 +162,7 @@ def test_untracked_and_rename(repo):
     assert code == 2 and result == {'status': 'unavailable', 'reason': 'unsafe rename attribution'}
 
 
+@host_consumer
 @pytest.mark.parametrize('name', ['R0', 'R100', 'R999'])
 def test_status_like_filename_is_not_a_rename(repo, name):
     path = repo / name
@@ -161,6 +174,7 @@ def test_status_like_filename_is_not_a_rename(repo, name):
     assert code == 0 and result['status'] == 'not_applicable', result
 
 
+@host_consumer
 def test_unsafe_path_unavailable(repo):
     (repo / 'src/bad:name.c').write_text('int bad;\n')
     result, code = check(repo, repo / 'absent')
@@ -176,6 +190,7 @@ def test_consumer_failure_unavailable(repo, tmp_path):
     assert result['reason'] == 'invalid consumer result or exit status'
 
 
+@host_consumer
 def test_binary_path_unavailable(repo):
     (repo / 'src/a.c').write_bytes(b'int a;\x00binary\n')
     result, code = check(repo, repo / 'absent')
@@ -190,6 +205,7 @@ def test_malformed_consumer_output_unavailable(repo, tmp_path):
     assert code == 2 and result['status'] == 'unavailable'
 
 
+@host_consumer
 def test_symlink_path_unavailable(repo):
     (repo / 'src/link.c').symlink_to('a.c')
     result, code = check(repo, repo / 'absent')

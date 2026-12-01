@@ -1,9 +1,11 @@
 """Failure-path controls for the native vhost fixtures."""
 
+import contextlib
 import importlib.util
+import os
 import signal
 import subprocess
-import time
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
@@ -135,20 +137,62 @@ def test_foreign_reused_group_is_not_owned(tmp_path, monkeypatch, returncode):
         server.stop()
 
 
+# A child subreaper adopts the orphaned survivor, so a killed survivor is
+# reaped here instead of staying a zombie of an init that may never reap it
+# (a zombie still answers killpg(pgid, 0)). It runs the group leader, reaps
+# it, then reaps every adopted member of that group once told to.
+SURVIVOR_REAPER = """
+import ctypes, os, subprocess, sys
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.prctl(36, 1, 0, 0, 0):  # PR_SET_CHILD_SUBREAPER
+    raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER")
+leader = subprocess.Popen(["sh", "-c", "sleep 30 & exit 0"], start_new_session=True)
+print(leader.pid, leader.wait(timeout=15), flush=True)
+sys.stdin.readline()
+reaped = 0
+while True:
+    try:
+        os.waitpid(-leader.pid, 0)
+    except ChildProcessError:
+        break
+    reaped += 1
+print(reaped, flush=True)
+"""
+
+
 def test_zero_exit_survivor_is_found_after_master_reap(tmp_path):
     # Real group: the leader exits 0 and is reaped; its child keeps the group.
-    server = registry.Server.__new__(registry.Server)
-    server.root = tmp_path
-    (tmp_path / "error.log").write_text("")
-    server.process = subprocess.Popen(["sh", "-c", "sleep 60 & exit 0"], start_new_session=True)
-    server.process.wait(timeout=15)
-    assert not registry.children(server.process.pid)  # /proc is gone after the reap.
-    with pytest.raises(AssertionError, match="owned-workers-exited"):
-        server.stop()
-    deadline = time.monotonic() + 15
-    while registry.owned_group_alive(server.process.pid) and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert not registry.owned_group_alive(server.process.pid), "survivor was not killed"
+    reaper = subprocess.Popen([sys.executable, "-c", SURVIVOR_REAPER], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True)
+    pgid = None
+    try:
+        pgid, returncode = map(int, reaper.stdout.readline().split())
+        server = registry.Server.__new__(registry.Server)
+        server.root = tmp_path
+        (tmp_path / "error.log").write_text("")
+        server.process = Mock(pid=pgid, returncode=returncode)
+        server.process.poll.return_value = returncode
+        server.process.communicate.return_value = (None, None)
+        assert returncode == 0
+        assert not registry.children(pgid)  # /proc is gone after the reap.
+        assert registry.owned_group_alive(pgid)
+        with pytest.raises(AssertionError, match="owned-workers-exited"):
+            server.stop()
+        reaped, _ = reaper.communicate("reap\n", timeout=15)
+        assert int(reaped) == 1, "the survivor was not adopted and reaped"
+        assert not registry.owned_group_alive(pgid), "survivor was not killed"
+    finally:
+        if pgid is not None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(pgid, signal.SIGKILL)
+        # Release the helper's stdin wait so it can reap the adopted survivor
+        # before it exits; kill it only when that bounded cleanup times out.
+        if reaper.poll() is None:
+            try:
+                reaper.communicate("reap\n", timeout=15)
+            except subprocess.TimeoutExpired:
+                reaper.kill()
+                reaper.communicate()
 
 
 class LowestFreePort:

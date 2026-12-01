@@ -191,8 +191,8 @@ ct_negotiate_accept(ct_stats_negotiate_t *st,
     const unsigned char *s, size_t n)
 {
     size_t i, start, type, name, name_len, value, value_len;
-    unsigned params, seen_q, quoted, supported, om, text;
-    int q;
+    unsigned params, seen_q, quoted;
+    int q, supported, om, text;
     if (n == 0) {
         return 1;
     }

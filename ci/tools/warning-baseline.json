@@ -17,7 +17,7 @@
    "src/ngx_http_cache_turbo_match.c": 6,
    "src/ngx_http_cache_turbo_vary.c": 4,
    "src/ngx_http_cache_turbo_purge.c": 6,
-   "src/ngx_http_cache_turbo_admin.c": 13,
+   "src/ngx_http_cache_turbo_admin.c": 11,
    "src/ngx_http_cache_turbo_filters.c": 7
   },
   "clang": {
@@ -27,7 +27,7 @@
    "src/ngx_http_cache_turbo_match.c": 6,
    "src/ngx_http_cache_turbo_vary.c": 4,
    "src/ngx_http_cache_turbo_purge.c": 6,
-   "src/ngx_http_cache_turbo_admin.c": 13,
+   "src/ngx_http_cache_turbo_admin.c": 11,
    "src/ngx_http_cache_turbo_filters.c": 9
   }
  },
@@ -46,7 +46,7 @@
    "source": "src/ngx_http_cache_turbo_admin.c",
    "option": "-Wsign-conversion",
    "message": "implicit conversion changes signedness: 'long' to 'size_t' (aka 'unsigned long')",
-   "count": 9
+   "count": 7
   },
   {
    "compiler": "clang",
@@ -238,7 +238,7 @@
    "source": "src/ngx_http_cache_turbo_admin.c",
    "option": "-Wsign-conversion",
    "message": "conversion to 'size_t' {aka 'long unsigned int'} from 'long int' may change the sign of the result",
-   "count": 9
+   "count": 7
   },
   {
    "compiler": "gcc",

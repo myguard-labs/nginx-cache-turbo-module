@@ -1143,6 +1143,23 @@ def _evidence(path, result):
     ]
 
 
+def _counter_presence(path):
+    """None when absent; True for a regular file. Metadata only, no content read.
+
+    Any other existing path is rejected here, before execute() marks or
+    restores its times: a restore puts back atime and mtime but never ctime.
+    """
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return None
+    # lstat: a symlink (even a dangling one) is rejected here instead of
+    # letting execute() change the times of its target.
+    if not stat.S_ISREG(mode):
+        raise ValueError("unit-only counter path is not a regular file")
+    return True
+
+
 def _counter_snapshot(path):
     """Observe writes, including identical-byte rewrites, without clearing counts."""
     path = Path(path)
@@ -1187,7 +1204,7 @@ def execute(directory, identifier, argv):
     # would move atime on a strictatime/relatime filesystem, and an error path
     # would then restore the capture's own read instead of the original atime.
     unit_counters = {
-        entry["counters"]: Path(entry["counters"]).exists() or None
+        entry["counters"]: _counter_presence(entry["counters"])
         for profile in state["plan"]["profiles"]
         if profile["id"] == phase
         for entry in profile["compiles"]

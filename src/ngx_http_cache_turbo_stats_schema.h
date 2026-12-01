@@ -518,7 +518,7 @@ ngx_http_cache_turbo_stats_render(
     const ngx_http_cache_turbo_stats_descriptor_t *d, *ordered[CT_STATS_COUNT];
     ngx_http_cache_turbo_stats_writer_t           w;
     ngx_atomic_uint_t                            value;
-    ngx_str_t                                    state, family;
+    ngx_str_t                                    family;
     const char                                  *name;
     size_t                                       i, count;
     uintmax_t                                    seconds;
@@ -615,10 +615,10 @@ ngx_http_cache_turbo_stats_render(
                 ngx_http_cache_turbo_stats_write(&w, NULL, sizeof("half-open") - 1);
             } else {
                 value = ngx_http_cache_turbo_stats_value(snapshot, d);
+                /* Fixed ASCII literals with no byte that needs escaping, so
+                 * the bytes are written as-is; "half-open" bounds them. */
                 name = ngx_http_cache_turbo_shm_breaker_state_str((ngx_uint_t) value);
-                state.data = (u_char *) name;
-                state.len = ngx_strlen(name);
-                ngx_http_cache_turbo_stats_escape(&w, state, 1);
+                ngx_http_cache_turbo_stats_write(&w, name, ngx_strlen(name));
             }
             CT_STATS_LITERAL(&w, "\"");
         } else if (measure) {

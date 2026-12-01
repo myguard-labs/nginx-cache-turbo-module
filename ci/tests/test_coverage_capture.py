@@ -9,6 +9,7 @@ import shlex
 import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -4337,10 +4338,18 @@ def test_unit_only_designated_counter_update(unit_report_campaign, same_bytes):
 
 
 def _rewrite_counter(counter, data):
-    """Rewrite bytes with an mtime distinct from the step's even in one clock tick."""
+    """Rewrite bytes with an mtime distinct from the step's even in one clock tick.
+
+    The new mtime is whole seconds past both earlier values: a filesystem with
+    coarse timestamps rounds a request down, which would swallow a 1 ns step.
+    """
     before = counter.stat().st_mtime_ns
     counter.write_bytes(data)
-    os.utime(counter, ns=(counter.stat().st_atime_ns, max(before, counter.stat().st_mtime_ns) + 1))
+    written = counter.stat()
+    later = (max(before, written.st_mtime_ns) // 1_000_000_000 + 2) * 1_000_000_000
+    os.utime(counter, ns=(written.st_atime_ns, later))
+    assert counter.stat().st_mtime_ns != before
+    assert counter.read_bytes() == data
 
 
 @pytest.mark.parametrize(
@@ -4424,6 +4433,55 @@ def test_unit_only_counter_marker_restored(unit_report_campaign, monkeypatch, fa
     assert after.st_mtime_ns == info.st_mtime_ns
     assert after.st_atime_ns == info.st_atime_ns
     assert counter.read_bytes() == original_bytes
+    assert not (c["run"] / "step-active.json").exists()
+
+
+@pytest.mark.parametrize("kind", ["directory", "symlink", "dangling-symlink"], ids=str)
+def test_unit_only_non_regular_counter_rejected_before_marking(
+    unit_report_campaign, monkeypatch, kind
+):
+    """A non-regular counter path fails before any timestamp change."""
+    c = unit_report_campaign
+    c["unit_controls"].update(keep_counter=True, skip_binary=True)
+    c["begin"]()
+    c["produce"]("unit", checkpoint=False)
+    counter = Path(c["entry"]["counters"])
+    (c["run"] / ("records/step-" + capture._key("unit-binary") + ".json")).unlink()
+    target = counter.with_name("counter-target")
+    if kind == "symlink":
+        os.replace(counter, target)
+        counter.symlink_to(target)
+    else:
+        counter.unlink()
+        if kind == "directory":
+            counter.mkdir()
+        else:
+            counter.symlink_to(target)
+    # Let the coarse kernel clock tick past the setup: an os.utime() on the
+    # path (or its target) would then move a ctime that no restore can undo.
+    time.sleep(0.05)
+    info = os.lstat(counter)
+    target_info = target.stat() if target.exists() else None
+
+    def invoke(*args, **kwargs):
+        raise AssertionError("step ran with a non-regular counter path")
+
+    monkeypatch.setattr(capture, "_run", invoke)
+    with pytest.raises(ValueError, match="counter path is not a regular file"):
+        capture.execute(c["run"], "unit-binary", [c["entry"]["output"]])
+    after = os.lstat(counter)
+    assert after.st_ctime_ns == info.st_ctime_ns
+    assert (after.st_atime_ns, after.st_mtime_ns) == (
+        info.st_atime_ns,
+        info.st_mtime_ns,
+    )
+    if target_info is not None:
+        moved = target.stat()
+        assert (moved.st_ctime_ns, moved.st_atime_ns, moved.st_mtime_ns) == (
+            target_info.st_ctime_ns,
+            target_info.st_atime_ns,
+            target_info.st_mtime_ns,
+        )
     assert not (c["run"] / "step-active.json").exists()
 
 
