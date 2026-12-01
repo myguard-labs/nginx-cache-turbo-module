@@ -92,7 +92,9 @@ class StatsTests(unittest.TestCase):
 
     def test_cpulist(self):
         self.assertEqual(pm.expand_cpulist("2,4-6,4"), [2, 4, 5, 6])
-        for bad in ("", "a", "5-2", "1,,2", "-1"):
+        self.assertEqual(pm.expand_cpulist("4-10:2"), [4, 6, 8, 10])
+        self.assertEqual(pm.expand_cpulist("4-10:3,1"), [1, 4, 7, 10])
+        for bad in ("", "a", "5-2", "1,,2", "-1", "4-10:0", "4-10:", "4-10:x", "4-10:-2"):
             with self.assertRaises(ValueError, msg=bad):
                 pm.expand_cpulist(bad)
 
@@ -153,6 +155,25 @@ class AnalyzeTests(unittest.TestCase):
         # precedence: missing idle evidence beats a REGRESSION, like any reason
         res, code = pm.analyze(matrix(BASE, [x * 0.9 for x in BASE]), [], strict)
         self.assertEqual((res["sizes"]["tiny"]["statistical_verdict"], code), ("REGRESSION", 3))
+
+    def test_idle_evidence_is_required_per_size(self):
+        strict = dict(OPTS, allow_no_idle=False)
+        rows = matrix(BASE, BASE, size="tiny") + matrix(BASE, BASE, size="medium")
+        tiny_only = [{"sample": "tiny/base/pair0", "kind": "pre", "cpu": 2, "busy_pct": 1.0}]
+        res, code = pm.analyze(rows, tiny_only, strict)
+        self.assertEqual((res["verdict"], code), ("INCONCLUSIVE", 3))
+        self.assertEqual(res["sizes"]["tiny"]["verdict"], "PASS")
+        self.assertEqual(res["sizes"]["medium"]["verdict"], "INCONCLUSIVE")
+        self.assertIn("no idle evidence", res["sizes"]["medium"]["inconclusive_reasons"][0])
+        self.assertNotIn("idle_note", res)  # some idle evidence exists
+        both = tiny_only + [{"sample": "medium/cand/pair1", "kind": "post", "cpu": 2, "busy_pct": 1.0}]
+        res, code = pm.analyze(rows, both, strict)
+        self.assertEqual((res["verdict"], code), ("PASS", 0))
+        # the size is the whole prefix: "medium2/..." is not "medium"
+        near = tiny_only + [{"sample": "medium2/base/pair0", "kind": "pre", "cpu": 2, "busy_pct": 1.0}]
+        self.assertEqual(pm.analyze(rows, near, strict)[1], 3)
+        res, code = pm.analyze(rows, tiny_only, OPTS)  # allow_no_idle
+        self.assertEqual((res["verdict"], code), ("PASS", 0))
 
     def test_idle_at_threshold_is_clean(self):
         idle = [{"sample": "tiny/base/pair0", "kind": "pre", "cpu": 2, "busy_pct": 10.0}]
@@ -432,6 +453,16 @@ class WrapperTests(unittest.TestCase):
             idle.write_text("tiny/base/pair0\tpre\t2\t1.00\n")
             p = self.run_wrapper("--from-samples", str(ok), "--idle", str(idle))
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            # (c2) idle rows for tiny only do not cover medium
+            both = self.write_tsv(d, matrix(BASE, BASE, size="tiny") + matrix(BASE, BASE, size="medium"))
+            p = self.run_wrapper("--from-samples", str(both), "--idle", str(idle))
+            self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+            idle2 = Path(d) / "idle2.tsv"
+            idle2.write_text("tiny/base/pair0\tpre\t2\t1.00\nmedium/base/pair0\tpre\t2\t1.00\n")
+            p = self.run_wrapper("--from-samples", str(both), "--idle", str(idle2))
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            p = self.run_wrapper("--from-samples", str(both), "--idle", str(idle), "--allow-no-idle")
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             # (d) FAIL set: REGRESSION with the opt-out, INCONCLUSIVE without
             bad = self.write_tsv(d, matrix(BASE, [x * 0.9 for x in BASE]))
             self.assertEqual(self.run_wrapper("--from-samples", str(bad), "--allow-no-idle").returncode, 1)
@@ -441,6 +472,86 @@ class WrapperTests(unittest.TestCase):
             junk = Path(d) / "junk.tsv"
             junk.write_text("tiny\tbase\n")
             self.assertEqual(self.run_wrapper("--from-samples", str(junk), "--allow-no-idle").returncode, 2)
+
+    def _live_layout(self):
+        """(server, wrk) CPUs that pass check-layout here, or None."""
+        try:
+            cpus = sorted(os.sched_getaffinity(0))
+        except OSError:
+            return None
+        for server in cpus:
+            for wrk in cpus:
+                try:
+                    pm.check_layout([server], [wrk], "/sys/devices/system/cpu")
+                except (ValueError, OSError):
+                    continue
+                return server, wrk
+        return None
+
+    def test_live_run_infra_failures_exit_2(self):
+        """A failing non-analyzer command in the live path is a tool error (2),
+        never the documented REGRESSION status (1)."""
+        if not (os.access("/usr/bin/time", os.X_OK) and Path("/usr/bin/taskset").exists()):
+            self.skipTest("needs /usr/bin/time and taskset like a live run")
+        layout = self._live_layout()
+        if layout is None:
+            self.skipTest("no non-sibling CPU pair in the affinity mask")
+        server, wrk = layout
+        cases = [
+            ("samples.tsv", {}, "samples.tsv"),
+            ("idle.tsv", {}, "idle.tsv"),
+            (".stat.a", {}, "snapshot"),
+            (None, {"IDLE_WINDOW": "bogus"}, "sleep"),
+        ]
+        for blocker, extra, needle in cases:
+            with self.subTest(blocker=blocker, env=extra), tempfile.TemporaryDirectory() as d:
+                out = Path(d) / "out"
+                out.mkdir()
+                if blocker:
+                    (out / blocker).mkdir()  # a directory cannot be written as a file
+                stub = Path(d) / "nginx"
+                stub.write_text("#!/bin/sh\nexit 0\n")
+                stub.chmod(0o755)
+                env = dict(os.environ, SERVER_CPU=str(server), WRK_CPUS=str(wrk), **extra)
+                env.pop("THREADS", None)
+                p = subprocess.run(
+                    ["bash", str(WRAPPER), "--base-bin", str(stub), "--cand-bin", str(stub),
+                     "--pairs", "1", "--sizes", "tiny", "--out", str(out)],
+                    capture_output=True, text=True, env=env, check=False,
+                )
+                self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+                self.assertIn("perf-matrix:", p.stderr)
+                self.assertIn(needle, p.stderr)
+
+    def bench_frac(self, cpu, **env_extra):
+        env = {k: v for k, v in os.environ.items() if k not in ("THREADS", "WRK_CPUS")}
+        env.update(BENCH_CPUFRAC_SELFTEST=str(cpu), **env_extra)
+        p = subprocess.run(
+            ["bash", str(ROOT / "ci/tools/bench.sh"), "nginx-unused"],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout.strip()
+
+    def test_bench_masked_uses_pinned_client_cpus(self):
+        # pinned: 8 threads on 2 CPUs -> denominator 200, not 800
+        self.assertEqual(self.bench_frac(190, THREADS="8", WRK_CPUS="4,6"), "95 MASKED(wrk 95%)")
+        # boundary: exactly 80% of the two usable CPUs is masked, 79% is not
+        self.assertEqual(self.bench_frac(160, THREADS="8", WRK_CPUS="4,6"), "80 MASKED(wrk 80%)")
+        self.assertEqual(self.bench_frac(158, THREADS="8", WRK_CPUS="4,6"), "79")
+        # a range list counts its members; fewer threads than CPUs keeps THREADS
+        self.assertEqual(self.bench_frac(190, THREADS="8", WRK_CPUS="4-5"), "95 MASKED(wrk 95%)")
+        self.assertEqual(self.bench_frac(190, THREADS="2", WRK_CPUS="4-11"), "95 MASKED(wrk 95%)")
+        # taskset stride syntax stays accepted: 4-10:2 is 4 CPUs
+        self.assertEqual(self.bench_frac(320, THREADS="8", WRK_CPUS="4-10:2"), "80 MASKED(wrk 80%)")
+        # unpinned: unchanged THREADS*100
+        self.assertEqual(self.bench_frac(190, THREADS="8"), "24")
+        self.assertEqual(self.bench_frac(640, THREADS="8"), "80 MASKED(wrk 80%)")
+        # a malformed pin list is a usage error (2), not a silent uncapped run
+        env = dict(os.environ, BENCH_CPUFRAC_SELFTEST="1", WRK_CPUS="4,,6")
+        p = subprocess.run(["bash", str(ROOT / "ci/tools/bench.sh"), "x"],
+                           capture_output=True, text=True, env=env, check=False)
+        self.assertEqual(p.returncode, 2, p.stderr)
 
     def test_from_samples_malformed(self):
         with tempfile.TemporaryDirectory() as d:

@@ -21,7 +21,8 @@
 # --from-samples skips the benchmark and runs only the median/MAD/verdict
 # computation over recorded samples.tsv (columns: size side pair rps p50 p99
 # wrk_cpu_pct hits misses stale); same exit codes as a live run. Without idle
-# evidence (no --idle, or an empty file) the verdict is INCONCLUSIVE (3), also
+# evidence for a size (no --idle, an empty file, or no row for that size) the
+# verdict is INCONCLUSIVE (3), also
 # over a REGRESSION, as with any other INCONCLUSIVE reason; --allow-no-idle
 # explicitly accepts the missing evidence (the JSON keeps its idle_note).
 #
@@ -174,22 +175,23 @@ fi
 command -v taskset >/dev/null 2>&1 || die "taskset not found"
 python3 -I -B "$STATS" check-layout --server "$SERVER_CPU" --wrk "$WRK_CPUS" ||
     die "bad CPU layout (SERVER_CPU=$SERVER_CPU WRK_CPUS=$WRK_CPUS)"
-[ -n "$OUT" ] || OUT="$(mktemp -d)"
+[ -n "$OUT" ] || OUT="$(mktemp -d)" || die "cannot create a temporary output directory"
 mkdir -p "$OUT/logs" || die "cannot create output directory $OUT"
-: >"$OUT/samples.tsv"
-: >"$OUT/idle.tsv"
+: >"$OUT/samples.tsv" || die "cannot write $OUT/samples.tsv"
+: >"$OUT/idle.tsv" || die "cannot write $OUT/idle.tsv"
 
 CHECK_CPUS="$(python3 -I -B "$STATS" cpus "$SERVER_CPU,$WRK_CPUS")" || die "bad CPU lists"
 
-snap() { cat /proc/stat >"$1"; }
+snap() { cat /proc/stat >"$1" || die "cannot snapshot /proc/stat to $1"; }
 
 # idle_window LABEL KIND: sleep IDLE_WINDOW seconds and record per-CPU busy %.
 idle_window() {
     snap "$OUT/.stat.a"
-    sleep "$IDLE_WINDOW"
+    sleep "$IDLE_WINDOW" || die "idle window sleep failed (IDLE_WINDOW=$IDLE_WINDOW)"
     snap "$OUT/.stat.b"
     python3 -I -B "$STATS" busy --before "$OUT/.stat.a" --after "$OUT/.stat.b" \
-        --cpus "$CHECK_CPUS" --sample "$1" --kind "$2" >>"$OUT/idle.tsv"
+        --cpus "$CHECK_CPUS" --sample "$1" --kind "$2" >>"$OUT/idle.tsv" ||
+        die "idle measurement failed for $1 ($2)"
 }
 
 run_sample() {
@@ -204,7 +206,7 @@ run_sample() {
     label="$size/$side/pair$pair"
     tsv="$OUT/logs/$size-$side-$pair.tsv"
     log="$OUT/logs/$size-$side-$pair.log"
-    : >"$tsv"
+    : >"$tsv" || die "cannot write $tsv"
     idle_window "$label" pre
     snap "$OUT/.stat.c"
     SIZES="$size" MODES=C PASSES=1 WORKERS=1 THREADS="$THREADS" \
@@ -213,24 +215,26 @@ run_sample() {
         bash "$HERE/bench.sh" "$bin" "$DURATION" "$CONC" </dev/null >"$log" 2>&1 ||
         die "bench.sh failed for $label (see $log)"
     snap "$OUT/.stat.d"
-    sleep "$SETTLE"
+    sleep "$SETTLE" || die "settle sleep failed (SETTLE=$SETTLE)"
     # Whole-sample window: only the SMT siblings of the pinned CPUs, which
     # must stay idle while the pinned CPUs run. (The pinned CPUs themselves
     # are busy by design; they are checked in the pre/post windows.)
     local sib
-    sib="$(python3 -I -B "$STATS" cpus "$SERVER_CPU,$WRK_CPUS" --siblings-only)"
+    sib="$(python3 -I -B "$STATS" cpus "$SERVER_CPU,$WRK_CPUS" --siblings-only)" ||
+        die "cannot determine the SMT siblings of $SERVER_CPU,$WRK_CPUS"
     if [ -n "$sib" ]; then
         python3 -I -B "$STATS" busy --before "$OUT/.stat.c" --after "$OUT/.stat.d" \
-            --cpus "$sib" --sample "$label" --kind during-sibling >>"$OUT/idle.tsv"
+            --cpus "$sib" --sample "$label" --kind during-sibling >>"$OUT/idle.tsv" ||
+            die "sibling idle measurement failed for $label"
     fi
     idle_window "$label" post
     local rows
-    rows="$(wc -l <"$tsv")"
+    rows="$(wc -l <"$tsv")" || die "cannot read $tsv"
     [ "$rows" -eq 1 ] || die "$label: expected 1 counter row, got $rows (see $log)"
     awk -F'\t' '$4 + 0 > 0 && $7 + 0 > 0 { ok = 1 } END { exit !ok }' "$tsv" ||
         die "$label: bench.sh reported no req/s or no wrk CPU (see $log)"
     awk -F'\t' -v side="$side" -v pair="$pair" '{print $1 "\t" side "\t" pair "\t" $4 "\t" $5 "\t" $6 "\t" $7 "\t" $8 "\t" $9 "\t" $10}' \
-        "$tsv" >>"$OUT/samples.tsv"
+        "$tsv" >>"$OUT/samples.tsv" || die "cannot append to $OUT/samples.tsv"
 }
 
 while IFS=$'\t' read -r size side pair; do

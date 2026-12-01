@@ -28,7 +28,7 @@ EXIT_PASS, EXIT_REGRESSION, EXIT_USAGE, EXIT_INCONCLUSIVE = 0, 1, 2, 3
 
 
 def expand_cpulist(text):
-    """'2,4-6' -> [2, 4, 5, 6]. Raises ValueError on a malformed list."""
+    """'2,4-6' -> [2, 4, 5, 6]; '4-10:2' -> [4, 6, 8, 10]. Raises ValueError on a malformed list."""
     out = []
     for part in text.split(","):
         part = part.strip()
@@ -36,10 +36,14 @@ def expand_cpulist(text):
             raise ValueError("empty CPU list element")
         if "-" in part:
             lo, hi = part.split("-", 1)
+            stride = 1
+            if ":" in hi:  # taskset stride form "4-10:2"
+                hi, step = hi.split(":", 1)
+                stride = int(step)
             lo_i, hi_i = int(lo), int(hi)
-            if lo_i > hi_i or lo_i < 0:
+            if lo_i > hi_i or lo_i < 0 or stride < 1:
                 raise ValueError(f"bad CPU range {part}")
-            out.extend(range(lo_i, hi_i + 1))
+            out.extend(range(lo_i, hi_i + 1, stride))
         else:
             n = int(part)
             if n < 0:
@@ -264,8 +268,10 @@ def _size_entry(size, samples, idle, opts):
     if min(nb, nc) < opts["min_pairs"]:
         reasons.append(f"fewer than {opts['min_pairs']} pairs (base={nb} cand={nc})")
     reasons.extend(_idle_reasons(size, idle, opts))
-    if not idle and not opts.get("allow_no_idle"):
-        reasons.append("no idle evidence recorded (pass --allow-no-idle to accept that)")
+    # Idle evidence is required per size: a tiny-only idle file says nothing
+    # about the medium samples.
+    if not opts.get("allow_no_idle") and not any(r["sample"].split("/")[0] == size for r in idle):
+        reasons.append(f"no idle evidence recorded for size {size} (pass --allow-no-idle to accept that)")
     entry = {"pairs": min(nb, nc), "passes": passes}
     stat = "INCONCLUSIVE"
     if nb and nc:

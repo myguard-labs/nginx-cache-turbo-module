@@ -89,6 +89,30 @@ WARMUP="${WARMUP:-$DURATION}"
 BENCH_TSV="${BENCH_TSV:-}"
 WRK_PIN=()
 [ -n "$WRK_CPUS" ] && WRK_PIN=(taskset -c "$WRK_CPUS")
+# Client capacity for the MASKED check: wrk threads, but never more cores than
+# the pinned WRK_CPUS list offers (the CPU-list parser lives in
+# perf_matrix_stats.py; unpinned keeps THREADS).
+CAP_THREADS="$THREADS"
+if [ -n "$WRK_CPUS" ]; then
+    command -v python3 >/dev/null 2>&1 || { echo "FATAL: python3 not found (needed to count WRK_CPUS)." >&2; exit 2; }
+    WRK_N="$(python3 -I -B "$(dirname "${BASH_SOURCE[0]}")/perf_matrix_stats.py" cpus "$WRK_CPUS" --count)" ||
+        { echo "FATAL: bad WRK_CPUS: $WRK_CPUS" >&2; exit 2; }
+    [ "$WRK_N" -lt "$CAP_THREADS" ] && CAP_THREADS="$WRK_N"
+fi
+# cpu_frac_of CPU_PCT: wrk CPU as a percent of the usable client cores.
+cpu_frac_of() {
+    awk -v c="$1" -v n="$CAP_THREADS" 'BEGIN{ t=n*100; if (t<=0) t=100; printf "%.0f", 100*c/t }'
+}
+# mask_tag_of FRAC: the row suffix when wrk itself is plausibly the bottleneck.
+mask_tag_of() {
+    if [ "$1" -ge 80 ] 2>/dev/null; then printf ' MASKED(wrk %s%%)' "$1"; fi
+}
+# Test hook: print "<frac><mask tag>" for BENCH_CPUFRAC_SELFTEST and exit.
+if [ -n "${BENCH_CPUFRAC_SELFTEST:-}" ]; then
+    selftest_frac="$(cpu_frac_of "$BENCH_CPUFRAC_SELFTEST")"
+    echo "${selftest_frac}$(mask_tag_of "$selftest_frac")"
+    exit 0
+fi
 NGINX_PIN=()
 [ -n "$NGINX_CPUS" ] && NGINX_PIN=(taskset -c "$NGINX_CPUS")
 [ "$PASSES" -ge 1 ] || { echo "FATAL: PASSES must be >= 1" >&2; exit 2; }
@@ -457,13 +481,13 @@ for size in $SIZES; do
         cpu_med=$(median_of "$cpu_list")
 
         # wrk CPU is reported as a percent of ONE core (e.g. 312% on 4
-        # threads). Compare against THREADS*100 to get fraction-of-available
-        # client cores; >=80% means wrk itself is plausibly the bottleneck,
+        # threads). Compare against min(THREADS, pinned WRK_CPUS)*100 to get
+        # fraction-of-available client cores; >=80% means wrk itself is plausibly the bottleneck,
         # so mark the row MASKED rather than let a reader credit/blame the
         # server for a client-side ceiling.
         masked=""
-        cpu_frac=$(awk "BEGIN{ t=$THREADS*100; if (t<=0) t=100; printf \"%.0f\", 100*$cpu_med/t }")
-        [ "$cpu_frac" -ge 80 ] 2>/dev/null && masked=" MASKED(wrk ${cpu_frac}%)"
+        cpu_frac=$(cpu_frac_of "$cpu_med")
+        masked=$(mask_tag_of "$cpu_frac")
 
         rps_disp="$rps_med [${rps_min}-${rps_max}]"
         printf '%-10s %-18s %20s %10s %10s %9s %9s%%%s\n' \
