@@ -306,7 +306,9 @@ ct_negotiate_accept(ct_stats_negotiate_t *st,
                             return 0;
                         }
                     }
-                    if (s[i] < 0x20 || s[i] == 0x7f) {
+                    /* RFC 9110 5.6.4: qdtext and quoted-pair allow HTAB,
+                     * never another control byte or DEL. */
+                    if ((s[i] < 0x20 && s[i] != '\t') || s[i] == 0x7f) {
                         return 0;
                     }
                     i++;

@@ -245,6 +245,8 @@ media(void)
         {OM ";version=\"1.0.\\0\"", CT_STATS_OPENMETRICS},
         {OM ";q=1;x=\"a\\,b\\\"c\"", CT_STATS_OPENMETRICS},
         {OM ";q=1;x=\"\x80\"", CT_STATS_OPENMETRICS},
+        {OM ";q=1;x=\"a\tb\"", CT_STATS_OPENMETRICS},
+        {OM ";q=1;x=\"a\\\tb\"", CT_STATS_OPENMETRICS},
         {" \t" OM " \t; \tQ \t= \t0.7 \t,\t" TEXT ";q=0.1\t",
          CT_STATS_OPENMETRICS}
     };
@@ -255,8 +257,9 @@ media(void)
         OM ";", OM ";x", OM ";=x", OM ",, junk", ",x",
         OM ";q=1;x=", OM ";q=1;x=\"", OM ";q=1;x=\"x\\",
         OM ";q=1;x=\"a\r\"", OM ";q=1;x=\"a\n\"",
-        OM ";q=1;x=\"a\t\"", OM ";q=1;x=\"a\177\"",
-        OM ";q=1;x=\"a\\\r\"", OM ";q=1;x=\"a\"b",
+        OM ";q=1;x=\"a\v\"", OM ";q=1;x=\"a\177\"",
+        OM ";q=1;x=\"a\\\r\"", OM ";q=1;x=\"a\\\n\"",
+        OM ";q=1;x=\"a\\\177\"", OM ";q=1;x=\"a\\\x01\"", OM ";q=1;x=\"a\"b",
         OM "\r", OM "\n", OM "\177", "application/", "/plain",
         "application", "application /openmetrics-text", OM " junk"
     };

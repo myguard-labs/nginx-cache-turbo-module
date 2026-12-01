@@ -1996,6 +1996,17 @@ def _unit_counter_witness(step_result, entry):
         raise ValueError("unit-only counter lacks designated selected test update")
 
 
+def _recheck_unit_witnesses(witnesses):
+    """Hold the last-writer evidence across the copy that the seal describes.
+
+    A counter replaced by identical bytes after finish() first checked it
+    passes every digest check during materialization; only its witness
+    (inode and times) shows the sealed copy may come from another writer.
+    """
+    for step_result, entry in witnesses:
+        _unit_counter_witness(step_result, entry)
+
+
 def checkpoint(directory, phase):
     directory, state = _state(directory)
     plan = state["plan"]
@@ -2224,6 +2235,7 @@ def finish(directory):
         _successful(result, diagnostics=True)
         artifacts.extend(_evidence(version_path, result))
     merged = {}
+    unit_witnesses = []
     for phase, expected_profile in zip(PROFILES, plan["profiles"], strict=True):
         _configured(directory, plan, phase)
         for entry in expected_profile["compiles"]:
@@ -2234,10 +2246,9 @@ def finish(directory):
                 # Bytes alone are rechecked at materialization; the checkpoint's
                 # last-writer evidence must still hold when the bundle is sealed.
                 step = entry["unit_identity"]["test_step"]
-                _unit_counter_witness(
-                    _json(directory / "records" / ("step-" + _key(step) + ".json")),
-                    entry,
-                )
+                result = _json(directory / "records" / ("step-" + _key(step) + ".json"))
+                _unit_counter_witness(result, entry)
+                unit_witnesses.append((result, entry))
         profile = _json(directory / "records" / (phase + ".json"))
         artifacts.extend(profile["artifacts"])
         for path, lines in profile["records"].items():
@@ -2312,10 +2323,12 @@ def finish(directory):
         # capture would publish, verified in place and never replaced, so the
         # retry needs no room for a second copy.
         files = _materialize(bundle, receipt, artifacts, published=True)
+        _recheck_unit_witnesses(unit_witnesses)
     else:
         # Materialize into a private attempt directory and publish it as the
         # bundle only after every copy is rechecked, so a failed attempt
-        # leaves nothing behind that blocks the operator's retry.
+        # leaves nothing behind that blocks the operator's retry, including
+        # a failed rename (ENOSPC): only a published bundle survives.
         attempt = 0
         while True:
             staging = directory / ("bundle.attempt-" + str(attempt))
@@ -2326,10 +2339,11 @@ def finish(directory):
                 attempt += 1
         try:
             files = _materialize(staging, receipt, artifacts)
+            _recheck_unit_witnesses(unit_witnesses)
+            staging.replace(bundle)
         except BaseException:
             shutil.rmtree(staging, ignore_errors=True)
             raise
-        staging.replace(bundle)
     files["paths.json"] = {"path": "paths.json", "roles": ["generated"]}
     identity = copy.deepcopy(plan["identity"])
     identity.update(source_root=str(bundle), files=[files[k] for k in sorted(files)])

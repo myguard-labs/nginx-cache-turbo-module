@@ -1324,12 +1324,13 @@ def test_coverage_wrapper_retained_outputs(wrapper_fixture, tmp_path, abi):
     assert "capture:finish:" in events.read_text()
 
 
-def run_retained_wrapper(fixture, tmp_path, plan):
+def run_retained_wrapper(fixture, tmp_path, plan, capture_parent=None):
     root, env, _events, _reports = fixture
     path = tmp_path / "plan.json"
     path.write_text(json.dumps(plan))
     env.update(
-        CT_COVERAGE_PLAN=str(path), CT_COVERAGE_CAPTURE=str(tmp_path / "captured")
+        CT_COVERAGE_PLAN=str(path),
+        CT_COVERAGE_CAPTURE=str((capture_parent or tmp_path) / "captured"),
     )
     done = subprocess.run(
         ["bash", "-x", "ci/tools/coverage.sh", "nginx", "1.31.3"],
@@ -2988,6 +2989,33 @@ def test_finish_resume_census_mismatch_rejected(campaign, monkeypatch, damage):
     with pytest.raises(ValueError, match="differs from this capture"):
         capture.finish(run)
     assert not (run / "producer-inventory.json").exists()
+
+
+def test_finish_failed_publish_rename_leaves_no_attempt(campaign, monkeypatch):
+    # A rename failure after a complete copy must not strand the private
+    # attempt: the operator's retry then needs room for one copy only.
+    campaign["begin"]()
+    campaign["complete"]()
+    run = campaign["run"]
+    original = Path.replace
+    failed = []
+
+    def full_rename(self, target):
+        if self.name.startswith("bundle.attempt-"):
+            failed.append(self.name)
+            raise OSError(28, "No space left on device")
+        return original(self, target)
+
+    with monkeypatch.context() as context:
+        context.setattr(Path, "replace", full_rename)
+        with pytest.raises(OSError, match="No space left"):
+            capture.finish(run)
+    assert failed == ["bundle.attempt-0"]
+    assert not [p for p in run.iterdir() if p.name.startswith("bundle.")]
+    assert not any((run / "bundle").iterdir())
+    assert not (run / "producer-inventory.json").exists()
+    result = capture.finish(run)
+    seal.verify_seal(run / "bundle", result, encode(trusted_materialized_identity(campaign)))
 
 
 @pytest.mark.parametrize(
@@ -4822,6 +4850,41 @@ def test_unit_only_counter_witness_rechecked_at_finish(unit_report_campaign, cha
     assert not any((c["run"] / "bundle").iterdir())
 
 
+@pytest.mark.parametrize("path", ["staging", "published"], ids=str)
+def test_unit_only_counter_witness_rechecked_after_copy(
+    unit_report_campaign, monkeypatch, path
+):
+    # finish() checks the witness before copying; an identical copy swapped in
+    # during materialization passes every digest check, so the witness is
+    # checked again before the bundle, inventory or seal is published.
+    c = unit_report_campaign
+    c["begin"]()
+    c["complete"]()
+    run = c["run"]
+    counter = Path(c["entry"]["counters"])
+    if path == "published":
+        _interrupt_finalization(c, monkeypatch, "inventory")
+    before = _bundle_bytes(run)
+    original = capture._materialize
+    swapped = []
+
+    def swap_then_copy(bundle, *args, **kwargs):
+        copy_path = counter.with_name(counter.name + ".copy")
+        shutil.copy2(counter, copy_path)
+        os.replace(copy_path, counter)
+        swapped.append(Path(bundle).name)
+        return original(bundle, *args, **kwargs)
+
+    monkeypatch.setattr(capture, "_materialize", swap_then_copy)
+    with pytest.raises(ValueError, match="counter.*selected test"):
+        capture.finish(run)
+    assert swapped == ["bundle" if path == "published" else "bundle.attempt-0"]
+    assert _bundle_bytes(run) == before
+    assert not (run / "producer-inventory.json").exists()
+    assert not (run / "seal.json").exists()
+    assert not [p for p in run.iterdir() if p.name.startswith("bundle.")]
+
+
 def _rewrite_counter(counter, data):
     """Rewrite bytes with an mtime distinct from the step's even in one clock tick.
 
@@ -6004,8 +6067,9 @@ def candidate_repo(tmp_path):
     source = tmp_path / "tracked.c"
     source.write_text("baseline\n")
     git("add", "tracked.c")
-    # Only fixture history, never a delivery commit.
+    # Only fixture history, never a delivery commit; no developer hook runs.
     git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "-c", "core.hooksPath=/dev/null",
         "commit", "--quiet", "--no-gpg-sign", "-m", "fixture")
     return tmp_path, source, git
 
@@ -6029,6 +6093,44 @@ def foreign_git_env(tmp_path, monkeypatch):
     return index, before
 
 
+@pytest.fixture
+def rejecting_global_hooks(tmp_path_factory, monkeypatch):
+    """A developer's global hooksPath whose hooks record a run and reject."""
+    home = tmp_path_factory.mktemp("home")
+    hooks = home / "hooks"
+    hooks.mkdir()
+    for name in ("pre-commit", "commit-msg"):
+        hook = hooks / name
+        hook.write_text('#!/bin/sh\n: > "$0.ran"\nexit 1\n')
+        hook.chmod(0o755)
+    (home / ".gitconfig").write_text(f"[core]\n\thooksPath = {hooks}\n")
+    monkeypatch.setenv("HOME", str(home))
+    for name in ("XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    return hooks
+
+
+def test_rejecting_global_hooks_control(tmp_path, rejecting_global_hooks):
+    # Positive control: without the override the global hook does reject.
+    repo = tmp_path / "control"
+    repo.mkdir()
+    capture._git(repo, "init", "--quiet")
+    (repo / "fixture.c").write_text("fixture\n")
+    capture._git(repo, "add", "fixture.c")
+    with pytest.raises(subprocess.CalledProcessError):
+        capture._git(repo, "-c", "user.name=Fixture",
+                     "-c", "user.email=fixture@example.invalid",
+                     "commit", "--quiet", "--no-gpg-sign", "-m", "fixture")
+    assert (rejecting_global_hooks / "pre-commit.ran").exists()
+
+
+@pytest.mark.parametrize("fixture", ["candidate_repo", "git_campaign"], ids=str)
+def test_fixture_commits_ignore_global_hooks(rejecting_global_hooks, request, fixture):
+    request.getfixturevalue(fixture)
+    assert not list(rejecting_global_hooks.glob("*.ran"))
+
+
 def test_disposable_git_never_uses_inherited_index(tmp_path, foreign_git_env):
     index, before = foreign_git_env
     repo = tmp_path / "fixture"
@@ -6037,6 +6139,7 @@ def test_disposable_git_never_uses_inherited_index(tmp_path, foreign_git_env):
     (repo / "fixture.c").write_text("fixture\n")
     capture._git(repo, "add", "fixture.c")
     capture._git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "-c", "core.hooksPath=/dev/null",
                  "commit", "--quiet", "--no-gpg-sign", "-m", "fixture")
     assert index.read_bytes() == before
     assert capture._git(repo, "ls-files").decode() == "fixture.c\n"
@@ -6127,6 +6230,7 @@ def git_campaign(campaign, monkeypatch):
     capture._git(root, "add", "src/module.c")
     capture._git(
         root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "-c", "core.hooksPath=/dev/null",
         "commit", "--quiet", "--no-gpg-sign", "-m", "fixture",
     )
     before = capture._candidate(root)
