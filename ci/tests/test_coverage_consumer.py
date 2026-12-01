@@ -12,12 +12,14 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 CONSUMER = Path(os.environ.get('CHANGED_COVERAGE', '/opt/myguard/tools/changed-coverage'))
 CONSUMER_SHA256 = '290223d74ab43406e56ab1a3f9a84d7d3e64b92ad559968183e8f56ca914410e'
-if not CONSUMER.is_file():
-    pytest.skip(
-        f'pinned host consumer {CONSUMER} not found '
-        '(superrepo tools/changed-coverage; set CHANGED_COVERAGE to its path)',
-        allow_module_level=True,
-    )
+# Mark instead of a module-level skip so the tests stay collected (the static
+# lane's discovery check requires nodes from every coverage test file) and
+# skip with this reason on runners without the superrepo consumer.
+pytestmark = pytest.mark.skipif(
+    not CONSUMER.is_file(),
+    reason=f'pinned host consumer {CONSUMER} not found '
+    '(superrepo tools/changed-coverage; set CHANGED_COVERAGE to its path)',
+)
 
 
 def load_runner(spec):
