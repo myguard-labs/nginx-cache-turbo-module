@@ -4272,16 +4272,21 @@ def test_unit_only_counter_marker_restored(unit_report_campaign, monkeypatch, fa
         return result
 
     monkeypatch.setattr(capture, "_run", invoke)
+    # Stat right after execute() and before any read (checkpoint() and the
+    # read_bytes() below both read the counter): on a relatime/strictatime
+    # filesystem a later read would move atime and mask the restoration.
     if failure == "skipped":
         capture.execute(c["run"], "unit-binary", [c["entry"]["output"]])
+        after = counter.stat()
         with pytest.raises(ValueError, match="counter.*selected test"):
             capture.checkpoint(c["run"], "unit")
     else:
         with pytest.raises(ValueError, match="execution exception|command failed"):
             capture.execute(c["run"], "unit-binary", [c["entry"]["output"]])
+        after = counter.stat()
+    assert after.st_mtime_ns == info.st_mtime_ns
+    assert after.st_atime_ns == info.st_atime_ns
     assert counter.read_bytes() == original_bytes
-    assert counter.stat().st_mtime_ns == info.st_mtime_ns
-    assert counter.stat().st_atime_ns == info.st_atime_ns
     assert not (c["run"] / "step-active.json").exists()
 
 

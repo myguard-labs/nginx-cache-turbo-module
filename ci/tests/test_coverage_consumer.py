@@ -10,8 +10,16 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-CONSUMER = Path('/opt/myguard/tools/changed-coverage')
+CONSUMER = Path(os.environ.get('CHANGED_COVERAGE', '/opt/myguard/tools/changed-coverage'))
 CONSUMER_SHA256 = '290223d74ab43406e56ab1a3f9a84d7d3e64b92ad559968183e8f56ca914410e'
+if not CONSUMER.is_file():
+    pytest.skip(
+        f'pinned host consumer {CONSUMER} not found '
+        '(superrepo tools/changed-coverage; set CHANGED_COVERAGE to its path)',
+        allow_module_level=True,
+    )
+
+
 def load_runner(spec):
     if spec is None:
         raise ImportError('unable to load coverage runner spec')
