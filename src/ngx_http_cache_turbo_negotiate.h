@@ -35,6 +35,8 @@ typedef struct {
     ct_negotiate_reason_t   reason;
     unsigned               explicit_format;
     unsigned               om_q, text_q, json_q;
+    /* Matching-range specificity plus one per format; zero means unseen. */
+    unsigned               om_s, text_s, json_s;
     size_t                 bytes;
     unsigned               members, fields, headers, parts;
 } ct_stats_negotiate_t;
@@ -62,6 +64,43 @@ ct_negotiate_equal(const unsigned char *s, size_t n, const char *lit,
         }
     }
     return 1;
+}
+
+/* Compares a parameter value; a quoted value is compared after removing its
+ * quoted-pair backslashes (RFC 9110 5.6.4). The scanner guarantees that a
+ * backslash inside the value is followed by its escaped byte. */
+static int
+ct_negotiate_value(const unsigned char *s, size_t n, unsigned quoted,
+    const char *lit, size_t len, int fold)
+{
+    size_t i, j;
+    if (!quoted) {
+        return ct_negotiate_equal(s, n, lit, len, fold);
+    }
+    for (i = 0, j = 0; i < n; i++, j++) {
+        if (s[i] == '\\') {
+            i++;
+        }
+        if (j == len || (fold ? ct_negotiate_lower(s[i]) : s[i])
+                        != (unsigned char) lit[j])
+        {
+            return 0;
+        }
+    }
+    return j == len;
+}
+
+/* RFC 9110 12.5.1: the most specific matching range sets the weight; equally
+ * specific matching ranges keep the highest weight. */
+static void
+ct_negotiate_score(unsigned *score, unsigned *spec, unsigned q, unsigned s)
+{
+    if (s + 1 > *spec) {
+        *spec = s + 1;
+        *score = q;
+    } else if (s + 1 == *spec && q > *score) {
+        *score = q;
+    }
 }
 
 static int
@@ -191,19 +230,28 @@ ct_negotiate_accept(ct_stats_negotiate_t *st,
     const unsigned char *s, size_t n)
 {
     size_t i, start, type, name, name_len, value, value_len;
-    unsigned params, seen_q, quoted;
+    unsigned params, seen_q, quoted, spec;
     int q, supported, om, text, json;
     if (n == 0) {
         return 1;
     }
     i = 0;
     for ( ;; ) {
+        /* RFC 9110 5.6.1.2: skip empty list elements. They are not members;
+         * the admitted byte total bounds this scan. */
+        ct_negotiate_space(s, n, &i);
+        while (i < n && s[i] == ',') {
+            i++;
+            ct_negotiate_space(s, n, &i);
+        }
+        if (i == n) {
+            return 1;
+        }
         if (st->members == CT_NEGOTIATE_MEMBERS) {
             st->reason = CT_NEGOTIATE_ACCEPT_LIMIT;
             return 0;
         }
         st->members++;
-        ct_negotiate_space(s, n, &i);
         start = i;
         while (i < n && ct_negotiate_token(s[i])) {
             i++;
@@ -224,7 +272,7 @@ ct_negotiate_accept(ct_stats_negotiate_t *st,
         json = ct_negotiate_equal(s + start, i - start,
                                   "application/json", 16, 1);
         q = 1000;
-        seen_q = params = 0;
+        seen_q = params = spec = 0;
         supported = 1;
         ct_negotiate_space(s, n, &i);
         while (i < n && s[i] == ';') {
@@ -284,35 +332,49 @@ ct_negotiate_accept(ct_stats_negotiate_t *st,
                 }
                 seen_q = 1;
             } else if (!seen_q) {
+                spec++;
                 if (ct_negotiate_equal(s + name, name_len, "version", 7, 1)) {
-                    supported &= (om && ct_negotiate_equal(s + value,
-                                                  value_len, "1.0.0", 5, 0))
-                                 || (text && ct_negotiate_equal(s + value,
-                                                  value_len, "0.0.4", 5, 0));
+                    supported &= (om && ct_negotiate_value(s + value,
+                                          value_len, quoted, "1.0.0", 5, 0))
+                                 || (text && ct_negotiate_value(s + value,
+                                          value_len, quoted, "0.0.4", 5, 0));
                 } else if (ct_negotiate_equal(s + name, name_len,
                                              "charset", 7, 1))
                 {
-                    supported &= ct_negotiate_equal(s + value, value_len,
-                                                    "utf-8", 5, 1);
+                    supported &= ct_negotiate_value(s + value, value_len,
+                                                    quoted, "utf-8", 5, 1);
+                } else if (ct_negotiate_equal(s + name, name_len,
+                                             "escaping", 8, 1))
+                {
+                    /* Prometheus name escaping. Every exposed name is a legacy
+                     * metric name, so these schemes leave the body unchanged;
+                     * "dots" also doubles underscores and is not offered. */
+                    supported &= om
+                        && (ct_negotiate_value(s + value, value_len, quoted,
+                                               "allow-utf-8", 11, 0)
+                            || ct_negotiate_value(s + value, value_len, quoted,
+                                                  "underscores", 11, 0)
+                            || ct_negotiate_value(s + value, value_len, quoted,
+                                                  "values", 6, 0));
                 } else {
                     supported = 0;
                 }
             }
             ct_negotiate_space(s, n, &i);
         }
-        if (supported && om && (unsigned) q > st->om_q) {
-            st->om_q = (unsigned) q;
+        if (supported && om) {
+            ct_negotiate_score(&st->om_q, &st->om_s, (unsigned) q, spec);
         }
-        if (supported && text && (unsigned) q > st->text_q) {
-            st->text_q = (unsigned) q;
+        if (supported && text) {
+            ct_negotiate_score(&st->text_q, &st->text_s, (unsigned) q, spec);
         }
-        if (supported && json && (unsigned) q > st->json_q) {
-            st->json_q = (unsigned) q;
+        if (supported && json) {
+            ct_negotiate_score(&st->json_q, &st->json_s, (unsigned) q, spec);
         }
         if (i == n) {
             return 1;
         }
-        if (s[i++] != ',' || i == n) {
+        if (s[i++] != ',') {
             return 0;
         }
     }

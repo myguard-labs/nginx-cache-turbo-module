@@ -11,24 +11,38 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULE = ROOT / "src/ngx_http_cache_turbo_module.c"
+GUARD = "if (n > NGX_MAX_SIZE_T_VALUE / sizeof(ngx_str_t))"
+ALLOCATION = "toks = ngx_palloc(r->pool, n * sizeof(ngx_str_t));"
+GUARD_MARKER = "/* @PRODUCTION_GUARD@ */"
+# The harness compiles the production guard and its rejection branch verbatim.
+# Test-local definitions model the 32-bit width: NGX_MAX_SIZE_T_VALUE is the
+# 32-bit maximum and ngx_str_t is the 8-byte 32-bit layout.  This checks the
+# branch at the modeled width, not the production size_t width.
 CONTROL = r"""
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
-#define TOK_SIZE_32 8u
+#define NGX_OK                0
+#define NGX_ERROR             -1
+#define NGX_MAX_SIZE_T_VALUE  UINT32_MAX
+
+typedef struct {
+    uint32_t  len;
+    uint32_t  data;
+} ngx_str_t;
+
+#define TOK_SIZE_32 ((uint32_t) sizeof(ngx_str_t))
 
 static int
 token_bytes(uint32_t n, uint32_t *bytes)
 {
 #ifndef BYPASS_GUARD
-    if (n > UINT32_MAX / TOK_SIZE_32) {
-        return -1;
-    }
+    /* @PRODUCTION_GUARD@ */
 #endif
 
     *bytes = n * TOK_SIZE_32;
-    return 0;
+    return NGX_OK;
 }
 
 int
@@ -38,23 +52,23 @@ main(int argc, char **argv)
     uint32_t  limit = UINT32_MAX / TOK_SIZE_32;
     int       rc;
 
-    if (argc != 2) {
+    if (argc != 2 || TOK_SIZE_32 != 8u) {
         return 64;
     }
 
     if (strcmp(argv[1], "positive") == 0) {
         rc = token_bytes(64, &bytes);
-        return rc == 0 && bytes == 512 ? 0 : 1;
+        return rc == NGX_OK && bytes == 512 ? 0 : 1;
     }
 
     if (strcmp(argv[1], "boundary") == 0) {
         rc = token_bytes(limit, &bytes);
-        return rc == 0 && bytes == limit * TOK_SIZE_32 ? 0 : 1;
+        return rc == NGX_OK && bytes == limit * TOK_SIZE_32 ? 0 : 1;
     }
 
     if (strcmp(argv[1], "excess") == 0) {
         rc = token_bytes(limit + 1, &bytes);
-        if (rc == -1 && bytes == UINT32_C(0xa5a5a5a5)) {
+        if (rc == NGX_ERROR && bytes == UINT32_C(0xa5a5a5a5)) {
             return 0;
         }
 
@@ -69,23 +83,44 @@ main(int argc, char **argv)
 """
 
 
+def production_guard(text: str) -> str:
+    """Return the production guard statement through its closing brace."""
+    start = text.index("ngx_http_cache_turbo_normalized_args_variable(")
+    body = text[start:]
+    head = body.index(GUARD)
+    if body.index(ALLOCATION) < head:
+        raise ValueError("guard does not precede the token-array allocation")
+    line_start = body.rindex("\n", 0, head) + 1
+    indent = body[line_start:head]
+    close = body.index("\n" + indent + "}\n", head)
+    return body[head:close + len(indent) + 2].rstrip("\n")
+
+
+def build_control(base: Path, name: str, guard: str,
+                  flags: list[str]) -> Path:
+    source = base / f"{name}.c"
+    source.write_text(CONTROL.replace(GUARD_MARKER, guard))
+    output = base / name
+    subprocess.run(
+        ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", *flags,
+         str(source), "-o", str(output)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return output
+
+
 class NormalizedArgsAllocationBoundTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.temp = tempfile.TemporaryDirectory(prefix="normalized-args-bound-")
         cls.base = Path(cls.temp.name)
-        source = cls.base / "control.c"
-        source.write_text(CONTROL)
-        cls.checked = cls.base / "checked"
-        cls.mutant = cls.base / "mutant"
-        for output, flags in ((cls.checked, []), (cls.mutant, ["-DBYPASS_GUARD"])):
-            subprocess.run(
-                ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", *flags,
-                 str(source), "-o", str(output)],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
+        cls.guard = production_guard(MODULE.read_text())
+        cls.checked = build_control(cls.base, "checked", cls.guard, [])
+        cls.mutant = build_control(
+            cls.base, "mutant", cls.guard, ["-DBYPASS_GUARD"]
+        )
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -98,12 +133,25 @@ class NormalizedArgsAllocationBoundTests(unittest.TestCase):
 
     def test_guard_precedes_token_array_allocation(self) -> None:
         text = MODULE.read_text()
-        start = text.index("ngx_http_cache_turbo_normalized_args_variable(")
-        body = text[start:]
-        guard = "if (n > NGX_MAX_SIZE_T_VALUE / sizeof(ngx_str_t))"
-        allocation = "toks = ngx_palloc(r->pool, n * sizeof(ngx_str_t));"
-        self.assertIn(guard, body)
-        self.assertLess(body.index(guard), body.index(allocation))
+        body = text[text.index("ngx_http_cache_turbo_normalized_args_variable("):]
+        self.assertIn(GUARD, body)
+        self.assertLess(body.index(GUARD), body.index(ALLOCATION))
+
+    def test_extracted_guard_is_the_rejection_branch(self) -> None:
+        self.assertTrue(self.guard.startswith(GUARD + " {"), self.guard)
+        self.assertTrue(self.guard.endswith("}"), self.guard)
+        self.assertIn("return NGX_ERROR;", self.guard)
+
+    def test_weakened_production_branch_is_observed_red(self) -> None:
+        for name, guard in (
+            ("returns-ok", self.guard.replace("return NGX_ERROR;", "return NGX_OK;")),
+            ("no-return", self.guard.replace("return NGX_ERROR;", "")),
+        ):
+            with self.subTest(name):
+                binary = build_control(self.base, name, guard, [])
+                result = self.run_control(binary, "excess")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("token allocation guard bypassed", result.stderr)
 
     def test_positive_count(self) -> None:
         result = self.run_control(self.checked, "positive")

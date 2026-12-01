@@ -4,6 +4,7 @@
 """Exercise capacity runner retention and real gcovr discovery."""
 import json
 import os
+import shlex
 import subprocess
 import tempfile
 from pathlib import Path
@@ -18,7 +19,8 @@ def assert_compiler_failure(section: str, env: dict[str, str], base: Path) -> No
     compiler.write_text('#!/bin/sh\nprintf "invoked\\n" > "$COMPILER_MARKER"\nexit 73\n')
     compiler.chmod(0o755)
     env = env.copy()
-    env.update(CC=str(compiler), COVERAGE="1", CAPACITY_TEST_OUT=str(base / "error"),
+    # The capacity runner parses CC with shlex.split; quote it as one argument.
+    env.update(CC=shlex.quote(str(compiler)), COVERAGE="1", CAPACITY_TEST_OUT=str(base / "error"),
                COMPILER_MARKER=str(marker))
     failed = subprocess.run(["bash", "-eu", "-c", section], env=env, capture_output=True, text=True,
                             check=False)

@@ -88,7 +88,8 @@ def run(output):
     mutation = os.environ.get("REGISTRY_MUTATION", "")
     changes = {
         "capacity": ("sh->vhost_capacity != ctx->vhost_capacity", "((void) sh, 0)"),
-        "drops": ("            drops++;", "            (void) drops;"),
+        "drops": ("zone mutex. */\n            drops++;", "zone mutex. */\n            (void) drops;"),
+        "reload_slab_error": ("if (slot == NULL && reused) {", "if (slot == NULL && reused > 1) {"),
         "reset": ("old_count = sh->vhost_count;", "old_count = 0;"),
         "early_publish": (
             "staged[count++] = slot;",

@@ -221,7 +221,12 @@ pairs above. A fresh entry that the serve step refuses (for example a credential
 request against an entry without RFC 9111 section 3.5 reuse authorization) goes
 to origin and counts as a vhost `miss`; the legacy zone `hits` counter keeps its
 existing classification. Drops have one sample per zone, including disabled zones. A drop
-counts one refused distinct identity per configuration load (start or reload),
+counts one refused distinct identity per configuration load (start or reload).
+An identity is refused when the registry is at capacity, or on a reload that
+reuses the mapping when the slab has no room for its slot: cached entries own
+that memory, so the reload proceeds without evicting entries and leaves the
+identity unbound. A fresh mapping that cannot hold its slots still fails
+startup. Drops count per configuration load,
 not distinct identities over the zone lifetime: an identity that stays
 unregistered adds one drop on every later reload. A reload that a later zone
 rejects still keeps the slots and drops this zone already registered. Empty

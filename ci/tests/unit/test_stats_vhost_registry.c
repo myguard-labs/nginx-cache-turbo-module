@@ -223,14 +223,32 @@ static void allocation_failures(void) {
         config_init(&old,&pool,3,1); CHECK("stage-old-init",ngx_http_cache_turbo_shm_init_zone(&old.zone,NULL)==NGX_OK);
         slot=binding(&old,0)->slot; slot->hits=71; before=live;
         config_init(&next,&pool,3,4); next.zone.shm.exists=path; attempts=0; fail_at=site;
-        CHECK("staging-failure",ngx_http_cache_turbo_shm_init_zone(&next.zone,path?NULL:&old.ctx)==NGX_ERROR);
-        CHECK("stage-no-early-publication",shared(&old)->vhost_count==1 && shared(&old)->vhost_registry_drops==0);
-        CHECK("stage-old-slot-valid",shared(&old)->vhost_slots[0]==slot && slot->hits==71);
-        CHECK("stage-no-leak",live==before);
-        CHECK("stage-no-binding-publication",binding(&next,0)->slot==NULL && binding(&next,1)->slot==NULL);
+        /* A full slab in a reused mapping drops the identity; the reload proceeds. */
+        CHECK("reload-slab-failure-succeeds",ngx_http_cache_turbo_shm_init_zone(&next.zone,path?NULL:&old.ctx)==NGX_OK);
+        CHECK("reload-slab-failure-drop",shared(&old)->vhost_count==3 && shared(&old)->vhost_registry_drops==1);
+        CHECK("reload-old-slot-valid",shared(&old)->vhost_slots[0]==slot && slot->hits==71
+              && binding(&next,0)->slot==slot);
+        CHECK("reload-failed-identity-unbound",binding(&next,site)->slot==NULL);
+        CHECK("reload-other-identities-bound",binding(&next,3-site)->slot!=NULL && binding(&next,3)->slot!=NULL);
+        CHECK("reload-only-published-slots-live",live==before+2);
         fail_at=0;
-        CHECK("stage-retry",ngx_http_cache_turbo_shm_init_zone(&next.zone,path?NULL:&old.ctx)==NGX_OK);
-        CHECK("stage-retry-publication",shared(&next)->vhost_count==3 && shared(&next)->vhost_registry_drops==1);
+        CHECK("reload-retry",ngx_http_cache_turbo_shm_init_zone(&next.zone,path?NULL:&old.ctx)==NGX_OK);
+        CHECK("reload-retry-full-drop",shared(&next)->vhost_count==3 && shared(&next)->vhost_registry_drops==2
+              && binding(&next,site)->slot==NULL);
+        config_free(&old); config_free(&next); pool_free(&pool);
+    }
+    /* A drop retried by a later reload binds once the slab has room. */
+    for(path=0;path<2;path++) {
+        ngx_slab_pool_t pool={0}; config_t old,next;
+        config_init(&old,&pool,4,1); CHECK("retry-old-init",ngx_http_cache_turbo_shm_init_zone(&old.zone,NULL)==NGX_OK);
+        config_init(&next,&pool,4,2); next.zone.shm.exists=path; attempts=0; fail_at=1;
+        CHECK("retry-slab-failure",ngx_http_cache_turbo_shm_init_zone(&next.zone,path?NULL:&old.ctx)==NGX_OK
+              && binding(&next,1)->slot==NULL && shared(&old)->vhost_count==1
+              && shared(&old)->vhost_registry_drops==1);
+        fail_at=0;
+        CHECK("retry-binds",ngx_http_cache_turbo_shm_init_zone(&next.zone,path?NULL:&old.ctx)==NGX_OK
+              && binding(&next,1)->slot!=NULL && shared(&old)->vhost_count==2
+              && shared(&old)->vhost_registry_drops==1);
         config_free(&old); config_free(&next); pool_free(&pool);
     }
 }
@@ -272,10 +290,10 @@ static void later_zone_failure(void) {
     CHECK("zone-a-init",ngx_http_cache_turbo_shm_init_zone(&a.zone,NULL)==NGX_OK);
     CHECK("zone-b-init",ngx_http_cache_turbo_shm_init_zone(&b.zone,NULL)==NGX_OK);
     CHECK("distinct-zones-independent",binding(&a,0)->slot!=binding(&b,0)->slot);
-    config_init(&na,&pa,2,3); config_init(&nb,&pb,2,2);
+    /* The later zone fails on its capacity change, before any allocation. */
+    config_init(&na,&pa,2,3); config_init(&nb,&pb,3,2);
     CHECK("earlier-zone-publish",ngx_http_cache_turbo_shm_init_zone(&na.zone,&a.ctx)==NGX_OK);
-    attempts=0; fail_at=1;
-    CHECK("later-zone-fails",ngx_http_cache_turbo_shm_init_zone(&nb.zone,&b.ctx)==NGX_ERROR); fail_at=0;
+    CHECK("later-zone-fails",ngx_http_cache_turbo_shm_init_zone(&nb.zone,&b.ctx)==NGX_ERROR);
     CHECK("earlier-reused-zone-keeps-publication",shared(&a)->vhost_count==2 && shared(&a)->vhost_registry_drops==1);
     CHECK("later-zone-unchanged",shared(&b)->vhost_count==1 && shared(&b)->vhost_registry_drops==0);
     CHECK("old-zone-binding-valid",binding(&a,0)->slot==shared(&a)->vhost_slots[0]);

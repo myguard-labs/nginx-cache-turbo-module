@@ -73,6 +73,15 @@ if [ -n "${CT_COVERAGE_PLAN:-}${CT_COVERAGE_CAPTURE:-}" ]; then
         echo "coverage: capture requires plan, fresh output directory and TESTKIT_ROOT" >&2
         exit 2
     fi
+    # nginx configure re-parses --with-cc through eval "/bin/sh -c ...", so
+    # CC="$CT_COVERAGE_CAPTURE/bin/compiler" must not need shell quoting.
+    # Reject before start creates any file (spaces and metacharacters alike).
+    case "$CT_COVERAGE_CAPTURE" in
+        *[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_@%+=:,./-]*)
+            echo "coverage: capture directory must not need shell quoting (nginx configure re-parses CC)" >&2
+            exit 2
+            ;;
+    esac
     env -u OPENROUTER_API_KEY PYTHONDONTWRITEBYTECODE=1 python3 "$CAPTURE_TOOL" start \
         "$CT_COVERAGE_PLAN" "$CT_COVERAGE_CAPTURE"
     export CT_COVERAGE_PHASE=runtime CT_NO_CCACHE=1 PYTHONDONTWRITEBYTECODE=1
@@ -186,7 +195,8 @@ for entry in builds:
         raise SystemExit("coverage: unit SHM include roots differ from fresh tree")
 if os.environ.get("UNIT_WIDTH_ONLY", "0") != "0":
     raise SystemExit("coverage: UNIT_WIDTH_ONLY cannot capture complete units")
-if not shutil.which(os.environ.get("BLOB_CC", "clang")):
+# Same default as run.sh: unset and empty BLOB_CC both mean clang.
+if not shutil.which(os.environ.get("BLOB_CC") or "clang"):
     raise SystemExit("coverage: complete units require an available BLOB compiler")
 flags = "-m32" if plan["platform"] == "unix32" else ""
 for name, value in os.environ.items():

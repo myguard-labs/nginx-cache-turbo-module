@@ -112,8 +112,9 @@ ngx_http_cache_turbo_rbtree_insert_value(ngx_rbtree_node_t *temp,
  * extension -> published append. Only init/config enters here. The zone mutex
  * protects the complete slot/count/drop publication, including old-worker
  * snapshots. All allocations precede publication; failure frees only staged
- * storage. A later zone failure may retain this zone's published reservations
- * in a reused mapping. Old slots/counters and config-pool strings are never
+ * storage. In a reused mapping an identity whose slot the slab cannot hold is
+ * a registry drop, so a full cache never blocks a reload. A later zone failure
+ * may retain this zone's published reservations in a reused mapping. Old slots/counters and config-pool strings are never
  * repurposed. No request registration, reclamation or payload accounting. */
 static ngx_flag_t
 ngx_http_cache_turbo_vhost_same(ngx_str_t *a, ngx_str_t *b)
@@ -169,7 +170,8 @@ ngx_http_cache_turbo_vhost_validate(ngx_http_cache_turbo_zone_t *ctx)
 
 /* Caller holds the zone mutex. No fallible operation follows publication. */
 static ngx_int_t
-ngx_http_cache_turbo_vhost_register_locked(ngx_http_cache_turbo_zone_t *ctx)
+ngx_http_cache_turbo_vhost_register_locked(ngx_http_cache_turbo_zone_t *ctx,
+    ngx_uint_t reused)
 {
     ngx_http_cache_turbo_vhost_slot_t *staged[1024], **slots, *slot;
     ngx_http_cache_turbo_vhost_binding_t **pending;
@@ -210,6 +212,13 @@ ngx_http_cache_turbo_vhost_register_locked(ngx_http_cache_turbo_zone_t *ctx)
         }
         slot = ngx_slab_alloc_locked(pool,
                                   sizeof(*slot) + pending[i]->identity.len);
+        if (slot == NULL && reused) {
+            /* Cached entries own the slab of a live mapping. Leave this
+             * identity unbound instead of failing the reload or evicting
+             * entries; the next configuration load retries it. */
+            drops++;
+            continue;
+        }
         if (slot == NULL) {
             while (count > old_count) {
                 ngx_slab_free_locked(pool, staged[--count]);
@@ -244,7 +253,7 @@ ngx_http_cache_turbo_vhost_register_locked(ngx_http_cache_turbo_zone_t *ctx)
 
 
 static ngx_int_t
-ngx_http_cache_turbo_vhost_bind(ngx_shm_zone_t *shm_zone)
+ngx_http_cache_turbo_vhost_bind(ngx_shm_zone_t *shm_zone, ngx_uint_t reused)
 {
     ngx_http_cache_turbo_zone_t *ctx = shm_zone->data;
     ngx_http_cache_turbo_shctx_t *sh;
@@ -263,7 +272,7 @@ ngx_http_cache_turbo_vhost_bind(ngx_shm_zone_t *shm_zone)
         return NGX_OK;  /* R1 leaves every disabled location binding NULL. */
     }
     ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(ctx));
-    rc = ngx_http_cache_turbo_vhost_register_locked(ctx);
+    rc = ngx_http_cache_turbo_vhost_register_locked(ctx, reused);
     ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(ctx));
     return rc;
 }
@@ -298,7 +307,7 @@ ngx_http_cache_turbo_shm_init_zone(ngx_shm_zone_t *shm_zone, void *data)
          * the worst way: the neighbouring protected_pct IS re-read per request
          * from clcf and does follow a reload, so an operator flipping both saw
          * one take effect and had no cue the other had not. */
-        if (ngx_http_cache_turbo_vhost_bind(shm_zone) != NGX_OK) {
+        if (ngx_http_cache_turbo_vhost_bind(shm_zone, 1) != NGX_OK) {
             return NGX_ERROR;
         }
         st->sh->admission = ctx->admission;
@@ -309,7 +318,7 @@ ngx_http_cache_turbo_shm_init_zone(ngx_shm_zone_t *shm_zone, void *data)
 
     if (shm_zone->shm.exists) {
         st->sh = st->shpool->data;
-        if (ngx_http_cache_turbo_vhost_bind(shm_zone) != NGX_OK) {
+        if (ngx_http_cache_turbo_vhost_bind(shm_zone, 1) != NGX_OK) {
             return NGX_ERROR;
         }
         st->sh->admission = ctx->admission;    /* same as above */
@@ -495,7 +504,7 @@ ngx_http_cache_turbo_shm_init_zone(ngx_shm_zone_t *shm_zone, void *data)
     st->sh->test_hash_crc32_mismatch = 0;
 #endif
 
-    if (ngx_http_cache_turbo_vhost_bind(shm_zone) != NGX_OK) {
+    if (ngx_http_cache_turbo_vhost_bind(shm_zone, 0) != NGX_OK) {
         ngx_slab_free(st->shpool, st->sh);
         st->shpool->data = NULL;
         st->sh = NULL;

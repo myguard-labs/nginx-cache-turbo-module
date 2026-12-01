@@ -2933,6 +2933,93 @@ def test_finish_resume_refuses_foreign_state(campaign, monkeypatch, damage):
     assert sorted(p.name for p in run.iterdir() if p.name.startswith("bundle.")) == []
 
 
+def test_finish_resume_verifies_published_bundle_in_place(campaign, monkeypatch):
+    # After ENOSPC past publication, freeing room for inventory and seal must
+    # be enough: resume writes no second bundle and reads no file whole.
+    campaign["begin"]()
+    campaign["complete"]()
+    run = campaign["run"]
+    _interrupt_finalization(campaign, monkeypatch, "inventory")
+    published = _bundle_bytes(run)
+    original_open, original_read = Path.open, Path.read_bytes
+
+    def full_disk(path, mode="r", *args, **kwargs):
+        if "x" in mode and Path(path).parent.name.startswith(("bundle.", "inputs")):
+            raise OSError(28, "No space left on device")
+        return original_open(path, mode, *args, **kwargs)
+
+    whole = []
+
+    def whole_read(path):
+        if path.is_relative_to(run / "bundle"):
+            whole.append(path)
+        return original_read(path)
+
+    class Verified(Exception):
+        pass
+
+    def stop(root, *args):
+        raise Verified
+
+    # Stop right after the resume check, before inventory hashing.
+    with monkeypatch.context() as context:
+        context.setattr(Path, "open", full_disk)
+        context.setattr(Path, "read_bytes", whole_read)
+        context.setattr(capture, "_snapshot", stop)
+        with pytest.raises(Verified):
+            capture.finish(run)
+    assert whole == []
+    assert not [p for p in run.iterdir() if p.name.startswith("bundle.")]
+    result = capture.finish(run)
+    seal.verify_seal(run / "bundle", result, encode(trusted_materialized_identity(campaign)))
+    assert _bundle_bytes(run) == published
+
+
+@pytest.mark.parametrize("damage", ["removed", "directory"], ids=str)
+def test_finish_resume_census_mismatch_rejected(campaign, monkeypatch, damage):
+    campaign["begin"]()
+    campaign["complete"]()
+    run = campaign["run"]
+    _interrupt_finalization(campaign, monkeypatch, "inventory")
+    if damage == "removed":
+        next((run / "bundle" / "inputs").iterdir()).unlink()
+    else:
+        (run / "bundle" / "inputs" / "extra").mkdir()
+    with pytest.raises(ValueError, match="differs from this capture"):
+        capture.finish(run)
+    assert not (run / "producer-inventory.json").exists()
+
+
+@pytest.mark.parametrize(
+    "where", ["bundle", "bundle-descendant", "records", "capture-itself", "ancestor"],
+    ids=str,
+)
+def test_start_rejects_outputs_in_reserved_capture_paths(campaign, where):
+    # Every plan path is absent at admission, so a report under the capture
+    # directory would pass freshness and later poison finish().
+    run = campaign["run"]
+    target = {
+        "bundle": run / "bundle",
+        "bundle-descendant": run / "bundle" / "inputs" / "merged.json",
+        "records": run / "records" / "merged.json",
+        "capture-itself": run,
+        "ancestor": None,
+    }[where]
+    directory = run
+    if target is None:
+        # A capture directory below a declared output file path.
+        directory, target = run / "nested", run
+    merge = campaign["plan"]["merge"]
+    old = merge["path"]
+    merge["path"] = str(target)
+    merge["arguments"] = [str(target) if a == old else a for a in merge["arguments"]]
+    plan_path = run.parent / "reserved-plan.json"
+    plan_path.write_text(json.dumps(campaign["plan"]))
+    with pytest.raises(ValueError, match="reserved directory"):
+        capture.start(plan_path, directory)
+    assert not run.exists()
+
+
 def test_finish_refuses_inventory_without_bundle(campaign):
     campaign["begin"]()
     campaign["complete"]()
@@ -4712,6 +4799,29 @@ def test_unit_only_designated_counter_update(unit_report_campaign, same_bytes):
     assert after[0] == capture._hash(c["entry"]["counters"])
 
 
+@pytest.mark.parametrize("change", ["unchanged", "identical-copy"], ids=str)
+def test_unit_only_counter_witness_rechecked_at_finish(unit_report_campaign, change):
+    # The checkpoint recorded the designated writer's inode and times; an
+    # identical copy swapped in afterwards keeps the bytes, not the witness.
+    c = unit_report_campaign
+    c["begin"]()
+    c["complete"]()
+    counter = Path(c["entry"]["counters"])
+    if change == "unchanged":
+        seal.verify_seal(
+            c["run"] / "bundle",
+            capture.finish(c["run"]),
+            encode(trusted_materialized_identity(c)),
+        )
+        return
+    copy_path = counter.with_name(counter.name + ".copy")
+    shutil.copy2(counter, copy_path)
+    os.replace(copy_path, counter)
+    with pytest.raises(ValueError, match="counter.*selected test"):
+        capture.finish(c["run"])
+    assert not any((c["run"] / "bundle").iterdir())
+
+
 def _rewrite_counter(counter, data):
     """Rewrite bytes with an mtime distinct from the step's even in one clock tick.
 
@@ -5003,6 +5113,29 @@ def inactive_elf(platform="unix64", code_size=0):
     return bytes(data)
 
 
+TEST_REF_REGISTRATION = """
+#include <ngx_config.h>
+#include <ngx_core.h>
+
+extern ngx_module_t  ngx_http_test_ref_module;
+
+ngx_module_t *ngx_modules[] = {
+    &ngx_http_test_ref_module,
+    NULL
+};
+
+char *ngx_module_names[] = {
+    "ngx_http_test_ref_module",
+    NULL
+};
+
+char *ngx_module_order[] = {
+    NULL
+};
+
+"""
+
+
 @pytest.fixture
 def inactive_campaign(configured_campaign, monkeypatch):
     """Inert simulator: no native compiler, nginx build or runtime campaign."""
@@ -5013,6 +5146,9 @@ def inactive_campaign(configured_campaign, monkeypatch):
     bodies = {
         "ngx_modules.c": '#include <ngx_config.h>\n#include <ngx_core.h>\nextern ngx_module_t ngx_core_module;\nngx_module_t *ngx_modules[] = { &ngx_core_module, NULL };\nchar *ngx_module_names[] = { "ngx_core_module", NULL };\n',
         "ngx_http_cache_turbo_module_modules.c": '#include <ngx_config.h>\n#include <ngx_core.h>\nextern ngx_module_t ngx_http_cache_turbo_module;\nngx_module_t *ngx_modules[] = { &ngx_http_cache_turbo_module, NULL };\nchar *ngx_module_names[] = { "ngx_http_cache_turbo_module", NULL };\nchar *ngx_module_order[] = { "ngx_http_cache_turbo_module", "ngx_http_copy_filter_module", NULL };\n',
+        # Verbatim nginx 1.31.3 configure output for the testkit build's
+        # reference module (ci/tools/testkit-stage.sh adds it).
+        "ngx_http_test_ref_module_modules.c": TEST_REF_REGISTRATION,
     }
     script = build / "configure"
     with script.open("a") as stream:
@@ -5692,6 +5828,59 @@ def test_inactive_dependency_digest_rejected(inactive_campaign, digest):
         c["begin"]()
 
 
+@pytest.mark.parametrize(
+    "change", ["order", "no-order", "other-module", "cache-turbo-module"], ids=str
+)
+def test_inactive_reference_registration_template(inactive_campaign, change):
+    # The testkit reference module's generated file is admitted only as its
+    # exact template: its own single module and an empty order table.
+    c = inactive_campaign
+    c["prepare"]()
+    path = Path(c["inactive_entries"][3]["source"])
+    assert path.name == "ngx_http_test_ref_module_modules.c"
+    original = path.read_text()
+    capture._registration_content(path)
+    if change == "order":
+        modified = original.replace(
+            "char *ngx_module_order[] = {\n",
+            'char *ngx_module_order[] = {\n    "ngx_http_test_ref_module",\n',
+        )
+    elif change == "no-order":
+        modified = original[: original.index("char *ngx_module_order")]
+    elif change == "other-module":
+        modified = original.replace("ngx_http_test_ref_module", "ngx_http_other_module")
+    else:
+        modified = original.replace(
+            "ngx_http_test_ref_module", "ngx_http_cache_turbo_module"
+        )
+    path.write_text(modified)
+    with pytest.raises(
+        ValueError, match="data-only template|registration module"
+    ):
+        capture._registration_content(path)
+    path.write_text(original)
+    capture._registration_content(path)
+
+
+def test_inactive_registration_outside_finite_class_rejected(inactive_campaign):
+    c = inactive_campaign
+    entry = c["inactive_entries"][3]
+    other = Path(entry["source"]).with_name("ngx_http_other_module_modules.c")
+    c["plan"]["profiles"][0]["configure"]["generated"].append(str(other))
+    entry["inactive_identity"]["dependencies"][str(other)] = entry[
+        "inactive_identity"
+    ]["dependencies"].pop(entry["source"])
+    entry["source"] = str(other)
+    entry["arguments"][entry["arguments"].index("-c") + 1] = str(other)
+    profile = c["plan"]["profiles"][0]
+    for e in c["inactive_entries"]:
+        e["inactive_identity"]["configuration"] = capture._key(
+            [c["plan"]["identity"]["config"], profile["configure"]]
+        )
+    with pytest.raises(ValueError, match="finite inactive configure-generated class"):
+        c["begin"]()
+
+
 @pytest.mark.parametrize("change", ["empty", "duplicate", "wrong-dynamic-module"])
 def test_inactive_registration_declaration_identity(inactive_campaign, change):
     c = inactive_campaign
@@ -5819,6 +6008,52 @@ def candidate_repo(tmp_path):
     git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
         "commit", "--quiet", "--no-gpg-sign", "-m", "fixture")
     return tmp_path, source, git
+
+
+@pytest.fixture
+def foreign_git_env(tmp_path, monkeypatch):
+    """Repository-selection variables a Git hook would export, aimed elsewhere."""
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    capture._git(foreign, "init", "--quiet")
+    (foreign / "foreign.c").write_text("foreign\n")
+    capture._git(foreign, "add", "foreign.c")
+    index = foreign / ".git/index"
+    before = index.read_bytes()
+    for name, value in (
+        ("GIT_DIR", foreign / ".git"), ("GIT_WORK_TREE", foreign),
+        ("GIT_INDEX_FILE", index), ("GIT_COMMON_DIR", foreign / ".git"),
+        ("GIT_OBJECT_DIRECTORY", foreign / ".git/objects"),
+    ):
+        monkeypatch.setenv(name, str(value))
+    return index, before
+
+
+def test_disposable_git_never_uses_inherited_index(tmp_path, foreign_git_env):
+    index, before = foreign_git_env
+    repo = tmp_path / "fixture"
+    repo.mkdir()
+    capture._git(repo, "init", "--quiet")
+    (repo / "fixture.c").write_text("fixture\n")
+    capture._git(repo, "add", "fixture.c")
+    capture._git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "--quiet", "--no-gpg-sign", "-m", "fixture")
+    assert index.read_bytes() == before
+    assert capture._git(repo, "ls-files").decode() == "fixture.c\n"
+
+
+def test_candidate_census_binds_source_root_under_hook_env(
+    candidate_repo, tmp_path_factory, monkeypatch
+):
+    root, source, _git = candidate_repo
+    expected = capture._candidate(root)
+    other = tmp_path_factory.mktemp("other")
+    capture._git(other, "init", "--quiet")
+    for name, value in (("GIT_DIR", other / ".git"), ("GIT_WORK_TREE", other),
+                        ("GIT_INDEX_FILE", other / ".git/index")):
+        monkeypatch.setenv(name, str(value))
+    assert capture._candidate(root) == expected
+    assert expected["files"] == {str(source): capture._hash(source)}
 
 
 def test_candidate_unstaged_deletion_binds_diff_and_index(candidate_repo):
@@ -5978,7 +6213,7 @@ def test_retained_unit_outputs_stay_out_of_source_census(tmp_path):
     assert len(retained) == 6
     repo = tmp_path / "repo"
     (repo / "ci/tests/unit").mkdir(parents=True)
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    capture._git(repo, "init", "-q")
     (repo / ".gitignore").write_bytes((module / ".gitignore").read_bytes())
     for name in retained:
         for leaf in ("manifest.json", "generated_registry.h", "test_stats_vhost_registry"):
@@ -5987,10 +6222,7 @@ def test_retained_unit_outputs_stay_out_of_source_census(tmp_path):
     (repo / "ci/tests/unit/new_driver.c").write_text("int x;\n")
     (repo / "ci/tests/unit/capture-other").mkdir()
     (repo / "ci/tests/unit/capture-other/manifest.json").write_text("{}")
-    census = subprocess.run(
-        ["git", "-C", str(repo), "ls-files", "--others", "--exclude-standard"],
-        check=True, capture_output=True, text=True,
-    ).stdout.split()
+    census = capture._git(repo, "ls-files", "--others", "--exclude-standard").decode().split()
     assert sorted(census) == [
         ".gitignore",
         "ci/tests/unit/capture-other/manifest.json",

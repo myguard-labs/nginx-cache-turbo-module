@@ -250,7 +250,20 @@ def _argv(value):
         raise ValueError("expected nonempty argv")
 
 
+# Inherited variables that make Git ignore `-C root` and select another
+# repository, index or object store (Git's `rev-parse --local-env-vars`; the
+# same set run.py removes). A Git hook exports several of them.
+GIT_REPOSITORY_ENV = (
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT", "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX",
+    "GIT_SHALLOW_FILE", "GIT_COMMON_DIR",
+)
+
+
 def _git(root, *args):
+    env = {k: v for k, v in os.environ.items() if k not in GIT_REPOSITORY_ENV}
     return subprocess.check_output(
         [
             "env",
@@ -264,6 +277,7 @@ def _git(root, *args):
             "diff.autoRefreshIndex=false",
             *args,
         ],
+        env=env,
         timeout=60,
     )
 
@@ -484,7 +498,7 @@ def _validate_inactive(plan, profile, entry):
             raise ValueError("inactive probe lacks independently inventoried source")
     elif (
         source.parent != Path(configure_entry["directory"]) / "objs"
-        or source.name not in ("ngx_modules.c", "ngx_http_cache_turbo_module_modules.c")
+        or source.name not in REGISTRATION_ORDERS
         or str(source) not in configure_entry["generated"]
     ):
         raise ValueError("source outside finite inactive configure-generated class")
@@ -505,8 +519,24 @@ def _validate_inactive(plan, profile, entry):
         raise ValueError("inactive object omitted from independently expected links")
 
 
+# The finite configure-generated registration sources: the static core list
+# and one file per dynamic module the plan's builds add (the runtime/testkit
+# cache-turbo module and the testkit reference module ngx_http_test_ref_module,
+# see ci/tools/testkit-stage.sh). Each value is the generated module list and
+# its ngx_module_order body (None: the file has no order table).
+REGISTRATION_ORDERS = {
+    "ngx_modules.c": (None, None),
+    "ngx_http_cache_turbo_module_modules.c": (
+        ["ngx_http_cache_turbo_module"],
+        '"ngx_http_cache_turbo_module","ngx_http_copy_filter_module",',
+    ),
+    # nginx writes an empty order table when the module's config sets none.
+    "ngx_http_test_ref_module_modules.c": (["ngx_http_test_ref_module"], ""),
+}
+
+
 def _registration_content(source):
-    """Recognize the two nginx configure data-only registration templates."""
+    """Recognize the finite nginx configure data-only registration templates."""
     text = re.sub(r"\s+", "", Path(source).read_text(encoding="utf-8"))
     names = re.findall(r"externngx_module_t(ngx_[a-z0-9_]+_module);", text)
     if not names or len(names) != len(set(names)):
@@ -521,10 +551,11 @@ def _registration_content(source):
     expected += (
         "char*ngx_module_names[]={" + "".join('"' + n + '",' for n in names) + "NULL};"
     )
-    if Path(source).name == "ngx_http_cache_turbo_module_modules.c":
-        if names != ["ngx_http_cache_turbo_module"]:
+    module, order = REGISTRATION_ORDERS.get(Path(source).name, (None, None))
+    if module is not None:
+        if names != module:
             raise ValueError("unexpected inactive dynamic registration module")
-        expected += 'char*ngx_module_order[]={"ngx_http_cache_turbo_module","ngx_http_copy_filter_module",NULL};'
+        expected += "char*ngx_module_order[]={" + order + "NULL};"
     if text != expected:
         raise ValueError(
             "inactive registration is not the generated data-only template"
@@ -998,6 +1029,14 @@ def start(plan_path, directory):
     directory = _path(str(directory))
     if directory.exists() or any(Path(path).exists() for path in outputs):
         raise ValueError("capture/output/counter paths must be fresh and absent")
+    # The capture directory (records, logs, bin, bundle, inventory, seal) is
+    # the tool's own: a plan output there is absent now but would later make
+    # finish() see a foreign bundle or collide with a receipt.
+    if any(
+        Path(path).is_relative_to(directory) or directory.is_relative_to(path)
+        for path in outputs
+    ):
+        raise ValueError("plan output overlaps the capture tool's reserved directory")
     if directory.is_relative_to(root):
         # The capture writes must stay outside the complete source census.
         # A trailing slash asks Git about the directory, not a matching file.
@@ -1940,6 +1979,23 @@ def _records(document, root, expected, owner_root=None):
     return records
 
 
+def _unit_counter_witness(step_result, entry):
+    """Require the designated step to be the counter's last writer."""
+    witnesses = step_result.get("unit_counters", {})
+    witness = witnesses.get(entry["counters"]) if isinstance(witnesses, dict) else None
+    if (
+        not isinstance(witness, list)
+        or len(witness) != 2
+        or witness[0] == witness[1]
+        or not isinstance(witness[1], list)
+        or len(witness[1]) != 5
+        # Full snapshot: a later identical-byte rewrite or copy changes
+        # inode/mtime/ctime and must not pass as the designated write.
+        or witness[1] != _counter_snapshot(entry["counters"])
+    ):
+        raise ValueError("unit-only counter lacks designated selected test update")
+
+
 def checkpoint(directory, phase):
     directory, state = _state(directory)
     plan = state["plan"]
@@ -2056,27 +2112,9 @@ def checkpoint(directory, phase):
                 {"path": entry[field], "sha256": _hash(entry[field]), "roles": [role]}
             )
         if entry.get("report_scope") == "unit-only":
-            witnesses = step_results[entry["unit_identity"]["test_step"]].get(
-                "unit_counters", {}
+            _unit_counter_witness(
+                step_results[entry["unit_identity"]["test_step"]], entry
             )
-            witness = (
-                witnesses.get(entry["counters"])
-                if isinstance(witnesses, dict)
-                else None
-            )
-            if (
-                not isinstance(witness, list)
-                or len(witness) != 2
-                or witness[0] == witness[1]
-                or not isinstance(witness[1], list)
-                or len(witness[1]) != 5
-                # Full snapshot: a later identical-byte rewrite changes
-                # mtime/ctime and must not pass as the designated write.
-                or witness[1] != _counter_snapshot(entry["counters"])
-            ):
-                raise ValueError(
-                    "unit-only counter lacks designated selected test update"
-                )
         gcov = plan["tools"]["gcov"]
         if _tool_hash(gcov["path"]) != gcov["sha256"]:
             raise ValueError("gcov identity changed")
@@ -2192,6 +2230,14 @@ def finish(directory):
             if "inactive_identity" in entry:
                 record = _json(directory / "records" / ("compile-" + _key([phase, entry]) + ".json"))
                 _inactive_verify(directory, plan, phase, entry, record["inactive"])
+            if entry.get("report_scope") == "unit-only":
+                # Bytes alone are rechecked at materialization; the checkpoint's
+                # last-writer evidence must still hold when the bundle is sealed.
+                step = entry["unit_identity"]["test_step"]
+                _unit_counter_witness(
+                    _json(directory / "records" / ("step-" + _key(step) + ".json")),
+                    entry,
+                )
         profile = _json(directory / "records" / (phase + ".json"))
         artifacts.extend(profile["artifacts"])
         for path, lines in profile["records"].items():
@@ -2260,30 +2306,29 @@ def finish(directory):
     published = any(bundle.iterdir())
     if seal_path.exists() or (inventory_path.exists() and not published):
         raise ValueError("inconsistent capture finalization state")
-    # Materialize into a private attempt directory and publish it as the
-    # bundle only after every copy is rechecked, so a failed attempt leaves
-    # nothing behind that blocks the operator's retry.
-    attempt = 0
-    while True:
-        staging = directory / ("bundle.attempt-" + str(attempt))
-        try:
-            staging.mkdir()
-            break
-        except FileExistsError:
-            attempt += 1
-    try:
-        files = _materialize(staging, receipt, artifacts)
-        if published:
-            # An earlier finish() published the bundle and stopped before its
-            # inventory/seal: resume only from a byte-identical bundle, never
-            # replacing it.
-            _same_tree(staging, bundle)
-    except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
     if published:
-        shutil.rmtree(staging)
+        # An earlier finish() published the bundle and stopped before its
+        # inventory/seal: resume only from a bundle that is exactly what this
+        # capture would publish, verified in place and never replaced, so the
+        # retry needs no room for a second copy.
+        files = _materialize(bundle, receipt, artifacts, published=True)
     else:
+        # Materialize into a private attempt directory and publish it as the
+        # bundle only after every copy is rechecked, so a failed attempt
+        # leaves nothing behind that blocks the operator's retry.
+        attempt = 0
+        while True:
+            staging = directory / ("bundle.attempt-" + str(attempt))
+            try:
+                staging.mkdir()
+                break
+            except FileExistsError:
+                attempt += 1
+        try:
+            files = _materialize(staging, receipt, artifacts)
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
         staging.replace(bundle)
     files["paths.json"] = {"path": "paths.json", "roles": ["generated"]}
     identity = copy.deepcopy(plan["identity"])
@@ -2332,30 +2377,53 @@ def _publish(path, data):
         os.unlink(temporary)
 
 
-def _same_tree(left, right):
-    """Raise unless both directories hold the same regular files and bytes."""
+def _stream_hash(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
-    def listing(root):
-        entries = {}
-        for parent, directories, names in os.walk(root):
-            for name in directories + names:
-                path = Path(parent) / name
-                mode = path.lstat().st_mode
-                if stat.S_ISDIR(mode):
-                    entries[str(path.relative_to(root))] = None
-                elif stat.S_ISREG(mode):
-                    entries[str(path.relative_to(root))] = path.read_bytes()
-                else:
-                    raise ValueError("published bundle holds a non-regular file")
-        return entries
 
-    if listing(left) != listing(right):
+def _same_tree(root, expected):
+    """Raise unless root holds exactly the expected regular files and digests.
+
+    The path census is compared first, then each file is hashed in bounded
+    chunks: resume never holds a second bundle on disk or in memory.
+    """
+    directories = {
+        str(parent) for name in expected for parent in Path(name).parents
+    } - {"."}
+    seen_directories, seen_files = set(), set()
+    for parent, names, files in os.walk(root):
+        for name in names + files:
+            path = Path(parent) / name
+            relative = str(path.relative_to(root))
+            mode = path.lstat().st_mode
+            if stat.S_ISDIR(mode):
+                seen_directories.add(relative)
+            elif stat.S_ISREG(mode):
+                seen_files.add(relative)
+            else:
+                raise ValueError("published bundle holds a non-regular file")
+    if seen_directories != directories or seen_files != set(expected):
         raise ValueError("published bundle differs from this capture")
+    for name, digest in expected.items():
+        if _stream_hash(Path(root) / name) != digest:
+            raise ValueError("published bundle differs from this capture")
 
 
-def _materialize(bundle, receipt, artifacts):
-    """Copy every artifact into the attempt directory and recheck its bytes."""
-    _write(bundle / "producer-results.json", receipt)
+def _materialize(bundle, receipt, artifacts, published=False):
+    """Copy every artifact into the attempt directory and recheck its bytes.
+
+    With published=True, verify an already published bundle in place instead:
+    the same census and digests, without writing or copying anything.
+    """
+    expected = {}
+    if published:
+        expected["producer-results.json"] = hashlib.sha256(_encode(receipt)).hexdigest()
+    else:
+        _write(bundle / "producer-results.json", receipt)
     files = {
         "producer-results.json": {
             "path": "producer-results.json",
@@ -2375,17 +2443,27 @@ def _materialize(bundle, receipt, artifacts):
         target = "inputs/" + _key(str(path))
         mapping[str(path)] = target
         if target not in files:
-            destination = bundle / target
-            destination.parent.mkdir(exist_ok=True)
-            with destination.open("xb") as stream:
-                stream.write(path.read_bytes())
-            if _hash(destination) != item["sha256"] or _hash(path) != item["sha256"]:
-                raise ValueError("materialization identity mismatch")
+            if published:
+                expected[target] = item["sha256"]
+            else:
+                destination = bundle / target
+                destination.parent.mkdir(exist_ok=True)
+                with destination.open("xb") as stream:
+                    stream.write(path.read_bytes())
+                if (
+                    _hash(destination) != item["sha256"]
+                    or _hash(path) != item["sha256"]
+                ):
+                    raise ValueError("materialization identity mismatch")
             files[target] = {"path": target, "roles": []}
         files[target]["roles"] = sorted(
             set(files[target]["roles"]) | set(item["roles"])
         )
-    _write(bundle / "paths.json", mapping)
+    if published:
+        expected["paths.json"] = hashlib.sha256(_encode(mapping)).hexdigest()
+        _same_tree(bundle, expected)
+    else:
+        _write(bundle / "paths.json", mapping)
     return files
 
 

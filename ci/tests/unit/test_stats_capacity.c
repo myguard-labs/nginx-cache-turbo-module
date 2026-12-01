@@ -1,9 +1,16 @@
 /* Copyright (C) 2026 Thijs Eilander
  * SPDX-License-Identifier: BSD-2-Clause */
 #include "capacity_test_source.h"
-#include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+/* Always-on check: the runner forwards UNIT_CFLAGS, and -DNDEBUG must not
+ * remove the invariants (same pattern as test_stats_vhost_cache.c). */
+#define CHECK(test) do { if (!(test)) { \
+    (void) fprintf(stderr, "FAIL %s:%d: %s\n", __func__, __LINE__, #test); \
+    exit(1); \
+} } while (0)
 
 /* Valid allocator snapshots. Acquisition publishes the current generation;
  * release replaces shared scalars so sampling before/after the hold is visible.
@@ -19,7 +26,7 @@ static unsigned locks, unlocks;
 void
 ngx_shmtx_lock(ngx_shmtx_t *mutex)
 {
-    assert(mutex->depth == 0);
+    CHECK(mutex->depth == 0);
     mutex->depth++;
     locks++;
     memory.pool.pfree = current_free;
@@ -31,7 +38,7 @@ ngx_shmtx_lock(ngx_shmtx_t *mutex)
 void
 ngx_shmtx_unlock(ngx_shmtx_t *mutex)
 {
-    assert(mutex->depth == 1);
+    CHECK(mutex->depth == 1);
     mutex->depth--;
     unlocks++;
     memory.pool.pfree = 0;
@@ -56,16 +63,16 @@ sample(ngx_http_cache_turbo_zone_t *zone, const char *name,
     shared.hits = 17;
     shared.markers = 3;
     ngx_http_cache_turbo_shm_stats(zone, &snapshot);
-    assert(locks == before + 1 && unlocks == locks);
-    assert(memory.pool.mutex.depth == 0);
-    assert(snapshot.zone_size_bytes == sizeof(memory.mapping));
-    assert(snapshot.zone_reserved_bytes == sizeof(memory.mapping) - free_pages * ngx_pagesize);
-    assert(snapshot.used_bytes <= snapshot.zone_reserved_bytes);
-    assert(snapshot.used_bytes == used);
-    assert(snapshot.entries == entries);
-    assert(snapshot.alloc_failures == current_failures);
-    assert(snapshot.zone_reserved_bytes <= snapshot.zone_size_bytes);
-    assert(snapshot.hits == 17 && snapshot.markers == 3);
+    CHECK(locks == before + 1 && unlocks == locks);
+    CHECK(memory.pool.mutex.depth == 0);
+    CHECK(snapshot.zone_size_bytes == sizeof(memory.mapping));
+    CHECK(snapshot.zone_reserved_bytes == sizeof(memory.mapping) - free_pages * ngx_pagesize);
+    CHECK(snapshot.used_bytes <= snapshot.zone_reserved_bytes);
+    CHECK(snapshot.used_bytes == used);
+    CHECK(snapshot.entries == entries);
+    CHECK(snapshot.alloc_failures == current_failures);
+    CHECK(snapshot.zone_reserved_bytes <= snapshot.zone_size_bytes);
+    CHECK(snapshot.hits == 17 && snapshot.markers == 3);
     printf("capacity: %s used=%lu reserved=%lu size=%lu; locked scalar snapshot\n",
            name, (unsigned long) snapshot.used_bytes,
            (unsigned long) snapshot.zone_reserved_bytes,

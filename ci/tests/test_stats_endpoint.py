@@ -213,13 +213,22 @@ def selection(port: int, expected: dict[str, bytes]) -> None:
         ("maximum-across-fields", [("Accept", OM), ("Accept", OM + ";q=0")], "openmetrics"),
         ("repeated-plain-wins", [("Accept", OM + ";q=0.1"), ("Accept", "text/plain;q=0.9")], "prometheus"),
         ("repeated-tie", [("Accept", "text/plain"), ("Accept", OM)], "openmetrics"),
-        ("later-malformed", [("Accept", OM), ("Accept", "text/plain,")], "json"),
+        ("later-malformed", [("Accept", OM), ("Accept", "text/plain;")], "json"),
         ("quoted-extension", [("Accept", OM + ';q=1;x="a,b\\\"c"')], "openmetrics"),
         ("ignored-pre-q", [("Accept", OM + ";x=yes;q=1")], "json"),
+        ("empty-elements", [("Accept", ", " + OM + ",,text/plain;q=0.1,")], "openmetrics"),
+        ("quoted-pair", [("Accept", OM + ';version="1\\.0.0"')], "openmetrics"),
+        ("prometheus-default-scrape", [("Accept", OM + ";version=1.0.0;escaping=allow-utf-8;q=0.5,"
+                                        + OM + ";version=0.0.1;q=0.4,text/plain;version=1.0.0;"
+                                        "escaping=allow-utf-8;q=0.3,text/plain;version=0.0.4;"
+                                        "q=0.2,*/*;q=0.1")], "openmetrics"),
+        ("escaping-dots", [("Accept", OM + ";version=1.0.0;escaping=dots")], "json"),
+        ("specific-range-q0", [("Accept", OM + ";q=1," + OM + ";version=1.0.0;q=0,"
+                                "text/plain;version=0.0.4;q=0.5")], "prometheus"),
     ]
     for value in ("application/json", "*/*", "application/*", OM + ";version=0.0.4",
                   "text/plain;version=1.0.0", OM + ";charset=latin1", OM + ";q=0,text/plain;q=0",
-                  OM + ",", OM + ';x="unterminated', OM + ';q=1;x="bad\x7f"'):
+                  OM + ",,x", OM + ';x="unterminated', OM + ';q=1;x="bad\x7f"'):
         cases.append(("D1-D2:" + repr(value), [("Accept", value)], "json"))
     for q in (".5", "00", "-1", "2", "1.001", '"1"', "0.0001", "1e0", "1;q=1"):
         cases.append(("q-invalid:" + q, [("Accept", OM + ";q=" + q)], "json"))

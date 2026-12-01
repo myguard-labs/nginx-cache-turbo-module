@@ -186,7 +186,7 @@ static void selection_cases(void)
         {"", "text/plain", CT_STATS_PROMETHEUS},
         {"", "text/plain;q=0.9,application/openmetrics-text;q=0.8", CT_STATS_PROMETHEUS},
         {"", "text/plain;q=0.8,application/openmetrics-text;q=0.8", CT_STATS_OPENMETRICS},
-        {"", "application/openmetrics-text,", CT_STATS_JSON},
+        {"", "application/openmetrics-text,", CT_STATS_OPENMETRICS},
         {"", "application/openmetrics-text;q=0", CT_STATS_JSON},
         {"", "application/json,*/*", CT_STATS_JSON},
         {"format=json", "application/openmetrics-text", CT_STATS_JSON},

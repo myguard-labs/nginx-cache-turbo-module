@@ -242,7 +242,7 @@ media(void)
         {OM ";charset=utf-8;charset=bad", CT_STATS_JSON},
         {OM ";version=1.0.0;version=1.0.0", CT_STATS_OPENMETRICS},
         {OM ";q=1;version=bad;charset=bad", CT_STATS_OPENMETRICS},
-        {OM ";version=\"1.0.\\0\"", CT_STATS_JSON},
+        {OM ";version=\"1.0.\\0\"", CT_STATS_OPENMETRICS},
         {OM ";q=1;x=\"a\\,b\\\"c\"", CT_STATS_OPENMETRICS},
         {OM ";q=1;x=\"\x80\"", CT_STATS_OPENMETRICS},
         {" \t" OM " \t; \tQ \t= \t0.7 \t,\t" TEXT ";q=0.1\t",
@@ -252,12 +252,12 @@ media(void)
         OM ";q=.5", OM ";q=00", OM ";q=-1", OM ";q=+1", OM ";q=2",
         OM ";q=1.001", OM ";q=\"1\"", OM ";q=1;q=0.5",
         OM ";q=0.1234", OM ";q=1e0", OM ";q=", OM ";q=0.a",
-        OM ",", OM ", ", OM ",," TEXT, OM ";", OM ";x", OM ";=x",
+        OM ";", OM ";x", OM ";=x", OM ",, junk", ",x",
         OM ";q=1;x=", OM ";q=1;x=\"", OM ";q=1;x=\"x\\",
         OM ";q=1;x=\"a\r\"", OM ";q=1;x=\"a\n\"",
         OM ";q=1;x=\"a\t\"", OM ";q=1;x=\"a\177\"",
         OM ";q=1;x=\"a\\\r\"", OM ";q=1;x=\"a\"b",
-        OM "\r", OM "\n", OM "\177", " ", "application/", "/plain",
+        OM "\r", OM "\n", OM "\177", "application/", "/plain",
         "application", "application /openmetrics-text", OM " junk"
     };
     ct_stats_negotiate_t s;
@@ -286,6 +286,104 @@ media(void)
     check(!ct_stats_negotiate_part(&s)
           && !ct_stats_negotiate_header(&s, NULL, 6, NULL, SIZE_MAX)
           && s.reason == CT_NEGOTIATE_ACCEPT_INVALID, "accept-error-sticky");
+}
+
+/* RFC 9110 quoted-pair decoding (5.6.4) for recognized parameters. */
+static void
+quoted_decoded(void)
+{
+    check(select_format("", OM ";version=\"1\\.0.0\"") == CT_STATS_OPENMETRICS,
+          "quoted-pair-version");
+    check(select_format("", TEXT ";version=\"0.0.\\4\";charset=\"\\u\\t\\f-8\"")
+          == CT_STATS_PROMETHEUS, "quoted-pair-text");
+    check(select_format("", OM ";version=\"1.0.0\\\\\"") == CT_STATS_JSON,
+          "quoted-pair-extra-byte");
+    check(select_format("", OM ";version=\"1.0.\"") == CT_STATS_JSON,
+          "quoted-short-value");
+    check(select_format("", OM ";version=\"\\1\\.\\0\\.\\1\"") == CT_STATS_JSON,
+          "quoted-pair-wrong-version");
+}
+
+/* Prometheus 3 offers OpenMetrics 1.0.0 with a name escaping scheme. */
+static void
+escaping(void)
+{
+    ct_stats_negotiate_t s;
+    check(select_format("", OM ";version=1.0.0;escaping=allow-utf-8")
+          == CT_STATS_OPENMETRICS, "escaping-allow-utf-8");
+    check(select_format("", OM ";version=1.0.0;escaping=underscores")
+          == CT_STATS_OPENMETRICS, "escaping-underscores");
+    check(select_format("", OM ";version=1.0.0;ESCAPING=\"values\"")
+          == CT_STATS_OPENMETRICS, "escaping-values-quoted");
+    check(select_format("", OM ";version=1.0.0;escaping=dots") == CT_STATS_JSON,
+          "escaping-dots-rejected");
+    check(select_format("", OM ";version=1.0.0;escaping=Allow-UTF-8") == CT_STATS_JSON,
+          "escaping-value-case");
+    check(select_format("", OM ";version=1.0.0;escaping=bogus") == CT_STATS_JSON,
+          "escaping-unknown");
+    check(select_format("", OM ";version=0.0.1;escaping=allow-utf-8") == CT_STATS_JSON,
+          "escaping-unsupported-version");
+    check(select_format("", TEXT ";version=0.0.4;escaping=allow-utf-8") == CT_STATS_JSON,
+          "escaping-text-rejected");
+    /* Prometheus 3 default scrape_protocols Accept header. */
+    ct_stats_negotiate_init(&s, NULL, 0);
+    header(&s, "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;"
+           "encoding=delimited;q=0.6,application/openmetrics-text;version=1.0.0;"
+           "escaping=allow-utf-8;q=0.5,application/openmetrics-text;version=0.0.1;q=0.4,"
+           "text/plain;version=1.0.0;escaping=allow-utf-8;q=0.3,"
+           "text/plain;version=0.0.4;q=0.2,*/*;q=0.1");
+    check(s.reason == CT_NEGOTIATE_OK && s.om_q == 500 && s.text_q == 200
+          && ct_stats_negotiate_final(&s) == CT_STATS_OPENMETRICS,
+          "prometheus-default-scrape");
+}
+
+/* RFC 9110 12.5.1: the most specific matching range takes precedence. */
+static void
+specificity(void)
+{
+    ct_stats_negotiate_t s;
+    check(select_format("", OM ";q=1," OM ";version=1.0.0;q=0," TEXT
+                        ";version=0.0.4;q=0.5") == CT_STATS_PROMETHEUS,
+          "specific-q0-overrides-broad");
+    check(select_format("", OM ";version=1.0.0;q=0," OM ";q=1") == CT_STATS_JSON,
+          "specific-first-q0");
+    check(select_format("", OM ";version=1.0.0;q=0.2," OM ";q=1," TEXT ";q=0.5")
+          == CT_STATS_PROMETHEUS, "specific-low-q");
+    check(select_format("", OM ";q=1," OM ";version=0.0.1;q=0") == CT_STATS_OPENMETRICS,
+          "nonmatching-specific-ignored");
+    check(select_format("", OM ";q=0.3," OM ";q=0.9") == CT_STATS_OPENMETRICS,
+          "equal-specificity-max");
+    ct_stats_negotiate_init(&s, NULL, 0);
+    header(&s, OM ";charset=utf-8;q=0.4");
+    header(&s, OM ";version=1.0.0;charset=utf-8;q=0.1");
+    header(&s, OM ";q=1");
+    header(&s, TEXT ";q=0.2");
+    check(s.om_q == 100 && ct_stats_negotiate_final(&s) == CT_STATS_PROMETHEUS,
+          "specific-across-fields");
+    check(select_format("", "application/json;q=1,application/json;charset=utf-8;q=0,"
+                        TEXT ";q=0.1") == CT_STATS_PROMETHEUS, "json-specific-q0");
+}
+
+/* RFC 9110 5.6.1.2: empty list elements are ignored, not members. */
+static void
+empty_elements(void)
+{
+    ct_stats_negotiate_t s;
+    check(select_format("", OM ";version=1.0.0,," TEXT ";q=0.1")
+          == CT_STATS_OPENMETRICS, "empty-middle-element");
+    check(select_format("", ", ," TEXT) == CT_STATS_PROMETHEUS, "empty-leading");
+    check(select_format("", TEXT ", ,\t") == CT_STATS_PROMETHEUS, "empty-trailing");
+    ct_stats_negotiate_init(&s, NULL, 0);
+    header(&s, " , ,, ");
+    check(s.reason == CT_NEGOTIATE_OK && s.members == 0
+          && ct_stats_negotiate_final(&s) == CT_STATS_JSON, "empty-only");
+    ct_stats_negotiate_init(&s, NULL, 0);
+    header(&s, OM ",,,," TEXT);
+    check(s.reason == CT_NEGOTIATE_OK && s.members == 2, "empty-not-members");
+    ct_stats_negotiate_init(&s, NULL, 0);
+    header(&s, OM ",,x");
+    check(s.reason == CT_NEGOTIATE_ACCEPT_INVALID
+          && ct_stats_negotiate_final(&s) == CT_STATS_JSON, "empty-then-malformed");
 }
 
 static void
@@ -379,11 +477,16 @@ main(int argc, char **argv)
         else if (strcmp(argv[1], "aggregate-member-limit") == 0) { aggregate_member_limit(); }
         else if (strcmp(argv[1], "aggregate-member-reset") == 0) { aggregate_member_reset(); }
         else if (strcmp(argv[1], "aggregate-byte-limit") == 0) { aggregate_byte_limit(); }
+        else if (strcmp(argv[1], "quoted-decoded") == 0) { quoted_decoded(); }
+        else if (strcmp(argv[1], "escaping") == 0) { escaping(); }
+        else if (strcmp(argv[1], "specificity") == 0) { specificity(); }
+        else if (strcmp(argv[1], "empty-elements") == 0) { empty_elements(); }
         else { return 2; }
     } else {
         check(argc == 1, "argument-count");
         query_precedence(); query_byte_limit(); aggregate_member_limit();
         aggregate_byte_limit(); aggregate_member_reset(); queries(); media(); limits();
+        quoted_decoded(); escaping(); specificity(); empty_elements();
     }
     (void) printf("stats-negotiate: %u assertions passed; size_t=%zu bits\n", checks,
            sizeof(size_t) * 8);
