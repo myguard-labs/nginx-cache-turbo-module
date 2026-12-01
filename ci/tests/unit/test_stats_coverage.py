@@ -2,6 +2,7 @@
 """Exercise schema compiler instrumentation and gcovr discovery."""
 import json
 import os
+import shlex
 import subprocess
 import tempfile
 from pathlib import Path
@@ -26,7 +27,8 @@ def main() -> None:
                            "os.execvp('cc', ['cc'] + args)\n")
         wrapper.chmod(0o755)
         env = os.environ.copy()
-        env.update(CC=str(wrapper), UNIT_CFLAGS="-DTEST_COVERAGE_SENTINEL=1",
+        # test_stats_schema.py shlex-splits CC; the checkout path may hold spaces.
+        env.update(CC=shlex.quote(str(wrapper)), UNIT_CFLAGS="-DTEST_COVERAGE_SENTINEL=1",
                    COVERAGE="1", STATS_TEST_OUT=str(output), ARGV_LOG=str(argv))
         subprocess.run(["python3", str(UNIT / "test_stats_schema.py")], env=env, check=True)
         args = json.loads(argv.read_text())

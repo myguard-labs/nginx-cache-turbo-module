@@ -215,7 +215,10 @@ The three additional counter families and their exact HELP strings are:
 <!-- markdownlint-enable MD013 -->
 
 `result` is exactly `hit` or `miss`; backend/reason pairs are the fixed JSON
-pairs above. Drops have one sample per zone, including disabled zones. A drop
+pairs above. A fresh entry that the serve step refuses (for example a credentialed
+request against an entry without RFC 9111 section 3.5 reuse authorization) goes
+to origin and counts as a vhost `miss`; the legacy zone `hits` counter keeps its
+existing classification. Drops have one sample per zone, including disabled zones. A drop
 counts one refused distinct identity per configuration load (start or reload),
 not distinct identities over the zone lifetime: an identity that stays
 unregistered adds one drop on every later reload. A reload that a later zone

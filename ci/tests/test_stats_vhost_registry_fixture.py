@@ -1,9 +1,13 @@
 """Failure-path controls for the native vhost fixtures."""
 
+import importlib.util
 import signal
 import subprocess
+import time
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from typing import ClassVar
+from unittest.mock import Mock, call
 
 import pytest
 import test_stats_vhost_config as config
@@ -83,17 +87,141 @@ def test_timeout_handles_already_exited_group(monkeypatch):
     assert server.process.communicate.call_count == 2
 
 
-@pytest.mark.parametrize("returncode", [1, -11])
-def test_abnormal_master_exit_kills_owned_group(tmp_path, monkeypatch, returncode):
+def group_probe(alive):
+    """os.killpg double: signal 0 reports whether the owned group survives."""
+    def killpg(pgid, sig):
+        if sig == 0 and not alive:
+            raise ProcessLookupError(pgid)
+    return Mock(side_effect=killpg)
+
+
+@pytest.mark.parametrize("returncode,alive", [(1, False), (-11, False), (1, True),
+                                              (0, True), (0, False)])
+def test_reaped_master_checks_owned_group(tmp_path, monkeypatch, returncode, alive):
     server = registry.Server.__new__(registry.Server)
     server.root = tmp_path
     (tmp_path / "error.log").write_text("")
     server.process = Mock(pid=4321, returncode=returncode)
     server.process.poll.return_value = returncode
     server.process.communicate.return_value = (None, None)
-    killpg = Mock()
+    killpg = group_probe(alive)
     monkeypatch.setattr(registry.os, "killpg", killpg)
-    with pytest.raises(AssertionError, match="master-clean-exit"):
+    if returncode or alive:
+        with pytest.raises(AssertionError, match="master-clean-exit" if returncode
+                           else "owned-workers-exited"):
+            server.stop()
+        assert killpg.call_args_list == [call(4321, 0), call(4321, signal.SIGKILL)]
+    else:
         server.stop()
+        assert killpg.call_args_list == [call(4321, 0)]
     server.process.send_signal.assert_not_called()
-    killpg.assert_called_once_with(4321, signal.SIGKILL)
+
+
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_foreign_reused_group_is_not_owned(tmp_path, monkeypatch, returncode):
+    # The reaped master's PGID reused by a group this user cannot signal.
+    server = registry.Server.__new__(registry.Server)
+    server.root = tmp_path
+    (tmp_path / "error.log").write_text("")
+    server.process = Mock(pid=4321, returncode=returncode)
+    server.process.poll.return_value = returncode
+    server.process.communicate.return_value = (None, None)
+    monkeypatch.setattr(registry.os, "killpg", Mock(side_effect=PermissionError(1, "EPERM")))
+    assert not registry.owned_group_alive(4321)
+    if returncode:
+        with pytest.raises(AssertionError, match="master-clean-exit"):
+            server.stop()
+    else:
+        server.stop()
+
+
+def test_zero_exit_survivor_is_found_after_master_reap(tmp_path):
+    # Real group: the leader exits 0 and is reaped; its child keeps the group.
+    server = registry.Server.__new__(registry.Server)
+    server.root = tmp_path
+    (tmp_path / "error.log").write_text("")
+    server.process = subprocess.Popen(["sh", "-c", "sleep 60 & exit 0"], start_new_session=True)
+    server.process.wait(timeout=15)
+    assert not registry.children(server.process.pid)  # /proc is gone after the reap.
+    with pytest.raises(AssertionError, match="owned-workers-exited"):
+        server.stop()
+    deadline = time.monotonic() + 15
+    while registry.owned_group_alive(server.process.pid) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not registry.owned_group_alive(server.process.pid), "survivor was not killed"
+
+
+class LowestFreePort:
+    """socket.socket double: bind(0) reuses the lowest port no open socket holds."""
+
+    held: ClassVar[set[int]] = set()  # Shared on purpose: one host port space.
+
+    def __init__(self, *args):
+        self.port = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def bind(self, address):
+        self.port = min(set(range(5000, 5010)) - self.held)
+        self.held.add(self.port)
+
+    def getsockname(self):
+        return ("127.0.0.1", self.port)
+
+    def close(self):
+        self.held.discard(self.port)
+
+
+def load_cache_fixture():
+    # By path: ci/tests/unit/test_stats_vhost_cache.py shares the module name, so
+    # a bare import returns whichever one pytest collected first.
+    spec = importlib.util.spec_from_file_location(
+        "stats_vhost_cache_fixture", Path(__file__).with_name("test_stats_vhost_cache.py"))
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load stats_vhost_cache_fixture")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_fixture_ports_are_reserved_together(tmp_path, monkeypatch):
+    cache = load_cache_fixture()
+    monkeypatch.setattr(registry.socket, "socket", LowestFreePort)
+    monkeypatch.setattr(LowestFreePort, "held", set())
+    args = SimpleNamespace(output=tmp_path)
+    server = registry.Server(args, "registry")
+    assert len({server.port, server.tls_port}) == 2
+    cached = cache.CacheServer(args, "cache")
+    assert len({cached.port, cached.tls_port, cached.origin_port}) == 3
+
+
+def test_rejected_reload_diagnostic_uses_byte_offset(tmp_path, monkeypatch):
+    server = registry.Server.__new__(registry.Server)
+    server.root = tmp_path
+    log = tmp_path / "error.log"
+    # Two bytes per character: a character slice at st_size skips the new line.
+    log.write_text("é" * 4096, encoding="utf-8")
+
+    def rejected(_sig):
+        with log.open("ab") as stream:
+            stream.write(b"[emerg] vhosts capacity change requires restart\n")
+
+    server.process = Mock(pid=4321)
+    server.process.send_signal.side_effect = rejected
+    server.snapshot = Mock(return_value={"pid": 7})
+    server.configure = Mock()
+    monkeypatch.setattr(registry, "children", lambda pid: {7})
+
+    def once(predicate, name):
+        result = predicate()
+        if not result:
+            raise AssertionError(f"{name}: transition not observed")
+        return result
+
+    monkeypatch.setattr(registry, "wait_for", once)
+    assert server.reload(["alpha"], 2, reject=True) == {"pid": 7}
+    server.process.send_signal.assert_called_once_with(signal.SIGHUP)

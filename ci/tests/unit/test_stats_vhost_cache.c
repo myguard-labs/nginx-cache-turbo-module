@@ -60,6 +60,9 @@ static ngx_http_cache_turbo_ctx_t context;
 static ngx_http_cache_turbo_zone_t zone;
 static ngx_http_cache_turbo_node_t node;
 static ngx_uint_t prologue_calls, count_miss_calls;
+static ngx_int_t serve_result = NGX_OK;
+static void ngx_http_cache_turbo_vhost_account_serve(ngx_http_cache_turbo_loc_conf_t *,
+    ngx_int_t);
 static ngx_int_t ngx_http_cache_turbo_access_l1_serve_fresh(ngx_http_request_t *,
     ngx_http_cache_turbo_loc_conf_t *, ngx_http_cache_turbo_ctx_t *,
     ngx_http_cache_turbo_zone_t *, ngx_http_cache_turbo_node_t *, time_t,
@@ -80,7 +83,7 @@ static ngx_int_t ngx_http_cache_turbo_serve(ngx_http_request_t *r, u_char *body,
     size_t len, ngx_uint_t stale, ngx_http_cache_turbo_zone_t *z, u_char *ref,
     ngx_uint_t reason)
 { (void) r; (void) body; (void) len; (void) stale; (void) z; (void) ref;
-  (void) reason; serves++; return NGX_OK; }
+  (void) reason; serves++; return serve_result; }
 static void ngx_http_cache_turbo_cold_mark_winner(ngx_http_request_t *r,
     ngx_http_cache_turbo_ctx_t *x, ngx_http_cache_turbo_zone_t *z, uint64_t owner)
 { (void) r; (void) x; (void) z; (void) owner; winners++; }
@@ -151,35 +154,44 @@ static void blocks(void)
     ngx_http_cache_turbo_vhost_binding_t bindings[2] = {0};
     ngx_http_cache_turbo_loc_conf_t conf = {0};
     ngx_http_cache_turbo_zone_t z;
-    int site, mode;
+    int site, mode, vhost_hit;
     for (site = 0; site < (int) (sizeof(sites) / sizeof(sites[0])); site++) {
-        for (mode = 0; mode < 5; mode++) {
+        /* Hit sites run once per serve result: accepted, error, declined. */
+        for (mode = 0; mode < 15; mode++) {
+            if (mode >= 5 && !hit_sites[site]) { break; }
+            serve_result = mode < 5 ? NGX_OK : mode < 10 ? NGX_ERROR : NGX_DECLINED;
+            vhost_hit = hit_sites[site] && serve_result != NGX_DECLINED;
             memset(slots, 0, sizeof(slots)); memset(&z, 0, sizeof(z));
             slots[0].hits = 11; slots[0].misses = 13;
             slots[1].hits = 17; slots[1].misses = 19;
             bindings[0].slot = &slots[0]; bindings[1].slot = &slots[1];
-            conf.vhost_binding = mode < 2 ? &bindings[mode] : &bindings[0];
-            if (mode == 2) { conf.vhost_binding = NULL; }
-            if (mode >= 3) { bindings[0].slot = NULL; } /* disabled / overflow */
+            conf.vhost_binding = mode % 5 < 2 ? &bindings[mode % 5] : &bindings[0];
+            if (mode % 5 == 2) { conf.vhost_binding = NULL; }
+            if (mode % 5 >= 3) { bindings[0].slot = NULL; } /* disabled / overflow */
             memcpy(before, slots, sizeof(slots)); wrong_slot = &slots[2];
             sites[site](&conf, &z);
             CHECK(z.hits == (unsigned long) hit_sites[site]
                   && z.misses == (unsigned long) !hit_sites[site], "legacy-zone-delta");
-            if (mode < 2) {
-                if (hit_sites[site]) { before[mode].hits++; }
-                else { before[mode].misses++; }
+            if (mode % 5 < 2) {
+                if (vhost_hit) { before[mode % 5].hits++; }
+                else { before[mode % 5].misses++; }
             }
             CHECK(memcmp(slots, before, sizeof(slots)) == 0,
                   "bound-slot-exact-hit-miss-delta-and-other-slot-unchanged");
         }
-        memset(slots, 0, sizeof(slots)); memset(&z, 0, sizeof(z));
-        bindings[0].slot = &slots[0]; conf.vhost_binding = &bindings[0];
-        slots[0].hits = slots[0].misses = ULONG_MAX;
-        z.hits = z.misses = ULONG_MAX;
-        sites[site](&conf, &z);
-        CHECK(slots[0].hits == (hit_sites[site] ? 0 : ULONG_MAX)
-              && slots[0].misses == (hit_sites[site] ? ULONG_MAX : 0), "atomic-width-wrap");
+        for (mode = 0; mode < (hit_sites[site] ? 2 : 1); mode++) {
+            serve_result = mode ? NGX_DECLINED : NGX_OK;
+            vhost_hit = hit_sites[site] && !mode;
+            memset(slots, 0, sizeof(slots)); memset(&z, 0, sizeof(z));
+            bindings[0].slot = &slots[0]; conf.vhost_binding = &bindings[0];
+            slots[0].hits = slots[0].misses = ULONG_MAX;
+            z.hits = z.misses = ULONG_MAX;
+            sites[site](&conf, &z);
+            CHECK(slots[0].hits == (vhost_hit ? 0 : ULONG_MAX)
+                  && slots[0].misses == (vhost_hit ? ULONG_MAX : 0), "atomic-width-wrap");
+        }
     }
+    serve_result = NGX_OK;
 }
 
 static void routing(void)
@@ -312,6 +324,28 @@ static void gates(void)
             }
         }
     }
+    /* A fresh hit whose serve() declines (e.g. no RFC 9111 3.5 reuse
+     * authorisation) goes to origin: legacy zone hit, vhost miss. */
+    for (mode = 0; mode < 3; mode++) {
+        memset(slots, 0, sizeof(slots)); memset(&zone, 0, sizeof(zone));
+        binding.slot = mode < 2 ? &slots[mode] : NULL;
+        conf.vhost_binding = &binding;
+        serve_result = NGX_DECLINED; serves = 0; rc = NGX_OK;
+        CHECK(ngx_http_cache_turbo_access_l1_serve_fresh(
+              &r, &conf, &context, &zone, &node, 0, 0, &rc) == NGX_DONE
+              && rc == NGX_DECLINED && serves == 1, "declined-serve-terminal");
+        CHECK(zone.hits == 1 && zone.misses == 0, "declined-serve-legacy-zone-hit");
+        if (mode < 2) {
+            CHECK(slots[mode].hits == 0 && slots[mode].misses == 1
+                  && slots[1 - mode].hits == 0 && slots[1 - mode].misses == 0,
+                  "declined-serve-vhost-miss");
+        } else {
+            CHECK(slots[0].hits == 0 && slots[0].misses == 0
+                  && slots[1].hits == 0 && slots[1].misses == 0,
+                  "declined-serve-disabled-no-update");
+        }
+    }
+    serve_result = NGX_OK;
     /* Real min-uses nonterminal gates and NX park/error: no speculative miss
      * at threshold, already passed, lock-on or parked; outage degrades once. */
     for (site = 0; site < 6; site++) {
@@ -350,6 +384,6 @@ static void gates(void)
 int main(void)
 {
     blocks(); routing(); gates();
-    (void) printf("vhost cache accounting: %u checks passed; 20 sites, 4 complete bodies\n", checks);
+    (void) printf("vhost cache accounting: %u checks passed; 20 sites, 5 complete bodies\n", checks);
     return 0;
 }

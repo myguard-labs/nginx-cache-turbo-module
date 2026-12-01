@@ -20,7 +20,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from test_stats_endpoint import OM, TYPES, frozen_bodies, raw
+from test_stats_endpoint import OM, TYPES, frozen_bodies, nginx_quote, raw
 
 
 def require(condition, name, detail=""):
@@ -38,6 +38,28 @@ def wait_for(predicate, name):
             return result
         time.sleep(0.02)
     raise AssertionError(f"{name}: transition not observed")
+
+
+def free_ports(count):
+    """Distinct loopback ports, all reserved together while they are chosen."""
+    listeners = [socket.socket() for _ in range(count)]
+    try:
+        for listener in listeners:
+            listener.bind(("127.0.0.1", 0))
+        return [listener.getsockname()[1] for listener in listeners]
+    finally:
+        for listener in listeners:
+            listener.close()
+
+
+def owned_group_alive(pgid):
+    """The master's session group outlives the reaped master if workers survive."""
+    try:
+        os.killpg(pgid, 0)
+    except (ProcessLookupError, PermissionError):
+        # EPERM: the PGID was reused by a group with no member of ours.
+        return False
+    return True
 
 
 def children(master):
@@ -59,18 +81,15 @@ def children(master):
 class Server:
     """One private prefix, master, listener and append-only observation log."""
 
+    EXTRA_PORTS = 0  # Subclass listeners chosen together with HTTP and TLS.
+
     def __init__(self, args, name):
         self.args = args
         self.root = (args.output / name).resolve()
         self.root.mkdir()
         (self.root / "logs").mkdir()
         self.config = self.root / "nginx.conf"
-        with socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            self.port = listener.getsockname()[1]
-        with socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            self.tls_port = listener.getsockname()[1]
+        self.port, self.tls_port, *self.extra_ports = free_ports(2 + self.EXTRA_PORTS)
         self.tls = False
         self.process = None
         self.observations = []
@@ -104,12 +123,14 @@ class Server:
         level = "debug" if self.args.require_pool_retirement_log else "notice"
         prefix = str(self.root).replace("\\", "\\\\").replace('"', '\\"')
         text = (
-            f"load_module {self.args.testkit_module};\n"
-            f"load_module {self.args.module};\n"
+            f"load_module {nginx_quote(self.args.testkit_module)};\n"
+            f"load_module {nginx_quote(self.args.module)};\n"
             "daemon off; master_process on; worker_processes 1;\n"
             f'pid "{prefix}/nginx.pid"; error_log stderr {level};\n'
             "events { worker_connections 64; }\n"
-            "http { access_log off; client_header_timeout 30s; "
+            # Held exports finish their header after the reload waits and seven
+            # scrapes (up to 2 x 15 s + 7 x 5 s), so the timer must outlast them.
+            "http { access_log off; client_header_timeout 120s; "
             "keepalive_timeout 0; "
             + (f'ssl_certificate "{prefix}/cert.pem"; ssl_certificate_key "{prefix}/key.pem"; '
                if self.tls else "")
@@ -185,8 +206,9 @@ class Server:
         if reject:
             wait_for(
                 lambda: (
-                    "vhosts capacity change requires restart"
-                    in log.read_text(encoding="utf-8")[offset:]
+                    # st_size is a byte offset: slice bytes, not decoded text.
+                    b"vhosts capacity change requires restart"
+                    in log.read_bytes()[offset:]
                 ),
                 "changed-capacity-rejected",
             )
@@ -222,17 +244,19 @@ class Server:
                 pass  # The process group exited while the timeout was handled.
             self.process.communicate()
             raise AssertionError("fixture-shutdown: graceful master did not exit") from None
-        if self.process.returncode != 0:
-            # An abnormal master exit can leave reparented workers; they stay
-            # in the owned session's process group, so reap the group.
+        # The master is reaped, so its /proc children are gone: reparented
+        # survivors are found by the owned session's process group instead,
+        # after any exit status, and are reaped before the check fails.
+        survivors = owned_group_alive(self.process.pid)
+        if survivors or self.process.returncode != 0:
             try:
                 os.killpg(self.process.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass  # The group already exited with its master.
         stderr = (self.root / "error.log").read_bytes()
         (self.root / "stderr.log").write_bytes(stderr)
         require(self.process.returncode == 0, "master-clean-exit", self.process.returncode)
-        require(not children(self.process.pid), "owned-workers-exited")
+        require(not survivors, "owned-workers-exited")
         log = (self.root / "error.log").read_text(encoding="utf-8") + stderr.decode(
             errors="replace"
         )
@@ -489,9 +513,6 @@ def boundary(args, capacity):
 def routing(args):
     server = Server(args, "host-sni")
     server.tls = True
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        server.tls_port = listener.getsockname()[1]
     subprocess.run(
         ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
          "-subj", "/CN=fixture.test", "-keyout", str(server.root / "key.pem"),
@@ -541,6 +562,9 @@ def main():
         help="require a --with-debug binary's master pool-free trace",
     )
     args = parser.parse_args()
+    # Hash and load the same files: nginx resolves load_module under -p.
+    for name in ("nginx_binary", "module", "testkit_module"):
+        setattr(args, name, getattr(args, name).resolve())
     args.output.mkdir(parents=True, exist_ok=False)
     identity = {
         str(path): hashlib.sha256(path.read_bytes()).hexdigest()

@@ -195,6 +195,43 @@ class SizeofPointerTests(unittest.TestCase):
                 self.configured_tree(flags)
                 self.run_check("void f(void *d,void *s) { int value=0; memcpy(d,s,sizeof(value)); }", 2)
 
+    def test_configured_build_mode_flags_are_accepted(self):
+        # The CFLAGS tails ci-build.sh's build modes write into objs/Makefile.
+        base = "-pipe -O -W -Wall -Wpointer-arith -Wno-unused-parameter -Werror -g"
+        modes = {
+            "coverage": "--coverage -g -O0 -fno-omit-frame-pointer",
+            "nginx": "-flto=auto -ffat-lto-objects",
+            "profile": "-g -O2 -fno-omit-frame-pointer -flto=auto -ffat-lto-objects",
+            "asan": "-fsanitize=address,undefined -fno-sanitize=alignment,nonnull-attribute"
+                    " -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g3 -O1",
+            "hardened": "-g -O2 -Werror=implicit-function-declaration"
+                        " -ffile-prefix-map=/build/tree=. -fstack-protector-strong"
+                        " -fstack-clash-protection -Wformat -Werror=format-security"
+                        " -fcf-protection -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3"
+                        " -fcf-protection=full",
+        }
+        for mode, flags in modes.items():
+            with self.subTest(mode=mode):
+                self.configured_tree(f"{base} -DNGX_HTTP_CACHE_TURBO_TEST_FAULTS=1 {flags}")
+                self.run_check("void f(void *d,void *s) { int value=0; memcpy(d,s,sizeof(value)); }")
+                self.run_check("void f(void *d,void *s) { char *value=0; memcpy(d,s,sizeof(value)); }", 1)
+
+    def test_configured_build_mode_flags_keep_preprocessing(self):
+        # -fstack-protector-strong defines __SSP_STRONG__; dropping it would
+        # select the scalar branch and hide the pointer copy.
+        self.configured_tree("-fstack-protector-strong")
+        self.run_check("""#ifdef __SSP_STRONG__
+            typedef char *selected_t;
+            #else
+            typedef int selected_t;
+            #endif
+            void f(void *d, void *s) { selected_t value=0; memcpy(d,s,sizeof(value)); }
+            """, 1)
+        for flags in ("-flto=bogus", "-fsanitize=", "-fplugin=x.so", "-ffile-prefix-map=/a"):
+            with self.subTest(flags=flags):
+                self.configured_tree(flags)
+                self.run_check("void f(void *d,void *s) { int value=0; memcpy(d,s,sizeof(value)); }", 2)
+
     def test_empty_include_set_with_flags_is_uncertainty(self):
         tree = self.configured_tree("-DSELECT_SCALAR=1")
         (tree / "objs/Makefile").write_text("CFLAGS = -DSELECT_SCALAR=1\nALL_INCS =\n")

@@ -17,15 +17,18 @@ from pathlib import Path
 from test_stats_endpoint import frozen_bodies, nginx_quote, raw
 from test_stats_vhost_registry import Server, children, require, wait_for
 
+# serve() declined before tagging the request, so $cache_turbo_status says MISS.
+DECLINED_STATUS = "MISS"
+
 
 class CacheServer(Server):
     """Reuse maintained master lifecycle and fatal sanitizer/LSan checks."""
 
+    EXTRA_PORTS = 1  # The origin, reserved together with HTTP and TLS.
+
     def __init__(self, args, name):
         super().__init__(args, name)
-        with socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            self.origin_port = listener.getsockname()[1]
+        (self.origin_port,) = self.extra_ports
         self.expected = {}
         self.zone = {"hit": 0, "miss": 0}
         self.witnesses = []
@@ -50,6 +53,11 @@ class CacheServer(Server):
                 "add_header X-Fixture-Pid $pid always; "
                 f"add_header X-Fixture-Route r{index} always; "
                 "add_header X-CT-Status $cache_turbo_status always; "
+                f"proxy_pass http://127.0.0.1:{self.origin_port}; }} "
+                "location /auth/ { cache_turbo_key $uri; cache_turbo_valid 600s; "
+                "cache_turbo_lock off; cache_turbo_serve_authorized on; "
+                f"add_header X-Fixture-Route r{index} always; "
+                "add_header X-CT-Status $cache_turbo_status always; "
                 f"proxy_pass http://127.0.0.1:{self.origin_port}; }} }}"
             )
         level = "debug" if self.args.require_pool_retirement_log else "notice"
@@ -65,6 +73,9 @@ class CacheServer(Server):
             + cert + f"cache_turbo_zone name=main 4m vhosts={capacity}; "
             + f"server {{ listen 127.0.0.1:{self.origin_port}; cache_turbo off; "
             "location / { add_header Cache-Control public,max-age=600; "
+            'return 200 "origin-body:$uri"; } '
+            # Shareable for anonymous requests only (no public/s-maxage).
+            "location /auth/ { add_header Cache-Control max-age=600; "
             'return 200 "origin-body:$uri"; } } '
             + " ".join(servers) + " }\n"
         )
@@ -103,25 +114,25 @@ class CacheServer(Server):
         self.actions.append(action)
         (self.root / "actions.json").write_text(json.dumps(self.actions, indent=2) + "\n")
 
-    def account(self, label, outcome, drops=0):
+    def account(self, label, outcome, drops=0, vhost_outcome=None):
         self.zone[outcome] += 1
         if label in self.expected:
-            self.expected[label][outcome] += 1
+            self.expected[label][vhost_outcome or outcome] += 1
         self.exports(drops)
 
     def request(self, path, label, outcome, *, host="s0.test", route="r0", tls=None,
-                sni=None, drops=0):
+                sni=None, drops=0, request_headers=(), status_token=None, vhost_outcome=None):
         status, body, headers = raw(self.tls_port if tls else self.port, path,
-                                    host=host, tls=tls, sni=sni)
+                                    headers=request_headers, host=host, tls=tls, sni=sni)
         require(status == 200, "cache-native-response-status", status)
-        require(headers.get("x-ct-status") == [outcome.upper()],
+        require(headers.get("x-ct-status") == [status_token or outcome.upper()],
                 "cache-native-actual-cache-classification", headers)
         require(headers.get("x-fixture-route") == [route], "cache-native-configured-route", headers)
         require(body == ("origin-body:" + path).encode(), "cache-native-origin-or-cache-body", body)
         self.record_action({"path": path, "host": host, "sni": sni, "tls": bool(tls),
                             "label": label, "outcome": outcome, "status": status,
                             "body": body.decode(), "headers": headers})
-        self.account(label, outcome, drops)
+        self.account(label, outcome, drops, vhost_outcome)
 
     def complete(self, connection, path, label, outcome, old_pid):
         connection.sendall(b"\r\n")
@@ -150,6 +161,22 @@ def attribution(args):
         server.request("/cache/shared", "beta", "hit", host="s1.test", route="r1")
         server.request("/cache/second", "beta", "miss", host="s1.test", route="r1")
         server.request("/cache/second", "alpha", "hit")
+    finally:
+        server.stop()
+
+
+def declined_serve(args):
+    """A fresh entry serve() refuses goes to origin: legacy zone hit, vhost miss."""
+    server = CacheServer(args, "declined-serve")
+    try:
+        server.configure(["alpha", "beta"], 4)
+        server.start()
+        server.request("/auth/entry", "alpha", "miss")
+        # No RFC 9111 3.5 reuse authorisation on the entry: serve() declines.
+        server.request("/auth/entry", "alpha", "hit",
+                       request_headers=(("Authorization", "Basic eDp5"),),
+                       status_token=DECLINED_STATUS, vhost_outcome="miss")
+        server.request("/auth/entry", "alpha", "hit")
     finally:
         server.stop()
 
@@ -266,12 +293,13 @@ def main():
                      "size": path.stat().st_size, "mtime_ns": path.stat().st_mtime_ns}
          for path in inputs}, indent=2) + "\n")
     attribution(args)
+    declined_serve(args)
     lifecycle(args)
     routing(args)
     for capacity in (0, 1):
         null_slots(args, capacity)
-    (args.output / "result.json").write_text(json.dumps({"status": "PASS", "cases": 5}) + "\n")
-    print("native cache attribution: exact deltas, reload, Host/SNI, null slots PASS")
+    (args.output / "result.json").write_text(json.dumps({"status": "PASS", "cases": 6}) + "\n")
+    print("native cache attribution: exact deltas, declined serve, reload, Host/SNI, null slots PASS")
 
 
 if __name__ == "__main__":

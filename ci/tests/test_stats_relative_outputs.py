@@ -48,7 +48,7 @@ def test_registry_prefix(tmp_path, monkeypatch, kind):
     )
     output.mkdir()
     server = module.Server(SimpleNamespace(
-        output=output, testkit_module="testkit.so", module="module.so",
+        output=output, testkit_module=Path("testkit.so"), module=Path("module.so"),
         require_pool_retirement_log=False,
     ), "fixture")
     assert server.root.is_absolute()
@@ -60,3 +60,6 @@ def test_registry_prefix(tmp_path, monkeypatch, kind):
     assert f'pid "{server.root}/nginx.pid";' in config
     assert f'ssl_certificate "{server.root}/cert.pem";' in config
     assert f'ssl_certificate_key "{server.root}/key.pem";' in config
+    # main() hands Path arguments; load_module is quoted and absolute.
+    for name in ("testkit.so", "module.so"):
+        assert f'load_module "{tmp_path.resolve() / name}";' in config

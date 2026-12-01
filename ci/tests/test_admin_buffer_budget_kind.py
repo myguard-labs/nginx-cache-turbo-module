@@ -138,5 +138,28 @@ class DescriptorKindTest(unittest.TestCase):
         self.assertIn("JSON descriptor names/order/count differ", result.stderr)
 
 
+    def test_unparsed_descriptor_entry_is_rejected(self):
+        path = self.root / SCHEMA
+        schema = path.read_text()
+        first = '    { ngx_string("hits"),'
+        self.assertEqual(schema.count(first), 1)
+        # Valid C, but without the space the row regex expects after "{".
+        extra = ('    {ngx_string("extra_hits"), ngx_string("cache_turbo_extra_hits_total"),\n'
+                 '      ngx_string("Extra."), CT_STATS_COUNTER,\n'
+                 '      offsetof(ngx_http_cache_turbo_stats_t, hits), 99 },\n')
+        path.write_text(schema.replace(first, extra + first, 1))
+        result = self.run_linter()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('unparsed descriptor entry: {ngx_string("extra_hits")', result.stderr)
+
+    def test_unterminated_descriptor_table_is_rejected(self):
+        path = self.root / SCHEMA
+        schema = path.read_text()
+        start = schema.index("ngx_http_cache_turbo_stats_descriptors[] = {")
+        path.write_text(schema[:start] + schema[start:].replace("CT_STATS_TIME, 0, 0 }\n};", "CT_STATS_TIME, 0, 0", 1))
+        result = self.run_linter()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unterminated descriptor initializer", result.stderr)
+
 if __name__ == "__main__":
     unittest.main()

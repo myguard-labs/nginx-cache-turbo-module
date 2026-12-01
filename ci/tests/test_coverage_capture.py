@@ -2491,6 +2491,85 @@ def test_auxiliary_control_tool_must_stay_pinned(campaign, monkeypatch):
         capture.execute(campaign["run"], "unit-capacity-control", command)
 
 
+@pytest.mark.parametrize("marker", ["kept", "removed", "receipt-edited"], ids=str)
+def test_control_violation_receipt_is_never_accepted(campaign, monkeypatch, marker):
+    command = add_control_step(campaign)
+    inner = capture._run
+
+    def invoke(directory, key, argv, cwd, overrides=None):
+        result = inner(directory, key, argv, cwd, overrides)
+        if argv == command:
+            # The control ignored a rejected candidate action and exited 0.
+            capture._write(
+                Path(directory) / "control-invalid.json",
+                {"phase": "unit", "action": "candidate"},
+            )
+        return result
+
+    monkeypatch.setattr(capture, "_run", invoke)
+    campaign["begin"]()
+    run = campaign["run"]
+    with pytest.raises(ValueError, match="violated auxiliary control boundary"):
+        campaign["produce"]("unit", checkpoint=False)
+    receipt_path = (
+        run / "records" / ("step-" + capture._key("unit-capacity-control") + ".json")
+    )
+    receipt = capture._json(receipt_path)
+    assert receipt["returncode"] == 0
+    assert receipt["control_violation"] is True
+    assert Path(receipt["stdout"]).is_file() and Path(receipt["stderr"]).is_file()
+    capture.report(run, campaign["plan"]["profiles"][1]["report"]["arguments"])
+    if marker == "removed":
+        # The retained receipt alone still carries the violation.
+        (run / "control-invalid.json").unlink()
+    elif marker == "receipt-edited":
+        # The run-level marker alone still carries the violation.
+        del receipt["control_violation"]
+        receipt_path.write_text(json.dumps(receipt))
+    with pytest.raises(ValueError, match="violated auxiliary control boundary"):
+        capture.checkpoint(run, "unit")
+    assert not (run / "records/unit.json").exists()
+
+
+def test_checkpoint_retry_uses_fresh_gcov_logs(campaign, monkeypatch):
+    inner = capture._run
+
+    def exclusive(directory, key, argv, cwd, overrides=None):
+        # The real _run() opens its logs with mode "xb" and never overwrites.
+        for suffix in (".out", ".err"):
+            if (Path(directory) / "logs" / (key + suffix)).exists():
+                raise FileExistsError(key + suffix)
+        return inner(directory, key, argv, cwd, overrides)
+
+    monkeypatch.setattr(capture, "_run", exclusive)
+    campaign["begin"]()
+    run, profile = campaign["run"], campaign["plan"]["profiles"][1]
+    for phase in capture.PROFILES:
+        if phase != "unit":
+            campaign["produce"](phase)
+            continue
+        campaign["produce"](phase, checkpoint=False)
+        report = Path(profile["report"]["path"])
+        original = report.read_bytes()
+        report.write_bytes(original + b" ")
+        # gcov ran for the compile entry, then the checkpoint stopped.
+        with pytest.raises(ValueError, match="stale or mismatched profile report"):
+            capture.checkpoint(run, phase)
+        assert not (run / "records/unit.json").exists()
+        report.write_bytes(original)
+        capture.checkpoint(run, phase)
+    key = capture._key(["unit", profile["compiles"][0]])
+    first, retry = (
+        run / "logs" / ("gcov-" + key + suffix + ".out") for suffix in ("", "-retry1")
+    )
+    assert first.is_file() and retry.is_file()
+    paths = {a["path"] for a in capture._json(run / "records/unit.json")["artifacts"]}
+    assert str(retry) in paths and str(first) not in paths
+    monkeypatch.setenv("CT_COVERAGE_PHASE", "merge")
+    capture.report(run, campaign["plan"]["merge"]["arguments"])
+    capture.finish(run)
+
+
 def test_materialization_rechecks_copied_bytes(campaign, monkeypatch):
     campaign["begin"]()
     campaign["complete"]()
@@ -4348,6 +4427,49 @@ def test_unit_only_counter_marker_restored(unit_report_campaign, monkeypatch, fa
     assert not (c["run"] / "step-active.json").exists()
 
 
+@pytest.mark.parametrize("failure", ["skipped", "returncode", "exception"], ids=str)
+def test_unit_only_counter_times_saved_before_any_read(
+    unit_report_campaign, monkeypatch, failure
+):
+    """Simulate strictatime on any mount: each content read of the counter moves atime."""
+    c = unit_report_campaign
+    c["unit_controls"].update(keep_counter=True, skip_binary=True)
+    c["begin"]()
+    c["produce"]("unit", checkpoint=False)
+    counter = Path(c["entry"]["counters"])
+    (c["run"] / ("records/step-" + capture._key("unit-binary") + ".json")).unlink()
+    os.utime(counter, ns=(1_000_000_000, counter.stat().st_mtime_ns))
+    info = counter.stat()
+    original_hash, original_run = capture._hash, capture._run
+
+    def hashed(path):
+        if Path(path) == counter:
+            current = counter.stat()
+            os.utime(counter, ns=(current.st_atime_ns + 7, current.st_mtime_ns))
+        return original_hash(path)
+
+    def invoke(directory, key, argv, cwd, overrides=None):
+        if argv == [c["entry"]["output"]] and failure == "exception":
+            raise ValueError("fixture execution exception")
+        result = original_run(directory, key, argv, cwd, overrides)
+        if argv == [c["entry"]["output"]] and failure == "returncode":
+            result["returncode"] = 1
+        return result
+
+    monkeypatch.setattr(capture, "_hash", hashed)
+    monkeypatch.setattr(capture, "_run", invoke)
+    if failure == "skipped":
+        capture.execute(c["run"], "unit-binary", [c["entry"]["output"]])
+    else:
+        with pytest.raises(ValueError, match="execution exception|command failed"):
+            capture.execute(c["run"], "unit-binary", [c["entry"]["output"]])
+    after = counter.stat()
+    assert (after.st_atime_ns, after.st_mtime_ns) == (
+        info.st_atime_ns,
+        info.st_mtime_ns,
+    )
+
+
 @pytest.mark.parametrize("explicit", [False, True], ids=["default", "explicit"])
 def test_production_report_scope_compatibility(campaign, explicit):
     if explicit:
@@ -4377,12 +4499,15 @@ def test_unit_only_empty_instrumentation_is_rejected(unit_report_campaign, field
         record_path.write_text(json.dumps(record))
     with pytest.raises(ValueError, match="nonempty notes/counters"):
         capture.checkpoint(c["run"], "unit")
-    target.write_bytes(original)
     if field == "counters":
         # Restored bytes are a later rewrite, not the designated step's write.
+        # On a coarse filesystem clock the step write, the truncation and this
+        # restore can share one tick, so give the rewrite a distinct mtime.
+        _rewrite_counter(target, original)
         with pytest.raises(ValueError, match="counter.*selected test"):
             capture.checkpoint(c["run"], "unit")
         return
+    target.write_bytes(original)
     if field == "notes":
         record["notes"] = capture._hash(target)
         record_path.write_text(json.dumps(record))

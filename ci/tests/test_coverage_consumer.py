@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -219,6 +220,33 @@ def test_repo_ignores_inherited_git_environment(tmp_path_factory, monkeypatch, r
     assert config.read_bytes() == original
     assert not index.exists()
     assert git(fixture, 'rev-parse', '--show-toplevel') == str(fixture)
+
+
+def test_runner_ignores_inherited_repository_selection(repo, tmp_path_factory, monkeypatch):
+    # GIT_DIR/GIT_WORK_TREE would make `git -C root` inspect this clean
+    # repository instead, so the unsafe path in root would pass attribution.
+    tmp_path = tmp_path_factory.mktemp('outside')
+    other = tmp_path / 'other'
+    subprocess.run(['git', 'init', '-q', str(other)], check=True)
+    subprocess.run(['git', '-C', str(other), '-c', 'user.name=F', '-c', 'user.email=f@example.invalid',
+                    '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null',
+                    'commit', '-q', '--allow-empty', '-m', 'clean'], check=True)
+    monkeypatch.setenv('GIT_DIR', str(other / '.git'))
+    monkeypatch.setenv('GIT_WORK_TREE', str(other))
+    (repo / 'src/bad:name.c').write_text('int bad;\n')
+    result, code = check(repo, repo / 'absent')
+    assert code == 2 and result == {'status': 'unavailable', 'reason': 'unsafe Git path attribution'}
+    (repo / 'src/bad:name.c').unlink()
+    seen = tmp_path / 'consumer-env'
+    fake = tmp_path / 'env-consumer'
+    fake.write_text(
+        '#!/bin/sh\nprintf "%s|%s" "${GIT_DIR-unset}" "${GIT_WORK_TREE-unset}" > '
+        + shlex.quote(str(seen)) + "\nprintf '%s' '{\"status\":\"pass\"}'\n"
+    )
+    fake.chmod(0o755)
+    result, code = check(repo, repo / 'absent', consumer=fake)
+    assert code == 0 and result == {"status": "pass"}, result
+    assert seen.read_text() == 'unset|unset'
 
 
 def test_loaderless_spec_is_rejected_before_module_creation(monkeypatch):

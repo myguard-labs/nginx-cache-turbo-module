@@ -11,6 +11,35 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+TABLE = "ngx_http_cache_turbo_stats_descriptors[] = {"
+
+
+def descriptor_entries(schema):
+    """Every top-level initializer entry, so an unparsed row cannot hide."""
+    start = schema.index(TABLE) + len(TABLE)
+    entries, depth, begin, quoted, escaped = [], 0, 0, False, False
+    for index in range(start, len(schema)):
+        char = schema[index]
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+        elif char == "{":
+            if depth == 0:
+                begin = index
+            depth += 1
+        elif char == "}":
+            if depth == 0:
+                return entries
+            depth -= 1
+            if depth == 0:
+                entries.append(schema[begin:index + 1])
+    raise ValueError("unterminated descriptor initializer")
 
 
 def main() -> int:
@@ -29,7 +58,19 @@ def main() -> int:
     rows = []
     keys = []
     try:
-        for match in re.finditer(pattern + "|" + time_row, schema):
+        entries = descriptor_entries(schema)
+    except ValueError as err:
+        print(f"lint-admin-buffer-budget: {err}", file=sys.stderr)
+        return 1
+    matches = []
+    for entry in entries:
+        match = re.fullmatch(pattern + "|" + time_row, entry)
+        if match is None:
+            failures.append("unparsed descriptor entry: " + " ".join(entry.split())[:80])
+        else:
+            matches.append(match)
+    try:
+        for match in matches:
             if match[7] is not None:
                 keys.append(json.loads(match[7]))
                 continue

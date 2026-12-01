@@ -5,6 +5,8 @@
 
 The block census deliberately pins legacy classification: stale serves, L2 miss
 memoization and only-if-cached's existing uncounted 504 are separate outcomes.
+A legacy hit site records the vhost result only after serve(): a declined
+serve goes to origin and counts as a vhost miss.
 Enclosing branches outside the selected complete bodies need native coverage.
 """
 
@@ -72,8 +74,9 @@ def production():
     mutation = os.environ.get("VHOST_CACHE_MUTATION", "")
     assert not mutation or mutation in {
         f"{kind}:{index}"
-        for kind in ("omit", "wrong_slot")
+        for kind in ("omit", "wrong_slot", "serve_blind")
         for index in range(len(SITES))
+        if kind != "serve_blind" or SITES[index][1] == "hits"
     }, "unknown vhost cache mutation"
     for index, match in enumerate(pattern.finditer(source)):
         owner = next(f[1] for f in reversed(functions) if f.start() < match.start())
@@ -83,23 +86,47 @@ def production():
             "ngx_http_cache_turbo_" + expected_owner,
             expected_kind,
         ), "legacy classification census changed"
-        # The adjacent update has one braced body, without nested statements.
-        end = source.index("}", match.end()) + 1
-        body = source[match.start() : end]
-        expected = (
-            r"\s*if \(clcf->vhost_binding != NULL\s*"
-            r"&& clcf->vhost_binding->slot != NULL\)\s*\{\s*"
-            r"\(void\) ngx_atomic_fetch_add\(&clcf->vhost_binding->slot->"
-            + kind
-            + r", 1\);\s*}"
-        )
-        assert re.fullmatch(expected, source[match.end() : end]), (
-            "missing or non-direct bound-slot update at site " + str(index)
-        )
-        if mutation == "omit:" + str(index):
-            body = source[match.start() : match.end()]
-        elif mutation == "wrong_slot:" + str(index):
-            body = body.replace("&clcf->vhost_binding->slot->", "&wrong_slot->")
+        if kind == "hits":
+            # A hit records the vhost result from the serve() it precedes.
+            serve = source.index("*out_rc = ngx_http_cache_turbo_serve(", match.end())
+            serve_end = source.index(");", serve) + 2
+            tail = re.match(
+                r"\s*(ngx_http_cache_turbo_vhost_account_serve\(clcf, \*out_rc\);)"
+                r"\s*return NGX_DONE;",
+                source[serve_end:],
+            )
+            assert tail and "vhost_binding" not in source[match.end() : serve], (
+                "vhost hit not recorded from the serve result at site " + str(index)
+            )
+            update = tail[1].replace("*out_rc", "serve_result")
+            if mutation == "serve_blind:" + str(index):
+                update = ("if (clcf->vhost_binding != NULL && clcf->vhost_binding->slot != NULL)"
+                          " { (void) ngx_atomic_fetch_add(&clcf->vhost_binding->slot->hits, 1); }")
+            elif mutation == "wrong_slot:" + str(index):
+                update = "(void) ngx_atomic_fetch_add(&wrong_slot->hits, 1);"
+            elif mutation == "omit:" + str(index):
+                update = ""
+            update_line = source[: serve_end + tail.start(1)].count("\n") + 1
+            body = (source[match.start() : match.end()]
+                    + f'\n#line {update_line} "{path}"\n' + update)
+        else:
+            # The adjacent update has one braced body, without nested statements.
+            end = source.index("}", match.end()) + 1
+            body = source[match.start() : end]
+            expected = (
+                r"\s*if \(clcf->vhost_binding != NULL\s*"
+                r"&& clcf->vhost_binding->slot != NULL\)\s*\{\s*"
+                r"\(void\) ngx_atomic_fetch_add\(&clcf->vhost_binding->slot->"
+                + kind
+                + r", 1\);\s*}"
+            )
+            assert re.fullmatch(expected, source[match.end() : end]), (
+                "missing or non-direct bound-slot update at site " + str(index)
+            )
+            if mutation == "omit:" + str(index):
+                body = source[match.start() : match.end()]
+            elif mutation == "wrong_slot:" + str(index):
+                body = body.replace("&clcf->vhost_binding->slot->", "&wrong_slot->")
         line = source[: match.start()].count("\n") + 1
         census.append({"site": index, "owner": owner, "result": kind, "line": line})
         snippets.append(
@@ -123,6 +150,7 @@ def production():
     )
     bodies = []
     for name in (
+        "vhost_account_serve",
         "access_l1_serve_fresh",
         "access_min_uses",
         "cold_resume_locked",

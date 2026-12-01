@@ -214,6 +214,15 @@ def include_args():
     no_arg = {"-pipe", "-pthread", "-fno-omit-frame-pointer", "-funwind-tables",
               "-fomit-frame-pointer", "-fno-unwind-tables", "-funsigned-char",
               "-fsigned-char", "-fshort-enums", "-fno-short-enums"}
+    # Instrumentation and hardening flags that ci-build.sh's coverage, nginx,
+    # profile, asan and hardened modes write into CFLAGS. They are passed on
+    # unchanged: sanitizer, stack-protector and CET flags set predefined macros.
+    build_mode = (r"--coverage|-fprofile-arcs|-ftest-coverage"
+                  r"|-flto(?:=(?:auto|jobserver|thin|full|[0-9]+))?|-ffat-lto-objects"
+                  r"|-f(?:no-)?sanitize(?:-recover)?=[a-z0-9,-]+"
+                  r"|-fstack-protector(?:-strong|-all)?|-fstack-clash-protection"
+                  r"|-fcf-protection(?:=(?:full|branch|return|none))?"
+                  r"|-f(?:file|debug|macro)-prefix-map=[^=]+=\S*")
     i = 0
     while i < len(flags):
         word = flags[i]
@@ -236,7 +245,8 @@ def include_args():
             if i == len(flags) or flags[i].startswith("-"):
                 raise Uncertain(f"{tree}: missing argument for {word}")
             args.extend([word, flags[i]])
-        elif (word in no_arg or re.fullmatch(r"-[DU].+|-O(?:[0-3sgz]|fast)?|-g[0-9]?|-W[A-Za-z0-9_=,+.-]*|-std=[A-Za-z0-9+._-]+", word)):
+        elif (word in no_arg or re.fullmatch(build_mode, word)
+              or re.fullmatch(r"-[DU].+|-O(?:[0-3sgz]|fast)?|-g[0-9]?|-W[A-Za-z0-9_=,+.-]*|-std=[A-Za-z0-9+._-]+", word)):
             args.append(word)
         else:
             raise Uncertain(f"{tree}: unsupported CFLAGS entry {word!r}")

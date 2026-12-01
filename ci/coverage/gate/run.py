@@ -14,13 +14,23 @@ import sys
 
 CONSUMER = '/opt/myguard/tools/changed-coverage'
 SAFE_PATH = re.compile(rb'[A-Za-z0-9_./-]+\Z')
+# Inherited variables that make Git ignore `-C root` and select another
+# repository, index or object store (Git's own `rev-parse --local-env-vars`).
+REPOSITORY_ENV = (
+    'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG', 'GIT_CONFIG_PARAMETERS',
+    'GIT_CONFIG_COUNT', 'GIT_OBJECT_DIRECTORY', 'GIT_DIR', 'GIT_WORK_TREE',
+    'GIT_IMPLICIT_WORK_TREE', 'GIT_GRAFT_FILE', 'GIT_INDEX_FILE',
+    'GIT_NO_REPLACE_OBJECTS', 'GIT_REPLACE_REF_BASE', 'GIT_PREFIX',
+    'GIT_SHALLOW_FILE', 'GIT_COMMON_DIR',
+)
 
 
 def run(root, base, profile, mode, consumer=CONSUMER):
     root = os.path.realpath(root)
+    env = {k: v for k, v in os.environ.items() if k not in REPOSITORY_ENV}
     try:
         def git(*args):
-            return subprocess.run(['git', '-C', root, *args], check=True, capture_output=True).stdout
+            return subprocess.run(['git', '-C', root, *args], check=True, capture_output=True, env=env).stdout
 
         fork = git('merge-base', base, 'HEAD').strip().decode('ascii')
         statuses = git('diff', '--name-status', '-z', '--find-renames', fork, '--').split(b'\0')
@@ -48,7 +58,6 @@ def run(root, base, profile, mode, consumer=CONSUMER):
                 with open(full, 'rb') as source:
                     if b'\0' in source.read(8192):
                         raise ValueError('unsafe binary file attribution')
-        env = os.environ.copy()
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         done = subprocess.run([consumer, '--root', root, '--base', base, '--profile', os.path.abspath(profile), '--mode', mode], cwd=root, env=env, capture_output=True, text=True, check=False)
         result = json.loads(done.stdout)

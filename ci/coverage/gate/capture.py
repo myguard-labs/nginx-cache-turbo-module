@@ -1183,8 +1183,11 @@ def execute(directory, identifier, argv):
         if _tool_hash(tool["path"]) != tool["sha256"]:
             raise ValueError("auxiliary control compiler identity changed")
         overrides = {"CC": tool["path"]}
+    # Existence only here: any content read before the times are saved below
+    # would move atime on a strictatime/relatime filesystem, and an error path
+    # would then restore the capture's own read instead of the original atime.
     unit_counters = {
-        entry["counters"]: _counter_snapshot(entry["counters"])
+        entry["counters"]: Path(entry["counters"]).exists() or None
         for profile in state["plan"]["profiles"]
         if profile["id"] == phase
         for entry in profile["compiles"]
@@ -1231,13 +1234,18 @@ def execute(directory, identifier, argv):
             name: [before, counter_after[name]]
             for name, before in unit_counters.items()
         }
+    violated = (directory / "control-invalid.json").exists()
+    if violated:
+        # A control that ignored a rejected candidate action may still exit 0:
+        # its retained receipt must never be accepted as a successful step.
+        result["control_violation"] = True
     _write(directory / "records" / ("step-" + _key(identifier) + ".json"), result)
     for stream in ("stdout", "stderr"):
         getattr(sys, stream).write(
             Path(result[stream]).read_text(encoding="utf-8", errors="replace")
         )
     _successful(result)
-    if (directory / "control-invalid.json").exists():
+    if violated:
         raise ValueError("candidate action violated auxiliary control boundary")
 
 
@@ -1861,11 +1869,15 @@ def checkpoint(directory, phase):
     expected_records = {}
     step_results = {}
     artifacts = _configured(directory, plan, phase)
+    if (directory / "control-invalid.json").exists():
+        raise ValueError("candidate action violated auxiliary control boundary")
     for step in profile["steps"]:
         path = directory / "records" / ("step-" + _key(step["id"]) + ".json")
         result = _json(path)
         if result["argv"] != step["argv"]:
             raise ValueError("selected test result mismatch")
+        if result.get("control_violation"):
+            raise ValueError("candidate action violated auxiliary control boundary")
         _successful(result)
         step_results[step["id"]] = result
         artifacts.extend(_evidence(path, result))
@@ -1989,9 +2001,19 @@ def checkpoint(directory, phase):
             raise ValueError("gcov identity changed")
         # gcov --stdout JSON avoids filename collisions and leaves no producer
         # output in a source/build directory. Its raw evidence is retained.
+        # _run() never overwrites logs: a retry after an incomplete checkpoint
+        # gets a fresh key and the earlier attempt's evidence stays retained.
+        log_key = "gcov-" + key
+        attempt = 0
+        while any(
+            (directory / "logs" / (log_key + suffix)).exists()
+            for suffix in (".out", ".err")
+        ):
+            attempt += 1
+            log_key = "gcov-" + key + "-retry" + str(attempt)
         result = _run(
             directory,
-            "gcov-" + key,
+            log_key,
             [
                 gcov["path"],
                 "--json-format",
