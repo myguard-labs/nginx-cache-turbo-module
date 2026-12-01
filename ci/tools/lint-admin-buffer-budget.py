@@ -15,9 +15,13 @@ TABLE = "ngx_http_cache_turbo_stats_descriptors[] = {"
 
 
 def descriptor_entries(schema):
-    """Every top-level initializer entry, so an unparsed row cannot hide."""
+    """Every top-level comma-separated initializer entry, braced or not.
+
+    A macro row such as `EXTRA_ROW,` is returned as its own text, so the
+    caller rejects it as unparsed instead of comparing only the braced rows.
+    """
     start = schema.index(TABLE) + len(TABLE)
-    entries, depth, begin, quoted, escaped = [], 0, 0, False, False
+    entries, depth, begin, quoted, escaped = [], 0, start, False, False
     for index in range(start, len(schema)):
         char = schema[index]
         if quoted:
@@ -29,16 +33,21 @@ def descriptor_entries(schema):
                 quoted = False
         elif char == '"':
             quoted = True
-        elif char == "{":
-            if depth == 0:
-                begin = index
+        elif char in "({":
             depth += 1
-        elif char == "}":
+        elif char in ")}":
             if depth == 0:
+                if char == ")":
+                    raise ValueError("unbalanced descriptor initializer")
+                # C allows one trailing comma after the last entry.
+                tail = schema[begin:index].strip()
+                if tail:
+                    entries.append(tail)
                 return entries
             depth -= 1
-            if depth == 0:
-                entries.append(schema[begin:index + 1])
+        elif char == "," and depth == 0:
+            entries.append(schema[begin:index].strip())
+            begin = index + 1
     raise ValueError("unterminated descriptor initializer")
 
 
@@ -114,7 +123,9 @@ def main() -> int:
                  "body.data, capacity, &body.len)"):
         if text not in reply:
             failures.append(f"admin must measure, allocate and render the same bound: {text}")
-    if re.search(r"capacity\s*(?:=(?!=)|[-+*/]=)|capacity\s*(?:--|\+\+)"
+    # Plain and every compound assignment (arithmetic, bitwise, shift);
+    # comparisons such as <=, >=, == and != are reads.
+    if re.search(r"capacity\s*(?:=(?!=)|(?:[-+*/%&|^]|<<|>>)=)|capacity\s*(?:--|\+\+)"
                  r"|(?:--|\+\+)\s*capacity\b", reply):
         failures.append("admin must not adjust the derived capacity")
     for failure in failures:

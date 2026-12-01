@@ -197,7 +197,9 @@ after the legacy scalars. Each retained slot has `vhost` (canonical identity),
 `requests` (`hit`, `miss`) and `backend_errors`. The fixed backend objects are
 `origin` (`transport`, `http_5xx`), `redis` and `memcached` (each `connect`,
 `timeout`, `protocol`, `auth_tls`, `backoff`, `other`). Every counter is emitted,
-including zero. Slots remain in registration order after removal from a newer
+including zero. No request path updates the `backend_errors` counters yet:
+they always export zero until backend attribution ships as its own change.
+Slots remain in registration order after removal from a newer
 configuration, until a new mapping replaces the zone (restart, or a reload
 that changes the zone `SIZE`). Disabled registration emits
 an empty array and zero drops. Scrapes never register or rename identities.
@@ -227,7 +229,9 @@ registries still emit HELP and TYPE for all three families. OpenMetrics uses
 the same samples followed by exactly one `# EOF` line, but its `# HELP` and
 `# TYPE` lines name each counter family without the `_total` suffix (for
 example `cache_turbo_vhost_requests`); samples keep the `_total` name.
-Prometheus text keeps the suffixed name on HELP and TYPE.
+OpenMetrics HELP text escapes backslash, double quote and newline as `\\`,
+`\"` and `\n`. Prometheus text keeps the suffixed name on HELP and TYPE and
+the raw HELP bytes.
 
 On each scrape an aligned request-pool allocation is bounded by configured
 capacity (at most 1024). Under the zone mutex the exporter captures count,

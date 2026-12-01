@@ -34,7 +34,7 @@ typedef struct {
     ct_stats_format_t       query;
     ct_negotiate_reason_t   reason;
     unsigned               explicit_format;
-    unsigned               om_q, text_q;
+    unsigned               om_q, text_q, json_q;
     size_t                 bytes;
     unsigned               members, fields, headers, parts;
 } ct_stats_negotiate_t;
@@ -192,7 +192,7 @@ ct_negotiate_accept(ct_stats_negotiate_t *st,
 {
     size_t i, start, type, name, name_len, value, value_len;
     unsigned params, seen_q, quoted;
-    int q, supported, om, text;
+    int q, supported, om, text, json;
     if (n == 0) {
         return 1;
     }
@@ -221,6 +221,8 @@ ct_negotiate_accept(ct_stats_negotiate_t *st,
         om = ct_negotiate_equal(s + start, i - start,
                                "application/openmetrics-text", 28, 1);
         text = ct_negotiate_equal(s + start, i - start, "text/plain", 10, 1);
+        json = ct_negotiate_equal(s + start, i - start,
+                                  "application/json", 16, 1);
         q = 1000;
         seen_q = params = 0;
         supported = 1;
@@ -304,6 +306,9 @@ ct_negotiate_accept(ct_stats_negotiate_t *st,
         if (supported && text && (unsigned) q > st->text_q) {
             st->text_q = (unsigned) q;
         }
+        if (supported && json && (unsigned) q > st->json_q) {
+            st->json_q = (unsigned) q;
+        }
         if (i == n) {
             return 1;
         }
@@ -360,6 +365,10 @@ ct_stats_negotiate_final(const ct_stats_negotiate_t *st)
         return st->query;
     }
     if (st->reason != CT_NEGOTIATE_OK) {
+        return CT_STATS_JSON;
+    }
+    /* JSON is the legacy default: a client that names it keeps it on ties. */
+    if (st->json_q > 0 && st->json_q >= st->om_q && st->json_q >= st->text_q) {
         return CT_STATS_JSON;
     }
     if (st->om_q > 0 && st->om_q >= st->text_q) {

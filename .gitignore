@@ -37,6 +37,17 @@ coverage-report/
 *.gcno
 *.gcov
 
+# Retained unit-driver outputs (ci/tools/coverage.sh capture hooks and
+# run.sh defaults): manifests, generated headers and binaries, never source.
+# Exact directories, so any other new file under ci/tests/unit still counts
+# in the coverage capture's source census.
+/ci/tests/unit/capture-negotiate/
+/ci/tests/unit/capture-adapter/
+/ci/tests/unit/stats-capacity-coverage/
+/ci/tests/unit/stats-schema-coverage/
+/ci/tests/unit/capture-registry/
+/ci/tests/unit/capture-cache/
+
 # Unit-test build binary (source under ci/tests/unit/ IS tracked)
 ci/tests/unit/test_math
 ci/tests/unit/test_vary_gen

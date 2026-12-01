@@ -174,6 +174,26 @@ class SizeofPointerTests(unittest.TestCase):
         self.env["NGX_SRC_TREE"] = str(tree)
         return tree
 
+    def test_typedef_name_operands(self):
+        # sizeof(type-name) is not a DeclRefExpr; a scalar typedef is safe and
+        # a pointer typedef is still pointer width.
+        self.run_check("""void f(void *d, void *s) {
+            memcpy(d,s,sizeof(scalar_t)); memcpy(d,s,sizeof(array_t));
+            memcpy(d,s,sizeof(ngx_atomic_uint_t));
+        }""")
+        self.run_check("void f(void *d, void *s) { memcpy(d,s,sizeof(pointer_t)); }", 1)
+        self.run_check("void f(void *d, void *s) { memcpy(d,s,sizeof(scalar_t)); "
+                       "memcpy(d,s,sizeof(pointer_t)); }", 1)
+
+    def test_forwarded_werror_does_not_fail_gate(self):
+        for flags in ("-Werror", "-Werror=unused-variable -Wall", "-pedantic-errors -Wall"):
+            with self.subTest(flags=flags):
+                self.configured_tree(f"-Wall -Wextra {flags}")
+                self.run_check("""void f(void *d, void *s) {
+                    int unused; int value = 0; memcpy(d,s,sizeof(value)); }""")
+                self.run_check("""void f(void *d, void *s) {
+                    int unused; char *value = 0; memcpy(d,s,sizeof(value)); }""", 1)
+
     def test_configured_flags_control_operand_type(self):
         tree = self.configured_tree("-include config.h -DSELECT_POINTER=1 -O2 -Wall")
         (tree / "config.h").write_text("typedef char *configured_t;\n")

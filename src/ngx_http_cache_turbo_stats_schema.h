@@ -478,7 +478,12 @@ ngx_http_cache_turbo_stats_vhosts_prom(ngx_http_cache_turbo_stats_writer_t *w,
         CT_STATS_LITERAL(w, "# HELP ");
         ngx_http_cache_turbo_stats_write(w, name.data, name.len);
         CT_STATS_LITERAL(w, " ");
-        ngx_http_cache_turbo_stats_write(w, help.data, help.len);
+        if (openmetrics) {
+            /* OpenMetrics HELP is an escaped-string: \\ \" \n. */
+            ngx_http_cache_turbo_stats_escape(w, help, 0);
+        } else {
+            ngx_http_cache_turbo_stats_write(w, help.data, help.len);
+        }
         CT_STATS_LITERAL(w, "\n# TYPE ");
         ngx_http_cache_turbo_stats_write(w, name.data, name.len);
         CT_STATS_LITERAL(w, " counter\n");
@@ -577,7 +582,12 @@ ngx_http_cache_turbo_stats_render(
             CT_STATS_LITERAL(&w, "# HELP ");
             ngx_http_cache_turbo_stats_write(&w, family.data, family.len);
             CT_STATS_LITERAL(&w, " ");
-            ngx_http_cache_turbo_stats_write(&w, d->help.data, d->help.len);
+            if (prometheus == CT_STATS_TEXT_OPENMETRICS) {
+                /* OpenMetrics HELP is an escaped-string: \\ \" \n. */
+                ngx_http_cache_turbo_stats_escape(&w, d->help, 0);
+            } else {
+                ngx_http_cache_turbo_stats_write(&w, d->help.data, d->help.len);
+            }
             CT_STATS_LITERAL(&w, "\n# TYPE ");
             ngx_http_cache_turbo_stats_write(&w, family.data, family.len);
             if (d->kind == CT_STATS_COUNTER) {

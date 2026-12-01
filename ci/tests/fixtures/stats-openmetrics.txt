@@ -37,7 +37,7 @@ cache_turbo_refuse_set_cookie_total{zone="zone"} 0
 # HELP cache_turbo_refuse_encoded Store refused because the response was already Content-Encoding'd (origin pre-compression or filter mis-order).
 # TYPE cache_turbo_refuse_encoded counter
 cache_turbo_refuse_encoded_total{zone="zone"} 0
-# HELP cache_turbo_refuse_vary_unsafe Store refused: Vary named an axis outside the whitelist or "*".
+# HELP cache_turbo_refuse_vary_unsafe Store refused: Vary named an axis outside the whitelist or \"*\".
 # TYPE cache_turbo_refuse_vary_unsafe counter
 cache_turbo_refuse_vary_unsafe_total{zone="zone"} 0
 # HELP cache_turbo_refuse_authorization Store refused because the request carried Authorization.

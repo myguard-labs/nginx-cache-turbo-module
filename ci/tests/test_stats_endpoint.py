@@ -93,10 +93,12 @@ def frozen_bodies(values: dict, zone: str) -> dict[str, bytes]:
 
     def metadata(name: str, help_text: str, kind: str) -> None:
         # OpenMetrics names a counter family without its `_total` sample
-        # suffix; legacy Prometheus text keeps the suffixed name.
+        # suffix and escapes HELP like a label value; legacy Prometheus text
+        # keeps the suffixed name and the raw HELP bytes.
         family = name.removesuffix("_total") if kind == "counter" else name
         lines.extend((f"# HELP {name} {help_text}\n", f"# TYPE {name} {kind}\n"))
-        om_lines.extend((f"# HELP {family} {help_text}\n", f"# TYPE {family} {kind}\n"))
+        om_lines.extend((f"# HELP {family} {metric_label(help_text)}\n",
+                         f"# TYPE {family} {kind}\n"))
 
     def sample(text: str) -> None:
         lines.append(text)

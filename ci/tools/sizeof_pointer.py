@@ -155,11 +155,13 @@ class Clang:
                 cursor = self.lib.clang_getCursor(tu, location)
                 # CXCursor_DeclRefExpr: a sizeof identifier must resolve to the
                 # expression itself, not a containing call or macro expansion.
-                if cursor.kind != 101:
+                # CXCursor_TypeRef (43) is sizeof(type-name); its canonical
+                # type decides, so a pointer typedef is still flagged.
+                if cursor.kind not in (101, 43):
                     continue
                 type_ = self.lib.clang_getCursorType(cursor)
                 declaration = self.lib.clang_getCursorReferenced(cursor)
-                if declaration.kind == 10:  # CXCursor_ParmDecl
+                if cursor.kind == 101 and declaration.kind == 10:  # CXCursor_ParmDecl
                     # libclang preserves an array parameter's written array
                     # type on its DeclRefExpr. The function type carries C's
                     # adjusted pointer type, which is what sizeof measures.
@@ -245,6 +247,10 @@ def include_args():
             if i == len(flags) or flags[i].startswith("-"):
                 raise Uncertain(f"{tree}: missing argument for {word}")
             args.extend([word, flags[i]])
+        elif re.fullmatch(r"-Werror(?:=[A-Za-z0-9_+.,-]+)?|-pedantic-errors", word):
+            # Warning-as-error flags would turn clang warnings into the
+            # severity>=3 parse errors that make this gate exit 2.
+            pass
         elif (word in no_arg or re.fullmatch(build_mode, word)
               or re.fullmatch(r"-[DU].+|-O(?:[0-3sgz]|fast)?|-g[0-9]?|-W[A-Za-z0-9_=,+.-]*|-std=[A-Za-z0-9+._-]+", word)):
             args.append(word)

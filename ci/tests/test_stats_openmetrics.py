@@ -1,6 +1,7 @@
 """Frozen exposition bytes plus an independent OpenMetrics 1.0 parser."""
 
 import importlib.util
+import re
 import subprocess
 from pathlib import Path
 
@@ -29,6 +30,22 @@ def body(binary, mode):
 def test_frozen_exposition_bytes(exposition_binary, mode):
     expected = (ROOT / "ci/tests/fixtures" / f"stats-{mode}.txt").read_text()
     assert body(exposition_binary, mode) == expected, f"{mode} frozen exposition changed"
+
+
+# OpenMetrics 1.0 ABNF: HELP carries an escaped-string whose normal-char
+# excludes LF, '"' and backslash; those appear only as \n, \" and \\.
+HELP_ESCAPED_STRING = re.compile(r'(?:[^\n"\\]|\\[n"\\])*')
+
+
+def test_openmetrics_help_is_escaped_string(exposition_binary):
+    helps = [line.split(" ", 3)[3] for line in body(exposition_binary, "openmetrics").splitlines()
+             if line.startswith("# HELP ")]
+    assert len(helps) == 43
+    bad = [h for h in helps if not HELP_ESCAPED_STRING.fullmatch(h)]
+    assert not bad, f"OpenMetrics HELP is not an escaped-string: {bad}"
+    # Prometheus 0.0.4 HELP escapes only backslash and LF: '"' stays raw.
+    assert any('"*"' in line for line in body(exposition_binary, "prometheus").splitlines()
+               if line.startswith("# HELP cache_turbo_refuse_vary_unsafe_total "))
 
 
 def test_openmetrics_strict_parser(exposition_binary):

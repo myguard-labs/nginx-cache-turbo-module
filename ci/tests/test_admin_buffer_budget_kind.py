@@ -110,6 +110,22 @@ class DescriptorKindTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("admin must not adjust the derived capacity", result.stderr)
 
+    def test_capacity_every_compound_update_is_rejected(self):
+        path = self.root / "src/ngx_http_cache_turbo_admin.c"
+        original = path.read_text()
+        for operator in ("-=", "+=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="):
+            with self.subTest(operator=operator):
+                path.write_text(original)
+                self.add_to_reply(f"    capacity {operator} 1;")
+                result = self.run_linter()
+                self.assertNotEqual(result.returncode, 0, operator)
+                self.assertIn("admin must not adjust the derived capacity", result.stderr)
+
+    def test_capacity_shift_comparisons_are_not_writes(self):
+        self.add_to_reply("    if ((capacity << 1) <= capacity || capacity >= (capacity >> 1)) { return NGX_ERROR; }")
+        result = self.run_linter()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_capacity_prefix_updates_are_rejected(self):
         path = self.root / "src/ngx_http_cache_turbo_admin.c"
         original = path.read_text()
@@ -151,6 +167,36 @@ class DescriptorKindTest(unittest.TestCase):
         result = self.run_linter()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('unparsed descriptor entry: {ngx_string("extra_hits")', result.stderr)
+
+    def test_non_brace_descriptor_entry_is_rejected(self):
+        path = self.root / SCHEMA
+        schema = path.read_text()
+        first = '    { ngx_string("hits"),'
+        last = "CT_STATS_TIME, 0, 0 }\n};"
+        self.assertEqual(schema.count(first), 1)
+        self.assertEqual(schema.count(last), 1)
+        # A macro row expands to another descriptor the scanner never sees.
+        cases = {
+            "leading": schema.replace(first, "    EXTRA_ROW,\n" + first, 1),
+            "call": schema.replace(first, '    CT_ROW("extra", 1),\n' + first, 1),
+            "trailing": schema.replace(last, "CT_STATS_TIME, 0, 0 },\n    EXTRA_ROW\n};", 1),
+            "empty": schema.replace(first, "    ,\n" + first, 1),
+        }
+        for name, changed in cases.items():
+            with self.subTest(case=name):
+                path.write_text(changed)
+                result = self.run_linter()
+                self.assertNotEqual(result.returncode, 0, name)
+                self.assertIn("unparsed descriptor entry:", result.stderr)
+
+    def test_trailing_comma_after_last_entry_is_accepted(self):
+        path = self.root / SCHEMA
+        schema = path.read_text()
+        last = "CT_STATS_TIME, 0, 0 }\n};"
+        self.assertEqual(schema.count(last), 1)
+        path.write_text(schema.replace(last, "CT_STATS_TIME, 0, 0 },\n};", 1))
+        result = self.run_linter()
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_unterminated_descriptor_table_is_rejected(self):
         path = self.root / SCHEMA

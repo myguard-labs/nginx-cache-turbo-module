@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import runpy
 import shlex
 import struct
@@ -215,6 +216,13 @@ def test_modified_report_with_same_mtime(bundle):
         seal.verify_seal(bundle[0], assemble(bundle), encode(bundle[2]))
 
 
+GCOVR_PROGRESS = "(INFO) Reading coverage data...\n(INFO) Writing coverage report...\n"
+GCOVR_BRANCHES_WARNING = (
+    "(WARNING) Deprecated option --branches used, "
+    "please use '--txt-metric branch' instead.\n"
+)
+
+
 @pytest.fixture
 def campaign(tmp_path, monkeypatch):
     """Source-only simulator; it deliberately establishes no native provenance."""
@@ -352,6 +360,7 @@ def campaign(tmp_path, monkeypatch):
         "count": 2,
         "gcov_error": False,
         "report_error": False,
+        "report_progress": False,
         "drop_report": False,
         "returncode": 0,
     }
@@ -419,8 +428,16 @@ def campaign(tmp_path, monkeypatch):
             if settings["drop_report"]:
                 doc["files"] = []
             report_path.write_text(json.dumps(doc))
+            stderr = ""
+            if settings["report_progress"]:
+                # gcovr 7.2 on rc 0: the --branches deprecation (argparse
+                # time) precedes its two INFO progress lines.
+                if "--branches" in argv:
+                    stderr += GCOVR_BRANCHES_WARNING
+                stderr += GCOVR_PROGRESS
             if settings["report_error"]:
-                err.write_text("WARNING: ignored gcov error\n")
+                stderr += "WARNING: ignored gcov error\n"
+            err.write_text(stderr)
         return {
             "argv": argv,
             "directory": str(cwd),
@@ -664,6 +681,23 @@ def test_declared_baseline_cannot_silently_become_pending(campaign, stage, chang
         else:
             capture.finish(campaign["run"])
     assert not (campaign["run"] / "seal.json").exists()
+
+
+@pytest.mark.parametrize(
+    "role", ["base_report", "exclusions", "binary_diff", "raw_index"], ids=str
+)
+def test_singleton_input_role_declared_twice_rejected_at_start(campaign, role):
+    # Two distinct, correctly hashed inputs with a singleton seal role must
+    # fail before any profile runs, not when finish() seals the bundle.
+    second = campaign["root"].parent / ("second-" + role)
+    second.write_text("second " + role)
+    campaign["plan"]["inputs"].append(
+        {"path": str(second), "sha256": capture._hash(second), "roles": [role]}
+    )
+    with pytest.raises(ValueError, match=role):
+        campaign["begin"]()
+    assert not campaign["run"].exists()
+    assert not any(c[0].startswith("gcov-") for c in campaign["calls"])
 
 
 @pytest.mark.parametrize(
@@ -1888,6 +1922,121 @@ def test_report_binds_pinned_gcov(campaign, monkeypatch):
     reports = [call for call in campaign["calls"] if call[0].startswith("report-")]
     assert reports and all(call[3] == capture._gcov_environment(gcov) for call in reports)
     assert all(shlex.split(call[3]["GCOV"]) == [gcov] for call in reports)
+    # A gcovr.cfg under --root outranks $GCOV; only the command line beats it,
+    # so the pinned gcov is also the last --gcov-executable argument.
+    profile = campaign["plan"]["profiles"][0]
+    for call in reports:
+        assert call[1][:-2] == [
+            campaign["plan"]["tools"]["gcovr"]["path"], *profile["report"]["arguments"]
+        ]
+        assert call[1][-2] == "--gcov-executable"
+        assert shlex.split(call[1][-1]) == [gcov]
+
+
+@pytest.mark.parametrize("where", ["profile", "merge"], ids=str)
+@pytest.mark.parametrize(
+    "option", [["--gcov-executable", "/foreign/gcov"], ["--gcov-executable=/foreign/gcov"]],
+    ids=["separate", "joined"],
+)
+def test_plan_report_cannot_choose_gcov(campaign, where, option):
+    plan = campaign["plan"]
+    spec = plan["merge"] if where == "merge" else plan["profiles"][0]["report"]
+    spec["arguments"] = [*spec["arguments"], *option]
+    with pytest.raises(ValueError, match="gcov-executable"):
+        campaign["begin"]()
+    assert not campaign["run"].exists()
+
+
+@pytest.mark.parametrize("branches", [False, True], ids=["plain", "branches"])
+def test_gcovr_progress_stderr_is_not_a_diagnostic(campaign, branches):
+    # gcovr 7.2 always logs two INFO progress lines on success, plus a
+    # deprecation warning for the --branches flag coverage.sh passes.
+    plan = campaign["plan"]
+    if branches:
+        for spec in [p["report"] for p in plan["profiles"]] + [plan["merge"]]:
+            spec["arguments"].append("--branches")
+    campaign["settings"]["report_progress"] = True
+    campaign["begin"]()
+    campaign["complete"]()
+    result = capture.finish(campaign["run"])
+    seal.verify_seal(
+        campaign["run"] / "bundle", result, encode(trusted_materialized_identity(campaign))
+    )
+    reports = list((campaign["run"] / "logs").glob("report-*.err"))
+    assert len(reports) == len(capture.PROFILES) + 1
+    assert all(
+        r.read_text() == (GCOVR_BRANCHES_WARNING if branches else "") + GCOVR_PROGRESS
+        for r in reports
+    )
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        GCOVR_BRANCHES_WARNING + GCOVR_PROGRESS,
+        GCOVR_PROGRESS + "(WARNING) Ignored gcov error\n",
+        GCOVR_PROGRESS + "(ERROR) Trouble processing gcov output\n",
+        GCOVR_PROGRESS + GCOVR_PROGRESS,
+        "(INFO) Reading coverage data... extra\n(INFO) Writing coverage report...\n",
+        GCOVR_PROGRESS.rstrip("\n"),
+        "(INFO) Writing coverage report...\n(INFO) Reading coverage data...\n",
+    ],
+    ids=[
+        "branches-warning-without-flag",
+        "warning",
+        "error",
+        "repeated",
+        "lookalike",
+        "truncated",
+        "reordered",
+    ],
+)
+def test_report_rejects_other_gcovr_stderr(tmp_path, stderr):
+    err = tmp_path / "report.err"
+    out = tmp_path / "report.out"
+    err.write_text(stderr)
+    out.write_text("")
+    result = {
+        "argv": ["/pinned/gcovr", "--json", "r.json"],
+        "returncode": 0,
+        "stdout": str(out),
+        "stderr": str(err),
+        "stdout_sha256": capture._hash(out),
+        "stderr_sha256": capture._hash(err),
+    }
+    with pytest.raises(ValueError, match="diagnostics"):
+        capture._report_successful(result)
+
+
+@pytest.mark.parametrize("stage", ["report", "profile", "finish"], ids=str)
+def test_report_diagnostic_rejected_at_every_recheck(campaign, monkeypatch, stage):
+    # report() refuses a diagnostic run; the profile checkpoint and finish()
+    # re-read the retained receipt and refuse one written after it.
+    campaign["settings"]["report_progress"] = True
+    campaign["begin"]()
+    phase = capture.PROFILES[0]
+    if stage == "report":
+        campaign["settings"]["report_error"] = True
+        with pytest.raises(ValueError, match="diagnostics"):
+            campaign["produce"](phase)
+        return
+    if stage == "profile":
+        campaign["produce"](phase, checkpoint=False)
+        key = "report-" + phase
+    else:
+        campaign["complete"]()
+        key = "report-merge"
+    receipt = campaign["run"] / "records" / (key + ".json")
+    record = json.loads(receipt.read_text())
+    err = Path(record["result"]["stderr"])
+    err.write_text(err.read_text() + "(WARNING) late gcov error\n")
+    record["result"]["stderr_sha256"] = capture._hash(err)
+    receipt.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="diagnostics"):
+        if stage == "profile":
+            capture.checkpoint(campaign["run"], phase)
+        else:
+            capture.finish(campaign["run"])
 
 
 @pytest.mark.parametrize("path", ["/opt/gcc 14/bin/gcov", "/opt/it's/gcov", "/usr/bin/gcov"])
@@ -2577,13 +2726,68 @@ def test_materialization_rechecks_copied_bytes(campaign, monkeypatch):
     original = capture._hash
 
     def digest(path):
-        if Path(path).parent == campaign["run"] / "bundle/inputs":
+        if Path(path).parent.name == "inputs" and Path(path).parent.parent.parent == campaign["run"]:
             return "0" * 64
         return original(path)
 
     monkeypatch.setattr(capture, "_hash", digest)
     with pytest.raises(ValueError, match="materialization identity mismatch"):
         capture.finish(campaign["run"])
+    # Nothing is published from the failed attempt.
+    assert not any((campaign["run"] / "bundle").iterdir())
+    assert not (campaign["run"] / "producer-inventory.json").exists()
+
+
+@pytest.mark.parametrize("failure", ["copy", "recheck"], ids=str)
+def test_failed_materialization_does_not_block_retry(campaign, monkeypatch, failure):
+    # A transient copy failure after producer-results.json is staged must not
+    # leave a partial bundle that makes the operator's retry refuse to run.
+    campaign["begin"]()
+    campaign["complete"]()
+    original_hash, original_read = capture._hash, Path.read_bytes
+    broken = {"armed": True}
+
+    def read_bytes(path):
+        if (
+            broken["armed"]
+            and failure == "copy"
+            and str(path).endswith("merged.json")
+            and any(campaign["run"].glob("bundle*/producer-results.json"))
+        ):
+            broken["fired"] = True
+            raise OSError("transient read failure")
+        return original_read(path)
+
+    def digest(path):
+        if (
+            broken["armed"]
+            and failure == "recheck"
+            and Path(path).parent.name == "inputs"
+            and Path(path).parent.parent.parent == campaign["run"]
+        ):
+            return "0" * 64
+        return original_hash(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(capture, "_hash", digest)
+    with pytest.raises((OSError, ValueError), match="transient|materialization"):
+        capture.finish(campaign["run"])
+    assert broken.get("fired") or failure == "recheck"
+    broken["armed"] = False
+    result = capture.finish(campaign["run"])
+    seal.verify_seal(
+        campaign["run"] / "bundle", result, encode(trusted_materialized_identity(campaign))
+    )
+    assert sorted(p.name for p in campaign["run"].iterdir() if p.name.startswith("bundle")) == [
+        "bundle"
+    ]
+    # A finished bundle is published once; a further finish never replaces it.
+    before = {p: p.read_bytes() for p in (campaign["run"] / "bundle").rglob("*") if p.is_file()}
+    with pytest.raises((OSError, ValueError), match="already finished|exists"):
+        capture.finish(campaign["run"])
+    assert before == {
+        p: p.read_bytes() for p in (campaign["run"] / "bundle").rglob("*") if p.is_file()
+    }
 
 
 def test_capture_main_entry_reports_unavailable(tmp_path, monkeypatch, capsys):
@@ -5591,6 +5795,36 @@ def test_capture_directory_git_error_is_not_ignored(campaign, monkeypatch):
     assert error.value.returncode == 128
     assert not run.exists()
     assert c["calls"] == []
+
+
+def test_retained_unit_outputs_stay_out_of_source_census(tmp_path):
+    # finish() compares `git ls-files --others --exclude-standard`; the unit
+    # drivers' retained outputs (manifest, headers, binaries) must not count
+    # as new source, while any other new file under ci/tests/unit still does.
+    module = Path(__file__).parents[2]
+    hooks = (module / "ci/tools/coverage.sh").read_text()
+    retained = re.findall(r'\("[A-Z_]+_TEST_OUT", "([a-z-]+)", "test_\w+"\)', hooks)
+    assert len(retained) == 6
+    repo = tmp_path / "repo"
+    (repo / "ci/tests/unit").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / ".gitignore").write_bytes((module / ".gitignore").read_bytes())
+    for name in retained:
+        for leaf in ("manifest.json", "generated_registry.h", "test_stats_vhost_registry"):
+            (repo / "ci/tests/unit" / name / leaf).parent.mkdir(exist_ok=True)
+            (repo / "ci/tests/unit" / name / leaf).write_text(name)
+    (repo / "ci/tests/unit/new_driver.c").write_text("int x;\n")
+    (repo / "ci/tests/unit/capture-other").mkdir()
+    (repo / "ci/tests/unit/capture-other/manifest.json").write_text("{}")
+    census = subprocess.run(
+        ["git", "-C", str(repo), "ls-files", "--others", "--exclude-standard"],
+        check=True, capture_output=True, text=True,
+    ).stdout.split()
+    assert sorted(census) == [
+        ".gitignore",
+        "ci/tests/unit/capture-other/manifest.json",
+        "ci/tests/unit/new_driver.c",
+    ]
 
 
 @pytest.mark.parametrize("change", ["tracked", "untracked"])

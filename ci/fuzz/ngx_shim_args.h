@@ -35,6 +35,11 @@ typedef unsigned char u_char;
 #define NGX_CONF_UNSET    -1
 #define NGX_CONF_UNSET_PTR  ((void *) -1)
 
+/* src/core/ngx_config.h; the normaliser guards its toks[] size with it. */
+#ifndef NGX_MAX_SIZE_T_VALUE
+#define NGX_MAX_SIZE_T_VALUE  ((size_t) -1)
+#endif
+
 #define NGX_HTTP_CACHE_TURBO_VARY_SUFFIX_MAX  32
 
 typedef struct {

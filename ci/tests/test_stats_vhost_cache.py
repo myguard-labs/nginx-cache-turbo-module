@@ -12,6 +12,7 @@ import re
 import socket
 import ssl
 import subprocess
+import time
 from pathlib import Path
 
 from test_stats_endpoint import frozen_bodies, nginx_quote, raw
@@ -19,6 +20,11 @@ from test_stats_vhost_registry import Server, children, require, wait_for
 
 # serve() declined before tagging the request, so $cache_turbo_status says MISS.
 DECLINED_STATUS = "MISS"
+# Held lifecycle headers finish after two holds, a reload (up to 2 x 15 s waits
+# plus 5 s probes) and three 5 s exports. The fixture's own deadline stays well
+# under nginx's header timer, so a slow run fails here instead of as a 408.
+HELD_DEADLINE = 90
+HEADER_TIMEOUT = 120
 
 
 class CacheServer(Server):
@@ -69,7 +75,7 @@ class CacheServer(Server):
             "daemon off; master_process on; worker_processes 1;\n"
             f"pid {nginx_quote(self.root / 'nginx.pid')}; error_log stderr {level};\n"
             "events { worker_connections 128; }\n"
-            "http { access_log off; keepalive_timeout 0; client_header_timeout 30s; "
+            f"http {{ access_log off; keepalive_timeout 0; client_header_timeout {HEADER_TIMEOUT}s; "
             + cert + f"cache_turbo_zone name=main 4m vhosts={capacity}; "
             + f"server {{ listen 127.0.0.1:{self.origin_port}; cache_turbo off; "
             "location / { add_header Cache-Control public,max-age=600; "
@@ -134,7 +140,9 @@ class CacheServer(Server):
                             "body": body.decode(), "headers": headers})
         self.account(label, outcome, drops, vhost_outcome)
 
-    def complete(self, connection, path, label, outcome, old_pid):
+    def complete(self, connection, path, label, outcome, old_pid, held_since):
+        elapsed = time.monotonic() - held_since
+        require(elapsed < HELD_DEADLINE, "cache-native-held-deadline", elapsed)
         connection.sendall(b"\r\n")
         response = http.client.HTTPResponse(connection)
         response.begin()
@@ -192,6 +200,7 @@ def lifecycle(args):
         before = server.reload(["alpha", "beta"], 4)
         wait_for(lambda: children(server.process.pid) == {before["pid"]}, "cache-native-warm-retired")
         server.exports()
+        held_since = time.monotonic()
         for path in ("/cache/seed", "/cache/old-miss"):
             held.append(server.hold(path))
         new = server.reload(["beta", "alpha", "gamma"], 4)
@@ -203,9 +212,9 @@ def lifecycle(args):
             require(re.search(rf"\[debug\] {server.process.pid}#\d+: free: {before['cycle_pool']}, unused:",
                               (server.root / "error.log").read_text()),
                     "cache-native-master-old-config-pool-destroyed")
-        server.complete(held[0], "/cache/seed", "alpha", "hit", before["pid"])
+        server.complete(held[0], "/cache/seed", "alpha", "hit", before["pid"], held_since)
         held.pop(0)
-        server.complete(held[0], "/cache/old-miss", "alpha", "miss", before["pid"])
+        server.complete(held[0], "/cache/old-miss", "alpha", "miss", before["pid"], held_since)
         held.pop(0)
         wait_for(lambda: before["pid"] not in children(server.process.pid), "cache-native-old-retired")
         server.request("/cache/old-miss", "beta", "hit")

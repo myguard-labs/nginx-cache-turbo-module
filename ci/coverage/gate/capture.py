@@ -722,6 +722,11 @@ def _validate(plan):
             }
         ):
             raise ValueError("invalid input roles")
+        for role in [r for r in item["roles"] if r in _seal.SINGLE]:
+            # A seal singleton declared twice cannot seal; refuse it before
+            # any profile runs. Zero base reports stays a pending capture.
+            if role in roles:
+                raise ValueError(f"{role}: singleton input role declared twice")
         roles.update(item["roles"])
     # Producer capture can precede the separate baseline qualification. A
     # declared base report remains mandatory and hash-bound like every input.
@@ -925,7 +930,7 @@ def _validate(plan):
             step_ids.add(step["id"])
         report_spec = profile["report"]
         _seal._object(report_spec, "path arguments", "report")  # pylint: disable=protected-access
-        _argv(report_spec["arguments"])
+        _report_arguments(report_spec["arguments"])
         name = str(_path(report_spec["path"]))
         if name in outputs or name in paths:
             raise ValueError("duplicate report path")
@@ -951,7 +956,7 @@ def _validate(plan):
                     "link input outside profile compilation/static inventory"
                 )
     _seal._object(plan["merge"], "path arguments", "merge")  # pylint: disable=protected-access
-    _argv(plan["merge"]["arguments"])
+    _report_arguments(plan["merge"]["arguments"])
     name = str(_path(plan["merge"]["path"]))
     if name in outputs or name in paths:
         raise ValueError("duplicate merged report path")
@@ -1127,6 +1132,44 @@ def _successful(result, diagnostics=False):
         diagnostics and Path(result["stderr"]).read_bytes().strip()
     ):
         raise ValueError("capture command failed or gcov diagnostics lost")
+
+
+# gcovr 7.2 logs these to stderr on every successful run; the deprecation
+# warning comes from the --branches flag itself, at argument-parse time.
+_GCOVR_PROGRESS = (
+    b"(INFO) Reading coverage data...\n",
+    b"(INFO) Writing coverage report...\n",
+)
+_GCOVR_BRANCHES_WARNING = (
+    b"(WARNING) Deprecated option --branches used, "
+    b"please use '--txt-metric branch' instead.\n"
+)
+
+
+def _report_successful(result):
+    """gcovr progress is the only tolerated report stderr, in gcovr's order.
+
+    Every other byte, including warnings and errors gcovr still logs under
+    --gcov-ignore-errors=all, stays a lost diagnostic.
+    """
+    _successful(result)
+    allowed = [
+        *([_GCOVR_BRANCHES_WARNING] if "--branches" in result["argv"] else []),
+        *_GCOVR_PROGRESS,
+    ]
+    lines = Path(result["stderr"]).read_bytes().splitlines(keepends=True)
+    if lines != [line for line in allowed if line in lines]:
+        raise ValueError("capture command failed or gcov diagnostics lost")
+
+
+def _report_arguments(arguments):
+    """The capture pins gcov itself; a planned report cannot choose another."""
+    _argv(arguments)
+    if any(
+        arg == "--gcov-executable" or arg.startswith("--gcov-executable=")
+        for arg in arguments
+    ):
+        raise ValueError("planned report arguments set --gcov-executable")
 
 
 def _evidence(path, result):
@@ -1795,6 +1838,12 @@ def _gcov_environment(path):
     return {"GCOV": shlex.quote(path)}
 
 
+def _gcov_option(path):
+    """A gcovr.cfg under --root outranks $GCOV; only the command line beats
+    it, and argparse keeps the last value, so this goes after the plan's."""
+    return ["--gcov-executable", shlex.quote(path)]
+
+
 def report(directory, arguments):
     directory, state = _state(directory)
     plan = state["plan"]
@@ -1827,11 +1876,11 @@ def report(directory, arguments):
     result = _run(
         directory,
         "report-" + str(phase),
-        [tool["path"], *arguments],
+        [tool["path"], *arguments, *_gcov_option(gcov["path"])],
         plan["source_root"],
         _gcov_environment(gcov["path"]),
     )
-    _successful(result, diagnostics=True)
+    _report_successful(result)
     _write(
         directory / "records" / ("report-" + str(phase) + ".json"),
         {"result": result, "sha256": _hash(expected["path"])},
@@ -2091,7 +2140,7 @@ def checkpoint(directory, phase):
                 target[number] = (count, branches)
     report_receipt = directory / "records" / ("report-" + phase + ".json")
     report_record = _json(report_receipt)
-    _successful(report_record["result"], diagnostics=True)
+    _report_successful(report_record["result"])
     artifacts.extend(_evidence(report_receipt, report_record["result"]))
     report_path = profile["report"]["path"]
     if report_record["sha256"] != _hash(report_path):
@@ -2142,7 +2191,7 @@ def finish(directory):
                 )
     report_path = plan["merge"]["path"]
     report_record = _json(directory / "records" / "report-merge.json")
-    _successful(report_record["result"], diagnostics=True)
+    _report_successful(report_record["result"])
     artifacts.extend(
         _evidence(directory / "records" / "report-merge.json", report_record["result"])
     )
@@ -2186,6 +2235,50 @@ def finish(directory):
         ),
     }
     bundle = directory / "bundle"
+    if any(bundle.iterdir()) or (directory / "producer-inventory.json").exists():
+        raise ValueError("capture already finished; its bundle is never replaced")
+    # Materialize into a private attempt directory and publish it as the
+    # bundle only after every copy is rechecked, so a failed attempt leaves
+    # nothing behind that blocks the operator's retry.
+    attempt = 0
+    while True:
+        staging = directory / ("bundle.attempt-" + str(attempt))
+        try:
+            staging.mkdir()
+            break
+        except FileExistsError:
+            attempt += 1
+    try:
+        files = _materialize(staging, receipt, artifacts)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    staging.replace(bundle)
+    files["paths.json"] = {"path": "paths.json", "roles": ["generated"]}
+    identity = copy.deepcopy(plan["identity"])
+    identity.update(source_root=str(bundle), files=[files[k] for k in sorted(files)])
+    _write(
+        directory / "producer-inventory.json",
+        {
+            "schema_version": 1,
+            "seal_status": receipt["seal_status"],
+            "identity": _snapshot(bundle, identity),
+        },
+    )
+    if receipt["seal_status"] == "pending-required-base-report":
+        return None
+    manifest = assemble_fixture_seal(
+        bundle, json.dumps({"schema_version": 1, "identity": identity}).encode()
+    )
+    with (directory / "seal.json").open("xb") as stream:
+        stream.write(manifest)
+    # No expected.json is emitted. Hashing this same output again cannot create
+    # the independent trusted expectations required by verify_seal().
+    return manifest
+
+
+def _materialize(bundle, receipt, artifacts):
+    """Copy every artifact into the attempt directory and recheck its bytes."""
     _write(bundle / "producer-results.json", receipt)
     files = {
         "producer-results.json": {
@@ -2217,27 +2310,7 @@ def finish(directory):
             set(files[target]["roles"]) | set(item["roles"])
         )
     _write(bundle / "paths.json", mapping)
-    files["paths.json"] = {"path": "paths.json", "roles": ["generated"]}
-    identity = copy.deepcopy(plan["identity"])
-    identity.update(source_root=str(bundle), files=[files[k] for k in sorted(files)])
-    _write(
-        directory / "producer-inventory.json",
-        {
-            "schema_version": 1,
-            "seal_status": receipt["seal_status"],
-            "identity": _snapshot(bundle, identity),
-        },
-    )
-    if receipt["seal_status"] == "pending-required-base-report":
-        return None
-    manifest = assemble_fixture_seal(
-        bundle, json.dumps({"schema_version": 1, "identity": identity}).encode()
-    )
-    with (directory / "seal.json").open("xb") as stream:
-        stream.write(manifest)
-    # No expected.json is emitted. Hashing this same output again cannot create
-    # the independent trusted expectations required by verify_seal().
-    return manifest
+    return files
 
 
 def main(argv=None):
