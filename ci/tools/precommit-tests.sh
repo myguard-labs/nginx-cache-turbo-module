@@ -43,7 +43,14 @@
 # Env:
 #   PRECOMMIT_TESTS=auto|require|off   require: a missing build/tool FAILS
 #                                      instead of printing a loud SKIP
-#   PRECOMMIT_BUILD_DIR  (default $ROOT/.build)
+#   PRECOMMIT_BUILD_DIR  (default $ROOT/.build when unset)
+#                        An EXPLICIT override fails closed, never a SKIP:
+#                        set but empty, missing or not a directory = exit 2;
+#                        a directory holding no configured build for a
+#                        build|testkit row = FAIL (exit 1) even in auto mode.
+#                        Unset and no build under $ROOT/.build keeps the loud
+#                        auto-mode SKIP (require mode FAILS). PRECOMMIT_TESTS=off
+#                        is checked first and stays the only opt-out.
 #   PRECOMMIT_TEST_PORT  (default 19400; outside CI's 18870-18999 band)
 #   PRECOMMIT_REDIS_SERVER / PRECOMMIT_MEMCACHED_SERVER
 #                        L2 server binaries handed to run_named.py when a
@@ -60,6 +67,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="${PRECOMMIT_ROOT:-$(cd "$HERE/../.." && pwd)}"
 MAP="$ROOT/ci/tools/precommit-test-map.tsv"
 MODE="${PRECOMMIT_TESTS:-auto}"
+BUILD_EXPLICIT=0
+[ "${PRECOMMIT_BUILD_DIR+x}" = x ] && BUILD_EXPLICIT=1
 BUILD_DIR="${PRECOMMIT_BUILD_DIR:-$ROOT/.build}"
 PORT="${PRECOMMIT_TEST_PORT:-19400}"
 DRY=0
@@ -87,6 +96,16 @@ case "$MODE" in
     off) echo "precommit-tests: PRECOMMIT_TESTS=off -- no tests run" >&2; exit 0 ;;
     *) echo "precommit-tests: PRECOMMIT_TESTS must be auto|require|off" >&2; exit 2 ;;
 esac
+
+if [ "$BUILD_EXPLICIT" = 1 ]; then
+    # An explicit override must name a real directory; an empty value would
+    # otherwise silently fall back to the default and hide the mistake.
+    if [ -z "$PRECOMMIT_BUILD_DIR" ]; then
+        echo "precommit-tests: PRECOMMIT_BUILD_DIR is set but empty (unset it to use \$ROOT/.build)" >&2; exit 2
+    fi
+    [ -d "$PRECOMMIT_BUILD_DIR" ] \
+        || { echo "precommit-tests: PRECOMMIT_BUILD_DIR is not a directory: $PRECOMMIT_BUILD_DIR" >&2; exit 2; }
+fi
 
 PCT_TMP="$(mktemp -d "${TMPDIR:-/tmp}/precommit-tests.XXXXXX")"
 trap 'rm -rf "$PCT_TMP"' EXIT
@@ -384,6 +403,9 @@ for row in "${SEL[@]}"; do
     if ! why="$(need_ok "$needs")"; then
         if [ "$MODE" = require ]; then
             echo "precommit-tests: FAIL (PRECOMMIT_TESTS=require): $why; needed by: $cmd" >&2
+            rc=1
+        elif [ "$BUILD_EXPLICIT" = 1 ] && { [ "$needs" = build ] || [ "$needs" = testkit ]; }; then
+            echo "precommit-tests: FAIL (explicit PRECOMMIT_BUILD_DIR): $why; needed by: $cmd" >&2
             rc=1
         else
             echo "precommit-tests: *** SKIP *** (NOT RUN): $why; needed by: $cmd" >&2

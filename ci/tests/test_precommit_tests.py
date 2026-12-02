@@ -29,9 +29,10 @@ REAL_MAP = REPO / "ci" / "tools" / "precommit-test-map.tsv"
 def sh(*args, root=None, env=None, cwd=None):
     e = dict(os.environ)
     e.pop("PRECOMMIT_TESTS", None)
+    # Unset by default: an explicit override is fail-closed (tested below).
+    e.pop("PRECOMMIT_BUILD_DIR", None)
     if root is not None:
         e["PRECOMMIT_ROOT"] = str(root)
-        e["PRECOMMIT_BUILD_DIR"] = str(root / ".build")
     e.update(env or {})
     return subprocess.run(
         ["bash", str(SELECTOR), *args],
@@ -115,6 +116,63 @@ class FakeRepo(unittest.TestCase):
         r = self.run_sel("src/needs_build.c", env={"PRECOMMIT_TESTS": "require"})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("RAN-BUILD", r.stdout)
+
+    def test_explicit_empty_build_dir_is_usage_error(self):
+        r = self.run_sel("src/needs_build.c", env={"PRECOMMIT_BUILD_DIR": ""})
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("set but empty", r.stderr)
+        self.assertNotIn("RAN-BUILD", r.stdout)
+
+    def test_explicit_missing_build_dir_is_usage_error(self):
+        r = self.run_sel("src/needs_build.c",
+                         env={"PRECOMMIT_BUILD_DIR": str(self.root / "nope")})
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("not a directory", r.stderr)
+
+    def test_explicit_file_build_dir_is_usage_error(self):
+        f = self.root / "plainfile"
+        f.write_text("x")
+        r = self.run_sel("src/needs_build.c", env={"PRECOMMIT_BUILD_DIR": str(f)})
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("not a directory", r.stderr)
+
+    def test_explicit_valid_build_dir_runs(self):
+        d = self.root / "elsewhere" / "nginx-9.9.9" / "objs"
+        d.mkdir(parents=True)
+        (d / "nginx").write_text("#!/bin/sh\n")
+        (d / "nginx").chmod(0o755)
+        r = self.run_sel("src/needs_build.c",
+                         env={"PRECOMMIT_BUILD_DIR": str(self.root / "elsewhere")})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("RAN-BUILD", r.stdout)
+        self.assertNotIn("SKIP", r.stderr)
+
+    def test_explicit_dir_without_build_fails_in_auto(self):
+        scratch = self.root / "scratch"
+        scratch.mkdir()
+        r = self.run_sel("src/needs_build.c", env={"PRECOMMIT_BUILD_DIR": str(scratch)})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertNotIn("RAN-BUILD", r.stdout)
+        self.assertIn("FAIL (explicit PRECOMMIT_BUILD_DIR)", r.stderr)
+        self.assertNotIn("*** SKIP ***", r.stderr)
+
+    def test_explicit_dir_without_build_does_not_fail_none_rows(self):
+        scratch = self.root / "scratch"
+        scratch.mkdir()
+        r = self.run_sel("src/a.c", env={"PRECOMMIT_BUILD_DIR": str(scratch)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("RAN-A", r.stdout)
+
+    def test_unset_build_dir_without_build_stays_loud_skip(self):
+        r = self.run_sel("src/needs_build.c")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("*** SKIP ***", r.stderr)
+
+    def test_off_precedes_explicit_empty_build_dir(self):
+        r = self.run_sel("src/needs_build.c",
+                         env={"PRECOMMIT_TESTS": "off", "PRECOMMIT_BUILD_DIR": ""})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("RAN-BUILD", r.stdout)
 
     FLAVOR_MAP = (
         "src/a.c\tbuild\techo RAN-PLAIN-ROW NGX_OBJS=$NGX_OBJS\n"
