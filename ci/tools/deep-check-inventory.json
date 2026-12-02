@@ -51,6 +51,10 @@
       "sha256": "fbe8ff7e0bd2bd89f9c2134d07aab688861d77f06a20759799a61790f66236e8"
     },
     {
+      "name": "Replay recorded regressions",
+      "sha256": "8a1cc8438f3cd10a1c5ae3a91272d70c0b0c93332aed530e8690764e8cbee7db"
+    },
+    {
       "name": "Fuzz targets concurrently",
       "sha256": "3fa05a257f453a590ede70b81fb10d18e5dae78436216dd3dc7eb934e51b085e"
     },
@@ -121,6 +125,10 @@
     {
       "name": "Build fuzz targets",
       "sha256": "fbe8ff7e0bd2bd89f9c2134d07aab688861d77f06a20759799a61790f66236e8"
+    },
+    {
+      "name": "Replay recorded regressions",
+      "sha256": "8a1cc8438f3cd10a1c5ae3a91272d70c0b0c93332aed530e8690764e8cbee7db"
     },
     {
       "name": "Fuzz targets concurrently",
@@ -195,6 +203,10 @@
     {
       "name": "Build fuzz targets",
       "sha256": "fbe8ff7e0bd2bd89f9c2134d07aab688861d77f06a20759799a61790f66236e8"
+    },
+    {
+      "name": "Replay recorded regressions",
+      "sha256": "8a1cc8438f3cd10a1c5ae3a91272d70c0b0c93332aed530e8690764e8cbee7db"
     },
     {
       "name": "Fuzz targets concurrently",

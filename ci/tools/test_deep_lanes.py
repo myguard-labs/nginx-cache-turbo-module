@@ -470,6 +470,29 @@ class DeepLanes(unittest.TestCase):
         self.assertEqual(digest["fuzz-a"], digest["fuzz-b"])
         self.assertEqual(digest["fuzz-a"], digest["fuzz-c"])
 
+    def test_fuzz_replay_precedes_fuzz_and_is_required(self):
+        """Each fuzz lane replays recorded regressions between build and fuzz."""
+        for lane, group in {
+            "D-fuzz-a": "fuzz-a",
+            "D-fuzz-b": "fuzz-b",
+            "D-compat": "fuzz-c",
+        }.items():
+            job = WORKFLOW["jobs"][lane]
+            steps = job["steps"]
+            names = [s["name"] for s in steps]
+            build = names.index(group + " / Build fuzz targets")
+            replay = names.index(group + " / Replay recorded regressions")
+            fuzz = names.index(group + " / Fuzz targets concurrently")
+            self.assertTrue(build < replay < fuzz, group)
+            self.assertEqual(steps[replay]["run"].strip(), "bash ci/fuzz/replay-regressions.sh")
+            rid = steps[replay]["id"]
+            self.assertIn(
+                f"steps.{steps[build]['id']}.outcome == 'success'", steps[replay]["if"]
+            )
+            self.assertIn(f"steps.{rid}.outcome == 'success'", steps[fuzz]["if"])
+            verdict_step = next(s for s in steps if s.get("id") == "verdict")
+            self.assertIn(rid, verdict_step["env"]["LANE_REQUIRED"].split())
+
     def test_actions_and_private_outputs(self):
         for lane, job in WORKFLOW["jobs"].items():
             self.assertEqual(job["steps"][0]["with"]["persist-credentials"], False)

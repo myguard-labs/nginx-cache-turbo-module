@@ -141,7 +141,9 @@ when it is the complete header. It is covered by
 `ci/tests/test_fuzz_targets_registry.py`.
 
 A registry row is not enough for the PR gate. The Static "Replay recorded
-regressions" step also needs `regressions/<target>/` to hold at least one
+regressions" step and each Deep fuzz lane's "Replay recorded regressions" step
+(before its long fuzz, which runs only if the replay passed) both run
+`replay-regressions.sh`, which also needs `regressions/<target>/` to hold at least one
 recorded unit (a file other than `README.md`) that replays clean with
 `./<target> -runs=1`; a missing directory or one holding only `README.md` fails
 the step. Add the directory and a first pin (see `regressions/README.md`) in the
