@@ -11,13 +11,16 @@ purpose-built map whose commands just echo a marker, so "ran / did not run" is
 observable without any build. Real-map cases use --dry-run only.
 """
 
+import contextlib
 import fnmatch
 import os
 import pathlib
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent.parent
@@ -31,6 +34,9 @@ def sh(*args, root=None, env=None, cwd=None):
     e.pop("PRECOMMIT_TESTS", None)
     # Unset by default: an explicit override is fail-closed (tested below).
     e.pop("PRECOMMIT_BUILD_DIR", None)
+    # Host overrides would change the shard plan under test.
+    e.pop("PRECOMMIT_TEST_PORT", None)
+    e.pop("PRECOMMIT_TEST_SHARDS", None)
     if root is not None:
         e["PRECOMMIT_ROOT"] = str(root)
     e.update(env or {})
@@ -480,10 +486,24 @@ class AreaL2(unittest.TestCase):
         r = self.run_sel({"PRECOMMIT_REDIS_SERVER": "fake-redis",
                           "PRECOMMIT_MEMCACHED_SERVER": "fake-mc"})
         self.assertEqual(r.returncode, 0, r.stderr)
-        args = next(line for line in r.stdout.splitlines()
-                    if line.startswith("RUN ")).split()
+        runs = [line.split() for line in r.stdout.splitlines()
+                if line.startswith("RUN ")]
         clean = "test_tagidx_purge_reports_degraded_after_dropped_index_write"
         mutator = "test_l9_tag_index_drop_is_observable"
+        with_clean = [a for a in runs if clean in a]
+        with_mutator = [a for a in runs if mutator in a]
+        self.assertEqual((len(with_clean), len(with_mutator)), (1, 1), runs)
+        # Different shards own different nginx zones, so the drop cannot reach
+        # the clean leg; in one shard the clean leg must come first.
+        if with_clean[0] is with_mutator[0]:
+            args = with_clean[0]
+            self.assertLess(args.index(clean), args.index(mutator))
+        one = self.run_sel({"PRECOMMIT_REDIS_SERVER": "fake-redis",
+                            "PRECOMMIT_MEMCACHED_SERVER": "fake-mc",
+                            "PRECOMMIT_TEST_SHARDS": "1"})
+        self.assertEqual(one.returncode, 0, one.stderr)
+        args = next(line for line in one.stdout.splitlines()
+                    if line.startswith("RUN ")).split()
         self.assertLess(args.index(clean), args.index(mutator))
 
     def test_trailing_comment_after_signature_still_lists_test(self):
@@ -504,6 +524,341 @@ class AreaL2(unittest.TestCase):
                           "PRECOMMIT_MEMCACHED_SERVER": "fake-mc"})
         self.assertEqual(r.returncode, 1)
         self.assertIn("redis-server is not available", r.stderr)
+
+
+FAKE_RUNNER = """\
+import os
+import sys
+import time
+args = sys.argv[1:]
+port = args[args.index("--port") + 1]
+names = [a for a in args if a.startswith("test_")]
+print("RUN", *args)
+hang = os.environ.get("FAKE_HANG")
+if hang:
+    if os.environ.get("FAKE_IGNORE_INT"):
+        import signal
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+    open(os.path.join(hang, "started." + port), "w").close()
+    try:
+        time.sleep(60)
+    except KeyboardInterrupt:
+        open(os.path.join(hang, "intr." + port), "w").close()
+        sys.exit(130)
+for n in names:
+    if n == os.environ.get("FAKE_FAIL"):
+        print(f"Traceback: in {n}\\nAssertionError: boom", file=sys.stderr)
+        sys.exit(1)
+    print(f"PASS {n}")
+if os.environ.get("FAKE_TEARDOWN_FAIL") == port:
+    print("assert_clean_logs: [alert] found", file=sys.stderr)
+    sys.exit(1)
+"""
+
+
+def selector_default(name):
+    m = re.search(rf'^{name}="\$\{{PRECOMMIT_TEST_\w+:-(\d+)\}}"$',
+                  SELECTOR.read_text(), re.MULTILINE)
+    if m is None:
+        m = re.search(rf"^{name}=(\d+)$", SELECTOR.read_text(), re.MULTILINE)
+    return int(m.group(1))
+
+
+class AreaShards(unittest.TestCase):
+    """Parallel @area shards: exact partition, failure propagation, disjoint
+    port bands and unchanged gating (CI-P5-AREA-WALL)."""
+
+    N = 11  # not a multiple of the default shard count
+
+    def setUp(self):
+        # unittest cleanups span setUp and the test; a with block cannot.  # pylint: disable=R1732
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.root = pathlib.Path(self._td.name)
+        tools = self.root / "ci" / "tools"
+        (tools / "areas").mkdir(parents=True)
+        self.names = [f"test_t{i:02d}" for i in range(1, self.N + 1)]
+        body = "".join(f"def {n}():\n    pass\n" for n in self.names[1:])
+        (tools / "areas" / "fx.py").write_text(
+            f"def {self.names[0]}(ng, redis):\n    pass\n" + body)
+        (tools / "run_named.py").write_text(FAKE_RUNNER)
+        (self.root / "map.tsv").write_text("src/x.c\tbuild\t@area fx\n")
+        objs = self.root / ".build" / "nginx-9.9.9" / "objs"
+        objs.mkdir(parents=True)
+        self.ngx = objs / "nginx"
+        self.ngx.write_text("#!/bin/sh\necho NGX_HTTP_CACHE_TURBO_TEST_FAULTS=1\n")
+        self.ngx.chmod(0o755)
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        for n in ("fake-redis", "fake-mc"):
+            f = bindir / n
+            f.write_text("#!/bin/sh\n")
+            f.chmod(0o755)
+        self.env = {"PATH": f"{bindir}:{os.environ['PATH']}",
+                    "PRECOMMIT_TESTS": "require",
+                    "PRECOMMIT_REDIS_SERVER": "fake-redis",
+                    "PRECOMMIT_MEMCACHED_SERVER": "fake-mc"}
+
+    def run_sel(self, **env):
+        e = dict(self.env)
+        e.update(env)
+        return sh("--map", str(self.root / "map.tsv"), "--files", "src/x.c",
+                  root=self.root, env=e)
+
+    @staticmethod
+    def runs(r):
+        """[(port, [names...], argv)] per run_named.py invocation."""
+        out = []
+        for line in r.stdout.splitlines():
+            if line.startswith("RUN "):
+                a = line.split()[1:]
+                out.append((int(a[a.index("--port") + 1]),
+                            [x for x in a if x.startswith("test_")], a))
+        return out
+
+    def test_partition_runs_every_test_exactly_once(self):
+        r = self.run_sel()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        runs = self.runs(r)
+        k = selector_default("SHARDS")
+        self.assertEqual(len(runs), k)
+        flat = [n for _, names, _ in runs for n in names]
+        self.assertEqual(sorted(flat), self.names)  # no drop, no duplicate
+        self.assertEqual(len(flat), len(set(flat)))
+        for s, (_, names, _) in enumerate(runs):
+            self.assertEqual(names, self.names[s::k])  # round-robin, file order
+            self.assertRegex(r.stdout, rf"shard {s + 1}/{k} PASS \({len(names)} tests, "
+                                       r"\d+\.\ds, ports \d+-\d+\)")
+        self.assertEqual(r.stdout.count("\nPASS test_"), self.N)
+
+    def test_assignment_is_deterministic(self):
+        a, b = self.run_sel(), self.run_sel()
+        self.assertEqual(a.returncode, 0, a.stderr)
+
+        def plan(r):  # shard wall times legitimately differ between runs
+            return re.sub(r"\d+\.\ds", "T", r.stdout)
+
+        self.assertEqual(plan(a), plan(b))
+
+    def test_shard_count_capped_by_test_count(self):
+        r = self.run_sel(PRECOMMIT_TEST_SHARDS="8")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.runs(r)), 8)
+        (self.root / "ci/tools/areas/fx.py").write_text(
+            "def test_a():\n    pass\ndef test_b():\n    pass\n")
+        r = self.run_sel(PRECOMMIT_TEST_SHARDS="8")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([names for _, names, _ in self.runs(r)],
+                         [["test_a"], ["test_b"]])
+
+    def test_one_shard_is_the_single_process_run(self):
+        r = self.run_sel(PRECOMMIT_TEST_SHARDS="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        runs = self.runs(r)
+        self.assertEqual([(p, n) for p, n, _ in runs],
+                         [(selector_default("PORT"), self.names)])
+        self.assertNotIn("shard 1/1", r.stdout)
+
+    def test_bad_shard_count_is_usage_error(self):
+        for bad in ("0", "9", "x", "-1", "08x"):
+            r = self.run_sel(PRECOMMIT_TEST_SHARDS=bad)
+            self.assertEqual(r.returncode, 2, (bad, r.stderr))
+            self.assertIn("PRECOMMIT_TEST_SHARDS must be 1..8", r.stderr)
+            self.assertNotIn("RUN ", r.stdout)
+
+    def test_band_beyond_safe_range_is_usage_error(self):
+        floor = 32768
+        rng = pathlib.Path("/proc/sys/net/ipv4/ip_local_port_range")
+        if rng.exists():
+            floor = int(rng.read_text(encoding="ascii").split()[0])
+        # 4 bands of 64 end exactly at floor - 1: allowed; one more port is not.
+        ok = self.run_sel(PRECOMMIT_TEST_PORT=str(floor - 256))
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        for bad in (str(floor - 255), "1023", "abc"):
+            r = self.run_sel(PRECOMMIT_TEST_PORT=bad)
+            self.assertEqual(r.returncode, 2, (bad, r.stderr))
+            self.assertNotIn("RUN ", r.stdout)
+
+    def test_failing_shard_fails_group_and_names_the_test(self):
+        k = selector_default("SHARDS")
+        bad = self.names[5]  # shard index 5 % k
+        r = self.run_sel(FAKE_FAIL=bad)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        s = 5 % k
+        self.assertIn(f"FAIL shard {s + 1}/{k}", r.stderr)
+        self.assertIn(f"{bad} did not pass", r.stderr)
+        self.assertIn(f"in {bad}", r.stderr)  # the shard's own traceback
+        self.assertIn("precommit-tests: FAIL: @area fx", r.stderr)
+        # The other shards still ran to completion.
+        for i, n in enumerate(self.names):
+            if i % k != s:
+                self.assertIn(f"PASS {n}", r.stdout)
+
+    def interrupt_run(self, ignore_int=False):
+        """Start a hanging sharded run, send SIGINT, return (rc, secs, marks).
+
+        ignore_int makes the fake shards ignore SIGINT (a stuck shard)."""
+        k = selector_default("SHARDS")
+        marks = self.root / "marks"
+        marks.mkdir()
+        env = dict(os.environ, **self.env, PRECOMMIT_ROOT=str(self.root),
+                   FAKE_HANG=str(marks))
+        for v in ("PRECOMMIT_TEST_PORT", "PRECOMMIT_TEST_SHARDS", "PRECOMMIT_BUILD_DIR"):
+            env.pop(v, None)
+        if ignore_int:
+            env["FAKE_IGNORE_INT"] = "1"
+        # Start from a default SIGINT so the test does not depend on how the
+        # test runner itself was started (children inherit the disposition).
+        old = signal.signal(signal.SIGINT, signal.SIG_DFL)
+        try:
+            proc = subprocess.Popen(  # pylint: disable=R1732
+                ["bash", str(SELECTOR), "--map", str(self.root / "map.tsv"),
+                 "--files", "src/x.c"], env=env, cwd=self.root,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True)
+        finally:
+            signal.signal(signal.SIGINT, old)
+        with proc as p:
+            try:
+                deadline = time.monotonic() + 20
+                while len(list(marks.glob("started.*"))) < k and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                self.assertEqual(len(list(marks.glob("started.*"))), k)
+                t0 = time.monotonic()
+                p.send_signal(signal.SIGINT)
+                rc = p.wait(timeout=20)
+                return rc, time.monotonic() - t0, marks
+            finally:  # a failed run must not leave hanging fake shards
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(p.pid, signal.SIGKILL)
+
+    def test_interrupt_reaches_every_running_shard_promptly(self):
+        # A `&` job of a non-interactive shell starts with SIGINT ignored, and
+        # python then never raises KeyboardInterrupt; the selector must undo
+        # that or Ctrl-C waits for every shard to finish.
+        rc, secs, marks = self.interrupt_run()
+        self.assertEqual(rc, 130)
+        self.assertLess(secs, 20)
+        self.assertEqual(len(list(marks.glob("intr.*"))), selector_default("SHARDS"))
+
+    def test_interrupt_of_a_stuck_shard_is_bounded(self):
+        # Shards that keep ignoring SIGINT are terminated after the grace
+        # period instead of the hook waiting for the whole test list.
+        rc, secs, marks = self.interrupt_run(ignore_int=True)
+        self.assertEqual(rc, 130)
+        self.assertGreater(secs, 4)  # the grace period was really used
+        self.assertLess(secs, 20)
+        self.assertEqual(list(marks.glob("intr.*")), [])  # SIGINT was ignored
+
+    def test_teardown_failure_of_a_shard_fails_group(self):
+        k = selector_default("SHARDS")
+        port = selector_default("PORT") + 64 * (k - 1)
+        r = self.run_sel(FAKE_TEARDOWN_FAIL=str(port))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"FAIL shard {k}/{k}", r.stderr)
+        self.assertIn("teardown/log check failed", r.stderr)
+
+    def test_each_shard_has_its_own_band_and_l2_servers(self):
+        r = self.run_sel()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        base = selector_default("PORT")
+        runs = self.runs(r)
+        self.assertEqual([p for p, _, _ in runs],
+                         [base + 64 * s for s in range(len(runs))])
+        for _, _, argv in runs:
+            self.assertIn("--redis-server", argv)
+            self.assertIn("--memcached-server", argv)
+            self.assertIn("--fault-injection", argv)
+
+    def test_fault_only_tests_are_dropped_before_partition(self):
+        self.ngx.write_text("#!/bin/sh\necho plain\n")
+        gated = self.names[2]
+        (self.root / "ci/tools/test_runtime.py").write_text(
+            "def run_all(ng, origin):\n"
+            "    if ng.fault_injection:\n"
+            f"        {gated}()\n")
+        r = self.run_sel()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"SKIP fault-only {gated}", r.stdout)
+        flat = [n for _, names, argv in self.runs(r) for n in names
+                if "--fault-injection" not in argv]
+        self.assertEqual(sorted(flat), [n for n in self.names if n != gated])
+
+    def test_stale_build_is_skip_or_require_fail(self):
+        src = self.root / "src"
+        src.mkdir()
+        (src / "ngx_http_cache_turbo_x.c").write_text("x\n")
+        os.utime(self.ngx, (1, 1))
+        r = self.run_sel(PRECOMMIT_TESTS="auto")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("*** SKIP *** (NOT RUN): stale build", r.stderr)
+        self.assertEqual(self.runs(r), [])
+        r = self.run_sel()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("PRECOMMIT_TESTS=require): stale build", r.stderr)
+        self.assertEqual(self.runs(r), [])
+
+    def test_dry_run_lists_shards_and_runs_nothing(self):
+        r = sh("--map", str(self.root / "map.tsv"), "--dry-run", "--files",
+               "src/x.c", root=self.root, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.runs(r), [])
+        self.assertRegex(r.stdout, r"\n  shards \[fx\]: up to 4 parallel "
+                         r"run_named\.py \(test i -> shard i mod 4\), "
+                         r"ports 20224-20479\n")
+
+
+class PortBands(unittest.TestCase):
+    """The default shard bands (all SHARD_MAX of them) stay clear of every CI
+    band, the ci/t pinned ports and every other port literal in ci/."""
+
+    def bands(self):
+        base = selector_default("PORT")
+        width = selector_default("PORT_BAND")
+        return base, base + width * selector_default("SHARD_MAX") - 1, width
+
+    def test_width_matches_ci_band_and_fixture_offsets(self):
+        lo, hi, width = self.bands()
+        lint = (REPO / "ci/tools/lint-ci-ports.sh").read_text()
+        self.assertEqual(width, int(re.search(r"^BAND_WIDTH=(\d+)$", lint, re.MULTILINE).group(1)))
+        cfg = (REPO / "ci/tools/nginx_config.py").read_text()
+        table = cfg[cfg.index("PORT_OFFSETS"):]
+        table = table[:table.index("\n}\n")]
+        offsets = [int(x) for x in re.findall(r":\s*(\d+),", table)]
+        self.assertTrue(offsets)
+        self.assertLess(max(offsets), width)
+        self.assertLess(hi, 32768)
+        self.assertGreaterEqual(lo, 1024)
+
+    def test_clear_of_ci_bands(self):
+        lo, hi, _ = self.bands()
+        ci = set()
+        for wf in sorted((REPO / ".github/workflows").glob("*.y*ml")):
+            for m in re.finditer(r'TEST_BASE_PORT:\s*"?(\d+)', wf.read_text()):
+                ci.add(int(m.group(1)))
+        self.assertTrue(ci, "no CI bands found")
+        for b in sorted(ci):
+            self.assertTrue(b + 63 < lo or b > hi, f"CI band {b}-{b + 63} overlaps {lo}-{hi}")
+
+    def test_clear_of_pinned_and_documented_ports(self):
+        lo, hi, _ = self.bands()
+        hits = []
+        pat = re.compile(r"(?<![\w.])(\d{4,5})(?![\w.])")
+        for path in sorted((REPO / "ci").rglob("*")):
+            if (not path.is_file() or path in (SELECTOR, pathlib.Path(__file__).resolve())
+                    or path.suffix not in (".sh", ".py", ".t", ".pm", ".yml", ".md", "")):
+                continue
+            try:
+                text = path.read_text()
+            except (UnicodeDecodeError, OSError):
+                continue
+            for no, line in enumerate(text.splitlines(), 1):
+                if "port" not in line.lower() and "listen" not in line.lower():
+                    continue
+                for m in pat.finditer(line):
+                    if lo <= int(m.group(1)) <= hi:
+                        hits.append(f"{path.relative_to(REPO)}:{no}: {line.strip()}")
+        self.assertEqual(hits, [])
 
 
 if __name__ == "__main__":
