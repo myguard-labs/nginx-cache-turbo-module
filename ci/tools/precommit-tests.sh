@@ -97,8 +97,11 @@ SHARD_PIDS=()
 # A non-interactive shell starts `&` jobs with SIGINT ignored, and python then
 # never installs its KeyboardInterrupt handler: the cleanup's `kill -INT` would
 # be a no-op and the shard (and its fixtures) would not stop. This launcher puts
-# the default disposition back, then execs the real command.
+# the default disposition back, then execs the real command. It also makes the
+# shard its own process-group leader (pgid == the shard pid, kept across exec)
+# so cleanup() can signal and reap every descendant (nginx, L2 fixtures) at once.
 UNIGNORE=(python3 -c 'import os, signal, sys
+os.setpgrp()
 signal.signal(signal.SIGINT, signal.SIG_DFL)
 os.execvp(sys.argv[1], sys.argv[1:])')
 DRY=0
@@ -161,25 +164,49 @@ if [ "$PORT" -lt 1024 ] || [ "$PORT_HI" -gt 65535 ] || [ "$PORT_HI" -ge "$EPHEME
 fi
 
 PCT_TMP="$(mktemp -d "${TMPDIR:-/tmp}/precommit-tests.XXXXXX")"
-# Interrupt still-running shards (run_named.py stops its fixtures on
-# KeyboardInterrupt; SIGTERM only after a 5 s grace) before the scratch tree
-# goes away. Invoked by the EXIT trap only, hence the SC2317/SC2329 waiver.
+# Stop every shard process group before the scratch tree goes away: SIGINT to
+# the whole group first (run_named.py stops its fixtures on KeyboardInterrupt),
+# SIGTERM after a 5 s grace, SIGKILL after 2 s more, so no shard descendant
+# (a hung nginx, an L2 fixture server) survives the hook. Each shard leads its
+# own group (see UNIGNORE); the plain pid is signalled too for the instant
+# before the launcher has called setpgrp. Invoked by the EXIT trap only, hence
+# the SC2317/SC2329 waiver.
 # shellcheck disable=SC2317,SC2329
 cleanup() {
-    local wd i
     if [ "${#SHARD_PIDS[@]}" -gt 0 ]; then
-        kill -INT "${SHARD_PIDS[@]}" 2>/dev/null
-        # Bounded grace (5 s): a shard that still has not stopped is terminated
-        # rather than waited for. The watchdog polls in 0.1 s steps so that
-        # stopping it leaves no long sleeper.
-        (for ((i = 0; i < 50; i++)); do sleep 0.1; done
-         kill -TERM "${SHARD_PIDS[@]}" 2>/dev/null) &
-        wd=$!
+        shards_signal INT
+        shards_wait 50 || shards_signal TERM
+        shards_wait 20 || shards_signal KILL
+        shards_wait 20 || true
         wait "${SHARD_PIDS[@]}" 2>/dev/null
-        kill "$wd" 2>/dev/null
-        wait "$wd" 2>/dev/null
     fi
     rm -rf "${PCT_TMP:?}"
+}
+# Send signal $1 to every shard group (and leader pid).
+# shellcheck disable=SC2317,SC2329
+shards_signal() {
+    local p
+    for p in "${SHARD_PIDS[@]}"; do
+        kill -"$1" -- "-$p" 2>/dev/null
+        kill -"$1" "$p" 2>/dev/null
+    done
+    return 0
+}
+# Poll up to $1 x 0.1 s until no shard group has a live member; 1 if some remain.
+# shellcheck disable=SC2317,SC2329
+shards_wait() {
+    local i p alive
+    for ((i = 0; i < $1; i++)); do
+        alive=0
+        for p in "${SHARD_PIDS[@]}"; do
+            # The leader pid counts too: before the launcher's setpgrp the
+            # group does not exist yet but the shard is already running.
+            if kill -0 -- "-$p" 2>/dev/null || kill -0 "$p" 2>/dev/null; then alive=1; break; fi
+        done
+        [ "$alive" = 0 ] && return 0
+        sleep 0.1
+    done
+    return 1
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -448,7 +475,7 @@ run_area() {
             wait -n -p fin "${pending[@]}"
             r=$?
             # No pid back means nothing left to reap; take the rest one by one.
-            [ -n "$fin" ] || break
+            [ -n "${fin:-}" ] || break
             rc_of[$fin]="$r"
             end_of[$fin]="$(now)"
             left=()

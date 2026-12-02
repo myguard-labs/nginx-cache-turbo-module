@@ -539,6 +539,21 @@ if hang:
     if os.environ.get("FAKE_IGNORE_INT"):
         import signal
         signal.signal(signal.SIGINT, signal.SIG_IGN)
+    if os.environ.get("FAKE_SPAWN"):
+        # Stand-in for a hung nginx: a descendant that ignores INT and TERM.
+        import subprocess
+        child = subprocess.Popen([sys.executable, "-c",
+            "import os, signal, sys, time\\n"
+            "if os.environ['FAKE_SPAWN'] == 'int':\\n"
+            "    def on_int(*_):\\n"
+            "        open(sys.argv[1] + '.int', 'w').close()\\n"
+            "        sys.exit(0)\\n"
+            "    signal.signal(signal.SIGINT, on_int)\\n"
+            "else:\\n"
+            "    signal.signal(signal.SIGINT, signal.SIG_IGN)\\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\\n"
+            "open(sys.argv[1], 'w').write(str(os.getpid()))\\n"
+            "time.sleep(60)", os.path.join(hang, "child." + port)])
     open(os.path.join(hang, "started." + port), "w").close()
     try:
         time.sleep(60)
@@ -562,6 +577,9 @@ def selector_default(name):
     if m is None:
         m = re.search(rf"^{name}=(\d+)$", SELECTOR.read_text(), re.MULTILINE)
     return int(m.group(1))
+
+
+CHILD_PID = "child.[0-9]*[0-9]"  # pid files of the fake descendants (not *.int)
 
 
 class AreaShards(unittest.TestCase):
@@ -694,10 +712,12 @@ class AreaShards(unittest.TestCase):
             if i % k != s:
                 self.assertIn(f"PASS {n}", r.stdout)
 
-    def interrupt_run(self, ignore_int=False):
-        """Start a hanging sharded run, send SIGINT, return (rc, secs, marks).
+    def interrupt_run(self, ignore_int=False, spawn=False, sig=signal.SIGINT):
+        """Start a hanging sharded run, send sig, return (rc, secs, marks).
 
-        ignore_int makes the fake shards ignore SIGINT (a stuck shard)."""
+        ignore_int makes the fake shards ignore SIGINT (a stuck shard); spawn
+        gives each a descendant that ignores SIGINT and SIGTERM (spawn="int":
+        one that handles SIGINT and records it in child.<port>.int)."""
         k = selector_default("SHARDS")
         marks = self.root / "marks"
         marks.mkdir()
@@ -707,6 +727,8 @@ class AreaShards(unittest.TestCase):
             env.pop(v, None)
         if ignore_int:
             env["FAKE_IGNORE_INT"] = "1"
+        if spawn:
+            env["FAKE_SPAWN"] = "int" if spawn == "int" else "1"
         # Start from a default SIGINT so the test does not depend on how the
         # test runner itself was started (children inherit the disposition).
         old = signal.signal(signal.SIGINT, signal.SIG_DFL)
@@ -724,13 +746,90 @@ class AreaShards(unittest.TestCase):
                 while len(list(marks.glob("started.*"))) < k and time.monotonic() < deadline:
                     time.sleep(0.1)
                 self.assertEqual(len(list(marks.glob("started.*"))), k)
+                if spawn:  # the descendants publish their pid after the leader
+                    while (len(list(marks.glob(CHILD_PID))) < k
+                           and time.monotonic() < deadline):
+                        time.sleep(0.05)
+                    self.assertEqual(len(list(marks.glob(CHILD_PID))), k)
+                    time.sleep(0.3)  # let every pid file be written in full
                 t0 = time.monotonic()
-                p.send_signal(signal.SIGINT)
+                p.send_signal(sig)
                 rc = p.wait(timeout=20)
                 return rc, time.monotonic() - t0, marks
-            finally:  # a failed run must not leave hanging fake shards
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(p.pid, signal.SIGKILL)
+            except BaseException:
+                # A failed startup/wait must not leave `with proc` waiting for
+                # fake shards that sleep for a minute: stop everything now.
+                self.reap_children(marks, p.pid)
+                raise
+            finally:
+                # On success the kill is deferred so the survivor assertions
+                # run first (a group kill here would hide a leak).
+                self.addCleanup(self.reap_children, marks, p.pid)
+
+    @staticmethod
+    def reap_children(marks, sid):
+        """Kill leftover fake descendants after the assertions have run (a
+        group kill in the return path would hide a survivor)."""
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(sid, signal.SIGKILL)
+        for f in marks.glob(CHILD_PID):  # shards lead their own groups
+            with contextlib.suppress(ValueError, ProcessLookupError, OSError):
+                os.kill(int(f.read_text()), signal.SIGKILL)
+
+    @staticmethod
+    def alive(pid):
+        try:
+            stat = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+            state = stat.rsplit(")", 1)[1].split()[0]
+        except OSError:
+            return False
+        return state != "Z"
+
+    def assert_no_survivor(self, marks):
+        pids = [int(f.read_text(encoding="ascii")) for f in marks.glob(CHILD_PID)]
+        self.assertEqual(len(pids), selector_default("SHARDS"))
+        deadline = time.monotonic() + 3
+        while any(self.alive(x) for x in pids) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual([x for x in pids if self.alive(x)], [])
+
+    def test_interrupt_leaves_no_shard_descendant(self):
+        # A descendant that ignores SIGINT and SIGTERM (a hung nginx) must be
+        # killed with its shard's group; the hook still exits 130.
+        rc, secs, marks = self.interrupt_run(ignore_int=True, spawn=True)
+        self.assertEqual(rc, 130)
+        self.assertLess(secs, 20)
+        self.assert_no_survivor(marks)
+
+    def test_terminate_leaves_no_shard_descendant(self):
+        rc, secs, marks = self.interrupt_run(ignore_int=True, spawn=True,
+                                             sig=signal.SIGTERM)
+        self.assertEqual(rc, 143)
+        self.assertLess(secs, 20)
+        self.assert_no_survivor(marks)
+
+    def test_interrupt_signals_the_whole_shard_group_gracefully(self):
+        # The leader and its descendant both handle SIGINT: the group signal
+        # must reach the descendant, not only the leader.
+        rc, _, marks = self.interrupt_run(spawn="int")
+        self.assertEqual(rc, 130)
+        self.assertEqual(len(list(marks.glob("intr.*"))), selector_default("SHARDS"))
+        # Each descendant itself received SIGINT (not only the leader).
+        self.assertEqual(len(list(marks.glob("child.*.int"))), selector_default("SHARDS"))
+        self.assert_no_survivor(marks)
+
+    def test_wait_n_without_a_pid_does_not_abort_a_passing_group(self):
+        # `wait -n -p fin` can return 127 and leave `fin` unset; under set -u
+        # the selector must not abort with an unbound variable. Forced here
+        # with a BASH_ENV `wait` that mimics that return (the real race is not
+        # deterministic).
+        shim = self.root / "shim.sh"
+        shim.write_text('wait() { if [ "$1" = -n ]; then unset "$3"; return 127; fi\n'
+                        '        builtin wait "$@"; }\n')
+        r = self.run_sel(BASH_ENV=str(shim))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("unbound variable", r.stderr)
+        self.assertEqual(r.stdout.count("\nPASS test_"), self.N)
 
     def test_interrupt_reaches_every_running_shard_promptly(self):
         # A `&` job of a non-interactive shell starts with SIGINT ignored, and
