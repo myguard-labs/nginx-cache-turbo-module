@@ -1,4 +1,4 @@
-# sync-sha: fae8bc295b44f33237b476de321b88f5dcadb2071d592773bef029ad42a9362f
+# sync-sha: 7d11207af60cfb8c61958c375f6d30c17050e34c3b8eb2f43dce5f37c1eae9a3
 name: CI Deep
 
 # Exhaustive dynamic analysis — monthly cron + on-demand only, NEVER on PR.
@@ -7,9 +7,9 @@ name: CI Deep
 # THIS file keeps the long/exhaustive runs. CodeQL remains in codeql.yml; this
 # workflow complements it with long dynamic-analysis and scanner jobs.
 #
-# Lanes: D-soak (8 ASan repetitions), D-fuzz-a (first half of the fuzz registry + coverage),
-# D-fuzz-b (second half of the fuzz registry + scanbench + analyzer), D-compat (all compatibility,
-# Valgrind, testkit and full scanners). Long fuzz inputs retain their budget.
+# Lanes: D-soak (8 ASan repetitions), D-fuzz-a (first third of the fuzz registry + coverage),
+# D-fuzz-b (second third of the fuzz registry + scanbench + analyzer), D-compat (fuzz third c,
+# then all compatibility, Valgrind, testkit and full scanners). Long fuzz inputs retain their budget.
 # Structural regroup only: the <=125m measured wall target remains open.
 #   * memcheck runs under ci/tools/soak.sh, which passes
 #     --suppressions=ci/tools/valgrind.supp and --error-exitcode=99 — the
@@ -305,8 +305,8 @@ jobs:
     name: D-fuzz-a
     runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
     # Targets run FUZZ_JOBS (3) at a time and each gets the full fuzz_seconds,
-    # so a lane with more than three targets runs ceil(n/3) = 2 sequential
-    # waves: 2 x 14400s = 480m at the largest accepted input, plus 120m for
+    # so a part of at most three targets (a third of the registry) is one
+    # wave: 14400s = 240m at the largest accepted input, plus 120m for
     # setup, corpus merge and (lane a) coverage. ci/tools/test_deep_lanes.py
     # derives the wave count from the registry and checks both budgets.
     timeout-minutes: ${{ inputs.fuzz_seconds > 3600 && 600 || 240 }}
@@ -398,8 +398,9 @@ jobs:
           # waits on all of them and fails on a non-zero exit or any crash-/
           # leak-/timeout-/oom- artifact (written as ci/fuzz/crash-<bin>-*,
           # which the upload step below globs). Logs: ci/fuzz/fuzz-logs/.
-          # Targets come from the registry ci/fuzz/targets.tsv: lane a runs the
-          # first half of its rows, lane b the rest, so a new row is always fuzzed.
+          # Targets come from the registry ci/fuzz/targets.tsv in thirds of
+          # ceil(n/3) rows: lane a the first, lane b the second, lane c the rest,
+          # so a new row is always fuzzed.
           specs="$(bash targets.sh specs a)"
           [ -n "$specs" ] || { echo "::error::no fuzz targets for lane a"; exit 1; }
           mapfile -t specs <<<"$specs"
@@ -682,8 +683,8 @@ jobs:
     name: D-fuzz-b
     runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
     # Targets run FUZZ_JOBS (3) at a time and each gets the full fuzz_seconds,
-    # so a lane with more than three targets runs ceil(n/3) = 2 sequential
-    # waves: 2 x 14400s = 480m at the largest accepted input, plus 120m for
+    # so a part of at most three targets (a third of the registry) is one
+    # wave: 14400s = 240m at the largest accepted input, plus 120m for
     # setup, corpus merge, scanbench and the analyzer. ci/tools/test_deep_lanes.py
     # derives the wave count from the registry and checks both budgets.
     timeout-minutes: ${{ inputs.fuzz_seconds > 3600 && 600 || 240 }}
@@ -773,8 +774,9 @@ jobs:
           # waits on all of them and fails on a non-zero exit or any crash-/
           # leak-/timeout-/oom- artifact (written as ci/fuzz/crash-<bin>-*,
           # which the upload step below globs). Logs: ci/fuzz/fuzz-logs/.
-          # Targets come from the registry ci/fuzz/targets.tsv: lane a runs the
-          # first half of its rows, lane b the rest, so a new row is always fuzzed.
+          # Targets come from the registry ci/fuzz/targets.tsv in thirds of
+          # ceil(n/3) rows: lane a the first, lane b the second, lane c the rest,
+          # so a new row is always fuzzed.
           specs="$(bash targets.sh specs b)"
           [ -n "$specs" ] || { echo "::error::no fuzz targets for lane b"; exit 1; }
           mapfile -t specs <<<"$specs"
@@ -1073,6 +1075,125 @@ jobs:
           fetch-depth: 0  # gitleaks scans git history
 
         id: checkout
+      - name: fuzz-c / Reset previous check environment
+        id: fuzz_c_reset
+        if: always() && steps.checkout.outcome == 'success'
+        continue-on-error: true
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/fuzz-c
+        run: |
+          # Former jobs did not inherit another check group's exported paths.
+          for key in MATRIX_VERSION TEST_NGINX_BINARY TEST_NGINX_LOAD_MODULES NGINX_BINARY MODULE_SO NGINX_SRC_TREE; do
+            printf '%s=\n' "$key" >> "$GITHUB_ENV"
+          done
+      - name: fuzz-c / Load version pins
+        run: bash .github/scripts/load-versions.sh
+
+        id: fuzz_c_01
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/fuzz-c
+        continue-on-error: true
+        if: always() && steps.fuzz_c_reset.outcome == 'success'
+      - name: fuzz-c / Install clang + libFuzzer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
+        id: fuzz_c_02
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/fuzz-c
+        continue-on-error: true
+        if: always() && steps.fuzz_c_01.outcome == 'success'
+      - name: fuzz-c / Select fuzz duration
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/fuzz-c
+          FUZZ_SECONDS_INPUT: ${{ inputs.fuzz_seconds || '3600' }}
+        run: |
+          case "$FUZZ_SECONDS_INPUT" in
+            ''|*[!0-9]*)
+              echo "::error::fuzz_seconds must contain decimal digits only"
+              exit 2
+              ;;
+          esac
+          if [ "$FUZZ_SECONDS_INPUT" -lt 1 ] \
+              || [ "$FUZZ_SECONDS_INPUT" -gt 14400 ]; then
+            echo "::error::fuzz_seconds must be between 1 and 14400"
+            exit 2
+          fi
+          printf 'FUZZ_SECS=%s\n' "$FUZZ_SECONDS_INPUT" >> "$GITHUB_ENV"
+
+        id: fuzz_c_03
+        continue-on-error: true
+        if: always() && steps.fuzz_c_02.outcome == 'success'
+      - name: fuzz-c / Restore build caches
+        uses: ./.github/actions/build-cache  # zizmor: ignore[self-repository] -- $/ not yet accepted by actionlint
+        with:
+          mode: debug
+          nginx-version: ${{ env.NGINX_VERSION }}
+
+        id: fuzz_c_04
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/fuzz-c
+        continue-on-error: true
+        if: always() && steps.fuzz_c_03.outcome == 'success'
+      - name: fuzz-c / Build fuzz targets
+        run: bash ci/fuzz/build.sh "$GITHUB_WORKSPACE/ci/fuzz"
+
+        id: fuzz_c_05
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/fuzz-c
+        continue-on-error: true
+        if: always() && steps.fuzz_c_04.outcome == 'success'
+      - name: fuzz-c / Fuzz targets concurrently
+        run: |
+          set -euo pipefail
+          cd ci/fuzz
+          # Each target gets the full per-target FUZZ_SECS budget in its own
+          # libFuzzer process, at most FUZZ_JOBS (default 3) at once so every
+          # target keeps a core on a 4-vCPU runner; the rest queue. The runner
+          # waits on all of them and fails on a non-zero exit or any crash-/
+          # leak-/timeout-/oom- artifact (written as ci/fuzz/crash-<bin>-*,
+          # which the upload step below globs). Logs: ci/fuzz/fuzz-logs/.
+          # Targets come from the registry ci/fuzz/targets.tsv in thirds of
+          # ceil(n/3) rows: lane a the first, lane b the second, lane c the rest,
+          # so a new row is always fuzzed.
+          specs="$(bash targets.sh specs c)"
+          [ -n "$specs" ] || { echo "::error::no fuzz targets for lane c"; exit 1; }
+          mapfile -t specs <<<"$specs"
+          bash run-concurrent.sh "${specs[@]}"
+
+        id: fuzz_c_06
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/fuzz-c
+          FUZZ_JOBS: '3'
+        continue-on-error: true
+        if: always() && steps.fuzz_c_05.outcome == 'success'
+      - name: fuzz-c / Upload crash artifacts
+        if: always() && steps.fuzz_c_06.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-deep-crashes-fuzz-c
+          path: |
+            ${{ github.workspace }}/ci/fuzz/crash-*
+            ${{ github.workspace }}/ci/fuzz/fuzz-logs/
+          retention-days: 30
+
+        id: fuzz_c_07
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/fuzz-c
+        continue-on-error: true
+      - name: fuzz-c / Upload minimized corpus
+        if: always() && steps.fuzz_c_06.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-corpus-fuzz-c
+          path: ${{ github.workspace }}/ci/fuzz/*-min
+          retention-days: 30
+
+        id: fuzz_c_08
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/fuzz-c
+        continue-on-error: true
       - name: compat-mainline / Reset previous check environment
         id: compat_mainline_reset
         if: always() && steps.checkout.outcome == 'success'
@@ -2118,7 +2239,7 @@ jobs:
           LANE_NAME: D-compat
           LANE_STEPS: ${{ toJSON(steps) }}
           LANE_REQUIRED: >-
-            checkout compat_mainline_reset compat_mainline_01 compat_mainline_02 compat_mainline_03 compat_mainline_04 compat_mainline_isolate
+            checkout fuzz_c_reset fuzz_c_01 fuzz_c_02 fuzz_c_03 fuzz_c_04 fuzz_c_05 fuzz_c_06 compat_mainline_reset compat_mainline_01 compat_mainline_02 compat_mainline_03 compat_mainline_04 compat_mainline_isolate
             compat_mainline_05 compat_mainline_06 compat_mainline_07 compat_stable_reset compat_stable_01 compat_stable_02
             compat_stable_03 compat_stable_04 compat_stable_isolate compat_stable_05 compat_stable_06 compat_stable_07 compat_angie_reset
             compat_angie_01 compat_angie_02 compat_angie_03 compat_angie_04 compat_angie_isolate compat_angie_05 compat_angie_06
@@ -2130,7 +2251,7 @@ jobs:
             testkit_angie_03 testkit_angie_04 testkit_angie_isolate testkit_angie_05 testkit_angie_06 testkit_angie_07 testkit_angie_08
             testkit_angie_09 testkit_angie_10 scanners_reset scanners_01 scanners_02 scanners_03 scanners_04 scanners_05 scanners_isolate
             scanners_06 scanners_07 scanners_08 scanners_analyzer scanners_09 scanners_10
-          LANE_OPTIONAL: ''
+          LANE_OPTIONAL: fuzz_c_07 fuzz_c_08
         shell: python3 {0}
         run: |
           import json

@@ -34,6 +34,7 @@ LANES = {
     "D-fuzz-a": ["fuzz-a", "coverage"],
     "D-fuzz-b": ["fuzz-b", "scanbench", "clang-analyze"],
     "D-compat": [
+        "fuzz-c",
         "compat-mainline",
         "compat-stable",
         "compat-angie",
@@ -336,8 +337,14 @@ class DeepLanes(unittest.TestCase):
             ).stdout.split()
 
         registry = specs("all")
-        half = (len(registry) + 1) // 2
-        for lane, part in {"D-fuzz-a": "a", "D-fuzz-b": "b"}.items():
+        k = -(-len(registry) // 3)
+        expected = {
+            "a": registry[:k],
+            "b": registry[k : 2 * k],
+            "c": registry[2 * k :],
+        }
+        parts = {}
+        for lane, part in {"D-fuzz-a": "a", "D-fuzz-b": "b", "D-compat": "c"}.items():
             job = WORKFLOW["jobs"][lane]
             step = next(
                 s
@@ -347,13 +354,30 @@ class DeepLanes(unittest.TestCase):
             # The lane derives its targets from the registry: no hard-coded list.
             self.assertIn("targets.sh specs " + part, step["run"])
             self.assertNotIn("fuzz_resp_parser", step["run"])
+            self.assertEqual(expected[part], specs(part))
+            parts[part] = specs(part)
             self.assertEqual(
-                {"a": registry[:half], "b": registry[half:]}[part], specs(part)
+                step["env"]["FUZZ_JOBS"], "3", f"{lane}: CPU budget is 3 per runner"
             )
-            self.assertEqual(step["env"]["FUZZ_JOBS"], "3")
-            self.assert_fuzz_timeout(
-                job, len(specs(part)), int(step["env"]["FUZZ_JOBS"])
+            jobs = int(step["env"]["FUZZ_JOBS"])
+            # One wave of fuzz_seconds per lane is the CI-D1 65m clause at 3600s.
+            self.assertEqual(
+                -(-len(parts[part]) // jobs),
+                1,
+                f"{lane}: part {part} has {len(parts[part])} targets, "
+                f"more than one wave of {jobs}",
             )
+            if lane == "D-compat":
+                # Plain limit: one wave (240m at 14400s) plus the compat groups.
+                self.assertIsInstance(job["timeout-minutes"], int)
+                self.assertGreaterEqual(job["timeout-minutes"], 14400 // 60 + 120)
+            else:
+                self.assert_fuzz_timeout(job, len(parts[part]), jobs)
+        flat = parts["a"] + parts["b"] + parts["c"]
+        self.assertEqual(len(flat), len(set(flat)), "a target is doubled")
+        self.assertEqual(
+            sorted(flat), sorted(registry), "a target is dropped from the union"
+        )
 
     def assert_fuzz_timeout(self, job, targets, jobs):
         """Each lane fits ceil(targets/jobs) sequential waves of the full per-target
@@ -382,7 +406,7 @@ class DeepLanes(unittest.TestCase):
         arguments it receives with the registry partition."""
         env = {k: v for k, v in os.environ.items() if k != "FUZZ_TARGETS_TSV"}
         fuzz = ROOT / "ci/fuzz"
-        for lane, part in {"D-fuzz-a": "a", "D-fuzz-b": "b"}.items():
+        for lane, part in {"D-fuzz-a": "a", "D-fuzz-b": "b", "D-compat": "c"}.items():
             step = next(
                 s
                 for s in WORKFLOW["jobs"][lane]["steps"]
@@ -441,9 +465,10 @@ class DeepLanes(unittest.TestCase):
                 for r in manifest[g]
                 if r["name"] == "Fuzz targets concurrently"
             )
-            for g in ("fuzz-a", "fuzz-b")
+            for g in ("fuzz-a", "fuzz-b", "fuzz-c")
         }
         self.assertEqual(digest["fuzz-a"], digest["fuzz-b"])
+        self.assertEqual(digest["fuzz-a"], digest["fuzz-c"])
 
     def test_actions_and_private_outputs(self):
         for lane, job in WORKFLOW["jobs"].items():
