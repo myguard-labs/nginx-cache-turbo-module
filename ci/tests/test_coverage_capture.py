@@ -4452,12 +4452,12 @@ UNIT_ONLY_CASES = [
         "cc_delta",
         "generated slice only",
     ),
-    ("vary_gen", "test_vary_gen", 76, [], None, "arithmetic mirror"),
-    ("vary_encoding_collapse", "test_vary_encoding_collapse", 85, [], None, "mirror"),
+    ("vary_gen", "test_vary_gen", 85, [], None, "arithmetic mirror"),
+    ("vary_encoding_collapse", "test_vary_encoding_collapse", 94, [], None, "mirror"),
     (
         "variant_gen",
         "test_variant_gen",
-        104,
+        113,
         ["-lssl", "-lcrypto"],
         "variant",
         "generated slice only",
@@ -4465,17 +4465,17 @@ UNIT_ONLY_CASES = [
     (
         "key_fold",
         "test_key_fold",
-        116,
+        125,
         ["-lssl", "-lcrypto"],
         "key_fold",
         "generated slice only",
     ),
-    ("tok_sort", "test_tok_sort", 129, [], "tok_sort", "generated slice only"),
-    ("vary_marker_fastpath", "test_vary_marker_fastpath", 140, [], None, "mirror"),
+    ("tok_sort", "test_tok_sort", 138, [], "tok_sort", "generated slice only"),
+    ("vary_marker_fastpath", "test_vary_marker_fastpath", 149, [], None, "mirror"),
     (
         "digest_fail",
         "test_digest_fail",
-        148,
+        157,
         ["-lssl", "-lcrypto"],
         None,
         "local mirror; no production include",
@@ -4483,7 +4483,7 @@ UNIT_ONLY_CASES = [
     (
         "digest",
         "test_digest",
-        160,
+        169,
         ["-lssl", "-lcrypto"],
         "digest",
         "generated slice only",
@@ -4491,7 +4491,7 @@ UNIT_ONLY_CASES = [
     (
         "admin_purge_key",
         "test_admin_purge_key",
-        176,
+        185,
         [],
         "admin_purge_key",
         "generated slice only",
@@ -4499,7 +4499,7 @@ UNIT_ONLY_CASES = [
     (
         "admin_purge_key",
         "test_admin_purge_key.san",
-        183,
+        192,
         [
             "-fsanitize=address,undefined",
             "-fno-omit-frame-pointer",
@@ -4511,7 +4511,7 @@ UNIT_ONLY_CASES = [
     (
         "access_marker_resolve",
         "test_access_marker_resolve",
-        223,
+        232,
         [],
         "access_marker_resolve",
         "generated slice only",
@@ -4519,7 +4519,7 @@ UNIT_ONLY_CASES = [
     (
         "marker_store_key",
         "test_marker_store_key",
-        232,
+        241,
         [],
         "marker_store_key",
         "generated slice only",
@@ -4527,7 +4527,7 @@ UNIT_ONLY_CASES = [
     (
         "admin_purge_all",
         "test_admin_purge_all",
-        253,
+        262,
         [],
         "admin_purge_all",
         "generated slice only",
@@ -4535,7 +4535,7 @@ UNIT_ONLY_CASES = [
     (
         "purge_digest_order",
         "test_purge_digest_order",
-        261,
+        270,
         [],
         "purge_digest_order",
         "generated slice only",
@@ -4543,7 +4543,7 @@ UNIT_ONLY_CASES = [
     (
         "stripe_resolver",
         "test_stripe_resolver",
-        313,
+        322,
         [],
         "stripe_resolver",
         "generated slice only",
@@ -5249,6 +5249,49 @@ def test_unit_only_inventory_matches_independent_census():
     }
     assert len(expected) == 17
     assert capture.UNIT_REPORTS == expected
+
+
+def _run_sh_compile(lines, site):
+    """Statement starting at 1-based line `site`, backslash continuations joined."""
+    if not 1 <= site <= len(lines):
+        return None
+    text = lines[site - 1]
+    index = site
+    while text.endswith("\\") and index < len(lines):
+        text = text[:-1] + " " + lines[index].strip()
+        index += 1
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return [text]
+
+
+def test_unit_reports_sites_match_run_sh_compile_lines():
+    """Each recorded site is the real run.sh compile of that entry's binary."""
+    run_sh = Path(__file__).parent / "unit" / "run.sh"
+    lines = run_sh.read_text(encoding="utf-8").splitlines()
+    problems = []
+    for output, (stem, site, flags, _gen, _why) in capture.UNIT_REPORTS.items():
+        tokens = _run_sh_compile(lines, site)
+        if tokens is None:
+            problems.append(f"{output}: site {site} is outside run.sh")
+            continue
+        source = f"$DIR/test_{stem}.c"
+        target = f"$DIR/{output}"
+        if (
+            tokens[:2] != ["$CC", "$CFLAGS"]
+            or source not in tokens
+            or tokens.count("-o") != 1
+            or tokens[tokens.index("-o") + 1 : tokens.index("-o") + 2] != [target]
+            or [t for t in tokens[2:] if t not in (source, "-o", target)] != list(flags)
+        ):
+            problems.append(
+                f"{output}: site {site} is not the compile of {source} -> {target} "
+                f"with flags {list(flags)}; run.sh has {tokens}"
+            )
+    assert not problems, (
+        "UNIT_REPORTS site drift vs ci/tests/unit/run.sh:\n" + "\n".join(problems)
+    )
 
 
 def inactive_notes(directory):
