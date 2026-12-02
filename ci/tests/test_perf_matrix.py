@@ -280,6 +280,50 @@ class CliTests(unittest.TestCase):
             p = self.cli(*common, "--wrk-cpu-count", "1")
             self.assertEqual(p.returncode, 3)  # same wrk CPU, one usable core: MASKED
 
+    def write_samples(self, d, rows):
+        tsv = Path(d) / "s.tsv"
+        keys = ("size", "side", "pair", "rps", "p50", "p99", "wrk_cpu_pct", "hits", "misses", "stale")
+        tsv.write_text("".join("\t".join(str(r[k]) for k in keys) + "\n" for r in rows))
+        return tsv
+
+    def analyze_cli(self, tsv):
+        return self.cli("analyze", "--samples", str(tsv), "--threads", "4",
+                        "--wrk-cpu-count", "4", "--allow-no-idle")
+
+    def test_negative_counter_delta_is_usage_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            # positive control: normal samples PASS
+            self.assertEqual(self.analyze_cli(self.write_samples(d, matrix(BASE, BASE))).returncode, 0)
+            for field in ("hits", "misses", "stale"):
+                kw = {"hits": 1000000, "misses": 0, "stale": 0}
+                kw[field] = -100
+                rows = matrix(BASE, BASE, **kw)
+                p = self.analyze_cli(self.write_samples(d, rows))
+                self.assertEqual(p.returncode, 2, (field, p.stdout, p.stderr))
+                self.assertIn(f"negative {field}", p.stderr)
+                self.assertIn("s.tsv:1:", p.stderr)
+            # zero deltas stay INCONCLUSIVE, not a usage error
+            zero = matrix(BASE, BASE, hits=0, misses=0, stale=0)
+            self.assertEqual(self.analyze_cli(self.write_samples(d, zero)).returncode, 3)
+
+    def test_unexpected_exception_is_not_regression(self):
+        with tempfile.TemporaryDirectory() as d:
+            tsv = self.write_samples(d, matrix(BASE, BASE))
+            code = (
+                "import json, runpy, sys\n"
+                "def boom(*a, **k):\n"
+                "    raise RuntimeError('boom')\n"
+                "json.dumps = boom\n"
+                "sys.argv = [sys.argv[1], 'analyze', '--samples', sys.argv[2], '--threads', '4',\n"
+                "            '--wrk-cpu-count', '4', '--allow-no-idle']\n"
+                "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+            )
+            p = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(TOOL), str(tsv)],
+                               capture_output=True, text=True, check=False)
+            self.assertEqual(p.returncode, 2, p.stderr)
+            self.assertIn("perf_matrix_stats: internal error: RuntimeError: boom", p.stderr)
+            self.assertNotIn("Traceback", p.stderr)
+
     def test_bad_input_is_usage_error(self):
         with tempfile.TemporaryDirectory() as d:
             tsv = Path(d) / "s.tsv"
@@ -428,6 +472,12 @@ class WrapperTests(unittest.TestCase):
             self.assertEqual(self.run_wrapper("--from-samples", str(bad), "--allow-no-idle").returncode, 1)
             masked = self.write_tsv(d, matrix(BASE, BASE, cpu=399.0))
             self.assertEqual(self.run_wrapper("--from-samples", str(masked), "--allow-no-idle").returncode, 3)
+
+    def test_from_samples_negative_delta_is_usage_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            bad = self.write_tsv(d, matrix(BASE, BASE, hits=1000000, misses=-100, stale=0))
+            p = self.run_wrapper("--from-samples", str(bad), "--allow-no-idle")
+            self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
 
     def test_from_samples_idle_evidence(self):
         with tempfile.TemporaryDirectory() as d:

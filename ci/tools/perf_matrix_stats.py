@@ -173,6 +173,11 @@ def load_samples(path):
                 )
             except ValueError as e:
                 raise ValueError(f"{path}:{ln}: {e}") from e
+            for field in ("hits", "misses", "stale"):
+                if rows[-1][field] < 0:
+                    raise ValueError(
+                        f"{path}:{ln}: negative {field} counter delta {rows[-1][field]}"
+                    )
     return rows
 
 
@@ -404,5 +409,15 @@ def main(argv):
     return code
 
 
+def _entry(argv):
+    """main() with any unexpected exception mapped to the tool-error exit, so
+    an uncaught traceback (exit 1) is never read as a REGRESSION verdict."""
+    try:
+        return main(argv)
+    except Exception as e:  # noqa: BLE001  SystemExit/KeyboardInterrupt are not Exceptions
+        print(f"perf_matrix_stats: internal error: {type(e).__name__}: {e}", file=sys.stderr)
+        return EXIT_USAGE
+
+
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(_entry(sys.argv[1:]))
