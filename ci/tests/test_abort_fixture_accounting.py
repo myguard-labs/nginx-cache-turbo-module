@@ -509,6 +509,78 @@ class ClosedWindowCase(unittest.TestCase):
         self.assertIn("log tail:", msg)
 
 
+class ReentryAnchor:
+    """Parked anchor for the real _reentry_one: wake in the past closes the
+    "before" window, no earliest_wake leaves it open."""
+
+    def __init__(self, closed: bool) -> None:
+        if closed:
+            self.earliest_wake = lambda: time.monotonic() - 1.0
+
+    def wait_parked(self) -> float:
+        return time.monotonic()
+
+    def settle(self) -> None:
+        pass
+
+    def times(self) -> af.ParkTimes:
+        return af.ParkTimes(0.5, 2.0, 0.0, 0.0, True)
+
+    def assert_each_step_once(self) -> None:
+        pass
+
+
+class FakeKeepaliveClient:
+    def __init__(self, node, small_window: bool) -> None:
+        self.aborts = 0
+
+    def warm(self, big: bool) -> None:
+        pass
+
+    def send(self, method: str, target: str) -> None:
+        pass
+
+    def abort_rst(self) -> None:
+        self.aborts += 1
+
+    def close(self) -> None:
+        pass
+
+
+class ReentryOneLandingCase(unittest.TestCase):
+    """The real _reentry_one: a closed "before" window records no landing."""
+
+    def run_one(self, closed: bool) -> tuple[list[str], bool, list]:
+        rig = FakeAbortRig(None, fake_site(), "reentry-rst", 1)
+        rig.node.wait_worker = lambda: None
+        rig.anchor = lambda uri: ReentryAnchor(closed)
+        landings: list = []
+        clients: list[FakeKeepaliveClient] = []
+
+        def make_client(node, small_window: bool) -> FakeKeepaliveClient:
+            clients.append(FakeKeepaliveClient(node, small_window))
+            return clients[-1]
+
+        with mock.patch.object(af, "KeepaliveClient", make_client):
+            problems, was_closed = af._reentry_one(rig, "/s/k0", "rst",
+                                                   landings)
+        # Open or closed, the rst arm still aborts the parked request once.
+        self.assertEqual([c.aborts for c in clients], [1])
+        return problems, was_closed, landings
+
+    def test_closed_window_records_no_landing(self) -> None:
+        problems, closed, landings = self.run_one(True)
+        self.assertTrue(closed)
+        self.assertEqual(landings, [])
+        self.assertEqual(problems, [])
+
+    def test_open_window_records_one_before_landing(self) -> None:
+        problems, closed, landings = self.run_one(False)
+        self.assertFalse(closed)
+        self.assertEqual(len(landings), 1)
+        self.assertEqual(problems, [])
+
+
 class LateClosesCase(unittest.TestCase):
     """CT-SHUTDOWN-CLOSE-ORACLE: a missing or late idle-client close fails the
     shutdown arm; the " over" marker comes from the same predicate."""
