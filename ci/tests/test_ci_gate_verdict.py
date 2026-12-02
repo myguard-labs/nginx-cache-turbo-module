@@ -124,5 +124,46 @@ class AsanFilter(unittest.TestCase):
                 self.assertFalse(asan_matches(path), f"{path} selected ASan")
 
 
+def lifetime_step_script():
+    """The gate job's "Check lifetime lane selection" run script, dedented."""
+    text = CI_YML.read_text()
+    jobs_block = text.split("\njobs:\n", 1)[1]
+    gate = re.search(r"^  gate:\n(.*?)(?=^  [a-z][a-z0-9_-]*:\s*$|\Z)",
+                     jobs_block, re.MULTILINE | re.DOTALL)
+    if gate is None:
+        raise AssertionError("ci.yml gate job not found")
+    steps = re.findall(r"^      - name: Check lifetime lane selection\n(.*?)"
+                       r"(?=^      - name: |\Z)", gate.group(1), re.MULTILINE | re.DOTALL)
+    if len(steps) != 1:
+        raise AssertionError(f"expected one lifetime step in gate, found {len(steps)}")
+    run_block = re.search(r"^        run: \|\n((?:^          .*\n|^\s*\n)+)", steps[0],
+                          re.MULTILINE)
+    if run_block is None:
+        raise AssertionError("lifetime step has no run: | script")
+    return "".join(line[10:] if line.strip() else line
+                   for line in run_block.group(1).splitlines(True))
+
+
+class LifetimeStep(unittest.TestCase):
+    """The gate's lifetime lane check: ran iff impacted, skipped iff not."""
+
+    def exit_code(self, impact, result):
+        env = {"PATH": "/usr/bin:/bin", "IMPACT": impact, "RESULT": result}
+        return subprocess.run(["bash", "-c", lifetime_step_script()], env=env,
+                              capture_output=True, text=True, check=False).returncode
+
+    def test_accepted_pairs_pass(self):
+        for impact, result in (("true", "success"), ("false", "skipped")):
+            with self.subTest(impact=impact, result=result):
+                self.assertEqual(self.exit_code(impact, result), 0)
+
+    def test_other_pairs_fail(self):
+        for impact, result in (("true", "skipped"), ("true", "failure"),
+                               ("true", "cancelled"), ("false", "success"),
+                               ("", "skipped")):
+            with self.subTest(impact=impact, result=result):
+                self.assertNotEqual(self.exit_code(impact, result), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
