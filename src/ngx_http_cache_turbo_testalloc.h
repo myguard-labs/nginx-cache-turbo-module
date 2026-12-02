@@ -76,6 +76,18 @@ char *ngx_http_cache_turbo_test_dead_pool_alloc(ngx_conf_t *cf,
 char *ngx_http_cache_turbo_test_fault_alloc(ngx_conf_t *cf,
     ngx_command_t *cmd, void *conf);
 
+/* The probe route into the same countdown (testkit fault_palloc=N), used by
+ * ngx_http_cache_turbo_probe.c in a harness build. probe_set() is the
+ * fault_set half: N > 0 parks a pending arm, N <= 0 disarms at once.
+ * probe_commit() puts a pending arm on the probe request's pool, so it goes
+ * live when that request is freed. probe_render() appends the report as
+ * probe-document members. See the countdown comment at the end of module.c. */
+ngx_int_t ngx_http_cache_turbo_test_fault_alloc_probe_set(ngx_int_t nth);
+ngx_int_t ngx_http_cache_turbo_test_fault_alloc_probe_commit(
+    ngx_http_request_t *r);
+u_char *ngx_http_cache_turbo_test_fault_alloc_probe_render(u_char *buf,
+    u_char *last);
+
 /* Spliced into ngx_http_cache_turbo_commands[] (module.c) in place of a
  * blank line, so module.c gains no line in any build. */
 #define NGX_HTTP_CACHE_TURBO_TEST_ALLOC_COMMANDS                              \

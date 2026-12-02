@@ -24,8 +24,9 @@
 #
 # THE THREE THINGS THIS FILE MUST ESTABLISH, IN THIS ORDER
 #
-#   1. THE ARM IS REFUSED WHEN IT SHOULD BE. `fault_palloc=0` names a site this
-#      module does not implement, and the hook must return NGX_DECLINED for it.
+#   1. THE ARM IS REFUSED WHEN IT SHOULD BE. `fault_tempfile=1` names a site
+#      this module does not implement, and the hook must return NGX_DECLINED
+#      for it.
 #      Checked FIRST because it is the cheapest way to catch a fault_set that
 #      says NGX_OK to everything -- which would look identical to a working
 #      hook on every other leg in this file.
@@ -50,6 +51,16 @@
 #      instant), which is the shape the sibling consumer-cache-turbo scenario
 #      documents: never a cold baseline, which carries a startup one-off, and
 #      never a mid-request reading, which flakes on live per-request buffers.
+#
+#   4. THE fault_palloc= ROUTE (legs 10-16). In a TEST_FAULTS build the hook
+#      routes fault_palloc=N to the module's fault_alloc countdown: the arm
+#      goes live after the probe request is freed, fails exactly the Nth
+#      module allocation once, then disarms. The probe document carries the
+#      countdown report (fa_left, fa_calls, fa_fired, fa_fired_at, taken
+#      before the query's arm) and arm_applied, the same oracle as the
+#      module-local /__fault_alloc report. In a harness build without
+#      TEST_FAULTS the route is compiled out: leg 10 asserts the refusal and
+#      legs 11-16 SKIP, because there is no countdown to measure.
 #
 # A QUIET PASS ON LEG 2's CONTROL IS THE FAILURE THIS FILE EXISTS TO PREVENT.
 # If the control leg ever goes MISS-then-MISS too, the fault is not what is
@@ -164,14 +175,21 @@ snapshot_pair_ready() {
 # TAP plan:
 #  1 the probe answers and renders this module's own zone fields (hook is live)
 #  2 UNARMED CONTROL: a cold URI caches, so its second GET is a HIT
-#  3 an unimplemented site (fault_palloc) is REFUSED, not reported applied
+#  3 an unimplemented site (fault_tempfile) is REFUSED, not reported applied
 #  4 ARMED: the faulting store leaves nothing cached, so GET 2 has no X-Cache
 #  5 cycle_used flat across the faulting request
 #  6 cycle_blocks + cycle_large flat across the faulting request
 #  7 worker fds flat across the faulting request
 #  8 the arm is single-shot: after it fires, storing works again
 #  9 a deliberately unavailable probe snapshot is rejected, not SKIPped
-echo "1..9"
+# 10 fault_palloc= is applied and deferred (TEST_FAULTS), else refused
+# 11 the countdown measures a stable C module allocations for one cache HIT
+# 12 boundary N=C+1: nothing fires, one call left
+# 13 N=C fails exactly call C once, then disarms (a later HIT counts nothing)
+# 14 boundary N=1 fails the first call of the next request
+# 15 fault_palloc=0 and fault_palloc=-1 disarm a live arm
+# 16 malformed fault_palloc= values are refused and arm nothing
+echo "1..16"
 
 # --- 1: the probe is live and it is OUR zone --------------------------------
 # Asserted on a field only this module's zone_render emits. The generic
@@ -215,10 +233,15 @@ fi
 
 # --- 3: an unimplemented fault site is REFUSED ------------------------------
 #
-# fault_palloc names NGX_TEST_PROBE_FAULT_PALLOC, which this module has no
+# fault_tempfile names NGX_TEST_PROBE_FAULT_TEMPFILE, which this module has no
 # fault point for; its fault_set must answer NGX_DECLINED. The observable
 # consequence is that arming it changes NOTHING: a cold URI armed with
-# fault_palloc still caches and still HITs on its second GET.
+# fault_tempfile still caches and still HITs on its second GET, and the probe
+# document says arm_applied 0.
+#
+# (fault_palloc= is no longer the refused site here: in a TEST_FAULTS build,
+# which every staged tree is, it is routed to the fault_alloc countdown and
+# covered by legs 10-16.)
 #
 # This is the leg that catches a fault_set which applies every site it is
 # handed -- a hook shaped like the real one, wired identically, and wrong in
@@ -233,19 +256,20 @@ fi
 #   an earlier revision of this file did, and it was caught by compiling
 #   `fault != FAULT_SLAB` out and watching this leg SURVIVE. Verified 2026-08-27:
 #   at nth=1 the same mutation turns this leg red. Do not lower it back to 0.
-arm "fault_palloc=1" >/dev/null 2>&1 || true
-PAL1="$PROBER_PREFIX/palloc-1.out"
-PAL2="$PROBER_PREFIX/palloc-2.out"
+TF_ARM="$(arm "fault_tempfile=1" 2>/dev/null || true)"
+TF_APPLIED="$(prober_probe_field "$TF_ARM" arm_applied || echo missing)"
+PAL1="$PROBER_PREFIX/tempfile-1.out"
+PAL2="$PROBER_PREFIX/tempfile-2.out"
 PALLOC_OK=0
-if raw_get /cached/palloc "$PAL1" && raw_get /cached/palloc "$PAL2"; then
-    if [ "$(x_cache "$PAL2")" = "HIT" ]; then
+if raw_get /cached/tempfile "$PAL1" && raw_get /cached/tempfile "$PAL2"; then
+    if [ "$(x_cache "$PAL2")" = "HIT" ] && [ "$TF_APPLIED" = "0" ]; then
         PALLOC_OK=1
     fi
 fi
 if [ "$PALLOC_OK" -eq 1 ]; then
-    echo "ok 3 - fault_palloc= is refused: arming an unimplemented site changed nothing and /cached/palloc still cached"
+    echo "ok 3 - fault_tempfile= is refused: arm_applied 0, and /cached/tempfile still cached"
 else
-    echo "not ok 3 - arming fault_palloc suppressed the store (GET2 X-Cache='$(x_cache "$PAL2" 2>/dev/null)') -- fault_set is applying a site it has no fault point for, which reports coverage that does not exist"
+    echo "not ok 3 - fault_tempfile= was not refused (arm_applied=$TF_APPLIED, GET2 X-Cache='$(x_cache "$PAL2" 2>/dev/null)') -- fault_set is applying a site it has no fault point for, which reports coverage that does not exist"
     head -12 "$PAL2" 2>/dev/null | sed 's/^/# /' || true
     FAILED=$((FAILED + 1))
 fi
@@ -421,6 +445,211 @@ if snapshot_pair_ready "$SNAPSHOT_CONTROL_OK" 1; then
     FAILED=$((FAILED + 1))
 else
     echo "ok 9 - the neutrality guard rejects a deliberately unavailable snapshot"
+fi
+
+# --- 10-16: the fault_palloc= route into the fault_alloc countdown ----------
+#
+# Which build this is is asked of the artifact, not guessed from the probe
+# document: a TEST_FAULTS .so defines the allocation funnel's gate. Branching
+# on the document instead would let a TEST_FAULTS build that lost the route
+# take the "refused" branch and pass.
+CT_SO="$(dirname "$PROBER_SERVER_BIN")/ngx_http_cache_turbo_module.so"
+# The symbol table is captured first: `nm | grep -q` under pipefail fails
+# whenever grep exits early and nm takes SIGPIPE, which would silently pick
+# the non-TEST_FAULTS branch.
+CT_SYMS="$(nm "$CT_SO" 2>/dev/null || true)"
+TEST_FAULTS_BUILD=0
+case "$CT_SYMS" in
+    *ngx_http_cache_turbo_test_alloc_gate*) TEST_FAULTS_BUILD=1 ;;
+esac
+
+# fa_probe QUERY -- one probe request with QUERY; load arm_applied and the
+# countdown report (the state BEFORE this query's arm) into ARM_APPLIED and
+# FA_*. Returns 1 when any member is absent.
+fa_probe() {
+    local out
+    out="$(arm "$1" 2>/dev/null || true)"
+    FA_RAW="$out"
+    ARM_APPLIED="$(prober_probe_field "$out" arm_applied)" || return 1
+    FA_LEFT="$(prober_probe_field "$out" fa_left)"         || return 1
+    FA_CALLS="$(prober_probe_field "$out" fa_calls)"       || return 1
+    FA_FIRED="$(prober_probe_field "$out" fa_fired)"       || return 1
+    FA_FIRED_AT="$(prober_probe_field "$out" fa_fired_at)" || return 1
+}
+
+fa_state() {
+    echo "applied=${ARM_APPLIED:-?} left=${FA_LEFT:-?} calls=${FA_CALLS:-?} fired=${FA_FIRED:-?} fired_at=${FA_FIRED_AT:-?}"
+}
+
+# route_hit -- one GET of the primed route URI. Its status is not asserted:
+# when the injected failure lands on the response's last allocation the
+# connection can be dropped, which is the module failing closed. The
+# countdown report is the oracle.
+ROUTE_OUT="$PROBER_PREFIX/route.out"
+route_hit() {
+    raw_get /cached/route "$ROUTE_OUT" || true
+}
+
+# arm_then_hit N -- arm N through the probe, serve one HIT, then read the
+# countdown with fault_palloc=-1 (report first, disarm before the read
+# allocates).
+arm_then_hit() {
+    fa_probe "fault_palloc=$1" || return 1
+    [ "$ARM_APPLIED" = "1" ] || return 1
+    route_hit
+    fa_probe "fault_palloc=-1"
+}
+
+if [ "$TEST_FAULTS_BUILD" -eq 0 ]; then
+    OUT="$(arm "fault_palloc=1" 2>/dev/null || true)"
+    APPLIED="$(prober_probe_field "$OUT" arm_applied || echo missing)"
+    if [ "$APPLIED" = "0" ] && ! grep -q '"fa_left"' <<<"$OUT"; then
+        echo "ok 10 - non-TEST_FAULTS harness build: fault_palloc= is refused (arm_applied 0, no countdown report)"
+    else
+        echo "not ok 10 - non-TEST_FAULTS harness build answered fault_palloc= with arm_applied=$APPLIED or a countdown report -- it has no allocation funnel to arm"
+        FAILED=$((FAILED + 1))
+    fi
+    for n in 11 12 13 14 15 16; do
+        echo "ok $n # SKIP no fault_alloc countdown in a non-TEST_FAULTS build"
+    done
+else
+    # --- 10: applied, and deferred to after the arming request -----------------
+    # Start disarmed, arm far away, then read. The read's report is the state
+    # before the read itself: left must be exactly the armed value and calls
+    # 0, which shows the arm went live only after the arming probe request
+    # was freed (that request's own allocations were not counted).
+    L10=0
+    if fa_probe "fault_palloc=-1" && fa_probe "fault_palloc=9999" \
+        && [ "$ARM_APPLIED" = "1" ] && fa_probe "fault_palloc=-1" \
+        && [ "$FA_LEFT" = "9999" ] && [ "$FA_CALLS" = "0" ] \
+        && [ "$FA_FIRED" = "0" ]; then
+        L10=1
+    fi
+    if [ "$L10" -eq 1 ]; then
+        echo "ok 10 - fault_palloc=9999 was applied and went live after the arming request (left=9999 calls=0)"
+    else
+        echo "not ok 10 - fault_palloc= was not applied, or not deferred: $(fa_state)"
+        printf '%s\n' "$FA_RAW" | tail -1 | cut -c1-400 | sed 's/^/# /'
+        FAILED=$((FAILED + 1))
+    fi
+
+    # --- 11: measure C, the module allocations of one cache HIT ---------------
+    # Prime first, unarmed, so every measured request is the same HIT path.
+    PRIMED=0
+    if raw_get /cached/route "$PROBER_PREFIX/route-p1.out" \
+        && raw_get /cached/route "$PROBER_PREFIX/route-p2.out" \
+        && [ "$(x_cache "$PROBER_PREFIX/route-p2.out")" = "HIT" ]; then
+        PRIMED=1
+    fi
+    C=""
+    L11=0
+    if [ "$PRIMED" -eq 1 ] && arm_then_hit 9999 && [ "$FA_FIRED" = "0" ] \
+        && [ "$FA_CALLS" -gt 0 ] \
+        && [ "$FA_LEFT" -eq $((9999 - FA_CALLS)) ] \
+        && [ "$(x_cache "$ROUTE_OUT")" = "HIT" ]; then
+        C="$FA_CALLS"
+        if arm_then_hit 9999 && [ "$FA_CALLS" = "$C" ] && [ "$FA_FIRED" = "0" ]; then
+            L11=1
+        fi
+    fi
+    if [ "$L11" -eq 1 ]; then
+        echo "ok 11 - one cache HIT makes C=$C module allocations, stable across two measurements"
+    else
+        echo "not ok 11 - could not measure a stable allocation count for a cache HIT (primed=$PRIMED C=${C:-none}): $(fa_state)"
+        FAILED=$((FAILED + 1))
+    fi
+
+    if [ "$L11" -eq 1 ]; then
+        # --- 12: boundary N=C+1 -- one past the request, nothing fires -------
+        if arm_then_hit $((C + 1)) && [ "$FA_FIRED" = "0" ] \
+            && [ "$FA_LEFT" = "1" ] && [ "$FA_CALLS" = "$C" ]; then
+            echo "ok 12 - fault_palloc=$((C + 1)) (C+1) did not fire: left=1 calls=$C"
+        else
+            echo "not ok 12 - fault_palloc=$((C + 1)) wanted left=1 calls=$C fired=0: $(fa_state)"
+            FAILED=$((FAILED + 1))
+        fi
+
+        # --- 13: N=C fails exactly call C, once, then disarms ----------------
+        # A second HIT after the failure must count nothing: calls stays C and
+        # left stays 0. A countdown that re-armed or kept counting shows here.
+        L13=0
+        if fa_probe "fault_palloc=$C" && [ "$ARM_APPLIED" = "1" ]; then
+            route_hit
+            route_hit
+            if fa_probe "fault_palloc=-1" && [ "$FA_FIRED" = "1" ] \
+                && [ "$FA_FIRED_AT" = "$C" ] && [ "$FA_LEFT" = "0" ] \
+                && [ "$FA_CALLS" = "$C" ]; then
+                L13=1
+            fi
+        fi
+        if [ "$L13" -eq 1 ]; then
+            echo "ok 13 - fault_palloc=$C failed exactly call $C once and disarmed: fired=1 fired_at=$C left=0"
+        else
+            echo "not ok 13 - fault_palloc=$C wanted fired=1 fired_at=$C left=0 calls=$C after two HITs: $(fa_state)"
+            FAILED=$((FAILED + 1))
+        fi
+    else
+        echo "not ok 12 - skipped by a failed C measurement (leg 11)"
+        echo "not ok 13 - skipped by a failed C measurement (leg 11)"
+        FAILED=$((FAILED + 2))
+    fi
+
+    # --- 14: boundary N=1 -----------------------------------------------------
+    if arm_then_hit 1 && [ "$FA_FIRED" = "1" ] && [ "$FA_FIRED_AT" = "1" ] \
+        && [ "$FA_LEFT" = "0" ] && [ "$FA_CALLS" = "1" ]; then
+        echo "ok 14 - fault_palloc=1 failed the first allocation of the next request: fired_at=1 left=0"
+    else
+        echo "not ok 14 - fault_palloc=1 wanted fired=1 fired_at=1 left=0 calls=1: $(fa_state)"
+        FAILED=$((FAILED + 1))
+    fi
+
+    # --- 15: 0 and -1 disarm a live arm ----------------------------------------
+    # Each disarm's own report must still show the live arm (left=9999), and a
+    # HIT after it must count nothing.
+    L15=0
+    for d in 0 -1; do
+        if fa_probe "fault_palloc=9999" && [ "$ARM_APPLIED" = "1" ] \
+            && fa_probe "fault_palloc=$d" && [ "$ARM_APPLIED" = "1" ] \
+            && [ "$FA_LEFT" = "9999" ]; then
+            route_hit
+            if fa_probe "fault_palloc=-1" && [ "$FA_LEFT" = "0" ] \
+                && [ "$FA_CALLS" = "0" ] && [ "$FA_FIRED" = "0" ]; then
+                L15=$((L15 + 1))
+            else
+                echo "# after fault_palloc=$d and a HIT: $(fa_state)"
+            fi
+        else
+            echo "# fault_palloc=$d did not see or disarm a live arm: $(fa_state)"
+        fi
+    done
+    if [ "$L15" -eq 2 ]; then
+        echo "ok 15 - fault_palloc=0 and fault_palloc=-1 both disarm a live arm"
+    else
+        echo "not ok 15 - a disarm left the countdown live ($L15 of 2 disarms held)"
+        FAILED=$((FAILED + 1))
+    fi
+
+    # --- 16: malformed values are refused and arm nothing ----------------------
+    L16=0
+    for bad in 12345 x 1x; do
+        if fa_probe "fault_palloc=$bad" && [ "$ARM_APPLIED" = "0" ]; then
+            route_hit
+            if fa_probe "fault_palloc=-1" && [ "$FA_LEFT" = "0" ] \
+                && [ "$FA_CALLS" = "0" ]; then
+                L16=$((L16 + 1))
+            else
+                echo "# after fault_palloc=$bad and a HIT: $(fa_state)"
+            fi
+        else
+            echo "# fault_palloc=$bad was not refused: $(fa_state)"
+        fi
+    done
+    if [ "$L16" -eq 3 ]; then
+        echo "ok 16 - malformed fault_palloc= values (12345, x, 1x) are refused and arm nothing"
+    else
+        echo "not ok 16 - a malformed fault_palloc= value armed or was applied ($L16 of 3 refused cleanly)"
+        FAILED=$((FAILED + 1))
+    fi
 fi
 
 if [ "$FAILED" -ne 0 ]; then

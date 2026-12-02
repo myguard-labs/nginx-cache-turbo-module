@@ -6121,6 +6121,98 @@ ngx_http_cache_turbo_test_fault_alloc(ngx_conf_t *cf, ngx_command_t *cmd,
     return NGX_CONF_OK;
 }
 
+
+/*
+ * BP-C1-PROBE-ROUTE: the same countdown, armed through testkit's probe
+ * (`GET /__probe?fault_palloc=N`, NGX_TEST_PROBE_FAULT_PALLOC) instead of the
+ * module-local location. The probe's fault_set hook (probe.c) calls
+ * probe_set(); the probe content handler then calls probe_commit() with its
+ * request, and renders probe_render()'s snapshot, taken before the arm.
+ *
+ * WHY THE ARM IS SPLIT IN TWO. fault_set receives only (zone, fault, nth): no
+ * request and no pool. Resetting the countdown right there would start
+ * counting inside the /__probe request itself, whose own allocations (its
+ * document buffer, the module's output filters) would then consume part of N,
+ * so N would no longer mean "the Nth allocation of the next request". The
+ * value is therefore parked in a pending slot, and probe_commit() moves it
+ * into a cleanup on the probe request's pool: the countdown goes live when
+ * that request is freed, exactly like a `?n=N` arm above. The pending slot
+ * never outlives one probe request, because the probe handler calls
+ * probe_commit() right after ngx_test_probe_arm() on the same event-loop turn
+ * and nothing else calls the hook.
+ *
+ * N <= 0 DISARMS, AT ONCE. A negative nth is the probe's documented disarm,
+ * and 0 is a disarm too, matching `?n=0` above rather than refusing it: the
+ * countdown is 1-based (N = 1 fails the first call), so 0 names no call, and
+ * one meaning per value across both arming paths keeps the report readable.
+ * A disarm applies immediately rather than at cleanup: it cannot count
+ * anything, and applying it before the probe request allocates means a
+ * `fault_palloc=-1` read cannot fire inside that read. It also drops a
+ * pending arm. Like `?n=0`, it clears the report.
+ *
+ * SCOPE IS ONE WORKER. The countdown is process-local (see above), so a probe
+ * arm affects only the worker that served the probe request; the prober test
+ * runs one worker for that reason.
+ */
+static ngx_uint_t  ngx_http_cache_turbo_test_fa_pending;
+
+
+ngx_int_t
+ngx_http_cache_turbo_test_fault_alloc_probe_set(ngx_int_t nth)
+{
+    if (nth <= 0) {
+        ngx_http_cache_turbo_test_fa_pending = 0;
+        ngx_http_cache_turbo_test_fault_alloc_reset(0);
+        return NGX_OK;
+    }
+
+    ngx_http_cache_turbo_test_fa_pending = (ngx_uint_t) nth;
+
+    return NGX_OK;
+}
+
+
+/* Move a pending probe arm onto the probe request's pool (the real
+ * ngx_pool_cleanup_add, outside the funnel). NGX_ERROR drops the arm. */
+ngx_int_t
+ngx_http_cache_turbo_test_fault_alloc_probe_commit(ngx_http_request_t *r)
+{
+    ngx_uint_t           n;
+    ngx_pool_cleanup_t  *cln;
+
+    n = ngx_http_cache_turbo_test_fa_pending;
+    if (n == 0) {
+        return NGX_OK;
+    }
+
+    ngx_http_cache_turbo_test_fa_pending = 0;
+
+    cln = (ngx_pool_cleanup_add)(r->pool, sizeof(ngx_uint_t));
+    if (cln == NULL) {
+        return NGX_ERROR;
+    }
+
+    *(ngx_uint_t *) cln->data = n;
+    cln->handler = ngx_http_cache_turbo_test_fault_alloc_arm;
+
+    return NGX_OK;
+}
+
+
+/* The countdown report as probe-document members, same values as the
+ * location's report line (without the site). */
+u_char *
+ngx_http_cache_turbo_test_fault_alloc_probe_render(u_char *buf, u_char *last)
+{
+    return ngx_slprintf(buf, last,
+                        ",\"fa_left\":%ui,\"fa_calls\":%ui"
+                        ",\"fa_fired\":%ui,\"fa_fired_at\":%ui",
+                        ngx_http_cache_turbo_test_fa_left,
+                        ngx_http_cache_turbo_test_fa_calls,
+                        ngx_http_cache_turbo_test_fa_fired,
+                        ngx_http_cache_turbo_test_fa_fired_at);
+}
+
 #endif
 
 #pragma GCC visibility pop
