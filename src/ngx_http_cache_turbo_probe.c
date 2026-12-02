@@ -93,11 +93,13 @@ static ngx_shm_zone_t  *ngx_http_cache_turbo_probe_zone;
  * file in the same shape as the other consumers, so a future member addition
  * breaks here the same way it breaks there -- loudly, at compile time.
  *
- * The second member is fault_set. This module implements exactly ONE site,
- * NGX_TEST_PROBE_FAULT_SLAB, and returns NGX_DECLINED for every other value
- * of the enum -- which is the same answer the probe gives for a module with
- * no fault hook at all, so `fault_palloc=`, `fault_tempfile=`, `fault_accept=`
- * and both codec sites are refused rather than reported applied.
+ * The second member is fault_set. This module implements
+ * NGX_TEST_PROBE_FAULT_SLAB in every harness build and
+ * NGX_TEST_PROBE_FAULT_PALLOC only in a TEST_FAULTS one, and returns
+ * NGX_DECLINED for every other value of the enum -- which is the same answer
+ * the probe gives for a module with no fault hook at all, so
+ * `fault_tempfile=`, `fault_accept=`, both codec sites and (without
+ * TEST_FAULTS) `fault_palloc=` are refused rather than reported applied.
  */
 static const ngx_test_probe_hooks_t  ngx_http_cache_turbo_probe_hooks = {
     ngx_http_cache_turbo_probe_zone_render,
@@ -348,16 +350,30 @@ ngx_http_cache_turbo_probe_zone_render(u_char *buf, u_char *last,
  *   query answered "applied" that injects nothing, which is strictly worse
  *   than a refusal because it reads as coverage.
  *
- *   Pool allocations now HAVE a single point, but only in a TEST_FAULTS
- *   build: the allocation funnel (ngx_http_cache_turbo_testalloc.h) sends
- *   every module ngx_palloc-family call through one gate, and its
- *   fault_alloc=N countdown fails exactly the Nth call once (armed through
- *   the module-local `cache_turbo_test_fault_alloc` location, end of
- *   module.c). This hook still declines FAULT_PALLOC: routing it, or a new
- *   NGX_TEST_PROBE_FAULT_ALLOC value, to that countdown needs the enum and
- *   its query parsing in nginx-module-testkit, and that hookup is deferred
- *   to the testkit's own grind. A harness build without TEST_FAULTS has no
- *   funnel, so the hook must keep declining there either way.
+ *   FAULT_PALLOC (`fault_palloc=N`) is the second site, and only in a
+ *   TEST_FAULTS build. There the allocation funnel
+ *   (ngx_http_cache_turbo_testalloc.h) sends every module ngx_palloc-family
+ *   call through one gate, and its fault_alloc countdown fails exactly the
+ *   Nth call once (end of module.c). This hook routes FAULT_PALLOC to that
+ *   countdown, the same one the module-local `cache_turbo_test_fault_alloc`
+ *   location arms. A harness build without TEST_FAULTS has no funnel, so the
+ *   route is compiled out there and the hook declines FAULT_PALLOC like any
+ *   other site it has no fault point for.
+ *
+ *   The PALLOC arm differs from FAULT_SLAB in three ways:
+ *     - it is PROCESS-LOCAL: the countdown is a static in the worker that
+ *       served the probe request, not a zone field, so it arms that worker
+ *       only. A prober test must run one worker (the probe test does).
+ *     - it is DEFERRED: N counts from the next request, not from inside the
+ *       probe request. This hook has no request to hang that on, so it only
+ *       parks the value and the probe handler commits it to its own pool
+ *       (probe_set/probe_commit, end of module.c, say why).
+ *     - N is 1-based and N <= 0 disarms at once, matching the module-local
+ *       `?n=` arm; fault_slab's nth is a 0-based countdown.
+ *   It is checked before the zone checks below on purpose: a process-local
+ *   arm does not depend on the zone being ready, so a not-ready zone must not
+ *   refuse it. The probe only calls this hook with a non-NULL zone
+ *   (ngx_test_probe_arm), which this module always supplies.
  *
  * THE STORE IS NOT UNDER THE ZONE MUTEX, ON PURPOSE.
  *   Same reasoning as zone_render above: this runs on a probe request, and
@@ -379,6 +395,13 @@ ngx_http_cache_turbo_probe_fault_set(ngx_shm_zone_t *zone,
     ngx_test_probe_fault_e fault, ngx_int_t nth)
 {
     ngx_http_cache_turbo_zone_t  *z;
+
+#if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
+    && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
+    if (fault == NGX_TEST_PROBE_FAULT_PALLOC) {
+        return ngx_http_cache_turbo_test_fault_alloc_probe_set(nth);
+    }
+#endif
 
     if (fault != NGX_TEST_PROBE_FAULT_SLAB) {
         return NGX_DECLINED;
@@ -485,8 +508,14 @@ ngx_http_cache_turbo_probe_handler(ngx_http_request_t *r)
     size_t        len, size;
     ngx_int_t     rc;
     ngx_buf_t    *b;
+    ngx_uint_t    arm_applied;
     ngx_chain_t   out;
     ngx_http_cache_turbo_loc_conf_t *lcf;
+#if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
+    && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
+    u_char        fa[4 * (sizeof(",\"fa_fired_at\":") + NGX_INT_T_LEN)];
+    u_char       *fa_last;
+#endif
 
     if (!(r->method & (NGX_HTTP_GET|NGX_HTTP_HEAD))) {
         return NGX_HTTP_NOT_ALLOWED;
@@ -514,21 +543,48 @@ ngx_http_cache_turbo_probe_handler(ngx_http_request_t *r)
      * compiles, links, loads, answers every probe read correctly, and declines
      * every fault_slab= query while looking fully instrumented.
      *
-     * The return value is discarded deliberately. NGX_DECLINED here means "no
-     * arm in this query", which is the ordinary case for the plain reads every
-     * other oracle makes, and it is not an error for the probe document. A
-     * rule that armed a site this module does not implement learns so by
-     * observing that the fault never fired, which is the failure it wants --
-     * not by a 500 on the probe endpoint that would take every other reading
-     * down with it.
+     * The return value is not an error for the probe document. NGX_DECLINED
+     * here means "no arm in this query" as well as "refused", and a plain read
+     * is the ordinary case for every other oracle, so it must not become a
+     * 500 that takes every other reading down with it. It is rendered instead,
+     * as "arm_applied" (1 for NGX_OK, else 0), so a prober can see a refused
+     * arm directly as well as by the fault never firing.
+     *
+     * In a TEST_FAULTS build the fault_alloc countdown report ("fa_left",
+     * "fa_calls", "fa_fired", "fa_fired_at") is snapshotted FIRST, before the
+     * arm and before this handler allocates, so like the module-local
+     * location's report it shows the state before this request's argument is
+     * applied. Read a live countdown with `fault_palloc=-1`: the disarm lands
+     * before this request allocates, so the read cannot count or fire. A
+     * fault_palloc arm is then committed to this request's pool, which makes
+     * it go live only after this request is freed (end of module.c).
      */
-    (void) ngx_test_probe_arm(ngx_http_cache_turbo_probe_zone, &r->args);
+#if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
+    && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
+    fa_last = ngx_http_cache_turbo_test_fault_alloc_probe_render(fa,
+                  fa + sizeof(fa));
+#endif
+
+    arm_applied = (ngx_test_probe_arm(ngx_http_cache_turbo_probe_zone,
+                                      &r->args)
+                   == NGX_OK);
+
+#if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
+    && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
+    if (ngx_http_cache_turbo_test_fault_alloc_probe_commit(r) != NGX_OK) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+#endif
 
     /* 1024 slots, each at most 255 hex-encoded bytes plus fixed fields. */
     size = NGX_TEST_PROBE_JSON_MAX + 1024 * 768 + 256;
     if (ngx_http_cache_turbo_probe_zone != NULL) {
         size += ngx_http_cache_turbo_probe_zone->shm.name.len * 6 + 64;
     }
+#if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
+    && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
+    size += (size_t) (fa_last - fa);
+#endif
 
     buf = ngx_pnalloc(r->pool, size);
     if (buf == NULL) {
@@ -542,9 +598,16 @@ ngx_http_cache_turbo_probe_handler(ngx_http_request_t *r)
     }
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_cache_turbo_module);
     last = ngx_slprintf(last - 1, buf + size,
-                       ",\"binding\":\"%p\",\"cycle_pool\":\"%p\"}",
+                       ",\"binding\":\"%p\",\"cycle_pool\":\"%p\""
+                       ",\"arm_applied\":%ui",
                        lcf->vhost_binding ? lcf->vhost_binding->slot : NULL,
-                       ngx_cycle->pool);
+                       ngx_cycle->pool, arm_applied);
+#if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
+    && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
+    last = ngx_slprintf(last, buf + size, "%*s",
+                        (size_t) (fa_last - fa), fa);
+#endif
+    last = ngx_slprintf(last, buf + size, "}");
     len = (size_t) (last - buf);
 
     r->headers_out.status = NGX_HTTP_OK;
