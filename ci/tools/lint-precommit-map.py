@@ -23,7 +23,7 @@ import pathlib
 import re
 import sys
 
-NEEDS = {"none", "build", "clang"}
+NEEDS = {"none", "build", "testkit", "clang"}
 WHOLE_SUITE = re.compile(r"run_all|test_runtime\.py|tests/unit/run\.sh|ci/tools/test_runtime")
 
 

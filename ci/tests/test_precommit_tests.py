@@ -116,6 +116,73 @@ class FakeRepo(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("RAN-BUILD", r.stdout)
 
+    FLAVOR_MAP = (
+        "src/a.c\tbuild\techo RAN-PLAIN-ROW NGX_OBJS=$NGX_OBJS\n"
+        "src/b.c\ttestkit\techo RAN-TESTKIT-ROW NGX_OBJS=$NGX_OBJS\n"
+    )
+
+    def fake_build(self, name):
+        d = self.root / ".build" / name / "objs"
+        d.mkdir(parents=True)
+        nginx = d / "nginx"
+        nginx.write_text("#!/bin/sh\n")
+        nginx.chmod(0o755)
+        return d
+
+    def run_flavor(self, *files, **kw):
+        (self.root / "flavor.tsv").write_text(self.FLAVOR_MAP)
+        return sh("--map", str(self.root / "flavor.tsv"), "--files", *files,
+                  root=self.root, **kw)
+
+    def test_coexisting_flavors_route_each_row_to_its_own_build(self):
+        plain = self.fake_build("nginx-9.9.9")
+        kit = self.fake_build("nginx-9.9.9-testkit")  # sorts last, as in the field
+        r = self.run_flavor("src/a.c", "src/b.c", env={"PRECOMMIT_TESTS": "require"})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"RAN-PLAIN-ROW NGX_OBJS={plain}", r.stdout)
+        self.assertIn(f"RAN-TESTKIT-ROW NGX_OBJS={kit}", r.stdout)
+
+    def test_flavor_by_test_ref_module_without_suffix(self):
+        d = self.fake_build("nginx-9.9.9")
+        (d / "ngx_http_test_ref_module.so").write_text("")
+        r = self.run_flavor("src/a.c", "src/b.c")
+        self.assertIn("SKIP", r.stderr)  # plain row: only a testkit-flavor tree
+        self.assertIn(f"RAN-TESTKIT-ROW NGX_OBJS={d}", r.stdout)
+        self.assertNotIn("RAN-PLAIN-ROW", r.stdout)
+
+    def test_only_testkit_build_skips_plain_row(self):
+        self.fake_build("nginx-9.9.9-testkit")
+        r = self.run_flavor("src/a.c")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("RAN-PLAIN-ROW", r.stdout)
+        self.assertIn("*** SKIP ***", r.stderr)
+        self.assertIn("PLAIN", r.stderr)
+        r = self.run_flavor("src/a.c", env={"PRECOMMIT_TESTS": "require"})
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("RAN-PLAIN-ROW", r.stdout)
+        self.assertIn("PRECOMMIT_TESTS=require", r.stderr)
+
+    def test_only_plain_build_skips_testkit_row(self):
+        self.fake_build("nginx-9.9.9")
+        r = self.run_flavor("src/b.c")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("RAN-TESTKIT-ROW", r.stdout)
+        self.assertIn("*** SKIP ***", r.stderr)
+        self.assertIn("TESTKIT", r.stderr)
+        r = self.run_flavor("src/b.c", env={"PRECOMMIT_TESTS": "require"})
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("RAN-TESTKIT-ROW", r.stdout)
+
+    def test_dry_run_names_the_chosen_build_per_row(self):
+        plain = self.fake_build("nginx-9.9.9")
+        kit = self.fake_build("nginx-9.9.9-testkit")
+        r = self.run_flavor("src/a.c", "src/b.c", env={"PRECOMMIT_TESTS": "auto"})
+        self.assertEqual(r.returncode, 0)
+        dr = sh("--map", str(self.root / "flavor.tsv"), "--dry-run", "--files",
+                "src/a.c", "src/b.c", root=self.root)
+        self.assertIn(f"build [build]: {plain.parent}", dr.stdout)
+        self.assertIn(f"build [testkit]: {kit.parent}", dr.stdout)
+
     def fuzz_root(self, names_script):
         """Throwaway root whose ci/fuzz build.sh succeeds and targets.sh runs
         `names_script`; the map's only row is the @fuzz-replay command."""
