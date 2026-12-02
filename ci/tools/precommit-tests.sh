@@ -13,8 +13,14 @@
 #            --map FILE  alternate map (default ci/tools/precommit-test-map.tsv)
 #
 # Map format (TSV, '#' comments): <glob[|glob...]> <TAB> <needs> <TAB> <command>
-#   needs    none | build | clang
-#              build  = a configured nginx build under .build/ (runtime tests)
+#   needs    none | build | testkit | clang
+#              build  = a configured PLAIN nginx build under .build/ (runtime
+#                       tests, @area, @make-check)
+#              testkit = a TESTKIT build (dir nginx-*-testkit, or one with
+#                       ngx_http_test_ref_module.so) for the stats tests. When
+#                       both flavors coexist each row gets its own: the newest
+#                       of each flavor. A row whose flavor is missing is a loud
+#                       SKIP (FAIL under require), never run on the other one.
 #              clang  = clang on PATH (fuzz replay)
 #   command  run with `bash -c` from the repo root. Helpers available:
 #              ut NAME EXTRACT|- [cc flags]   extract + compile + run unit NAME
@@ -129,51 +135,78 @@ if [ "${#SEL[@]}" -eq 0 ]; then
 fi
 
 # --- build discovery ---------------------------------------------------------
-NGX_DIR=""
+# Two flavors can coexist under $BUILD_DIR: a plain build and a testkit build
+# (NGX_TEST_HARNESS + ngx_http_test_ref_module.so). A testkit build breaks
+# @area (ngx_test_probe_json) and @make-check (pahole), while the stats rows
+# need it, so each row selects its own flavor (needs `build` = plain, `testkit`
+# = testkit); the newest build of each flavor wins (sort -V). Flavor = directory
+# name ending in -testkit, or a built ngx_http_test_ref_module.so.
+PLAIN_DIR=""
+TESTKIT_DIR=""
 if [ -d "$BUILD_DIR" ]; then
     find -L "$BUILD_DIR" -maxdepth 1 -type d -name 'nginx-*' >"$PCT_TMP/builds" 2>/dev/null
     sort -V "$PCT_TMP/builds" >"$PCT_TMP/builds.sorted"
     while IFS= read -r d; do
-        if [ -x "$d/objs/nginx" ]; then NGX_DIR="$d"; fi
+        [ -x "$d/objs/nginx" ] || continue
+        case "$d" in
+            *-testkit) TESTKIT_DIR="$d" ;;
+            *) if [ -e "$d/objs/ngx_http_test_ref_module.so" ]; then TESTKIT_DIR="$d"; else PLAIN_DIR="$d"; fi ;;
+        esac
     done <"$PCT_TMP/builds.sorted"
 fi
-NGX_SRC="${NGX_DIR:+$NGX_DIR/src}"
-NGX_OBJS="${NGX_DIR:+$NGX_DIR/objs}"
-MODULE=""
-if [ -n "$NGX_DIR" ]; then
-    MODULE="$(find "$NGX_DIR/objs" -maxdepth 1 -name 'ngx_http_cache_turbo*module.so' 2>/dev/null | head -1)"
-fi
-# A static (--add-module, e.g. asan) build already contains the module; passing
-# --module to it fails "module already loaded". Detect it from the configure
-# line: `nginx -V` lists --add-module=<path> only for statically built modules.
-#   Only an --add-module= path that is this module's source tree counts (a
-#   third-party static module does not satisfy it).
-STATIC_MODULE=0
-if [ -n "$NGX_DIR" ] && [ -x "$NGX_OBJS/nginx" ]; then
-    NGX_CONF_ARGS="$("$NGX_OBJS/nginx" -V 2>&1)"
-    while IFS= read -r tok; do
-        mdir="${tok#--add-module=}"
-        if compgen -G "$mdir/src/ngx_http_cache_turbo*.c" >/dev/null; then
-            STATIC_MODULE=1
-        fi
-    done < <(tr ' ' '\n' <<<"$NGX_CONF_ARGS" | grep '^--add-module=' || true)
-fi
-# Fault injection is a build property (ci-build.sh adds the define to cc-opt).
-HAS_FAULTS=0
-if [ -n "${NGX_CONF_ARGS:-}" ] && grep -q 'NGX_HTTP_CACHE_TURBO_TEST_FAULTS=1' <<<"$NGX_CONF_ARGS"; then
-    HAS_FAULTS=1
-fi
-MODULE_ARG=()
-if [ -n "$MODULE" ] && [ "$STATIC_MODULE" = 0 ]; then
-    MODULE_ARG=(--module "$MODULE")
-fi
 
-# The unit scripts/Makefile read these names (see ci/tests/unit/run.sh).
-NGINX_SRC="$NGX_SRC"
-NGINX_OBJS="$NGX_OBJS"
-NGINX_VERSION="$(basename "${NGX_DIR:-nginx-}")"
-NGINX_VERSION="${NGINX_VERSION#nginx-}"
-export ROOT PCT_TMP NGX_SRC NGX_OBJS NGINX_SRC NGINX_OBJS NGINX_VERSION
+# Derive every build-dependent variable from the build dir $1 ("" = none).
+use_build() {
+    NGX_DIR="$1"
+    NGX_SRC="${NGX_DIR:+$NGX_DIR/src}"
+    NGX_OBJS="${NGX_DIR:+$NGX_DIR/objs}"
+    MODULE=""
+    if [ -n "$NGX_DIR" ]; then
+        MODULE="$(find "$NGX_DIR/objs" -maxdepth 1 -name 'ngx_http_cache_turbo*module.so' 2>/dev/null | head -1)"
+    fi
+    # A static (--add-module, e.g. asan) build already contains the module; passing
+    # --module to it fails "module already loaded". Detect it from the configure
+    # line: `nginx -V` lists --add-module=<path> only for statically built modules.
+    #   Only an --add-module= path that is this module's source tree counts (a
+    #   third-party static module does not satisfy it).
+    STATIC_MODULE=0
+    NGX_CONF_ARGS=""
+    if [ -n "$NGX_DIR" ] && [ -x "$NGX_OBJS/nginx" ]; then
+        NGX_CONF_ARGS="$("$NGX_OBJS/nginx" -V 2>&1)"
+        while IFS= read -r tok; do
+            mdir="${tok#--add-module=}"
+            if compgen -G "$mdir/src/ngx_http_cache_turbo*.c" >/dev/null; then
+                STATIC_MODULE=1
+            fi
+        done < <(tr ' ' '\n' <<<"$NGX_CONF_ARGS" | grep '^--add-module=' || true)
+    fi
+    # Fault injection is a build property (ci-build.sh adds the define to cc-opt).
+    HAS_FAULTS=0
+    if [ -n "$NGX_CONF_ARGS" ] && grep -q 'NGX_HTTP_CACHE_TURBO_TEST_FAULTS=1' <<<"$NGX_CONF_ARGS"; then
+        HAS_FAULTS=1
+    fi
+    MODULE_ARG=()
+    if [ -n "$MODULE" ] && [ "$STATIC_MODULE" = 0 ]; then
+        MODULE_ARG=(--module "$MODULE")
+    fi
+    # The unit scripts/Makefile read these names (see ci/tests/unit/run.sh).
+    NGINX_SRC="$NGX_SRC"
+    NGINX_OBJS="$NGX_OBJS"
+    NGINX_VERSION="$(basename "${NGX_DIR:-nginx-}")"
+    NGINX_VERSION="${NGINX_VERSION#nginx-}"
+    NGINX_VERSION="${NGINX_VERSION%-testkit}"
+    export NGX_SRC NGX_OBJS NGINX_SRC NGINX_OBJS NGINX_VERSION
+}
+
+# Select the build a row's `needs` value runs against.
+select_build() {
+    case "$1" in
+        testkit) use_build "$TESTKIT_DIR" ;;
+        *) use_build "$PLAIN_DIR" ;;
+    esac
+}
+export ROOT PCT_TMP
+select_build build
 
 # Compile + run one pure unit test from ci/tests/unit (flags as in run.sh).
 # Invoked from map commands via `bash -c` (export -f), hence the SC2317 and SC2329 waivers.
@@ -262,7 +295,8 @@ fuzz_replay() {
 need_ok() {
     case "$1" in
         none) return 0 ;;
-        build) [ -n "$NGX_DIR" ] || { echo "no configured nginx build under $BUILD_DIR (build with ci/tools/ci-build.sh)"; return 1; } ;;
+        build) [ -n "$NGX_DIR" ] || { echo "no configured PLAIN nginx build under $BUILD_DIR (build with ci/tools/ci-build.sh; a -testkit build does not satisfy it)"; return 1; } ;;
+        testkit) [ -n "$NGX_DIR" ] || { echo "no configured TESTKIT nginx build under $BUILD_DIR (a nginx-*-testkit dir or one with ngx_http_test_ref_module.so; a plain build does not satisfy it)"; return 1; } ;;
         clang) command -v clang >/dev/null 2>&1 || { echo "clang not on PATH"; return 1; } ;;
         *) echo "unknown needs value '$1' in map"; return 1 ;;
     esac
@@ -337,8 +371,14 @@ skipped=0
 for row in "${SEL[@]}"; do
     needs="${row%%$'\t'*}"
     cmd="${row#*$'\t'}"
+    select_build "$needs"
     if [ "$DRY" = 1 ]; then
         printf 'PLAN [%s] %s\n' "$needs" "$(dry_describe "$cmd")"
+        case "$needs" in
+            build|testkit)
+                none_msg="none: row would SKIP/FAIL"
+                printf '  build [%s]: %s\n' "$needs" "${NGX_DIR:-$none_msg}" ;;
+        esac
         continue
     fi
     if ! why="$(need_ok "$needs")"; then
