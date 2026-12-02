@@ -62,22 +62,42 @@ class TargetsRegistryTest(unittest.TestCase):
             self.assertIn(f"!ci/fuzz/{corpus}/[0-9][0-9]_*", ignore, corpus)
 
     def test_real_lane_partition_covers_every_target_once(self):
-        a = run(["specs", "a"]).stdout.split()
-        b = run(["specs", "b"]).stdout.split()
-        self.assertTrue(a and b)
-        self.assertEqual(a + b, run(["specs", "all"]).stdout.split())
-        self.assertEqual(len(set(a + b)), len(a) + len(b))
-        self.assertEqual(run(["specs", "c"]).returncode, 2)
+        parts = {}
+        for part in ("a", "b", "c"):
+            r = run(["specs", part])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            parts[part] = [x.split(":")[0] for x in r.stdout.split()]
+        a, b, c = parts["a"], parts["b"], parts["c"]
+        self.assertTrue(a and b and c)
+        all_specs = [x.split(":")[0] for x in run(["specs", "all"]).stdout.split()]
+        self.assertEqual(a + b + c, all_specs)
+        self.assertEqual(len(set(a + b + c)), len(a) + len(b) + len(c))
+        self.assertEqual(sorted(a + b + c), sorted(real_names()))
+        self.assertIn("fuzz_vary", c)
+        self.assertIn("fuzz_cookie_args", c)
+        self.assertIn("fuzz_control_inputs", c)
 
     def test_fixture_exact_specs_and_split(self):
-        reg = self.scratch(fixture(["fuzz_one", "fuzz_two", "fuzz_three",
-                                    "fuzz_four", "fuzz_five"]))
+        names = ["fuzz_one", "fuzz_two", "fuzz_three", "fuzz_four",
+                 "fuzz_five", "fuzz_six", "fuzz_seven"]
+        reg = self.scratch(fixture(names))
         line = "{}:corpus_norm_args:"
-        want = [line.format(n) for n in
-                ("fuzz_one", "fuzz_two", "fuzz_three", "fuzz_four", "fuzz_five")]
+        want = [line.format(n) for n in names]
+        # n=7: k=ceil(7/3)=3, so a=rows 1-3, b=rows 4-6, c=row 7 (the last part is short).
         self.assertEqual(run(["specs", "all"], reg).stdout.split(), want)
-        self.assertEqual(run(["specs", "a"], reg).stdout.split(), want[:3])
-        self.assertEqual(run(["specs", "b"], reg).stdout.split(), want[3:])
+        self.assertEqual(run(["specs", "a"], reg).stdout.split(), want[0:3])
+        self.assertEqual(run(["specs", "b"], reg).stdout.split(), want[3:6])
+        self.assertEqual(run(["specs", "c"], reg).stdout.split(), want[6:7])
+
+    def test_fixture_empty_part_prints_nothing(self):
+        # n=1: k=ceil(1/3)=1, so a=row 1 and b and c are empty; an empty part
+        # prints nothing and still exits 0.
+        reg = self.scratch(fixture(["fuzz_only"]))
+        only = "fuzz_only:corpus_norm_args:"
+        self.assertEqual(run(["specs", "a"], reg).stdout.split(), [only])
+        for part in ("b", "c"):
+            r = run(["specs", part], reg)
+            self.assertEqual((r.returncode, r.stdout), (0, ""), part)
 
     def test_inherited_override_does_not_leak_into_real_calls(self):
         reg = self.scratch(fixture(["fuzz_only"]))

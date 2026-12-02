@@ -14,7 +14,9 @@
 #   validate        check every row; exit 1 naming the first bad row
 #   names           one target name per line
 #   specs [part]    name:corpus:dict lines (run-concurrent.sh spec); part is
-#                   all (default), a (first ceil(n/2) rows) or b (the rest)
+#                   all (default), a (first k = ceil(n/3) rows), b (the next k)
+#                   or c (the rest). Three parts of at most 3 targets run as one
+#                   FUZZ_JOBS=3 wave each, so every part fits one fuzz_seconds.
 #   rows            name<TAB>source<TAB>corpus<TAB>dict<TAB>extract (dict "-" if none;
 #                   a tab-IFS read would collapse an empty field)
 # Env: FUZZ_TARGETS_TSV overrides the registry path (tests).
@@ -114,19 +116,20 @@ targets_rows() {
 }
 
 targets_specs() {
-    local part="${1:-all}" rows total i=0 half name _s corpus dict _e
+    local part="${1:-all}" rows total i=0 k name _s corpus dict _e
     rows="$(targets_rows)" || return 1
     total="$(printf '%s\n' "$rows" | wc -l)"
-    half=$(((total + 1) / 2))
+    k=$(((total + 2) / 3))
     while IFS=$'\t' read -r name _s corpus dict _e; do
         i=$((i + 1))
         [ "$dict" = "-" ] && dict=""
         case "$part" in
-        a) [ "$i" -le "$half" ] || continue ;;
-        b) [ "$i" -gt "$half" ] || continue ;;
+        a) [ "$i" -le "$k" ] || continue ;;
+        b) { [ "$i" -gt "$k" ] && [ "$i" -le $((2 * k)) ]; } || continue ;;
+        c) [ "$i" -gt $((2 * k)) ] || continue ;;
         all) ;;
         *)
-            echo "targets: unknown part '$part' (all|a|b)" >&2
+            echo "targets: unknown part '$part' (all|a|b|c)" >&2
             return 2
             ;;
         esac
@@ -141,7 +144,7 @@ targets_main() {
     specs) targets_specs "${2:-all}" ;;
     rows) targets_rows ;;
     *)
-        echo "usage: targets.sh validate|names|specs [all|a|b]|rows" >&2
+        echo "usage: targets.sh validate|names|specs [all|a|b|c]|rows" >&2
         return 2
         ;;
     esac

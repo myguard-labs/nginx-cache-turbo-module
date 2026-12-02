@@ -130,7 +130,9 @@ columns `name source corpus dict extract`; `dict` is `-` when none). `build.sh`,
 regression/60s steps in `static.yml` and both Deep fuzz lanes read it through
 `targets.sh`, so a new target needs one registry row (plus its harness, slicer
 and corpus) and is built, replayed on every PR and long-fuzzed in Deep. Deep
-lane `a` runs the first half of the rows (rounded up), lane `b` the rest.
+lanes split the rows into thirds `a|b|c`, each `ceil(n/3)` rows except the
+last: `D-fuzz-a` runs part `a`, `D-fuzz-b` part `b`, and `D-compat` runs part
+`c` first.
 `targets.sh validate` fails naming the first bad row (missing source, corpus,
 dict or slicer, wrong column count, empty/duplicate name, a name that is not
 `fuzz_` plus lowercase letters, digits or `_`, or a `:` in the corpus or dict

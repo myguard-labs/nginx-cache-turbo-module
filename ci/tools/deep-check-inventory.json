@@ -175,6 +175,40 @@
       "sha256": "557bcbb35252ae6192e706b33b53890af262ba8b6ccd6beafd2b0fb67ac84ed8"
     }
   ],
+  "fuzz-c": [
+    {
+      "name": "Load version pins",
+      "sha256": "c914ec450a687f259b06c4bb8c59a2890cb0fe4a181dab68dc5ee4c6bc763cfd"
+    },
+    {
+      "name": "Install clang + libFuzzer",
+      "sha256": "5b52d57ca85d6725586ebede5eba1c72542bc938e90557efb65df33b8b5e3ac7"
+    },
+    {
+      "name": "Select fuzz duration",
+      "sha256": "c6ec94a09a542dd2058e3c773da12b084e3d3fb00472c78f72c624b269cdd66d"
+    },
+    {
+      "name": "Restore build caches",
+      "sha256": "339abb76aee6bbcf79d6ecd859111fcb7fee680e36b6ef41bc8dd884e2331201"
+    },
+    {
+      "name": "Build fuzz targets",
+      "sha256": "fbe8ff7e0bd2bd89f9c2134d07aab688861d77f06a20759799a61790f66236e8"
+    },
+    {
+      "name": "Fuzz targets concurrently",
+      "sha256": "3fa05a257f453a590ede70b81fb10d18e5dae78436216dd3dc7eb934e51b085e"
+    },
+    {
+      "name": "Upload crash artifacts",
+      "sha256": "069c805ddc1c91951d478b899fd5598453cf9fb96590f4bf41b2f613ef0c6bed"
+    },
+    {
+      "name": "Upload minimized corpus",
+      "sha256": "8a5a15cf0cbd7070d5412c23696857b52eb057b40436ea46bf928ddb07d9fbd8"
+    }
+  ],
   "compat-mainline": [
     {
       "name": "Load version pins",
