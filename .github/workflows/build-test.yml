@@ -1,4 +1,4 @@
-# sync-sha: 05d930636c44adc8898f0783b147aea0015ac4659ae35db9939c5dadc31c4472
+# sync-sha: d749b3e0503fa853c4a36e51b0f4aa44150053c49400b0918c571438e55264d1
 name: Build & Test
 
 # Lane L-build (CI-L3). One job, sequential, no artifact hop: build, unit
@@ -68,15 +68,18 @@ jobs:
           # silent pass -- so it is a required dependency, not optional.
           sudo apt-get install -y build-essential ccache clang curl dwarves eatmydata libpcre2-dev libssl-dev mold zlib1g-dev
 
-      # ccache + upstream-tarball cache (see .github/actions/build-cache). No
-      # whole-.build tree cache: ci-build.sh writes every mode into the shared
-      # .build/nginx-<ver> path, so a cached tree could poison a later
-      # sanitizer job -- ccache gives the compile win content-keyed and safe.
+      # Upstream-tarball cache only (see .github/actions/build-cache). ccache is
+      # off here: measured ~1% hit rate (15 of 1519 compiles), 600-750 MB
+      # restore+save per run, and a cold debug build takes only 11-41s. The
+      # tarball cache stays. No whole-.build tree cache: ci-build.sh writes every
+      # mode into the shared .build/nginx-<ver> path, so a cached tree could
+      # poison a later sanitizer job.
       - name: Restore build caches
         uses: ./.github/actions/build-cache  # zizmor: ignore[self-repository] -- $/ not yet accepted by actionlint
         with:
           mode: debug
           nginx-version: ${{ env.NGINX_VERSION }}
+          ccache: "false"
 
       - name: Build server and dynamic module
         id: build
@@ -85,9 +88,6 @@ jobs:
           build=".build/nginx-${NGINX_VERSION}/objs"
           test -x "$build/nginx"
           test -f "$build/ngx_http_cache_turbo_module.so"
-
-      - name: Report compiler-cache effectiveness
-        run: ccache --show-stats
 
       - name: No hiredis dependency (native Redis driver)
         run: |
