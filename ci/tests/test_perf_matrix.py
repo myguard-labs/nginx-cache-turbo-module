@@ -322,6 +322,53 @@ class CliTests(unittest.TestCase):
             zero = matrix(BASE, BASE, hits=0, misses=0, stale=0)
             self.assertEqual(self.analyze_cli(self.write_samples(d, zero)).returncode, 3)
 
+    def test_unknown_side_is_usage_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            rows = matrix(BASE, BASE)
+            # a MASKED row under a misspelled side must not be dropped silently
+            rows.insert(3, sample("cand_typo", 1, BASE[1], cpu=399.0))
+            p = self.analyze_cli(self.write_samples(d, rows))
+            self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+            self.assertIn("s.tsv:4: side 'cand_typo' is not base or cand", p.stderr)
+            for side in ("", "Base", "cand "):
+                bad = matrix(BASE, BASE)
+                bad[0] = sample(side, 0, BASE[0])
+                p = self.analyze_cli(self.write_samples(d, bad))
+                self.assertEqual(p.returncode, 2, (side, p.stderr))
+                self.assertIn("s.tsv:1: side", p.stderr)
+            # valid sides keep the normal path
+            ok = self.write_samples(d, matrix(BASE, BASE))
+            self.assertEqual(self.analyze_cli(ok).returncode, 0)
+
+    def test_capture_inputs(self):
+        with tempfile.TemporaryDirectory() as d:
+            cap = Path(d) / "capture.tsv"
+            cap.write_text("threads\t8\nwrk_cpu_count\t2\nserver_cpu\t2\nwrk_cpus\t4,6\n")
+            self.assertEqual(pm.capture_inputs(None, None, str(cap)), (8, 2))
+            self.assertEqual(pm.capture_inputs(8, 2, str(cap)), (8, 2))  # equal: accepted
+            self.assertEqual(pm.capture_inputs(4, 4, None), (4, 4))
+            for threads, count in ((4, None), (None, 4), (8, 4)):
+                with self.assertRaisesRegex(ValueError, "differs from the capture"):
+                    pm.capture_inputs(threads, count, str(cap))
+            with self.assertRaisesRegex(ValueError, "required without --capture"):
+                pm.capture_inputs(4, None, None)
+            bad = {
+                "threads\t0\nwrk_cpu_count\t2\n": "threads must be >= 1",
+                "threads\tx\nwrk_cpu_count\t2\n": "capture.tsv:1: threads",
+                "threads\t8\n": "missing capture key 'wrk_cpu_count'",
+                "wrk_cpu_count\t2\n": "missing capture key 'threads'",
+                "threads\t8\nwrk_cpu_count\t2\nthreads\t4\n": "capture.tsv:3: duplicate",
+                "threads\t8\nwrk_cpu_count\t2\nmask_pct\t99\n": "capture.tsv:3: unknown",
+                "threads\t8\nwrk_cpu_count\t2\nwrk_cpus\t4,6,8\n": "does not have wrk_cpu_count 2",
+                "threads 8\n": "capture.tsv:1: want 2 fields",
+            }
+            for text, needle in bad.items():
+                cap.write_text(text)
+                with self.assertRaisesRegex(ValueError, needle, msg=text):
+                    pm.load_capture(str(cap))
+            with self.assertRaises(OSError):
+                pm.load_capture(str(Path(d) / "missing.tsv"))
+
     def test_unexpected_exception_is_not_regression(self):
         with tempfile.TemporaryDirectory() as d:
             tsv = self.write_samples(d, matrix(BASE, BASE))
@@ -395,13 +442,15 @@ class MutationControl(unittest.TestCase):
 
 
 class WrapperTests(unittest.TestCase):
-    def run_wrapper(self, *args):
+    def run_wrapper(self, *args, env=None):
+        extra = env or {}
         env = dict(os.environ)
         for k in (
             "SERVER_CPU", "WRK_CPUS", "DURATION", "WARMUP", "CONC", "THREADS", "MASK_PCT",
             "IDLE_MAX_BUSY_PCT", "HIT_MIN_PCT", "MARGIN_PCT", "MAD_MULT", "IDLE_WINDOW", "SETTLE",
         ):
             env.pop(k, None)
+        env.update(extra)
         return subprocess.run(
             ["bash", str(WRAPPER), *args], capture_output=True, text=True, env=env, check=False
         )
@@ -427,7 +476,9 @@ class WrapperTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             tsv = Path(d) / "s.tsv"
             tsv.write_text("")
+            (Path(d) / "capture.tsv").write_text("threads\t4\nwrk_cpu_count\t4\n")
             p = self.run_wrapper("--from-samples", str(tsv), "--idle", str(Path(d) / "typo.tsv"))
+            self.assertIn("typo.tsv", p.stderr)
             self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
 
     def test_empty_sizes_is_usage_error(self):
@@ -471,11 +522,83 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual(self.run_wrapper("--from-samples", "/nonexistent/s.tsv").returncode, 2)
         self.assertEqual(self.run_wrapper("--base-bin").returncode, 2)  # missing value
 
-    def write_tsv(self, d, rows):
+    def write_tsv(self, d, rows, capture="threads\t4\nwrk_cpu_count\t4\n"):
         tsv = Path(d) / "s.tsv"
         keys = ("size", "side", "pair", "rps", "p50", "p99", "wrk_cpu_pct", "hits", "misses", "stale")
         tsv.write_text("".join("\t".join(str(r[k]) for k in keys) + "\n" for r in rows))
+        (Path(d) / "capture.tsv").write_text(capture)
         return tsv
+
+    def test_from_samples_uses_captured_inputs(self):
+        """A replay reuses the capture's THREADS and wrk CPU count: a capture
+        MASKED at THREADS=8 WRK_CPUS=4,6 (190% of 200%) stays INCONCLUSIVE in
+        a default shell (WRK_CPUS=4,6,8,10, where 190% would be 47.5%)."""
+        with tempfile.TemporaryDirectory() as d:
+            cap = "threads\t8\nwrk_cpu_count\t2\nserver_cpu\t2\nwrk_cpus\t4,6\n"
+            tsv = self.write_tsv(d, matrix(BASE, BASE, cpu=190.0), capture=cap)
+            out = Path(d) / "o"
+            p = self.run_wrapper("--from-samples", str(tsv), "--allow-no-idle", "--out", str(out))
+            self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+            doc = json.loads((out / "matrix.json").read_text())
+            self.assertEqual((doc["params"]["threads"], doc["params"]["wrk_cpu_count"]), (8, 2))
+            reasons = doc["sizes"]["tiny"]["inconclusive_reasons"]
+            self.assertIn("client MASKED (95.0% >= 80%)", reasons[0])
+            # equal explicit replay inputs are accepted
+            p = self.run_wrapper("--from-samples", str(tsv), "--allow-no-idle",
+                                 env={"THREADS": "8", "WRK_CPUS": "4,6"})
+            self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+            # a differing replay shell is a usage error, not a new verdict
+            for env, needle in (({"WRK_CPUS": "4,6,8,10"}, "wrk_cpu_count=4 differs"),
+                                ({"THREADS": "4"}, "threads=4 differs"),
+                                ({"THREADS": "2", "WRK_CPUS": "4,6"}, "threads=2 differs")):
+                p = self.run_wrapper("--from-samples", str(tsv), "--allow-no-idle", env=env)
+                self.assertEqual(p.returncode, 2, (env, p.stdout, p.stderr))
+                self.assertIn(needle, p.stderr)
+            # an explicit --capture elsewhere is used instead of the sibling file
+            other = Path(d) / "elsewhere.tsv"
+            other.write_text("threads\t4\nwrk_cpu_count\t4\n")
+            p = self.run_wrapper("--from-samples", str(tsv), "--capture", str(other),
+                                 "--allow-no-idle")
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            # missing or malformed capture inputs: exit 2
+            (Path(d) / "capture.tsv").unlink()
+            p = self.run_wrapper("--from-samples", str(tsv), "--allow-no-idle")
+            self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+            self.assertIn("capture inputs not readable", p.stderr)
+            (Path(d) / "capture.tsv").write_text("threads\t8\n")
+            p = self.run_wrapper("--from-samples", str(tsv), "--allow-no-idle")
+            self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+            self.assertIn("missing capture key 'wrk_cpu_count'", p.stderr)
+            # --capture without --from-samples is a usage error
+            self.assertEqual(self.run_wrapper("--dry-run", "--capture", str(other)).returncode, 2)
+
+    def test_from_samples_failure_removes_stale_matrix(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "o"
+            out.mkdir()
+            stale = out / "matrix.json"
+            stale.write_text('{"verdict": "PASS"}\n')
+            junk = Path(d) / "s.tsv"
+            junk.write_text("tiny\tbase\n")
+            (Path(d) / "capture.tsv").write_text("threads\t4\nwrk_cpu_count\t4\n")
+            p = self.run_wrapper("--from-samples", str(junk), "--allow-no-idle", "--out", str(out))
+            self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+            self.assertFalse(stale.exists(), "failed replay left the previous verdict")
+            # early input failures (missing samples or capture) drop it too
+            (Path(d) / "capture.tsv").unlink()
+            for samples in (junk, Path(d) / "missing.tsv"):
+                stale.write_text('{"verdict": "PASS"}\n')
+                p = self.run_wrapper("--from-samples", str(samples), "--out", str(out))
+                self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+                self.assertFalse(stale.exists(), f"replay of {samples.name} left the verdict")
+            # a malformed replay environment or an empty --capture drops it too
+            ok = self.write_tsv(d, matrix(BASE, BASE))
+            for args, env in ((("--allow-no-idle",), {"WRK_CPUS": "4,,6"}),
+                              (("--capture", ""), {})):
+                stale.write_text('{"verdict": "PASS"}\n')
+                p = self.run_wrapper("--from-samples", str(ok), "--out", str(out), *args, env=env)
+                self.assertEqual(p.returncode, 2, (args, env, p.stdout, p.stderr))
+                self.assertFalse(stale.exists(), (args, env))
 
     def test_from_samples_verdicts(self):
         with tempfile.TemporaryDirectory() as d:
@@ -573,6 +696,8 @@ class WrapperTests(unittest.TestCase):
             with self.subTest(blocker=blocker, env=extra), tempfile.TemporaryDirectory() as d:
                 out = Path(d) / "out"
                 out.mkdir()
+                stale = out / "matrix.json"  # a previous run's verdict
+                stale.write_text('{"verdict": "PASS"}\n')
                 if blocker:
                     (out / blocker).mkdir()  # a directory cannot be written as a file
                 stub = Path(d) / "nginx"
@@ -588,6 +713,12 @@ class WrapperTests(unittest.TestCase):
                 self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
                 self.assertIn("perf-matrix:", p.stderr)
                 self.assertIn(needle, p.stderr)
+                self.assertFalse(stale.exists(), "failed run left the previous verdict")
+                if blocker == ".stat.a":  # capture inputs are written before sampling
+                    self.assertEqual(
+                        (out / "capture.tsv").read_text(),
+                        f"threads\t1\nwrk_cpu_count\t1\nserver_cpu\t{server}\nwrk_cpus\t{wrk}\n",
+                    )
 
     def bench_frac(self, cpu, **env_extra):
         env = {k: v for k, v in os.environ.items() if k not in ("THREADS", "WRK_CPUS")}
@@ -629,7 +760,10 @@ class WrapperTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             tsv = Path(d) / "s.tsv"
             tsv.write_text("tiny\tbase\n")
-            self.assertEqual(self.run_wrapper("--from-samples", str(tsv)).returncode, 2)
+            (Path(d) / "capture.tsv").write_text("threads\t4\nwrk_cpu_count\t4\n")
+            p = self.run_wrapper("--from-samples", str(tsv))
+            self.assertEqual(p.returncode, 2)
+            self.assertIn("want 10 fields", p.stderr)
 
 
 if __name__ == "__main__":

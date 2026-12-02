@@ -4,7 +4,7 @@
 Subcommands:
   cpus     expand a CPU list, add SMT siblings (--count / --siblings-only)
   busy     per-CPU busy percent between two /proc/stat snapshots
-  analyze  samples + idle rows -> JSON verdict, exit 0/1/3
+  analyze  samples + idle rows + capture inputs -> JSON verdict, exit 0/1/3
 
 Verdicts per size (A/B, base vs cand, medians of the per-sample req/s):
   margin   = max(margin_pct% of base median, mad_mult * MAD(base))
@@ -173,12 +173,69 @@ def load_samples(path):
                 )
             except ValueError as e:
                 raise ValueError(f"{path}:{ln}: {e}") from e
+            if rows[-1]["side"] not in ("base", "cand"):
+                raise ValueError(f"{path}:{ln}: side {f[1]!r} is not base or cand")
             for field in ("hits", "misses", "stale"):
                 if rows[-1][field] < 0:
                     raise ValueError(
                         f"{path}:{ln}: negative {field} counter delta {rows[-1][field]}"
                     )
     return rows
+
+
+CAPTURE_KEYS = ("threads", "wrk_cpu_count", "server_cpu", "wrk_cpus")
+
+
+def load_capture(path):
+    """TSV key/value: the capture-time inputs a replay must reuse. threads and
+    wrk_cpu_count are required positive integers; server_cpu and wrk_cpus are
+    informational, and wrk_cpus must agree with wrk_cpu_count."""
+    out = {}
+    with open(path, encoding="ascii") as fh:
+        for ln, line in enumerate(fh, 1):
+            f = line.rstrip("\n").split("\t")
+            if len(f) != 2:
+                raise ValueError(f"{path}:{ln}: want 2 fields, got {len(f)}")
+            key, val = f
+            if key not in CAPTURE_KEYS:
+                raise ValueError(f"{path}:{ln}: unknown capture key {key!r}")
+            if key in out:
+                raise ValueError(f"{path}:{ln}: duplicate capture key {key!r}")
+            if key in ("threads", "wrk_cpu_count"):
+                try:
+                    n = int(val)
+                except ValueError as e:
+                    raise ValueError(f"{path}:{ln}: {key}: {e}") from e
+                if n < 1:
+                    raise ValueError(f"{path}:{ln}: {key} must be >= 1, got {n}")
+                out[key] = n
+            else:
+                out[key] = val
+    for key in ("threads", "wrk_cpu_count"):
+        if key not in out:
+            raise ValueError(f"{path}: missing capture key {key!r}")
+    if "wrk_cpus" in out and len(expand_cpulist(out["wrk_cpus"])) != out["wrk_cpu_count"]:
+        raise ValueError(
+            f"{path}: wrk_cpus {out['wrk_cpus']} does not have wrk_cpu_count "
+            f"{out['wrk_cpu_count']} CPUs"
+        )
+    return out
+
+
+def capture_inputs(threads, wrk_cpu_count, capture_path):
+    """(threads, wrk_cpu_count) for analyze. With a capture file its values win
+    and an explicit value must equal it; without one both must be given."""
+    if capture_path is None:
+        if threads is None or wrk_cpu_count is None:
+            raise ValueError("--threads and --wrk-cpu-count are required without --capture")
+        return threads, wrk_cpu_count
+    cap = load_capture(capture_path)
+    for name, given in (("threads", threads), ("wrk_cpu_count", wrk_cpu_count)):
+        if given is not None and given != cap[name]:
+            raise ValueError(
+                f"{name}={given} differs from the capture's {name}={cap[name]} ({capture_path})"
+            )
+    return cap["threads"], cap["wrk_cpu_count"]
 
 
 def load_idle(path):
@@ -349,8 +406,10 @@ def main(argv):
     a.add_argument("--idle", default=None)
     a.add_argument("--allow-no-idle", action="store_true")
     a.add_argument("--out")
-    a.add_argument("--threads", type=int, required=True)
-    a.add_argument("--wrk-cpu-count", type=int, required=True)
+    a.add_argument("--capture", default=None,
+                   help="capture.tsv written by the run that recorded the samples")
+    a.add_argument("--threads", type=int, default=None)
+    a.add_argument("--wrk-cpu-count", type=int, default=None)
     a.add_argument("--mask-pct", type=finite, default=80.0)
     a.add_argument("--idle-max-busy-pct", type=finite, default=10.0)
     a.add_argument("--hit-min-pct", type=finite, default=99.9)
@@ -384,9 +443,10 @@ def main(argv):
             for cpu, pct in rows:
                 print(f"{args.sample}\t{args.kind}\t{cpu}\t{pct:.2f}")
             return 0
+        threads, wrk_cpu_count = capture_inputs(args.threads, args.wrk_cpu_count, args.capture)
         opts = {
-            "threads": args.threads,
-            "wrk_cpu_count": args.wrk_cpu_count,
+            "threads": threads,
+            "wrk_cpu_count": wrk_cpu_count,
             "mask_pct": args.mask_pct,
             "idle_max_busy_pct": args.idle_max_busy_pct,
             "hit_min_pct": args.hit_min_pct,
