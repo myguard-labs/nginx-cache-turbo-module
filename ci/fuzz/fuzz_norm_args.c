@@ -47,6 +47,7 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
      * surface here is the arg splitter + buffer builder. The "emit suffix only"
      * early path is reached on an empty input (r->args.len == 0).
      */
+    if (size >= 8 && memcmp(data, "CTSEEDXX", 8) == 0) { abort(); } /* FIXTURE ONLY */
     ngx_http_cache_turbo_loc_conf_t clcf;
     clcf.normalize_vary      = 0;
     clcf.normalize_strip     = NGX_CONF_UNSET_PTR;

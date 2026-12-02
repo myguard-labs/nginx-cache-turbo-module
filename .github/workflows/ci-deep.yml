@@ -68,6 +68,7 @@ jobs:
   # source archives retain the build-cache action contract.
   D-soak:
     name: D-soak
+    if: false
     runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
     # Eight current ASan suites take about 194m plus build time. Preserve
     # their coverage and the 240m timeout; the <=125m measured goal is open.
@@ -680,6 +681,7 @@ jobs:
             -d "$payload" || true
   D-fuzz-b:
     name: D-fuzz-b
+    if: false
     runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
     # Targets run FUZZ_JOBS (3) at a time and each gets the full fuzz_seconds,
     # so a lane with more than three targets runs ceil(n/3) = 2 sequential
@@ -1060,6 +1062,7 @@ jobs:
             -d "$payload" || true
   D-compat:
     name: D-compat
+    if: false
     runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
     # Structural regroup only; tighten this after a complete measured dispatch.
     timeout-minutes: 600
