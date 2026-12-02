@@ -89,8 +89,17 @@ cleanup() {
 trap cleanup EXIT INT TERM
 mkdir -p "$WORK/conf" "$WORK/logs" "$WORK/html"
 
-PORT=19320
-ORIGIN=19321
+PORT="${ZIPFBENCH_PORT-19320}"
+case "$PORT" in
+    ''|*[!0-9]*) echo "FATAL: ZIPFBENCH_PORT must be decimal" >&2; exit 2 ;;
+esac
+PORT="$(printf '%s' "$PORT" | sed 's/^0*//')"
+PORT="${PORT:-0}"
+if [ "${#PORT}" -gt 5 ] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65534 ]; then
+    echo "FATAL: ZIPFBENCH_PORT must be between 1 and 65534" >&2
+    exit 2
+fi
+ORIGIN=$((PORT + 1))
 
 awk -v n="$BODY" 'BEGIN{s="";while(length(s)<n)s=s "x";print substr(s,1,n)}' \
     > "$WORK/html/body.txt"

@@ -1,4 +1,4 @@
-# sync-sha: 9981baae6c726e1ea06e2ff5b8ebfeab0f4ca57aebb3554f3a92cf0c39180769
+# sync-sha: 0307b156e5df062a93d4e31e35caf1267dc4ce135cedc9fc1494a6aa96041cf4
 name: CI Deep
 
 # Exhaustive dynamic analysis — monthly cron + on-demand only, NEVER on PR.
@@ -7,8 +7,9 @@ name: CI Deep
 # THIS file keeps the long/exhaustive runs. CodeQL remains in codeql.yml; this
 # workflow complements it with long dynamic-analysis and scanner jobs.
 #
-# Lanes: D-soak (8 ASan repetitions), D-fuzz-a (first third of the fuzz registry + coverage),
-# D-fuzz-b (second third of the fuzz registry + scanbench + analyzer), D-compat (fuzz third c,
+# Lanes: D-soak (ASan repetitions 1-6 + abort soak), D-fuzz-a (first third of the fuzz registry
+# + coverage), D-fuzz-b (second third of the fuzz registry + scanbench + analyzer + ASan
+# repetitions 7..N, two at the default 8), D-compat (fuzz third c,
 # then all compatibility, Valgrind, testkit and full scanners). Long fuzz inputs retain their budget.
 # Structural regroup only: the <=125m measured wall target remains open.
 #   * memcheck runs under ci/tools/soak.sh, which passes
@@ -69,8 +70,9 @@ jobs:
   D-soak:
     name: D-soak
     runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
-    # Eight current ASan suites take about 194m plus build time. Preserve
-    # their coverage and the 240m timeout; the <=125m measured goal is open.
+    # ASan repetitions 1-6 run here (about 116m at run 46911893221's 19.3m
+    # each); 7..N run in D-fuzz-b after its fuzz wave. Keep the 240m timeout;
+    # the <=125m measured goal is open until a default dispatch proves it.
     timeout-minutes: 240
     env:
       TEST_BASE_PORT: 19136
@@ -198,6 +200,7 @@ jobs:
           n="${SOAK_ITERATIONS}"
           echo "asan-soak: $n iterations of the multi-worker fault-injection suite"
           for i in $(seq 1 "$n"); do
+            [ "$i" -le 6 ] || continue
             echo "=== asan-soak iteration $i/$n ==="
             # Sweep between iterations: a crashed run can leave a listener
             # held. Same band as the job's own pre-suite sweep above (not a
@@ -693,9 +696,14 @@ jobs:
     # Targets run FUZZ_JOBS (3) at a time and each gets the full fuzz_seconds,
     # so a part of at most three targets (a third of the registry) is one
     # wave: 14400s = 240m at the largest accepted input, plus 120m for
-    # setup, corpus merge, scanbench and the analyzer. ci/tools/test_deep_lanes.py
+    # setup, corpus merge, scanbench and the analyzer, plus ASan soak repetitions
+    # 7..N (two at the default 8, about 40m). ci/tools/test_deep_lanes.py
     # derives the wave count from the registry and checks both budgets.
     timeout-minutes: ${{ inputs.fuzz_seconds > 3600 && 600 || 240 }}
+    env:
+      # Own band for the ASan tail and the benchmark listeners; the next band
+      # clear of every TEST_BASE_PORT and test-pinned port (lint-ci-ports.sh).
+      TEST_BASE_PORT: 19648
     steps:
       - name: Checkout module
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
@@ -897,12 +905,14 @@ jobs:
       - name: scanbench / Run Zipf hit-ratio benchmark
         run: |
           echo "=== Zipf hit-ratio benchmark ==="
+          ci/tools/max-port.sh "$TEST_BASE_PORT"
           bash ci/tools/zipfbench.sh "$NGINX_BINARY" "$MODULE_SO"
           echo ""
           echo "Benchmark complete; hit-ratio recorded above."
 
         id: scanbench_05
         env:
+          ZIPFBENCH_PORT: ${{ env.TEST_BASE_PORT }}
           BUILD_ROOT: ${{ github.workspace }}/.build/deep/scanbench
         continue-on-error: true
         if: always() && steps.scanbench_04.outcome == 'success'
@@ -1004,6 +1014,144 @@ jobs:
           BUILD_ROOT: ${{ github.workspace }}/.build/deep/clang-analyze
         continue-on-error: true
         if: always() && steps.clang_analyze_isolate.outcome == 'success'
+      - name: asan-tail / Reset previous check environment
+        id: asan_tail_reset
+        if: always() && steps.checkout.outcome == 'success'
+        continue-on-error: true
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/asan-tail
+        run: |
+          # Former jobs did not inherit another check group's exported paths.
+          for key in MATRIX_VERSION TEST_NGINX_BINARY TEST_NGINX_LOAD_MODULES NGINX_BINARY MODULE_SO NGINX_SRC_TREE; do
+            printf '%s=\n' "$key" >> "$GITHUB_ENV"
+          done
+      - name: asan-tail / Load version pins
+        run: bash .github/scripts/load-versions.sh
+
+        id: asan_tail_01
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/asan-tail
+        continue-on-error: true
+        if: always() && steps.asan_tail_reset.outcome == 'success'
+      - name: asan-tail / Install build and runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential ccache curl eatmydata libpcre2-dev libssl-dev mold redis-server memcached zlib1g-dev
+
+        id: asan_tail_02
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/asan-tail
+        continue-on-error: true
+        if: always() && steps.asan_tail_01.outcome == 'success'
+      - name: asan-tail / Restore build caches
+        uses: ./.github/actions/build-cache  # zizmor: ignore[self-repository] -- $/ not yet accepted by actionlint
+        with:
+          mode: asan
+          nginx-version: ${{ env.NGINX_VERSION }}
+
+        id: asan_tail_03
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/asan-tail
+        continue-on-error: true
+        if: always() && steps.asan_tail_02.outcome == 'success'
+      - name: asan-tail / Isolate build outputs
+        id: asan_tail_isolate
+        if: always() && steps.asan_tail_03.outcome == 'success'
+        continue-on-error: true
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/asan-tail
+          ARCHIVE_FLAVOR: nginx
+          ARCHIVE_VERSION: ${{ env.NGINX_VERSION }}
+        run: |
+          mkdir -p "$BUILD_ROOT" "$GITHUB_WORKSPACE/.build"
+          archive="$ARCHIVE_FLAVOR-$ARCHIVE_VERSION.tar.gz"
+          ln -s "$GITHUB_WORKSPACE/.build/$archive" "$BUILD_ROOT/$archive"
+      - name: asan-tail / Build with sanitizers
+        run: bash ci/tools/ci-build.sh nginx "$NGINX_VERSION" asan
+
+        id: asan_tail_04
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/asan-tail
+        continue-on-error: true
+        if: always() && steps.asan_tail_isolate.outcome == 'success'
+      - name: asan-tail / Sweep stale test listeners
+        run: |
+          # Kill leftovers from earlier crashed runs still holding test
+          # ports in THIS job's own band. Must never widen back to the old
+          # shared 18870-18999 -- that killed a SIBLING job's live fixtures
+          # (AUD-CIPORT1).
+          command -v fuser >/dev/null || sudo apt-get install -y psmisc
+          for p in $(seq "$TEST_BASE_PORT" $((TEST_BASE_PORT + 63))); do
+            fuser -k -TERM "${p}/tcp" 2>/dev/null || true
+          done
+          sleep 1
+
+        id: asan_tail_05
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/asan-tail
+        continue-on-error: true
+        if: always() && steps.asan_tail_04.outcome == 'success'
+      - name: asan-tail / Verify ASan soak port band
+        run: ci/tools/max-port.sh "$TEST_BASE_PORT"
+
+        id: asan_tail_06
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/asan-tail
+        continue-on-error: true
+        if: always() && steps.asan_tail_05.outcome == 'success'
+      - name: asan-tail / Run multi-worker fault-injection suite N times (fail-fast)
+        env:
+          # detect_leaks=1 HERE, tracking asan.yml's CI-3 job, which runs the
+          # SAME multi-worker topology (no --single-process). The nginx-core
+          # false positive both hit -- ngx_event_process_init()'s three
+          # never-freed per-process tables -- is exempted by POINTER in the
+          # module's exit_process hook (LSAN-CORE-EVENT-TABLES,
+          # src/ngx_http_cache_turbo_blob.c), which nginx also calls on the
+          # worker exit path (ngx_worker_process_exit, ngx_process_cycle.c:947).
+          #
+          # The residual question -- whether a RETIRING worker (`-s reload`
+          # generation handover) holds any OTHER unfreed core allocation -- was
+          # measured on 2026-08-27 and answered NO: the full multi-worker
+          # fault-injection suite runs clean under detect_leaks=1, and a
+          # deliberately leaked malloc() in exit_process still turns the run RED.
+          # Full rationale and the negative control live in asan.yml's CI-3
+          # comment; this job intentionally carries the same setting.
+          #
+          # This soak runs the SAME suite N times, so it is the leg most likely
+          # to surface a leak that only appears after repeated worker
+          # generations -- which is precisely why it should not stay at 0.
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/asan-tail
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:abort_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+          TEST_CT_TIMEOUT: "30"
+          CT_ALLOC_SWEEP: full
+          SOAK_ITERATIONS: ${{ github.event.inputs.soak_iterations || 8 }}
+        run: |
+          B="${BUILD_ROOT}/nginx-${NGINX_VERSION}/objs/nginx"
+          n="${SOAK_ITERATIONS}"
+          echo "asan-tail: $n iterations of the multi-worker fault-injection suite"
+          for i in $(seq 1 "$n"); do
+            [ "$i" -gt 6 ] || continue
+            echo "=== asan-tail iteration $i/$n ==="
+            # Sweep between iterations: a crashed run can leave a listener
+            # held. Same band as the job's own pre-suite sweep above (not a
+            # separate job, so it shares TEST_BASE_PORT -- AUD-CIPORT1).
+            for p in $(seq "$TEST_BASE_PORT" $((TEST_BASE_PORT + 63))); do
+              fuser -k -TERM "${p}/tcp" 2>/dev/null || true
+            done
+            python3 ci/tools/test_runtime.py \
+              --fault-injection \
+              --sanitizer \
+              --port "$TEST_BASE_PORT" \
+              --redis-server /usr/bin/redis-server \
+              --memcached-server /usr/bin/memcached \
+              --nginx-binary "$B"
+          done
+          echo "asan-tail: $n/$n iterations clean"
+
+        id: asan_tail_07
+        continue-on-error: true
+        if: always() && steps.asan_tail_06.outcome == 'success'
       - name: Lane verdict
         id: verdict
         if: always()
@@ -1013,7 +1161,8 @@ jobs:
           LANE_REQUIRED: >-
             checkout fuzz_b_reset fuzz_b_01 fuzz_b_02 fuzz_b_03 fuzz_b_04 fuzz_b_05 fuzz_b_replay fuzz_b_06 scanbench_reset scanbench_01
             scanbench_02 scanbench_03 scanbench_isolate scanbench_04 scanbench_05 clang_analyze_reset clang_analyze_01 clang_analyze_02
-            clang_analyze_03 clang_analyze_isolate clang_analyze_04
+            clang_analyze_03 clang_analyze_isolate clang_analyze_04 asan_tail_reset asan_tail_01 asan_tail_02
+            asan_tail_03 asan_tail_isolate asan_tail_04 asan_tail_05 asan_tail_06 asan_tail_07
           LANE_OPTIONAL: fuzz_b_07 fuzz_b_08
         shell: python3 {0}
         run: |

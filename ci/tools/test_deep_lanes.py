@@ -53,6 +53,40 @@ PARSER.add_argument("--write-inventory", type=Path)
 ARGS, REST = PARSER.parse_known_args()
 WORKFLOW = yaml.safe_load(ARGS.workflow.read_text(encoding="utf-8"))
 MANIFEST = ROOT / "ci/tools/deep-check-inventory.json"
+# WALL-S1: ASan repetitions 1-6 stay in D-soak; 7..N run as an identical copy of
+# the asan-soak group appended to D-fuzz-b after its fuzz wave.
+SOAK_HEAD = 6
+SOAK_SELECTOR = {
+    "asan-soak": f'  [ "$i" -le {SOAK_HEAD} ] || continue\n',
+    "asan-tail": f'  [ "$i" -gt {SOAK_HEAD} ] || continue\n',
+}
+SOAK_LANE = {"asan-soak": "D-soak", "asan-tail": "D-fuzz-b"}
+SUITE_STEP = "Run multi-worker fault-injection suite N times (fail-fast)"
+BENCH_PREFLIGHT = 'ci/tools/max-port.sh "$TEST_BASE_PORT"\n'
+# Measured group walls (seconds, incl. post steps) from default Deep run
+# 46911893221 at 69a10c3: the input of the 125m layout arithmetic. One ASan
+# suite repetition = 9242s / 8; asan-soak setup+post excludes the suite and the
+# 102s abort soak. A tail group's setup is budgeted at a cold 300s build.
+MEASURED = {
+    "fuzz-a": 3692,
+    "coverage": 1037,
+    "fuzz-b": 3676,
+    "scanbench": 182,
+    "clang-analyze": 203,
+    "fuzz-c": 3689,
+    "compat-mainline": 307,
+    "compat-stable": 349,
+    "compat-angie": 393,
+    "legacy-runtime": 960,
+    "memcheck": 680,
+    "testkit-sanitizer": 108,
+    "testkit-angie": 97,
+    "scanners": 156,
+}
+SOAK_REPEAT = 9242 / 8
+SOAK_SETUP = {"asan-soak": 59 + 102, "asan-tail": 300}
+JOB_FIXED = 10  # set up job, checkout, verdict, complete
+TARGET_WALL = 125 * 60
 
 
 def protected(step, group):
@@ -62,7 +96,7 @@ def protected(step, group):
     }
     data = json.loads(json.dumps(data))
     env = dict(data.get("env", {}))
-    for key in ("TEST_BASE_PORT", "BUILD_ROOT", "FUZZ_JOBS"):
+    for key in ("TEST_BASE_PORT", "BUILD_ROOT", "FUZZ_JOBS", "ZIPFBENCH_PORT"):
         env.pop(key, None)
     if env:
         data["env"] = env
@@ -83,7 +117,13 @@ def protected(step, group):
                         "${{ matrix.version_key }}", version
                     )
     if "run" in data:
-        run = data["run"].replace("$GITHUB_WORKSPACE/.build/", "${BUILD_ROOT}/")
+        # Lane wiring of the WALL-S1 split: the iteration selector and the
+        # benchmark's band preflight. test_split_soak_inventory_and_failure and
+        # test_benchmark_port_and_collision_failure execute both instead.
+        run = data["run"].replace(SOAK_SELECTOR["asan-soak"], "")
+        if step["name"] == "scanbench / Run Zipf hit-ratio benchmark":
+            run = run.replace(BENCH_PREFLIGHT, "", 1)
+        run = run.replace("$GITHUB_WORKSPACE/.build/", "${BUILD_ROOT}/")
         run = run.replace('build=".build/', 'build="${BUILD_ROOT}/')
         if step["name"].endswith("Fuzz targets concurrently"):
             run = re.sub(r"bash run-concurrent.sh[^\n]*", "bash run-concurrent.sh", run)
@@ -210,6 +250,70 @@ def notify_step(job):
     return next(s for s in job["steps"] if s["name"].startswith("Notify Discord"))
 
 
+def soak_group(group):
+    """The ASan soak group's steps, in workflow order, from its own lane."""
+    return [
+        step
+        for step in WORKFLOW["jobs"][SOAK_LANE[group]]["steps"]
+        if step["name"].startswith(group + " / ")
+    ]
+
+
+def run_soak_suite(group, count, root, fail=False):
+    """Run a soak group's real suite step with stub python3/fuser binaries.
+
+    Returns the step result and the recorded runtime-suite argument lines.
+    """
+    step = next(s for s in soak_group(group) if s["name"].endswith(SUITE_STEP))
+    record = root / f"record-{group}-{count}-{int(fail)}"
+    record.unlink(missing_ok=True)
+    env = {
+        **os.environ,
+        **step["env"],
+        "PATH": str(root) + os.pathsep + os.environ["PATH"],
+        "BUILD_ROOT": str(root),
+        "NGINX_VERSION": "test",
+        "SOAK_ITERATIONS": str(count),
+        "TEST_BASE_PORT": "10000",
+        "RECORD": str(record),
+        "FAIL_SUITE": "1" if fail else "0",
+    }
+    result = subprocess.run(
+        ["bash", "-e", "-c", step["run"]],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    lines = record.read_text(encoding="utf-8").splitlines() if record.exists() else []
+    return result, lines
+
+
+def soak_stubs(root):
+    (root / "fuser").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (root / "python3").write_text(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$RECORD\"\n"
+        '[ "${FAIL_SUITE:-0}" != 1 ]\n',
+        encoding="utf-8",
+    )
+    for name in ("fuser", "python3"):
+        (root / name).chmod(0o755)
+
+
+def lane_wall(lane, lanes, soak_lanes, iterations=8):
+    """Estimated wall (s) of one lane from the measured group walls."""
+    wall = JOB_FIXED + sum(
+        MEASURED[group] for group in lanes[lane] if group not in SOAK_SELECTOR
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        soak_stubs(Path(tmp))
+        for group, home in soak_lanes.items():
+            if home == lane:
+                _, lines = run_soak_suite(group, iterations, Path(tmp))
+                wall += SOAK_SETUP[group] + len(lines) * SOAK_REPEAT
+    return wall
+
+
 class DeepLanes(unittest.TestCase):
     def test_workflow_loaded(self):
         # Probe selected by test_reads_are_utf8 under a non-UTF-8 locale.
@@ -314,6 +418,153 @@ class DeepLanes(unittest.TestCase):
             self.assertEqual(arguments[0], "ci/tools/test_runtime.py")
             self.assertIn("--fault-injection", arguments)
 
+    def test_split_soak_inventory_and_failure(self):
+        """Repetitions 1-6 run in D-soak, 7..N in D-fuzz-b: together exactly 1..N
+        with unchanged sanitizer, leak and suite arguments; a failing suite fails
+        its step in either lane."""
+        for group in SOAK_SELECTOR:
+            step = next(s for s in soak_group(group) if s["name"].endswith(SUITE_STEP))
+            self.assertEqual(
+                step["env"]["ASAN_OPTIONS"],
+                "detect_leaks=1:halt_on_error=1:abort_on_error=1",
+            )
+            self.assertEqual(
+                step["env"]["UBSAN_OPTIONS"], "halt_on_error=1:print_stacktrace=1"
+            )
+            self.assertEqual(step["env"]["CT_ALLOC_SWEEP"], "full")
+            self.assertEqual(
+                step["env"]["SOAK_ITERATIONS"],
+                "${{ github.event.inputs.soak_iterations || 8 }}",
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            soak_stubs(root)
+            for count in (0, 1, 6, 7, 8, 9):
+                seen = []
+                for group in SOAK_SELECTOR:
+                    with self.subTest(count=count, group=group):
+                        result, lines = run_soak_suite(group, count, root)
+                        self.assertEqual(
+                            result.returncode, 0, result.stdout + result.stderr
+                        )
+                        expected = (
+                            min(count, SOAK_HEAD)
+                            if group == "asan-soak"
+                            else max(0, count - SOAK_HEAD)
+                        )
+                        self.assertEqual(len(lines), expected)
+                        for line in lines:
+                            self.assertIn("--fault-injection --sanitizer", line)
+                            self.assertIn("--port 10000", line)
+                            self.assertIn("--redis-server /usr/bin/redis-server", line)
+                            self.assertIn(
+                                "--memcached-server /usr/bin/memcached", line
+                            )
+                        seen.extend(re.findall(r"iteration (\d+)/", result.stdout))
+                        if count == 8:
+                            failed, _ = run_soak_suite(group, count, root, fail=True)
+                            self.assertNotEqual(failed.returncode, 0)
+                self.assertEqual(list(map(int, seen)), list(range(1, count + 1)))
+
+    def test_split_setup_and_invocations_are_equivalent(self):
+        """The tail group is the asan-soak group with only its name and the
+        complementary iteration selector changed."""
+        original = soak_group("asan-soak")
+        relocated = soak_group("asan-tail")
+        self.assertEqual(len(original), 9)
+        self.assertEqual(len(relocated), len(original))
+
+        def normalized(step, group):
+            step = json.loads(json.dumps(step))
+            if "run" in step:
+                step["run"] = step["run"].replace(SOAK_SELECTOR[group], "")
+            return (
+                json.dumps(step, sort_keys=True)
+                .replace("asan_tail", "asan_soak")
+                .replace("asan-tail", "asan-soak")
+            )
+
+        for left, right in zip(original, relocated, strict=True):
+            self.assertEqual(
+                normalized(left, "asan-soak"), normalized(right, "asan-tail")
+            )
+
+    def test_split_tail_runs_after_the_fuzz_wave(self):
+        """Steps run sequentially: the tail starts only after the FUZZ_JOBS=3
+        fuzz wave has returned, so the lane keeps at most three processes."""
+        steps = WORKFLOW["jobs"]["D-fuzz-b"]["steps"]
+        names = [s["name"] for s in steps]
+        fuzz = names.index("fuzz-b / Fuzz targets concurrently")
+        self.assertEqual(steps[fuzz]["env"]["FUZZ_JOBS"], "3")
+        tail = [i for i, n in enumerate(names) if n.startswith("asan-tail / ")]
+        self.assertTrue(tail)
+        self.assertGreater(min(tail), fuzz)
+        self.assertEqual(tail, list(range(min(tail), max(tail) + 1)))
+        self.assertEqual(names[max(tail) + 1], "Lane verdict")
+
+    def test_measured_layout_fits_target_wall(self):
+        """Every lane fits 125m with the recorded group walls; the original
+        WALL-S1 destination (tail, coverage, scanbench, analyzer in D-compat)
+        does not, so the estimate discriminates."""
+        walls = {lane: lane_wall(lane, LANES, SOAK_LANE) for lane in LANES}
+        for lane, wall in walls.items():
+            self.assertLessEqual(wall, TARGET_WALL, f"{lane}: {wall / 60:.1f}m")
+        lanes = {lane: list(groups) for lane, groups in LANES.items()}
+        moved = ("coverage", "scanbench", "clang-analyze")
+        for group in moved:
+            for groups in lanes.values():
+                if group in groups:
+                    groups.remove(group)
+        lanes["D-compat"].extend(moved)
+        compat = lane_wall(
+            "D-compat", lanes, {**SOAK_LANE, "asan-tail": "D-compat"}
+        )
+        self.assertGreater(compat, TARGET_WALL)
+
+    def test_benchmark_port_and_collision_failure(self):
+        """The benchmark listens in its lane's own band and stops before launch
+        when the band preflight fails."""
+        bases = {
+            lane: job["env"]["TEST_BASE_PORT"]
+            for lane, job in WORKFLOW["jobs"].items()
+            if "TEST_BASE_PORT" in job.get("env", {})
+        }
+        self.assertEqual(bases["D-fuzz-b"], 19648)
+        self.assertEqual(len(set(bases.values())), len(bases), bases)
+        job = WORKFLOW["jobs"]["D-fuzz-b"]
+        step = next(s for s in job["steps"] if s["id"] == "scanbench_05")
+        self.assertEqual(step["env"]["ZIPFBENCH_PORT"], "${{ env.TEST_BASE_PORT }}")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools = root / "ci/tools"
+            tools.mkdir(parents=True)
+            (tools / "max-port.sh").write_text(
+                '#!/bin/sh\nexit "$PORT_STATUS"\n', encoding="utf-8"
+            )
+            (tools / "zipfbench.sh").write_text(
+                '#!/bin/sh\ntouch "$RECORD"\n', encoding="utf-8"
+            )
+            for script in tools.iterdir():
+                script.chmod(0o755)
+            record = root / "started"
+            env = {
+                **os.environ,
+                "TEST_BASE_PORT": str(bases["D-fuzz-b"]),
+                "NGINX_BINARY": "nginx",
+                "MODULE_SO": "module",
+                "RECORD": str(record),
+            }
+            for status in ("1", "0"):
+                result = subprocess.run(
+                    ["bash", "-e", "-c", step["run"]],
+                    cwd=root,
+                    env={**env, "PORT_STATUS": status},
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode == 0, status == "0")
+                self.assertEqual(record.exists(), status == "0")
+
     def test_four_lanes_and_budgets(self):
         self.assertEqual(list(WORKFLOW["jobs"]), list(LANES))
         dispatch = WORKFLOW[True]["workflow_dispatch"]["inputs"]
@@ -372,14 +623,19 @@ class DeepLanes(unittest.TestCase):
                 self.assertIsInstance(job["timeout-minutes"], int)
                 self.assertGreaterEqual(job["timeout-minutes"], 14400 // 60 + 120)
             else:
-                self.assert_fuzz_timeout(job, len(parts[part]), jobs)
+                tail = 0
+                if lane == SOAK_LANE["asan-tail"]:
+                    # Default 8 repetitions leave 2 for the tail: 2 x 19.3m
+                    # measured plus a cold build, rounded up.
+                    tail = 45
+                self.assert_fuzz_timeout(job, len(parts[part]), jobs, tail)
         flat = parts["a"] + parts["b"] + parts["c"]
         self.assertEqual(len(flat), len(set(flat)), "a target is doubled")
         self.assertEqual(
             sorted(flat), sorted(registry), "a target is dropped from the union"
         )
 
-    def assert_fuzz_timeout(self, job, targets, jobs):
+    def assert_fuzz_timeout(self, job, targets, jobs, tail=0):
         """Each lane fits ceil(targets/jobs) sequential waves of the full per-target
         budget plus the non-fuzz steps, at the smallest and the largest input."""
         match = re.fullmatch(
@@ -389,7 +645,9 @@ class DeepLanes(unittest.TestCase):
         self.assertIsNotNone(match, job["timeout-minutes"])
         threshold, long_limit, short_limit = map(int, match.groups())
         waves = -(-targets // jobs)
-        overhead = 120  # setup, corpus merge and (lane a) coverage, minutes
+        # Setup, corpus merge and the lane's other groups, plus (lane b) the
+        # ASan soak tail, minutes.
+        overhead = 120 + tail
         # fuzz_seconds is capped at 14400 by the "Select fuzz duration" step.
         for seconds in (3600, 3601, 14400):
             limit = long_limit if seconds > threshold else short_limit
