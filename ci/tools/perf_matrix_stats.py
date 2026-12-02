@@ -205,6 +205,8 @@ def _pass_row(s, opts):
     masked = cap >= opts["mask_pct"]
     tag = f"pair{s['pair']}/{s['side']}"
     reasons = []
+    if s["wrk_cpu_pct"] <= 0:
+        reasons.append(f"{tag} nonpositive wrk_cpu_pct ({s['wrk_cpu_pct']:g}): no client CPU evidence")
     if masked:
         reasons.append(f"{tag} client MASKED ({cap:.1f}% >= {opts['mask_pct']:g}%)")
     if ratio is None:

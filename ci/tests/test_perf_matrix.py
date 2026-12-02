@@ -117,6 +117,22 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual((res["verdict"], code), ("INCONCLUSIVE", 3))
         self.assertIn("MASKED", res["sizes"]["tiny"]["inconclusive_reasons"][0])
 
+    def test_mask_boundary_unrounded(self):
+        for cpu, want in ((319.0, 0), (320.0, 3), (320.04, 3)):
+            with self.subTest(cpu=cpu):
+                res, code = self.run_it(matrix(BASE, BASE, cpu=cpu))
+                self.assertEqual(code, want, res["sizes"]["tiny"]["inconclusive_reasons"][:1])
+
+    def test_nonpositive_wrk_cpu_is_inconclusive(self):
+        for cpu in (0.0, -5.0):
+            with self.subTest(cpu=cpu):
+                res, code = self.run_it(matrix(BASE, BASE, cpu=cpu))
+                self.assertEqual((res["verdict"], code), ("INCONCLUSIVE", 3))
+                self.assertTrue(any("nonpositive wrk_cpu_pct" in r
+                                    for r in res["sizes"]["tiny"]["inconclusive_reasons"]))
+        _res, code = self.run_it(matrix(BASE, BASE, cpu=0.5))
+        self.assertEqual(code, 0)
+
     def test_one_masked_sample_is_enough(self):
         rows = matrix(BASE, BASE)
         rows[3]["wrk_cpu_pct"] = 380.0
@@ -602,6 +618,12 @@ class WrapperTests(unittest.TestCase):
         p = subprocess.run(["bash", str(ROOT / "ci/tools/bench.sh"), "x"],
                            capture_output=True, text=True, env=env, check=False)
         self.assertEqual(p.returncode, 2, p.stderr)
+
+    def test_bench_masked_uses_unrounded_percentage(self):
+        # 4 usable CPUs: 319 -> 79.75% rounds to 80 for display but is NOT masked
+        self.assertEqual(self.bench_frac(319, THREADS="4"), "80")
+        self.assertEqual(self.bench_frac(320, THREADS="4"), "80 MASKED(wrk 80%)")
+        self.assertEqual(self.bench_frac(320.4, THREADS="4"), "80 MASKED(wrk 80%)")
 
     def test_from_samples_malformed(self):
         with tempfile.TemporaryDirectory() as d:

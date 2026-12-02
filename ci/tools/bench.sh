@@ -103,14 +103,17 @@ fi
 cpu_frac_of() {
     awk -v c="$1" -v n="$CAP_THREADS" 'BEGIN{ t=n*100; if (t<=0) t=100; printf "%.0f", 100*c/t }'
 }
-# mask_tag_of FRAC: the row suffix when wrk itself is plausibly the bottleneck.
+# mask_tag_of CPU_PCT: the row suffix when wrk itself is plausibly the
+# bottleneck. Decided on the UNROUNDED percentage (same as the analyzer);
+# only the displayed value is rounded, and exactly 80% is MASKED.
 mask_tag_of() {
-    if [ "$1" -ge 80 ] 2>/dev/null; then printf ' MASKED(wrk %s%%)' "$1"; fi
+    awk -v c="$1" -v n="$CAP_THREADS" 'BEGIN{ t=n*100; if (t<=0) t=100;
+        if (100*c >= 80*t) printf " MASKED(wrk %.0f%%)", 100*c/t }'
 }
 # Test hook: print "<frac><mask tag>" for BENCH_CPUFRAC_SELFTEST and exit.
 if [ -n "${BENCH_CPUFRAC_SELFTEST:-}" ]; then
     selftest_frac="$(cpu_frac_of "$BENCH_CPUFRAC_SELFTEST")"
-    echo "${selftest_frac}$(mask_tag_of "$selftest_frac")"
+    echo "${selftest_frac}$(mask_tag_of "$BENCH_CPUFRAC_SELFTEST")"
     exit 0
 fi
 NGINX_PIN=()
@@ -487,7 +490,7 @@ for size in $SIZES; do
         # server for a client-side ceiling.
         masked=""
         cpu_frac=$(cpu_frac_of "$cpu_med")
-        masked=$(mask_tag_of "$cpu_frac")
+        masked=$(mask_tag_of "$cpu_med")
 
         rps_disp="$rps_med [${rps_min}-${rps_max}]"
         printf '%-10s %-18s %20s %10s %10s %9s %9s%%%s\n' \
