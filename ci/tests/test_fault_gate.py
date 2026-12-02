@@ -75,10 +75,22 @@ def make_root(td, faults):
     return root
 
 
-def run_sel(root, *args):
+def argv_lines(out):
+    return [l for l in out.splitlines() if l.startswith("ARGV")]
+
+
+def names_of(argvs):
+    """Sorted test names across all ARGV lines (duplicates preserved)."""
+    return sorted(t for l in argvs for t in l.split() if t.startswith("test_"))
+
+
+def run_sel(root, *args, shards=None):
     env = dict(os.environ, PRECOMMIT_ROOT=str(root),
                PRECOMMIT_BUILD_DIR=str(root / ".build"))
     env.pop("PRECOMMIT_TESTS", None)
+    env.pop("PRECOMMIT_TEST_SHARDS", None)
+    if shards is not None:
+        env["PRECOMMIT_TEST_SHARDS"] = shards
     return subprocess.run(["bash", str(SELECTOR), *args], capture_output=True,
                           text=True, env=env, check=False)
 
@@ -120,10 +132,12 @@ class Selector(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("SKIP fault-only test_fault_a", r.stdout)
         self.assertIn("SKIP fault-only test_fault_b", r.stdout)
-        argv = next(l for l in r.stdout.splitlines() if l.startswith("ARGV"))
-        self.assertIn("test_plain", argv)
-        self.assertNotIn("test_fault", argv)
-        self.assertNotIn("--fault-injection", argv)
+        argvs = argv_lines(r.stdout)
+        self.assertTrue(argvs, r.stdout)
+        self.assertEqual(names_of(argvs), ["test_plain"])
+        for argv in argvs:
+            self.assertNotIn("test_fault", argv)
+            self.assertNotIn("--fault-injection", argv)
 
     def test_fault_build_runs_them_with_flag(self):
         with tempfile.TemporaryDirectory() as td:
@@ -131,10 +145,27 @@ class Selector(unittest.TestCase):
             r = run_sel(root, "--files", "ci/tools/areas/x.py")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("SKIP", r.stdout)
-        argv = next(l for l in r.stdout.splitlines() if l.startswith("ARGV"))
-        self.assertIn("--fault-injection", argv)
-        for name in ("test_plain", "test_fault_a", "test_fault_b"):
-            self.assertIn(name, argv)
+        self.check_fault_build_argvs(r.stdout)
+
+    def test_fault_build_single_shard_runs_them_with_flag(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = make_root(td, True)
+            r = run_sel(root, "--files", "ci/tools/areas/x.py",
+                        shards="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("SKIP", r.stdout)
+        self.assertEqual(len(argv_lines(r.stdout)), 1, r.stdout)
+        self.check_fault_build_argvs(r.stdout)
+
+    def check_fault_build_argvs(self, out):
+        # An @area group may run as several shards (one ARGV line each): every
+        # shard carries the flag and the shards partition the tests exactly.
+        argvs = argv_lines(out)
+        self.assertTrue(argvs, out)
+        for argv in argvs:
+            self.assertIn("--fault-injection", argv)
+        self.assertEqual(names_of(argvs),
+                         ["test_fault_a", "test_fault_b", "test_plain"])
 
     def test_derivation_failure_fails_not_ungated(self):
         with tempfile.TemporaryDirectory() as td:
