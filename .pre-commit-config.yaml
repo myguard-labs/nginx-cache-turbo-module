@@ -12,7 +12,7 @@
 #   whitespace / EOF / line-ending fixers, merge-conflict, check-yaml,
 #   large-file and private-key hooks -- repo hygiene, no CI counterpart.
 #   gitleaks -- scans the STAGED PATCH for token-shaped secrets; run-all has no
-#   secret scanner (CI scans history in security-scanners.yml).
+#   secret scanner (CI scans history in the gitleaks step of static.yml).
 #
 # Install (once per clone):
 #   pipx install pre-commit

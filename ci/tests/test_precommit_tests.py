@@ -35,7 +35,8 @@ REAL_MAP = REPO / "ci" / "tools" / "precommit-test-map.tsv"
 # scratch repo must never inherit them (a commit-time run would stage the
 # scratch files into the real index).
 GIT_LOCATION_VARS = ("GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE", "GIT_PREFIX",
-                     "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_NAMESPACE")
+                     "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                     "GIT_COMMON_DIR", "GIT_NAMESPACE")
 
 
 def clean_git_env():
@@ -422,6 +423,8 @@ class WarningGate(unittest.TestCase):
         "import os, pathlib, sys\n"
         "pathlib.Path(os.environ['GATE_LOG']).write_text(' '.join(sys.argv[1:]) + '\\n')\n"
         "print('compiler: fake 1')\n"
+        "if os.environ.get('GATE_RAISE'):\n"
+        "    raise RuntimeError(os.environ['GATE_RAISE'])\n"
         "print(os.environ.get('GATE_LINE', 'ok: 0 warnings'))\n"
         "sys.exit(int(os.environ.get('GATE_RC', '0')))\n")
     MAP = ("src/a.c|src/b.h\tnone\t@warning-baseline\n"
@@ -505,6 +508,19 @@ class WarningGate(unittest.TestCase):
             self.assertEqual(r.returncode, 1, (mode, r.stdout + r.stderr))
             self.assertIn("new: gcc src/x.c -Wshadow: m", r.stderr)
             self.assertNotIn("SKIP", r.stderr)
+
+    def test_a_gate_crash_is_cannot_run_not_a_new_warning(self):
+        # An uncaught exception exits 1 with a traceback and no verdict line.
+        env = {"GATE_RAISE": "boom-in-gate"}
+        r = self.run_sel("src/a.c", env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("SKIP warning-baseline: gate crashed (exit 1): "
+                      "RuntimeError: boom-in-gate", r.stderr)
+        self.assertNotIn("new:", r.stderr)
+        r = self.run_sel("src/a.c", env=dict(env, PRECOMMIT_TESTS="require"))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("FAIL (PRECOMMIT_TESTS=require): warning-baseline cannot run: "
+                      "gate crashed (exit 1)", r.stderr)
 
     def test_missing_gate_script_is_a_skip_naming_it(self):
         (self.root / "ci" / "tools" / "warning_baseline_gate.py").unlink()
@@ -763,6 +779,9 @@ if launch_log:
     with open(launch_log, "a", encoding="utf-8") as fh:
         fh.write(port + "\\n")
 hang = os.environ.get("FAKE_HANG")
+if os.environ.get("FAKE_HANG_PREFIX") and not any(
+        n.startswith(os.environ["FAKE_HANG_PREFIX"]) for n in names):
+    hang = None  # a runner of another group just runs its tests
 if os.environ.get("FAKE_FAST_PORT") == port:
     hang = None  # this shard just runs its tests and exits (a completed shard)
 
@@ -1144,7 +1163,11 @@ class AreaShards(unittest.TestCase):
         leader.<port> is still ours. A zombie has no readable environment."""
         needle = b"FAKE_HANG=" + str(marks).encode()
         found = []
-        for d in PROC.iterdir():
+        try:
+            entries = list(PROC.iterdir())
+        except OSError:  # no /proc: the callers fall back to killpg / pid files
+            return []
+        for d in entries:
             if d.name.isdigit() and int(d.name) != os.getpid():
                 with contextlib.suppress(OSError):
                     if needle in (d / "environ").read_bytes().split(b"\0"):
@@ -1390,6 +1413,44 @@ class AreaShards(unittest.TestCase):
         base = selector_default("PORT")
         for s in range(selector_default("SHARDS")):
             self.assertIn(f"shard-traceback-marker {base + 64 * s}", err)
+
+    def test_interrupt_replays_current_group_stderr_not_stale(self):
+        # Group 1 (fx, SHARDS shards) finishes and leaves stderr in its shard
+        # files; group 2 (fy, two tests so only two shards) is interrupted.
+        # The replay must name group 2's two shard logs only, never group 1's
+        # leftover shard.2/shard.3 logs.
+        tools = self.root / "ci" / "tools" / "areas"
+        (tools / "fy.py").write_text("def test_u01():\n    pass\ndef test_u02():\n    pass\n")
+        (self.root / "map.tsv").write_text(
+            "src/x.c\tbuild\t@area fx\nsrc/x.c\tbuild\t@area fy\n")
+        k = selector_default("SHARDS")
+        rc, secs, marks = self.interrupt_run(fast=k - 2, extra_env={
+            "FAKE_HANG_PREFIX": "test_u",
+            "FAKE_STDERR_MSG": "shard-stderr-marker"})
+        self.assertEqual(rc, 130, self.marks_diag(marks, secs))
+        err = self.hook_stderr.read_text(encoding="utf-8")
+        replayed = re.findall(r"interrupted; captured stderr of (shard\.\d+\.err)", err)
+        self.assertEqual(replayed, ["shard.0.err", "shard.1.err"], err)
+
+    def test_no_proc_falls_back_to_group_and_pid_file_kills(self):
+        # With /proc unlistable owned_pids() finds nothing instead of raising,
+        # and reap_children still stops the group and the published pids.
+        marks = self.root / "marks"
+        marks.mkdir()
+        real_iterdir = pathlib.Path.iterdir
+
+        def iterdir(path):
+            if path == PROC:
+                raise FileNotFoundError(str(path))
+            return real_iterdir(path)
+
+        with mock.patch.object(pathlib.Path, "iterdir", iterdir):
+            self.assertEqual(self.owned_pids(marks), [])
+            (sleeper,) = self.start_sleepers(1, self.addCleanup)
+            (marks / "leader.20224").write_text(str(sleeper.pid), encoding="ascii")
+            self.reap_children(marks, 2**22 + 1)  # no such group: ignored
+        sleeper.wait(timeout=5)
+        self.assertEqual(sleeper.returncode, -signal.SIGKILL)
 
     def test_fake_pid_files_are_published_atomically(self):
         # With a stall between creating and writing a pid file, a reader that

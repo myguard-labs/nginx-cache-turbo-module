@@ -1,4 +1,4 @@
-# sync-sha: e450e3f8a3638304bee08910b4d32b513ae408845a5fd08180171bf4722ca02a
+# sync-sha: e53f48779ba6b17d726a02c52ff52ef25bfeae7fa653415bfe83b3ce32175590
 name: CodeQL
 
 env:
@@ -30,7 +30,7 @@ jobs:
       security-events: write  # upload CodeQL SARIF to code-scanning alerts
     steps:
       - name: Checkout
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
 

@@ -15,10 +15,17 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 FUZZ = REPO / "ci" / "fuzz"
 SRC = REPO / "src"
+# Repository-location variables a git hook exports: a scratch-repo test must
+# never inherit them (under `git commit` they would redirect git into the real
+# repository and index).
+GIT_LOCATION_VARS = ("GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE", "GIT_PREFIX",
+                     "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                     "GIT_COMMON_DIR", "GIT_NAMESPACE")
 # slicer -> generated include, for every ci/fuzz/extract_*.sh slicer.
 SLICERS = {
     "extract_auto_classify.sh": "generated_auto_classify.inc",
@@ -48,6 +55,13 @@ def end_comment(text, func):
 
 
 class ExtractorTest(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for key in GIT_LOCATION_VARS:
+            os.environ.pop(key, None)
+
     def tree(self):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)

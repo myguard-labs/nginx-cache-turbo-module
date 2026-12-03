@@ -1,4 +1,4 @@
-# sync-sha: d749b3e0503fa853c4a36e51b0f4aa44150053c49400b0918c571438e55264d1
+# sync-sha: d5faae8812ce33b299cf557a26e5783a51d394de7983141a3cb8c2cdf5c5104d
 name: Build & Test
 
 # Lane L-build (CI-L3). One job, sequential, no artifact hop: build, unit
@@ -52,7 +52,7 @@ jobs:
     timeout-minutes: 75
     steps:
       - name: Checkout
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
 

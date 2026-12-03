@@ -88,8 +88,8 @@ a checkout of `myguard-labs/ast-grep-essentials` (default
 `/opt/myguard/labs/ast-grep-essentials`; a missing pack is exit 2, not a pass).
 The pack blocks on severity `error` only; warnings and info are printed.
 
-Bypass in an emergency with `git commit --no-verify`, and expect `lint.yml` to
-catch on the PR what you skipped locally — it runs the same `run-all.sh`.
+Bypass in an emergency with `git commit --no-verify`, and expect the Static job
+(`static.yml`) to catch on the PR what you skipped locally — it runs the same `run-all.sh`.
 
 ## How CI works here
 
@@ -107,7 +107,7 @@ member that grows a second PR-facing entry point.
 
 The gates it calls, and the classes of bug they exist to catch:
 
-- **Lint** (`lint.yml`) — the same `ci/linter/run-all.sh` your commit hook
+- **Lint** (`static.yml`, Static job) — the same `ci/linter/run-all.sh` your commit hook
   runs, so a clone that never enabled the hook still cannot land a regression.
   The fastest feedback in the suite.
 - **Build & Test** — builds the module against current nginx (and, where
@@ -118,7 +118,7 @@ The gates it calls, and the classes of bug they exist to catch:
   signed overflow) crash loudly at the exact line instead of corrupting
   memory silently. If ASan complains, the bug is real — fix it, don't
   suppress it.
-- **Security scanners** (`security-scanners.yml`) — flawfinder, clang-tidy
+- **Security scanners** (`static.yml`, Static job) — flawfinder, clang-tidy
   (tracked `cert-*`/`clang-analyzer-security.*` policy), advisory GCC
   `-fanalyzer`, and semgrep over the module sources. Static analysis reads the
   code without running it and flags dangerous patterns.

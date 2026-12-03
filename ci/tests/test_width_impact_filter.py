@@ -1,14 +1,27 @@
 """Exercise the real Git diff based 32-bit CI selector."""
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / "tools/width-impact-filter.py"
+# Repository-location variables a git hook exports: a scratch-repo test must
+# never inherit them (under `git commit` they would redirect git into the real
+# repository and index).
+GIT_LOCATION_VARS = ("GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE", "GIT_PREFIX",
+                     "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                     "GIT_COMMON_DIR", "GIT_NAMESPACE")
 
 
 class WidthImpactTest(unittest.TestCase):
     def setUp(self):
+        patcher = mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for key in GIT_LOCATION_VARS:
+            os.environ.pop(key, None)
         self.tmp = tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)

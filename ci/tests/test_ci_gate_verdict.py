@@ -6,7 +6,11 @@ import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
+from unittest import mock
+
+import yaml
 
 REPO = pathlib.Path(__file__).resolve().parent.parent.parent
 TOOL = REPO / "ci" / "tools" / "ci-gate-verdict.py"
@@ -125,23 +129,42 @@ class AsanFilter(unittest.TestCase):
 
 
 def lifetime_step_script():
-    """The gate job's "Check lifetime lane selection" run script, dedented."""
-    text = CI_YML.read_text()
-    jobs_block = text.split("\njobs:\n", 1)[1]
-    gate = re.search(r"^  gate:\n(.*?)(?=^  [a-z][a-z0-9_-]*:\s*$|\Z)",
-                     jobs_block, re.MULTILINE | re.DOTALL)
+    """The gate job's "Check lifetime lane selection" run script."""
+    gate = yaml.safe_load(CI_YML.read_text()).get("jobs", {}).get("gate")
     if gate is None:
         raise AssertionError("ci.yml gate job not found")
-    steps = re.findall(r"^      - name: Check lifetime lane selection\n(.*?)"
-                       r"(?=^      - name: |\Z)", gate.group(1), re.MULTILINE | re.DOTALL)
+    steps = [step for step in gate.get("steps", [])
+             if step.get("name") == "Check lifetime lane selection"]
     if len(steps) != 1:
         raise AssertionError(f"expected one lifetime step in gate, found {len(steps)}")
-    run_block = re.search(r"^        run: \|\n((?:^          .*\n|^\s*\n)+)", steps[0],
-                          re.MULTILINE)
-    if run_block is None:
+    script = steps[0].get("run")
+    if not isinstance(script, str) or not script.strip():
         raise AssertionError("lifetime step has no run: | script")
-    return "".join(line[10:] if line.strip() else line
-                   for line in run_block.group(1).splitlines(True))
+    return script
+
+
+class LifetimeStepLookup(unittest.TestCase):
+    """The step is taken from the parsed jobs.gate.steps, not from text layout."""
+
+    def lookup(self, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "ci.yml"
+            path.write_text(text)
+            with mock.patch.object(sys.modules[__name__], "CI_YML", path):
+                return lifetime_step_script()
+
+    def test_layout_independent_and_exactly_one(self):
+        name = "Check lifetime lane selection"
+        flow = ('jobs:\n  gate:\n    steps:\n'
+                f'      - {{name: "{name}", run: "echo ok"}}\n')
+        self.assertEqual(self.lookup(flow), "echo ok")
+        for text in (flow + f'      - {{name: "{name}", run: "echo 2"}}\n',
+                     'jobs:\n  gate:\n    steps: []\n',
+                     'jobs:\n  other:\n    steps: []\n',
+                     ('jobs:\n  gate:\n    steps:\n'
+                      f'      - name: "{name}"\n')):
+            with self.subTest(text=text), self.assertRaises(AssertionError):
+                self.lookup(text)
 
 
 class LifetimeStep(unittest.TestCase):

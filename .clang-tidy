@@ -5,7 +5,7 @@
 # command line.
 #
 # Why this file exists: the check list used to live only in
-# .github/workflows/security-scanners.yml. That made the lens unreproducible
+# .github/workflows/static.yml (the clang-tidy step). That made the lens unreproducible
 # off the runner -- anyone running clang-tidy by hand, in an editor, or from a
 # future local hook got upstream's DEFAULT checks, which are a different set
 # entirely. "clang-tidy is clean" then meant two different things depending on
