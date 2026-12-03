@@ -39,11 +39,20 @@
 #   than the module sources it exercises (stale build; rebuild first).
 #   An unmatched src/ path falls back to @make-check; any other unmatched
 #   path (docs, workflows, ...) selects nothing.
+#   @warning-baseline  (map row for src/*.c|src/*.h) runs
+#              ci/tools/warning_baseline_gate.py over ROOT with the build's
+#              compile_commands.json ($BUILD_DIR first, then $ROOT) and
+#              ci/tools/warning-baseline.json. It prints an explicit
+#              "SKIP warning-baseline: <reason>" when it cannot run (no
+#              database, or the gate's exit 2: broken replay, compiler major
+#              mismatch) and FAILS in require mode; a new warning (exit 1)
+#              always fails. Never selected for a change without a C file.
 #
 # Env:
 #   PRECOMMIT_TESTS=auto|require|off   require: a missing build/tool FAILS
 #                                      instead of printing a loud SKIP
-#   PRECOMMIT_BUILD_DIR  (default $ROOT/.build when unset)
+#   PRECOMMIT_BUILD_DIR  (default $ROOT/.build when unset; made absolute once
+#                        validated, so a relative value survives the cd to $ROOT)
 #                        An EXPLICIT override fails closed, never a SKIP:
 #                        set but empty, missing or not a directory = exit 2;
 #                        a directory holding no configured build for a
@@ -67,7 +76,11 @@
 #                        every CI TEST_BASE_PORT band (18880-19711), the ci/t
 #                        pinned ports and the bench tool defaults; selector
 #                        tests check that. A band reaching the ephemeral range
-#                        or past 65535 is a usage error. SHARDS=1 is the old
+#                        or past 65535 is a usage error: at once when
+#                        PRECOMMIT_TEST_PORT or PRECOMMIT_TEST_SHARDS is set
+#                        (an explicit value fails closed, also for a docs-only
+#                        change), only when an @area group is selected when both
+#                        defaults are in use. SHARDS=1 is the old
 #                        single-process run. Any failing shard fails the group
 #                        and names the first test of that shard that did not
 #                        pass.
@@ -91,12 +104,17 @@ BUILD_EXPLICIT=0
 BUILD_DIR="${PRECOMMIT_BUILD_DIR:-$ROOT/.build}"
 PORT="${PRECOMMIT_TEST_PORT:-20224}"
 SHARDS="${PRECOMMIT_TEST_SHARDS:-4}"
+BAND_EXPLICIT=0
+{ [ "${PRECOMMIT_TEST_PORT+x}" = x ] || [ "${PRECOMMIT_TEST_SHARDS+x}" = x ]; } && BAND_EXPLICIT=1
 SHARD_MAX=8
 PORT_BAND=64
 SHARD_PIDS=()
-# 1 once every shard leader has been reaped: its plain pid may then belong to an
-# unrelated process, so shards_signal/shards_wait use the process group only.
-SHARD_GROUP_ONLY=0
+# SHARD_REAPED[pid]=1 once that shard leader has been reaped: its plain pid may
+# then belong to an unrelated process, so shards_signal/shards_wait use only its
+# process group (a shard still running keeps the plain-pid fallback for the
+# instant before its launcher has called setpgrp). Group cleanup is thereby
+# tracked apart from leader startup, per shard.
+declare -A SHARD_REAPED=()
 # A non-interactive shell starts `&` jobs with SIGINT ignored, and python then
 # never installs its KeyboardInterrupt handler: the cleanup's `kill -INT` would
 # be a no-op and the shard (and its fixtures) would not stop. This launcher puts
@@ -141,6 +159,10 @@ if [ "$BUILD_EXPLICIT" = 1 ]; then
     fi
     [ -d "$PRECOMMIT_BUILD_DIR" ] \
         || { echo "precommit-tests: PRECOMMIT_BUILD_DIR is not a directory: $PRECOMMIT_BUILD_DIR" >&2; exit 2; }
+    # Commands run after `cd "$ROOT"`: a relative override must not be resolved
+    # against that directory.
+    BUILD_DIR="$(CDPATH="" cd -- "$PRECOMMIT_BUILD_DIR" && pwd -P)" \
+        || { echo "precommit-tests: cannot resolve PRECOMMIT_BUILD_DIR: $PRECOMMIT_BUILD_DIR" >&2; exit 2; }
 fi
 
 case "$SHARDS" in
@@ -168,13 +190,21 @@ PORT=$((10#$PORT))
 # The whole band set must stay below the kernel ephemeral range (as in
 # ci/tools/max-port.sh) so an outgoing connection can never own a fixture port.
 PORT_HI=$((PORT + PORT_BAND * SHARDS - 1))
-EPHEMERAL_FLOOR=32768
-if [ -r /proc/sys/net/ipv4/ip_local_port_range ]; then
-    read -r EPHEMERAL_FLOOR _ </proc/sys/net/ipv4/ip_local_port_range
-fi
-if [ "$PORT" -lt 1024 ] || [ "$PORT_HI" -gt 65535 ] || [ "$PORT_HI" -ge "$EPHEMERAL_FLOOR" ]; then
-    echo "precommit-tests: port bands $PORT..$PORT_HI ($SHARDS x $PORT_BAND) leave the safe listener range 1024..$((EPHEMERAL_FLOOR - 1))" >&2
-    exit 2
+check_band() {
+    local floor=32768
+    if [ -r /proc/sys/net/ipv4/ip_local_port_range ]; then
+        read -r floor _ </proc/sys/net/ipv4/ip_local_port_range
+    fi
+    if [ "$PORT" -lt 1024 ] || [ "$PORT_HI" -gt 65535 ] || [ "$PORT_HI" -ge "$floor" ]; then
+        echo "precommit-tests: port bands $PORT..$PORT_HI ($SHARDS x $PORT_BAND) leave the safe listener range 1024..$((floor - 1))" >&2
+        return 1
+    fi
+}
+# An explicit override fails closed up front; the built-in defaults are only
+# checked once an @area group needs them (a docs-only change never fails on a
+# host whose ephemeral range happens to start inside the default bands).
+if [ "$BAND_EXPLICIT" = 1 ]; then
+    check_band || exit 2
 fi
 
 PCT_TMP="$(mktemp -d "${TMPDIR:-/tmp}/precommit-tests.XXXXXX")"
@@ -182,8 +212,9 @@ PCT_TMP="$(mktemp -d "${TMPDIR:-/tmp}/precommit-tests.XXXXXX")"
 # the whole group first (run_named.py stops its fixtures on KeyboardInterrupt),
 # SIGTERM after a 5 s grace, SIGKILL after 2 s more, so no shard descendant
 # (a hung nginx, an L2 fixture server) survives the hook. Each shard leads its
-# own group (see UNIGNORE); the plain pid is signalled only when the group
-# signal fails, for the instant before the launcher has called setpgrp. INT and
+# own group (see UNIGNORE); the plain pid of a shard that is not yet reaped is
+# signalled only when the group signal fails, for the instant before the
+# launcher has called setpgrp. INT and
 # TERM are ignored while cleaning up: a second signal would otherwise run its
 # `exit` trap inside this one and abandon the escalation and the scratch removal
 # (the exit status of the first signal is kept). Invoked by the EXIT trap only,
@@ -197,8 +228,24 @@ cleanup() {
         shards_wait 20 || shards_signal KILL
         shards_wait 20 || true
         wait "${SHARD_PIDS[@]}" 2>/dev/null
+        # run_area clears SHARD_PIDS once it has replayed the shard logs, so
+        # shards still registered here were stopped before that replay: show
+        # their captured stderr (a traceback may be the only copy) before the
+        # scratch tree holding it is removed.
+        shards_replay_stderr
     fi
     rm -rf "${PCT_TMP:?}"
+}
+# Replay the captured stderr of every shard that wrote some, in shard order.
+# shellcheck disable=SC2317,SC2329
+shards_replay_stderr() {
+    local f
+    for f in "$PCT_TMP"/shard.*.err; do
+        [ -s "$f" ] || continue
+        echo "precommit-tests: interrupted; captured stderr of ${f##*/}:" >&2
+        cat "$f" >&2
+    done
+    return 0
 }
 # Send signal $1 to every shard group (and leader pid).
 # shellcheck disable=SC2317,SC2329
@@ -208,7 +255,7 @@ shards_signal() {
         # A group signal that succeeded already reached the leader; a second,
         # direct one could interrupt the leader's own teardown.
         kill -"$1" -- "-$p" 2>/dev/null && continue
-        [ "$SHARD_GROUP_ONLY" = 1 ] || kill -"$1" "$p" 2>/dev/null
+        [ -n "${SHARD_REAPED[$p]:-}" ] || kill -"$1" "$p" 2>/dev/null
     done
     return 0
 }
@@ -222,7 +269,7 @@ shards_wait() {
             # The leader pid counts too: before the launcher's setpgrp the
             # group does not exist yet but the shard is already running.
             if kill -0 -- "-$p" 2>/dev/null; then alive=1; break; fi
-            if [ "$SHARD_GROUP_ONLY" != 1 ] && kill -0 "$p" 2>/dev/null; then alive=1; break; fi
+            if [ -z "${SHARD_REAPED[$p]:-}" ] && kill -0 "$p" 2>/dev/null; then alive=1; break; fi
         done
         [ "$alive" = 0 ] && return 0
         sleep 0.1
@@ -274,6 +321,15 @@ done
 if [ "${#SEL[@]}" -eq 0 ]; then
     echo "precommit-tests: no tests mapped for ${#FILES[@]} changed path(s); nothing to run"
     exit 0
+fi
+
+# The implicit default bands matter only to a selected @area group.
+if [ "$BAND_EXPLICIT" = 0 ]; then
+    for row in "${SEL[@]}"; do
+        case "${row#*$'\t'}" in
+            "@area "*) check_band || exit 2; break ;;
+        esac
+    done
 fi
 
 # --- build discovery ---------------------------------------------------------
@@ -511,7 +567,7 @@ run_area() {
     t0="$(now)"
     for ((s = 0; s < k; s++)); do
         mapfile -t sn <<<"${shard_lists[s]}"
-        TMPDIR="$PCT_TMP/shard.$s.tmp" PYTHONUNBUFFERED=1 "${UNIGNORE[@]}" python3 ci/tools/run_named.py --nginx-binary "$NGX_OBJS/nginx" \
+        TMPDIR="$PCT_TMP/shard.$s.tmp" PRECOMMIT_SHARD_TMP="$PCT_TMP/shard.$s.tmp" PYTHONUNBUFFERED=1 "${UNIGNORE[@]}" python3 ci/tools/run_named.py --nginx-binary "$NGX_OBJS/nginx" \
             ${MODULE_ARG[@]+"${MODULE_ARG[@]}"} --port "$((PORT + PORT_BAND * s))" \
             ${srv[@]+"${srv[@]}"} ${faultflag[@]+"${faultflag[@]}"} "${sn[@]}" \
             >"$PCT_TMP/shard.$s.out" 2>"$PCT_TMP/shard.$s.err" &
@@ -526,6 +582,7 @@ run_area() {
             # No pid back means nothing left to reap; take the rest one by one.
             [ -n "${fin:-}" ] || break
             rc_of[$fin]="$r"
+            SHARD_REAPED[$fin]=1
             end_of[$fin]="$(now)"
             left=()
             for s in "${pending[@]}"; do [ "$s" = "$fin" ] || left+=("$s"); done
@@ -536,6 +593,7 @@ run_area() {
         if [ -z "${rc_of[$s]:-}" ]; then
             wait "$s"
             rc_of[$s]="$?"
+            SHARD_REAPED[$s]=1
         fi
     done
     for ((s = 0; s < k; s++)); do
@@ -566,16 +624,48 @@ run_area() {
     # trap to signal once the pids are cleared. Escalate any group that still has
     # a live member; empty groups are left alone. Group-only: a reaped leader's
     # plain pid may have been recycled by an unrelated process.
-    SHARD_GROUP_ONLY=1
     shards_wait 1 || {
         shards_signal INT
         shards_wait 50 || shards_signal TERM
         shards_wait 20 || shards_signal KILL
         shards_wait 20 || true
     }
-    SHARD_GROUP_ONLY=0
     SHARD_PIDS=()
+    SHARD_REAPED=()
     return "$rc"
+}
+
+# The warning-baseline gate for staged C changes. Same auto/require contract as
+# the other rows: a gate that cannot run prints one explicit SKIP line (FAIL
+# under PRECOMMIT_TESTS=require); a new warning always fails. Returns 0 or 1 and
+# counts a SKIP in $skipped (this runs in the main shell, not a subshell).
+warning_baseline() {
+    local gate="$ROOT/ci/tools/warning_baseline_gate.py" base="$ROOT/ci/tools/warning-baseline.json"
+    local db="" cand out grc why
+    for cand in "$BUILD_DIR/compile_commands.json" "$ROOT/compile_commands.json"; do
+        if [ -f "$cand" ]; then db="$cand"; break; fi
+    done
+    why=""
+    if [ -z "$db" ]; then
+        why="no compile_commands.json under $BUILD_DIR or $ROOT (capture one with CT_COMPILE_COMMANDS_DIR and ci/tools/record_compile.py --merge)"
+    elif [ ! -f "$gate" ] || [ ! -f "$base" ]; then
+        why="gate or baseline missing (ci/tools/warning_baseline_gate.py, ci/tools/warning-baseline.json)"
+    else
+        out="$(python3 "$gate" "$ROOT" "$db" "$base" 2>&1)"
+        grc=$?
+        case "$grc" in
+            0) printf 'precommit-tests: warning-baseline %s\n' "$(printf '%s\n' "$out" | tail -1)"; return 0 ;;
+            1) printf '%s\n' "$out" >&2; return 1 ;;
+            *) why="gate exit $grc: $(printf '%s\n' "$out" | tail -1)" ;;
+        esac
+    fi
+    if [ "$MODE" = require ]; then
+        echo "precommit-tests: FAIL (PRECOMMIT_TESTS=require): warning-baseline cannot run: $why" >&2
+        return 1
+    fi
+    echo "precommit-tests: SKIP warning-baseline: $why" >&2
+    skipped=$((skipped + 1))
+    return 0
 }
 
 run_one() {
@@ -638,6 +728,8 @@ dry_describe() {
             done
             printf '  shards [%s]: up to %s parallel run_named.py (test i -> shard i mod %s), ports %s-%s\n' \
                 "${cmd#@area }" "$SHARDS" "$SHARDS" "$PORT" "$PORT_HI" ;;
+        "@warning-baseline")
+            echo "warning_baseline_gate.py over compile_commands.json (SKIP when none; FAIL under require)" ;;
         *) echo "$cmd" ;;
     esac
 }
@@ -671,6 +763,10 @@ for row in "${SEL[@]}"; do
         continue
     fi
     case "$cmd" in
+        "@warning-baseline")
+            echo "precommit-tests: RUN $cmd"
+            warning_baseline || { echo "precommit-tests: FAIL: $cmd" >&2; rc=1; }
+            continue ;;
         "@area "*)
             if ! why="$(area_ok "$cmd")"; then
                 if [ "$MODE" = require ]; then
