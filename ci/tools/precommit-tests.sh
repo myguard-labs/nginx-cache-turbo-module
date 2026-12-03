@@ -168,11 +168,15 @@ PCT_TMP="$(mktemp -d "${TMPDIR:-/tmp}/precommit-tests.XXXXXX")"
 # the whole group first (run_named.py stops its fixtures on KeyboardInterrupt),
 # SIGTERM after a 5 s grace, SIGKILL after 2 s more, so no shard descendant
 # (a hung nginx, an L2 fixture server) survives the hook. Each shard leads its
-# own group (see UNIGNORE); the plain pid is signalled too for the instant
-# before the launcher has called setpgrp. Invoked by the EXIT trap only, hence
-# the SC2317/SC2329 waiver.
+# own group (see UNIGNORE); the plain pid is signalled only when the group
+# signal fails, for the instant before the launcher has called setpgrp. INT and
+# TERM are ignored while cleaning up: a second signal would otherwise run its
+# `exit` trap inside this one and abandon the escalation and the scratch removal
+# (the exit status of the first signal is kept). Invoked by the EXIT trap only,
+# hence the SC2317/SC2329 waiver.
 # shellcheck disable=SC2317,SC2329
 cleanup() {
+    trap '' INT TERM
     if [ "${#SHARD_PIDS[@]}" -gt 0 ]; then
         shards_signal INT
         shards_wait 50 || shards_signal TERM
@@ -187,8 +191,9 @@ cleanup() {
 shards_signal() {
     local p
     for p in "${SHARD_PIDS[@]}"; do
-        kill -"$1" -- "-$p" 2>/dev/null
-        kill -"$1" "$p" 2>/dev/null
+        # A group signal that succeeded already reached the leader; a second,
+        # direct one could interrupt the leader's own teardown.
+        kill -"$1" -- "-$p" 2>/dev/null || kill -"$1" "$p" 2>/dev/null
     done
     return 0
 }

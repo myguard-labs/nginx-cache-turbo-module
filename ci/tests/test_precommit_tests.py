@@ -22,6 +22,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 REPO = pathlib.Path(__file__).resolve().parent.parent.parent
 SELECTOR = REPO / "ci" / "tools" / "precommit-tests.sh"
@@ -541,6 +542,10 @@ if os.environ.get("FAKE_FIXTURE"):
     import tempfile
     open(os.path.join(tempfile.mkdtemp(prefix="cache-turbo-named-"), "fx"), "w").close()
 if hang:
+    # The leader pid (== its process-group id, the launcher calls setpgrp) is
+    # published whether or not a descendant exists.
+    with open(os.path.join(hang, "leader." + port), "w") as f:
+        f.write(str(os.getpid()))
     if os.environ.get("FAKE_IGNORE_INT"):
         import signal
         signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -590,6 +595,11 @@ def selector_default(name):
 
 
 CHILD_PID = "child.[0-9]*[0-9]"  # pid files of the fake descendants (not *.int)
+LEADER_PID = "leader.[0-9]*[0-9]"  # pid files of the fake shard leaders
+PROC = pathlib.Path("/proc")
+# Wall time of a shard: a decimal, or "?" when the selector could not time it
+# (bash < 5.1 has no `wait -n -p`; newer bash can return no pid).
+WALL = r"(?:\d+\.\ds|\?)"
 
 
 class AreaShards(unittest.TestCase):
@@ -656,7 +666,7 @@ class AreaShards(unittest.TestCase):
         for s, (_, names, _) in enumerate(runs):
             self.assertEqual(names, self.names[s::k])  # round-robin, file order
             self.assertRegex(r.stdout, rf"shard {s + 1}/{k} PASS \({len(names)} tests, "
-                                       r"\d+\.\ds, ports \d+-\d+\)")
+                                       rf"{WALL}, ports \d+-\d+\)")
         self.assertEqual(r.stdout.count("\nPASS test_"), self.N)
 
     def test_assignment_is_deterministic(self):
@@ -664,7 +674,7 @@ class AreaShards(unittest.TestCase):
         self.assertEqual(a.returncode, 0, a.stderr)
 
         def plan(r):  # shard wall times legitimately differ between runs
-            return re.sub(r"\d+\.\ds", "T", r.stdout)
+            return re.sub(rf"(?<=, ){WALL}(?=, ports)", "T", r.stdout)
 
         self.assertEqual(plan(a), plan(b))
 
@@ -723,12 +733,14 @@ class AreaShards(unittest.TestCase):
                 self.assertIn(f"PASS {n}", r.stdout)
 
     def interrupt_run(self, ignore_int=False, spawn=False, sig=signal.SIGINT,
-                      fixture_tmp=None, pre_arm=None):
+                      fixture_tmp=None, pre_arm=None, then_sig=None, extra_env=None):
         """Start a hanging sharded run, send sig, return (rc, secs, marks).
 
         ignore_int makes the fake shards ignore SIGINT (a stuck shard); spawn
         gives each a descendant that ignores SIGINT and SIGTERM (spawn="int":
         one that handles SIGINT and records it in child.<port>.int).
+        then_sig is sent to the selector alone 1 s after sig (a second signal
+        while it is cleaning up); extra_env is added to the hook's environment.
         fixture_tmp (a test-owned dir) becomes the hook's TMPDIR and makes each
         fake shard create a TemporaryDirectory-style tree in its default temp."""
         k = selector_default("SHARDS")
@@ -742,6 +754,7 @@ class AreaShards(unittest.TestCase):
             env["FAKE_IGNORE_INT"] = "1"
         if spawn:
             env["FAKE_SPAWN"] = "int" if spawn == "int" else "1"
+        env.update(extra_env or {})
         if pre_arm is not None:
             env["FAKE_PRE_ARM_SLEEP"] = str(pre_arm)
         if fixture_tmp is not None:
@@ -774,6 +787,9 @@ class AreaShards(unittest.TestCase):
                     time.sleep(0.3)  # let every pid file be written in full
                 t0 = time.monotonic()
                 p.send_signal(sig)
+                if then_sig is not None:
+                    time.sleep(1)
+                    p.send_signal(then_sig)
                 rc = p.wait(timeout=20)
                 return rc, time.monotonic() - t0, marks
             except BaseException:
@@ -806,20 +822,43 @@ class AreaShards(unittest.TestCase):
         group kill in the return path would hide a survivor)."""
         with contextlib.suppress(ProcessLookupError):
             os.killpg(sid, signal.SIGKILL)
-        for f in marks.glob(CHILD_PID):  # shards lead their own groups
+        for f in marks.glob(LEADER_PID):  # shards lead their own groups
+            with contextlib.suppress(ValueError, ProcessLookupError, OSError):
+                os.killpg(int(f.read_text()), signal.SIGKILL)
+        for f in marks.glob(CHILD_PID):
             with contextlib.suppress(ValueError, ProcessLookupError, OSError):
                 os.kill(int(f.read_text()), signal.SIGKILL)
 
     @staticmethod
     def alive(pid):
+        """True for a live, non-zombie process. A missing process is dead; an
+        unreadable /proc is never read as "dead" (kill 0 probes instead)."""
+        if not (PROC / "self" / "stat").exists():
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                return True
+            return True
         try:
-            stat = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
-            state = stat.rsplit(")", 1)[1].split()[0]
-        except OSError:
+            stat = (PROC / str(pid) / "stat").read_text(encoding="ascii")
+        except (FileNotFoundError, ProcessLookupError):  # gone (ESRCH mid-read)
             return False
-        return state != "Z"
+        return stat.rsplit(")", 1)[1].split()[0] != "Z"
+
+    def assert_leaders_gone(self, marks):
+        """Every fake shard leader (and so its group) is gone: a stuck leader
+        must not survive the hook even when it has no descendant."""
+        pids = [int(f.read_text(encoding="ascii")) for f in marks.glob(LEADER_PID)]
+        self.assertEqual(len(pids), selector_default("SHARDS"))
+        deadline = time.monotonic() + 3
+        while any(self.alive(x) for x in pids) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual([x for x in pids if self.alive(x)], [])
 
     def assert_no_survivor(self, marks):
+        self.assert_leaders_gone(marks)
         pids = [int(f.read_text(encoding="ascii")) for f in marks.glob(CHILD_PID)]
         self.assertEqual(len(pids), selector_default("SHARDS"))
         deadline = time.monotonic() + 3
@@ -867,6 +906,98 @@ class AreaShards(unittest.TestCase):
                          self.marks_diag(marks, secs))
         self.assert_no_survivor(marks)
 
+    def test_a_second_signal_does_not_cut_cleanup_short(self):
+        # A second INT/TERM during the escalation must not abandon it: the
+        # descendants ignore INT and TERM, so only the KILL step stops them, and
+        # the scratch tree is removed last. The first signal's status is kept.
+        scratch = self.root / "scratch"
+        scratch.mkdir()
+        rc, secs, marks = self.interrupt_run(
+            ignore_int=True, spawn=True, fixture_tmp=scratch,
+            sig=signal.SIGINT, then_sig=signal.SIGTERM)
+        self.assertEqual(rc, 130, self.marks_diag(marks, secs))
+        self.assertGreater(secs, 4, self.marks_diag(marks, secs))  # full grace waited
+        self.assert_no_survivor(marks)
+        self.assertEqual(list(scratch.iterdir()), [])
+
+    def kill_shim(self):
+        """BASH_ENV shim that logs every signalling `kill` (not -0) to a file;
+        with fail_group set, a group kill (negative pid) fails unsent."""
+        shim = self.root / "kill-shim.sh"
+        shim.write_text(
+            'kill() {\n'
+            '  case "$1" in -0) builtin kill "$@"; return;; esac\n'
+            '  printf "%s\\n" "$*" >> "$KILL_LOG"\n'
+            '  if [ -n "${KILL_FAIL_GROUP:-}" ]; then\n'
+            '    case "$*" in *" -"[0-9]*) return 1;; esac\n'
+            '  fi\n'
+            '  builtin kill "$@"\n'
+            '}\n')
+        return shim, self.root / "kill.log"
+
+    def test_leader_is_signalled_directly_only_when_the_group_signal_fails(self):
+        shim, log = self.kill_shim()
+        env = {"BASH_ENV": str(shim), "KILL_LOG": str(log)}
+        rc, secs, marks = self.interrupt_run(extra_env=env)
+        self.assertEqual(rc, 130, self.marks_diag(marks, secs))
+        self.assert_intr_marks(marks, secs)
+        calls = log.read_text().splitlines()
+        self.assertTrue(any(re.fullmatch(r"-INT -- -\d+", c) for c in calls), calls)
+        # the group signal reached every leader: no direct per-pid signal
+        self.assertEqual([c for c in calls if re.fullmatch(r"-\w+ \d+", c)], [])
+
+    def test_leader_is_signalled_directly_when_the_group_does_not_exist(self):
+        # The instant before setpgrp there is no group: the plain pid is the
+        # fallback, and the shards still stop.
+        shim, log = self.kill_shim()
+        env = {"BASH_ENV": str(shim), "KILL_LOG": str(log), "KILL_FAIL_GROUP": "1"}
+        rc, secs, marks = self.interrupt_run(extra_env=env)
+        self.assertEqual(rc, 130, self.marks_diag(marks, secs))
+        self.assert_intr_marks(marks, secs)
+        direct = [c for c in log.read_text().splitlines() if re.fullmatch(r"-INT \d+", c)]
+        self.assertEqual(len(direct), selector_default("SHARDS"), direct)
+
+    def test_unknown_wall_time_is_a_supported_pass(self):
+        # With no pid from `wait -n -p` (bash < 5.1, or a lost race) the shard
+        # lines carry "?" for the wall time; the group still passes.
+        shim = self.root / "shim.sh"
+        shim.write_text('wait() { if [ "$1" = -n ]; then unset "$3"; return 127; fi\n'
+                        '        builtin wait "$@"; }\n')
+        r = self.run_sel(BASH_ENV=str(shim))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        k = selector_default("SHARDS")
+        for s in range(k):
+            self.assertRegex(r.stdout, rf"shard {s + 1}/{k} PASS \(\d+ tests, {WALL}, ports")
+        self.assertIn(", ?, ports", r.stdout)  # the fallback really was taken
+
+    def test_liveness_probe_never_reads_unreadable_proc_as_exit(self):
+        dead = subprocess.Popen(["true"])  # pylint: disable=R1732
+        dead.wait()
+        for proc in (PROC, self.root / "no-proc"):  # real procfs, then none
+            with mock.patch.object(sys.modules[__name__], "PROC", proc):
+                self.assertTrue(self.alive(os.getpid()), proc)
+                self.assertFalse(self.alive(dead.pid), proc)
+
+    def test_leader_survivor_check_sees_a_live_leader_group(self):
+        # A stuck leader with no descendant must be seen by the survivor check
+        # (and be killed by the cleanup), not only descendants' pid files.
+        marks = self.root / "marks"
+        marks.mkdir()
+        k = selector_default("SHARDS")
+        procs = []
+        for i in range(k):
+            procs.append(subprocess.Popen(  # pylint: disable=R1732
+                ["sleep", "60"], start_new_session=True))
+            (marks / f"leader.{20000 + i}").write_text(str(procs[-1].pid))
+        self.addCleanup(lambda: [(q.kill(), q.wait()) for q in procs])
+        with mock.patch.object(time, "monotonic", side_effect=iter(range(0, 1000, 2))), \
+                mock.patch.object(time, "sleep"), self.assertRaises(AssertionError):
+            self.assert_leaders_gone(marks)
+        self.reap_children(marks, 2 ** 22)  # no such session: only the leaders
+        for q in procs:
+            q.wait(timeout=5)
+        self.assert_leaders_gone(marks)
+
     def test_wait_n_without_a_pid_does_not_abort_a_passing_group(self):
         # `wait -n -p fin` can return 127 and leave `fin` unset; under set -u
         # the selector must not abort with an unbound variable. Forced here
@@ -888,6 +1019,7 @@ class AreaShards(unittest.TestCase):
         self.assertEqual(rc, 130, self.marks_diag(marks, secs))
         self.assertLess(secs, 20, self.marks_diag(marks, secs))
         self.assert_intr_marks(marks, secs)
+        self.assert_leaders_gone(marks)
 
     def test_interrupt_before_the_handler_is_armed_still_marks_every_shard(self):
         # Regression: a shard descheduled between its start and the armed
@@ -897,6 +1029,7 @@ class AreaShards(unittest.TestCase):
         self.assertEqual(rc, 130, self.marks_diag(marks, secs))
         self.assertLess(secs, 20, self.marks_diag(marks, secs))
         self.assert_intr_marks(marks, secs)
+        self.assert_leaders_gone(marks)
 
     def test_interrupt_of_a_stuck_shard_is_bounded(self):
         # Shards that keep ignoring SIGINT are terminated after the grace
@@ -907,6 +1040,7 @@ class AreaShards(unittest.TestCase):
         self.assertLess(secs, 20, self.marks_diag(marks, secs))
         self.assertEqual(list(marks.glob("intr.*")), [],  # SIGINT was ignored
                          self.marks_diag(marks, secs))
+        self.assert_leaders_gone(marks)  # no descendant: the leader groups
 
     def test_teardown_failure_of_a_shard_fails_group(self):
         k = selector_default("SHARDS")
