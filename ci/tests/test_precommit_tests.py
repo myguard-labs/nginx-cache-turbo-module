@@ -17,6 +17,7 @@ import os
 import pathlib
 import re
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -30,8 +31,19 @@ LINT = REPO / "ci" / "tools" / "lint-precommit-map.py"
 REAL_MAP = REPO / "ci" / "tools" / "precommit-test-map.tsv"
 
 
+# Repository-location variables a git hook exports: a test that runs git in a
+# scratch repo must never inherit them (a commit-time run would stage the
+# scratch files into the real index).
+GIT_LOCATION_VARS = ("GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE", "GIT_PREFIX",
+                     "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_NAMESPACE")
+
+
+def clean_git_env():
+    return {k: v for k, v in os.environ.items() if k not in GIT_LOCATION_VARS}
+
+
 def sh(*args, root=None, env=None, cwd=None):
-    e = dict(os.environ)
+    e = clean_git_env()
     e.pop("PRECOMMIT_TESTS", None)
     # Unset by default: an explicit override is fail-closed (tested below).
     e.pop("PRECOMMIT_BUILD_DIR", None)
@@ -181,6 +193,71 @@ class FakeRepo(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("RAN-BUILD", r.stdout)
 
+    def test_relative_build_dir_is_made_absolute(self):
+        # Rows run after `cd $ROOT`: a relative override resolved there points
+        # at the wrong tree (or none). Run from a cwd that is not the root.
+        work = self.root / "work"
+        objs = work / "rel" / "nginx-9.9.9" / "objs"
+        objs.mkdir(parents=True)
+        (objs / "nginx").write_text("#!/bin/sh\n")
+        (objs / "nginx").chmod(0o755)
+        (self.root / "abs.tsv").write_text(
+            'src/needs_build.c\tbuild\techo OBJS=$NGX_OBJS && test -x "$NGX_OBJS/nginx"\n')
+        r = sh("--map", str(self.root / "abs.tsv"), "--files", "src/needs_build.c",
+               root=self.root, env={"PRECOMMIT_BUILD_DIR": "rel"}, cwd=work)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"OBJS={os.path.realpath(objs)}\n", r.stdout)
+
+    def test_relative_build_dir_still_fails_closed_when_missing(self):
+        work = self.root / "work"
+        work.mkdir()
+        r = sh("--map", str(self.root / "map.tsv"), "--files", "src/needs_build.c",
+               root=self.root, env={"PRECOMMIT_BUILD_DIR": "nope"}, cwd=work)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("not a directory", r.stderr)
+
+    FLOOR_SHIM = ('read() {\n'
+                  '  case "$2" in floor|EPHEMERAL_FLOOR) printf -v "$2" 20400; return 0;; esac\n'
+                  '  builtin read "$@"\n}\n')
+
+    def floor_env(self, **extra):
+        """BASH_ENV shim: the kernel ephemeral floor reads 20400, inside the
+        default bands (20224-20479), whatever this host's sysctl says."""
+        shim = self.root / "floor-shim.sh"
+        shim.write_text(self.FLOOR_SHIM)
+        return dict(BASH_ENV=str(shim), **extra)
+
+    def test_explicit_bad_port_fails_closed_for_a_docs_only_change(self):
+        r = self.run_sel("README.md", env={"PRECOMMIT_TEST_PORT": "1023"})
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("port bands", r.stderr)
+        r = self.run_sel("README.md", env={"PRECOMMIT_TEST_SHARDS": "9"})
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("PRECOMMIT_TEST_SHARDS must be 1..8", r.stderr)
+
+    def test_explicit_port_equal_to_the_default_still_fails_closed(self):
+        # Explicit means "set": the value 20224 is the default, but naming it
+        # keeps the up-front check (the band overlaps the shimmed floor).
+        r = self.run_sel("README.md", env=self.floor_env(PRECOMMIT_TEST_PORT="20224"))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("safe listener range", r.stderr)
+
+    def test_implicit_default_band_does_not_block_a_docs_only_change(self):
+        r = self.run_sel("README.md", env=self.floor_env())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("nothing to run", r.stdout)
+        self.assertNotIn("safe listener range", r.stderr)
+
+    def test_implicit_default_band_is_checked_when_an_area_group_is_selected(self):
+        (self.root / "area.tsv").write_text(
+            "src/a.c\tnone\techo RAN-A\nsrc/area.c\tbuild\t@area fx\n")
+        for extra in ((), ("--dry-run",)):
+            r = sh("--map", str(self.root / "area.tsv"), *extra, "--files",
+                   "src/a.c", "src/area.c", root=self.root, env=self.floor_env())
+            self.assertEqual(r.returncode, 2, (extra, r.stdout + r.stderr))
+            self.assertIn("safe listener range 1024..20399", r.stderr)
+            self.assertNotIn("RAN-A", r.stdout)  # refused before any row ran
+
     FLAVOR_MAP = (
         "src/a.c\tbuild\techo RAN-PLAIN-ROW NGX_OBJS=$NGX_OBJS\n"
         "src/b.c\ttestkit\techo RAN-TESTKIT-ROW NGX_OBJS=$NGX_OBJS\n"
@@ -296,18 +373,126 @@ class FakeRepo(unittest.TestCase):
         self.assertIn("PLAN [none] echo RAN-A", r.stdout)
         self.assertNotIn("precommit-tests: RUN", r.stdout)
 
+    def test_hook_exported_git_index_is_never_inherited(self):
+        # Under `git commit` GIT_INDEX_FILE points at the real index; the
+        # staged-mode test's scratch `git add` must not land there.
+        decoy = self.root / "decoy.index"
+        with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": str(decoy)}):
+            self.test_staged_mode_reads_git_index()
+        self.assertFalse(decoy.exists(), "scratch git add used the inherited index")
+
     def test_staged_mode_reads_git_index(self):
         env = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
-        subprocess.run(["git", "init", "-q", str(self.root)], check=True, env={**os.environ, **env})
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True, env={**clean_git_env(), **env})
         (self.root / "src").mkdir()
         (self.root / "src" / "b.c").write_text("x\n")
         (self.root / "notes.md").write_text("x\n")
         subprocess.run(["git", "-C", str(self.root), "add", "src/b.c", "notes.md"],
-                       check=True, env={**os.environ, **env})
+                       check=True, env={**clean_git_env(), **env})
         r = sh("--map", str(self.root / "map.tsv"), "--staged", root=self.root, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("RAN-B", r.stdout)
         self.assertNotIn("RAN-A", r.stdout)
+
+
+class WarningGate(unittest.TestCase):
+    """@warning-baseline: ci/tools/warning_baseline_gate.py for staged C
+    changes, or one explicit SKIP line (FAIL under require) when it cannot run.
+    The gate itself is a fake that records its argv and exits as told."""
+
+    FAKE_GATE = (
+        "import os, pathlib, sys\n"
+        "pathlib.Path(os.environ['GATE_LOG']).write_text(' '.join(sys.argv[1:]) + '\\n')\n"
+        "print('compiler: fake 1')\n"
+        "print(os.environ.get('GATE_LINE', 'ok: 0 warnings'))\n"
+        "sys.exit(int(os.environ.get('GATE_RC', '0')))\n")
+    MAP = ("src/a.c|src/b.h\tnone\t@warning-baseline\n"
+           "docs/*\tnone\techo RAN-DOC\n")
+
+    def setUp(self):
+        # unittest cleanups span setUp and the test; a with block cannot.  # pylint: disable=R1732
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.root = pathlib.Path(self._td.name)
+        tools = self.root / "ci" / "tools"
+        tools.mkdir(parents=True)
+        (tools / "warning_baseline_gate.py").write_text(self.FAKE_GATE)
+        (tools / "warning-baseline.json").write_text("{}\n")
+        (self.root / "map.tsv").write_text(self.MAP)
+        self.log = self.root / "gate.log"
+
+    def run_sel(self, *files, env=None, db=True, **kw):
+        if db:
+            (self.root / "compile_commands.json").write_text("[]\n")
+        e = {"GATE_LOG": str(self.log)}
+        e.update(env or {})
+        return sh("--map", str(self.root / "map.tsv"), "--files", *files,
+                  root=self.root, env=e, **kw)
+
+    def test_runs_the_gate_on_a_c_change(self):
+        r = self.run_sel("src/a.c")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        root = self.root.resolve()
+        self.assertEqual(
+            self.log.read_text().split(),
+            [str(root), str(root / "compile_commands.json"),
+             str(root / "ci" / "tools" / "warning-baseline.json")])
+        self.assertIn("warning-baseline ok: 0 warnings", r.stdout)
+        self.assertNotIn("SKIP", r.stderr)
+        self.assertEqual(self.run_sel("src/b.h").returncode, 0)  # a header too
+
+    def test_gate_is_absent_for_a_non_c_change(self):
+        r = self.run_sel("docs/x.md")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("RAN-DOC", r.stdout)
+        self.assertFalse(self.log.exists(), "gate ran for a docs change")
+        self.assertNotIn("warning-baseline", r.stdout + r.stderr)
+
+    def test_build_dir_database_wins_over_the_root_one(self):
+        bd = self.root / "bd"
+        bd.mkdir()
+        (bd / "compile_commands.json").write_text("[]\n")
+        r = self.run_sel("src/a.c", env={"PRECOMMIT_BUILD_DIR": str(bd)})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.log.read_text().split()[1],
+                         str(bd.resolve() / "compile_commands.json"))
+
+    def test_no_database_is_an_explicit_skip_not_a_pass(self):
+        r = self.run_sel("src/a.c", db=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("SKIP warning-baseline: no compile_commands.json", r.stderr)
+        self.assertIn("coverage NOT provided", r.stderr)
+        self.assertFalse(self.log.exists())
+
+    def test_compiler_mismatch_exit_2_is_an_explicit_skip(self):
+        line = "warning baseline gate: gcc major 14 differs from baseline"
+        r = self.run_sel("src/a.c", env={"GATE_RC": "2", "GATE_LINE": line})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"SKIP warning-baseline: gate exit 2: {line}", r.stderr)
+
+    def test_require_mode_fails_when_the_gate_cannot_run(self):
+        req = {"PRECOMMIT_TESTS": "require"}
+        r = self.run_sel("src/a.c", db=False, env=req)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("FAIL (PRECOMMIT_TESTS=require): warning-baseline cannot run", r.stderr)
+        r = self.run_sel("src/a.c", env=dict(req, GATE_RC="2"))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("warning-baseline cannot run: gate exit 2", r.stderr)
+
+    def test_a_new_warning_fails_in_every_mode(self):
+        for mode in ("auto", "require"):
+            r = self.run_sel("src/a.c", env={
+                "GATE_RC": "1", "GATE_LINE": "new: gcc src/x.c -Wshadow: m",
+                "PRECOMMIT_TESTS": mode})
+            self.assertEqual(r.returncode, 1, (mode, r.stdout + r.stderr))
+            self.assertIn("new: gcc src/x.c -Wshadow: m", r.stderr)
+            self.assertNotIn("SKIP", r.stderr)
+
+    def test_missing_gate_script_is_a_skip_naming_it(self):
+        (self.root / "ci" / "tools" / "warning_baseline_gate.py").unlink()
+        r = self.run_sel("src/a.c")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("SKIP warning-baseline: gate or baseline missing", r.stderr)
 
 
 class RealMap(unittest.TestCase):
@@ -318,13 +503,30 @@ class RealMap(unittest.TestCase):
 
     def test_one_src_file_selects_only_its_mapped_tests(self):
         plan = self.plan("src/ngx_http_cache_turbo_vary.c")
-        self.assertEqual(len(plan), 2, plan)
+        self.assertEqual(len(plan), 3, plan)
         self.assertIn("ut marker_store_key", plan[0])
         self.assertIn("variant_gen", plan[0])
         self.assertIn("areas/policy.py", plan[1])
+        self.assertIn("warning_baseline_gate.py", plan[2])  # every src/*.c
         for line in plan:
             self.assertNotIn("areas/core.py", line)
             self.assertNotIn("areas/l2.py", line)
+
+    def test_selector_script_selects_every_test_that_exercises_it(self):
+        # c1052: an unmapped consumer (test_fault_gate.py) let a script change
+        # reach CI red. Every test that names the script must be selected.
+        users = sorted(p.relative_to(REPO).as_posix()
+                       for p in (REPO / "ci" / "tests").rglob("*.py")
+                       if "precommit-tests.sh" in p.read_text(encoding="utf-8"))
+        self.assertIn("ci/tests/test_precommit_tests.py", users)
+        self.assertIn("ci/tests/test_fault_gate.py", users)
+        plan = "\n".join(self.plan("ci/tools/precommit-tests.sh"))
+        for user in users:
+            self.assertIn(f"python3 {user}", plan)
+
+    def test_no_c_change_never_selects_the_warning_gate(self):
+        for f in ("README.md", "ci/tools/areas/admin.py", "ci/linter/lint-c.sh"):
+            self.assertNotIn("warning_baseline", "\n".join(self.plan(f)), f)
 
     def test_docs_only_selects_nothing(self):
         r = sh("--dry-run", "--files", "README.md", "docs/anything.md", "CHANGES")
@@ -535,21 +737,42 @@ args = sys.argv[1:]
 port = args[args.index("--port") + 1]
 names = [a for a in args if a.startswith("test_")]
 print("RUN", *args)
+if os.environ.get("FAKE_STDERR_MSG"):
+    # Diagnostics a shard has written before it is interrupted (a traceback).
+    print(os.environ["FAKE_STDERR_MSG"], port, file=sys.stderr, flush=True)
 launch_log = os.environ.get("FAKE_LAUNCH_LOG")
 if launch_log:
     with open(launch_log, "a", encoding="utf-8") as fh:
         fh.write(port + "\\n")
 hang = os.environ.get("FAKE_HANG")
+if os.environ.get("FAKE_FAST_PORT") == port:
+    hang = None  # this shard just runs its tests and exits (a completed shard)
+
+
+def publish(path, text):
+    # Atomic: a reader sees the whole pid or no file at all. The tmp name ends
+    # in ".tmp", so it matches no pid-file glob of the test. FAKE_PUBLISH_STALL
+    # widens the window between creating the tmp file and writing it.
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="ascii") as f:
+        time.sleep(float(os.environ.get("FAKE_PUBLISH_STALL", "0")))
+        f.write(text)
+    os.replace(tmp, path)
+
+
 if os.environ.get("FAKE_FIXTURE"):
     # Stand-in for run_named.py's TemporaryDirectory fixture tree, created in
     # the default temp dir (honours TMPDIR); a signal kill skips its teardown.
     import tempfile
     open(os.path.join(tempfile.mkdtemp(prefix="cache-turbo-named-"), "fx"), "w").close()
 if hang:
+    if os.environ.get("FAKE_STALL_PORT") == port:
+        # A launcher that is already in its own group (setpgrp) but has not
+        # published anything yet: the knob that makes that window deterministic.
+        time.sleep(float(os.environ["FAKE_PRE_LEADER_STALL"]))
     # The leader pid (== its process-group id, the launcher calls setpgrp) is
     # published whether or not a descendant exists.
-    with open(os.path.join(hang, "leader." + port), "w") as f:
-        f.write(str(os.getpid()))
+    publish(os.path.join(hang, "leader." + port), str(os.getpid()))
     if os.environ.get("FAKE_IGNORE_INT"):
         import signal
         signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -558,6 +781,12 @@ if hang:
         import subprocess
         child = subprocess.Popen([sys.executable, "-c",
             "import os, signal, sys, time\\n"
+            "def publish(path, text):\\n"
+            "    tmp = path + '.tmp'\\n"
+            "    with open(tmp, 'w') as f:\\n"
+            "        time.sleep(float(os.environ.get('FAKE_PUBLISH_STALL', '0')))\\n"
+            "        f.write(text)\\n"
+            "    os.replace(tmp, path)\\n"
             "if os.environ['FAKE_SPAWN'] == 'int':\\n"
             "    def on_int(*_):\\n"
             "        open(sys.argv[1] + '.int', 'w').close()\\n"
@@ -566,7 +795,7 @@ if hang:
             "else:\\n"
             "    signal.signal(signal.SIGINT, signal.SIG_IGN)\\n"
             "signal.signal(signal.SIGTERM, signal.SIG_IGN)\\n"
-            "open(sys.argv[1], 'w').write(str(os.getpid()))\\n"
+            "publish(sys.argv[1], str(os.getpid()))\\n"
             "time.sleep(60)", os.path.join(hang, "child." + port)])
     # FAKE_PRE_ARM_SLEEP widens the window before the handler is armed. The
     # started mark must come after it, inside the try: the hook is interrupted
@@ -586,14 +815,16 @@ if orphan:
     import subprocess
     child = subprocess.Popen([sys.executable, "-c",
         "import os, sys, time\\n"
-        "open(sys.argv[1], 'w').write(str(os.getpid()))\\n"
+        "tmp = sys.argv[1] + '.tmp'\\n"
+        "with open(tmp, 'w') as f:\\n"
+        "    f.write(str(os.getpid()))\\n"
+        "os.replace(tmp, sys.argv[1])\\n"
         "time.sleep(60)", os.path.join(orphan, "orphan." + port)])
     deadline = time.time() + 10
     while not os.path.exists(os.path.join(orphan, "orphan." + port)):
         if time.time() > deadline:
             sys.exit(3)
         time.sleep(0.02)
-    time.sleep(0.3)  # let the pid be written in full
 for n in names:
     if n == os.environ.get("FAKE_FAIL"):
         print(f"Traceback: in {n}\\nAssertionError: boom", file=sys.stderr)
@@ -788,7 +1019,8 @@ class AreaShards(unittest.TestCase):
                 self.assertIn(f"PASS {n}", r.stdout)
 
     def interrupt_run(self, ignore_int=False, spawn=False, sig=signal.SIGINT,
-                      fixture_tmp=None, pre_arm=None, then_sig=None, extra_env=None):
+                      fixture_tmp=None, pre_arm=None, then_sig=None, extra_env=None,
+                      fast=0, ready_timeout=20, gate_file=None):
         """Start a hanging sharded run, send sig, return (rc, secs, marks).
 
         ignore_int makes the fake shards ignore SIGINT (a stuck shard); spawn
@@ -797,8 +1029,12 @@ class AreaShards(unittest.TestCase):
         then_sig is sent to the selector alone 1 s after sig (a second signal
         while it is cleaning up); extra_env is added to the hook's environment.
         fixture_tmp (a test-owned dir) becomes the hook's TMPDIR and makes each
-        fake shard create a TemporaryDirectory-style tree in its default temp."""
-        k = selector_default("SHARDS")
+        fake shard create a TemporaryDirectory-style tree in its default temp.
+        fast shards (FAKE_FAST_PORT in extra_env) finish at once and never hang;
+        ready_timeout bounds the wait for the others' started marks; sig waits
+        for gate_file (a path another actor writes) when given. The hook's
+        stderr goes to self.hook_stderr."""
+        k = selector_default("SHARDS") - fast
         marks = self.root / "marks"
         marks.mkdir()
         env = dict(os.environ, **self.env, PRECOMMIT_ROOT=str(self.root),
@@ -815,6 +1051,9 @@ class AreaShards(unittest.TestCase):
         if fixture_tmp is not None:
             env["TMPDIR"] = str(fixture_tmp)
             env["FAKE_FIXTURE"] = "1"
+        self.hook_stderr = self.root / "hook.stderr"
+        err_f = open(self.hook_stderr, "wb")  # pylint: disable=R1732  # noqa: SIM115 (closed by addCleanup)
+        self.addCleanup(err_f.close)
         # Start from a default SIGINT so the test does not depend on how the
         # test runner itself was started (children inherit the disposition).
         old = signal.signal(signal.SIGINT, signal.SIG_DFL)
@@ -822,13 +1061,13 @@ class AreaShards(unittest.TestCase):
             proc = subprocess.Popen(  # pylint: disable=R1732
                 ["bash", str(SELECTOR), "--map", str(self.root / "map.tsv"),
                  "--files", "src/x.c"], env=env, cwd=self.root,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=err_f,
                 start_new_session=True)
         finally:
             signal.signal(signal.SIGINT, old)
         with proc as p:
             try:
-                deadline = time.monotonic() + 20
+                deadline = time.monotonic() + ready_timeout
                 while len(list(marks.glob("started.*"))) < k and time.monotonic() < deadline:
                     time.sleep(0.1)
                 self.assertEqual(len(list(marks.glob("started.*"))), k,
@@ -839,7 +1078,11 @@ class AreaShards(unittest.TestCase):
                         time.sleep(0.05)
                     self.assertEqual(len(list(marks.glob(CHILD_PID))), k,
                                      self.marks_diag(marks, None))
-                    time.sleep(0.3)  # let every pid file be written in full
+                while (gate_file is not None and not self.has_content(gate_file)
+                       and time.monotonic() < deadline):
+                    time.sleep(0.05)
+                if gate_file is not None:
+                    self.assertTrue(self.has_content(gate_file), "gate never opened")
                 t0 = time.monotonic()
                 p.send_signal(sig)
                 if then_sig is not None:
@@ -858,6 +1101,10 @@ class AreaShards(unittest.TestCase):
                 self.addCleanup(self.reap_children, marks, p.pid)
 
     @staticmethod
+    def has_content(path):
+        return path.is_file() and path.stat().st_size > 0
+
+    @staticmethod
     def marks_diag(marks, secs):
         """Failure message naming which shard ports lack each mark."""
         k = selector_default("SHARDS")
@@ -872,9 +1119,25 @@ class AreaShards(unittest.TestCase):
                          self.marks_diag(marks, secs))
 
     @staticmethod
+    def owned_pids(marks):
+        """Pids of every live process that inherited this test's FAKE_HANG
+        marks dir: fake shards and their descendants, found from the process
+        table, so a launcher that has entered its own group but never wrote
+        leader.<port> is still ours. A zombie has no readable environment."""
+        needle = b"FAKE_HANG=" + str(marks).encode()
+        found = []
+        for d in PROC.iterdir():
+            if d.name.isdigit() and int(d.name) != os.getpid():
+                with contextlib.suppress(OSError):
+                    if needle in (d / "environ").read_bytes().split(b"\0"):
+                        found.append(int(d.name))
+        return found
+
+    @staticmethod
     def reap_children(marks, sid):
         """Kill leftover fake descendants after the assertions have run (a
-        group kill in the return path would hide a survivor)."""
+        group kill in the return path would hide a survivor). Ownership comes
+        from the environment, not from the readiness files the fakes write."""
         with contextlib.suppress(ProcessLookupError):
             os.killpg(sid, signal.SIGKILL)
         for f in marks.glob(LEADER_PID):  # shards lead their own groups
@@ -883,6 +1146,15 @@ class AreaShards(unittest.TestCase):
         for f in marks.glob(CHILD_PID):
             with contextlib.suppress(ValueError, ProcessLookupError, OSError):
                 os.kill(int(f.read_text()), signal.SIGKILL)
+        deadline = time.monotonic() + 5  # a launcher mid-fork may still spawn
+        while time.monotonic() < deadline:
+            pids = AreaShards.owned_pids(marks)
+            if not pids:
+                break
+            for pid in pids:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    os.kill(pid, signal.SIGKILL)
+            time.sleep(0.01)
 
     @staticmethod
     def alive(pid):
@@ -975,9 +1247,11 @@ class AreaShards(unittest.TestCase):
         self.assert_no_survivor(marks)
         self.assertEqual(list(scratch.iterdir()), [])
 
-    def kill_shim(self):
+    def kill_shim(self, reaped=False):
         """BASH_ENV shim that logs every signalling `kill` (not -0) to a file;
-        with fail_group set, a group kill (negative pid) fails unsent."""
+        with KILL_FAIL_GROUP set, a group kill (negative pid) fails unsent.
+        reaped=True also makes `wait -n -p VAR` append the pid it reaped to
+        $REAPED_LOG, so a test can wait for a shard to be reaped."""
         shim = self.root / "kill-shim.sh"
         shim.write_text(
             'kill() {\n'
@@ -987,7 +1261,14 @@ class AreaShards(unittest.TestCase):
             '    case "$*" in *" -"[0-9]*) return 1;; esac\n'
             '  fi\n'
             '  builtin kill "$@"\n'
-            '}\n')
+            '}\n'
+            + ('wait() {\n'
+               '  builtin wait "$@"; local r=$?\n'
+               '  if [ "$1" = -n ] && [ -n "${!3:-}" ]; then\n'
+               '    printf "%s\\n" "${!3}" >> "$REAPED_LOG"\n'
+               '  fi\n'
+               '  return "$r"\n'
+               '}\n' if reaped else ''))
         return shim, self.root / "kill.log"
 
     def test_leader_is_signalled_directly_only_when_the_group_signal_fails(self):
@@ -1041,6 +1322,115 @@ class AreaShards(unittest.TestCase):
             with contextlib.suppress(ValueError, ProcessLookupError, OSError):
                 os.kill(int(f.read_text()), signal.SIGKILL)
 
+    def test_reaped_shard_is_never_signalled_by_plain_pid(self):
+        # Shard 0 completes and is reaped while the others still run; an
+        # interrupt then must not fall back to its plain pid (the OS may have
+        # recycled it), only probe/signal its group. The others, not yet
+        # reaped, keep the plain-pid fallback for the pre-setpgrp window.
+        shim, log = self.kill_shim(reaped=True)
+        reaped_log = self.root / "reaped.log"
+        env = {"BASH_ENV": str(shim), "KILL_LOG": str(log),
+               "REAPED_LOG": str(reaped_log), "KILL_FAIL_GROUP": "1",
+               "FAKE_FAST_PORT": str(selector_default("PORT"))}
+        rc, secs, marks = self.interrupt_run(extra_env=env, fast=1,
+                                             gate_file=reaped_log)
+        self.assertEqual(rc, 130, self.marks_diag(marks, secs))
+        reaped = reaped_log.read_text().split()
+        self.assertEqual(len(reaped), 1, reaped)
+        calls = log.read_text().splitlines()
+        direct = [c.split()[1] for c in calls if re.fullmatch(r"-\w+ \d+", c)]
+        running = [f.read_text(encoding="ascii") for f in marks.glob(LEADER_PID)]
+        self.assertEqual(len(running), selector_default("SHARDS") - 1)
+        self.assertNotIn(reaped[0], direct, calls)
+        self.assertEqual(sorted(set(direct)), sorted(running), calls)
+        # its group stays eligible for cleanup
+        self.assertIn(f"-INT -- -{reaped[0]}", calls)
+
+    def test_failed_startup_reaps_a_launcher_that_never_published(self):
+        # One launcher enters its own group (setpgrp) and stalls before it
+        # writes leader.<port>: the readiness wait times out and the test fails
+        # its startup. Nothing it left may survive, though no readiness file
+        # names it (ownership is tracked from the process table, not from marks).
+        base = selector_default("PORT")
+        with self.assertRaises(AssertionError):
+            self.interrupt_run(ready_timeout=3, extra_env={
+                "FAKE_STALL_PORT": str(base), "FAKE_PRE_LEADER_STALL": "30"})
+        marks = self.root / "marks"
+        self.assertFalse((marks / f"leader.{base}").exists())
+        deadline = time.monotonic() + 3
+        while self.owned_pids(marks) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(self.owned_pids(marks), [])
+
+    def test_interrupt_replays_captured_shard_stderr(self):
+        # A shard's stderr is buffered in the hook's scratch tree and replayed
+        # after the run; an interrupted run must not delete the only copy.
+        rc, secs, marks = self.interrupt_run(
+            extra_env={"FAKE_STDERR_MSG": "shard-traceback-marker"})
+        self.assertEqual(rc, 130, self.marks_diag(marks, secs))
+        err = self.hook_stderr.read_text(encoding="utf-8")
+        base = selector_default("PORT")
+        for s in range(selector_default("SHARDS")):
+            self.assertIn(f"shard-traceback-marker {base + 64 * s}", err)
+
+    def test_fake_pid_files_are_published_atomically(self):
+        # With a stall between creating and writing a pid file, a reader that
+        # polls the published names must never see an empty or partial file.
+        marks = self.root / "marks"
+        marks.mkdir()
+        env = dict(os.environ, FAKE_HANG=str(marks), FAKE_SPAWN="1",
+                   FAKE_PUBLISH_STALL="0.5")
+        proc = subprocess.Popen(  # pylint: disable=R1732
+            [sys.executable, str(self.root / "ci" / "tools" / "run_named.py"),
+             "--port", "20224", "test_t01"], env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)
+        self.addCleanup(proc.wait)
+        self.addCleanup(self.reap_children, marks, proc.pid)
+        seen = []
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            files = list(marks.glob(LEADER_PID)) + list(marks.glob(CHILD_PID))
+            seen += [f.read_text(encoding="ascii") for f in files]
+            if any(marks.glob(LEADER_PID)) and any(marks.glob(CHILD_PID)):
+                break
+            time.sleep(0.01)
+        self.assertTrue(any(marks.glob(CHILD_PID)), "descendant never published")
+        self.assertTrue(seen)
+        self.assertEqual([x for x in seen if not x.isdigit()], [])
+
+    def start_sleepers(self, n, register):
+        """n sleepers, each in its own session; register(fn, arg) is called
+        right after each Popen succeeds, before anything else can fail."""
+        procs = []
+        for _ in range(n):
+            q = subprocess.Popen(["sleep", "60"], start_new_session=True)  # pylint: disable=R1732
+            register(self.stop_proc, q)
+            procs.append(q)
+        return procs
+
+    @staticmethod
+    def stop_proc(q):
+        q.kill()
+        q.wait()
+
+    def test_sleeper_cleanup_is_registered_before_the_next_launch(self):
+        real, made, todo = subprocess.Popen, [], []
+
+        def flaky(*a, **kw):
+            if made:
+                raise OSError("second launch fails")
+            made.append(real(*a, **kw))
+            return made[0]
+
+        # Safety net only; it runs after the assertion below has been judged.
+        self.addCleanup(lambda: [self.stop_proc(q) for q in made])
+        with mock.patch.object(subprocess, "Popen", flaky), self.assertRaises(OSError):
+            self.start_sleepers(2, lambda fn, arg: todo.append((fn, arg)))
+        for fn, arg in todo:
+            fn(arg)
+        self.assertIsNotNone(made[0].poll(), "first sleeper still running")
+
     def test_unknown_wall_time_is_a_supported_pass(self):
         # With no pid from `wait -n -p` (bash < 5.1, or a lost race) the shard
         # lines carry "?" for the wall time; the group still passes.
@@ -1068,12 +1458,9 @@ class AreaShards(unittest.TestCase):
         marks = self.root / "marks"
         marks.mkdir()
         k = selector_default("SHARDS")
-        procs = []
-        for i in range(k):
-            procs.append(subprocess.Popen(  # pylint: disable=R1732
-                ["sleep", "60"], start_new_session=True))
-            (marks / f"leader.{20000 + i}").write_text(str(procs[-1].pid))
-        self.addCleanup(lambda: [(q.kill(), q.wait()) for q in procs])
+        procs = self.start_sleepers(k, self.addCleanup)
+        for i, q in enumerate(procs):
+            (marks / f"leader.{20000 + i}").write_text(str(q.pid))
         with mock.patch.object(time, "monotonic", side_effect=iter(range(0, 1000, 2))), \
                 mock.patch.object(time, "sleep"), self.assertRaises(AssertionError):
             self.assert_leaders_gone(marks)
@@ -1156,9 +1543,15 @@ class AreaShards(unittest.TestCase):
         r = self.run_sel()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f"SKIP fault-only {gated}", r.stdout)
-        flat = [n for _, names, argv in self.runs(r) for n in names
-                if "--fault-injection" not in argv]
-        self.assertEqual(sorted(flat), [n for n in self.names if n != gated])
+        kept = [n for n in self.names if n != gated]
+        runs = sorted(self.runs(r))
+        k = min(selector_default("SHARDS"), len(kept))
+        self.assertEqual(len(runs), k)
+        for s, (_, names, argv) in enumerate(runs):
+            # the slice of the FILTERED list: partitioning first and dropping
+            # the gated test afterwards would shift every later test's shard
+            self.assertEqual(names, kept[s::k], argv)
+            self.assertNotIn("--fault-injection", argv)
 
     def test_stale_build_is_skip_or_require_fail(self):
         src = self.root / "src"
@@ -1182,6 +1575,68 @@ class AreaShards(unittest.TestCase):
         self.assertRegex(r.stdout, r"\n  shards \[fx\]: up to 4 parallel "
                          r"run_named\.py \(test i -> shard i mod 4\), "
                          r"ports 20224-20479\n")
+
+
+class RunNamedShardTmp(unittest.TestCase):
+    """run_named.py creates its fixture tree exactly under $PRECOMMIT_SHARD_TMP
+    (the selector's per-shard dir), never wherever tempfile's search lands."""
+
+    RUNNER = REPO / "ci" / "tools" / "run_named.py"
+
+    def setUp(self):
+        # unittest cleanups span setUp and the test; a with block cannot.  # pylint: disable=R1732
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.root = pathlib.Path(self._td.name)
+        # A fake nginx that records where the harness put the server tree (-p)
+        # and fails the config test, so run_named stops right after creating it.
+        self.ngx = self.root / "nginx"
+        self.ngx.write_text('#!/bin/sh\necho "$@" >> "$FAKE_NGX_LOG"\nexit 1\n')
+        self.ngx.chmod(0o755)
+        self.log = self.root / "ngx.log"
+        offs = (REPO / "ci" / "tools" / "nginx_config.py").read_text(encoding="utf-8")
+        origin = int(re.search(r'"origin":\s*(\d+)', offs).group(1))
+        with socket.socket() as sock:  # a free port for the origin fixture
+            sock.bind(("127.0.0.1", 0))
+            self.port = sock.getsockname()[1] - origin
+
+    def run_runner(self, shard_tmp, tmpdir):
+        env = dict(os.environ, TMPDIR=str(tmpdir), FAKE_NGX_LOG=str(self.log))
+        env.pop("PRECOMMIT_SHARD_TMP", None)
+        if shard_tmp is not None:
+            env["PRECOMMIT_SHARD_TMP"] = str(shard_tmp)
+        return subprocess.run(
+            [sys.executable, str(self.RUNNER), "--nginx-binary", str(self.ngx),
+             "--port", str(self.port), "test_sanitizer_time_scale"],
+            capture_output=True, text=True, env=env, check=False, timeout=60)
+
+    def test_tree_is_created_under_the_shard_dir(self):
+        shard, other = self.root / "shard", self.root / "other"
+        shard.mkdir()
+        other.mkdir()
+        r = self.run_runner(shard, other)
+        self.assertNotEqual(r.returncode, 0)  # the fake nginx fails -t
+        self.assertIn("nginx -t failed", r.stderr)
+        prefix = f"-p {shard.resolve()}{os.sep}cache-turbo-named-"
+        self.assertIn(prefix, self.log.read_text(), r.stderr)
+        self.assertEqual(list(other.iterdir()), [])  # nothing in the ambient TMPDIR
+
+    def test_unusable_shard_dir_fails_startup_instead_of_falling_back(self):
+        other = self.root / "other"
+        other.mkdir()
+        r = self.run_runner(self.root / "absent", other)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("FileNotFoundError", r.stderr)
+        self.assertFalse(self.log.exists(), "nginx ran: the tree was put elsewhere")
+        self.assertEqual(list(other.iterdir()), [])
+
+    def test_without_a_shard_dir_the_default_tempdir_is_used(self):
+        other = self.root / "other"
+        other.mkdir()
+        r = self.run_runner(None, other)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(f"-p {other.resolve()}{os.sep}cache-turbo-named-",
+                      self.log.read_text(), r.stderr)
 
 
 class PortBands(unittest.TestCase):

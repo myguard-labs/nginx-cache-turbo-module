@@ -29,7 +29,9 @@ USAGE
 INPUTS / OUTPUTS
     Exit 0 = every named test passed. Non-zero = a test raised (traceback on
     stderr, same as the real suite). Prints one "PASS <name>" line per test.
-    No files written; the fixture tree lives in a TemporaryDirectory.
+    No files written; the fixture tree lives in a TemporaryDirectory, created
+    under $PRECOMMIT_SHARD_TMP when the pre-commit selector sets it (a parallel
+    shard's scratch dir; an unusable one is an error, not a fallback to /tmp).
     --timings is unsupported by this named-test runner and is rejected.
 
 SIDE EFFECTS
@@ -58,6 +60,7 @@ EXTEND
 import argparse
 import inspect
 import io
+import os
 import pathlib
 import sys
 import tempfile
@@ -183,7 +186,12 @@ def main() -> int:
     redis_password = "ctsecret"
 
     rc = 0
-    with tempfile.TemporaryDirectory(prefix="cache-turbo-named-") as tmp:
+    # A parallel precommit shard names its scratch dir: the fixture tree goes
+    # exactly there. An unusable dir fails startup here; unset, tempfile's
+    # default search (TMPDIR, then /tmp) would silently move the tree out of
+    # reach of the hook's cleanup.
+    shard_tmp = os.environ.get("PRECOMMIT_SHARD_TMP") or None
+    with tempfile.TemporaryDirectory(prefix="cache-turbo-named-", dir=shard_tmp) as tmp:
         root = pathlib.Path(tmp)
         origin = T.Origin(origin_port, delay=0.05)
         redis = redis_auth = redis_tls = mc = None

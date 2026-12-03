@@ -71,7 +71,16 @@ Three steps, each tool exactly once:
    `.build/`; without one the step prints a loud `SKIP`. A runtime `@area`
    group runs as up to 4 parallel `run_named.py` shards, each on its own
    64-port band from 20224 (`PRECOMMIT_TEST_SHARDS=1..8`,
-   `PRECOMMIT_TEST_PORT`); every test still runs exactly once.
+   `PRECOMMIT_TEST_PORT`); every test still runs exactly once. A staged
+   `src/*.c` or `src/*.h` change also runs the warning-baseline gate
+   (`ci/tools/warning_baseline_gate.py`) against the build's
+   `compile_commands.json`; without one it prints
+   `SKIP warning-baseline: <reason>` (a failure under `require`), and a new
+   warning always fails. `PRECOMMIT_BUILD_DIR` may be relative (it is made
+   absolute once validated). The default port band is checked only when an
+   `@area` group runs; an explicit `PRECOMMIT_TEST_PORT` or
+   `PRECOMMIT_TEST_SHARDS` that leaves the safe range exits 2 even for a
+   docs-only commit.
 
 Knobs: `PRECOMMIT_TESTS=require` turns a missing build or tool into a failure,
 `PRECOMMIT_TESTS=off` skips step 3. `AST_GREP_ESSENTIALS=<dir>` points step 1 at
