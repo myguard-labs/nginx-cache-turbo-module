@@ -1768,6 +1768,21 @@ class Http2Gate(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.ran(r), sorted(self.names))
 
+    def test_fault_dropped_h2_test_does_not_fail_require_again(self):
+        # A test that is both h2-only and fault-only: the fault gate already
+        # dropped it, so under require only the remaining h2 tests count.
+        self.write_area(self.PLAIN_NAMES + [self.H2[0]])
+        self.set_build("--with-debug")
+        (self.root / "ci/tools/test_runtime.py").write_text(
+            "def run_all(ng, origin):\n"
+            "    if ng.fault_injection:\n"
+            f"        {self.H2[0]}()\n")
+        r = self.run_sel(PRECOMMIT_TESTS="require")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"SKIP fault-only {self.H2[0]}", r.stdout)
+        self.assertNotIn("http2-only", r.stdout)
+        self.assertEqual(self.ran(r), sorted(self.PLAIN_NAMES))
+
     def test_http2_build_selects_every_h2_arm(self):
         self.set_build("--with-http_v2_module")
         r = self.run_sel(PRECOMMIT_TESTS="require")

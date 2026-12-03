@@ -811,7 +811,12 @@ run_one() {
             # FAIL under require (a skipped arm must never look like coverage).
             if [ "$HAS_H2" != 1 ]; then
                 : >"$PCT_TMP/h2gated"
-                for a in ${cmd#@area }; do h2_only_names "$a" >>"$PCT_TMP/h2gated"; done
+                # Only tests still selected count: one the fault gate above
+                # already dropped (loudly) must not also fail require here.
+                for a in ${cmd#@area }; do h2_only_names "$a"; done >"$PCT_TMP/h2all"
+                for n in "${all[@]}"; do
+                    grep -qxF -- "$n" "$PCT_TMP/h2all" && echo "$n" >>"$PCT_TMP/h2gated"
+                done
                 if [ -s "$PCT_TMP/h2gated" ]; then
                     if [ "$MODE" = require ]; then
                         echo "precommit-tests: FAIL (PRECOMMIT_TESTS=require): build lacks --with-http_v2_module; $(wc -l <"$PCT_TMP/h2gated") HTTP/2 test(s) of @area ${cmd#@area } cannot run (first: $(head -1 "$PCT_TMP/h2gated"))" >&2
