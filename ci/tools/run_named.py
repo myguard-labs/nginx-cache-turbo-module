@@ -69,7 +69,7 @@ import time
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-import test_runtime as T  # noqa: E402
+import test_runtime as T
 
 
 def _valueless_flags() -> set:
@@ -226,7 +226,7 @@ def main() -> int:
                 redis_tls_expired = T.RedisServer(
                     rbin, root / "redis-tls-expired",
                     redis_tls_expired_port, tls_certs=expired_certs)
-            except Exception:
+            except Exception:  # noqa: BLE001 - any TLS fixture failure only disables the TLS fixtures
                 redis_tls = redis_tls_untrusted = redis_tls_expired = None
                 tls_certs = None
 

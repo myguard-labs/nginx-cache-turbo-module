@@ -528,7 +528,7 @@ now() {
 # carries the shard's wall time (bash >= 5.1 `wait -n -p`; "?" on older bash).
 # Reads srv/faultflag from run_one.
 run_area() {
-    local k="$SHARDS" s n p r rc=0 first passed t0 fin wall total sn=() shard_lists=() pending=() left=()
+    local k="$SHARDS" s n p r rc=0 first passed t0 fin wall total cnt sn=() shard_lists=() pending=() left=()
     local -A rc_of=() end_of=()
     [ "$k" -le "$#" ] || k="$#"
     if [ "$k" -le 1 ]; then
@@ -550,20 +550,31 @@ run_area() {
         # binds a unix socket (loopback TCP only), so the deeper path has no
         # 107-byte sun_path limit to hit.
         shard_lists[s]="$(shard_names "$s" "$k" "$@")"
+        # k <= $# makes every shard non-empty; an empty list would read as one
+        # empty element through the here-string, so refuse it explicitly.
+        if [ -z "${shard_lists[s]}" ]; then
+            echo "precommit-tests: shard $((s + 1))/$k has no tests; no shard was started" >&2
+            return 1
+        fi
         mapfile -t sn <<<"${shard_lists[s]}"
+        cnt=${#sn[@]}
         if ! printf '%s\n' "${sn[@]}" >"$PCT_TMP/shard.$s.names" 2>/dev/null \
-            || [ "$(wc -l <"$PCT_TMP/shard.$s.names" 2>/dev/null || echo -1)" -ne "${#sn[@]}" ] \
+            || [ "$(wc -l <"$PCT_TMP/shard.$s.names" 2>/dev/null || echo -1)" -ne "$cnt" ] \
             || ! mkdir -p "$PCT_TMP/shard.$s.tmp" 2>/dev/null \
             || [ ! -d "$PCT_TMP/shard.$s.tmp" ]; then
             echo "precommit-tests: cannot prepare shard $((s + 1))/$k under $PCT_TMP; no shard was started" >&2
             return 1
         fi
-        total=$((total + ${#sn[@]}))
+        total=$((total + cnt))
     done
     if [ "$total" -ne "$#" ]; then
         echo "precommit-tests: shard preparation covers $total of $# selected tests; no shard was started" >&2
         return 1
     fi
+    # An earlier group's captured shard output is stale: remove it before any
+    # launch so an interrupt replays only this group's stderr (a shard not yet
+    # launched must not show a previous group's log).
+    rm -f "${PCT_TMP:?}"/shard.*.out "${PCT_TMP:?}"/shard.*.err 2>/dev/null
     t0="$(now)"
     for ((s = 0; s < k; s++)); do
         mapfile -t sn <<<"${shard_lists[s]}"
@@ -655,7 +666,16 @@ warning_baseline() {
         grc=$?
         case "$grc" in
             0) printf 'precommit-tests: warning-baseline %s\n' "$(printf '%s\n' "$out" | tail -1)"; return 0 ;;
-            1) printf '%s\n' "$out" >&2; return 1 ;;
+            1)
+                # Exit 1 is a verdict only when the gate printed one. A crash
+                # (uncaught exception) also exits 1 with a traceback and no
+                # verdict: that is "cannot run", never a new warning.
+                if grep -q '^Traceback (most recent call last)' <<<"$out"; then
+                    why="gate crashed (exit 1): $(printf '%s\n' "$out" | tail -1)"
+                else
+                    printf '%s\n' "$out" >&2
+                    return 1
+                fi ;;
             *) why="gate exit $grc: $(printf '%s\n' "$out" | tail -1)" ;;
         esac
     fi

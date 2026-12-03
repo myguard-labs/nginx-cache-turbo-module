@@ -16,6 +16,12 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 CHECKER = ROOT / "ci/tools/sizeof_pointer.py"
+# Repository-location variables a git hook exports: a scratch-repo test must
+# never inherit them (under `git commit` they would redirect git into the real
+# repository and index).
+GIT_LOCATION_VARS = ("GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE", "GIT_PREFIX",
+                     "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                     "GIT_COMMON_DIR", "GIT_NAMESPACE")
 PRELUDE = """#include <string.h>
 #define ngx_memcpy memcpy
 typedef unsigned long ngx_atomic_uint_t;
@@ -35,7 +41,7 @@ class SizeofPointerTests(unittest.TestCase):
         self.env = os.environ.copy()
         self.env.pop("OPENROUTER_API_KEY", None)
         self.env["NGX_SRC_TREE"] = "-"
-        for key in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_COMMON_DIR"):
+        for key in GIT_LOCATION_VARS:
             self.env.pop(key, None)
 
     def run_check(self, text, expected=0, files=None, checker=CHECKER):

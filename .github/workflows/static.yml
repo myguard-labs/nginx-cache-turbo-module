@@ -1,4 +1,4 @@
-# sync-sha: 154fa65d6cc20f541f87c8745a9c620a894101665f8b93b24720c4889a7c4c0a
+# sync-sha: 4abf5f602a558f48344dc40c8073d81220301b4fcd1794ba86eec2abeead3c89
 name: Static
 
 # Lane L-static (CI-L5): lint, validation, security scanners, fuzz regression
@@ -24,7 +24,7 @@ name: Static
 # lint-*.sh glob minus "c" -- keep it on ONE line.
 #
 # Action pins (keep in sync with build-test.yml header):
-# actions/checkout@v5        -> 93cb6efe18208431cddfb8368fd83d5badbf9bfd
+# actions/checkout@v5.0.1      -> 93cb6efe18208431cddfb8368fd83d5badbf9bfd
 # actions/upload-artifact@v7.0.2 -> cf430e030ddbb5b0abf93d22962f4752f3646cd9
 
 env:
@@ -100,7 +100,7 @@ jobs:
       FUZZ_SECONDS: 60
     steps:
       - name: Checkout
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
           fetch-depth: 0  # gitleaks scans git history
@@ -162,7 +162,7 @@ jobs:
         # an unchanged tree. Bump the ref deliberately, with a green full-pack
         # scan. Inside the workspace (checkout requires it); git ls-files never
         # lists it, so no other checker lints the pack itself.
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           repository: myguard-labs/ast-grep-essentials
           ref: c0d39c8a6823f187fcc04f9adc1e774b1434c1b1
@@ -701,7 +701,7 @@ jobs:
       # A pinned checkout keeps the coupling local to this job.
       - name: Check out nginx-module-testkit
         if: ${{ inputs.testkit && inputs.code }}
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           repository: myguard-labs/nginx-module-testkit
           # Pinned, not a floating branch: an unpinned harness means a red leg
