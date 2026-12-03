@@ -161,7 +161,7 @@ if [ "$BUILD_EXPLICIT" = 1 ]; then
         || { echo "precommit-tests: PRECOMMIT_BUILD_DIR is not a directory: $PRECOMMIT_BUILD_DIR" >&2; exit 2; }
     # Commands run after `cd "$ROOT"`: a relative override must not be resolved
     # against that directory.
-    BUILD_DIR="$(cd "$PRECOMMIT_BUILD_DIR" && pwd -P)" \
+    BUILD_DIR="$(CDPATH="" cd -- "$PRECOMMIT_BUILD_DIR" && pwd -P)" \
         || { echo "precommit-tests: cannot resolve PRECOMMIT_BUILD_DIR: $PRECOMMIT_BUILD_DIR" >&2; exit 2; }
 fi
 

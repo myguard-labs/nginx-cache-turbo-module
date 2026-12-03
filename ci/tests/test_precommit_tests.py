@@ -208,6 +208,24 @@ class FakeRepo(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f"OBJS={os.path.realpath(objs)}\n", r.stdout)
 
+    def test_relative_build_dir_ignores_cdpath(self):
+        # An exported CDPATH must not redirect (or echo the target of) the
+        # cwd-relative override: bash `cd rel` would pick $CDPATH/rel first.
+        work = self.root / "work"
+        objs = work / "rel" / "nginx-9.9.9" / "objs"
+        objs.mkdir(parents=True)
+        (objs / "nginx").write_text("#!/bin/sh\n")
+        (objs / "nginx").chmod(0o755)
+        decoy = self.root / "cdpath"
+        (decoy / "rel").mkdir(parents=True)
+        (self.root / "abs.tsv").write_text(
+            'src/needs_build.c\tbuild\techo OBJS=$NGX_OBJS\n')
+        r = sh("--map", str(self.root / "abs.tsv"), "--files", "src/needs_build.c",
+               root=self.root, cwd=work,
+               env={"PRECOMMIT_BUILD_DIR": "rel", "CDPATH": str(decoy)})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"OBJS={os.path.realpath(objs)}\n", r.stdout)
+
     def test_relative_build_dir_still_fails_closed_when_missing(self):
         work = self.root / "work"
         work.mkdir()
