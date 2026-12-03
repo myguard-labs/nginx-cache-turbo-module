@@ -83,6 +83,7 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     size_t  cap = alen ? alen : 1;
     u_char *buf = (u_char *) malloc(cap);
     if (buf == NULL) {
+        g_fuzz_clcf = NULL;
         return 0;
     }
     if (alen) {
@@ -121,5 +122,6 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     ngx_fuzz_pool_reset(&pool);
     free(buf);
+    g_fuzz_clcf = NULL;
     return 0;
 }
