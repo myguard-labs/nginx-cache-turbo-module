@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ci/linter/lint-c.sh -- C static analysis for src/*.[ch].
 #
-# Mirrors .github/workflows/security-scanners.yml exactly:
+# Mirrors .github/workflows/static.yml exactly:
 #   flawfinder  gate at >=4   (below 4 is risky-API grep noise; gating on it
 #                              trains everyone to --no-verify)
 #   semgrep     gate at >=WARNING with immutable pinned C rule URLs

@@ -1,4 +1,4 @@
-# sync-sha: 7a9bac2935593b9b0a41d00d91a69ff83d47b612a5de77e03ee34a4053f13987
+# sync-sha: 2af2ffec93a50a4e2beda27e42c1cd427d21bd8c10b39672f43a32593b108d86
 name: Testkit Valgrind
 
 # Weekly memcheck soak of the testkit prober scenarios -- S21.
@@ -133,7 +133,7 @@ jobs:
       NGINX_VERSION: "1.31.3"
     steps:
       - name: Checkout
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
 
@@ -143,7 +143,7 @@ jobs:
       # from upstream silently. Pinned, not floating, so a red run here is
       # blamed on a commit in THIS repo, never on an unannounced testkit move.
       - name: Check out nginx-module-testkit
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           repository: myguard-labs/nginx-module-testkit
           ref: 27f724082e16f6d9bd8a2a0ee944ef9dd551ab7e

@@ -1,4 +1,4 @@
-# sync-sha: 6199f62c33ed72619f710874a57696452f261a6aafa97a02070396f0008fc75d
+# sync-sha: 1be0c528674f85bb1d0f206bb9b6a1695927e7db177674b7395ed2ebfc1eb6ab
 name: Valgrind
 
 # Valgrind memcheck lite soak (60s @ 4 conc) — ON-DEMAND ONLY.
@@ -40,7 +40,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout module
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
 

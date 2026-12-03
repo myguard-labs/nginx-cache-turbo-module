@@ -291,7 +291,7 @@ case_ 0 "Semgrep engine/rule/consumer mutations are all red" \
 
 # run-all.sh dispatches by glob, so a checker that is not executable, or is
 # named outside the lint-*.sh pattern, is silently not run.
-# Every glob-discovered checker is named in lint.yml's LINT_ONLY.
+# Every glob-discovered checker is named in static.yml's LINT_ONLY.
 #
 # run-all.sh picks checkers up by glob, but CI narrows the run to an explicit
 # allowlist, and nothing connected the two: a checker added to ci/linter/ ran
