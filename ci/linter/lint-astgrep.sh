@@ -95,6 +95,22 @@ PROMOTED=(
     c-shell-exec
 )
 
+# SCOPE IS src/ ONLY, ON PURPOSE. ci/tests/unit is excluded, measured at
+# origin/main e1470d9 with NGX_SRC_TREE set to an nginx-1.31.3 tree:
+#   * c-memcpy-sizeof-pointer (the old referral, test_access_marker_resolve.c:116
+#     `memcpy(key_before_failure, ..., sizeof(key_before_failure))`) is a false
+#     positive: key_before_failure is `u_char[32]`, so sizeof is 32, not a
+#     pointer width. The same shape at test_admin_purge_key.c:31,40 and
+#     test_marker_rollback.c:101 is an array too.
+#   * ci/tests/unit/test_*.c include generated_*.inc files that only exist
+#     after the extract_*.sh step, so ci/tools/sizeof_pointer.py cannot resolve
+#     the operand types there and exits 2 (uncertainty), which fails the gate.
+#   * promoted rules also fire on test scaffolding: c-unbounded-string-copy
+#     (ngx_shim_variant.h:81 sprintf), c-sizeof-wrong-operand
+#     (test_stats_negotiate.c:129 memcpy of a string literal macro) and
+#     c-format-string (test_shm_state.c:411 vfprintf of a forwarded format).
+# Widening would turn the gate red on non-bugs. Do not widen without first
+# making the units self-contained for libclang and disposing those three.
 lint_files_into FILES '^src/.*\.[ch]$' "$@"
 [ "${#FILES[@]}" -gt 0 ] || { echo "lint-astgrep: no C files to check"; exit 0; }
 
