@@ -1717,7 +1717,7 @@ class Http2Gate(unittest.TestCase):
             "    for kind in (\"http1_rst\", \"h2_rst_stream\"):\n        pass\n",
         "test_l2_abort_clean_one": "    rig.node.require_http2()\n",
         "test_hostile_http2_matrix": "    pass\n",
-        "test_l2_abort_scan_walk_x": "    # http only\n    pass\n",
+        "test_l2_abort_scan_walk_x": "    # http only; the h2 twin calls require_http2\n    pass\n",
     }
     H2 = ["test_l2_abort_redis_get_h2_close_before", "test_l2_abort_cold_wait_before_first_wake",
           "test_l2_abort_clean_one", "test_hostile_http2_matrix"]
@@ -1755,6 +1755,18 @@ class Http2Gate(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("PRECOMMIT_TESTS=require): build lacks --with-http_v2_module; 4 HTTP/2", r.stderr)
         self.assertEqual(self.ran(r), [])
+
+    def test_flag_inside_another_argument_is_not_an_http2_build(self):
+        self.set_build("--prefix=/tmp/--with-http_v2_module --with-debug")
+        r = self.run_sel(PRECOMMIT_TESTS="require")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.ran(r), [])
+
+    def test_http2_build_among_other_arguments_selects_every_arm(self):
+        self.set_build("configure arguments: --with-debug --with-http_v2_module --with-http_ssl_module")
+        r = self.run_sel(PRECOMMIT_TESTS="require")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.ran(r), sorted(self.names))
 
     def test_http2_build_selects_every_h2_arm(self):
         self.set_build("--with-http_v2_module")

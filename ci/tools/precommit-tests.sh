@@ -406,7 +406,8 @@ use_build() {
     # HTTP/2 is a build property too: the abort arms need --with-http_v2_module
     # (ci-build.sh's default `nginx` mode clears it; see h2_only_names).
     HAS_H2=0
-    if [ -n "$NGX_CONF_ARGS" ] && grep -q -- '--with-http_v2_module' <<<"$NGX_CONF_ARGS"; then
+    # A whole configure argument, never a substring (e.g. --prefix=/x/--with-http_v2_module).
+    if [ -n "$NGX_CONF_ARGS" ] && grep -qE -- '(^|[[:space:]])--with-http_v2_module([[:space:]]|$)' <<<"$NGX_CONF_ARGS"; then
         HAS_H2=1
     fi
     MODULE_ARG=()
@@ -478,14 +479,14 @@ fault_only_names() {
 # mechanical rule is the test's own source: a `def test_*` block (up to the next
 # top-level line) that names an h2 abort kind (h2_rst_stream, h2_close,
 # HTTP2_KINDS), require_http2, http2_style, H2Client, `_h2_`, `_http2(` or
-# `hostile_http2_`. A test that loops over HTTP/1 and HTTP/2 kinds is dropped
+# `hostile_http2_` (comment-only lines are ignored). A test that loops over HTTP/1 and HTTP/2 kinds is dropped
 # whole: it would fail whole on such a build.
 h2_only_names() {
     awk '
         function flush() { if (name != "" && hit) print name }
         /^[A-Za-z_@#]/ && !/^def test_/ { flush(); name = ""; hit = 0 }
         /^def test_/ { flush(); name = $0; sub(/^def /, "", name); sub(/\(.*/, "", name); hit = 0 }
-        name != "" && /h2_rst_stream|h2_close|HTTP2_KINDS|require_http2|http2_style|H2Client|_h2_|_http2\(|hostile_http2_/ { hit = 1 }
+        name != "" && !/^[[:space:]]*#/ && /h2_rst_stream|h2_close|HTTP2_KINDS|require_http2|http2_style|H2Client|_h2_|_http2\(|hostile_http2_/ { hit = 1 }
         END { flush() }' "$ROOT/ci/tools/areas/$1.py"
 }
 
