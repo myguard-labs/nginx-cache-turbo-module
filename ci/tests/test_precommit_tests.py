@@ -535,6 +535,11 @@ port = args[args.index("--port") + 1]
 names = [a for a in args if a.startswith("test_")]
 print("RUN", *args)
 hang = os.environ.get("FAKE_HANG")
+if os.environ.get("FAKE_FIXTURE"):
+    # Stand-in for run_named.py's TemporaryDirectory fixture tree, created in
+    # the default temp dir (honours TMPDIR); a signal kill skips its teardown.
+    import tempfile
+    open(os.path.join(tempfile.mkdtemp(prefix="cache-turbo-named-"), "fx"), "w").close()
 if hang:
     if os.environ.get("FAKE_IGNORE_INT"):
         import signal
@@ -712,12 +717,15 @@ class AreaShards(unittest.TestCase):
             if i % k != s:
                 self.assertIn(f"PASS {n}", r.stdout)
 
-    def interrupt_run(self, ignore_int=False, spawn=False, sig=signal.SIGINT):
+    def interrupt_run(self, ignore_int=False, spawn=False, sig=signal.SIGINT,
+                      fixture_tmp=None):
         """Start a hanging sharded run, send sig, return (rc, secs, marks).
 
         ignore_int makes the fake shards ignore SIGINT (a stuck shard); spawn
         gives each a descendant that ignores SIGINT and SIGTERM (spawn="int":
-        one that handles SIGINT and records it in child.<port>.int)."""
+        one that handles SIGINT and records it in child.<port>.int).
+        fixture_tmp (a test-owned dir) becomes the hook's TMPDIR and makes each
+        fake shard create a TemporaryDirectory-style tree in its default temp."""
         k = selector_default("SHARDS")
         marks = self.root / "marks"
         marks.mkdir()
@@ -729,6 +737,9 @@ class AreaShards(unittest.TestCase):
             env["FAKE_IGNORE_INT"] = "1"
         if spawn:
             env["FAKE_SPAWN"] = "int" if spawn == "int" else "1"
+        if fixture_tmp is not None:
+            env["TMPDIR"] = str(fixture_tmp)
+            env["FAKE_FIXTURE"] = "1"
         # Start from a default SIGINT so the test does not depend on how the
         # test runner itself was started (children inherit the disposition).
         old = signal.signal(signal.SIGINT, signal.SIG_DFL)
@@ -807,6 +818,20 @@ class AreaShards(unittest.TestCase):
         self.assertEqual(rc, 143)
         self.assertLess(secs, 20)
         self.assert_no_survivor(marks)
+
+    def test_forced_stop_leaves_no_shard_fixture_tree(self):
+        # run_named.py's TemporaryDirectory teardown is skipped when the shard
+        # is SIGTERM/SIGKILLed; its fixture tree must still sit under the hook's
+        # scratch dir so the EXIT trap removes it. TMPDIR is test-owned, so the
+        # assertion is deterministic and covers every depth.
+        scratch = self.root / "scratch"
+        scratch.mkdir()
+        rc, _, marks = self.interrupt_run(ignore_int=True, spawn=True,
+                                          fixture_tmp=scratch)
+        self.assertEqual(rc, 130)
+        self.assert_no_survivor(marks)
+        self.assertEqual(sorted(str(x) for x in scratch.rglob("cache-turbo-named-*")), [])
+        self.assertEqual(list(scratch.iterdir()), [])  # the hook's own tree is gone too
 
     def test_interrupt_signals_the_whole_shard_group_gracefully(self):
         # The leader and its descendant both handle SIGINT: the group signal

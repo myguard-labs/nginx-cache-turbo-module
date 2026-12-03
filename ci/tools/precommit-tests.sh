@@ -444,7 +444,9 @@ now() {
 
 # Run the named tests of one @area group: one run_named.py, or up to $SHARDS
 # in parallel, each on its own port band with its own fixtures (run_named.py
-# makes its own TemporaryDirectory). Shard output is buffered and replayed in
+# makes its own TemporaryDirectory, under a per-shard TMPDIR inside $PCT_TMP;
+# SHARDS=1 runs in the foreground and is never force-stopped by cleanup).
+# Shard output is buffered and replayed in
 # shard order so the log stays readable and deterministic; each summary line
 # carries the shard's wall time (bash >= 5.1 `wait -n -p`; "?" on older bash).
 # Reads srv/faultflag from run_one.
@@ -462,7 +464,13 @@ run_area() {
     for ((s = 0; s < k; s++)); do
         shard_names "$s" "$k" "$@" >"$PCT_TMP/shard.$s.names"
         mapfile -t sn <"$PCT_TMP/shard.$s.names"
-        PYTHONUNBUFFERED=1 "${UNIGNORE[@]}" python3 ci/tools/run_named.py --nginx-binary "$NGX_OBJS/nginx" \
+        # The shard's TemporaryDirectory fixture tree lives under $PCT_TMP so a
+        # forcibly stopped shard (SIGTERM/SIGKILL skips its teardown) cannot
+        # leak it: the EXIT trap's rm -rf of $PCT_TMP reaches it. No fixture
+        # binds a unix socket (loopback TCP only), so the deeper path has no
+        # 107-byte sun_path limit to hit.
+        mkdir -p "$PCT_TMP/shard.$s.tmp"
+        TMPDIR="$PCT_TMP/shard.$s.tmp" PYTHONUNBUFFERED=1 "${UNIGNORE[@]}" python3 ci/tools/run_named.py --nginx-binary "$NGX_OBJS/nginx" \
             ${MODULE_ARG[@]+"${MODULE_ARG[@]}"} --port "$((PORT + PORT_BAND * s))" \
             ${srv[@]+"${srv[@]}"} ${faultflag[@]+"${faultflag[@]}"} "${sn[@]}" \
             >"$PCT_TMP/shard.$s.out" 2>"$PCT_TMP/shard.$s.err" &
