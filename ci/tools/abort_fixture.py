@@ -1274,11 +1274,28 @@ def _h2_frame(ftype: int, flags: int, stream: int, payload: bytes = b"") -> byte
             + struct.pack(">I", stream) + payload)
 
 
+def _hpack_int(value: int, prefix: int, first: int = 0) -> bytes:
+    """RFC 7541 5.1 integer with an N-bit prefix; `first` carries the bits
+    above the prefix. Local rather than imported from areas/hostile_http2.py:
+    that module imports this one, so reuse would be circular."""
+    top = (1 << prefix) - 1
+    if value < top:
+        return bytes([first | value])
+    out = bytearray([first | top])
+    value -= top
+    while value >= 128:
+        out.append((value & 0x7f) | 0x80)
+        value >>= 7
+    out.append(value)
+    return bytes(out)
+
+
 def _hpack_literal(name_index: int, value: bytes) -> bytes:
-    """Literal header field without indexing, name from the static table,
-    value not Huffman coded. Both integers must fit HPACK's short forms."""
-    assert name_index < 15 and len(value) < 127, (name_index, value)
-    return bytes([name_index, len(value)]) + value
+    """Literal header field without indexing (0000 pattern, 4-bit name index),
+    name from the static table, value not Huffman coded (H=0, 7-bit length).
+    Both integers use the RFC 7541 5.1 multi-byte form when they overflow the
+    prefix, so a long :path (the hook's shard tmp path) encodes correctly."""
+    return _hpack_int(name_index, 4) + _hpack_int(len(value), 7) + value
 
 
 class H2Client:
