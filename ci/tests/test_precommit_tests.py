@@ -575,6 +575,21 @@ if hang:
     except KeyboardInterrupt:
         open(os.path.join(hang, "intr." + port), "w").close()
         sys.exit(130)
+orphan = os.environ.get("FAKE_ORPHAN")
+if orphan:
+    # A group member that outlives its leader (a fixture server of a shard that
+    # died by SIGKILL/OOM): the leader publishes its pid and exits.
+    import subprocess
+    child = subprocess.Popen([sys.executable, "-c",
+        "import os, sys, time\\n"
+        "open(sys.argv[1], 'w').write(str(os.getpid()))\\n"
+        "time.sleep(60)", os.path.join(orphan, "orphan." + port)])
+    deadline = time.time() + 10
+    while not os.path.exists(os.path.join(orphan, "orphan." + port)):
+        if time.time() > deadline:
+            sys.exit(3)
+        time.sleep(0.02)
+    time.sleep(0.3)  # let the pid be written in full
 for n in names:
     if n == os.environ.get("FAKE_FAIL"):
         print(f"Traceback: in {n}\\nAssertionError: boom", file=sys.stderr)
@@ -698,7 +713,8 @@ class AreaShards(unittest.TestCase):
         self.assertNotIn("shard 1/1", r.stdout)
 
     def test_bad_shard_count_is_usage_error(self):
-        for bad in ("0", "9", "x", "-1", "08x"):
+        # The last is 2**64 + 1: it must not wrap to 1 in 64-bit arithmetic.
+        for bad in ("0", "9", "x", "-1", "08x", "18446744073709551617"):
             r = self.run_sel(PRECOMMIT_TEST_SHARDS=bad)
             self.assertEqual(r.returncode, 2, (bad, r.stderr))
             self.assertIn("PRECOMMIT_TEST_SHARDS must be 1..8", r.stderr)
@@ -712,7 +728,8 @@ class AreaShards(unittest.TestCase):
         # 4 bands of 64 end exactly at floor - 1: allowed; one more port is not.
         ok = self.run_sel(PRECOMMIT_TEST_PORT=str(floor - 256))
         self.assertEqual(ok.returncode, 0, ok.stderr)
-        for bad in (str(floor - 255), "1023", "abc"):
+        # 2**63 - 1: PORT_HI would wrap negative in 64-bit arithmetic.
+        for bad in (str(floor - 255), "1023", "abc", "9223372036854775807"):
             r = self.run_sel(PRECOMMIT_TEST_PORT=bad)
             self.assertEqual(r.returncode, 2, (bad, r.stderr))
             self.assertNotIn("RUN ", r.stdout)
@@ -956,6 +973,35 @@ class AreaShards(unittest.TestCase):
         self.assert_intr_marks(marks, secs)
         direct = [c for c in log.read_text().splitlines() if re.fullmatch(r"-INT \d+", c)]
         self.assertEqual(len(direct), selector_default("SHARDS"), direct)
+
+    def test_group_member_outliving_its_shard_leader_is_stopped(self):
+        # Every leader exits (as after SIGKILL/OOM) while a descendant in its
+        # group keeps running: run_area must stop it before the pids are
+        # cleared, by group only (a reaped leader's pid may be recycled).
+        shim, log = self.kill_shim()
+        marks = self.root / "marks"
+        marks.mkdir()
+        env = dict(self.env, FAKE_ORPHAN=str(marks), BASH_ENV=str(shim),
+                   KILL_LOG=str(log))
+        self.addCleanup(self.reap_orphans, marks)
+        r = self.run_sel(**env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        pids = [int(f.read_text(encoding="ascii")) for f in marks.glob("orphan.[0-9]*[0-9]")]
+        self.assertEqual(len(pids), selector_default("SHARDS"))
+        deadline = time.monotonic() + 3
+        while any(self.alive(x) for x in pids) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual([x for x in pids if self.alive(x)], [])
+        calls = log.read_text().splitlines()
+        self.assertTrue(any(re.fullmatch(r"-INT -- -\d+", c) for c in calls), calls)
+        # never the plain pid once the leaders are reaped
+        self.assertEqual([c for c in calls if re.fullmatch(r"-\w+ \d+", c)], [])
+
+    @staticmethod
+    def reap_orphans(marks):
+        for f in marks.glob("orphan.[0-9]*[0-9]"):
+            with contextlib.suppress(ValueError, ProcessLookupError, OSError):
+                os.kill(int(f.read_text()), signal.SIGKILL)
 
     def test_unknown_wall_time_is_a_supported_pass(self):
         # With no pid from `wait -n -p` (bash < 5.1, or a lost race) the shard

@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO = pathlib.Path(__file__).resolve().parent.parent.parent
 TOOLS = REPO / "ci" / "tools"
@@ -89,6 +90,7 @@ def run_sel(root, *args, shards=None):
                PRECOMMIT_BUILD_DIR=str(root / ".build"))
     env.pop("PRECOMMIT_TESTS", None)
     env.pop("PRECOMMIT_TEST_SHARDS", None)
+    env.pop("PRECOMMIT_TEST_PORT", None)
     if shards is not None:
         env["PRECOMMIT_TEST_SHARDS"] = shards
     return subprocess.run(["bash", str(SELECTOR), *args], capture_output=True,
@@ -138,6 +140,15 @@ class Selector(unittest.TestCase):
         for argv in argvs:
             self.assertNotIn("test_fault", argv)
             self.assertNotIn("--fault-injection", argv)
+
+    def test_inherited_port_override_does_not_steer_the_selector(self):
+        # A host PRECOMMIT_TEST_PORT that fails the four-band check must not
+        # reach the selector: run_sel scrubs it like the shard count.
+        with tempfile.TemporaryDirectory() as td:
+            root = make_root(td, True)
+            with mock.patch.dict(os.environ, {"PRECOMMIT_TEST_PORT": "1023"}):
+                r = run_sel(root, "--files", "ci/tools/areas/x.py")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_fault_build_runs_them_with_flag(self):
         with tempfile.TemporaryDirectory() as td:

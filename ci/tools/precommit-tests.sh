@@ -94,6 +94,9 @@ SHARDS="${PRECOMMIT_TEST_SHARDS:-4}"
 SHARD_MAX=8
 PORT_BAND=64
 SHARD_PIDS=()
+# 1 once every shard leader has been reaped: its plain pid may then belong to an
+# unrelated process, so shards_signal/shards_wait use the process group only.
+SHARD_GROUP_ONLY=0
 # A non-interactive shell starts `&` jobs with SIGINT ignored, and python then
 # never installs its KeyboardInterrupt handler: the cleanup's `kill -INT` would
 # be a no-op and the shard (and its fixtures) would not stop. This launcher puts
@@ -143,6 +146,12 @@ fi
 case "$SHARDS" in
     ''|*[!0-9]*) echo "precommit-tests: PRECOMMIT_TEST_SHARDS must be 1..$SHARD_MAX, got '$SHARDS'" >&2; exit 2 ;;
 esac
+# Bash arithmetic wraps at 64 bits: reject over-wide decimal text first.
+SHARDS="${SHARDS#"${SHARDS%%[!0]*}"}"
+SHARDS="${SHARDS:-0}"
+if [ "${#SHARDS}" -gt 3 ]; then
+    echo "precommit-tests: PRECOMMIT_TEST_SHARDS must be 1..$SHARD_MAX, got '$SHARDS'" >&2; exit 2
+fi
 SHARDS=$((10#$SHARDS))
 if [ "$SHARDS" -lt 1 ] || [ "$SHARDS" -gt "$SHARD_MAX" ]; then
     echo "precommit-tests: PRECOMMIT_TEST_SHARDS must be 1..$SHARD_MAX, got $SHARDS" >&2; exit 2
@@ -150,6 +159,11 @@ fi
 case "$PORT" in
     ''|*[!0-9]*) echo "precommit-tests: PRECOMMIT_TEST_PORT must be numeric, got '$PORT'" >&2; exit 2 ;;
 esac
+PORT="${PORT#"${PORT%%[!0]*}"}"
+PORT="${PORT:-0}"
+if [ "${#PORT}" -gt 5 ]; then
+    echo "precommit-tests: port bands $PORT.. leave the safe listener range 1024..65535" >&2; exit 2
+fi
 PORT=$((10#$PORT))
 # The whole band set must stay below the kernel ephemeral range (as in
 # ci/tools/max-port.sh) so an outgoing connection can never own a fixture port.
@@ -193,7 +207,8 @@ shards_signal() {
     for p in "${SHARD_PIDS[@]}"; do
         # A group signal that succeeded already reached the leader; a second,
         # direct one could interrupt the leader's own teardown.
-        kill -"$1" -- "-$p" 2>/dev/null || kill -"$1" "$p" 2>/dev/null
+        kill -"$1" -- "-$p" 2>/dev/null && continue
+        [ "$SHARD_GROUP_ONLY" = 1 ] || kill -"$1" "$p" 2>/dev/null
     done
     return 0
 }
@@ -206,7 +221,8 @@ shards_wait() {
         for p in "${SHARD_PIDS[@]}"; do
             # The leader pid counts too: before the launcher's setpgrp the
             # group does not exist yet but the shard is already running.
-            if kill -0 -- "-$p" 2>/dev/null || kill -0 "$p" 2>/dev/null; then alive=1; break; fi
+            if kill -0 -- "-$p" 2>/dev/null; then alive=1; break; fi
+            if [ "$SHARD_GROUP_ONLY" != 1 ] && kill -0 "$p" 2>/dev/null; then alive=1; break; fi
         done
         [ "$alive" = 0 ] && return 0
         sleep 0.1
@@ -525,6 +541,19 @@ run_area() {
             echo "precommit-tests: FAIL shard $((s + 1))/$k (rc $r, $wall, ports $p-$((p + PORT_BAND - 1))): all $n tests passed, then teardown/log check failed" >&2
         fi
     done
+    # Every leader is reaped, but a leader that died by SIGKILL/SIGTERM/OOM can
+    # leave group members (a fixture server) running with nothing for the EXIT
+    # trap to signal once the pids are cleared. Escalate any group that still has
+    # a live member; empty groups are left alone. Group-only: a reaped leader's
+    # plain pid may have been recycled by an unrelated process.
+    SHARD_GROUP_ONLY=1
+    shards_wait 1 || {
+        shards_signal INT
+        shards_wait 50 || shards_signal TERM
+        shards_wait 20 || shards_signal KILL
+        shards_wait 20 || true
+    }
+    SHARD_GROUP_ONLY=0
     SHARD_PIDS=()
     return "$rc"
 }
