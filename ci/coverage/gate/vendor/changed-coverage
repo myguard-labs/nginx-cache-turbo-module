@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Apply a project's own coverage gate to the files a branch changed.
+
+  changed-coverage --root DIR --base REF --profile F.json --mode stable|branch
+
+The profile comes from the tests selected for the change, so an uncovered line
+may still be covered by a test that did not run. Gaps on changed lines fail;
+gaps elsewhere in a changed file are listed as outside_diff and do not fail.
+The predicate is the project's ci/coverage/gate/gate.py, loaded from --root and
+never restated here. CI's full gate stays the final check.
+
+Exit: 0 pass or not_applicable, 1 gaps, 2 unavailable (not a pass).
+"""
+
+import argparse
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import tomllib
+
+GATE = os.path.join("ci", "coverage", "gate", "gate.py")
+EXCLUSIONS = os.path.join("ci", "coverage", "exclusions.toml")
+API = ("classify", "evaluate", "load_exclusions", "parse_profile", "_has_code")
+NO_BRANCH_DATA = "branch mode report carries no branch data"
+
+
+class Unavailable(Exception):
+    pass
+
+
+def git(root, *args):
+    done = subprocess.run(
+        ["git", "-C", root, "-c", "core.quotepath=off", *args],
+        capture_output=True,
+        text=True,
+    )
+    if done.returncode:
+        raise Unavailable(f"git {args[0]} failed: {done.stderr.strip()}")
+    return done.stdout
+
+
+def changed_lines(root, base):
+    """{repo path: changed line numbers} for merge-base..worktree, untracked included."""
+    fork = git(root, "merge-base", base, "HEAD").strip()
+    changed, current = {}, None
+    diff = git(root, "diff", "-U0", "--no-color", "--no-ext-diff", fork, "--")
+    for line in diff.splitlines():
+        if line.startswith("+++ "):
+            name = line[4:].rstrip("\t")
+            current = name[2:] if name.startswith("b/") else None
+            if current:
+                changed.setdefault(current, set())
+        elif line.startswith("@@") and current:
+            match = re.search(r"\+(\d+)(?:,(\d+))? @@", line)
+            start, count = int(match[1]), int(match[2] or 1)
+            # A pure deletion marks the line after the removed text.
+            changed[current].update(range(start, start + count) if count else {start + 1})
+    for name in git(root, "ls-files", "-o", "--exclude-standard").splitlines():
+        with open(os.path.join(root, name), errors="replace") as fh:
+            changed[name] = set(range(1, sum(1 for _ in fh) + 2))
+    return changed
+
+
+def load_gate(root):
+    path = os.path.join(root, GATE)
+    if not os.path.isfile(path):
+        raise Unavailable(
+            f"no adapter: {GATE} is absent; route to the project's CI/coverage "
+            f"owner to provide {GATE} implementing {', '.join(API)} for the "
+            "project's profile format and requested mode; validate covered and "
+            "gap controls before rerunning. A raw coverage report is not an adapter."
+        )
+    spec = importlib.util.spec_from_file_location("project_coverage_gate", path)
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+    missing = [name for name in API if not hasattr(gate, name)]
+    if missing:
+        raise Unavailable(f"no adapter: gate lacks {', '.join(missing)}")
+    return gate
+
+
+def split_problems(problems, changed):
+    """Return (gaps, outside_diff). Only a line outside the diff is advisory."""
+    gaps, outside, named = [], [], set()
+    parsed = []
+    for problem in problems:
+        match = re.match(r"([^:]+):(\d+): ", problem)
+        parsed.append((problem, match))
+        if match:
+            named.add(match[1])
+    for problem, match in parsed:
+        if match and "exclusion" not in problem:
+            in_diff = int(match[2]) in changed.get(match[1], ())
+            (gaps if in_diff else outside).append(problem)
+        elif "line(s) never executed" in problem and problem.split(":")[0] in named:
+            outside.append(problem)  # Its lines are classified one by one above.
+        else:
+            gaps.append(problem)
+    return gaps, outside
+
+
+def check(root, base, profile, mode):
+    root = os.path.realpath(root)
+    gate = load_gate(root)
+    changed = changed_lines(root, base)
+    owned = sorted(
+        rel
+        for rel in changed
+        if os.path.isfile(os.path.join(root, rel))
+        and gate.classify(os.path.join(root, rel), root) == "owned"
+    )
+    if not owned:
+        return {"status": "not_applicable", "files": [], "gaps": [], "outside_diff": []}
+    try:
+        stamp = os.path.getmtime(profile)
+        with open(profile, encoding="utf-8") as fh:
+            records = gate.parse_profile(json.load(fh))
+        excluded, problems = {}, []
+        table = os.path.join(root, EXCLUSIONS)
+        if os.path.isfile(table):
+            with open(table, "rb") as fh:
+                excluded, problems = gate.load_exclusions(tomllib.load(fh), mode)
+    except (OSError, ValueError, KeyError, IndexError, TypeError) as err:
+        raise Unavailable(f"profile or exclusions unreadable: {err}") from err
+    stale = [r for r in owned if os.path.getmtime(os.path.join(root, r)) > stamp]
+    if stale:
+        raise Unavailable(f"stale profile: older than {', '.join(stale)}")
+
+    by_rel = {}
+    for path, record in records.items():
+        if gate.classify(path, root) == "owned":
+            by_rel[os.path.relpath(os.path.realpath(path), root)] = (path, record)
+    for rel in owned:
+        with open(os.path.join(root, rel), encoding="utf-8") as fh:
+            if rel not in by_rel and gate._has_code(fh.read()):
+                problems.append(f"{rel}: executable file is absent from the report")
+    subset = {by_rel[r][0]: by_rel[r][1] for r in owned if r in by_rel}
+    if subset:
+        found, _stats = gate.evaluate(
+            subset, root, {}, [], mode, {r: excluded[r] for r in owned if r in excluded}
+        )
+        # Whether the lane produced branch data is a whole-profile question.
+        if any(record["branches"] for record in records.values()):
+            found = [p for p in found if not p.startswith(NO_BRANCH_DATA)]
+        problems += found
+    gaps, outside = split_problems(problems, changed)
+    return {
+        "status": "gaps" if gaps else "pass",
+        "files": owned,
+        "gaps": gaps,
+        "outside_diff": outside,
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--root", required=True)
+    parser.add_argument("--base", required=True)
+    parser.add_argument("--profile", required=True)
+    parser.add_argument("--mode", choices=("stable", "branch"), required=True)
+    args = parser.parse_args(argv)
+    try:
+        result = check(args.root, args.base, args.profile, args.mode)
+    except Unavailable as err:
+        result = {"status": "unavailable", "reason": str(err)}
+    print(json.dumps(result, indent=2))
+    return {"unavailable": 2, "gaps": 1}.get(result["status"], 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,4 +1,4 @@
-# sync-sha: 3de7e785092f69fc1a249de4b22e16a93a92d717b115b0fc96be77bb9a41cf22
+# sync-sha: 65dc6023607225189ca4a647bec37b01b5fac32d2784b2871fedccfc055788a4
 name: Static
 
 # Lane L-static (CI-L5): lint, validation, security scanners, fuzz regression
@@ -235,7 +235,9 @@ jobs:
         # ci/tests/*.py (breadcrumb guard, abort-fixture accounting, pre-commit
         # selector) were run by no workflow. A venv keeps pytest off the system
         # interpreter (PEP 668) while --system-site-packages leaves the tests'
-        # own imports available.
+        # own imports available. test_coverage_consumer.py runs the vendored
+        # ci/coverage/gate/vendor/changed-coverage, so it never skips here; its
+        # only skip is the host-only drift test against /opt/myguard.
         run: |
           python3 -m venv --system-site-packages "$RUNNER_TEMP/pytest-venv"
           "$RUNNER_TEMP/pytest-venv/bin/python" -m pip install --quiet pytest==9.1.0

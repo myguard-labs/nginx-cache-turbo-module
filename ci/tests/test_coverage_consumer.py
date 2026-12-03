@@ -1,4 +1,11 @@
-"""Integration with the pinned host consumer, using disposable repositories."""
+"""Integration with the vendored changed-coverage consumer, using disposable repositories.
+
+The consumer is vendored at ci/coverage/gate/vendor/changed-coverage, so every
+test here runs on a runner without the superrepo; a missing vendored file is a
+failure, never a skip. The single documented exclusion is
+test_vendored_consumer_matches_host_tool, which skips off-host (no
+/opt/myguard/tools/changed-coverage) and fails on the host when the copy drifts.
+"""
 import hashlib
 import importlib.util
 import json
@@ -11,22 +18,26 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-CONSUMER = Path(os.environ.get('CHANGED_COVERAGE', '/opt/myguard/tools/changed-coverage'))
-CONSUMER_SHA256 = '290223d74ab43406e56ab1a3f9a84d7d3e64b92ad559968183e8f56ca914410e'
-# Only tests that run the pinned consumer request this fixture, so the
-# runner's own guards and fake-consumer tests still run on runners without the
-# superrepo tool. Every test stays collected either way (the static lane's
-# discovery check requires nodes from every coverage test file).
+VENDORED = ROOT / 'ci/coverage/gate/vendor/changed-coverage'
+HOST_CONSUMER = Path('/opt/myguard/tools/changed-coverage')
+CONSUMER = Path(os.environ.get('CHANGED_COVERAGE', str(VENDORED)))
+CONSUMER_SHA256 = '6210362f0aa6bb0d143d0c163f25509e58962086d5cd875c2c8877ffc1b61466'
+# Only tests that run the pinned consumer request this fixture.
 host_consumer = pytest.mark.usefixtures('pinned_consumer')
 
 
 @pytest.fixture
 def pinned_consumer():
-    if not CONSUMER.is_file():
-        pytest.skip(f'pinned host consumer {CONSUMER} not found '
-                    '(superrepo tools/changed-coverage; set CHANGED_COVERAGE to its path)')
+    assert CONSUMER.is_file(), f'pinned consumer {CONSUMER} is missing (vendored copy: {VENDORED})'
     assert hashlib.sha256(CONSUMER.read_bytes()).hexdigest() == CONSUMER_SHA256
     return CONSUMER
+
+
+def test_vendored_consumer_matches_host_tool():
+    if not HOST_CONSUMER.is_file():
+        pytest.skip(f'{HOST_CONSUMER} absent: the drift check only runs on a host with the superrepo')
+    assert hashlib.sha256(HOST_CONSUMER.read_bytes()).hexdigest() == hashlib.sha256(VENDORED.read_bytes()).hexdigest(), \
+        'vendored changed-coverage drifted from the host tool: re-vendor it (see ci/coverage/gate/vendor/README.md)'
 
 
 def load_runner(spec):
