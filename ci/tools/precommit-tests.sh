@@ -89,6 +89,16 @@
 #                        selected @area test takes a redis*/mc fixture
 #                        (default: redis-server / memcached on PATH; missing =
 #                        loud SKIP, FAIL under require)
+#   PRECOMMIT_AREA_BUDGETS  per-area wall budget file (default
+#                        ci/tools/precommit-area-budgets.tsv; for tests). ADVISORY:
+#                        an @area group whose wall time exceeds its budget
+#                        prints one stderr WARN (area, wall, budget, source);
+#                        a missing row prints a note and a malformed file a
+#                        WARN. A budget never changes the exit code, skips or
+#                        narrows a test. Area wall = the whole @area row: test
+#                        enumeration, fault gating, every shard and the log
+#                        replay; not the other rows, linters or hook overhead.
+#                        WARN only when wall > budget (equal is within budget).
 #   PRECOMMIT_ROOT       (default: repo containing this script; for tests)
 #
 # Exit: 0 all selected tests passed (or none selected / loud SKIP),
@@ -447,6 +457,46 @@ fault_only_names() {
 REDIS_BIN="$(command -v "${PRECOMMIT_REDIS_SERVER:-redis-server}" 2>/dev/null || true)"
 MC_BIN="$(command -v "${PRECOMMIT_MEMCACHED_SERVER:-memcached}" 2>/dev/null || true)"
 
+# Advisory per-area wall budget (never changes the exit code). $1 = the @area
+# key (as in the map), $2 = wall seconds ("?" = unknown). One awk per @area
+# group, none per test. Budget file (TSV, '#' comments):
+#   area <TAB> budget_s <TAB> measured_s <TAB> date <TAB> runner/env note
+area_budget_report() {
+    local key="$1" wall="$2" _k bud meas day file="${PRECOMMIT_AREA_BUDGETS:-$HERE/precommit-area-budgets.tsv}" out st
+    local label="${file#"$ROOT"/}"
+    if [ "$wall" = "?" ]; then
+        echo "precommit-tests: note area $key wall unknown (no EPOCHREALTIME); budget not checked" >&2
+        return 0
+    fi
+    if [ ! -r "$file" ]; then
+        echo "precommit-tests: WARN area budget file not readable: $label; area $key wall ${wall}s not checked (advisory)" >&2
+        return 0
+    fi
+    out="$(awk -F'\t' -v a="$key" -v w="$wall" '
+        /^[[:space:]]*(#|$)/ { next }
+        { if (NF < 2 || $1 == "" || $2 !~ /^[0-9]+$/) { bad = bad (bad == "" ? "" : ",") NR; next }
+          if ($1 == a && !found) { found = 1; b = $2; m = $3; d = $4 } }
+        END {
+            if (bad != "") print "BAD " bad
+            if (!found) print "NONE"
+            else print (w + 0 > b + 0 ? "OVER " : "OK ") b " " m " " d
+        }' "$file" 2>/dev/null)" || out=""
+    [ -n "$out" ] || { echo "precommit-tests: WARN area budget file unreadable: $label; area $key wall ${wall}s not checked (advisory)" >&2; return 0; }
+    while IFS= read -r st; do
+        case "$st" in
+            "BAD "*) echo "precommit-tests: WARN malformed area budget row(s) at line ${st#BAD } of $label (ignored; advisory)" >&2 ;;
+            NONE) echo "precommit-tests: note area $key wall ${wall}s has no budget row in $label (advisory; see CONTRIBUTING.md to add one)" >&2 ;;
+            OVER*)
+                read -r _k bud meas day <<<"$st"
+                echo "precommit-tests: WARN area $key wall ${wall}s exceeds budget ${bud}s (source $label, measured ${meas:-?}s on ${day:-?}; advisory, exit code unchanged; never narrow mappings or drop tests, re-measure per CONTRIBUTING.md)" >&2 ;;
+            OK*)
+                read -r _k bud _ <<<"$st"
+                echo "precommit-tests: area $key wall ${wall}s within budget ${bud}s" ;;
+        esac
+    done <<<"$out"
+    return 0
+}
+
 # Echo a reason and return 1 when an @area group cannot give a truthful result.
 # Stale build: a build older than the sources it tests fails on the NEW
 # behaviour (a pre-preset build 404s `servarr`), which reads as a test failure
@@ -800,10 +850,17 @@ for row in "${SEL[@]}"; do
             fi ;;
     esac
     echo "precommit-tests: RUN $cmd"
+    area_t0="$(now)"
     if ! run_one "$cmd"; then
         echo "precommit-tests: FAIL: $cmd" >&2
         rc=1
     fi
+    case "$cmd" in
+        "@area "*)
+            area_wall="?"
+            [ -z "$area_t0" ] || [ -z "$(now)" ] || area_wall="$(awk -v a="$area_t0" -v b="$(now)" 'BEGIN { printf "%.3f", b - a }')"
+            area_budget_report "${cmd#@area }" "$area_wall" ;;
+    esac
 done
 
 [ "$skipped" -eq 0 ] || echo "precommit-tests: *** $skipped selected test group(s) SKIPPED -- coverage NOT provided ***" >&2

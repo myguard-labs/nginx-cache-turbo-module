@@ -1702,6 +1702,88 @@ class AreaShards(unittest.TestCase):
                          r"ports 20224-20479\n")
 
 
+class AreaBudgets(unittest.TestCase):
+    """Advisory per-area wall budgets (CT-PRECOMMIT-AREA-BUDGETS): a report
+    only, never an exit-code change, a skipped test or a failure."""
+
+    # A frozen clock (EPOCHREALTIME unset, then a plain variable) makes the
+    # measured wall exactly 0.000s, so the budget boundary is exact.
+    N = AreaShards.N
+    FROZEN = "unset EPOCHREALTIME\nEPOCHREALTIME=100.000000\n"
+
+    def setUp(self):
+        AreaShards.setUp(self)
+        self.budgets = self.root / "budgets.tsv"
+
+    def run_sel(self, rows=None, frozen=False, **env):
+        if rows is not None:
+            self.budgets.write_text(rows)
+        env["PRECOMMIT_AREA_BUDGETS"] = str(self.budgets)
+        if frozen:
+            shim = self.root / "clock.sh"
+            shim.write_text(self.FROZEN)
+            env["BASH_ENV"] = str(shim)
+        return AreaShards.run_sel(self, **env)
+
+    @staticmethod
+    def row(budget):
+        return f"fx\t{budget}\t1.0\t2026-12-03\ttest env\n"
+
+    def test_over_budget_warns_and_keeps_exit_zero(self):
+        r = self.run_sel(self.row(0))  # any real run takes more than 0s
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        m = re.search(r"WARN area fx wall (\d+\.\d{3})s exceeds budget 0s "
+                      r"\(source ([^ ]+), measured 1\.0s on 2026-12-03; advisory", r.stderr)
+        self.assertIsNotNone(m, r.stderr)
+        self.assertEqual(r.stderr.count("WARN area fx"), 1)
+        self.assertEqual(r.stdout.count("\nPASS test_"), self.N)  # nothing skipped
+
+    def test_under_budget_is_silent(self):
+        r = self.run_sel(self.row(100000))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("WARN", r.stderr)
+        self.assertNotIn("note area", r.stderr)
+        self.assertRegex(r.stdout, r"precommit-tests: area fx wall \d+\.\d{3}s within budget 100000s")
+
+    def test_wall_equal_to_budget_is_within_budget(self):
+        # The report is strictly "wall > budget": equal stays quiet.
+        r = self.run_sel(self.row(0), frozen=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("WARN", r.stderr)
+        self.assertIn("area fx wall 0.000s within budget 0s", r.stdout)
+
+    def test_missing_row_is_a_note_not_a_failure(self):
+        r = self.run_sel("other\t5\t1.0\t2026-12-03\tx\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertRegex(r.stderr, r"note area fx wall \d+\.\d{3}s has no budget row in ")
+        self.assertNotIn("WARN", r.stderr)
+
+    def test_malformed_budget_file_warns_and_never_fails(self):
+        for body in ("fx\tabc\n", "fx\n", "garbage line\n", "fx\t-3\n", "fx\t1.5\n"):
+            r = self.run_sel(body)
+            self.assertEqual(r.returncode, 0, (body, r.stdout + r.stderr))
+            self.assertIn("WARN malformed area budget row(s) at line 1", r.stderr, body)
+            self.assertEqual(r.stdout.count("\nPASS test_"), self.N)
+
+    def test_good_row_still_used_beside_a_malformed_one(self):
+        r = self.run_sel("bad\tx\n" + self.row(0))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("malformed area budget row(s) at line 1", r.stderr)
+        self.assertIn("exceeds budget 0s", r.stderr)
+
+    def test_unreadable_budget_file_warns_and_never_fails(self):
+        r = AreaShards.run_sel(self, PRECOMMIT_AREA_BUDGETS=str(self.root / "no-such.tsv"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("WARN area budget file not readable", r.stderr)
+
+    def test_failing_area_stays_failed_and_is_not_masked_by_the_report(self):
+        for rows in (self.row(0), self.row(100000)):
+            r = self.run_sel(rows, FAKE_FAIL=self.names[5])
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("precommit-tests: FAIL: @area fx", r.stderr)
+        self.assertIn("exceeds budget 0s", self.run_sel(self.row(0), FAKE_FAIL=self.names[5]).stderr)
+
+
 class RunNamedShardTmp(unittest.TestCase):
     """run_named.py creates its fixture tree exactly under $PRECOMMIT_SHARD_TMP
     (the selector's per-shard dir), never wherever tempfile's search lands."""
