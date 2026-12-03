@@ -48,7 +48,7 @@ the workflows that actually exist, in both directions.
 | `install-linters.sh` | — | apt-get → pipx → cpan → upstream binary (actionlint, ast-grep, **gitleaks** — the last one is this repo's own secret gate and has no skeleton counterpart) |
 | `lib.sh` | — | sourced helpers (file selection, missing-tool failure) |
 | `workflow_policy.py` | — | the repo-policy checks the `ci-*`/`docs-drift` wrappers call (`runners`, `ports`, `docs`, `cadence`, `secrets`) |
-| `selftest.sh` | — | negative controls for the gate itself; run before the linters in `lint.yml`. Includes the two set-equality controls: every checker named in `lint.yml`'s `LINT_ONLY`, and the ast-grep promoted set identical in `lint-astgrep.sh` and `.pre-commit-config.yaml` |
+| `selftest.sh` | — | negative controls for the gate itself; run before the linters in `static.yml`. Includes the two set-equality controls: every checker named in `static.yml`'s `LINT_ONLY`, and the ast-grep promoted set identical in `lint-astgrep.sh` and `.pre-commit-config.yaml` |
 | `fixtures/policy/` | — | trees the policy checks must go RED on — the known bypasses, the runner-label and step-ordering cases, and the four ways a `secrets:` declaration goes wrong; `clean/` and the `-ok` trees must stay GREEN |
 
 Rule config lives at the repo root so editors and these scripts agree:
@@ -70,7 +70,7 @@ Adding a file type without assigning it to a profile is a coverage gap. Adding
 a checker requires the checker-set negative control in `selftest.sh` and a
 matching `LINT_ONLY` entry where the PR workflow uses an allowlist.
 
-Thresholds deliberately match `.github/workflows/security-scanners.yml`. Move
+Thresholds deliberately match `.github/workflows/static.yml`. Move
 one there and move it here **in the same commit**, or local-green stops
 predicting remote-green — the only reason this directory exists.
 
@@ -133,7 +133,7 @@ pipx install 'semgrep==1.169.0'     # pinned to the CI version on purpose
 `ruff` and `semgrep` are pinned because an unpinned upgrade changes findings
 under you and local stops matching CI. Bump each here and in its CI consumer
 together -- `ruff` in `install-linters.sh`, `semgrep` in
-`security-scanners.yml` too.
+`static.yml` too.
 
 **cpan (Perl modules apt does not carry on every target release)**
 
@@ -251,7 +251,7 @@ per-invocation and does not shrink with the file count, so the `--jobs=1
 
 `lint-c.sh` therefore defers to the pre-commit hooks **in staged mode only**. No
 gate is dropped: `LINT_MODE=all` still runs all three, and on the PR
-`security-scanners.yml` owns them (which is why `lint.yml`'s `LINT_ONLY`
+the scanners section of `static.yml` owns them (which is why its `LINT_ONLY`
 excludes `c`). Verified after the change that a staged C file with `strcpy`
 still refuses the commit, with flawfinder and semgrep each exiting 1.
 
@@ -273,7 +273,7 @@ Two changes, only one of which is really about speed:
   `Unix_error: Cannot allocate memory io_uring_queue_init`, exit 2 — a red
   commit gate caused by neighbouring load, not by the diff. Reproduced 3/3 on a
   busy box, 0/3 on an idle one. `src/` is three files, so nothing was gained by
-  the parallelism in the first place. `security-scanners.yml` carries the same
+  the parallelism in the first place. `static.yml` carries the same
   two flags; they run on the same host and must stay in sync.
 - **`run-all.sh` fans the checkers out** (`LINT_JOBS`, default one slot per
   checker). Each checker's output is buffered and replayed whole in glob order,
@@ -430,7 +430,7 @@ actionlint pin bump once actionlint and the self-hosted runners accept `$/`.
 
 ## In CI
 
-`.github/workflows/lint.yml` runs `install-linters.sh` then
+`.github/workflows/static.yml` runs `install-linters.sh` then
 `LINT_ONLY="nginx sh python perl yaml spelling ci-runners ci-ports ci-cadence
 ci-secrets sync-stamp docs-drift" run-all.sh` — the same entry point as the
 hook, so a clone that never enabled `core.hooksPath` still cannot land a
@@ -439,15 +439,15 @@ regression.
 That allowlist is narrower than the glob `run-all.sh` uses, so a checker added
 to `ci/linter/` runs locally and in the hook while being **absent from every
 PR** — a gate missing from the one path where it is load-bearing. `selftest.sh`
-now cross-checks the two ("every checker is named in lint.yml LINT_ONLY") and
+now cross-checks the two ("every checker is named in static.yml LINT_ONLY") and
 goes red on the gap; `c` is the one deliberate exclusion, for the reason below.
 Before that control existed, `ci-cadence` shipped and had never run remotely.
 A derived module's list will legitimately differ from this one.
 
-`lint.yml` is wired into the `ci.yml` orchestrator and runs on `ubuntu-latest`,
-taking no self-hosted slot.
+`static.yml` is wired into the `ci.yml` orchestrator as its `static` job and
+runs on the `POOL` runner variable (default `ubuntu-latest`).
 
-The `c` checker is left out there because `security-scanners.yml` already runs
+The `c` checker is left out there because the scanners section of `static.yml` already runs
 flawfinder/clang-tidy/semgrep over `src/` at the same thresholds. That is also
 why `lint-c.sh` must be edited in the same commit as that workflow.
 

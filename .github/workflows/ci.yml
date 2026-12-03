@@ -1,4 +1,4 @@
-# sync-sha: d28a70e6eddb1b1622b61ec0b6ece70825ed8793a6049b5c3e52a58d12710f54
+# sync-sha: 2a758f686b2c8ead2ce772235f5f21a4a676b766c0a387a82e85c9444db7dacd
 name: CI
 
 # Single entry point for the PR suite. The checks below used to be independent
@@ -71,7 +71,7 @@ jobs:
       width: ${{ steps.filter.outputs.width }}
       lifetime: ${{ steps.filter.outputs.lifetime }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
           # Full history: a shallow clone has no common ancestor with the base,
@@ -231,7 +231,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
       - name: Check lifetime lane selection

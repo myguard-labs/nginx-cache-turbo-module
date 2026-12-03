@@ -458,7 +458,7 @@
     },
     {
       "name": "gitleaks (full history scan)",
-      "sha256": "00c4f4bfd64640cf8aea3ae302e0e3a5e7af971cab6770441ea3df8178b797e2"
+      "sha256": "6e33850481ebb265c23bbc684b5c1bae5b2d0c5a6bcd41acf027d044470ee0ee"
     },
     {
       "name": "Restore build caches",
@@ -470,7 +470,7 @@
     },
     {
       "name": "flawfinder (gate on >=4)",
-      "sha256": "144d7e7aa4e0ced0aedb2e7085600ff3162e41c83ebb19054ed1c2f713c9e35f"
+      "sha256": "d306357ce8cab6d2f196b065f3f0b720aa4b2956ef4723785b3a38ebd08cd6ce"
     },
     {
       "name": "clang-tidy (cert-*, security.*)",
@@ -482,7 +482,7 @@
     },
     {
       "name": "semgrep (gate on >=WARNING)",
-      "sha256": "76582e12e2bf724dd730dcb5923dd7765ed013a65c8552e462d5c1a374297d39"
+      "sha256": "8599060f6b3ff342b3d33ca5b4684c5557bc804b4698e8ad0936576945ceff54"
     },
     {
       "name": "Upload reports",

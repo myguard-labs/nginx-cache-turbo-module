@@ -1057,7 +1057,7 @@ class AreaShards(unittest.TestCase):
 
     def interrupt_run(self, ignore_int=False, spawn=False, sig=signal.SIGINT,
                       fixture_tmp=None, pre_arm=None, then_sig=None, extra_env=None,
-                      fast=0, ready_timeout=20, gate_file=None):
+                      fast=0, ready_timeout=20, gate_file=None, to_group=False):
         """Start a hanging sharded run, send sig, return (rc, secs, marks).
 
         ignore_int makes the fake shards ignore SIGINT (a stuck shard); spawn
@@ -1069,7 +1069,9 @@ class AreaShards(unittest.TestCase):
         fake shard create a TemporaryDirectory-style tree in its default temp.
         fast shards (FAKE_FAST_PORT in extra_env) finish at once and never hang;
         ready_timeout bounds the wait for the others' started marks; sig waits
-        for gate_file (a path another actor writes) when given. The hook's
+        for gate_file (a path another actor writes) when given; to_group sends
+        sig to the whole process group, like a terminal Ctrl-C (a foreground
+        single run is a child that only the group signal reaches). The hook's
         stderr goes to self.hook_stderr."""
         k = selector_default("SHARDS") - fast
         marks = self.root / "marks"
@@ -1121,7 +1123,10 @@ class AreaShards(unittest.TestCase):
                 if gate_file is not None:
                     self.assertTrue(self.has_content(gate_file), "gate never opened")
                 t0 = time.monotonic()
-                p.send_signal(sig)
+                if to_group:
+                    os.killpg(p.pid, sig)
+                else:
+                    p.send_signal(sig)
                 if then_sig is not None:
                     time.sleep(1)
                     p.send_signal(then_sig)
@@ -1173,6 +1178,14 @@ class AreaShards(unittest.TestCase):
                     if needle in (d / "environ").read_bytes().split(b"\0"):
                         found.append(int(d.name))
         return found
+
+    def require_proc(self):
+        """Skip when /proc cannot be enumerated: owned_pids() then returns []
+        and a survivor assertion on it would pass vacuously."""
+        try:
+            next(iter(PROC.iterdir()))
+        except (OSError, StopIteration):
+            self.skipTest("/proc is not enumerable; survivors cannot be observed")
 
     @staticmethod
     def reap_children(marks, sid):
@@ -1392,6 +1405,7 @@ class AreaShards(unittest.TestCase):
         # writes leader.<port>: the readiness wait times out and the test fails
         # its startup. Nothing it left may survive, though no readiness file
         # names it (ownership is tracked from the process table, not from marks).
+        self.require_proc()
         base = selector_default("PORT")
         with self.assertRaises(AssertionError):
             self.interrupt_run(ready_timeout=3, extra_env={
@@ -1431,6 +1445,38 @@ class AreaShards(unittest.TestCase):
         err = self.hook_stderr.read_text(encoding="utf-8")
         replayed = re.findall(r"interrupted; captured stderr of (shard\.\d+\.err)", err)
         self.assertEqual(replayed, ["shard.0.err", "shard.1.err"], err)
+
+    def test_interrupt_in_single_test_group_does_not_replay_prior_group_stderr(self):
+        # Group 1 (fx, SHARDS shards) finishes and leaves stderr in its shard
+        # files; group 2 (fz) has exactly one test, so it takes the single-run
+        # path and is interrupted. Group 1's captured shard logs must not be
+        # replayed as if they belonged to the interrupted run.
+        tools = self.root / "ci" / "tools" / "areas"
+        (tools / "fz.py").write_text("def test_z01():\n    pass\n")
+        (self.root / "map.tsv").write_text(
+            "src/x.c\tbuild\t@area fx\nsrc/x.c\tbuild\t@area fz\n")
+        k = selector_default("SHARDS")
+        rc, secs, marks = self.interrupt_run(fast=k - 1, to_group=True, extra_env={
+            "FAKE_HANG_PREFIX": "test_z",
+            "FAKE_STDERR_MSG": "stale-group-stderr-marker"})
+        self.assertEqual(rc, 130, self.marks_diag(marks, secs))
+        err = self.hook_stderr.read_text(encoding="utf-8")
+        self.assertNotIn("interrupted; captured stderr of", err)
+
+    def test_unreaped_launcher_check_skips_when_proc_is_unavailable(self):
+        # The vacuous-pass guard: with /proc unlistable the test above skips
+        # before launching anything; with a listable /proc it does not.
+        real_iterdir = pathlib.Path.iterdir
+
+        def iterdir(path):
+            if path == PROC:
+                raise FileNotFoundError(str(path))
+            return real_iterdir(path)
+
+        with mock.patch.object(pathlib.Path, "iterdir", iterdir), \
+                self.assertRaises(unittest.SkipTest):
+            self.require_proc()
+        self.require_proc()  # normal path: no skip (the host has a /proc)
 
     def test_no_proc_falls_back_to_group_and_pid_file_kills(self):
         # With /proc unlistable owned_pids() finds nothing instead of raising,

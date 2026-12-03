@@ -122,7 +122,7 @@ The gates it calls, and the classes of bug they exist to catch:
   (tracked `cert-*`/`clang-analyzer-security.*` policy), advisory GCC
   `-fanalyzer`, and semgrep over the module sources. Static analysis reads the
   code without running it and flags dangerous patterns.
-- **Fuzzing** (`fuzzing.yml`) — a libFuzzer regression run over the module's
+- **Fuzzing** (the fuzz regression section of `static.yml`) — a libFuzzer regression run over the module's
   input parsers: every recorded past crash is replayed, then each of the five
   targets explores for 60 seconds. Fuzzing feeds a parser millions of mutated
   inputs and watches for crashes. The replay step is the actual regression

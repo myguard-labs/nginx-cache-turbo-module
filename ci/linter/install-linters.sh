@@ -138,7 +138,7 @@ rc=0
 
 # Reports a tool AND fails the check when it is absent. Printing MISSING
 # without touching rc left `--check` exiting 0 with every executable tool gone,
-# which made lint.yml's "verify completeness" step incapable of failing for the
+# which made static.yml's "verify completeness" step incapable of failing for the
 # thing it verifies -- a green step over an incomplete toolchain. The python
 # module loop below already sets rc this way; this brings the executables in
 # line with it.
@@ -176,7 +176,7 @@ if [ "$CHECK" -eq 1 ]; then
     report zizmor
     report ast-grep
     # gitleaks: this repo's secret gate (see install_gitleaks below). A tool
-    # installed but absent from --check is invisible to lint.yml's verify step,
+    # installed but absent from --check is invisible to static.yml's verify step,
     # which is how a gate goes missing without anything going red.
     report gitleaks
     for e in "${PY_MODULES[@]}"; do

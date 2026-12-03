@@ -1,4 +1,4 @@
-# sync-sha: 4abf5f602a558f48344dc40c8073d81220301b4fcd1794ba86eec2abeead3c89
+# sync-sha: 3de7e785092f69fc1a249de4b22e16a93a92d717b115b0fc96be77bb9a41cf22
 name: Static
 
 # Lane L-static (CI-L5): lint, validation, security scanners, fuzz regression
@@ -257,7 +257,7 @@ jobs:
           # tiers and land this job red on an unrelated PR.
           #
           # Same pipx-with-pip-fallback shape as the semgrep install in
-          # security-scanners.yml: PEP 668 blocks a bare pip3 install into the
+          # the scanners section below: PEP 668 blocks a bare pip3 install into the
           # system Python on Ubuntu 24.04. Both paths
           # land the binary in $PIPX_BIN_DIR / $PYTHONUSERBASE/bin, which is NOT on the runner's
           # default PATH -- without the GITHUB_PATH append the next step dies

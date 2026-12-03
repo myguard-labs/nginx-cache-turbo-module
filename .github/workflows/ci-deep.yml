@@ -1,4 +1,4 @@
-# sync-sha: 0307b156e5df062a93d4e31e35caf1267dc4ce135cedc9fc1494a6aa96041cf4
+# sync-sha: f050d837f22b782bdb45193e4d88ca86cf569c6d73d627524593185c07e98611
 name: CI Deep
 
 # Exhaustive dynamic analysis — monthly cron + on-demand only, NEVER on PR.
@@ -78,7 +78,7 @@ jobs:
       TEST_BASE_PORT: 19136
     steps:
       - name: Checkout module
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
 
@@ -317,7 +317,7 @@ jobs:
       TEST_BASE_PORT: 19200
     steps:
       - name: Checkout module
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
 
@@ -461,7 +461,7 @@ jobs:
             printf '%s=\n' "$key" >> "$GITHUB_ENV"
           done
       - name: coverage / Check out nginx-module-testkit
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           repository: myguard-labs/nginx-module-testkit
           ref: 27f724082e16f6d9bd8a2a0ee944ef9dd551ab7e
@@ -706,7 +706,7 @@ jobs:
       TEST_BASE_PORT: 19648
     steps:
       - name: Checkout module
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
 
@@ -1234,7 +1234,7 @@ jobs:
       TEST_BASE_PORT: 19328
     steps:
       - name: Checkout module
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
           fetch-depth: 0  # gitleaks scans git history
@@ -1926,7 +1926,7 @@ jobs:
             printf '%s=\n' "$key" >> "$GITHUB_ENV"
           done
       - name: testkit-sanitizer / Check out nginx-module-testkit
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           repository: myguard-labs/nginx-module-testkit
           ref: 27f724082e16f6d9bd8a2a0ee944ef9dd551ab7e
@@ -2085,7 +2085,7 @@ jobs:
             printf '%s=\n' "$key" >> "$GITHUB_ENV"
           done
       - name: testkit-angie / Check out nginx-module-testkit
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           repository: myguard-labs/nginx-module-testkit
           ref: 27f724082e16f6d9bd8a2a0ee944ef9dd551ab7e
@@ -2271,7 +2271,7 @@ jobs:
       - name: scanners / gitleaks (full history scan)
         run: |
           set -euo pipefail
-          # Mirrors the identical step in security-scanners.yml -- the two
+          # Mirrors the identical step in static.yml's scanners section -- the two
           # scanners jobs are kept equal on purpose. fetch-depth: 0 above is
           # load-bearing for this step: a shallow clone scans one commit.
           version=8.30.1
@@ -2333,7 +2333,7 @@ jobs:
           # contain no loop. 34 such alerts were dismissed as false positives.
           #
           # REPORT at 3, GATE at 4 -- see the identical step in
-          # security-scanners.yml for why (pre-commit gated stricter than CI
+          # static.yml's scanners section for why (pre-commit gated stricter than CI
           # before this gate). Keep the two files equal.
           #
           # pipefail is load-bearing: without it `tee` supplies the exit status
@@ -2378,7 +2378,7 @@ jobs:
         run: |
           set -euo pipefail
           # GATED -- see the identical step in
-          # security-scanners.yml for the full reasoning.
+          # static.yml's scanners section for the full reasoning.
           #
           # -j 1 IS LOAD-BEARING: parallel semgrep-core shards exhaust
           # RLIMIT_MEMLOCK on io_uring init and die with EXIT CODE 0, i.e. a

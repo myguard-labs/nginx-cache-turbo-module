@@ -242,7 +242,7 @@ A crash drops a `crash-*` reproducer; re-run it with
 
 ## CI
 
-`.github/workflows/fuzzing.yml` is a **fast regression gate on every PR/push**
+`.github/workflows/static.yml` is a **fast regression gate on every PR/push**
 (120s/target on all four parsers) plus manual dispatch. Long discovery fuzzing
 (hours/target) lives in `ci-deep.yml` (monthly cron + dispatch). The build-time
 ASan+UBSan suite in `build-test.yml` is the other per-change gate.

@@ -1,4 +1,4 @@
-# sync-sha: 7a52fd0c617ec765bedba94977ddfa4f682fecacc9e7234ba81bef3ccd8cee13
+# sync-sha: 87fe680733e3c6a929580f3771617359bcbebe31b6ff8f2478322485f33d89fb
 name: CodeQL lifetime
 
 on:
@@ -16,7 +16,7 @@ jobs:
     runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
       - name: Load version pins
