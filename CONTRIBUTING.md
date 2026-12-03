@@ -68,7 +68,10 @@ Three steps, each tool exactly once:
 3. `ci/tools/precommit-tests.sh --staged` — only the tests the reviewed map
    `ci/tools/precommit-test-map.tsv` names for the staged paths (never a whole
    suite; a docs-only commit selects none). Runtime tests need a build under
-   `.build/`; without one the step prints a loud `SKIP`.
+   `.build/`; without one the step prints a loud `SKIP`. A runtime `@area`
+   group runs as up to 4 parallel `run_named.py` shards, each on its own
+   64-port band from 20224 (`PRECOMMIT_TEST_SHARDS=1..8`,
+   `PRECOMMIT_TEST_PORT`); every test still runs exactly once.
 
 Knobs: `PRECOMMIT_TESTS=require` turns a missing build or tool into a failure,
 `PRECOMMIT_TESTS=off` skips step 3. `AST_GREP_ESSENTIALS=<dir>` points step 1 at
