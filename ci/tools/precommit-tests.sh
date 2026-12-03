@@ -472,7 +472,7 @@ now() {
 # carries the shard's wall time (bash >= 5.1 `wait -n -p`; "?" on older bash).
 # Reads srv/faultflag from run_one.
 run_area() {
-    local k="$SHARDS" s n p r rc=0 first passed t0 fin wall sn=() pending=() left=()
+    local k="$SHARDS" s n p r rc=0 first passed t0 fin wall total sn=() shard_lists=() pending=() left=()
     local -A rc_of=() end_of=()
     [ "$k" -le "$#" ] || k="$#"
     if [ "$k" -le 1 ]; then
@@ -481,16 +481,36 @@ run_area() {
             ${faultflag[@]+"${faultflag[@]}"} "$@"
         return
     fi
-    t0="$(now)"
+    # Prepare every shard (name partition and TMPDIR) before launching any
+    # runner, and verify the partition covers exactly the selected tests: a
+    # failed or short write must never drop tests from a shard that then
+    # reports PASS, nor start a runner whose TemporaryDirectory falls back
+    # outside $PCT_TMP. On failure nothing has been launched.
+    total=0
     for ((s = 0; s < k; s++)); do
-        shard_names "$s" "$k" "$@" >"$PCT_TMP/shard.$s.names"
-        mapfile -t sn <"$PCT_TMP/shard.$s.names"
         # The shard's TemporaryDirectory fixture tree lives under $PCT_TMP so a
         # forcibly stopped shard (SIGTERM/SIGKILL skips its teardown) cannot
         # leak it: the EXIT trap's rm -rf of $PCT_TMP reaches it. No fixture
         # binds a unix socket (loopback TCP only), so the deeper path has no
         # 107-byte sun_path limit to hit.
-        mkdir -p "$PCT_TMP/shard.$s.tmp"
+        shard_lists[s]="$(shard_names "$s" "$k" "$@")"
+        mapfile -t sn <<<"${shard_lists[s]}"
+        if ! printf '%s\n' "${sn[@]}" >"$PCT_TMP/shard.$s.names" 2>/dev/null \
+            || [ "$(wc -l <"$PCT_TMP/shard.$s.names" 2>/dev/null || echo -1)" -ne "${#sn[@]}" ] \
+            || ! mkdir -p "$PCT_TMP/shard.$s.tmp" 2>/dev/null \
+            || [ ! -d "$PCT_TMP/shard.$s.tmp" ]; then
+            echo "precommit-tests: cannot prepare shard $((s + 1))/$k under $PCT_TMP; no shard was started" >&2
+            return 1
+        fi
+        total=$((total + ${#sn[@]}))
+    done
+    if [ "$total" -ne "$#" ]; then
+        echo "precommit-tests: shard preparation covers $total of $# selected tests; no shard was started" >&2
+        return 1
+    fi
+    t0="$(now)"
+    for ((s = 0; s < k; s++)); do
+        mapfile -t sn <<<"${shard_lists[s]}"
         TMPDIR="$PCT_TMP/shard.$s.tmp" PYTHONUNBUFFERED=1 "${UNIGNORE[@]}" python3 ci/tools/run_named.py --nginx-binary "$NGX_OBJS/nginx" \
             ${MODULE_ARG[@]+"${MODULE_ARG[@]}"} --port "$((PORT + PORT_BAND * s))" \
             ${srv[@]+"${srv[@]}"} ${faultflag[@]+"${faultflag[@]}"} "${sn[@]}" \

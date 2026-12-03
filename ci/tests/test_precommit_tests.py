@@ -535,6 +535,10 @@ args = sys.argv[1:]
 port = args[args.index("--port") + 1]
 names = [a for a in args if a.startswith("test_")]
 print("RUN", *args)
+launch_log = os.environ.get("FAKE_LAUNCH_LOG")
+if launch_log:
+    with open(launch_log, "a", encoding="utf-8") as fh:
+        fh.write(port + "\\n")
 hang = os.environ.get("FAKE_HANG")
 if os.environ.get("FAKE_FIXTURE"):
     # Stand-in for run_named.py's TemporaryDirectory fixture tree, created in
@@ -668,6 +672,40 @@ class AreaShards(unittest.TestCase):
                 out.append((int(a[a.index("--port") + 1]),
                             [x for x in a if x.startswith("test_")], a))
         return out
+
+    @property
+    def launch_log(self):
+        return self.root / "launches"
+
+    def _shim(self, name, body):
+        f = self.root / "bin" / name
+        f.write_text("#!/bin/bash\n" + body)
+        f.chmod(0o755)
+
+    def _assert_prep_failure(self, r):
+        # Runner stdout is redirected into shard files that a failed
+        # preparation never replays, so check the launch marker file.
+        self.assertFalse(self.launch_log.exists(), "a runner was launched")
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("precommit-tests: cannot prepare shard", r.stderr)
+        self.assertIn("no shard was started", r.stderr)
+        self.assertEqual(self.runs(r), [], r.stdout)  # no runner launched
+        self.assertNotIn("PASS", r.stdout)
+
+    def test_unusable_shard_tmpdir_fails_closed_before_any_launch(self):
+        # mkdir of the LAST shard's tmp dir fails: no earlier shard may start.
+        k = selector_default("SHARDS")
+        self._shim("mkdir", f'case "${{*: -1}}" in *shard.{k - 1}.tmp) exit 1;; esac\n'
+                            'exec /bin/mkdir "$@"\n')
+        self._assert_prep_failure(self.run_sel(FAKE_LAUNCH_LOG=str(self.launch_log)))
+
+    def test_unwritable_shard_names_fails_closed_before_any_launch(self):
+        # A directory squats on the last shard's names path: the write fails.
+        k = selector_default("SHARDS")
+        self._shim("mktemp", 'd="$(/usr/bin/mktemp "$@")" || exit 1\n'
+                             f'/bin/mkdir "$d/shard.{k - 1}.names"\n'
+                             'printf "%s\\n" "$d"\n')
+        self._assert_prep_failure(self.run_sel(FAKE_LAUNCH_LOG=str(self.launch_log)))
 
     def test_partition_runs_every_test_exactly_once(self):
         r = self.run_sel()
