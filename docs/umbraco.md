@@ -18,7 +18,7 @@ cache_turbo_backend umbraco;
 | Check | Values |
 | --- | --- |
 | URI prefixes | `/umbraco` |
-| Cookie substrings | `UMB_UCONTEXT`, `UMB_EXTLOGIN`, `UMB_PREVIEW`, `UMB-WEBSITE-PREVIEW-ACCEPT`, `UMB-XSRF-V`, `UMB_SESSION`, `umbAccessToken`, `umbRefreshToken`, `umbPkceCode`, `.AspNetCore.Identity.Application` |
+| Cookie substrings | `UMB_UCONTEXT=`, `UMB_EXTLOGIN=`, `UMB_PREVIEW=`, `UMB-WEBSITE-PREVIEW-ACCEPT=`, `UMB-XSRF-V=`, `UMB_SESSION=`, `umbAccessToken`, `umbRefreshToken`, `umbPkceCode`, `.AspNetCore.Identity.Application=` |
 | Query args | — |
 
 Umbraco 17 stores back-office access, refresh and PKCE material in secure
