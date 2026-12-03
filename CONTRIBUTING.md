@@ -82,6 +82,24 @@ Three steps, each tool exactly once:
    `PRECOMMIT_TEST_SHARDS` that leaves the safe range exits 2 even for a
    docs-only commit.
 
+Pre-commit wall budgets are advisory, one per `@area` group, in
+`ci/tools/precommit-area-budgets.tsv` (area, budget_s, measured_s, date,
+runner note). A budget is `ceil((measured warm wall + 7) * 1.2)`: the measured
+test wall, about 7 seconds of hook overhead and 20% headroom. The area wall is
+the whole `@area` row (test enumeration, fault gating, every shard and the log
+replay), not the other rows or linters. When the wall is strictly greater than
+the budget (equal is within budget) `precommit-tests.sh` prints one stderr
+`WARN area <area> wall <s>s exceeds budget <n>s (source ...)` line; an area with
+no row prints a note, a missing or malformed budget file a `WARN`. Neither a
+budget nor its report changes the exit code or skips a test. An over-budget area
+is never fixed by narrowing a mapping or dropping a test; re-measure instead:
+build once with `ci/tools/ci-build.sh nginx 1.31.3 nginx` in a quiet container
+(`eilandert/goldenimage:ci`, uid 1000, no CI run in progress), run
+`ci/tools/precommit-tests.sh --files <file mapped to the area>` twice (a run
+under 2 seconds is a stale-build SKIP, not a measurement), take the larger
+`area <name> wall` line and update the row. `PRECOMMIT_AREA_BUDGETS=<file>`
+selects another budget file.
+
 Knobs: `PRECOMMIT_TESTS=require` turns a missing build or tool into a failure,
 `PRECOMMIT_TESTS=off` skips step 3. `AST_GREP_ESSENTIALS=<dir>` points step 1 at
 a checkout of `myguard-labs/ast-grep-essentials` (default
