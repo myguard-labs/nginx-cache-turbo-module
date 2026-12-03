@@ -100,6 +100,15 @@ under 2 seconds is a stale-build SKIP, not a measurement), take the larger
 `area <name> wall` line and update the row. `PRECOMMIT_AREA_BUDGETS=<file>`
 selects another budget file.
 
+The L2 HTTP/2 abort arms (`*_h2_*`, `*_http2`) and the `hostile_http2` matrix
+need `--with-http_v2_module`, which `ci-build.sh`'s `nginx` mode clears. On such
+a build `@area l2` and `@area hostile_http2` print one `*** SKIP *** (NOT RUN)
+http2-only <test>` line per dropped test and exit 0; under
+`PRECOMMIT_TESTS=require` the group fails. The set is a name rule in
+`h2_only_names` (`run_all` has no such gate). Measure those two areas on an
+HTTP/2 build, for example `ci/tools/ci-build.sh nginx 1.31.3 debug`. An empty
+`measured_s` or `date` field in a budget row is shown as `?` in the WARN line.
+
 Knobs: `PRECOMMIT_TESTS=require` turns a missing build or tool into a failure,
 `PRECOMMIT_TESTS=off` skips step 3. `AST_GREP_ESSENTIALS=<dir>` points step 1 at
 a checkout of `myguard-labs/ast-grep-essentials` (default
