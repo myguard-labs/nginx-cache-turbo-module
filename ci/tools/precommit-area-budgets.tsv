@@ -2,8 +2,8 @@
 # area<TAB>budget_s<TAB>measured_s<TAB>date<TAB>runner/env note. budget_s = ceil((measured_s + 7) * 1.2):
 # measured warm @area wall, ~7s hook overhead, 20% headroom. Exceeding a budget only prints a WARN;
 # never narrow a mapping or drop a test to fit. Re-measure: see CONTRIBUTING.md (pre-commit budgets).
-# No row (note only): l2 (the plain build lacks http_v2, the h2 arms fail) and hostile_http2 (its arms
-# skip in 0.6s on the plain build, a SKIP not a measurement); they need a build with those modules.
+# l2 and hostile_http2 are measured on an http_v2 build (ci-build.sh debug mode; the nginx mode clears
+# http_v2, where their h2 tests are a loud SKIP).
 core	23	11.8	2026-12-03	goldenimage:ci uid1000 plain nginx-1.31.3 shards=4 main 671195a max of 2 warm runs
 breaker	22	10.5	2026-12-03	goldenimage:ci uid1000 plain nginx-1.31.3 shards=4 main 671195a max of 2 warm runs
 tune	40	25.7	2026-12-03	goldenimage:ci uid1000 plain nginx-1.31.3 shards=4 main 671195a max of 2 warm runs
@@ -16,3 +16,5 @@ hostile_http	23	11.6	2026-12-03	goldenimage:ci uid1000 plain nginx-1.31.3 shards
 hostile_l2	43	28.2	2026-12-03	goldenimage:ci uid1000 plain nginx-1.31.3 shards=4 main 671195a max of 2 warm runs
 hostile_l2_tls	17	6.6	2026-12-03	goldenimage:ci uid1000 plain nginx-1.31.3 shards=4 main 671195a max of 2 warm runs
 hostile_origin	25	13.0	2026-12-03	goldenimage:ci uid1000 plain nginx-1.31.3 shards=4 main 671195a max of 2 warm runs
+l2	119	91.5	2026-12-03	goldenimage:ci uid1000 http_v2 debug-mode nginx-1.31.3 shards=4 main 7ef2079 max of 2 warm runs; tmp path lengthened HPACK :path locally (admin_warm_h2 arms fail on the hook's long tmp path)
+hostile_http2	31	18.6	2026-12-03	goldenimage:ci uid1000 http_v2 debug-mode nginx-1.31.3 shards=4 main 7ef2079 max of 2 warm runs

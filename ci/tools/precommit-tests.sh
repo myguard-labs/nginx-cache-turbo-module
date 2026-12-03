@@ -35,6 +35,16 @@
 #   -DNGX_HTTP_CACHE_TURBO_TEST_FAULTS=1 an @area run drops them with one
 #   visible "SKIP fault-only" line each; on a fault build they run and
 #   run_named.py gets --fault-injection (as CI passes it).
+#   HTTP/2 arms: run_all has no gate for them (CI always builds with http_v2),
+#   so the set is the narrowest source rule (h2_only_names: a test block that
+#   names an h2 abort kind, require_http2, the hostile_http2 matrix, ...).
+#   On a build whose `nginx -V` lacks
+#   --with-http_v2_module (ci-build.sh's default `nginx` mode) an @area run drops
+#   them with one "*** SKIP *** (NOT RUN) http2-only <test>" line each (rc 0); under
+#   PRECOMMIT_TESTS=require the group FAILS instead. On an http_v2 build they run
+#   and still fail when broken. Without this gate @area hostile_http2 would be a
+#   silent PASS in <1s on a plain build (the matrix only prints its own
+#   "H2-ARM skip" line); its budget row is measured on an http_v2 build.
 #   An @area group is also SKIPPED (FAIL under require) when the build is older
 #   than the module sources it exercises (stale build; rebuild first).
 #   An unmatched src/ path falls back to @make-check; any other unmatched
@@ -393,6 +403,13 @@ use_build() {
     if [ -n "$NGX_CONF_ARGS" ] && grep -q 'NGX_HTTP_CACHE_TURBO_TEST_FAULTS=1' <<<"$NGX_CONF_ARGS"; then
         HAS_FAULTS=1
     fi
+    # HTTP/2 is a build property too: the abort arms need --with-http_v2_module
+    # (ci-build.sh's default `nginx` mode clears it; see h2_only_names).
+    HAS_H2=0
+    # A whole configure argument, never a substring (e.g. --prefix=/x/--with-http_v2_module).
+    if [ -n "$NGX_CONF_ARGS" ] && grep -qE -- '(^|[[:space:]])--with-http_v2_module([[:space:]]|$)' <<<"$NGX_CONF_ARGS"; then
+        HAS_H2=1
+    fi
     MODULE_ARG=()
     if [ -n "$MODULE" ] && [ "$STATIC_MODULE" = 0 ]; then
         MODULE_ARG=(--module "$MODULE")
@@ -453,6 +470,26 @@ fault_only_names() {
     python3 -I "$HERE/fault_only_tests.py" --root "$ROOT"
 }
 
+# HTTP/2-dependent tests of area file $1: the tests that reach
+# AbortNode.require_http2() (ci/tools/abort_fixture.py) or the hostile_http2
+# matrix. require_http2 ASSERTS on a build without --with-http_v2_module, and
+# the matrix only prints its own "H2-ARM skip" verdict and PASSES (a silent
+# no-op), so both are gated here. run_all() has no gate for them (CI always
+# builds with http_v2), so there is no set to derive from it; the narrowest
+# mechanical rule is the test's own source: a `def test_*` block (up to the next
+# top-level line) that names an h2 abort kind (h2_rst_stream, h2_close,
+# HTTP2_KINDS), require_http2, http2_style, H2Client, `_h2_`, `_http2(` or
+# `hostile_http2_` (comment-only lines are ignored). A test that loops over HTTP/1 and HTTP/2 kinds is dropped
+# whole: it would fail whole on such a build.
+h2_only_names() {
+    awk '
+        function flush() { if (name != "" && hit) print name }
+        /^[A-Za-z_@#]/ && !/^def test_/ { flush(); name = ""; hit = 0 }
+        /^def test_/ { flush(); name = $0; sub(/^def /, "", name); sub(/\(.*/, "", name); hit = 0 }
+        name != "" && !/^[[:space:]]*#/ && /h2_rst_stream|h2_close|HTTP2_KINDS|require_http2|http2_style|H2Client|_h2_|_http2\(|hostile_http2_/ { hit = 1 }
+        END { flush() }' "$ROOT/ci/tools/areas/$1.py"
+}
+
 # An override may be a bare name on PATH or a path; resolve it like the default.
 REDIS_BIN="$(command -v "${PRECOMMIT_REDIS_SERVER:-redis-server}" 2>/dev/null || true)"
 MC_BIN="$(command -v "${PRECOMMIT_MEMCACHED_SERVER:-memcached}" 2>/dev/null || true)"
@@ -475,7 +512,7 @@ area_budget_report() {
     out="$(awk -F'\t' -v a="$key" -v w="$wall" '
         /^[[:space:]]*(#|$)/ { next }
         { if (NF < 2 || $1 == "" || $2 !~ /^[0-9]+$/) { bad = bad (bad == "" ? "" : ",") NR; next }
-          if ($1 == a && !found) { found = 1; b = $2; m = $3; d = $4 } }
+          if ($1 == a && !found) { found = 1; b = $2; m = ($3 == "" ? "?" : $3); d = ($4 == "" ? "?" : $4) } }
         END {
             if (bad != "") print "BAD " bad
             if (!found) print "NONE"
@@ -769,6 +806,33 @@ run_one() {
                 done
                 all=("${kept[@]}")
                 [ "${#all[@]}" -gt 0 ] || { echo "precommit-tests: every test of @area ${cmd#@area } is fault-only; nothing runs on this build"; return 0; }
+            fi
+            # HTTP/2 arms need http_v2 in the build: loud SKIP each in auto mode,
+            # FAIL under require (a skipped arm must never look like coverage).
+            if [ "$HAS_H2" != 1 ]; then
+                : >"$PCT_TMP/h2gated"
+                # Only tests still selected count: one the fault gate above
+                # already dropped (loudly) must not also fail require here.
+                for a in ${cmd#@area }; do h2_only_names "$a"; done >"$PCT_TMP/h2all"
+                for n in "${all[@]}"; do
+                    grep -qxF -- "$n" "$PCT_TMP/h2all" && echo "$n" >>"$PCT_TMP/h2gated"
+                done
+                if [ -s "$PCT_TMP/h2gated" ]; then
+                    if [ "$MODE" = require ]; then
+                        echo "precommit-tests: FAIL (PRECOMMIT_TESTS=require): build lacks --with-http_v2_module; $(wc -l <"$PCT_TMP/h2gated") HTTP/2 test(s) of @area ${cmd#@area } cannot run (first: $(head -1 "$PCT_TMP/h2gated"))" >&2
+                        return 1
+                    fi
+                    kept=()
+                    for n in "${all[@]}"; do
+                        if grep -qxF -- "$n" "$PCT_TMP/h2gated"; then
+                            echo "precommit-tests: *** SKIP *** (NOT RUN) http2-only $n (build lacks --with-http_v2_module; rebuild with HTTP/2 to run it)"
+                        else
+                            kept+=("$n")
+                        fi
+                    done
+                    all=("${kept[@]}")
+                    [ "${#all[@]}" -gt 0 ] || { echo "precommit-tests: every test of @area ${cmd#@area } is http2-only; nothing runs on this build"; return 0; }
+                fi
             fi
             run_area "${all[@]}" ;;
         "@fuzz-replay") fuzz_replay ;;

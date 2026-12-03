@@ -1702,6 +1702,112 @@ class AreaShards(unittest.TestCase):
                          r"ports 20224-20479\n")
 
 
+class Http2Gate(unittest.TestCase):
+    """CT-PRECOMMIT-L2-H2-GATE: tests that need --with-http_v2_module are a loud
+    SKIP on a build without it (FAIL under require) and still selected on one
+    with it. The set comes from each test's own source (h2_only_names)."""
+
+    # name -> body: an h2 kind in the name, a loop over kinds (name carries no
+    # h2 marker), a require_http2 call, the hostile matrix (by name) and two
+    # plain tests (an http1 one and one that only mentions "http" in a comment).
+    BODIES = {
+        "test_l2_abort_redis_get_basic": "    pass\n",
+        "test_l2_abort_redis_get_h2_close_before": "    run_abort_arm(1)\n",
+        "test_l2_abort_cold_wait_before_first_wake":
+            "    for kind in (\"http1_rst\", \"h2_rst_stream\"):\n        pass\n",
+        "test_l2_abort_clean_one": "    rig.node.require_http2()\n",
+        "test_hostile_http2_matrix": "    pass\n",
+        "test_l2_abort_scan_walk_x": "    # http only; the h2 twin calls require_http2\n    pass\n",
+    }
+    H2 = ["test_l2_abort_redis_get_h2_close_before", "test_l2_abort_cold_wait_before_first_wake",
+          "test_l2_abort_clean_one", "test_hostile_http2_matrix"]
+    PLAIN_NAMES = ["test_l2_abort_redis_get_basic", "test_l2_abort_scan_walk_x"]
+    N = AreaShards.N
+
+    def setUp(self):
+        AreaShards.setUp(self)
+        self.names = list(self.BODIES)
+        self.write_area(self.names)
+        self.set_build("NGX_HTTP_CACHE_TURBO_TEST_FAULTS=1")
+
+    def write_area(self, names):
+        (self.root / "ci/tools/areas/fx.py").write_text(
+            "".join(f"def {n}():\n{self.BODIES[n]}" for n in names))
+
+    def set_build(self, text):
+        self.ngx.write_text(f"#!/bin/sh\necho '{text}'\n")
+
+    def run_sel(self, **env):
+        return AreaShards.run_sel(self, **env)
+
+    def ran(self, r):
+        return sorted(n for _, names, _ in AreaShards.runs(r) for n in names)
+
+    def test_plain_build_skips_every_h2_arm_loudly_and_passes(self):
+        r = self.run_sel(PRECOMMIT_TESTS="auto")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for n in self.H2:
+            self.assertEqual(r.stdout.count(f"*** SKIP *** (NOT RUN) http2-only {n} "), 1, r.stdout)
+        self.assertEqual(self.ran(r), sorted(self.PLAIN_NAMES))
+
+    def test_plain_build_under_require_fails_and_runs_nothing(self):
+        r = self.run_sel(PRECOMMIT_TESTS="require")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("PRECOMMIT_TESTS=require): build lacks --with-http_v2_module; 4 HTTP/2", r.stderr)
+        self.assertEqual(self.ran(r), [])
+
+    def test_flag_inside_another_argument_is_not_an_http2_build(self):
+        self.set_build("--prefix=/tmp/--with-http_v2_module --with-debug")
+        r = self.run_sel(PRECOMMIT_TESTS="require")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.ran(r), [])
+
+    def test_http2_build_among_other_arguments_selects_every_arm(self):
+        self.set_build("configure arguments: --with-debug --with-http_v2_module --with-http_ssl_module")
+        r = self.run_sel(PRECOMMIT_TESTS="require")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.ran(r), sorted(self.names))
+
+    def test_fault_dropped_h2_test_does_not_fail_require_again(self):
+        # A test that is both h2-only and fault-only: the fault gate already
+        # dropped it, so under require only the remaining h2 tests count.
+        self.write_area(self.PLAIN_NAMES + [self.H2[0]])
+        self.set_build("--with-debug")
+        (self.root / "ci/tools/test_runtime.py").write_text(
+            "def run_all(ng, origin):\n"
+            "    if ng.fault_injection:\n"
+            f"        {self.H2[0]}()\n")
+        r = self.run_sel(PRECOMMIT_TESTS="require")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"SKIP fault-only {self.H2[0]}", r.stdout)
+        self.assertNotIn("http2-only", r.stdout)
+        self.assertEqual(self.ran(r), sorted(self.PLAIN_NAMES))
+
+    def test_http2_build_selects_every_h2_arm(self):
+        self.set_build("--with-http_v2_module")
+        r = self.run_sel(PRECOMMIT_TESTS="require")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("http2-only", r.stdout)
+        self.assertEqual(self.ran(r), sorted(self.names))
+
+    def test_failing_h2_arm_on_http2_build_still_fails(self):
+        self.set_build("--with-http_v2_module")
+        r = self.run_sel(FAKE_FAIL=self.H2[0])
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+
+    def test_failing_plain_arm_still_fails_with_the_skips_present(self):
+        r = self.run_sel(PRECOMMIT_TESTS="auto", FAKE_FAIL=self.PLAIN_NAMES[0])
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("http2-only " + self.H2[0], r.stdout)
+
+    def test_area_of_only_h2_arms_is_a_loud_skip_on_a_plain_build(self):
+        self.write_area(self.H2)
+        r = self.run_sel(PRECOMMIT_TESTS="auto")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("every test of @area fx is http2-only", r.stdout)
+        self.assertEqual(self.ran(r), [])
+
+
 class AreaBudgets(unittest.TestCase):
     """Advisory per-area wall budgets (CT-PRECOMMIT-AREA-BUDGETS): a report
     only, never an exit-code change, a skipped test or a failure."""
@@ -1775,6 +1881,15 @@ class AreaBudgets(unittest.TestCase):
         r = AreaShards.run_sel(self, PRECOMMIT_AREA_BUDGETS=str(self.root / "no-such.tsv"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("WARN area budget file not readable", r.stderr)
+
+    def test_empty_measured_or_date_field_prints_a_question_mark(self):
+        for rows in ("fx\t0\t\t2026-12-03\tn\n", "fx\t0\t1.0\t\tn\n", "fx\t0\t\t\tn\n"):
+            r = self.run_sel(rows)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            m = re.search(r"\(source [^ ]+, measured (\S+)s on (\S+); advisory", r.stderr)
+            self.assertIsNotNone(m, (rows, r.stderr))
+            self.assertEqual(m.groups(), ("1.0" if "1.0" in rows else "?",
+                                          "2026-12-03" if "2026" in rows else "?"), rows)
 
     def test_failing_area_stays_failed_and_is_not_masked_by_the_report(self):
         for rows in (self.row(0), self.row(100000)):
