@@ -559,8 +559,13 @@ if hang:
             "signal.signal(signal.SIGTERM, signal.SIG_IGN)\\n"
             "open(sys.argv[1], 'w').write(str(os.getpid()))\\n"
             "time.sleep(60)", os.path.join(hang, "child." + port)])
-    open(os.path.join(hang, "started." + port), "w").close()
+    # FAKE_PRE_ARM_SLEEP widens the window before the handler is armed. The
+    # started mark must come after it, inside the try: the hook is interrupted
+    # as soon as every started mark exists, and an earlier mark lets
+    # KeyboardInterrupt land outside the handler (no intr mark).
+    time.sleep(float(os.environ.get("FAKE_PRE_ARM_SLEEP", "0")))
     try:
+        open(os.path.join(hang, "started." + port), "w").close()
         time.sleep(60)
     except KeyboardInterrupt:
         open(os.path.join(hang, "intr." + port), "w").close()
@@ -718,7 +723,7 @@ class AreaShards(unittest.TestCase):
                 self.assertIn(f"PASS {n}", r.stdout)
 
     def interrupt_run(self, ignore_int=False, spawn=False, sig=signal.SIGINT,
-                      fixture_tmp=None):
+                      fixture_tmp=None, pre_arm=None):
         """Start a hanging sharded run, send sig, return (rc, secs, marks).
 
         ignore_int makes the fake shards ignore SIGINT (a stuck shard); spawn
@@ -737,6 +742,8 @@ class AreaShards(unittest.TestCase):
             env["FAKE_IGNORE_INT"] = "1"
         if spawn:
             env["FAKE_SPAWN"] = "int" if spawn == "int" else "1"
+        if pre_arm is not None:
+            env["FAKE_PRE_ARM_SLEEP"] = str(pre_arm)
         if fixture_tmp is not None:
             env["TMPDIR"] = str(fixture_tmp)
             env["FAKE_FIXTURE"] = "1"
@@ -756,12 +763,14 @@ class AreaShards(unittest.TestCase):
                 deadline = time.monotonic() + 20
                 while len(list(marks.glob("started.*"))) < k and time.monotonic() < deadline:
                     time.sleep(0.1)
-                self.assertEqual(len(list(marks.glob("started.*"))), k)
+                self.assertEqual(len(list(marks.glob("started.*"))), k,
+                                 self.marks_diag(marks, None))
                 if spawn:  # the descendants publish their pid after the leader
                     while (len(list(marks.glob(CHILD_PID))) < k
                            and time.monotonic() < deadline):
                         time.sleep(0.05)
-                    self.assertEqual(len(list(marks.glob(CHILD_PID))), k)
+                    self.assertEqual(len(list(marks.glob(CHILD_PID))), k,
+                                     self.marks_diag(marks, None))
                     time.sleep(0.3)  # let every pid file be written in full
                 t0 = time.monotonic()
                 p.send_signal(sig)
@@ -776,6 +785,20 @@ class AreaShards(unittest.TestCase):
                 # On success the kill is deferred so the survivor assertions
                 # run first (a group kill here would hide a leak).
                 self.addCleanup(self.reap_children, marks, p.pid)
+
+    @staticmethod
+    def marks_diag(marks, secs):
+        """Failure message naming which shard ports lack each mark."""
+        k = selector_default("SHARDS")
+        ports = [selector_default("PORT") + 64 * i for i in range(k)]
+        miss = {kind: [x for x in ports if not (marks / f"{kind}.{x}").exists()]
+                for kind in ("started", "intr")}
+        return (f"secs={secs} shards={k} ports without started mark="
+                f"{miss['started']} ports without intr mark={miss['intr']}")
+
+    def assert_intr_marks(self, marks, secs):
+        self.assertEqual(len(list(marks.glob("intr.*"))), selector_default("SHARDS"),
+                         self.marks_diag(marks, secs))
 
     @staticmethod
     def reap_children(marks, sid):
@@ -808,15 +831,15 @@ class AreaShards(unittest.TestCase):
         # A descendant that ignores SIGINT and SIGTERM (a hung nginx) must be
         # killed with its shard's group; the hook still exits 130.
         rc, secs, marks = self.interrupt_run(ignore_int=True, spawn=True)
-        self.assertEqual(rc, 130)
-        self.assertLess(secs, 20)
+        self.assertEqual(rc, 130, self.marks_diag(marks, secs))
+        self.assertLess(secs, 20, self.marks_diag(marks, secs))
         self.assert_no_survivor(marks)
 
     def test_terminate_leaves_no_shard_descendant(self):
         rc, secs, marks = self.interrupt_run(ignore_int=True, spawn=True,
                                              sig=signal.SIGTERM)
-        self.assertEqual(rc, 143)
-        self.assertLess(secs, 20)
+        self.assertEqual(rc, 143, self.marks_diag(marks, secs))
+        self.assertLess(secs, 20, self.marks_diag(marks, secs))
         self.assert_no_survivor(marks)
 
     def test_forced_stop_leaves_no_shard_fixture_tree(self):
@@ -826,9 +849,9 @@ class AreaShards(unittest.TestCase):
         # assertion is deterministic and covers every depth.
         scratch = self.root / "scratch"
         scratch.mkdir()
-        rc, _, marks = self.interrupt_run(ignore_int=True, spawn=True,
-                                          fixture_tmp=scratch)
-        self.assertEqual(rc, 130)
+        rc, secs, marks = self.interrupt_run(ignore_int=True, spawn=True,
+                                             fixture_tmp=scratch)
+        self.assertEqual(rc, 130, self.marks_diag(marks, secs))
         self.assert_no_survivor(marks)
         self.assertEqual(sorted(str(x) for x in scratch.rglob("cache-turbo-named-*")), [])
         self.assertEqual(list(scratch.iterdir()), [])  # the hook's own tree is gone too
@@ -836,11 +859,12 @@ class AreaShards(unittest.TestCase):
     def test_interrupt_signals_the_whole_shard_group_gracefully(self):
         # The leader and its descendant both handle SIGINT: the group signal
         # must reach the descendant, not only the leader.
-        rc, _, marks = self.interrupt_run(spawn="int")
-        self.assertEqual(rc, 130)
-        self.assertEqual(len(list(marks.glob("intr.*"))), selector_default("SHARDS"))
+        rc, secs, marks = self.interrupt_run(spawn="int")
+        self.assertEqual(rc, 130, self.marks_diag(marks, secs))
+        self.assert_intr_marks(marks, secs)
         # Each descendant itself received SIGINT (not only the leader).
-        self.assertEqual(len(list(marks.glob("child.*.int"))), selector_default("SHARDS"))
+        self.assertEqual(len(list(marks.glob("child.*.int"))), selector_default("SHARDS"),
+                         self.marks_diag(marks, secs))
         self.assert_no_survivor(marks)
 
     def test_wait_n_without_a_pid_does_not_abort_a_passing_group(self):
@@ -861,18 +885,28 @@ class AreaShards(unittest.TestCase):
         # python then never raises KeyboardInterrupt; the selector must undo
         # that or Ctrl-C waits for every shard to finish.
         rc, secs, marks = self.interrupt_run()
-        self.assertEqual(rc, 130)
-        self.assertLess(secs, 20)
-        self.assertEqual(len(list(marks.glob("intr.*"))), selector_default("SHARDS"))
+        self.assertEqual(rc, 130, self.marks_diag(marks, secs))
+        self.assertLess(secs, 20, self.marks_diag(marks, secs))
+        self.assert_intr_marks(marks, secs)
+
+    def test_interrupt_before_the_handler_is_armed_still_marks_every_shard(self):
+        # Regression: a shard descheduled between its start and the armed
+        # handler (here forced by a 1.5 s pre-arm sleep) must not publish its
+        # started mark early, or the interrupt kills it outside the handler.
+        rc, secs, marks = self.interrupt_run(pre_arm=1.5)
+        self.assertEqual(rc, 130, self.marks_diag(marks, secs))
+        self.assertLess(secs, 20, self.marks_diag(marks, secs))
+        self.assert_intr_marks(marks, secs)
 
     def test_interrupt_of_a_stuck_shard_is_bounded(self):
         # Shards that keep ignoring SIGINT are terminated after the grace
         # period instead of the hook waiting for the whole test list.
         rc, secs, marks = self.interrupt_run(ignore_int=True)
-        self.assertEqual(rc, 130)
-        self.assertGreater(secs, 4)  # the grace period was really used
-        self.assertLess(secs, 20)
-        self.assertEqual(list(marks.glob("intr.*")), [])  # SIGINT was ignored
+        self.assertEqual(rc, 130, self.marks_diag(marks, secs))
+        self.assertGreater(secs, 4, self.marks_diag(marks, secs))  # grace was used
+        self.assertLess(secs, 20, self.marks_diag(marks, secs))
+        self.assertEqual(list(marks.glob("intr.*")), [],  # SIGINT was ignored
+                         self.marks_diag(marks, secs))
 
     def test_teardown_failure_of_a_shard_fails_group(self):
         k = selector_default("SHARDS")
