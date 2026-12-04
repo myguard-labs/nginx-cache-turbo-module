@@ -2,6 +2,8 @@
  * SPDX-License-Identifier: BSD-2-Clause */
 #include "stats_test_types.h"
 #include "ngx_http_cache_turbo_stats_schema.h"
+/* The test must exercise the renderer and check results under -DNDEBUG. */
+#undef NDEBUG
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +19,7 @@ main(int argc, char **argv)
     char (*slot_labels)[256];
     ngx_atomic_uint_t value;
     ngx_flag_t prometheus;
+    ngx_int_t rc;
     const u_char controls[] = {0, 1, 9, 10, 13, 31, '"', '\\', 'x'};
     u_char worst[255];
     ngx_uint_t count, j;
@@ -78,13 +81,15 @@ main(int argc, char **argv)
     assert(writer.error == NGX_ERROR && writer.len == 0);
 
     for (prometheus = 0; prometheus <= 1; prometheus++) {
-        assert(ngx_http_cache_turbo_stats_render(&snapshot, zone, prometheus, 1,
-                   NULL, SIZE_MAX, &budget) == NGX_OK);
+        rc = ngx_http_cache_turbo_stats_render(&snapshot, zone, prometheus, 1,
+                   NULL, SIZE_MAX, &budget);
+        assert(rc == NGX_OK);
         buffer = malloc(budget + 16);
         assert(buffer != NULL);
         memset(buffer, 0xa5, budget + 16);
-        assert(ngx_http_cache_turbo_stats_render(&snapshot, zone, prometheus, 0,
-                   buffer, budget, &length) == NGX_OK);
+        rc = ngx_http_cache_turbo_stats_render(&snapshot, zone, prometheus, 0,
+                   buffer, budget, &length);
+        assert(rc == NGX_OK);
         assert(length <= budget);
         if (fprintf(stderr, "STATS_BUDGET %u %zu %zu\n", (unsigned) prometheus, budget, length) < 0) {
             return 1;
@@ -96,20 +101,23 @@ main(int argc, char **argv)
         assert(i == length);
         /* One byte below ACTUAL size, independent of pessimistic budget slack. */
         memset(buffer, 0xa5, budget + 16);
-        assert(ngx_http_cache_turbo_stats_render(&snapshot, zone, prometheus, 0,
-                   buffer, length - 1, &short_length) == NGX_ERROR);
+        rc = ngx_http_cache_turbo_stats_render(&snapshot, zone, prometheus, 0,
+                   buffer, length - 1, &short_length);
+        assert(rc == NGX_ERROR);
         for (i = length - 1; i < budget + 16; i++) {
             assert(buffer[i] == 0xa5);
         }
-        assert(ngx_http_cache_turbo_stats_render(&snapshot, zone, prometheus, 1,
-                   NULL, 0, &short_length) == NGX_ERROR);
+        rc = ngx_http_cache_turbo_stats_render(&snapshot, zone, prometheus, 1,
+                   NULL, 0, &short_length);
+        assert(rc == NGX_ERROR);
         free(buffer);
     }
     free(slot_labels);
     free(snapshot.vhosts);
     snapshot.vhosts = NULL; snapshot.vhost_count = 1;
-    assert(ngx_http_cache_turbo_stats_render(&snapshot, zone, 0, 1,
-               NULL, SIZE_MAX, &budget) == NGX_ERROR);
+    rc = ngx_http_cache_turbo_stats_render(&snapshot, zone, 0, 1,
+               NULL, SIZE_MAX, &budget);
+    assert(rc == NGX_ERROR);
     /* Count limit with valid backing storage, so only the limit can fail. */
     snapshot.vhosts = calloc(1025, sizeof(*snapshot.vhosts));
     assert(snapshot.vhosts != NULL);
@@ -117,11 +125,13 @@ main(int argc, char **argv)
         snapshot.vhosts[i].identity = (ngx_str_t) {1, (u_char *) "v"};
     }
     snapshot.vhost_count = 1024;
-    assert(ngx_http_cache_turbo_stats_render(&snapshot, zone, 0, 1,
-               NULL, SIZE_MAX, &budget) == NGX_OK);
+    rc = ngx_http_cache_turbo_stats_render(&snapshot, zone, 0, 1,
+               NULL, SIZE_MAX, &budget);
+    assert(rc == NGX_OK);
     snapshot.vhost_count = 1025;
-    assert(ngx_http_cache_turbo_stats_render(&snapshot, zone, 0, 1,
-               NULL, SIZE_MAX, &budget) == NGX_ERROR);
+    rc = ngx_http_cache_turbo_stats_render(&snapshot, zone, 0, 1,
+               NULL, SIZE_MAX, &budget);
+    assert(rc == NGX_ERROR);
     free(snapshot.vhosts);
     snapshot.vhost_count = 1;
     { ngx_http_cache_turbo_stats_vhost_t bad = {0};
@@ -130,14 +140,17 @@ main(int argc, char **argv)
       snapshot.vhosts = &bad;
       /* Label limit with real label bytes, so only the limit can fail. */
       bad.identity = (ngx_str_t) {255, label};
-      assert(ngx_http_cache_turbo_stats_render(&snapshot, zone, 0, 1,
-                 NULL, SIZE_MAX, &budget) == NGX_OK);
+      rc = ngx_http_cache_turbo_stats_render(&snapshot, zone, 0, 1,
+                 NULL, SIZE_MAX, &budget);
+      assert(rc == NGX_OK);
       bad.identity.len = 256;
-      assert(ngx_http_cache_turbo_stats_render(&snapshot, zone, 0, 1,
-                 NULL, SIZE_MAX, &budget) == NGX_ERROR);
+      rc = ngx_http_cache_turbo_stats_render(&snapshot, zone, 0, 1,
+                 NULL, SIZE_MAX, &budget);
+      assert(rc == NGX_ERROR);
       bad.identity = (ngx_str_t) {1, NULL};
-      assert(ngx_http_cache_turbo_stats_render(&snapshot, zone, 0, 1,
-                 NULL, SIZE_MAX, &budget) == NGX_ERROR);
+      rc = ngx_http_cache_turbo_stats_render(&snapshot, zone, 0, 1,
+                 NULL, SIZE_MAX, &budget);
+      assert(rc == NGX_ERROR);
     }
     writer = (ngx_http_cache_turbo_stats_writer_t) {escaped, 1, 0, 0};
     ngx_http_cache_turbo_stats_write(&writer, "x", 1);

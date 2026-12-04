@@ -292,6 +292,7 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--require-pool-retirement-log", action="store_true")
     args = parser.parse_args()
+    args.nginx_binary = args.nginx_binary.resolve()
     args.output.mkdir(parents=True, exist_ok=False)
     inputs = (args.nginx_binary, args.module, args.testkit_module, Path(__file__),
               Path(__file__).with_name("test_stats_vhost_registry.py"),
