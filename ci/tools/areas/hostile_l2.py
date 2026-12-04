@@ -72,6 +72,8 @@ from origin bodies and the whole matrix fails.  CTRL-MC-PLANTED-FRESH does the s
 over memcached (a well-formed VALUE reply), which also proves the harvested
 blob is a valid memcached value, so a memcached case that differs from it in
 one header field (key, flags, bytes) tests exactly that field.
+CTRL-MC-FLAGS-U32-MAX is the same control with flags = 4294967295, the
+accepting side of the MCGET-FLAGS-OVER-U32 boundary.
 
 Environment: HOSTILE_L2_ONLY=ID[,ID...] runs a subset; HOSTILE_L2_REPORT=path
 writes the per-case results as JSON.
@@ -374,20 +376,22 @@ def _mc_get_cases() -> list[Case]:
             p.key, p.same, nbytes=b"%d" % (len(_raw(p.same)) + 1))),
              needs_planted=True, note="waits for one byte more: timeout"),
         # The hit below differs from CTRL-MC-PLANTED-FRESH in one field only.
+        # HARD-L3c: mc_parse refuses each of them (NGX_ERROR), so the
+        # connection is closed, not pooled.
         Case("MCGET-FLAGS-OVER-U32", f,
              lambda p: hp.Step(reply=_value(p.key, p.same,
                                             flags=b"4294967296")),
-             needs_planted=True, expect_close=False,
-             note="flags is a 32-bit field"),
+             needs_planted=True,
+             note="flags is a 32-bit field: u32 max + 1"),
         Case("MCGET-FLAGS-HUGE", f,
              lambda p: hp.Step(reply=_value(p.key, p.same, flags=b"9" * 40)),
-             needs_planted=True, expect_close=False),
+             needs_planted=True),
         Case("MCGET-FLAGS-NONDIGIT", f,
              lambda p: hp.Step(reply=_value(p.key, p.same, flags=b"x1")),
-             needs_planted=True, expect_close=False),
+             needs_planted=True),
         Case("MCGET-VALUE-KEY-MISMATCH", f,
              lambda p: hp.Step(reply=_value(p.other_key, p.same)),
-             needs_planted=True, expect_close=False,
+             needs_planted=True,
              note="VALUE names another key, carries this key's blob"),
         Case("MCGET-VALUE-NO-END", f,
              lambda p: hp.Step(reply=_value(p.key, p.same)[:-5]),
@@ -491,6 +495,14 @@ def build_cases() -> list[Case]:
                       lambda p: hp.Step(reply=_value(p.key, p.same)),
                       expect_close=False, needs_planted=True,
                       note="negative control over memcached: P1 must fire"))
+    # The accepting side of the MCGET-FLAGS-OVER-U32 boundary: u32 max is a
+    # legal flags word, so nginx must serve the planted body exactly as for
+    # CTRL-MC-PLANTED-FRESH (a control: P1 must fire, the body be served).
+    cases.append(Case("CTRL-MC-FLAGS-U32-MAX", "mcctrl",
+                      lambda p: hp.Step(reply=_value(p.key, p.same,
+                                                     flags=b"4294967295")),
+                      expect_close=False, needs_planted=True,
+                      note="flags = u32 max is accepted: P1 must fire"))
     return cases
 
 
@@ -502,17 +514,6 @@ KNOWN_RED: dict[str, frozenset[str]] = {
     # binding (src/ngx_http_cache_turbo_internal.h CTB5 layout), so a
     # desynced or misrouted reply is indistinguishable from a hit.
     "GET-WRONG-KEY": frozenset({"P1-origin", "P2-no-l1"}),
-    # memcached `get`: mc_parse skips the flags field (never parsed or range
-    # checked), so a VALUE line with an out-of-range or non-digit flags field
-    # still serves the blob.
-    "MCGET-FLAGS-OVER-U32": frozenset({"P1-origin", "P2-no-l1"}),
-    "MCGET-FLAGS-HUGE": frozenset({"P1-origin", "P2-no-l1"}),
-    "MCGET-FLAGS-NONDIGIT": frozenset({"P1-origin", "P2-no-l1"}),
-    # The VALUE line's key is not compared with the requested key.
-    "MCGET-VALUE-KEY-MISMATCH": frozenset({"P1-origin", "P2-no-l1"}),
-    # A hit followed by an unsolicited END is served (the connection is
-    # closed, not pooled); Redis GET-TRAIL-BULK-FIRST refuses the same shape.
-    "MCGET-HIT-THEN-TRAIL": frozenset({"P1-origin", "P2-no-l1"}),
     # The read deadline is re-armed by the write handler on every readiness
     # event (build_cases, *-DRIP-REARM): a slow drip is never cut, and the
     # reply that completes after 3-4 s leaves the connection poolable.
@@ -520,7 +521,8 @@ KNOWN_RED: dict[str, frozenset[str]] = {
     "MCGET-DRIP-REARM": frozenset({"P4-closed", "P5-latency"}),
 }
 
-CONTROL_IDS = frozenset({"CTRL-PLANTED-FRESH", "CTRL-MC-PLANTED-FRESH"})
+CONTROL_IDS = frozenset({"CTRL-PLANTED-FRESH", "CTRL-MC-PLANTED-FRESH",
+                         "CTRL-MC-FLAGS-U32-MAX"})
 
 
 HARNESS_PROP = "H-fired"   # the armed command never arrived: not waivable

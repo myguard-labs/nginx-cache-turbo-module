@@ -57,6 +57,7 @@ def test_memcached_cases_present() -> None:
             "MCGET-HIT-THEN-TRAIL", "MCGET-TRAIL", "MCGET-TRAIL-LATE",
             "MCSET-SERVER-ERROR", "MCSET-CLIENT-ERROR", "MCSET-NOT-STORED",
             "MCSET-TRAIL", "MCSET-TRAIL-LATE", "CTRL-MC-PLANTED-FRESH",
+            "CTRL-MC-FLAGS-U32-MAX", "MCGET-FLAGS-HUGE",
             "GET-DRIP-REARM", "MCGET-DRIP-REARM"}
     assert not want - set(IDS), want - set(IDS)
     for c in CASES:
@@ -93,6 +94,44 @@ def test_strict_reply_cases_are_not_waived() -> None:
     strict |= {"LOCK-PLUS-QUEUED", "LOCK-PLUS-OKX", "LOCK-ACQUIRED-OK"}
     assert strict <= set(IDS), strict - set(IDS)
     assert not strict & set(hl.KNOWN_RED), strict & set(hl.KNOWN_RED)
+
+
+MC_STRICT = ("MCGET-FLAGS-OVER-U32", "MCGET-FLAGS-HUGE",
+             "MCGET-FLAGS-NONDIGIT", "MCGET-VALUE-KEY-MISMATCH",
+             "MCGET-HIT-THEN-TRAIL")
+
+
+def test_strict_mc_value_cases_are_not_waived() -> None:
+    """HARD-L3c: mc_parse refuses a VALUE line with a bad flags word or
+    another key, and a hit with bytes behind it.  None of those cases may be
+    parked in KNOWN_RED, and each refusal closes the connection."""
+    by_id = {c.id: c for c in CASES}
+    assert set(MC_STRICT) <= set(IDS), set(MC_STRICT) - set(IDS)
+    assert not set(MC_STRICT) & set(hl.KNOWN_RED)
+    for cid in MC_STRICT:
+        c = by_id[cid]
+        assert c.expect_close and not c.expect_reuse, cid
+        assert c.needs_planted and cid not in hl.CONTROL_IDS, cid
+
+
+def test_mc_flags_u32_boundary_pair() -> None:
+    """u32 max is the accepted side (a planted-body control: P1 must fire),
+    u32 max + 1 the refused side; otherwise both replies are identical."""
+    planted = hl.Planted(same=b"$1\r\nS\r\n", other=b"$1\r\nO\r\n",
+                         probe=b"$1\r\nP\r\n", key=b"hl:k",
+                         other_key=b"hl:o")
+    by_id = {c.id: c for c in CASES}
+    ok = by_id["CTRL-MC-FLAGS-U32-MAX"]
+    over = by_id["MCGET-FLAGS-OVER-U32"]
+    assert ok.id in hl.CONTROL_IDS and ok.family == "mcctrl"
+    assert not ok.expect_close and ok.needs_planted
+    assert ok.step(planted).reply == b"VALUE hl:k 4294967295 1\r\nS\r\nEND\r\n"
+    assert over.step(planted).reply == (
+        b"VALUE hl:k 4294967296 1\r\nS\r\nEND\r\n")
+    assert by_id["MCGET-VALUE-KEY-MISMATCH"].step(planted).reply.startswith(
+        b"VALUE hl:o 0 1\r\n")
+    assert by_id["MCGET-HIT-THEN-TRAIL"].step(planted).reply == (
+        b"VALUE hl:k 0 1\r\nS\r\nEND\r\nEND\r\n")
 
 
 def test_known_red_rows_name_real_cases_and_props() -> None:

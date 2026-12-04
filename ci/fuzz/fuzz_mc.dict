@@ -16,3 +16,6 @@ big="9999999999"
 # Streaming split mode: the value trailer a segment cut most often lands in.
 trailer="\x0d\x0aEND\x0d\x0a"
 server_error="SERVER_ERROR"
+# HARD-L3c: the u32 bound of the <flags> field, and one past it.
+flags_u32_max="4294967295"
+flags_u32_over="4294967296"

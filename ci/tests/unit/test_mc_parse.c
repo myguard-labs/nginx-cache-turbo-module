@@ -21,7 +21,8 @@ static int checks = 0;
         checks++;                                                            \
         if (!(cond)) {                                                       \
             failures++;                                                      \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, (msg));  \
+            (void) fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__,   \
+                           (msg));                                           \
         }                                                                    \
     } while (0)
 
@@ -33,6 +34,8 @@ parse_once(u_char *buf, size_t len, u_char **blob, size_t *blob_len,
 
     op.rbuf = buf;
     op.rlen = len;
+    op.key.data = (u_char *) "ct:k";
+    op.key.len = sizeof("ct:k") - 1;
     *blob = NULL;
     *blob_len = 0;
     *consumed = 0;
@@ -46,6 +49,10 @@ parse_dribbled(u_char *buf, size_t total, u_char **blob, size_t *blob_len,
 {
     size_t     delivered;
     ngx_int_t  rc = NGX_AGAIN;
+
+    *blob = NULL;
+    *blob_len = 0;
+    *consumed = 0;
 
     for (delivered = 1; delivered <= total; delivered++) {
         rc = parse_once(buf, delivered, blob, blob_len, consumed);
@@ -94,6 +101,33 @@ check_split_parity(const char *fixture, ngx_int_t expected,
     }
 }
 
+/* HARD-L3c: a complete hit followed by more bytes is refused one-shot, while
+ * a delivery that stops right after the frame sees an exact hit (the parser
+ * cannot know about bytes that have not arrived). */
+static void
+check_hit_then_trail(void)
+{
+    static const char  hit[] = "VALUE ct:k 0 5\r\nhello\r\nEND\r\n";
+    static const char  all[] = "VALUE ct:k 0 5\r\nhello\r\nEND\r\nEND\r\n";
+    u_char             buf[64];
+    u_char            *blob;
+    size_t             blob_len, consumed;
+    ngx_int_t          rc;
+
+    memcpy(buf, all, sizeof(all));
+
+    rc = parse_once(buf, sizeof(all) - 1, &blob, &blob_len, &consumed);
+    CHECK(rc == NGX_ERROR, "hit followed by an unsolicited END is refused");
+    CHECK(blob == NULL && blob_len == 0, "refused hit hands back no blob");
+
+    rc = parse_once(buf, sizeof(all) - 2, &blob, &blob_len, &consumed);
+    CHECK(rc == NGX_ERROR, "hit followed by a partial line is refused");
+
+    rc = parse_once(buf, sizeof(hit) - 1, &blob, &blob_len, &consumed);
+    CHECK(rc == NGX_OK && consumed == sizeof(hit) - 1 && blob_len == 5,
+          "the exact hit frame alone is a hit");
+}
+
 int
 main(void)
 {
@@ -116,9 +150,39 @@ main(void)
     check_split_parity("STORED\r\n", NGX_ERROR,
                        "SET ack is not accepted as a GET reply");
 
-    fprintf(stderr, "%d checks, %d failed\n", checks, failures);
+    /* HARD-L3c: <flags> is a decimal u32. */
+    check_split_parity("VALUE ct:k 4294967295 5\r\nhello\r\nEND\r\n", NGX_OK,
+                       "flags at u32 max parses as a hit");
+    check_split_parity("VALUE ct:k 0004294967295 5\r\nhello\r\nEND\r\n",
+                       NGX_OK, "leading zeros in flags stay within u32");
+    check_split_parity("VALUE ct:k 4294967296 5\r\nhello\r\nEND\r\n",
+                       NGX_ERROR, "flags one past u32 max is rejected");
+    check_split_parity("VALUE ct:k 4294967300 5\r\nhello\r\nEND\r\n",
+                       NGX_ERROR, "flags over u32 in the last digit is rejected");
+    check_split_parity("VALUE ct:k 99999999999999999999999 5\r\nhello\r\n"
+                       "END\r\n", NGX_ERROR, "huge flags are rejected");
+    check_split_parity("VALUE ct:k x1 5\r\nhello\r\nEND\r\n", NGX_ERROR,
+                       "non-digit flags are rejected");
+    check_split_parity("VALUE ct:k -1 5\r\nhello\r\nEND\r\n", NGX_ERROR,
+                       "negative flags are rejected");
+    check_split_parity("VALUE ct:k  5\r\nhello\r\nEND\r\n", NGX_ERROR,
+                       "empty flags are rejected");
+
+    /* HARD-L3c: the VALUE line must name the requested key. */
+    check_split_parity("VALUE ct:x 0 5\r\nhello\r\nEND\r\n", NGX_ERROR,
+                       "VALUE for another key is rejected");
+    check_split_parity("VALUE ct:kk 0 5\r\nhello\r\nEND\r\n", NGX_ERROR,
+                       "VALUE key extending the requested key is rejected");
+    check_split_parity("VALUE ct: 0 5\r\nhello\r\nEND\r\n", NGX_ERROR,
+                       "VALUE key prefix of the requested key is rejected");
+    check_split_parity("VALUE  0 5\r\nhello\r\nEND\r\n", NGX_ERROR,
+                       "empty VALUE key is rejected");
+
+    check_hit_then_trail();
+
+    (void) fprintf(stderr, "%d checks, %d failed\n", checks, failures);
     if (failures == 0) {
-        fprintf(stderr, "OK: memcached parser split-boundary parity\n");
+        (void) fprintf(stderr, "OK: memcached parser split-boundary parity\n");
     }
     return failures == 0 ? 0 : 1;
 }
