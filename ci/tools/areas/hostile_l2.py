@@ -45,8 +45,9 @@ Every case is judged on the same seven properties (PROPS):
   P7-lock     lock family only: the request parked for a peer's fill (zone
               lock_waits delta 1) exactly when the lock SET reply was the nil
               "$-1" (Case.lock_held), the one answer by which SET NX PX says
-              a peer holds the key.  "+OK" wins the regen; every other reply
-              -- a non-nil bulk, a bad length, -ERR, a timeout -- is a failed
+              a peer holds the key.  The exact "+OK" wins the regen; every
+              other reply -- another simple string ("+QUEUED", "+OKX"), a
+              non-nil bulk, a bad length, -ERR, a timeout -- is a failed
               lock channel and degrades to per-box single-flight, never to
               waiting out lock_timeout for a fill nobody owns
               (HARD-L-READLOCK-BULK).
@@ -301,12 +302,30 @@ def _common(fam: str, ok: bytes) -> list[Case]:
                  note="a peer holds the lock: wait for its fill"),
             Case(f"{up}-ACQUIRED-OK", fam, _s(b"+OK\r\n"),
                  expect_close=False, note="lock won: regenerate now"),
+            # HARD-L3a: only the exact "+OK" wins.  Another cleanly framed
+            # simple string is not SET's answer: no win, no pooling.
+            Case(f"{up}-PLUS-QUEUED", fam, _s(b"+QUEUED\r\n"),
+                 note="a MULTI-queued answer is not a lock win"),
+            Case(f"{up}-PLUS-OKX", fam, _s(b"+OKX\r\n"),
+                 note="'+OK' prefix only: not a lock win"),
         ]
     elif scan:
         cases += [
             Case(f"{up}-TYPE-NIL", fam, _s(b"$-1\r\n"), admin=fail),
+            # HARD-L3b: the cursor is a non-empty decimal within u64, or
+            # the walk fails without echoing it into the next page.
             Case(f"{up}-CURSOR-NONDIGIT", fam,
                  _s(b"*2\r\n$1\r\nx\r\n*0\r\n"), admin=fail),
+            Case(f"{up}-CURSOR-EMPTY", fam,
+                 _s(b"*2\r\n$0\r\n\r\n*0\r\n"), admin=fail),
+            Case(f"{up}-CURSOR-OVER-U64", fam,
+                 _s(b"*2\r\n$20\r\n18446744073709551616\r\n*0\r\n"),
+                 admin=fail),
+            Case(f"{up}-CURSOR-U64-MAX", fam,
+                 _s(b"*2\r\n$20\r\n18446744073709551615\r\n*0\r\n"),
+                 expect_close=False, expect_reuse=True,
+                 note="largest legal cursor: the walk carries it to the "
+                      "next page on the same connection"),
             Case(f"{up}-KEYS-NOT-ARRAY", fam,
                  _s(b"*2\r\n$1\r\n0\r\n$1\r\nk\r\n"), admin=fail),
             Case(f"{up}-KEYS-BADLEN", fam,
@@ -483,10 +502,6 @@ KNOWN_RED: dict[str, frozenset[str]] = {
     # binding (src/ngx_http_cache_turbo_internal.h CTB5 layout), so a
     # desynced or misrouted reply is indistinguishable from a hit.
     "GET-WRONG-KEY": frozenset({"P1-origin", "P2-no-l1"}),
-    # The walk cursor is not validated: a non-digit cursor ("x") is echoed
-    # into the next page's SCAN/SSCAN and the purge reports 200 success.
-    "SCAN-CURSOR-NONDIGIT": frozenset({"P1-origin"}),
-    "SSCAN-CURSOR-NONDIGIT": frozenset({"P1-origin"}),
     # memcached `get`: mc_parse skips the flags field (never parsed or range
     # checked), so a VALUE line with an out-of-range or non-digit flags field
     # still serves the blob.

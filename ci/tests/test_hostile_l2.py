@@ -39,8 +39,12 @@ def test_every_listed_family_present(fam: str) -> None:
     # DEL's own reply is an integer: it gets the simple-string wrong type.
     want.append("TYPE-SIMPLE" if fam in ("GET", "DEL") else "TYPE-INT")
     if fam in ("SCAN", "SSCAN"):
-        want += ["TYPE-NIL", "CURSOR-NONDIGIT", "KEYS-NOT-ARRAY",
+        want += ["TYPE-NIL", "CURSOR-NONDIGIT", "CURSOR-EMPTY",
+                 "CURSOR-OVER-U64", "CURSOR-U64-MAX", "KEYS-NOT-ARRAY",
                  "KEYS-BADLEN", "ARRAY-3"]
+    if fam == "LOCK":
+        want += ["TYPE-BULK", "HELD-NIL", "ACQUIRED-OK", "PLUS-QUEUED",
+                 "PLUS-OKX"]
     missing = [w for w in want if f"{fam}-{w}" not in IDS]
     assert not missing, missing
     assert "AUTH-EARLY-HIT" in IDS
@@ -78,6 +82,17 @@ def test_drip_bytes_stay_clear_of_the_deadline() -> None:
 def test_get_wrong_key_and_control_present() -> None:
     assert "GET-WRONG-KEY" in IDS
     assert hl.CONTROL_IDS <= set(IDS)
+
+
+def test_strict_reply_cases_are_not_waived() -> None:
+    """HARD-L3a/b fixed the lock "+OK" and walk-cursor checks: none of their
+    cases may be parked in KNOWN_RED."""
+    strict = {f"{fam}-{w}" for fam in ("SCAN", "SSCAN")
+              for w in ("CURSOR-NONDIGIT", "CURSOR-EMPTY", "CURSOR-OVER-U64",
+                        "CURSOR-U64-MAX")}
+    strict |= {"LOCK-PLUS-QUEUED", "LOCK-PLUS-OKX", "LOCK-ACQUIRED-OK"}
+    assert strict <= set(IDS), strict - set(IDS)
+    assert not strict & set(hl.KNOWN_RED), strict & set(hl.KNOWN_RED)
 
 
 def test_known_red_rows_name_real_cases_and_props() -> None:
@@ -193,6 +208,8 @@ def test_lock_reply_verdict_cases() -> None:
     ("LOCK-LEN-NEG2", 1, True),
     ("LOCK-ACQUIRED-OK", 0, False),
     ("LOCK-ACQUIRED-OK", 2, True),
+    ("LOCK-PLUS-QUEUED", 0, False),     # not "+OK": per-box regen
+    ("LOCK-PLUS-OKX", 1, True),         # must never park as held
     ("SET-TYPE-NIL", 3, False),         # not a lock case: no verdict
 ])
 def test_lock_verdict_problem(cid: str, delta: int, bad: bool) -> None:
@@ -203,7 +220,10 @@ def test_lock_verdict_problem(cid: str, delta: int, bad: bool) -> None:
 def test_mcget_crlf_split_must_be_accepted() -> None:
     c = next(c for c in CASES if c.id == "MCGET-CRLF-SPLIT")
     assert c.expect_reuse and not c.expect_close
-    assert not any(x.expect_reuse for x in CASES if x.id != c.id)
+    # The only other accepted-reply cases: the largest legal walk cursor,
+    # which the walk must carry to its next page on the same connection.
+    assert {x.id for x in CASES if x.expect_reuse} == {
+        c.id, "SCAN-CURSOR-U64-MAX", "SSCAN-CURSOR-U64-MAX"}
 
 
 def test_fire_publishes_command_and_time_together() -> None:
