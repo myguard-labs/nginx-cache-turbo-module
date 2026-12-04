@@ -875,3 +875,15 @@ def test_old_pahole_skip_stamp_forces_strict_make_to_remeasure(extractor):
     done = make_gen(extractor, opt_in=False)
     assert done.returncode == 0, done.stderr
     assert "extracted" not in done.stdout
+
+
+def test_old_pahole_unwritable_skip_stamp_fails_closed(extractor):
+    """An unrecordable skip must fail, not report SKIP and pass the build."""
+    old_tool_env(extractor, "v1.30")
+    stamp = extractor["unit"] / "generated_shm.skip"
+    stamp.mkdir()  # a directory at the stamp path makes the redirect fail
+    done = run_extractor(extractor)
+    assert done.returncode != 0
+    assert "cannot write skip stamp" in done.stderr
+    assert "SKIP (tool-version)" not in done.stderr
+    assert stamp.is_dir()

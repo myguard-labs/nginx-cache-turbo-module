@@ -365,10 +365,17 @@ pahole_old_tool_skip() {
 pahole_old_tool_skip_report() {
     local obj="$1" ver
     ver=$(pahole --version 2>/dev/null | head -1)
+    # Stamp first: a skip that cannot be recorded must not be reported or
+    # accepted, or a later strict make would trust an unmeasured include.
+    # Called from the main shell (never a $(...) subshell), so exit ends it.
+    if ! printf '%s\n' "node-size layout check skipped (pahole $ver < v1.31)" \
+            2>/dev/null >"$SKIP_STAMP"; then
+        echo "✗ cannot write skip stamp $SKIP_STAMP; refusing to skip the node-size layout check" >&2
+        exit 1
+    fi
     echo "SKIP (tool-version): host pahole $ver < v1.31 cannot read $obj;" \
          "node-size layout check NOT RUN (CI enforces it with dwarves >= 1.31)" >&2
     SKIPPED=1
-    echo "node-size layout check skipped (pahole $ver < v1.31)" >"$SKIP_STAMP"
 }
 
 # One stderr temp file per check_node_size call; the EXIT trap removes it on
