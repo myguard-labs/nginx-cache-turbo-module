@@ -12,7 +12,8 @@
 # plus the MAX_MEMBERS #define that sits among them (FRAME_MAX_DEPTH comes from
 # ngx_shim.h instead — see the awk rule below). They are captured in source order. _frame() is directly recursive, so the .inc emits a
 # forward declaration for it ahead of the bodies; the other three call nothing
-# but _resp_len(), which precedes them in source order. _frame_scan() calls
+# but _resp_len() (directly or through _resp_len_line()), both of which
+# precede them in source order. _frame_scan() calls
 # neither of the other two -- it is a standalone iterative walk over the op's
 # resume state -- but is captured for the same reason: fuzz production code
 # with no hand-copy.
@@ -97,7 +98,7 @@ awk '
         next
     }
     /^static (ngx_int_t|size_t)$/ { pending = 1; buf = $0 ORS; next }
-    pending && /^ngx_http_cache_turbo_redis_(get_reply_max|parse(_array|_scan|_bulk)?|resp_len|frame|frame_scan|frame_scan_prologue)\(/ {
+    pending && /^ngx_http_cache_turbo_redis_(get_reply_max|parse(_array|_scan|_bulk)?|resp_len(_line)?|frame|frame_scan|frame_scan_prologue)\(/ {
         capture = 1; pending = 0; printf "%s", buf; print; next
     }
     pending { pending = 0; buf = "" }
@@ -110,6 +111,7 @@ awk '
 # --- sanity: all three must be present and the file must end on a closing brace.
 for fn in \
     'ngx_http_cache_turbo_redis_resp_len(' \
+    'ngx_http_cache_turbo_redis_resp_len_line(' \
     'ngx_http_cache_turbo_redis_get_reply_max(' \
     'ngx_http_cache_turbo_redis_parse(' \
     'ngx_http_cache_turbo_redis_parse_scan(' \

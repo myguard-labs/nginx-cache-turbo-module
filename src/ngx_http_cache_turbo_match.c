@@ -546,7 +546,8 @@ ngx_http_cache_turbo_cookie_pred_one_split(u_char *name, size_t plen,
 
     /* Value = everything after '=' to the end of the pair, OWS-trimmed. */
     val = eq + 1;
-    while (val < name + plen && (*val == ' ' || *val == '\t')) {
+    /* consumed span, not name + plen: val > name (it starts past '=') */
+    while ((size_t) (val - name) < plen && (*val == ' ' || *val == '\t')) {
         val++;
     }
 
@@ -793,7 +794,8 @@ ngx_http_cache_turbo_cookie_value(u_char *data, size_t len, const char *name,
         }
 
         v = eq + 1;
-        while (v < pair + plen && (*v == ' ' || *v == '\t')) {
+        /* consumed span, not pair + plen: v > pair (it starts past '=') */
+        while ((size_t) (v - pair) < plen && (*v == ' ' || *v == '\t')) {
             v++;
         }
         val->data = v;
@@ -916,7 +918,8 @@ ngx_http_cache_turbo_cookie_index_parse_one(ngx_http_request_t *r,
         }
 
         v = eq + 1;
-        while (v < pair + plen && (*v == ' ' || *v == '\t')) {
+        /* consumed span, not pair + plen: v > pair (it starts past '=') */
+        while ((size_t) (v - pair) < plen && (*v == ' ' || *v == '\t')) {
             v++;
         }
 

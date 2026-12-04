@@ -11,8 +11,8 @@
  },
  "per_file_counts": {
   "gcc": {
-   "src/ngx_http_cache_turbo_redis.c": 15,
-   "src/ngx_http_cache_turbo_memcached.c": 2,
+   "src/ngx_http_cache_turbo_redis.c": 0,
+   "src/ngx_http_cache_turbo_memcached.c": 0,
    "src/ngx_http_cache_turbo_blob.c": 0,
    "src/ngx_http_cache_turbo_match.c": 6,
    "src/ngx_http_cache_turbo_vary.c": 4,
@@ -21,8 +21,8 @@
    "src/ngx_http_cache_turbo_filters.c": 7
   },
   "clang": {
-   "src/ngx_http_cache_turbo_redis.c": 19,
-   "src/ngx_http_cache_turbo_memcached.c": 2,
+   "src/ngx_http_cache_turbo_redis.c": 3,
+   "src/ngx_http_cache_turbo_memcached.c": 0,
    "src/ngx_http_cache_turbo_blob.c": 0,
    "src/ngx_http_cache_turbo_match.c": 6,
    "src/ngx_http_cache_turbo_vary.c": 4,
@@ -122,14 +122,6 @@
   },
   {
    "compiler": "clang",
-   "file": "src/ngx_http_cache_turbo_memcached.c",
-   "source": "src/ngx_http_cache_turbo_memcached.c",
-   "option": "-Wsign-conversion",
-   "message": "implicit conversion changes signedness: 'long' to 'size_t' (aka 'unsigned long')",
-   "count": 2
-  },
-  {
-   "compiler": "clang",
    "file": "src/ngx_http_cache_turbo_purge.c",
    "source": "src/ngx_http_cache_turbo_purge.c",
    "option": "-Wshadow",
@@ -151,38 +143,6 @@
    "option": "-Wshorten-64-to-32",
    "message": "implicit conversion loses integer precision: 'ngx_msec_t' (aka 'unsigned long') to '__useconds_t' (aka 'unsigned int')",
    "count": 3
-  },
-  {
-   "compiler": "clang",
-   "file": "src/ngx_http_cache_turbo_redis.c",
-   "source": "src/ngx_http_cache_turbo_redis.c",
-   "option": "-Wshorten-64-to-32",
-   "message": "implicit conversion loses integer precision: 'ngx_uint_t' (aka 'unsigned long') to 'unsigned int'",
-   "count": 1
-  },
-  {
-   "compiler": "clang",
-   "file": "src/ngx_http_cache_turbo_redis.c",
-   "source": "src/ngx_http_cache_turbo_redis.c",
-   "option": "-Wsign-conversion",
-   "message": "implicit conversion changes signedness: 'long' to 'size_t' (aka 'unsigned long')",
-   "count": 13
-  },
-  {
-   "compiler": "clang",
-   "file": "src/ngx_http_cache_turbo_redis.c",
-   "source": "src/ngx_http_cache_turbo_redis.c",
-   "option": "-Wsign-conversion",
-   "message": "implicit conversion changes signedness: 'ngx_atomic_int_t' (aka 'long') to 'ngx_atomic_uint_t' (aka 'unsigned long')",
-   "count": 1
-  },
-  {
-   "compiler": "clang",
-   "file": "src/ngx_http_cache_turbo_redis.c",
-   "source": "src/ngx_http_cache_turbo_redis.c",
-   "option": "-Wsign-conversion",
-   "message": "implicit conversion changes signedness: 'ngx_int_t' (aka 'long') to 'unsigned long'",
-   "count": 1
   },
   {
    "compiler": "clang",
@@ -282,14 +242,6 @@
   },
   {
    "compiler": "gcc",
-   "file": "src/ngx_http_cache_turbo_memcached.c",
-   "source": "src/ngx_http_cache_turbo_memcached.c",
-   "option": "-Wsign-conversion",
-   "message": "conversion to 'size_t' {aka 'long unsigned int'} from 'long int' may change the sign of the result",
-   "count": 2
-  },
-  {
-   "compiler": "gcc",
    "file": "src/ngx_http_cache_turbo_purge.c",
    "source": "src/ngx_http_cache_turbo_purge.c",
    "option": "-Wshadow",
@@ -311,30 +263,6 @@
    "option": "-Wsign-conversion",
    "message": "conversion to 'size_t' {aka 'long unsigned int'} from 'long int' may change the sign of the result",
    "count": 4
-  },
-  {
-   "compiler": "gcc",
-   "file": "src/ngx_http_cache_turbo_redis.c",
-   "source": "src/ngx_http_cache_turbo_redis.c",
-   "option": "-Wconversion",
-   "message": "conversion from 'ngx_uint_t' {aka 'long unsigned int'} to 'unsigned char:1' may change value",
-   "count": 1
-  },
-  {
-   "compiler": "gcc",
-   "file": "src/ngx_http_cache_turbo_redis.c",
-   "source": "src/ngx_http_cache_turbo_redis.c",
-   "option": "-Wsign-conversion",
-   "message": "conversion to 'long unsigned int' from 'ngx_int_t' {aka 'long int'} may change the sign of the result",
-   "count": 1
-  },
-  {
-   "compiler": "gcc",
-   "file": "src/ngx_http_cache_turbo_redis.c",
-   "source": "src/ngx_http_cache_turbo_redis.c",
-   "option": "-Wsign-conversion",
-   "message": "conversion to 'size_t' {aka 'long unsigned int'} from 'long int' may change the sign of the result",
-   "count": 13
   },
   {
    "compiler": "gcc",

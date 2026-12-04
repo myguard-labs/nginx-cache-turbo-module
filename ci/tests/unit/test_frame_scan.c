@@ -578,6 +578,173 @@ test_get_serialized_cap_exact_and_dribbled(void)
           "incomplete config state retains a bounded 64 MiB payload fallback");
 }
 
+/* Copy a fixture into an exact-size heap block so ASan (check-frame-scan)
+ * flags any parser read past the delivered bytes. */
+static u_char *
+heap_fixture(const char *s, size_t n)
+{
+    u_char  *b;
+
+    b = malloc(n);
+    if (b == NULL) {
+        (void) fprintf(stderr, "heap_fixture: out of memory\n");
+        exit(2);
+    }
+    memcpy(b, s, n);
+
+    return b;
+}
+
+/* HARD-B4: a GET bulk whose declared length equals exactly the payload bytes
+ * before the trailing CRLF is complete; one more declared byte than is
+ * buffered is NGX_AGAIN, decided without reading past the buffer. */
+static void
+test_get_len_vs_remaining_boundary(void)
+{
+    static const char                exact[] = "$5\r\nhello\r\n";
+    static const char                over[] = "$6\r\nhello\r\n";
+    ngx_http_cache_turbo_redis_op_t  op;
+    ngx_pool_t                       pool = { 0 };
+    u_char                          *buf, *blob = NULL;
+    size_t                           blob_len = 0;
+    ngx_int_t                        rc;
+
+    buf = heap_fixture(exact, sizeof(exact) - 1);
+    memset(&op, 0, sizeof(op));
+    op.rbuf = buf;
+    op.rlen = sizeof(exact) - 1;
+    op.pool = &pool;
+    op.rpool = &pool;
+    rc = ngx_http_cache_turbo_redis_parse(&op, &blob, &blob_len);
+    CHECK(rc == NGX_OK, "GET $len == remaining payload bytes parses complete");
+    CHECK(rc == NGX_OK && blob == buf + 4 && blob_len == 5,
+          "GET $len == remaining hands back the whole payload");
+    free(buf);
+
+    blob = NULL;
+    blob_len = 0;
+    buf = heap_fixture(over, sizeof(over) - 1);
+    memset(&op, 0, sizeof(op));
+    op.rbuf = buf;
+    op.rlen = sizeof(over) - 1;
+    op.pool = &pool;
+    op.rpool = &pool;
+    rc = ngx_http_cache_turbo_redis_parse(&op, &blob, &blob_len);
+    CHECK(rc == NGX_AGAIN, "GET $len == remaining + 1 is incomplete (AGAIN)");
+    CHECK(blob == NULL && blob_len == 0,
+          "incomplete GET hands back no blob");
+    free(buf);
+}
+
+/* HARD-B4: the same len-vs-remaining boundary for one array element, through
+ * parse_bulk() (SCAN cursor and key elements). */
+static void
+test_bulk_len_vs_remaining_boundary(void)
+{
+    static const char   exact[] = "$5\r\nhello\r\n";
+    static const char   over[] = "$6\r\nhello\r\n";
+    u_char             *buf, *p;
+    ngx_str_t           out = { 0, NULL };
+    ngx_int_t           rc;
+
+    buf = heap_fixture(exact, sizeof(exact) - 1);
+    p = buf;
+    rc = ngx_http_cache_turbo_redis_parse_bulk(&p, buf + sizeof(exact) - 1, 0,
+                                               &out);
+    CHECK(rc == NGX_OK, "bulk $len == remaining payload bytes parses complete");
+    CHECK(rc == NGX_OK && out.data == buf + 4 && out.len == 5
+          && p == buf + sizeof(exact) - 1,
+          "bulk $len == remaining consumes exactly the element");
+    free(buf);
+
+    buf = heap_fixture(over, sizeof(over) - 1);
+    p = buf;
+    rc = ngx_http_cache_turbo_redis_parse_bulk(&p, buf + sizeof(over) - 1, 0,
+                                               &out);
+    CHECK(rc == NGX_AGAIN, "bulk $len == remaining + 1 is incomplete (AGAIN)");
+    free(buf);
+}
+
+/* HARD-B4: parse_scan()'s pre-allocation guard admits a key count up to
+ * (end - p) / 4 (the key array is allocated, then the element walk waits for
+ * the missing bytes) and declines one more before allocating anything. Here
+ * 12 bytes follow the key-array header: two "$0\r\n\r\n" elements. */
+static void
+test_scan_count_guard_boundary(void)
+{
+    static const char                at[] =
+        "*2\r\n$1\r\n0\r\n*3\r\n$0\r\n\r\n$0\r\n\r\n";
+    static const char                over[] =
+        "*2\r\n$1\r\n0\r\n*4\r\n$0\r\n\r\n$0\r\n\r\n";
+    ngx_http_cache_turbo_redis_op_t  op;
+    ngx_pool_t                       pool = { 0 };
+    ngx_str_t                        cursor = { 0, NULL };
+    ngx_str_t                       *keys = NULL;
+    ngx_uint_t                       nkeys = 0;
+    u_char                          *buf;
+    ngx_int_t                        rc;
+
+    buf = heap_fixture(at, sizeof(at) - 1);
+    memset(&op, 0, sizeof(op));
+    op.rbuf = buf;
+    op.rlen = sizeof(at) - 1;
+    op.pool = &pool;
+    op.rpool = &pool;
+    rc = ngx_http_cache_turbo_redis_parse_scan(&op, &cursor, &keys, &nkeys);
+    CHECK(rc == NGX_AGAIN,
+          "SCAN count == (end - p) / 4 passes the guard, then waits for bytes");
+    CHECK(pool.nallocs == 1,
+          "SCAN count == (end - p) / 4 allocates the key array");
+    ngx_fuzz_pool_reset(&pool);
+    free(buf);
+
+    buf = heap_fixture(over, sizeof(over) - 1);
+    memset(&op, 0, sizeof(op));
+    op.rbuf = buf;
+    op.rlen = sizeof(over) - 1;
+    op.pool = &pool;
+    op.rpool = &pool;
+    rc = ngx_http_cache_turbo_redis_parse_scan(&op, &cursor, &keys, &nkeys);
+    CHECK(rc == NGX_DECLINED, "SCAN count == (end - p) / 4 + 1 is declined");
+    CHECK(pool.nallocs == 0,
+          "declined SCAN count allocates nothing");
+    ngx_fuzz_pool_reset(&pool);
+    free(buf);
+}
+
+/* HARD-B4: resp_len_line() converts the length-line span once. A real
+ * length and the "-1" nil sentinel pass through to resp_len(); an empty span
+ * is malformed, and a crlf before the digits (an inverted span the callers'
+ * ngx_strlchr() search rules out) is NGX_ERROR, never a wrapped size_t. */
+static void
+test_resp_len_line_span(void)
+{
+    u_char     len_line[] = "$5\r\n";
+    u_char     nil_line[] = "$-1\r\n";
+    u_char    *buf;
+    ngx_int_t  v, rc;
+
+    v = -7;
+    rc = ngx_http_cache_turbo_redis_resp_len_line(len_line, len_line + 2, &v);
+    CHECK(rc == NGX_OK && v == 5, "length line \"$5\" parses to 5");
+
+    rc = ngx_http_cache_turbo_redis_resp_len_line(nil_line, nil_line + 3, &v);
+    CHECK(rc == NGX_DONE, "length line \"$-1\" is the nil sentinel");
+
+    v = -7;
+    rc = ngx_http_cache_turbo_redis_resp_len_line(len_line, len_line + 1, &v);
+    CHECK(rc == NGX_ERROR && v == 0, "empty length line is malformed");
+
+    /* Digits run to the end of an exact-size heap block: a wrapped span would
+     * make resp_len() read past it (an ASan abort), not stop at a CR. */
+    buf = heap_fixture("$123", 4);
+    v = -7;
+    rc = ngx_http_cache_turbo_redis_resp_len_line(buf, buf, &v);
+    CHECK(rc == NGX_ERROR && v == 0,
+          "crlf before the digits is malformed, not a wrapped length");
+    free(buf);
+}
+
 int
 main(void)
 {
@@ -591,6 +758,10 @@ main(void)
     test_frame_off_survives_simulated_realloc();
     test_max_key_scan_page_fits_iteration_cap();
     test_get_serialized_cap_exact_and_dribbled();
+    test_get_len_vs_remaining_boundary();
+    test_bulk_len_vs_remaining_boundary();
+    test_scan_count_guard_boundary();
+    test_resp_len_line_span();
 
     (void) fprintf(stderr, "%d checks, %d failed\n", checks, failures);
     if (failures == 0) {
