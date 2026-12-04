@@ -2547,6 +2547,7 @@ test_l2_backend_memcached(void)
     static const u_char unknown_line[] = "!bad\r\n";
     static const u_char stored_x[] = "STOREDX\r\n";
     static const u_char deleted[] = "DELETED\r\n";
+    static const u_char not_found[] = "NOT_FOUND\r\n";
     ngx_http_cache_turbo_loc_conf_t clcf;
     ngx_http_cache_turbo_ctx_t      ctx;
     ngx_http_cache_turbo_mc_op_t    op;
@@ -2629,6 +2630,27 @@ test_l2_backend_memcached(void)
     ngx_http_cache_turbo_mc_read_drain(&read);
     check_mc_slots(&sl, L2_OTHER, "memcached NOT_STORED on SET -> other");
     CHECK(op.clean == 0, "memcached NOT_STORED must stay unpooled");
+
+    /* other: NOT_FOUND answers a DELETE only; to a SET it is an error line. */
+    MC_CASE_BEGIN(0);
+    op.is_store = 1;
+    test_recv_data = not_found;
+    test_recv_len = sizeof(not_found) - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_http_cache_turbo_mc_read_drain(&read);
+    check_mc_slots(&sl, L2_OTHER, "memcached NOT_FOUND on SET -> other");
+    CHECK(op.clean == 0 && ngx_test_mc_done_calls == 1,
+          "memcached NOT_FOUND on SET must end once, unpooled");
+
+    MC_CASE_BEGIN(0);
+    op.is_store = 0;
+    test_recv_data = not_found;
+    test_recv_len = sizeof(not_found) - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_http_cache_turbo_mc_read_drain(&read);
+    check_mc_slots(&sl, L2_NONE, "memcached NOT_FOUND on DELETE counts nothing");
+    CHECK(op.clean == 1 && ngx_test_mc_done_calls == 1,
+          "memcached NOT_FOUND on DELETE must stay poolable");
 
     /* protocol: an unknown CRLF line is not a reply the driver knows, the
      * same rule as a GET. */

@@ -271,7 +271,8 @@ failing operation, in the slot of the vhost that issued it:
   line (`ERROR`, `CLIENT_ERROR ...`, `SERVER_ERROR ...`) or a failure status
   (`NOT_STORED`, `EXISTS`, `NOT_FOUND`), the same rule for a GET and for a
   SET or DELETE. A SET or DELETE acknowledgement is only the exact line
-  `STORED`, `DELETED` or `NOT_FOUND`; a longer word such as `STOREDX` is an
+  `STORED` or `DELETED`, or `NOT_FOUND` for a DELETE only (a SET
+  answered `NOT_FOUND` is `other`); a longer word such as `STOREDX` is an
   unexpected line. Any other unexpected line, a bare LF inside a Redis or
   memcached error line, and any of these lines followed by more bytes, is
   `protocol`. This holds in the Redis connection preamble (a framed

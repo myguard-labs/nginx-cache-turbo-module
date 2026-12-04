@@ -1,5 +1,9 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Bugfix: a memcached SET answered NOT_FOUND was accepted as an
+       acknowledgement. NOT_FOUND now acknowledges a DELETE only; for a
+       SET it is a complete error line, counted as other and not pooled.
+
     *) Feature: the l2_lookup_errors, l2_store_errors and l2_backoff_skips
        zone counters are now updated. A failed L2 object GET counts once
        per request, a failed L2 SET (including the Vary marker write-through)

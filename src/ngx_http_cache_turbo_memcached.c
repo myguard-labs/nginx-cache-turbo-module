@@ -1169,7 +1169,10 @@ ngx_http_cache_turbo_mc_read_drain(ngx_event_t *rev)
                        && ngx_strncmp(op->recv, "DELETED\r\n", line) == 0);
                 break;
             case 'N':
-                ack = (line == sizeof("NOT_FOUND\r\n") - 1
+                /* NOT_FOUND acknowledges a DELETE only; a SET answered
+                 * NOT_FOUND is a complete error line (OTHER, unpooled). */
+                ack = (!op->is_store
+                       && line == sizeof("NOT_FOUND\r\n") - 1
                        && ngx_strncmp(op->recv, "NOT_FOUND\r\n", line) == 0);
                 break;
             }
