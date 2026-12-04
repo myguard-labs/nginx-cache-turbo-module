@@ -158,5 +158,26 @@ main(int argc, char **argv)
     writer = (ngx_http_cache_turbo_stats_writer_t) {escaped, 0, sizeof(escaped), 0};
     ngx_http_cache_turbo_stats_write(&writer, NULL, 1);
     assert(writer.error == NGX_ERROR && writer.len == 0);
+    /* strip_total drops exactly a trailing "_total" and fails the render
+     * for a name without it or one too short to carry it. */
+    {
+        u_char with[] = "hits_total", without[] = "hits_count", shorty[] = "_tota";
+        ngx_str_t nm;
+
+        writer = (ngx_http_cache_turbo_stats_writer_t) {escaped, 0, sizeof(escaped), 0};
+        nm = (ngx_str_t) {sizeof(with) - 1, with};
+        ngx_http_cache_turbo_stats_strip_total(&writer, &nm);
+        assert(writer.error == NGX_OK && nm.len == sizeof(with) - 1 - 6);
+        assert(memcmp(nm.data, "hits", nm.len) == 0);
+        writer = (ngx_http_cache_turbo_stats_writer_t) {escaped, 0, sizeof(escaped), 0};
+        nm = (ngx_str_t) {sizeof(without) - 1, without};
+        ngx_http_cache_turbo_stats_strip_total(&writer, &nm);
+        assert(writer.error == NGX_ERROR && nm.len == sizeof(without) - 1);
+        assert(memcmp(nm.data, "hits_count", nm.len) == 0);
+        writer = (ngx_http_cache_turbo_stats_writer_t) {escaped, 0, sizeof(escaped), 0};
+        nm = (ngx_str_t) {sizeof(shorty) - 1, shorty};
+        ngx_http_cache_turbo_stats_strip_total(&writer, &nm);
+        assert(writer.error == NGX_ERROR && nm.len == sizeof(shorty) - 1);
+    }
     return 0;
 }
