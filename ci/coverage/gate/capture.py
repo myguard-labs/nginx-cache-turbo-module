@@ -1901,6 +1901,24 @@ def _gcov_option(path):
     return ["--gcov-executable", shlex.quote(path)]
 
 
+GCOVR_CONFIG_FILES = ("gcovr.cfg", "gcovr.toml")
+
+
+def _reject_gcovr_config(root):
+    """A repo-supplied gcovr config could add filters or excludes that change
+    the captured coverage; --gcov-executable is pinned on the command line, the
+    rest of a config is not, so refuse one under the source root. pyproject.toml
+    is only refused when it mentions gcovr (it is a general project file).
+    """
+    root = Path(root)
+    for name in GCOVR_CONFIG_FILES:
+        if (root / name).exists() or (root / name).is_symlink():
+            raise ValueError("source-root gcovr configuration is not allowed")
+    pyproject = root / "pyproject.toml"
+    if pyproject.exists() and b"gcovr" in pyproject.read_bytes():
+        raise ValueError("source-root gcovr configuration is not allowed")
+
+
 def report(directory, arguments):
     directory, state = _state(directory)
     plan = state["plan"]
@@ -1918,6 +1936,7 @@ def report(directory, arguments):
         or Path(expected["path"]).exists()
     ):
         raise ValueError("report tool changed or stale report reused")
+    _reject_gcovr_config(plan["source_root"])
     if phase == "merge":
         inputs = [
             arguments[i + 1]
@@ -1966,6 +1985,7 @@ def _records(document, root, expected, owner_root=None):
         if not isinstance(lines, list) or not lines or not source["functions"]:
             raise ValueError("missing executable production instrumentation")
         branches = {}
+        parts = {}
         groups = set()
         for line in lines:
             if (
@@ -1993,14 +2013,23 @@ def _records(document, root, expected, owner_root=None):
             if any(type(value) is not int or value < 0 for value in values):
                 raise ValueError("invalid emitted branch counters")
             if number in branches:
-                old_count, old_values = branches[number]
-                if len(old_values) != len(values):
-                    raise ValueError("incompatible emitted branch topology")
-                branches[number] = (
-                    old_count + line["count"],
-                    [a + b for a, b in zip(old_values, values, strict=True)],
-                )
+                # Reaching here means another, differently named function on
+                # this line (a repeat in one function raised above). Judge
+                # all of the line's functions together, never pairwise, so the
+                # result does not depend on gcovr's emit order: equal
+                # topologies (template instantiations) sum branch-wise; any
+                # unequal one means unrelated functions, so concatenate every
+                # list, because a positional sum would let one function's
+                # covered branches hide another's uncovered ones.
+                parts[number].append(values)
+                lists = parts[number]
+                if len({len(item) for item in lists}) == 1:
+                    merged = [sum(column) for column in zip(*lists, strict=True)]
+                else:
+                    merged = [value for item in lists for value in item]
+                branches[number] = (branches[number][0] + line["count"], merged)
                 continue
+            parts[number] = [values]
             branches[number] = (line["count"], values)
         records[path] = branches
     if set(records) != set(expected):

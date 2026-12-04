@@ -12,6 +12,7 @@ from __future__ import annotations
 import collections.abc
 import contextlib
 import http.client
+import math
 import socket
 import struct
 from typing import TYPE_CHECKING
@@ -1636,17 +1637,35 @@ def test_sie_origin_recovers_serves_fresh(ng: Nginx, origin: Origin) -> None:
     expired entry's origin comes back 200, the client gets the FRESH new body and
     the entry is re-stored (the normal store path stays intact), not the stale
     snapshot."""
-    s0, b0, _ = fetch(ng.port, "/sieserve/sieserve-k2")
-    assert s0 == 200 and b0, f"prime failed: {s0} {b0!r}"
-    time.sleep(1.3)                                # fully expired (stale_mult 1: 1s window)
-    s, b, h = fetch(ng.port, "/sieserve/sieserve-k2")
-    assert s == 200, f"recovered origin served {s}, expected fresh 200"
-    assert b != b0, f"served stale {b!r}, expected a fresh new gen"
-    assert h.get("x-cache") != "STALE-IF-ERROR", \
-        "a successful revalidation must not be a serve-on-error"
-    # Re-stored fresh: an immediate re-read returns the same NEW body from cache.
-    s2, b2, _ = fetch(ng.port, "/sieserve/sieserve-k2")
-    assert s2 == 200 and b2 == b, "expected the fresh re-store to be re-served"
+    # Freshness is `ngx_time() < fresh_until` on a one-second clock, with
+    # fresh_until = (store second) + 1 and a 1s stale window after it. A fixed
+    # sleep proves neither the expiry nor the re-read window, and under a
+    # sanitizer the third fetch could land past the re-stored entry's 1s TTL.
+    # Wall-clock deadlines carry the proof instead (pattern of faults.py
+    # _ready_sie): the prime stores at ngx_time() <= floor(t_prime), so waking
+    # at floor(t_prime)+2.02 is past the stale window; fetch 2 then stores at
+    # ngx_time() >= floor(t_wake), so the entry is fresh through floor(t_wake)
+    # +1 and a re-read that finishes before that second began inside it. A host
+    # too slow to finish in time retries on a new key; it is never accepted.
+    for attempt in range(3):
+        uri = f"/sieserve/sieserve-k2-{attempt}"
+        s0, b0, _ = fetch(ng.port, uri)
+        assert s0 == 200 and b0, f"prime failed: {s0} {b0!r}"
+        deadline = math.floor(time.time()) + 2 + 0.02   # fully expired (stale_mult 1)
+        while (left := deadline - time.time()) > 0:
+            time.sleep(left)
+        window_end = math.floor(time.time()) + 1
+        s, b, h = fetch(ng.port, uri)
+        assert s == 200, f"recovered origin served {s}, expected fresh 200"
+        assert b != b0, f"served stale {b!r}, expected a fresh new gen"
+        assert h.get("x-cache") != "STALE-IF-ERROR", \
+            "a successful revalidation must not be a serve-on-error"
+        # Re-stored fresh: an immediate re-read returns the same NEW body from cache.
+        s2, b2, _ = fetch(ng.port, uri)
+        if time.time() < window_end:
+            assert s2 == 200 and b2 == b, "expected the fresh re-store to be re-served"
+            return
+    raise AssertionError("re-read never finished inside the re-stored 1s window")
 
 
 def test_keep_stale_serves_dead_origin(ng: Nginx, origin: Origin) -> None:

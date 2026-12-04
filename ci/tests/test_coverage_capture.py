@@ -762,6 +762,45 @@ def test_report_replays_gcovr_streams(campaign, monkeypatch, capsys, failed):
     assert ("failed minimum line coverage" in shown.err) is failed
 
 
+@pytest.mark.parametrize(
+    "files,rejected",
+    [
+        ({}, False),
+        ({"pyproject.toml": "[tool.ruff]\nline-length = 100\n"}, False),
+        ({"gcovr.cfg": "exclude = src/.*\n"}, True),
+        ({"gcovr.toml": "[gcovr]\nfilter = 'nothing'\n"}, True),
+        ({"pyproject.toml": "[tool.gcovr]\nfilter = ['nothing']\n"}, True),
+    ],
+    ids=["absent", "unrelated-pyproject", "cfg", "toml", "pyproject-gcovr"],
+)
+def test_report_rejects_source_root_gcovr_config(campaign, monkeypatch, files, rejected):
+    campaign["begin"]()
+    phase = capture.PROFILES[0]
+    profile = next(p for p in campaign["plan"]["profiles"] if p["id"] == phase)
+    monkeypatch.setenv("CT_COVERAGE_PHASE", phase)
+    for entry in profile["compiles"]:
+        capture.compiler(campaign["run"], entry["arguments"][1:])
+    for link in profile["links"]:
+        capture.compiler(campaign["run"], link["arguments"][1:])
+    for step in profile["steps"]:
+        capture.execute(campaign["run"], step["id"], step["argv"])
+    root = Path(campaign["plan"]["source_root"])
+    for name, text in files.items():
+        (root / name).write_text(text)
+    gcovr_calls = [c for c in campaign["calls"] if c[0].startswith("report-")]
+    before = len(gcovr_calls)
+    marker = campaign["run"] / "records" / ("report-" + phase + ".json")
+    if rejected:
+        with pytest.raises(ValueError, match="gcovr configuration is not allowed"):
+            capture.report(campaign["run"], profile["report"]["arguments"])
+        assert not marker.exists()
+        assert len([c for c in campaign["calls"] if c[0].startswith("report-")]) == before
+    else:
+        capture.report(campaign["run"], profile["report"]["arguments"])
+        assert marker.exists()
+        assert len([c for c in campaign["calls"] if c[0].startswith("report-")]) == before + 1
+
+
 def test_checkpoint_gcov_runs_in_c_locale(campaign):
     campaign["begin"]()
     campaign["produce"](capture.PROFILES[0])
@@ -803,6 +842,46 @@ def test_gcc_per_function_records_on_shared_line(campaign, change, expected):
         return
     got = capture._records(doc, campaign["root"], wanted)
     assert got == {path: {7: expected}}
+
+
+def test_same_line_functions_with_different_branch_counts(campaign):
+    """Two functions on one line carry their own topologies; unequal lists are
+    concatenated (no branch is masked), equal ones sum branch-wise."""
+    doc = campaign["document"]()
+    source = doc["files"][0]
+    path = str(Path(source["file"]).resolve())
+
+    def line(name, count, branches):
+        return {
+            "line_number": 7,
+            "count": count,
+            "function_name": name,
+            "branches": [{"count": b} for b in branches],
+        }
+
+    for first, second, merged in (
+        ([1, 1], [2, 2, 2], [1, 1, 2, 2, 2]),
+        ([2, 2, 2], [1, 1], [2, 2, 2, 1, 1]),
+        # uncovered branches of f must stay visible next to covered g
+        ([0, 0], [1, 1, 1], [0, 0, 1, 1, 1]),
+        ([1, 0], [0, 2], [1, 2]),
+    ):
+        source["lines"] = [line("f", 2, first), line("g", 3, second)]
+        got = capture._records(doc, campaign["root"], {path: {}})
+        assert got == {path: {7: (5, merged)}}
+    # Three functions: the result must not depend on emit order.
+    results = set()
+    for order in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
+        trio = [("f", [1, 1]), ("g", [2, 2]), ("h", [5, 0, 0])]
+        source["lines"] = [line(trio[i][0], 1, trio[i][1]) for i in order]
+        got = capture._records(doc, campaign["root"], {path: {}})
+        assert got[path][7][0] == 3
+        results.add((len(got[path][7][1]), sum(got[path][7][1])))
+    assert results == {(7, 11)}
+    # Genuine mismatch: one function repeated on the line is still a duplicate.
+    source["lines"] = [line("f", 2, [1, 1]), line("f", 3, [2, 2, 2])]
+    with pytest.raises(ValueError, match="duplicate executable line"):
+        capture._records(doc, campaign["root"], {path: {}})
 
 
 @pytest.mark.parametrize(
@@ -1430,13 +1509,50 @@ def test_coverage_wrapper_retained_outputs(wrapper_fixture, tmp_path, abi, captu
     assert "capture:finish:" in events.read_text()
 
 
+# The character class ci/tools/coverage.sh accepts for the capture directory.
+SHELL_SAFE_PATH = re.compile(r"[A-Za-z0-9_@%+=:,./-]+")
+
+
+def shell_safe_tmp_root(candidates=None):
+    """First existing candidate temp root that needs no shell quoting, so a
+    TMPDIR with spaces or metacharacters cannot reach the capture directory."""
+    for root in candidates or (tempfile.gettempdir(), "/tmp", "/var/tmp"):
+        if SHELL_SAFE_PATH.fullmatch(root) and os.path.isdir(root) and os.access(root, os.W_OK):
+            return root
+    raise RuntimeError("no shell-safe temp root available")
+
+
 @pytest.fixture(name="capture_parent")
 def shell_safe_capture_parent():
-    """A shell-safe capture parent: pytest's basetemp may contain spaces, which
-    coverage.sh rejects for the capture directory (nginx configure re-parses CC)."""
-    parent = Path(tempfile.mkdtemp(prefix="ct-capture-"))
+    """A shell-safe capture parent: pytest's basetemp or TMPDIR may contain
+    spaces, which coverage.sh rejects for the capture directory (nginx
+    configure re-parses CC)."""
+    parent = Path(tempfile.mkdtemp(prefix="ct-capture-", dir=shell_safe_tmp_root()))
     yield parent
     shutil.rmtree(parent, ignore_errors=True)
+
+
+def test_shell_safe_tmp_root_skips_unsafe_candidates(tmp_path):
+    spaced = tmp_path / "with space"
+    spaced.mkdir()
+    safe = tmp_path / "safe"
+    safe.mkdir()
+    assert shell_safe_tmp_root([str(spaced), str(safe)]) == str(safe)
+    assert shell_safe_tmp_root([str(safe)]) == str(safe)
+    with pytest.raises(RuntimeError):
+        shell_safe_tmp_root([str(spaced), str(tmp_path / "missing")])
+
+
+def test_capture_parent_is_shell_safe_with_spaced_tmpdir(tmp_path, monkeypatch):
+    spaced = tmp_path / "tmp dir"
+    spaced.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(spaced))
+    parent = Path(tempfile.mkdtemp(prefix="ct-capture-", dir=shell_safe_tmp_root()))
+    try:
+        assert SHELL_SAFE_PATH.fullmatch(str(parent))
+        assert str(spaced) not in str(parent)
+    finally:
+        shutil.rmtree(parent, ignore_errors=True)
 
 
 def run_retained_wrapper(fixture, tmp_path, plan, capture_parent=None):

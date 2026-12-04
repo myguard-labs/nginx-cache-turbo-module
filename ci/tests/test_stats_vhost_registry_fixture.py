@@ -269,3 +269,32 @@ def test_rejected_reload_diagnostic_uses_byte_offset(tmp_path, monkeypatch):
     monkeypatch.setattr(registry, "wait_for", once)
     assert server.reload(["alpha"], 2, reject=True) == {"pid": 7}
     server.process.send_signal.assert_called_once_with(signal.SIGHUP)
+
+
+def test_unreapable_master_keeps_original_assertion(monkeypatch):
+    """A master that never reaps after SIGKILL must not turn the in-flight
+    fixture-shutdown assertion into TimeoutExpired."""
+    server = registry.Server.__new__(registry.Server)
+    server.process = Mock(pid=4321)
+    server.process.poll.return_value = None
+    server.process.communicate.side_effect = subprocess.TimeoutExpired("nginx", 15)
+    monkeypatch.setattr(registry.os, "killpg", Mock())
+    with pytest.raises(AssertionError, match="fixture-shutdown"):
+        server.stop()
+    assert server.process.communicate.call_count == 2
+    assert server.process.communicate.call_args.kwargs == {"timeout": 15}
+
+
+def test_start_fails_unreapable_master_keeps_assertion(tmp_path, monkeypatch):
+    server = registry.Server.__new__(registry.Server)
+    server.root = tmp_path
+    server.args = SimpleNamespace(nginx_binary="nginx")
+    server.config = tmp_path / "nginx.conf"
+    process = Mock(pid=4321)
+    process.wait.side_effect = subprocess.TimeoutExpired("nginx", 15)
+    process.poll.return_value = None
+    process.communicate.side_effect = subprocess.TimeoutExpired("nginx", 15)
+    monkeypatch.setattr(registry.subprocess, "Popen", Mock(return_value=process))
+    monkeypatch.setattr(registry.os, "killpg", Mock())
+    with pytest.raises(AssertionError, match="startup-refused: master kept running"):
+        server.start_fails()
