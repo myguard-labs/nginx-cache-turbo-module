@@ -770,8 +770,20 @@ def test_report_replays_gcovr_streams(campaign, monkeypatch, capsys, failed):
         ({"gcovr.cfg": "exclude = src/.*\n"}, True),
         ({"gcovr.toml": "[gcovr]\nfilter = 'nothing'\n"}, True),
         ({"pyproject.toml": "[tool.gcovr]\nfilter = ['nothing']\n"}, True),
+        ({"pyproject.toml": '[tool."gco\\u0076r"]\nfilter = ["nothing"]\n'}, True),
+        ({"pyproject.toml": "# gcovr is not configured here\n[tool.x]\nnote = 'gcovr'\n"}, False),
+        ({"pyproject.toml": "[tool.gcovr\n"}, True),
     ],
-    ids=["absent", "unrelated-pyproject", "cfg", "toml", "pyproject-gcovr"],
+    ids=[
+        "absent",
+        "unrelated-pyproject",
+        "cfg",
+        "toml",
+        "pyproject-gcovr",
+        "pyproject-escaped-key",
+        "pyproject-mention-only",
+        "pyproject-malformed",
+    ],
 )
 def test_report_rejects_source_root_gcovr_config(campaign, monkeypatch, files, rejected):
     campaign["begin"]()
@@ -811,7 +823,7 @@ def test_checkpoint_gcov_runs_in_c_locale(campaign):
 
 @pytest.mark.parametrize(
     "change,expected",
-    [("two-functions", (5, [3, 3])), ("same-function", None), ("nameless", None)],
+    [("two-functions", (5, [1, 1, 2, 2])), ("same-function", None), ("nameless", None)],
     ids=str,
 )
 def test_gcc_per_function_records_on_shared_line(campaign, change, expected):
@@ -845,8 +857,9 @@ def test_gcc_per_function_records_on_shared_line(campaign, change, expected):
 
 
 def test_same_line_functions_with_different_branch_counts(campaign):
-    """Two functions on one line carry their own topologies; unequal lists are
-    concatenated (no branch is masked), equal ones sum branch-wise."""
+    """Two functions on one line carry their own topologies; every list is
+    kept per function and concatenated by name (no branch is masked, even for
+    equal lengths)."""
     doc = campaign["document"]()
     source = doc["files"][0]
     path = str(Path(source["file"]).resolve())
@@ -864,7 +877,9 @@ def test_same_line_functions_with_different_branch_counts(campaign):
         ([2, 2, 2], [1, 1], [2, 2, 2, 1, 1]),
         # uncovered branches of f must stay visible next to covered g
         ([0, 0], [1, 1, 1], [0, 0, 1, 1, 1]),
-        ([1, 0], [0, 2], [1, 2]),
+        # equal length is not equal topology: stay per function, by name
+        ([1, 0], [0, 2], [1, 0, 0, 2]),
+        ([0, 0], [1, 1], [0, 0, 1, 1]),
     ):
         source["lines"] = [line("f", 2, first), line("g", 3, second)]
         got = capture._records(doc, campaign["root"], {path: {}})
@@ -878,6 +893,14 @@ def test_same_line_functions_with_different_branch_counts(campaign):
         assert got[path][7][0] == 3
         results.add((len(got[path][7][1]), sum(got[path][7][1])))
     assert results == {(7, 11)}
+    # Emit order must not change the merged list (sorted by function name).
+    merged_orders = set()
+    for order in ((0, 1), (1, 0)):
+        pair = [("f", [1, 0]), ("g", [0, 2])]
+        source["lines"] = [line(pair[i][0], 1, pair[i][1]) for i in order]
+        got = capture._records(doc, campaign["root"], {path: {}})
+        merged_orders.add(tuple(got[path][7][1]))
+    assert merged_orders == {(1, 0, 0, 2)}
     # Genuine mismatch: one function repeated on the line is still a duplicate.
     source["lines"] = [line("f", 2, [1, 1]), line("f", 3, [2, 2, 2])]
     with pytest.raises(ValueError, match="duplicate executable line"):
@@ -1535,10 +1558,13 @@ def shell_safe_capture_parent():
 def test_shell_safe_tmp_root_skips_unsafe_candidates(tmp_path):
     spaced = tmp_path / "with space"
     spaced.mkdir()
-    safe = tmp_path / "safe"
-    safe.mkdir()
-    assert shell_safe_tmp_root([str(spaced), str(safe)]) == str(safe)
-    assert shell_safe_tmp_root([str(safe)]) == str(safe)
+    # Not under tmp_path: a spaced --basetemp would make it unsafe too.
+    safe = Path(tempfile.mkdtemp(prefix="ct-safe-", dir=shell_safe_tmp_root()))
+    try:
+        assert shell_safe_tmp_root([str(spaced), str(safe)]) == str(safe)
+        assert shell_safe_tmp_root([str(safe)]) == str(safe)
+    finally:
+        shutil.rmtree(safe, ignore_errors=True)
     with pytest.raises(RuntimeError):
         shell_safe_tmp_root([str(spaced), str(tmp_path / "missing")])
 
