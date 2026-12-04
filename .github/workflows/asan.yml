@@ -1,4 +1,4 @@
-# sync-sha: 980a80f08efc2182b70825f73bb3167827116559d650e682a4c6f17488134ae9
+# sync-sha: f6c09adf06162f3b62aa5af01b6adb5d039863d1b43b088afcb7d8fcac7dbc7c
 name: ASan and UBSan
 
 # Dedicated ASan+UBSan workflow, PATH-GATED: only runs when a PR/push touches
@@ -174,6 +174,7 @@ jobs:
               set -o pipefail
               python3 ci/tools/test_runtime.py \
                 --fault-injection \
+                --timings \
                 --single-process \
                 --port "$TEST_BASE_PORT" \
                 --redis-server /usr/bin/redis-server \
@@ -339,6 +340,7 @@ jobs:
               set -o pipefail
               python3 ci/tools/test_runtime.py \
                 --fault-injection \
+                --timings \
                 --sanitizer \
                 --port "$TEST_BASE_PORT" \
                 --redis-server /usr/bin/redis-server \
