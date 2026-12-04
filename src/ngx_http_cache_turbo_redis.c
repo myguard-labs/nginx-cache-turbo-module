@@ -308,6 +308,8 @@ static ngx_int_t ngx_http_cache_turbo_redis_resp_len(u_char *p, size_t n,
     ngx_int_t *len);
 static ngx_uint_t ngx_http_cache_turbo_redis_error_reason(u_char *p,
     size_t len);
+static ngx_int_t ngx_http_cache_turbo_redis_error_line_ready(u_char *p,
+    u_char *end);
 static ngx_uint_t ngx_http_cache_turbo_redis_pool_blocks(ngx_pool_t *pool);
 #if (NGX_SSL)
 static void ngx_http_cache_turbo_redis_tls_handshake(ngx_event_t *ev);
@@ -3109,18 +3111,25 @@ ngx_http_cache_turbo_redis_read_drain(ngx_event_t *rev)
         last = op->recv + op->recv_len;
         while (seen < expected) {
             rc = ngx_http_cache_turbo_redis_frame(p, last, 0, &next);
-            if (rc == NGX_AGAIN) {
+            /* frame() waits for the first CRLF, so an error line already
+             * ended badly ("-ERR x\n", "-ERR a\rb") would wait out the read
+             * timeout: refuse it now, as the GET reader does. */
+            if (rc == NGX_AGAIN
+                && (p == last || *p != '-'
+                    || ngx_http_cache_turbo_redis_error_line_ready(p, last)
+                       == NGX_AGAIN))
+            {
                 break;                     /* partial: read more bytes */
             }
-            if (rc == NGX_DECLINED
+            if (rc != NGX_OK
                 || (*p == '-'
                     && ngx_http_cache_turbo_redis_error_reason(p,
                            (size_t) (next - p))
                        != NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER))
             {
-                /* Malformed reply, or an error line with a bare LF inside
-                 * (frame() only looks for the CRLF): drain is best-effort,
-                 * don't pool. */
+                /* Malformed reply, an error line with a bad ending, or one
+                 * with a bare LF before its CRLF (frame() only looks for the
+                 * CRLF): drain is best-effort, don't pool. */
                 ngx_http_cache_turbo_l2_reason(op,
                     NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
                 ngx_http_cache_turbo_redis_backoff_fail(op);
@@ -5523,12 +5532,20 @@ ngx_http_cache_turbo_redis_read_lock(ngx_event_t *rev)
         rc = ngx_http_cache_turbo_redis_frame(op->recv,
                                               op->recv + op->recv_len,
                                               0, &next);
-        if (rc == NGX_AGAIN) {
+        /* Like the drain: a partial reply waits, but an error line whose bad
+         * ending is already buffered is refused now, not at the timeout. */
+        if (rc == NGX_AGAIN
+            && (op->recv[0] != '-'
+                || ngx_http_cache_turbo_redis_error_line_ready(op->recv,
+                       op->recv + op->recv_len)
+                   == NGX_AGAIN))
+        {
             continue;                      /* partial reply: read more bytes */
         }
-        if (rc == NGX_DECLINED || next != op->recv + op->recv_len) {
-            /* Malformed, or a complete reply with trailing bytes behind it:
-             * either way the offset is unknown -- do not pool. */
+        if (rc != NGX_OK || next != op->recv + op->recv_len) {
+            /* Malformed (an error line with a bad ending included), or a
+             * complete reply with trailing bytes behind it: either way the
+             * offset is unknown -- do not pool. */
             ngx_http_cache_turbo_l2_reason(op,
                 NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
             ngx_http_cache_turbo_redis_lock_finish(op, NGX_ERROR);

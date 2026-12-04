@@ -6,13 +6,14 @@
 #
 #   ngx_http_cache_turbo_redis_read_preamble() - AUTH/SELECT one-line replies
 #   ngx_http_cache_turbo_redis_read_lock()     - SET NX PX lock reply
+#   ngx_http_cache_turbo_redis_read_drain()    - fire-and-forget replies
 #
-# Both are event handlers (`static void`, an ngx_event_t argument). The fuzz
+# All are event handlers (`static void`, an ngx_event_t argument). The fuzz
 # target compiles them against ngx_shim_redis_readers.h, whose connection
 # recv() hands the reply over in the chunks the fuzzer chose, so the handlers'
-# own accumulate-and-rescan loop is what gets fuzzed. read_lock() calls
-# ngx_http_cache_turbo_redis_frame(), which extract_parser.sh slices into
-# generated_parser.inc; include that file first.
+# own accumulate-and-rescan loop is what gets fuzzed. read_lock() and
+# read_drain() call ngx_http_cache_turbo_redis_frame(), which
+# extract_parser.sh slices into generated_parser.inc; include that file first.
 #
 # Called by extract_parser.sh (the registry slicer for fuzz_resp_parser), so
 # every build of that target regenerates both files. Fails closed: a renamed or
@@ -113,7 +114,7 @@ fail() {
 # another top-level declaration first.
 fuzz_atomic_begin
 : > "$TMP_OUT"
-for fn in read_preamble read_lock; do
+for fn in read_preamble read_lock read_drain; do
     name="ngx_http_cache_turbo_redis_${fn}("
     awk -v want="$name" '
         # An open capture must close on a bare "}"; reaching another top-level
@@ -142,4 +143,4 @@ rm -f "$TMP_PART"
 
 LINES=$(wc -l < "$TMP_OUT")
 fuzz_atomic_publish
-echo "✓ extracted redis read_preamble() + read_lock() — $LINES lines -> $OUT"
+echo "✓ extracted redis read_preamble() + read_lock() + read_drain() — $LINES lines -> $OUT"

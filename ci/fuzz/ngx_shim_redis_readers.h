@@ -1,11 +1,11 @@
 /*
  * Event/connection surface for the sliced Redis reply readers
- * ngx_http_cache_turbo_redis_read_preamble() and _read_lock()
+ * ngx_http_cache_turbo_redis_read_preamble(), _read_lock() and _read_drain()
  * (generated_redis_readers.inc, from extract_redis_readers.sh).
  *
- * Include after ngx_shim.h and generated_parser.inc (read_lock calls the
- * sliced _frame()). Everything the two handlers touch outside the op struct is
- * here, reduced to the fields and semantics they use:
+ * Include after ngx_shim.h and generated_parser.inc (read_lock and read_drain
+ * call the sliced _frame()). Everything the handlers touch outside the op
+ * struct is here, reduced to the fields and semantics they use:
  *
  *   - c->recv() is the fuzz transport. It copies the next scheduled chunk into
  *     the reader's buffer, never more than the space it was offered (as a
@@ -14,9 +14,10 @@
  *     not write are ASan-poisoned up to the end of the offered space, so a
  *     reader that looks at recv[] past recv_len is a heap-buffer-overflow
  *     report even though recv[] is an in-struct array.
- *   - ngx_http_cache_turbo_redis_op_fail / _lock_finish record the terminal
- *     verdict instead of tearing a request down; _write is a marker symbol the
- *     preamble reader installs as the write handler on success.
+ *   - ngx_http_cache_turbo_redis_op_fail / _lock_finish / _op_done record the
+ *     terminal verdict instead of tearing a request down (_backoff_fail only
+ *     counts); _write is a marker symbol the preamble reader installs as
+ *     the write handler on success.
  *   - ngx_handle_read_event succeeds, timers and logging are no-ops,
  *     ngx_post_event records that the write event was posted.
  */
@@ -118,6 +119,8 @@ typedef struct {
     ngx_int_t   lock_result;    /* last lock_finish() result               */
     ngx_uint_t  posted;         /* ngx_post_event() calls                  */
     ngx_uint_t  backoff_clears;
+    ngx_uint_t  dones;          /* op_done() calls (drain)                 */
+    ngx_uint_t  backoff_fails;  /* backoff_fail() calls (drain)            */
 } ngx_fuzz_reader_rec_t;
 
 static ngx_fuzz_reader_rec_t  ngx_fuzz_rec;
@@ -166,6 +169,20 @@ ngx_http_cache_turbo_redis_lock_finish(ngx_http_cache_turbo_redis_op_t *op,
     (void) op;
     ngx_fuzz_rec.finishes++;
     ngx_fuzz_rec.lock_result = result;
+}
+
+static void
+ngx_http_cache_turbo_redis_backoff_fail(ngx_http_cache_turbo_redis_op_t *op)
+{
+    (void) op;
+    ngx_fuzz_rec.backoff_fails++;
+}
+
+static void
+ngx_http_cache_turbo_redis_op_done(ngx_http_cache_turbo_redis_op_t *op)
+{
+    (void) op;
+    ngx_fuzz_rec.dones++;
 }
 
 /* Marker only: the preamble reader installs it as c->write->handler. */

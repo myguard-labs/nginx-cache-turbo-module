@@ -57,6 +57,8 @@ class Peer:
         self.replies = replies
         self.commands = []
         self.acked = []
+        # Commands of each connection nginx closed, in close order.
+        self.closed = []
         self.lock = threading.Lock()
         self.connections = []
         self.listener = socket.socket()
@@ -134,10 +136,14 @@ class Peer:
 
     def serve(self, connection):
         buffer = bytearray()
+        served = []
         try:
             while True:
                 data = connection.recv(65536)
                 if not data:
+                    # nginx closed this connection: the op that used it is over.
+                    with self.lock:
+                        self.closed.append(tuple(served))
                     return
                 buffer += data
                 # One reply per complete command; a segment boundary inside a
@@ -148,6 +154,7 @@ class Peer:
                         break
                     name, is_command = found
                     if is_command:
+                        served.append(name)
                         with self.lock:
                             self.commands.append(name)
                     # Bytes that are no command at all (a TLS ClientHello) get "raw".
@@ -175,6 +182,11 @@ class Peer:
     def acknowledged(self, name):
         with self.lock:
             return self.acked.count(name)
+
+    def completed(self, name):
+        """Connections that carried `name` and that nginx has since closed."""
+        with self.lock:
+            return sum(1 for served in self.closed if name in served)
 
     def close(self):
         self.listener.close()
@@ -619,15 +631,19 @@ def backend_errors(args):
             server.expected[label]["miss"] += 1
             if acked:
                 # A successful SET adds nothing, so unchanged counters prove
-                # nothing until the SET is done: wait (bounded) until the peer
-                # has SENT the acknowledgement, then scrape. nginx has one
-                # worker and the acknowledgement is queued on its socket before
-                # the scrape request exists, so the worker reads it first; an
-                # ignored acknowledgement then shows as the timeout error.
+                # nothing until nginx has finished the SET. With no L2
+                # keepalive configured, nginx closes an op's connection only in
+                # op_done, after it has counted the op's outcome (redis op_done,
+                # memcached mc_op_done). So wait (bounded) until the peer sees
+                # nginx close the connection that carried the SET, then scrape.
+                # An acknowledgement nginx ignores holds that connection open
+                # until the read timeout, which then counts as a timeout here.
                 peer_ack, command = acked
                 until = time.monotonic() + SETTLE_DEADLINE
-                while peer_ack.acknowledged(command) < 1 and time.monotonic() < until:
+                while peer_ack.completed(command) < 1 and time.monotonic() < until:
                     time.sleep(0.02)
+                require(peer_ack.completed(command) == 1, "cache-native-set-completed",
+                        (name, peer_ack.commands, peer_ack.closed))
                 require(peer_ack.acknowledged(command) == 1, "cache-native-set-acknowledged",
                         (name, peer_ack.commands, peer_ack.acked))
             server.settle()

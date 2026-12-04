@@ -625,6 +625,7 @@ typedef struct {
     unsigned   clean;      /* lock: reply framed, connection poolable      */
     unsigned   reason;     /* op->reason the reader tagged (L2_REASON_*)   */
     size_t     delivered;  /* reply bytes handed to recv() by the end      */
+    unsigned   eof_hit;    /* the verdict came only once recv() said EOF   */
 } resp_reader_out_t;
 
 static u_char  resp_reader_bufs[2];    /* stand-ins for preamble / command */
@@ -633,7 +634,8 @@ static u_char  resp_reader_bufs[2];    /* stand-ins for preamble / command */
 #define RESP_COMMAND_BUF   ((ngx_buf_t *) (void *) &resp_reader_bufs[1])
 
 
-/* Drive read_preamble() (lock == 0) or read_lock() (lock == 1) over the reply
+/* Drive read_preamble() (lock == 0), read_lock() (lock == 1) or, for the
+ * fixtures, read_drain() (lock == 2, `nreplies` expected replies) over the reply
  * r[0..len), delivered in the segments of `s`, or in one segment when s is
  * NULL. The event loop is modelled as: invoke the handler, and when it returns
  * without a verdict (its recv() said NGX_AGAIN), open the next segment and
@@ -679,6 +681,7 @@ drive_reader(unsigned lock, const u_char *r, size_t len,
     op->send = lock ? RESP_COMMAND_BUF : RESP_PREAMBLE_BUF;
     op->in_preamble = !lock;
     op->preamble_replies = nreplies;
+    op->expected_replies = lock == 2 ? nreplies : 0;
     op->unconnected = unconnected;
     op->timeout = 1000;
     ngx_fuzz_poison(op->recv, sizeof(op->recv));
@@ -710,7 +713,10 @@ drive_reader(unsigned lock, const u_char *r, size_t len,
         w.chunk_end = s != NULL && w.pos < len
                       ? ngx_fuzz_stream_end(s, step, w.pos) : len;
 
-        if (lock) {
+        if (lock == 2) {
+            ngx_http_cache_turbo_redis_read_drain(&rev);
+            done = ngx_fuzz_rec.dones != 0;
+        } else if (lock) {
             ngx_http_cache_turbo_redis_read_lock(&rev);
             done = ngx_fuzz_rec.finishes != 0;
         } else {
@@ -726,7 +732,28 @@ drive_reader(unsigned lock, const u_char *r, size_t len,
         }
     }
 
-    if (lock) {
+    if (lock == 2) {
+        /* The drain ends exactly once through op_done(); it pools (clean)
+         * only after framing every expected reply, a framed -ERR among them
+         * marks the command failed and tags OTHER, and only an unpooled end
+         * arms the backoff. The verdict mirrors drain_cb's (clean and no
+         * -ERR = NGX_OK). */
+        if (ngx_fuzz_rec.dones != 1 || ngx_fuzz_rec.finishes != 0
+            || ngx_fuzz_rec.fails != 0 || ngx_fuzz_rec.posted != 0
+            || ngx_fuzz_rec.backoff_fails != (op->clean ? 0u : 1u))
+        {
+            __builtin_trap();
+        }
+        if (op->clean
+            && op->reason != (op->drain_failed
+                              ? NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER
+                              : NGX_HTTP_CACHE_TURBO_L2_REASON_NONE))
+        {
+            __builtin_trap();              /* pooled drain mis-tagged */
+        }
+        out->verdict = (op->clean && !op->drain_failed) ? NGX_OK : NGX_ERROR;
+
+    } else if (lock) {
         if (ngx_fuzz_rec.finishes != 1 || ngx_fuzz_rec.fails != 0
             || ngx_fuzz_rec.posted != 0)
         {
@@ -804,6 +831,7 @@ drive_reader(unsigned lock, const u_char *r, size_t len,
     out->clean = op->clean;
     out->reason = op->reason;
     out->delivered = w.pos;
+    out->eof_hit = w.eof_hit;
 
     ngx_fuzz_unpoison(op->recv, sizeof(op->recv));
     free(op);
@@ -971,6 +999,39 @@ check_reader_fixture(const char *name, unsigned lock, const char *wire,
         (void)fprintf(stderr, "%s: got verdict=%ld clean=%u reason=%u, "
                 "want verdict=%ld clean=%u reason=%u\n", name,
                 (long) out.verdict, out.clean, out.reason, (long) want,
+                want_clean, want_reason);
+        return 1;
+    }
+    return 0;
+}
+
+
+/* CT-REDIS-ERRLINE: drive read_lock() (lock 1) or read_drain() (lock 2) over
+ * `wire` with a peer that keeps the connection open after it (late EOF: the
+ * next recv() says NGX_AGAIN, EOF only on a later wake). A reader still
+ * undecided when that EOF arrives would, in production, wait out its read
+ * timeout. want_early 1: the bytes alone decide (no EOF seen) with
+ * want_clean and want_reason. want_early 0: the reply is a valid prefix and
+ * the reader must still be waiting when EOF arrives. */
+static int
+check_reader_open_fixture(const char *name, unsigned lock, const char *wire,
+    ngx_uint_t nreplies, unsigned want_early, unsigned want_clean,
+    unsigned want_reason)
+{
+    resp_reader_out_t  out;
+
+    memset(&out, 0, sizeof(out));
+    drive_reader(lock, (const u_char *) wire, strlen(wire), NULL, nreplies,
+                 0, 1, &out);
+    if (want_early
+        ? (out.eof_hit || out.clean != want_clean
+           || out.reason != want_reason)
+        : (!out.eof_hit || out.clean))
+    {
+        (void)fprintf(stderr, "%s: got eof_hit=%u clean=%u reason=%u, "
+                "want %s clean=%u reason=%u\n", name, out.eof_hit,
+                out.clean, out.reason,
+                want_early ? "a verdict before EOF" : "a wait until EOF",
                 want_clean, want_reason);
         return 1;
     }
@@ -1391,6 +1452,46 @@ main(void)
         ":1\r\n", 0, NGX_ERROR, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
     failures += check_reader_fixture("lock +OK -> acquired", 1,
         "+OK\r\n", 0, NGX_OK, 1, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+    failures += check_reader_fixture("drain +OK -> pooled", 2,
+        "+OK\r\n", 1, NGX_OK, 1, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+    failures += check_reader_fixture("drain framed -ERR -> other, pooled", 2,
+        "-ERR bad\r\n", 1, NGX_ERROR, 1,
+        NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+    failures += check_reader_fixture("drain bare-LF -ERR -> protocol", 2,
+        "-ERR a\nb\r\n", 1, NGX_ERROR, 0,
+        NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+
+    /* CT-REDIS-ERRLINE: an error line whose bad ending is already buffered
+     * is refused at once while the peer keeps the connection open; a line
+     * ending on its CR waits; a complete line stays OTHER and pooled. */
+    {
+        static const char *const bad_end[] = {
+            "-ERR bad\n", "-ERR bad\rX", "-ERR a\rb\r\n"
+        };
+        size_t  i;
+
+        for (i = 0; i < sizeof(bad_end) / sizeof(bad_end[0]); i++) {
+            failures += check_reader_open_fixture(
+                "lock bad-ending -ERR, peer open -> protocol at once", 1,
+                bad_end[i], 0, 1, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+            failures += check_reader_open_fixture(
+                "drain bad-ending -ERR, peer open -> protocol at once", 2,
+                bad_end[i], 1, 1, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+        }
+    }
+    failures += check_reader_open_fixture(
+        "drain +OK then bad-ending -ERR, peer open -> protocol at once", 2,
+        "+OK\r\n-ERR x\n", 2, 1, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+    failures += check_reader_open_fixture("lock -ERR ending on CR waits", 1,
+        "-ERR bad\r", 0, 0, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+    failures += check_reader_open_fixture("drain -ERR ending on CR waits", 2,
+        "-ERR bad\r", 1, 0, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+    failures += check_reader_open_fixture(
+        "lock framed -ERR, peer open -> other, pooled", 1,
+        "-ERR bad\r\n", 0, 1, 1, NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+    failures += check_reader_open_fixture(
+        "drain framed -ERR, peer open -> other, pooled", 2,
+        "-ERR bad\r\n", 1, 1, 1, NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
 
     if (failures == 0) {
         (void)fprintf(stderr, "RESP parser fixtures: split parity checks passed\n");

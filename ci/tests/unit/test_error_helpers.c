@@ -97,6 +97,18 @@ scripted_recv(ngx_connection_t *c, u_char *buf, size_t size)
     return test_recv_result;
 }
 
+/* A peer that sends the fixture once and then keeps the connection open:
+ * every later recv() reports NGX_AGAIN. */
+static ssize_t
+scripted_recv_once(ngx_connection_t *c, u_char *buf, size_t size)
+{
+    ssize_t  n;
+
+    n = scripted_recv(c, buf, size);
+    test_recv_result = NGX_AGAIN;
+    return n;
+}
+
 static ngx_int_t
 members_callback(ngx_http_request_t *r, void *data, ngx_str_t *members,
     ngx_uint_t nmembers, const ngx_http_cache_turbo_redis_walk_t *walk)
@@ -2817,6 +2829,51 @@ test_l2_backend_redis(void)
                       "Redis drain error line with a bare LF -> protocol");
     CHECK(op.clean == 0 && ngx_test_redis_done_calls == 1,
           "Redis drain bare-LF error line must end once, unpooled");
+
+    /* protocol at once: frame() still waits (NGX_AGAIN, as the real framer
+     * answers for these bytes), but the error line already ended badly, so
+     * the drain refuses it instead of waiting out the read timeout. */
+    {
+        static const char *const bad_end[] = {
+            "-ERR bad\n", "-ERR bad\rX", "-ERR a\rb\r\n"
+        };
+        ngx_uint_t  i;
+
+        for (i = 0; i < sizeof(bad_end) / sizeof(bad_end[0]); i++) {
+            REDIS_CASE_BEGIN(0);
+            connection.recv = scripted_recv_once;
+            test_recv_data = (const u_char *) bad_end[i];
+            test_recv_len = strlen(bad_end[i]);
+            test_recv_result = (ssize_t) test_recv_len;
+            ngx_test_redis_frame_result = NGX_AGAIN;
+            ngx_http_cache_turbo_redis_read_drain(&read);
+            check_redis_slots(&sl, L2_PROTOCOL,
+                "Redis drain error line with a bad ending -> protocol now");
+            CHECK(op.clean == 0 && ngx_test_redis_done_calls == 1,
+                  "Redis drain bad-ending error line must end once, unpooled");
+        }
+    }
+
+    /* pending: a line that ends on its CR waits for the LF, then counts as
+     * one framed -ERR (other, poolable). */
+    REDIS_CASE_BEGIN(0);
+    connection.recv = scripted_recv_once;
+    test_recv_data = (const u_char *) "-ERR bad\r";
+    test_recv_len = sizeof("-ERR bad\r") - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_test_redis_frame_result = NGX_AGAIN;
+    ngx_http_cache_turbo_redis_read_drain(&read);
+    CHECK(ngx_test_redis_done_calls == 0 && op.reason == 0,
+          "Redis drain -ERR ending on its CR must wait for more bytes");
+    test_recv_data = (const u_char *) "\n";
+    test_recv_len = 1;
+    test_recv_result = 1;
+    ngx_test_redis_frame_result = NGX_OK;
+    ngx_http_cache_turbo_redis_read_drain(&read);
+    check_redis_slots(&sl, L2_OTHER,
+                      "Redis drain -ERR completed by its LF -> other");
+    CHECK(op.clean == 1 && ngx_test_redis_done_calls == 1,
+          "Redis drain split -ERR must end once, poolable");
 
     REDIS_CASE_BEGIN(1);
     op.unconnected = 0;

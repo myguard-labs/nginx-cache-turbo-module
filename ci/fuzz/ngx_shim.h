@@ -197,7 +197,8 @@ typedef struct {
     ngx_uint_t  frame_depth;
 
     /* AUTH/SELECT preamble and lock (SET NX PX) reply readers
-     * (read_preamble / read_lock, sliced by extract_redis_readers.sh). Same
+     * (read_preamble / read_lock / read_drain, sliced by
+     * extract_redis_readers.sh). Same
      * field names and meaning as the shipped struct: the replies accumulate in
      * the fixed recv[] scratch (recv_len bytes), clean marks a framed reply,
      * unconnected arms the first-reply backoff clear, and the preamble path
@@ -206,9 +207,13 @@ typedef struct {
     ngx_buf_t  *command;
     ngx_msec_t  timeout;
     ngx_uint_t  preamble_replies;
+    /* Fire-and-forget reply drain (read_drain): how many replies it frames
+     * before the connection may pool, and whether one was a framed -ERR. */
+    ngx_uint_t  expected_replies;
     unsigned    in_preamble:1;
     unsigned    clean:1;
     unsigned    unconnected:1;
+    unsigned    drain_failed:1;
     /* CT-STATS-VHOST-BACKEND: failure reason the sliced readers tag (3 bits,
      * as the shipped op). */
     unsigned    reason:3;
