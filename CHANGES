@@ -16,8 +16,15 @@ Changes with the nginx-cache-turbo-module (unreleased)
        SET or DELETE) and a local allocation failure count as other; any
        other unexpected reply, or one followed by extra bytes, as protocol.
        A Redis error line is classified only once complete (a split -ERR
-       counts other).
-       Deliberate local aborts count nothing.
+       counts other). A bare LF in a Redis connection-preamble reply, or in
+       an -ERR line read by the write or lock drain, counts protocol (a
+       correctly framed AUTH or SELECT -ERR stays auth_tls) and the
+       connection is not pooled. A memcached GET miss END followed by more
+       bytes, or an error line ended by a bare LF on the first line, counts
+       protocol at once.
+       Deliberate local aborts and operations detached by a finished
+       request (including a suspended SSCAN walk that timed out) count
+       nothing.
 
     *) Change: L2 values (Redis and memcached) now carry a key-bound
        envelope (CTK1 + the 32-byte key digest) before the CTB5 blob; a

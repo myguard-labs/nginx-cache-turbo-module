@@ -254,14 +254,21 @@ failing operation, in the slot of the vhost that issued it:
   `STORED`, `DELETED` or `NOT_FOUND`; a longer word such as `STOREDX` is an
   unexpected line. Any other unexpected line, a bare LF inside a Redis or
   memcached error line, and any of these lines followed by more bytes, is
-  `protocol`. A local failure, such as an allocation
+  `protocol`. This holds in the Redis connection preamble (a framed
+  `AUTH` or `SELECT` error stays `auth_tls`; a bare LF is `protocol`) and
+  in the write and lock drains, whose connection is then not pooled. A
+  memcached GET answered `END\r\n` followed by more bytes is `protocol`,
+  and a bare LF on the GET first line is `protocol` at once, without
+  waiting for more bytes. A local failure, such as an allocation
   failure while reading a valid reply, is `other`. An error reply to a
   Redis `AUTH` and a TLS handshake or certificate refusal are `auth_tls`.
   `memcached.auth_tls` is zero by construction: the memcached driver has no
   authentication or TLS.
 - A deliberate local abort (the SCAN page cap or deadline, an `UNLINK`-driven
   abort of a walk) and an operation detached by a finished request are not
-  backend errors and count nothing.
+  backend errors and count nothing; a detached operation never counts,
+  including a suspended `SSCAN` walk whose read timer fired before the
+  request ended.
 
 Slots remain in registration order after removal from a newer
 configuration, until a new mapping replaces the zone (restart, or a reload

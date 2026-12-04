@@ -306,6 +306,8 @@ static ngx_int_t ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end,
     ngx_uint_t depth, u_char **next);
 static ngx_int_t ngx_http_cache_turbo_redis_resp_len(u_char *p, size_t n,
     ngx_int_t *len);
+static ngx_uint_t ngx_http_cache_turbo_redis_error_reason(u_char *p,
+    size_t len);
 static ngx_uint_t ngx_http_cache_turbo_redis_pool_blocks(ngx_pool_t *pool);
 #if (NGX_SSL)
 static void ngx_http_cache_turbo_redis_tls_handshake(ngx_event_t *ev);
@@ -2980,8 +2982,15 @@ ngx_http_cache_turbo_redis_read_preamble(ngx_event_t *rev)
                 ngx_log_error(NGX_LOG_ERR, c->log, 0,
                     "cache_turbo: redis AUTH/SELECT rejected: %*s",
                     (size_t) (crlf - p > 96 ? 96 : crlf - p), p);
+                /* Only a framed "-ERR ...\r\n" line is a rejection
+                 * (AUTH_TLS). The line ends at its first LF, so a bare LF
+                 * or a stray CR in it is a framing violation (PROTOCOL). */
                 ngx_http_cache_turbo_l2_reason(op,
-                    NGX_HTTP_CACHE_TURBO_L2_REASON_AUTH_TLS);
+                    (ngx_http_cache_turbo_redis_error_reason(p,
+                         (size_t) (crlf + 1 - p))
+                     == NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER)
+                    ? NGX_HTTP_CACHE_TURBO_L2_REASON_AUTH_TLS
+                    : NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
                 ngx_http_cache_turbo_redis_op_fail(op);
                 return;
             }
@@ -3103,8 +3112,15 @@ ngx_http_cache_turbo_redis_read_drain(ngx_event_t *rev)
             if (rc == NGX_AGAIN) {
                 break;                     /* partial: read more bytes */
             }
-            if (rc == NGX_DECLINED) {
-                /* Malformed reply: drain is best-effort, don't pool. */
+            if (rc == NGX_DECLINED
+                || (*p == '-'
+                    && ngx_http_cache_turbo_redis_error_reason(p,
+                           (size_t) (next - p))
+                       != NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER))
+            {
+                /* Malformed reply, or an error line with a bare LF inside
+                 * (frame() only looks for the CRLF): drain is best-effort,
+                 * don't pool. */
                 ngx_http_cache_turbo_l2_reason(op,
                     NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
                 ngx_http_cache_turbo_redis_backoff_fail(op);
@@ -4044,8 +4060,11 @@ ngx_http_cache_turbo_redis_parse_scan(ngx_http_cache_turbo_redis_op_t *op,
      * honest. Without this, a hostile or MITM'd L2 turns a 12-byte reply
      * ("*1048576\r\n$0") into a 16MB allocation -- ~1.4M:1 amplification, once
      * per SCAN page. Checked BEFORE the alloc, because the per-element parse
-     * loop below only rejects the lie after the memory is already committed. */
-    if ((size_t) count > (size_t) (end - p) / 4) {
+     * loop below only rejects the lie after the memory is already committed.
+     * resp_len() never yields a negative count; the `count < 0` test states
+     * that before the size_t casts here and in the loop, where the static
+     * analyzer cannot always carry it in from the length parser. */
+    if (count < 0 || (size_t) count > (size_t) (end - p) / 4) {
         return NGX_DECLINED;
     }
 
@@ -5173,7 +5192,10 @@ ngx_http_cache_turbo_redis_walk_finish(
  * issuing vhost slot's redis counters. Called from op_done() and from the
  * launch() failure branches (a failed start never reaches op_done); the
  * accounted latch makes a second call a no-op whichever ran first. reason 0
- * (the op succeeded) and an op without a slot count nothing. */
+ * (the op succeeded), an op without a slot and a detached op count nothing:
+ * a suspended SSCAN walk can tag TIMEOUT and then lose its request before
+ * its UNLINK resumes it, and an op a finished request left behind is not
+ * that vhost's failure. */
 static void
 ngx_http_cache_turbo_redis_l2_account(ngx_http_cache_turbo_redis_op_t *op)
 {
@@ -5186,7 +5208,7 @@ ngx_http_cache_turbo_redis_l2_account(ngx_http_cache_turbo_redis_op_t *op)
 
     op->accounted = 1;
 
-    if (op->vhost == NULL) {
+    if (op->detached || op->vhost == NULL) {
         return;
     }
 
@@ -5434,6 +5456,7 @@ ngx_http_cache_turbo_redis_read_lock(ngx_event_t *rev)
 {
     ssize_t                           n;
     ngx_int_t                         rc;
+    ngx_uint_t                        why = NGX_HTTP_CACHE_TURBO_L2_REASON_NONE;
     u_char                           *next = NULL;
     ngx_connection_t                 *c;
     ngx_http_cache_turbo_redis_op_t  *op;
@@ -5538,13 +5561,14 @@ ngx_http_cache_turbo_redis_read_lock(ngx_event_t *rev)
             rc = NGX_DECLINED;             /* nil: a peer holds the lock */
         } else {
             rc = NGX_ERROR;                /* -ERR / foreign reply: unusable */
-            ngx_http_cache_turbo_l2_reason(op,
-                op->recv[0] == '-'
-                ? NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER
-                : NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+            /* Only one framed error line is OTHER; a foreign reply or an
+             * error line with a bare LF inside is PROTOCOL. */
+            why = ngx_http_cache_turbo_redis_error_reason(op->recv,
+                                                          op->recv_len);
+            ngx_http_cache_turbo_l2_reason(op, why);
         }
 
-        if (rc != NGX_ERROR || op->recv[0] == '-') {
+        if (rc != NGX_ERROR || why == NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER) {
             op->clean = 1;                 /* in-grammar reply: poolable */
         }
         ngx_http_cache_turbo_redis_lock_finish(op, rc);

@@ -623,6 +623,7 @@ typedef struct {
     ngx_int_t  verdict;    /* preamble: NGX_OK done, NGX_ERROR op_fail();
                             * lock: the lock_finish() result               */
     unsigned   clean;      /* lock: reply framed, connection poolable      */
+    unsigned   reason;     /* op->reason the reader tagged (L2_REASON_*)   */
     size_t     delivered;  /* reply bytes handed to recv() by the end      */
 } resp_reader_out_t;
 
@@ -651,7 +652,8 @@ static u_char  resp_reader_bufs[2];    /* stand-ins for preamble / command */
  * posted once) and a failed one has done none of that; the lock reader
  * finishes exactly once with NGX_OK/NGX_DECLINED/NGX_ERROR and only a framed
  * reply (clean) may give anything but NGX_ERROR, and a clean reply is "+..."
- * (NGX_OK), exactly "$-1" (NGX_DECLINED) or "-..." (NGX_ERROR); the S231
+ * (NGX_OK), exactly "$-1" (NGX_DECLINED) or exactly one framed "-...\r\n"
+ * line tagged OTHER (NGX_ERROR); the S231
  * first-reply backoff clear happens exactly once iff the op was unconnected
  * and a byte arrived. */
 static void
@@ -756,7 +758,16 @@ drive_reader(unsigned lock, const u_char *r, size_t len,
                        && memcmp(op->recv, "$-1\r\n", op->recv_len) == 0)
             {
                 want = NGX_DECLINED;
-            } else if (op->recv[0] == '-') {
+            } else if (op->recv[0] == '-'
+                       && ngx_http_cache_turbo_redis_error_reason(op->recv,
+                              op->recv_len)
+                          == NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER)
+            {
+                /* CT-STATS-OUTCOMES: only one framed "-ERR ...\r\n" line
+                 * pools; an error line with a bare LF inside is PROTOCOL. */
+                if (op->reason != NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER) {
+                    __builtin_trap();      /* pooled -ERR mis-tagged */
+                }
                 want = NGX_ERROR;
             } else {
                 __builtin_trap();          /* pooled after a foreign reply */
@@ -791,6 +802,7 @@ drive_reader(unsigned lock, const u_char *r, size_t len,
     }
 
     out->clean = op->clean;
+    out->reason = op->reason;
     out->delivered = w.pos;
 
     ngx_fuzz_unpoison(op->recv, sizeof(op->recv));
@@ -931,6 +943,35 @@ check_get_fixture(const char *name, const u_char *wire, size_t wire_len,
     }
     if (got != NGX_OK && (blob != NULL || blob_len != 0)) {
         (void)fprintf(stderr, "%s: failure returned a payload\n", name);
+        return 1;
+    }
+    return 0;
+}
+
+
+/* CT-STATS-OUTCOMES: drive read_preamble() (lock 0, `nreplies` AUTH/SELECT
+ * replies) or read_lock() (lock 1) over `wire` in one segment and compare the
+ * verdict and the reason it tagged; the lock reader also its clean (pool)
+ * flag. Only one framed "-ERR ...\r\n" line is a rejection (preamble
+ * AUTH_TLS, lock OTHER, pooled); a bare LF or a stray CR in the error line is
+ * a framing violation (PROTOCOL, never pooled). */
+static int
+check_reader_fixture(const char *name, unsigned lock, const char *wire,
+    ngx_uint_t nreplies, ngx_int_t want, unsigned want_clean,
+    unsigned want_reason)
+{
+    resp_reader_out_t  out;
+
+    memset(&out, 0, sizeof(out));
+    drive_reader(lock, (const u_char *) wire, strlen(wire), NULL, nreplies,
+                 0, 0, &out);
+    if (out.verdict != want || out.reason != want_reason
+        || (lock && out.clean != want_clean))
+    {
+        (void)fprintf(stderr, "%s: got verdict=%ld clean=%u reason=%u, "
+                "want verdict=%ld clean=%u reason=%u\n", name,
+                (long) out.verdict, out.clean, out.reason, (long) want,
+                want_clean, want_reason);
         return 1;
     }
     return 0;
@@ -1319,6 +1360,37 @@ main(void)
     failures += check_scan_reason_fixture("scan malformed tuple -> caller tags",
         (const u_char *) "*1\r\n$1\r\n0\r\n", sizeof("*1\r\n$1\r\n0\r\n") - 1, 1,
         NGX_DECLINED, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+
+    /* CT-STATS-OUTCOMES: preamble and lock error-line classification. */
+    failures += check_reader_fixture("preamble framed -ERR -> auth_tls", 0,
+        "-ERR bad\r\n", 1, NGX_ERROR, 0,
+        NGX_HTTP_CACHE_TURBO_L2_REASON_AUTH_TLS);
+    failures += check_reader_fixture("preamble bare-LF -ERR -> protocol", 0,
+        "-ERR bad\n", 1, NGX_ERROR, 0,
+        NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+    failures += check_reader_fixture("preamble stray CR in -ERR -> protocol",
+        0, "-ERR a\rb\r\n", 1, NGX_ERROR, 0,
+        NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+    failures += check_reader_fixture("preamble +OK, bare-LF -ERR -> protocol",
+        0, "+OK\r\n-ERR x\n", 2, NGX_ERROR, 0,
+        NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+    failures += check_reader_fixture("preamble +OK, framed -ERR -> auth_tls",
+        0, "+OK\r\n-ERR x\r\n", 2, NGX_ERROR, 0,
+        NGX_HTTP_CACHE_TURBO_L2_REASON_AUTH_TLS);
+    failures += check_reader_fixture("preamble -ERR ending on CR waits", 0,
+        "-ERR bad\r", 1, NGX_ERROR, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+    failures += check_reader_fixture("preamble +OK passes", 0,
+        "+OK\r\n", 1, NGX_OK, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+    failures += check_reader_fixture("lock framed -ERR -> other, pooled", 1,
+        "-ERR boom\r\n", 0, NGX_ERROR, 1,
+        NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+    failures += check_reader_fixture("lock bare-LF -ERR -> protocol, unpooled",
+        1, "-ERR a\nb\r\n", 0, NGX_ERROR, 0,
+        NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+    failures += check_reader_fixture("lock foreign reply -> protocol", 1,
+        ":1\r\n", 0, NGX_ERROR, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+    failures += check_reader_fixture("lock +OK -> acquired", 1,
+        "+OK\r\n", 0, NGX_OK, 1, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
 
     if (failures == 0) {
         (void)fprintf(stderr, "RESP parser fixtures: split parity checks passed\n");

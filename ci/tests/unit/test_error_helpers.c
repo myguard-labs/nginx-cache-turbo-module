@@ -2732,6 +2732,7 @@ test_l2_backend_redis(void)
 {
     static const u_char ok_reply[] = "+OK\r\n";
     static const u_char err_reply[] = "-ERR wrong number of arguments\r\n";
+    static const u_char err_bare_lf[] = "-ERR a\nb\r\n";
     ngx_http_cache_turbo_loc_conf_t clcf;
     ngx_http_cache_turbo_ctx_t      ctx;
     ngx_http_cache_turbo_redis_op_t op;
@@ -2803,6 +2804,19 @@ test_l2_backend_redis(void)
     ngx_http_cache_turbo_redis_read_drain(&read);
     check_redis_slots(&sl, L2_OTHER, "Redis framed -ERR -> other");
     CHECK(op.drain_failed == 1, "Redis framed -ERR must mark the drain failed");
+    CHECK(op.clean == 1, "Redis framed -ERR must stay poolable");
+
+    /* protocol: frame() finds the CRLF past a bare LF, but the error line
+     * is malformed, so it is neither OTHER nor poolable. */
+    REDIS_CASE_BEGIN(0);
+    test_recv_data = err_bare_lf;
+    test_recv_len = sizeof(err_bare_lf) - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_http_cache_turbo_redis_read_drain(&read);
+    check_redis_slots(&sl, L2_PROTOCOL,
+                      "Redis drain error line with a bare LF -> protocol");
+    CHECK(op.clean == 0 && ngx_test_redis_done_calls == 1,
+          "Redis drain bare-LF error line must end once, unpooled");
 
     REDIS_CASE_BEGIN(1);
     op.unconnected = 0;
@@ -2928,6 +2942,10 @@ test_mc_error_reason(void)
           "memcached status with trailing bytes -> protocol" },
         { "", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
           "memcached empty reply -> protocol" },
+        { "ERROR\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached GET error line ended by a bare LF -> protocol" },
+        { "END\r\nX", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached GET miss with trailing bytes -> protocol" },
     };
     ngx_uint_t  i;
     u_char      buf[64];
@@ -3048,6 +3066,71 @@ test_redis_sscan_error_reason(void)
 }
 
 
+/* CT-STATS-OUTCOMES: a suspended SSCAN walk whose read timer fires tags
+ * TIMEOUT and waits for its UNLINK. If the request then ends, walk_detach
+ * defers the teardown to sscan_resume, whose op_done must count nothing: a
+ * detached op is not the vhost's failure. The attached twin (same timer, no
+ * detach) still counts the timeout through walk_finish. */
+static void
+test_redis_detached_walk_counts_nothing(void)
+{
+    static u_char                    reply[] = "*2\r\n";
+    ngx_http_cache_turbo_loc_conf_t  clcf;
+    ngx_http_cache_turbo_ctx_t       ctx;
+    ngx_http_cache_turbo_redis_op_t  op;
+    ngx_http_request_t               request;
+    ngx_connection_t                 connection;
+    ngx_pool_t                       pool;
+    ngx_event_t                      read, write;
+    test_l2_slots_t                  sl;
+    unsigned                         detach;
+
+    for (detach = 0; detach < 2; detach++) {
+        init_request(&request, &connection, &pool, &read, &write);
+        init_redis(&op, &clcf, &ctx, &request, &pool);
+        memset(&sl, 0, sizeof(sl));
+        op.vhost = &sl.mine;
+        op.unconnected = 0;
+        op.members_cb = members_callback;
+        op.members_data = (void *) (uintptr_t) 0x51;
+        op.rbuf = reply;
+        op.rlen = sizeof(reply) - 1;
+        op.peer.connection = &connection;
+        connection.data = &op;
+        reset_observations();
+
+        op.suspended = 1;
+        read.timedout = 1;
+        ngx_http_cache_turbo_redis_read_sscan(&read);
+        CHECK(op.reason == NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT
+                  && op.resume_doomed == 1 && ngx_test_redis_done_calls == 0,
+              "suspended SSCAN timer must tag TIMEOUT and wait for resume");
+
+        if (detach) {
+            ngx_http_cache_turbo_redis_walk_detach(&op);
+            CHECK(op.detached == 1 && ngx_test_redis_done_calls == 0,
+                  "detaching a suspended walk must defer its teardown");
+        }
+
+        ngx_http_cache_turbo_redis_sscan_resume(&op, NGX_OK);
+        CHECK(ngx_test_redis_done_calls == 1 && op.accounted == 1,
+              "the resumed walk must end once and latch its accounting");
+
+        if (detach) {
+            check_redis_slots(&sl, L2_NONE,
+                              "detached SSCAN walk with a TIMEOUT tag must "
+                              "count nothing");
+            CHECK(ngx_test_members_calls == 0,
+                  "a detached walk must never call its page callback");
+        } else {
+            check_redis_slots(&sl, L2_TIMEOUT,
+                              "attached SSCAN walk timeout must count once");
+        }
+    }
+    reset_observations();
+}
+
+
 int
 main(void)
 {
@@ -3073,6 +3156,7 @@ main(void)
     test_redis_error_reason();
     test_redis_sscan_error_reason();
     test_l2_backend_redis();
+    test_redis_detached_walk_counts_nothing();
 
     (void) fprintf(stderr, "terminal error compositions: %d failures\n",
                    failures);

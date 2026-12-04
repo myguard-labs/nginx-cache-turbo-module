@@ -56,6 +56,7 @@ class Peer:
         self.kind = kind
         self.replies = replies
         self.commands = []
+        self.acked = []
         self.lock = threading.Lock()
         self.connections = []
         self.listener = socket.socket()
@@ -159,12 +160,21 @@ class Peer:
                             time.sleep(0.05)
                     elif reply is not None:
                         connection.sendall(reply)
+                    if is_command and reply is not None:
+                        # Recorded only after the whole reply was sent: the
+                        # signal that the acknowledgement is on the wire.
+                        with self.lock:
+                            self.acked.append(name)
         except OSError:
             return
 
     def seen(self, name):
         with self.lock:
             return self.commands.count(name)
+
+    def acknowledged(self, name):
+        with self.lock:
+            return self.acked.count(name)
 
     def close(self):
         self.listener.close()
@@ -533,6 +543,9 @@ def backend_errors(args):
         r_cap = peer("redis", {"GET": b"-" + b"x" * 8192, "SET": b"+OK\r\n"})
         m_unknown = peer("memcached", {"get": b"END\r\n", "set": b"WHAT\r\n"})
         m_timeout = peer("memcached", {})
+        # A bare LF ends the error line and the peer keeps the connection
+        # open: protocol at once, not a later timeout.
+        m_lf = peer("memcached", {"get": b"ERROR\n", "set": b"STORED\r\n"})
         m_get = peer("memcached", {"get": b"!bad\r\n", "set": b"STORED\r\n"})
         m_set = peer("memcached", {"get": b"END\r\n", "set": b"CLIENT_ERROR bad data chunk\r\n"})
         m_alpha = peer("memcached", {})
@@ -568,6 +581,7 @@ def backend_errors(args):
         beta = "".join((
             l2_location("mconn", 1, o, f"cache_turbo_memcached 127.0.0.1:{dead[0]} {calm}"),
             l2_location("mtime", 1, o, f"cache_turbo_memcached 127.0.0.1:{m_timeout.port} {silent}"),
+            l2_location("mlf", 1, o, f"cache_turbo_memcached 127.0.0.1:{m_lf.port} {calm}"),
             l2_location("mget", 1, o, f"cache_turbo_memcached 127.0.0.1:{m_get.port} {calm}"),
             l2_location("mset", 1, o, f"cache_turbo_memcached 127.0.0.1:{m_set.port} {calm}"),
             l2_location("msrv", 1, o, f"cache_turbo_memcached 127.0.0.1:{m_srverr.port} {calm}"),
@@ -582,7 +596,8 @@ def backend_errors(args):
         server.start()
         server.settle()
 
-        def step(label, name, status=200, backend=None, reason=None, count=0, origin=None, also=()):
+        def step(label, name, status=200, backend=None, reason=None, count=0, origin=None, also=(),
+                 acked=None):
             index = 0 if label == "alpha" else 1
             path = f"/{name}/{len(server.actions)}"
             code, body, headers = raw(server.port, path, host=f"s{index}.test")
@@ -602,6 +617,19 @@ def backend_errors(args):
             # is only checked once settle() has the exact backend counters.
             server.zone["miss"] += 1
             server.expected[label]["miss"] += 1
+            if acked:
+                # A successful SET adds nothing, so unchanged counters prove
+                # nothing until the SET is done: wait (bounded) until the peer
+                # has SENT the acknowledgement, then scrape. nginx has one
+                # worker and the acknowledgement is queued on its socket before
+                # the scrape request exists, so the worker reads it first; an
+                # ignored acknowledgement then shows as the timeout error.
+                peer_ack, command = acked
+                until = time.monotonic() + SETTLE_DEADLINE
+                while peer_ack.acknowledged(command) < 1 and time.monotonic() < until:
+                    time.sleep(0.02)
+                require(peer_ack.acknowledged(command) == 1, "cache-native-set-acknowledged",
+                        (name, peer_ack.commands, peer_ack.acked))
             server.settle()
 
         # Redis faults on alpha: each miss = GET + write-through SET.
@@ -638,14 +666,15 @@ def backend_errors(args):
         step("beta", "mtime", backend="memcached", reason="timeout", count=2)
         step("beta", "mget", backend="memcached", reason="protocol", count=1)
         # CLIENT_ERROR to the SET is a framed non-ack: other (decision A3).
+        step("beta", "mlf", backend="memcached", reason="protocol", count=1)
         step("beta", "mset", backend="memcached", reason="other", count=1)
         # A SERVER_ERROR line answering the GET is a framed server error: other.
         step("beta", "msrv", backend="memcached", reason="other", count=1)
         # An unknown line answering the SET is protocol, the same rule as a GET.
         step("beta", "munk", backend="memcached", reason="protocol", count=1)
         # Healthy L2 on either backend counts nothing (positive control).
-        step("alpha", "rok")
-        step("beta", "mok")
+        step("alpha", "rok", acked=(r_ok, "SET"))
+        step("beta", "mok", acked=(m_ok, "set"))
         # Origin: an unreachable origin (transport) and a returned 5xx.
         step("alpha", "o503", status=503, origin="http_5xx")
         step("beta", "odead", status=502, origin="transport")
@@ -660,7 +689,8 @@ def backend_errors(args):
         # peer to reach the oracle before requiring it.
         peer_ops = (("r_timeout", r_timeout, (1, 1)), ("r_protocol", r_protocol, (1, 1)),
                     ("r_other", r_other, (1, 1)), ("r_beta", r_beta, (1, 1)),
-                    ("m_timeout", m_timeout, (1, 1)), ("m_get", m_get, (1, 1)),
+                    ("m_timeout", m_timeout, (1, 1)), ("m_lf", m_lf, (1, 1)),
+                    ("m_get", m_get, (1, 1)),
                     ("m_set", m_set, (2, 1)), ("m_srverr", m_srverr, (1, 1)),
                     ("r_errjunk", r_errjunk, (1, 1)),
                     ("r_split", r_split, (1, 1)), ("r_cap", r_cap, (1, 1)),
@@ -684,7 +714,7 @@ def backend_errors(args):
         result = server.exports()
         sums = {label: sum(value for backend in row.values() for value in backend.values())
                 for label, row in server.backend_errors(result).items()}
-        require(sums == {"alpha": 28, "beta": 13}, "cache-native-total-errors", sums)
+        require(sums == {"alpha": 28, "beta": 14}, "cache-native-total-errors", sums)
     finally:
         server.stop()
         for made in peers:

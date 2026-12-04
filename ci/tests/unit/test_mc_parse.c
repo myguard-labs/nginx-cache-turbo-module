@@ -129,6 +129,33 @@ check_hit_then_trail(void)
           "the exact hit frame alone is a hit");
 }
 
+/* CT-STATS-OUTCOMES: the definitive miss is exactly one "END" line. Bytes
+ * behind it are refused one-shot (they must not arm the L13 memo or pass as
+ * an uncounted miss), while a delivery that stops right after the line sees
+ * the exact miss. */
+static void
+check_miss_then_trail(void)
+{
+    static const char  all[] = "END\r\nEND\r\n";
+    u_char             buf[16];
+    u_char            *blob;
+    size_t             blob_len, consumed;
+    ngx_int_t          rc;
+
+    memcpy(buf, all, sizeof(all));
+
+    rc = parse_once(buf, sizeof(all) - 1, &blob, &blob_len, &consumed);
+    CHECK(rc == NGX_ERROR, "miss followed by a second END is refused");
+
+    rc = parse_once(buf, sizeof("END\r\nE") - 1, &blob, &blob_len, &consumed);
+    CHECK(rc == NGX_ERROR, "miss followed by one trailing byte is refused");
+    CHECK(blob == NULL && blob_len == 0, "refused miss hands back no blob");
+
+    rc = parse_once(buf, sizeof("END\r\n") - 1, &blob, &blob_len, &consumed);
+    CHECK(rc == NGX_DECLINED && consumed == sizeof("END\r\n") - 1,
+          "the exact END line alone is a miss");
+}
+
 /* HARD-B4: <bytes> equal to the data bytes before the "\r\nEND\r\n" trailer
  * is a complete hit; <bytes> one larger is incomplete (NGX_AGAIN). Each
  * fixture sits in an exact-size heap block so ASan (check-mc-parse) flags any
@@ -190,6 +217,22 @@ main(void)
     check_split_parity("STORED\r\n", NGX_ERROR,
                        "SET ack is not accepted as a GET reply");
 
+    /* CT-STATS-OUTCOMES: a bare LF before the first line's CR is refused at
+     * once, not waited on until the read timeout; a line that so far ends
+     * on its CR still waits for the LF. */
+    check_split_parity("ERROR\n", NGX_ERROR,
+                       "error line ended by a bare LF is refused");
+    check_split_parity("SERVER_ERROR a\nb\r\n", NGX_ERROR,
+                       "bare LF inside an error line is refused");
+    check_split_parity("END\n", NGX_ERROR,
+                       "END ended by a bare LF is not a miss");
+    check_split_parity("VALUE ct:k 0 5\nhello\r\nEND\r\n", NGX_ERROR,
+                       "VALUE header ended by a bare LF is refused");
+    check_split_parity("ERROR\r", NGX_AGAIN,
+                       "error line ending on its CR waits for the LF");
+    check_split_parity("END\r", NGX_AGAIN,
+                       "END ending on its CR waits for the LF");
+
     /* HARD-L3c: <flags> is a decimal u32. */
     check_split_parity("VALUE ct:k 4294967295 5\r\nhello\r\nEND\r\n", NGX_OK,
                        "flags at u32 max parses as a hit");
@@ -219,6 +262,7 @@ main(void)
                        "empty VALUE key is rejected");
 
     check_hit_then_trail();
+    check_miss_then_trail();
     check_bytes_vs_remaining_boundary();
 
     (void) fprintf(stderr, "%d checks, %d failed\n", checks, failures);

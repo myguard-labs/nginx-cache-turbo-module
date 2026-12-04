@@ -1268,12 +1268,13 @@ ngx_http_cache_turbo_mc_fill(ngx_http_cache_turbo_mc_op_t *op, ngx_event_t *rev)
  * Returns:
  *   NGX_OK       - data complete; blob/blob_len point into rbuf
  *   NGX_AGAIN    - need more bytes
- *   NGX_DECLINED - DEFINITIVE miss: a bare "END" line. The key is absent.
+ *   NGX_DECLINED - DEFINITIVE miss: exactly one "END" line. The key is absent.
  *   NGX_ERROR    - not a usable answer: an ERROR/CLIENT_ERROR/SERVER_ERROR reply,
- *                  a malformed header line, an unparseable field, a VALUE line
- *                  naming another key than op->key, flags outside a decimal
- *                  u32, or bytes behind a complete hit. The request still
- *                  proceeds as a miss, but L2's answer is UNKNOWN.
+ *                  a malformed header line (a bare LF included), an unparsable
+ *                  field, a VALUE line naming another key than op->key, flags
+ *                  outside a decimal u32, or bytes behind a complete hit or
+ *                  miss. The request still proceeds as a miss, but L2's answer
+ *                  is UNKNOWN.
  *
  * ⚠ The NGX_DECLINED / NGX_ERROR split is load-bearing: only NGX_DECLINED may arm
  * the L13 negative memo. Collapsing them (as this function did before) lets a
@@ -1295,8 +1296,14 @@ ngx_http_cache_turbo_mc_parse(ngx_http_cache_turbo_mc_op_t *op,
         return NGX_AGAIN;
     }
 
-    /* locate the end of the first line (CRLF) */
+    /* locate the end of the first line (CRLF). A bare LF before it is
+     * malformed framing: refuse it now instead of waiting (until the read
+     * timeout) for a CR a peer that ends its lines with LF never sends. A
+     * line that so far ends on its CR still waits for the LF. */
     cr = ngx_strlchr(p, end, CR);
+    if (ngx_strlchr(p, cr != NULL ? cr : end, LF) != NULL) {
+        return NGX_ERROR;                  /* bare LF: malformed */
+    }
     if (cr == NULL || cr + 1 >= end) {
         return NGX_AGAIN;                  /* header line not complete yet */
     }
@@ -1304,9 +1311,14 @@ ngx_http_cache_turbo_mc_parse(ngx_http_cache_turbo_mc_op_t *op,
         return NGX_ERROR;                  /* malformed */
     }
 
-    /* THE definitive miss: a bare "END" line. The only parse outcome that may
-     * arm the L13 negative memo. */
+    /* THE definitive miss: exactly one bare "END" line. The only parse
+     * outcome that may arm the L13 negative memo. Bytes behind it are a
+     * desynced stream, not a miss: NGX_ERROR, as for a hit below and the
+     * Redis nil. */
     if (cr - p == 3 && ngx_strncmp(p, "END", 3) == 0) {
+        if (cr + 2 != end) {
+            return NGX_ERROR;
+        }
         *consumed = (size_t) (cr + 2 - op->rbuf);   /* through "END\r\n" */
         return NGX_DECLINED;
     }
