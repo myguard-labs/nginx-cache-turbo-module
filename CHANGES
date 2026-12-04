@@ -3,16 +3,19 @@ Changes with the nginx-cache-turbo-module (unreleased)
     *) Feature: the stores, refresh_successes and refresh_failures counters
        are now updated. stores counts each object written to L1 once (not
        Vary markers, refused, failed or rolled-back stores); every
-       background refresh subrequest counts exactly one success or failure,
-       and the admin warm endpoint counts neither.
+       background refresh subrequest (and the cache_turbo_store_head HEAD
+       fill) counts exactly one success or failure, and the admin warm
+       endpoint counts neither.
 
     *) Feature: the per-vhost backend_errors counters are now updated. A
        failed Redis or memcached operation (connect, timeout, protocol,
        auth_tls, backoff or other) and an origin transport failure or 5xx
        response count in the slot of the vhost that issued it, exactly once.
-       A TLS handshake timeout counts as timeout, a memcached error line
-       answering a GET and a local allocation failure as other. Deliberate
-       local aborts count nothing.
+       A TLS handshake timeout counts as timeout; a single complete Redis
+       error line, a single memcached error or failure-status line (GET,
+       SET or DELETE) and a local allocation failure count as other; any
+       other unexpected reply, or one followed by extra bytes, as protocol.
+       Deliberate local aborts count nothing.
 
     *) Change: L2 values (Redis and memcached) now carry a key-bound
        envelope (CTK1 + the 32-byte key digest) before the CTB5 blob; a

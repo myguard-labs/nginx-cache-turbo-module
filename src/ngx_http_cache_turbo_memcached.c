@@ -1002,6 +1002,49 @@ ngx_http_cache_turbo_mc_write(ngx_event_t *wev)
 }
 
 
+/* Failure reason of a reply a reader refused (a GET mc_parse() rejected, or
+ * a SET/DELETE reply that is not its acknowledgement). Exactly one complete
+ * line filling the whole buffer that is a memcached error line ("ERROR",
+ * "CLIENT_ERROR ...", "SERVER_ERROR ...") or a failure status ("NOT_STORED",
+ * "EXISTS", "NOT_FOUND") is a framed error reply (OTHER). Anything else (an
+ * unknown or garbled line, malformed VALUE framing, bytes past the line) is
+ * PROTOCOL. */
+static ngx_uint_t
+ngx_http_cache_turbo_mc_error_reason(u_char *p, size_t len)
+{
+    u_char  *cr;
+    size_t   n;
+
+    cr = ngx_strlchr(p, p + len, CR);
+    if (cr == NULL || (size_t) (cr - p) + 2 != len || cr[1] != LF) {
+        return NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL;
+    }
+
+    n = (size_t) (cr - p);
+
+    if ((n == sizeof("ERROR") - 1 && ngx_strncmp(p, "ERROR", n) == 0)
+        || (n == sizeof("NOT_STORED") - 1
+            && ngx_strncmp(p, "NOT_STORED", n) == 0)
+        || (n == sizeof("EXISTS") - 1 && ngx_strncmp(p, "EXISTS", n) == 0)
+        || (n == sizeof("NOT_FOUND") - 1
+            && ngx_strncmp(p, "NOT_FOUND", n) == 0))
+    {
+        return NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER;
+    }
+
+    if (n >= sizeof("SERVER_ERROR") - 1
+        && (ngx_strncmp(p, "SERVER_ERROR", sizeof("SERVER_ERROR") - 1) == 0
+            || ngx_strncmp(p, "CLIENT_ERROR", sizeof("CLIENT_ERROR") - 1) == 0)
+        && (n == sizeof("SERVER_ERROR") - 1
+            || p[sizeof("SERVER_ERROR") - 1] == ' '))
+    {
+        return NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER;
+    }
+
+    return NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL;
+}
+
+
 /* SET/DELETE reply drain. The command is durable the moment memcached ACKs, so
  * the RESULT is ignored — but the connection may only be POOLED once a COMPLETE
  * single-line ack is framed with nothing trailing it. A TCP fragment ("STOR"
@@ -1119,13 +1162,15 @@ ngx_http_cache_turbo_mc_read_drain(ngx_event_t *rev)
         if (ack) {
             op->clean = 1;
         } else {
-            /* Bytes past the line are a framing violation (PROTOCOL); a
-             * single framed non-ack line (NOT_STORED, SERVER_ERROR,
-             * CLIENT_ERROR, ...) is an error reply (OTHER). */
+            /* Bytes past the line are a framing violation (PROTOCOL). A
+             * single framed error line or failure status (SERVER_ERROR,
+             * CLIENT_ERROR, NOT_STORED, ...) is an error reply (OTHER); an
+             * unknown line is PROTOCOL, the same rule as a GET. */
             ngx_http_cache_turbo_l2_reason(op,
                 (line != op->recv_len)
                 ? NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL
-                : NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+                : ngx_http_cache_turbo_mc_error_reason(op->recv,
+                                                       op->recv_len));
             ngx_log_error(NGX_LOG_INFO, c->log, 0,
                           "cache_turbo: memcached reply not poolable: %*s",
                           (size_t) (op->recv_len > 64 ? 64 : op->recv_len),
@@ -1346,40 +1391,6 @@ ngx_http_cache_turbo_mc_parse(ngx_http_cache_turbo_mc_op_t *op,
 }
 
 
-/* Failure reason of a GET reply mc_parse() refused. Exactly one complete
- * "ERROR", "CLIENT_ERROR ..." or "SERVER_ERROR ..." line is a framed server
- * error reply (OTHER). Anything else (malformed VALUE framing, an unknown
- * line, bytes past the error line) is PROTOCOL, as the SET drain does. */
-static ngx_uint_t
-ngx_http_cache_turbo_mc_get_error_reason(u_char *p, size_t len)
-{
-    u_char  *cr;
-    size_t   n;
-
-    cr = ngx_strlchr(p, p + len, CR);
-    if (cr == NULL || (size_t) (cr - p) + 2 != len || cr[1] != LF) {
-        return NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL;
-    }
-
-    n = (size_t) (cr - p);
-
-    if (n == sizeof("ERROR") - 1 && ngx_strncmp(p, "ERROR", n) == 0) {
-        return NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER;
-    }
-
-    if (n >= sizeof("SERVER_ERROR") - 1
-        && (ngx_strncmp(p, "SERVER_ERROR", sizeof("SERVER_ERROR") - 1) == 0
-            || ngx_strncmp(p, "CLIENT_ERROR", sizeof("CLIENT_ERROR") - 1) == 0)
-        && (n == sizeof("SERVER_ERROR") - 1
-            || p[sizeof("SERVER_ERROR") - 1] == ' '))
-    {
-        return NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER;
-    }
-
-    return NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL;
-}
-
-
 /* GET reply: accumulate, parse, then resume the parked request with the value
  * (hit) or a miss. */
 static void
@@ -1426,7 +1437,7 @@ ngx_http_cache_turbo_mc_read_get(ngx_event_t *rev)
              * (clean stays 0) and must NOT arm the L13 memo. A framed
              * server error reply is OTHER, anything unframeable PROTOCOL. */
             ngx_http_cache_turbo_l2_reason(op,
-                ngx_http_cache_turbo_mc_get_error_reason(op->rbuf, op->rlen));
+                ngx_http_cache_turbo_mc_error_reason(op->rbuf, op->rlen));
             ngx_http_cache_turbo_mc_get_finish(op, NGX_ERROR, NULL, 0);
             return;
         }

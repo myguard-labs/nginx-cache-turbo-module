@@ -241,9 +241,15 @@ def production():
     assert text.count("*out_rc = NGX_DECLINED;") == 1, "breaker probe exit"
     # The cold only-if-cached 504 (both caches exhausted) counts in neither the
     # zone nor the vhost hit/miss totals, as docs/admin-stats-contract.md says.
+    # The slice spans the whole exit path: from the previous arm's return up
+    # to and including the 504 exit's own return, so an update placed after
+    # the status assignment is caught as well as one placed before it.
     _, text = function(source, "access_only_if_cached")
+    assert text.count("*out_rc = NGX_HTTP_GATEWAY_TIME_OUT;") == 1, "one 504 exit"
     gateway = text.index("*out_rc = NGX_HTTP_GATEWAY_TIME_OUT;")
-    exit_504 = text[text.rindex("return NGX_DONE;", 0, gateway) : gateway]
+    exit_end = text.index("return NGX_DONE;", gateway) + len("return NGX_DONE;")
+    exit_504 = text[text.rindex("return NGX_DONE;", 0, gateway) : exit_end]
+    assert exit_504.count("return") == 2, "504 exit path has no other return"
     assert "fetch_add" not in exit_504 and "account" not in exit_504, (
         "cold only-if-cached 504 must count nothing"
     )

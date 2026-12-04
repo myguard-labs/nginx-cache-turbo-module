@@ -2529,6 +2529,8 @@ test_l2_backend_memcached(void)
     static const u_char trailing[] = "STORED\r\nX";
     static const u_char bare_lf[] = "STORED\n";
     static const u_char client_error[] = "CLIENT_ERROR bad data chunk\r\n";
+    static const u_char not_stored[] = "NOT_STORED\r\n";
+    static const u_char unknown_line[] = "!bad\r\n";
     ngx_http_cache_turbo_loc_conf_t clcf;
     ngx_http_cache_turbo_ctx_t      ctx;
     ngx_http_cache_turbo_mc_op_t    op;
@@ -2602,6 +2604,26 @@ test_l2_backend_memcached(void)
     check_mc_slots(&sl, L2_OTHER, "memcached CLIENT_ERROR on SET -> other");
     CHECK(op.clean == 0 && ngx_test_mc_done_calls == 1,
           "memcached CLIENT_ERROR must end once, unpooled");
+
+    /* other: a framed failure status is an error reply, as on a GET. */
+    MC_CASE_BEGIN(0);
+    test_recv_data = not_stored;
+    test_recv_len = sizeof(not_stored) - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_http_cache_turbo_mc_read_drain(&read);
+    check_mc_slots(&sl, L2_OTHER, "memcached NOT_STORED on SET -> other");
+    CHECK(op.clean == 0, "memcached NOT_STORED must stay unpooled");
+
+    /* protocol: an unknown CRLF line is not a reply the driver knows, the
+     * same rule as a GET. */
+    MC_CASE_BEGIN(0);
+    test_recv_data = unknown_line;
+    test_recv_len = sizeof(unknown_line) - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_http_cache_turbo_mc_read_drain(&read);
+    check_mc_slots(&sl, L2_PROTOCOL, "memcached unknown SET reply line -> protocol");
+    CHECK(op.clean == 0 && ngx_test_mc_done_calls == 1,
+          "memcached unknown reply must end once, unpooled");
 
     /* other: a failure on a connection that already proved itself. */
     MC_CASE_BEGIN(1);
@@ -2830,11 +2852,12 @@ test_l2_backend_redis(void)
 }
 
 
-/* CT-STATS-OUTCOMES: a GET reply mc_parse() refused is OTHER only when it is
- * exactly one framed ERROR / CLIENT_ERROR / SERVER_ERROR line; every other
- * refusal (malformed or unknown line, bytes past the line) stays PROTOCOL. */
+/* CT-STATS-OUTCOMES: a refused memcached reply (GET or SET/DELETE) is OTHER
+ * only when it is exactly one framed ERROR / CLIENT_ERROR / SERVER_ERROR line
+ * or failure status (NOT_STORED, EXISTS, NOT_FOUND); every other refusal
+ * (malformed or unknown line, bytes past the line) stays PROTOCOL. */
 static void
-test_mc_get_error_reason(void)
+test_mc_error_reason(void)
 {
     static const struct {
         const char  *reply;
@@ -2864,6 +2887,22 @@ test_mc_get_error_reason(void)
           "memcached GET error line with trailing bytes -> protocol" },
         { "SERVER_ERROR busy\rX", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
           "memcached GET CR without LF -> protocol" },
+        { "NOT_STORED\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER,
+          "memcached NOT_STORED status -> other" },
+        { "EXISTS\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER,
+          "memcached EXISTS status -> other" },
+        { "NOT_FOUND\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER,
+          "memcached NOT_FOUND status -> other" },
+        { "NOT_STOREDX\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached NOT_STORED prefix word -> protocol" },
+        { "EXISTS now\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached EXISTS with text -> protocol" },
+        { "STORED\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached success status where refused -> protocol" },
+        { "NOT_STORED\r\nX", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached status with trailing bytes -> protocol" },
+        { "", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached empty reply -> protocol" },
     };
     ngx_uint_t  i;
     u_char      buf[64];
@@ -2872,9 +2911,107 @@ test_mc_get_error_reason(void)
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         len = strlen(cases[i].reply);
         memcpy(buf, cases[i].reply, len);
-        CHECK(ngx_http_cache_turbo_mc_get_error_reason(buf, len)
+        CHECK(ngx_http_cache_turbo_mc_error_reason(buf, len)
               == cases[i].want, cases[i].msg);
     }
+}
+
+
+/* CT-STATS-OUTCOMES: a refused Redis reply is OTHER only when it is exactly
+ * one complete RESP error line; an error line with bytes behind it, a partial
+ * error line or any other refused reply stays PROTOCOL. */
+static void
+test_redis_error_reason(void)
+{
+    static const struct {
+        const char  *reply;
+        ngx_uint_t   want;
+        const char  *msg;
+    } cases[] = {
+        { "-ERR boom\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER,
+          "Redis single error line -> other" },
+        { "-\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER,
+          "Redis empty error line -> other" },
+        { "-ERR boom\r\nJUNK", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "Redis error line with trailing bytes -> protocol" },
+        { "-ERR boom\r\n-ERR again\r\n",
+          NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "Redis two error lines -> protocol" },
+        { "-ERR boom", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "Redis partial error line -> protocol" },
+        { "-ERR boom\r", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "Redis error line cut at CR -> protocol" },
+        { "-ERR a\rb\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "Redis CR without LF inside an error line -> protocol" },
+        { "!bad\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "Redis unknown type byte -> protocol" },
+        { "*0\r\nJUNK", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "Redis array with trailing bytes -> protocol" },
+        { "", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "Redis empty reply -> protocol" },
+    };
+    ngx_uint_t  i;
+    u_char      buf[64];
+    size_t      len;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        len = strlen(cases[i].reply);
+        memcpy(buf, cases[i].reply, len);
+        CHECK(ngx_http_cache_turbo_redis_error_reason(buf, len)
+              == cases[i].want, cases[i].msg);
+    }
+}
+
+
+/* CT-STATS-OUTCOMES: read_sscan's framing refusal tags OTHER for a cleanly
+ * framed single error reply and PROTOCOL when bytes follow it. */
+static void
+test_redis_sscan_error_reason(void)
+{
+    static u_char err_only[] = "-ERR boom\r\n";
+    static u_char err_junk[] = "-ERR boom\r\nJUNK";
+    static const struct {
+        u_char      *reply;
+        size_t       len;
+        ngx_uint_t   want;
+        const char  *msg;
+    } cases[] = {
+        { err_only, sizeof(err_only) - 1, NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER,
+          "SSCAN single error reply -> other" },
+        { err_junk, sizeof(err_junk) - 1,
+          NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "SSCAN error reply with trailing bytes -> protocol" },
+    };
+    ngx_http_cache_turbo_loc_conf_t clcf;
+    ngx_http_cache_turbo_ctx_t      ctx;
+    ngx_http_cache_turbo_redis_op_t op;
+    ngx_http_request_t              request;
+    ngx_connection_t                connection;
+    ngx_pool_t                      pool;
+    ngx_event_t                     read, write;
+    ngx_uint_t                      i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        init_request(&request, &connection, &pool, &read, &write);
+        init_redis(&op, &clcf, &ctx, &request, &pool);
+        op.members_cb = members_callback;
+        op.members_data = (void *) (uintptr_t) 0x51;
+        op.rbuf = cases[i].reply;
+        op.rlen = cases[i].len;
+        connection.data = &op;
+        reset_observations();
+        ngx_test_redis_fill_result = NGX_OK;
+        ngx_test_redis_frame_scan_result = NGX_DECLINED;
+        ngx_test_redis_frame_scan_next = 0;
+
+        ngx_http_cache_turbo_redis_read_sscan(&read);
+
+        CHECK(op.reason == cases[i].want, cases[i].msg);
+        CHECK(ngx_test_redis_parse_array_calls == 0
+                  && ngx_test_members_calls == 1,
+              "SSCAN refused reply must complete as a failed enumeration");
+    }
+    reset_observations();
 }
 
 
@@ -2899,7 +3036,9 @@ main(void)
     test_l2env_strip_direct();
     test_l2env_get_finish();
     test_l2_backend_memcached();
-    test_mc_get_error_reason();
+    test_mc_error_reason();
+    test_redis_error_reason();
+    test_redis_sscan_error_reason();
     test_l2_backend_redis();
 
     (void) fprintf(stderr, "terminal error compositions: %d failures\n",

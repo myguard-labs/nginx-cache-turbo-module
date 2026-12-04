@@ -3324,6 +3324,30 @@ ngx_http_cache_turbo_redis_resp_len_line(u_char *p, u_char *crlf,
 
 
 /*
+ * Failure reason of a reply a reader refused. Exactly one complete RESP
+ * error line ("-ERR ...\r\n") filling the whole buffer is a framed server
+ * error reply (OTHER). An error line with bytes behind it, a partial line,
+ * or any other refused reply is a framing violation (PROTOCOL).
+ */
+static ngx_uint_t
+ngx_http_cache_turbo_redis_error_reason(u_char *p, size_t len)
+{
+    u_char  *cr;
+
+    if (len == 0 || p[0] != '-') {
+        return NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL;
+    }
+
+    cr = ngx_strlchr(p + 1, p + len, CR);
+    if (cr == NULL || (size_t) (cr - p) + 2 != len || cr[1] != LF) {
+        return NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL;
+    }
+
+    return NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER;
+}
+
+
+/*
  * Parse an accumulated GET reply in op->rbuf[0..op->rlen]. Returns:
  *   NGX_OK       - one exact bulk-string frame; blob/blob_len point into rbuf
  *   NGX_AGAIN    - need more bytes
@@ -3454,13 +3478,12 @@ ngx_http_cache_turbo_redis_read_get(ngx_event_t *rev)
          * connection is at a clean boundary and may be pooled (v15). NGX_ERROR
          * (malformed / error reply) leaves the stream at an UNKNOWN offset, so
          * the connection must NOT be pooled -- a later op would resync mid-reply.
-         * A RESP error type byte is a framed error reply (OTHER); any other
-         * parse failure is a framing violation (PROTOCOL). */
+         * Exactly one complete RESP error line is a framed error reply
+         * (OTHER); any other parse failure, including an error line with
+         * bytes behind it, is a framing violation (PROTOCOL). */
         if (rc == NGX_ERROR) {
             ngx_http_cache_turbo_l2_reason(op,
-                (op->rlen > 0 && op->rbuf[0] == '-')
-                ? NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER
-                : NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+                ngx_http_cache_turbo_redis_error_reason(op->rbuf, op->rlen));
             ngx_http_cache_turbo_redis_get_finish(op, NGX_ERROR, NULL, 0);
             return;
         }
@@ -4074,9 +4097,7 @@ ngx_http_cache_turbo_redis_read_scan(ngx_event_t *rev)
         }
         if (rc != NGX_OK || next != op->rbuf + op->rlen) {
             ngx_http_cache_turbo_l2_reason(op,
-                (op->rlen > 0 && op->rbuf[0] == '-')
-                ? NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER
-                : NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+                ngx_http_cache_turbo_redis_error_reason(op->rbuf, op->rlen));
             /* SCAN is likewise one request/reply per connection.  Reject a
              * complete first frame followed by any unconsumed bytes. */
             ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
@@ -4086,9 +4107,7 @@ ngx_http_cache_turbo_redis_read_scan(ngx_event_t *rev)
         rc = ngx_http_cache_turbo_redis_parse_scan(op, &cursor, &keys, &nkeys);
         if (rc != NGX_OK) {
             ngx_http_cache_turbo_l2_reason(op,
-                (op->rlen > 0 && op->rbuf[0] == '-')
-                ? NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER
-                : NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+                ngx_http_cache_turbo_redis_error_reason(op->rbuf, op->rlen));
             ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
             return;
         }
@@ -4801,9 +4820,7 @@ ngx_http_cache_turbo_redis_read_sscan(ngx_event_t *rev)
         }
         if (rc != NGX_OK || next != op->rbuf + op->rlen) {
             ngx_http_cache_turbo_l2_reason(op,
-                (op->rlen > 0 && op->rbuf[0] == '-')
-                ? NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER
-                : NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+                ngx_http_cache_turbo_redis_error_reason(op->rbuf, op->rlen));
             /* One command owns this connection. Accepting a valid first frame
              * while ignoring trailing bytes would turn a desynchronised reply
              * into a successful purge enumeration. */
@@ -4819,9 +4836,7 @@ ngx_http_cache_turbo_redis_read_sscan(ngx_event_t *rev)
                                                    &nmembers);
         if (rc != NGX_OK) {
             ngx_http_cache_turbo_l2_reason(op,
-                (op->rlen > 0 && op->rbuf[0] == '-')
-                ? NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER
-                : NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+                ngx_http_cache_turbo_redis_error_reason(op->rbuf, op->rlen));
             ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
             return;
         }

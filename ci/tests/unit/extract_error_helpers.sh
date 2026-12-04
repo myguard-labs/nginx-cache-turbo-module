@@ -80,6 +80,13 @@ extract_l2env_defines() {
 	extract_function "$ADMIN_SRC" 'static ngx_int_t' \
 		'ngx_http_cache_turbo_warm_file_schedule_error'
 	printf '\n'
+	# CT-STATS-OUTCOMES: the memcached failure-reason split shared by the
+	# GET reader and the SET/DELETE drain (framed error line or failure
+	# status = other, anything else = protocol), tested directly. It must
+	# precede read_drain, which calls it.
+	extract_function "$MC_SRC" 'static ngx_uint_t' \
+		ngx_http_cache_turbo_mc_error_reason
+	printf '\n'
 	for fn in \
 		ngx_http_cache_turbo_mc_backoff_fail \
 		ngx_http_cache_turbo_mc_write \
@@ -90,11 +97,6 @@ extract_l2env_defines() {
 		extract_function "$MC_SRC" 'static void' "$fn"
 		printf '\n'
 	done
-	# CT-STATS-OUTCOMES: the GET failure-reason split (framed server error
-	# reply = other, anything unframeable = protocol), tested directly.
-	extract_function "$MC_SRC" 'static ngx_uint_t' \
-		ngx_http_cache_turbo_mc_get_error_reason
-	printf '\n'
 	# CT-SSCAN-TERMINATE-LEAK: the real tagpurge and await-token definitions,
 	# lifted verbatim from the header. The awaited UNLINK's completion in
 	# purge.c is extracted below and reads both; copying their fields by hand
@@ -114,6 +116,11 @@ extract_l2env_defines() {
 	# walk_finish, both of which call it.
 	extract_function "$REDIS_SRC" 'static ngx_int_t' \
 		ngx_http_cache_turbo_redis_walk_disarm_conn
+	printf '\n'
+	# CT-STATS-OUTCOMES: the Redis refused-reply reason (one complete error
+	# line = other, anything else = protocol); read_sscan calls it.
+	extract_function "$REDIS_SRC" 'static ngx_uint_t' \
+		ngx_http_cache_turbo_redis_error_reason
 	printf '\n'
 	for fn in \
 		ngx_http_cache_turbo_redis_backoff_fail \
@@ -171,6 +178,7 @@ for symbol in \
 	ngx_http_cache_turbo_l2env_strip \
 	ngx_http_cache_turbo_warm_file_prereq_error \
 	ngx_http_cache_turbo_warm_file_schedule_error \
+	ngx_http_cache_turbo_mc_error_reason \
 	ngx_http_cache_turbo_mc_backoff_fail \
 	ngx_http_cache_turbo_mc_write \
 	ngx_http_cache_turbo_mc_read_drain \
@@ -181,6 +189,7 @@ for symbol in \
 	ngx_http_cache_turbo_redis_read_drain \
 	ngx_http_cache_turbo_redis_walk_detach \
 	ngx_http_cache_turbo_redis_walk_disarm_conn \
+	ngx_http_cache_turbo_redis_error_reason \
 	ngx_http_cache_turbo_redis_sscan_advance \
 	ngx_http_cache_turbo_redis_sscan_resume \
 	ngx_http_cache_turbo_redis_walk_suspend \

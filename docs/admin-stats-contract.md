@@ -127,6 +127,9 @@ Store and refresh outcome counters:
   succeeds when it stored the entry or freshened it by a 304; every other end
   is a failure, so a subrequest whose context was lost to an internal redirect
   counts as a failure. The sum is therefore not required to equal `refreshes`.
+- Every other warm subrequest counts the same way, including the GET fill
+  that `cache_turbo_store_head` starts for a cold HEAD miss (which does not
+  move `refreshes`).
 - The admin warm endpoint is excluded (decision A7): neither counter moves for
   it. The outcome is recorded once per warm subrequest, at request-pool free, so
   it moves when the triggering request is released, not when the warm
@@ -239,12 +242,15 @@ failing operation, in the slot of the vhost that issued it:
   connect or the TLS handshake is still pending) is `timeout`; a reply that
   cannot be framed or parsed is `protocol`; an operation skipped inside the
   `connect_backoff` window is `backoff`.
-- A framed Redis error reply (`-ERR ...`) and a memcached reply that is not
-  the expected acknowledgement (including a single `ERROR`, `CLIENT_ERROR`
-  or `SERVER_ERROR` line answering a GET) are `other`, as is a local failure
-  such as an allocation failure while reading a valid reply. An error reply
-  to a Redis `AUTH` and a TLS handshake or certificate refusal are
-  `auth_tls`.
+- A framed Redis error reply (exactly one complete `-ERR ...` line, with
+  no bytes after it) is `other`. A memcached reply that is not the expected
+  answer is `other` when it is exactly one complete line that is an error
+  line (`ERROR`, `CLIENT_ERROR ...`, `SERVER_ERROR ...`) or a failure status
+  (`NOT_STORED`, `EXISTS`, `NOT_FOUND`), the same rule for a GET and for a
+  SET or DELETE. Any other unexpected line, and any of these lines followed
+  by more bytes, is `protocol`. A local failure, such as an allocation
+  failure while reading a valid reply, is `other`. An error reply to a
+  Redis `AUTH` and a TLS handshake or certificate refusal are `auth_tls`.
   `memcached.auth_tls` is zero by construction: the memcached driver has no
   authentication or TLS.
 - A deliberate local abort (the SCAN page cap or deadline, an `UNLINK`-driven
