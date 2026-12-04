@@ -22,6 +22,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+import tomllib
+
 _SPEC = importlib.util.spec_from_file_location(
     "coverage_fixture_seal", Path(__file__).with_name("seal.py")
 )
@@ -1908,15 +1910,24 @@ def _reject_gcovr_config(root):
     """A repo-supplied gcovr config could add filters or excludes that change
     the captured coverage; --gcov-executable is pinned on the command line, the
     rest of a config is not, so refuse one under the source root. pyproject.toml
-    is only refused when it mentions gcovr (it is a general project file).
+    is only refused when its parsed tool.gcovr table exists (a general project
+    file) or when it cannot be parsed (fail closed).
     """
     root = Path(root)
     for name in GCOVR_CONFIG_FILES:
         if (root / name).exists() or (root / name).is_symlink():
             raise ValueError("source-root gcovr configuration is not allowed")
     pyproject = root / "pyproject.toml"
-    if pyproject.exists() and b"gcovr" in pyproject.read_bytes():
-        raise ValueError("source-root gcovr configuration is not allowed")
+    if pyproject.exists() or pyproject.is_symlink():
+        # Parsed, so an escaped key such as [tool."gco\u0076r"] is seen as the
+        # decoded tool.gcovr table. Unreadable or malformed TOML fails closed.
+        try:
+            document = tomllib.loads(pyproject.read_bytes().decode("utf-8"))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+            raise ValueError("source-root gcovr configuration is not allowed") from error
+        tool = document.get("tool")
+        if isinstance(tool, dict) and "gcovr" in tool:
+            raise ValueError("source-root gcovr configuration is not allowed")
 
 
 def report(directory, arguments):
@@ -2014,22 +2025,21 @@ def _records(document, root, expected, owner_root=None):
                 raise ValueError("invalid emitted branch counters")
             if number in branches:
                 # Reaching here means another, differently named function on
-                # this line (a repeat in one function raised above). Judge
-                # all of the line's functions together, never pairwise, so the
-                # result does not depend on gcovr's emit order: equal
-                # topologies (template instantiations) sum branch-wise; any
-                # unequal one means unrelated functions, so concatenate every
-                # list, because a positional sum would let one function's
-                # covered branches hide another's uncovered ones.
-                parts[number].append(values)
-                lists = parts[number]
-                if len({len(item) for item in lists}) == 1:
-                    merged = [sum(column) for column in zip(*lists, strict=True)]
-                else:
-                    merged = [value for item in lists for value in item]
+                # this line (a repeat in one function raised above). Keep each
+                # function's branch list separate, ordered by function name so
+                # the result does not depend on gcovr's emit order. Equal
+                # lengths do not prove equal topology (unrelated functions can
+                # share a count), and a positional sum would let one
+                # function's covered branches hide another's uncovered ones.
+                parts[number].append((group[1], values))
+                merged = [
+                    value
+                    for _name, item in sorted(parts[number], key=lambda p: p[0])
+                    for value in item
+                ]
                 branches[number] = (branches[number][0] + line["count"], merged)
                 continue
-            parts[number] = [values]
+            parts[number] = [(group[1], values)]
             branches[number] = (line["count"], values)
         records[path] = branches
     if set(records) != set(expected):
