@@ -44,6 +44,12 @@ SRC="$UNIT_DIR/../../../src/ngx_http_cache_turbo_shm.c"
 HDR="$UNIT_DIR/../../../src/ngx_http_cache_turbo_module.h"
 HDR_INT="$UNIT_DIR/../../../src/ngx_http_cache_turbo_internal.h"
 OUT="$UNIT_DIR/generated_shm.inc"
+# Skip stamp: exists only while the last completed run skipped the node-size
+# layout check (typed old-pahole SKIP). Make does not see that skip, so the
+# Makefile treats the stamp as a reason to re-extract unless the caller opts in
+# again; without it a later strict run would accept the unmeasured $OUT.
+SKIP_STAMP="$UNIT_DIR/generated_shm.skip"
+SKIPPED=""
 
 if [ ! -f "$SRC" ]; then
     echo "✗ cannot find $SRC" >&2
@@ -359,8 +365,17 @@ pahole_old_tool_skip() {
 pahole_old_tool_skip_report() {
     local obj="$1" ver
     ver=$(pahole --version 2>/dev/null | head -1)
+    # Stamp first: a skip that cannot be recorded must not be reported or
+    # accepted, or a later strict make would trust an unmeasured include.
+    # Called from the main shell (never a $(...) subshell), so exit ends it.
+    if ! printf '%s\n' "node-size layout check skipped (pahole $ver < v1.31)" \
+            2>/dev/null >"$SKIP_STAMP"; then
+        echo "✗ cannot write skip stamp $SKIP_STAMP; refusing to skip the node-size layout check" >&2
+        exit 1
+    fi
     echo "SKIP (tool-version): host pahole $ver < v1.31 cannot read $obj;" \
          "node-size layout check NOT RUN (CI enforces it with dwarves >= 1.31)" >&2
+    SKIPPED=1
 }
 
 # One stderr temp file per check_node_size call; the EXIT trap removes it on
@@ -1043,5 +1058,9 @@ if ! awk '
     rm -f "$OUT"
     exit 1
 fi
+
+# Reached only when every check passed: a run that measured the layout clears
+# a stamp left by an earlier skipped run; a run that skipped keeps its own.
+[ -n "$SKIPPED" ] || rm -f "$SKIP_STAMP"
 
 echo "✓ extracted $FNS shm state functions — $LINES lines -> $OUT"

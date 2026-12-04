@@ -122,6 +122,7 @@ ci/fuzz/generated_mc_parser.inc
 ci/fuzz/generated_auto_classify.inc
 ci/fuzz/generated_blob.inc
 ci/tests/unit/generated_shm.inc
+ci/tests/unit/generated_shm.skip
 ci/fuzz/crash-*
 ci/fuzz/*-min/
 ci/fuzz/*.profraw

@@ -50,6 +50,7 @@ INCS_NGX  = -I$(NGINX_SRC)/core -I$(NGINX_SRC)/event -I$(NGINX_SRC)/os/unix \
             -I$(NGINX_OBJS)
 
 GEN = $(HERE)/generated_shm.inc
+SHM_SKIP_STAMP = $(HERE)/generated_shm.skip
 
 # frame_scan() (S231-L2-FRAMEQUAD) needs no nginx source tree at all -- it
 # compiles the shared fuzz slice (ci/fuzz/generated_parser.inc, produced by
@@ -183,8 +184,22 @@ extract: $(GEN)
 $(GEN): $(REPO)/src/ngx_http_cache_turbo_shm.c $(REPO)/src/ngx_http_cache_turbo_module.h $(REPO)/src/ngx_http_cache_turbo_internal.h $(REPO)/src/ngx_http_cache_turbo_module.c $(REPO)/src/ngx_http_cache_turbo_access.c $(HERE)/extract_shm.sh
 	@$(HERE)/extract_shm.sh
 
+# extract_shm.sh leaves $(SHM_SKIP_STAMP) behind when it took the typed
+# old-pahole SKIP (the layout check was NOT RUN) yet still wrote $(GEN), which
+# Make would then treat as up to date. Unless the caller opts into the skip
+# again (SHM_PAHOLE_OLD_TOOL_SKIP=1, the pre-commit hook's auto mode), a stamped
+# $(GEN) is always rebuilt so a strict run re-measures or fails instead of
+# silently accepting the unmeasured layout.
+ifneq ($(SHM_PAHOLE_OLD_TOOL_SKIP),1)
+ifneq ($(wildcard $(SHM_SKIP_STAMP)),)
+.PHONY: shm-skip-stamped
+$(GEN): shm-skip-stamped
+shm-skip-stamped: ;
+endif
+endif
+
 clean:
-	@rm -f $(HERE)/test_shm_state $(HERE)/test_shm_state.san $(HERE)/*.o $(GEN)
+	@rm -f $(HERE)/test_shm_state $(HERE)/test_shm_state.san $(HERE)/*.o $(GEN) $(SHM_SKIP_STAMP)
 	@rm -f $(HERE)/test_shm_state.tsan
 	@rm -f $(HERE)/test_frame_scan $(HERE)/test_frame_scan.san
 	@rm -f $(HERE)/test_mc_parse $(HERE)/test_mc_parse.san

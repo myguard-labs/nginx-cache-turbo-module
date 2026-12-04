@@ -799,3 +799,91 @@ def test_ordinary_node_size_leaves_no_temp_file(extractor, fail):
     assert done.returncode == (1 if fail else 0), done.stderr
     assert ("SKIP (tool-version)" in done.stderr) != fail
     assert list(tmpdir.iterdir()) == []
+
+
+def make_unit(fixture):
+    """A space-free copy of the unit dir: the Makefile cannot handle spaces."""
+    root = fixture["root"].parent / "make-tree"
+    unit = root / "ci/tests/unit"
+    if not unit.exists():
+        unit.mkdir(parents=True)
+        shutil.copytree(ROOT / "src", root / "src")
+        for name in ("extract_shm.sh", "test_shm_state.c", "Makefile"):
+            shutil.copy2(ROOT / "ci/tests/unit" / name, unit / name)
+    return unit
+
+
+def make_gen(fixture, *, opt_in):
+    """Drive the real Makefile rule for generated_shm.inc against the fixture."""
+    unit = make_unit(fixture)
+    env = dict(fixture["env"])
+    # The Makefile exports NGINX_OBJS after abspath, which mangles spaces.
+    objs = unit.parents[2] / "objs"
+    if not objs.exists():
+        shutil.copytree(fixture["obj"].parents[2], objs)
+    env["NGINX_OBJS"] = str(objs)
+    env.pop("SHM_PAHOLE_OLD_TOOL_SKIP", None)
+    if opt_in:
+        env["SHM_PAHOLE_OLD_TOOL_SKIP"] = "1"
+    done = subprocess.run(
+        ["make", "-C", str(unit), "-f", "Makefile", "extract"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    fixture["done"] = done
+    return done
+
+
+def test_old_pahole_skip_stamp_forces_strict_make_to_remeasure(extractor):
+    """A skipped layout check must not satisfy a later non-opt-in make."""
+    unit = make_unit(extractor)
+    stamp = unit / "generated_shm.skip"
+    gen = unit / "generated_shm.inc"
+    old_tool_env(extractor, "v1.30")
+    extractor["env"].pop("SHM_PAHOLE_OLD_TOOL_SKIP")
+
+    # (a) opt-in run: typed SKIP, exit 0, stamp written, generated file present.
+    done = make_gen(extractor, opt_in=True)
+    assert done.returncode == 0, done.stderr
+    assert SKIP_LINE.format("v1.30") in done.stderr
+    assert stamp.is_file() and gen.is_file()
+
+    # (c) opt-in rerun with the stamp present stays up to date.
+    done = make_gen(extractor, opt_in=True)
+    assert done.returncode == 0, done.stderr
+    assert "SKIP (tool-version)" not in done.stderr
+    assert "extracted" not in done.stdout
+
+    # (b) a strict make reruns the extractor and now fails: no silent pass.
+    done = make_gen(extractor, opt_in=False)
+    assert done.returncode != 0
+    assert "pahole failed to measure" in done.stderr
+    assert stamp.is_file()
+    # The failed strict run keeps the stamp, so the next strict run fails too.
+    done = make_gen(extractor, opt_in=False)
+    assert done.returncode != 0
+
+    # (d) a measured layout clears the stamp; strict make is then up to date.
+    del extractor["env"]["SHM_PAHOLE_ERROR"]
+    extractor["env"]["SHM_PAHOLE_VERSION"] = "v1.31"
+    done = make_gen(extractor, opt_in=False)
+    assert done.returncode == 0, done.stderr
+    assert "extracted" in done.stdout
+    assert not stamp.exists()
+    done = make_gen(extractor, opt_in=False)
+    assert done.returncode == 0, done.stderr
+    assert "extracted" not in done.stdout
+
+
+def test_old_pahole_unwritable_skip_stamp_fails_closed(extractor):
+    """An unrecordable skip must fail, not report SKIP and pass the build."""
+    old_tool_env(extractor, "v1.30")
+    stamp = extractor["unit"] / "generated_shm.skip"
+    stamp.mkdir()  # a directory at the stamp path makes the redirect fail
+    done = run_extractor(extractor)
+    assert done.returncode != 0
+    assert "cannot write skip stamp" in done.stderr
+    assert "SKIP (tool-version)" not in done.stderr
+    assert stamp.is_dir()
