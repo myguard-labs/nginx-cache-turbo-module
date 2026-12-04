@@ -116,7 +116,7 @@ enum {
 #define ngx_http_cache_turbo_l2_reason(op, why)                               \
     do {                                                                      \
         if ((op)->reason == 0) {                                              \
-            (op)->reason = (why);                                             \
+            (op)->reason = (why) & 7u;                                        \
         }                                                                     \
     } while (0)
 
