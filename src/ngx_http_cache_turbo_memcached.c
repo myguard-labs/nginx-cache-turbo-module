@@ -933,7 +933,8 @@ ngx_http_cache_turbo_mc_write(ngx_event_t *wev)
     }
 
     while (b->pos < b->last) {
-        n = c->send(c, b->pos, b->last - b->pos);
+        /* loop condition: pos < last, so the span is positive */
+        n = c->send(c, b->pos, (size_t) (b->last - b->pos));
 
         if (n == NGX_AGAIN) {
             if (ngx_handle_write_event(wev, 0) != NGX_OK) {
@@ -1246,7 +1247,9 @@ ngx_http_cache_turbo_mc_parse(ngx_http_cache_turbo_mc_op_t *op,
     q = sp + 1;                            /* start of <bytes> */
 
     sp = ngx_strlchr(q, cr, ' ');          /* optional <cas> separator */
-    len = ngx_atoi(q, (sp ? sp : cr) - q);
+    /* <bytes> ends at sp or cr, both >= q: sp was searched for from q, and q
+     * (one past the flags separator) is <= cr. */
+    len = ngx_atoi(q, (size_t) ((sp ? sp : cr) - q));
     if (len == NGX_ERROR || len < 0) {
         return NGX_ERROR;
     }

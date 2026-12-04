@@ -522,7 +522,7 @@ ngx_http_cache_turbo_redis_ka_bucket(ngx_http_cache_turbo_loc_conf_t *clcf,
 
     /* Snapshot the profile identity (config-pool-backed, no copy). */
     b->ctx_fp = fp;
-    b->tls = want_tls;
+    b->tls = want_tls ? 1 : 0;
     b->tls_verify = clcf->redis_tls_verify ? 1 : 0;
     b->db = clcf->redis_db;
     b->user = clcf->redis_user;
@@ -1150,9 +1150,9 @@ ngx_http_cache_turbo_redis_preamble(ngx_pool_t *pool,
         return NGX_OK;
     }
 
-    /* pipeline AUTH + SELECT into one buffer */
-    n1 = au->last - au->pos;
-    n2 = sel->last - sel->pos;
+    /* pipeline AUTH + SELECT into one buffer; encode() leaves last >= pos */
+    n1 = (size_t) (au->last - au->pos);
+    n2 = (size_t) (sel->last - sel->pos);
     res = ngx_create_temp_buf(pool, n1 + n2);
     if (res == NULL) {
         return NGX_ERROR;
@@ -1892,8 +1892,11 @@ ngx_http_cache_turbo_redis_varidx_inflight_add(
         return;
     }
 
+    /* delta is +1 or -1: the unsigned conversion is an intentional modular
+     * add, so -1 wraps to UINTMAX and decrements the counter. */
     (void) ngx_atomic_fetch_add(
-               &ngx_http_cache_turbo_zone_sh(z)->varidx_inflight, delta);
+               &ngx_http_cache_turbo_zone_sh(z)->varidx_inflight,
+               (ngx_atomic_uint_t) delta);
 }
 
 
@@ -2438,7 +2441,7 @@ ngx_http_cache_turbo_redis_scan_cmd(ngx_pool_t *pool,
     argv[2].data = (u_char *) "MATCH";
     argv[2].len = sizeof("MATCH") - 1;
     argv[3].data = match;
-    argv[3].len = p - match;
+    argv[3].len = (size_t) (p - match);  /* p only advances from match */
     argv[4].data = (u_char *) "COUNT";
     argv[4].len = sizeof("COUNT") - 1;
     argv[5].data = (u_char *) NGX_HTTP_CACHE_TURBO_REDIS_SCAN_COUNT;
@@ -2786,7 +2789,8 @@ ngx_http_cache_turbo_redis_write(ngx_event_t *wev)
     }
 
     while (b->pos < b->last) {
-        n = c->send(c, b->pos, b->last - b->pos);
+        /* loop condition: pos < last, so the span is positive */
+        n = c->send(c, b->pos, (size_t) (b->last - b->pos));
 
         if (n == NGX_AGAIN) {
             if (ngx_handle_write_event(wev, 0) != NGX_OK) {
@@ -3202,6 +3206,27 @@ ngx_http_cache_turbo_redis_resp_len(u_char *p, size_t n, ngx_int_t *len)
 
 
 /*
+ * resp_len() over one RESP length line: the digits from just past the type
+ * byte at p up to crlf. Every caller finds crlf with ngx_strlchr(p + 1, end,
+ * CR), so crlf >= p + 1 and the span is non-negative; the conversion to size_t
+ * happens here once. Should that invariant ever break, the line is reported
+ * malformed (NGX_ERROR) rather than handing resp_len() a wrapped length.
+ */
+static ngx_int_t
+ngx_http_cache_turbo_redis_resp_len_line(u_char *p, u_char *crlf,
+    ngx_int_t *len)
+{
+    if (crlf < p + 1) {
+        *len = 0;
+        return NGX_ERROR;
+    }
+
+    return ngx_http_cache_turbo_redis_resp_len(p + 1, (size_t) (crlf - (p + 1)),
+                                               len);
+}
+
+
+/*
  * Parse an accumulated GET reply in op->rbuf[0..op->rlen]. Returns:
  *   NGX_OK       - one exact bulk-string frame; blob/blob_len point into rbuf
  *   NGX_AGAIN    - need more bytes
@@ -3246,7 +3271,7 @@ ngx_http_cache_turbo_redis_parse(ngx_http_cache_turbo_redis_op_t *op,
      * NGX_DONE = a well-formed `$-1` nil (the key genuinely does not exist),
      * NGX_ERROR = malformed/overflow. Map them straight through -- NGX_DONE is
      * THE definitive miss and the only parse outcome that may arm the L13 memo. */
-    switch (ngx_http_cache_turbo_redis_resp_len(p + 1, crlf - (p + 1), &len)) {
+    switch (ngx_http_cache_turbo_redis_resp_len_line(p, crlf, &len)) {
 
     case NGX_DONE:
         if (crlf + 2 != end) {
@@ -3390,7 +3415,7 @@ ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end, ngx_uint_t depth,
         if (crlf == NULL || crlf + 1 >= end || crlf[1] != LF) {
             return NGX_AGAIN;
         }
-        rc = ngx_http_cache_turbo_redis_resp_len(p + 1, crlf - (p + 1), &v);
+        rc = ngx_http_cache_turbo_redis_resp_len_line(p, crlf, &v);
         if (rc == NGX_ERROR) {
             return NGX_DECLINED;
         }
@@ -3418,7 +3443,7 @@ ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end, ngx_uint_t depth,
         if (crlf == NULL || crlf + 1 >= end || crlf[1] != LF) {
             return NGX_AGAIN;
         }
-        rc = ngx_http_cache_turbo_redis_resp_len(p + 1, crlf - (p + 1), &v);
+        rc = ngx_http_cache_turbo_redis_resp_len_line(p, crlf, &v);
         if (rc == NGX_ERROR) {
             return NGX_DECLINED;
         }
@@ -3509,7 +3534,7 @@ ngx_http_cache_turbo_redis_frame_scan_prologue(
     if (crlf == NULL || crlf + 1 >= end || crlf[1] != LF) {
         return NGX_AGAIN;
     }
-    rc = ngx_http_cache_turbo_redis_resp_len(p + 1, crlf - (p + 1), &v);
+    rc = ngx_http_cache_turbo_redis_resp_len_line(p, crlf, &v);
     if (rc == NGX_ERROR) {
         return NGX_DECLINED;
     }
@@ -3594,7 +3619,7 @@ ngx_http_cache_turbo_redis_frame_scan(ngx_http_cache_turbo_redis_op_t *op,
                 op->frame_off = (size_t) (p - op->rbuf);
                 return NGX_AGAIN;
             }
-            rc = ngx_http_cache_turbo_redis_resp_len(p + 1, crlf - (p + 1), &v);
+            rc = ngx_http_cache_turbo_redis_resp_len_line(p, crlf, &v);
             if (rc == NGX_ERROR) {
                 return NGX_DECLINED;
             }
@@ -3629,7 +3654,7 @@ ngx_http_cache_turbo_redis_frame_scan(ngx_http_cache_turbo_redis_op_t *op,
                 op->frame_off = (size_t) (p - op->rbuf);
                 return NGX_AGAIN;
             }
-            rc = ngx_http_cache_turbo_redis_resp_len(p + 1, crlf - (p + 1), &v);
+            rc = ngx_http_cache_turbo_redis_resp_len_line(p, crlf, &v);
             if (rc == NGX_ERROR) {
                 return NGX_DECLINED;
             }
@@ -3692,7 +3717,7 @@ ngx_http_cache_turbo_redis_parse_bulk(u_char **p, u_char *end,
         return NGX_AGAIN;
     }
 
-    rc = ngx_http_cache_turbo_redis_resp_len(*p + 1, crlf - (*p + 1), &len);
+    rc = ngx_http_cache_turbo_redis_resp_len_line(*p, crlf, &len);
     if (rc == NGX_ERROR) {
         return NGX_DECLINED;
     }
@@ -3765,7 +3790,7 @@ ngx_http_cache_turbo_redis_parse_scan(ngx_http_cache_turbo_redis_op_t *op,
     if (crlf == NULL || crlf + 1 >= end || crlf[1] != LF) {
         return NGX_AGAIN;
     }
-    rc = ngx_http_cache_turbo_redis_resp_len(p + 1, crlf - (p + 1), &count);
+    rc = ngx_http_cache_turbo_redis_resp_len_line(p, crlf, &count);
     if (rc != NGX_OK || count != 2) {
         return NGX_DECLINED;               /* SCAN always replies a real 2-tuple */
     }
@@ -3812,7 +3837,7 @@ ngx_http_cache_turbo_redis_parse_scan(ngx_http_cache_turbo_redis_op_t *op,
     if (crlf == NULL || crlf + 1 >= end || crlf[1] != LF) {
         return NGX_AGAIN;
     }
-    rc = ngx_http_cache_turbo_redis_resp_len(p + 1, crlf - (p + 1), &count);
+    rc = ngx_http_cache_turbo_redis_resp_len_line(p, crlf, &count);
     if (rc == NGX_ERROR) {
         return NGX_DECLINED;
     }
@@ -3839,8 +3864,10 @@ ngx_http_cache_turbo_redis_parse_scan(ngx_http_cache_turbo_redis_op_t *op,
     if (count > 0) {
         /* ngx_palloc (not ngx_pnalloc): ngx_str_t needs pointer alignment.
          * op->rpool, not op->pool: on the SCAN walk this array belongs to the
-         * page and dies with it (AUD-SCAN1). */
-        list = ngx_palloc(op->rpool, count * sizeof(ngx_str_t));
+         * page and dies with it (AUD-SCAN1). count > 0 here and is at most
+         * (end - p) / 4 by the guard above, so the size_t product cannot
+         * overflow. */
+        list = ngx_palloc(op->rpool, (size_t) count * sizeof(ngx_str_t));
         if (list == NULL) {
             return NGX_DECLINED;
         }

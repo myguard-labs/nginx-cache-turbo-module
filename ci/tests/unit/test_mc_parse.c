@@ -11,6 +11,7 @@
 #include "../../fuzz/generated_mc_parser.inc"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int failures = 0;
@@ -128,6 +129,45 @@ check_hit_then_trail(void)
           "the exact hit frame alone is a hit");
 }
 
+/* HARD-B4: <bytes> equal to the data bytes before the "\r\nEND\r\n" trailer
+ * is a complete hit; <bytes> one larger is incomplete (NGX_AGAIN). Each
+ * fixture sits in an exact-size heap block so ASan (check-mc-parse) flags any
+ * read past the delivered bytes. */
+static void
+check_bytes_vs_remaining_boundary(void)
+{
+    static const char   exact[] = "VALUE ct:k 0 5\r\nhello\r\nEND\r\n";
+    static const char   over[] = "VALUE ct:k 0 6\r\nhello\r\nEND\r\n";
+    u_char             *buf;
+    u_char             *blob;
+    size_t              blob_len, consumed;
+    ngx_int_t           rc;
+
+    buf = malloc(sizeof(exact) - 1);
+    if (buf == NULL) {
+        (void) fprintf(stderr, "bytes boundary: out of memory\n");
+        exit(2);
+    }
+    memcpy(buf, exact, sizeof(exact) - 1);
+    rc = parse_once(buf, sizeof(exact) - 1, &blob, &blob_len, &consumed);
+    CHECK(rc == NGX_OK, "<bytes> == remaining data bytes parses complete");
+    CHECK(rc == NGX_OK && blob == buf + 16 && blob_len == 5
+          && consumed == sizeof(exact) - 1,
+          "<bytes> == remaining hands back the whole value");
+    free(buf);
+
+    buf = malloc(sizeof(over) - 1);
+    if (buf == NULL) {
+        (void) fprintf(stderr, "bytes boundary: out of memory\n");
+        exit(2);
+    }
+    memcpy(buf, over, sizeof(over) - 1);
+    rc = parse_once(buf, sizeof(over) - 1, &blob, &blob_len, &consumed);
+    CHECK(rc == NGX_AGAIN, "<bytes> == remaining + 1 is incomplete (AGAIN)");
+    CHECK(blob == NULL && blob_len == 0, "incomplete VALUE hands back no blob");
+    free(buf);
+}
+
 int
 main(void)
 {
@@ -179,6 +219,7 @@ main(void)
                        "empty VALUE key is rejected");
 
     check_hit_then_trail();
+    check_bytes_vs_remaining_boundary();
 
     (void) fprintf(stderr, "%d checks, %d failed\n", checks, failures);
     if (failures == 0) {
