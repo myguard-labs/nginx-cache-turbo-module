@@ -47,6 +47,8 @@ class CallerOutcomeTests(unittest.TestCase):
             "test_admin_stats_reload_restart",
             "test_admin_expired_breaker_scrape",
             "test_stats_outcomes_store_refresh",
+            "test_stats_refresh_store_head",
+            "test_l2_outcome_counters",
         )
         for name in stats_roots:
             self.assertEqual(full.count(name), 1, name)

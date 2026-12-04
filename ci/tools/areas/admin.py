@@ -1604,6 +1604,56 @@ def test_stats_outcomes_store_refresh(ng: Nginx, origin: Origin) -> None:
     drain_origin(origin)
 
 
+def test_stats_refresh_store_head(ng: Nginx, origin: Origin) -> None:
+    """CT-STATS-REFRESH-SH-IT: the GET fill that `cache_turbo_store_head`
+    starts for a cold HEAD miss counts as a warm subrequest outcome but is not
+    a refresh (docs/admin-stats-contract.md, store and refresh outcomes).
+
+    (a) cold HEAD fill, origin 200 -> stores +1 and refresh_successes +1;
+        `refreshes` and refresh_failures stay put (exactly one outcome).
+        Negative control: a cold HEAD on /shoff/ (store_head off) fires no
+        fill, so every counter stays at zero.
+    (b) cold HEAD fill, origin 503 on /shfail/ (`cache_turbo_valid 503`) ->
+        the 5xx is stored: stores +1 AND refresh_failures +1, `refreshes`
+        and refresh_successes stay put. Negative control: the same 503 origin
+        on /sh/ (no 5xx rule) stores nothing and moves only refresh_failures.
+    """
+    drain_origin(origin)
+    tag = f"{time.time_ns()}"
+
+    def _head_fill(prefix: str, want: dict, what: str, fail: bool = False,
+                   fills: bool = True) -> None:
+        uri = f"/{prefix}/stsh-{tag}-{what.split()[0]}"
+        base = _outcome_snap(ng)
+        origin.fail = fail
+        try:
+            fetch(ng.port, uri, method="HEAD")
+            if fills:
+                assert wait_for(
+                    lambda: origin.hits_for_method("GET", uri) > 0), \
+                    f"{what}: the cold HEAD never fired the fill GET"
+            else:
+                time.sleep(0.3)
+                assert origin.hits_for_method("GET", uri) == 0, \
+                    f"{what}: a fill GET was fired with store_head off"
+            _outcome_delta(ng, base, want, what)
+        finally:
+            origin.fail = False
+            drain_origin(origin)
+
+    # (a) origin 200 fill: one outcome (success), one store, no refresh.
+    _head_fill("sh", {"stores": 1, "refresh_successes": 1},
+               "a-200 cold HEAD fill")
+    # (a) control: store_head off, no fill, nothing moves.
+    _head_fill("shoff", {}, "a-off cold HEAD without fill", fills=False)
+    # (b) origin 503 stored over a cold key: stores +1 and failures +1.
+    _head_fill("shfail", {"stores": 1, "refresh_failures": 1},
+               "b-503 cold HEAD fill stored", fail=True)
+    # (b) control: no 5xx valid rule, the 503 is not stored, failure only.
+    _head_fill("sh", {"refresh_failures": 1},
+               "b-503 cold HEAD fill unstored", fail=True)
+
+
 def test_warm_root_and_trailing_slash_still_warm(ng: Nginx, origin: Origin) -> None:
     """ADMIN-WARM-ONEPAST: the URI-segment scanner must accept both the root
     path (`/`) and a trailing-slash path without ever walking past the tail

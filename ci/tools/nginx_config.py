@@ -1573,6 +1573,20 @@ def _conf_01(dsn_loc, fault_loc, mc_loc, origin_port, port, redis_loc, root, sk_
             proxy_pass http://127.0.0.1:{origin_port};
         }}
 
+        # CT-STATS-REFRESH-SH-IT: store_head ON plus a negative-cache rule for
+        # 503, so a cold HEAD fill whose origin answers 5xx STORES the error
+        # (store_if refuses a 5xx only over an existing entry; a cold key has
+        # none). Drives the stored-5xx leg of test_stats_refresh_store_head.
+        # No trailing slash on proxy_pass, same anti-collapse reason as /sh/.
+        location /shfail/ {{
+            cache_turbo            main;
+            cache_turbo_key        $uri;
+            cache_turbo_valid      30s;
+            cache_turbo_valid      503 1m;
+            cache_turbo_store_head on;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+
         # compressed-edge regression (2026-06-13 incident): a real nginx gzip
         # filter sits in front of cache_turbo. gzip_proxied any + gzip_min_length
         # 1 force compression even on the tiny origin body. With the dh_nginx
