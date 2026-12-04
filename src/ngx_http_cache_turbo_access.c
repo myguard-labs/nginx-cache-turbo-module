@@ -1260,6 +1260,7 @@ ngx_http_cache_turbo_access_l1_serve_stale(ngx_http_request_t *r,
 
             *out_rc = ngx_http_cache_turbo_serve(r, snap, snap_len, 1,
                       z, NULL, NGX_HTTP_CACHE_TURBO_SR_NONE);
+            ngx_http_cache_turbo_vhost_account_serve(clcf, *out_rc);
             return NGX_DONE;
 
         }
@@ -1268,7 +1269,10 @@ ngx_http_cache_turbo_access_l1_serve_stale(ngx_http_request_t *r,
                        "cache_turbo: cross-node lock WON \"%V\" key=%ui "
                        "-> regenerate", &r->uri, (ngx_uint_t) hash);
 
+        /* inline stale regeneration goes to origin: no cache answer, so
+         * the vhost records a miss (zone counters unchanged). */
         *out_rc = NGX_DECLINED;
+        ngx_http_cache_turbo_vhost_account_serve(clcf, *out_rc);
         return NGX_DONE;
 
     }
@@ -1416,12 +1420,15 @@ ngx_http_cache_turbo_access_l1_serve_stale(ngx_http_request_t *r,
 
             *out_rc = ngx_http_cache_turbo_serve(r, snap, snap_len, 1,
                       z, NULL, NGX_HTTP_CACHE_TURBO_SR_NONE);
+            ngx_http_cache_turbo_vhost_account_serve(clcf, *out_rc);
             return NGX_DONE;
 
         }
 
 
+        /* single-box inline stale regeneration: origin answers, vhost miss. */
         *out_rc = NGX_DECLINED;
+        ngx_http_cache_turbo_vhost_account_serve(clcf, *out_rc);
         return NGX_DONE;
        /* inline regen (serves fresh) */
     }
@@ -1440,6 +1447,7 @@ ngx_http_cache_turbo_access_l1_serve_stale(ngx_http_request_t *r,
 
         *out_rc = ngx_http_cache_turbo_serve(r, body, body_len, 1, z, body,
                   NGX_HTTP_CACHE_TURBO_SR_NONE);
+        ngx_http_cache_turbo_vhost_account_serve(clcf, *out_rc);
         return NGX_DONE;
 
     }
@@ -2961,6 +2969,7 @@ ngx_http_cache_turbo_access_only_if_cached(ngx_http_request_t *r,
             *out_rc = ngx_http_cache_turbo_serve(r, ctx->brk_snap,
                       ctx->brk_snap_len, 1, z, NULL,
                       NGX_HTTP_CACHE_TURBO_SR_STALE_BREAKER);
+            ngx_http_cache_turbo_vhost_account_serve(clcf, *out_rc);
             return NGX_DONE;
 
         }
@@ -3099,7 +3108,10 @@ ngx_http_cache_turbo_access_breaker_gate(ngx_http_request_t *r,
                            "\"%V\" key=%ui -> origin",
                            &r->uri, (ngx_uint_t) hash);
 
+            /* the probe goes to origin: nothing was answered from cache, so
+             * the vhost records a miss (zone counters unchanged). */
             *out_rc = NGX_DECLINED;
+            ngx_http_cache_turbo_vhost_account_serve(clcf, *out_rc);
             return NGX_DONE;
 
         }
@@ -3152,6 +3164,7 @@ ngx_http_cache_turbo_access_breaker_gate(ngx_http_request_t *r,
                 *out_rc = ngx_http_cache_turbo_serve(r, ctx->brk_snap,
                           ctx->brk_snap_len, 1, z, NULL,
                           NGX_HTTP_CACHE_TURBO_SR_STALE_BREAKER);
+                ngx_http_cache_turbo_vhost_account_serve(clcf, *out_rc);
                 return NGX_DONE;
 
             }
@@ -3767,6 +3780,7 @@ ngx_http_cache_turbo_cold_wait(ngx_http_request_t *r,
     ngx_msec_t       now = ngx_current_msec;
     ngx_msec_int_t   remaining;
     ngx_msec_t       delay;
+    ngx_int_t        sie_rc;
 
     if (!ctx->waiting) {
         ctx->waiting = 1;
@@ -3845,9 +3859,11 @@ ngx_http_cache_turbo_cold_wait(ngx_http_request_t *r,
             ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                            "cache_turbo: cold-miss wait timeout \"%V\" -> "
                            "serving armed SIE snapshot", &r->uri);
-            return ngx_http_cache_turbo_serve(r, ctx->sie_snap,
+            sie_rc = ngx_http_cache_turbo_serve(r, ctx->sie_snap,
                        ctx->sie_snap_len, 1, z, NULL,
                        NGX_HTTP_CACHE_TURBO_SR_STALE_IF_ERROR);
+            ngx_http_cache_turbo_vhost_account_serve(clcf, sie_rc);
+            return sie_rc;
         }
 
         /* Waited long enough: give up and regenerate ourselves. Our store ends

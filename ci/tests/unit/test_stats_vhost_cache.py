@@ -3,10 +3,14 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """Exercise production request-accounting blocks and selected complete access bodies.
 
-The block census deliberately pins legacy classification: stale serves, L2 miss
-memoization and only-if-cached's existing uncounted 504 are separate outcomes.
+The block census deliberately pins legacy classification: L2 miss memoization
+and only-if-cached's existing uncounted 504 are separate outcomes.
 A legacy hit site records the vhost result only after serve(): a declined
 serve goes to origin and counts as a vhost miss.
+A second census covers the paths that never touch the zone hits/misses
+counters: every stale_serves site records the vhost result from its serve()
+(stale serve = vhost hit, a declined serve = miss), and the origin exits
+(inline stale regeneration, breaker probe) record a vhost miss, exactly once.
 Enclosing branches outside the selected complete bodies need native coverage.
 """
 
@@ -37,6 +41,22 @@ SITES = (
     ("access_handler", "misses"),
     ("cold_wait", "misses"),
     ("cold_wait", "misses"),
+)
+
+
+# Paths that account only the vhost; the zone counters keep their own bumps.
+STALE_SITES = (
+    ("access_l1_serve_stale", "hit"),
+    ("access_l1_serve_stale", "hit"),
+    ("access_l1_serve_stale", "hit"),
+    ("access_only_if_cached", "hit"),
+    ("access_breaker_gate", "hit"),
+    ("cold_wait", "hit"),
+)
+EXIT_SITES = (
+    ("access_l1_serve_stale", "miss"),
+    ("access_l1_serve_stale", "miss"),
+    ("access_breaker_gate", "miss"),
 )
 
 
@@ -77,6 +97,10 @@ def production():
         for kind in ("omit", "wrong_slot", "serve_blind")
         for index in range(len(SITES))
         if kind != "serve_blind" or SITES[index][1] == "hits"
+    } | {
+        f"{kind}:{index}"
+        for kind in ("vomit", "vwrong_slot", "vblind")
+        for index in range(len(STALE_SITES) + len(EXIT_SITES))
     }, "unknown vhost cache mutation"
     for index, match in enumerate(pattern.finditer(source)):
         owner = next(f[1] for f in reversed(functions) if f.start() < match.start())
@@ -136,11 +160,77 @@ def production():
             f'#line {line} "{path}"\n' + body + "\n}\n"
         )
     assert len(census) == len(SITES), "legacy classification site removed"
+    # Second census: vhost-only accounting sites, mutable by name and index.
+    account = re.compile(
+        r"ngx_http_cache_turbo_vhost_account_serve\(clcf, (\*out_rc|sie_rc)\);"
+    )
+    vhost_sites = []
+    for match in re.finditer(
+        r"\(void\) ngx_atomic_fetch_add\("
+        r"&ngx_http_cache_turbo_zone_sh\(z\)->stale_serves, 1\);",
+        source,
+    ):
+        owner = next(f[1] for f in reversed(functions) if f.start() < match.start())
+        serve = source.index("ngx_http_cache_turbo_serve(", match.end())
+        serve_end = source.index(");", serve) + 2
+        tail = re.match(
+            r"\s*(" + account.pattern + r")\s*return (NGX_DONE|sie_rc);",
+            source[serve_end:],
+        )
+        assert tail and "vhost_account" not in source[match.end() : serve], (
+            "stale serve not accounted once from its serve result at line "
+            + str(source[: match.start()].count("\n") + 1)
+        )
+        vhost_sites.append((owner, "hit", tail[1], tail[2], serve_end + tail.start(1)))
+    for match in re.finditer(
+        r"\*out_rc = NGX_DECLINED;\s*(" + account.pattern + ")", source
+    ):
+        owner = next(f[1] for f in reversed(functions) if f.start() < match.start())
+        vhost_sites.append((owner, "miss", match[1], "", match.start(1)))
+    vhost_sites.sort(key=lambda site: site[4])
+    # Every terminal DECLINED exit of the stale arm and of the breaker probe
+    # carries the accounting call; none may be added or lost unnoticed.
+    for name, expected_count in (("access_l1_serve_stale", 2),):
+        _, text = function(source, name)
+        assert text.count("*out_rc = NGX_DECLINED;") == expected_count, name
+    _, text = function(source, "access_breaker_gate")
+    assert text.count("*out_rc = NGX_DECLINED;") == 1, "breaker probe exit"
+    expected_vhost = sorted(
+        ("ngx_http_cache_turbo_" + owner, kind) for owner, kind in STALE_SITES + EXIT_SITES
+    )
+    found = sorted((owner, kind) for owner, kind, *_ in vhost_sites)
+    assert found == expected_vhost, "vhost-only accounting site census changed"
+    vhost_snippets, vhost_census = [], []
+    for index, (owner, kind, update, _, position) in enumerate(vhost_sites):
+        var = "serve_result" if kind == "hit" else "NGX_DECLINED"
+        update = update.replace("*out_rc", var).replace("sie_rc", var)
+        if mutation == "vomit:" + str(index):
+            update = ""
+        elif mutation == "vwrong_slot:" + str(index):
+            update = "(void) ngx_atomic_fetch_add(&wrong_slot->hits, 1);"
+        elif mutation == "vblind:" + str(index):
+            update = ("if (clcf->vhost_binding != NULL && clcf->vhost_binding->slot != NULL)"
+                      " { (void) ngx_atomic_fetch_add(&clcf->vhost_binding->slot->hits, 1); }")
+        line = source[:position].count("\n") + 1
+        vhost_census.append({"site": index, "owner": owner, "result": kind, "line": line})
+        vhost_snippets.append(
+            f"static void vsite_{index}(ngx_http_cache_turbo_loc_conf_t *clcf) {{\n"
+            "    (void) clcf;\n"
+            f'#line {line} "{path}"\n' + update + "\n}\n"
+        )
     wrappers = "\n".join(snippets)
     wrappers += "\nstatic void (*const sites[])(ngx_http_cache_turbo_loc_conf_t *, "
     wrappers += (
         "ngx_http_cache_turbo_zone_t *) = {"
         + ",".join("site_" + str(i) for i in range(len(census)))
+        + "};\n"
+    )
+    wrappers += "\n".join(vhost_snippets)
+    wrappers += (
+        "\nstatic void (*const vsites[])(ngx_http_cache_turbo_loc_conf_t *) = {"
+        + ",".join("vsite_" + str(i) for i in range(len(vhost_census)))
+        + "};\nstatic const int vhit_sites[] = {"
+        + ",".join("1" if site["result"] == "hit" else "0" for site in vhost_census)
         + "};\n"
     )
     wrappers += (
@@ -158,7 +248,7 @@ def production():
     ):
         start, body = function(source, name)
         bodies.append(f'#line {source[:start].count(chr(10)) + 1} "{path}"\n' + body)
-    return types, wrappers, "\n\n".join(bodies), census
+    return types, wrappers, "\n\n".join(bodies), census + vhost_census
 
 
 def run(output):

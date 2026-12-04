@@ -194,6 +194,40 @@ static void blocks(void)
     serve_result = NGX_OK;
 }
 
+/* Stale serves and origin exits touch only the vhost slot, never the zone
+ * hits/misses: hit sites follow the serve() result (declined = miss), exit
+ * sites always record one miss, every path exactly one increment. */
+static void vhost_only(void)
+{
+    ngx_http_cache_turbo_vhost_slot_t slots[3], before[3];
+    ngx_http_cache_turbo_vhost_binding_t bindings[2] = {0};
+    ngx_http_cache_turbo_loc_conf_t conf = {0};
+    int site, mode, hit;
+    for (site = 0; site < (int) (sizeof(vsites) / sizeof(vsites[0])); site++) {
+        for (mode = 0; mode < 15; mode++) {
+            if (mode >= 5 && !vhit_sites[site]) { break; }
+            serve_result = mode < 5 ? NGX_OK : mode < 10 ? NGX_ERROR : NGX_DECLINED;
+            hit = vhit_sites[site] && serve_result != NGX_DECLINED;
+            memset(slots, 0, sizeof(slots));
+            slots[0].hits = 11; slots[0].misses = 13;
+            slots[1].hits = 17; slots[1].misses = 19;
+            bindings[0].slot = &slots[0]; bindings[1].slot = &slots[1];
+            conf.vhost_binding = mode % 5 < 2 ? &bindings[mode % 5] : &bindings[0];
+            if (mode % 5 == 2) { conf.vhost_binding = NULL; }
+            if (mode % 5 >= 3) { bindings[0].slot = NULL; }
+            memcpy(before, slots, sizeof(slots)); wrong_slot = &slots[2];
+            vsites[site](&conf);
+            if (mode % 5 < 2) {
+                if (hit) { before[mode % 5].hits++; }
+                else { before[mode % 5].misses++; }
+            }
+            CHECK(memcmp(slots, before, sizeof(slots)) == 0,
+                  "vhost-only-exactly-one-increment-on-bound-slot");
+        }
+    }
+    serve_result = NGX_OK;
+}
+
 static void routing(void)
 {
     ngx_http_cache_turbo_vhost_slot_t slots[2];
@@ -383,7 +417,9 @@ static void gates(void)
 
 int main(void)
 {
-    blocks(); routing(); gates();
-    (void) printf("vhost cache accounting: %u checks passed; 20 sites, 5 complete bodies\n", checks);
+    blocks(); vhost_only(); routing(); gates();
+    (void) printf("vhost cache accounting: %u checks passed; 20 sites, %d vhost-only sites, "
+                  "5 complete bodies\n", checks,
+                  (int) (sizeof(vsites) / sizeof(vsites[0])));
     return 0;
 }

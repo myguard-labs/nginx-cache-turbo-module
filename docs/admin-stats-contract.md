@@ -223,7 +223,16 @@ The three additional counter families and their exact HELP strings are:
 pairs above. A fresh entry that the serve step refuses (for example a credentialed
 request against an entry without RFC 9111 section 3.5 reuse authorization) goes
 to origin and counts as a vhost `miss`; the legacy zone `hits` counter keeps its
-existing classification. Drops have one sample per zone, including disabled zones. A drop
+existing classification. Every cache-eligible request lands in exactly one of
+`hit` or `miss` by whether the request was answered from cache: any stale serve
+(plain stale, background-refresh stale, the stale-breaker serve and the
+cold-wait stale-if-error serve) counts as a vhost `hit`, while the breaker
+probe that leaves for the origin and an inline stale regeneration count as a
+vhost `miss`. A stale serve whose serve step declines goes to origin and counts
+as one `miss`. The zone counters are unchanged: `stale_serves` stays a separate
+zone total, so per-vhost `hit` + `miss` is not a per-zone `hits` + `misses`
+total. The breaker probe and the inline stale regeneration bump no zone counter
+and a declined fresh serve stays a zone `hit`, while each is one vhost `miss`. Drops have one sample per zone, including disabled zones. A drop
 counts one refused distinct identity per configuration load (start or reload).
 An identity is refused when the registry is at capacity, or on a reload that
 reuses the mapping when the slab has no room for its slot or the registry
