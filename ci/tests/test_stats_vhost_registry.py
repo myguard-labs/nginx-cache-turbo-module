@@ -62,6 +62,21 @@ def owned_group_alive(pgid):
     return True
 
 
+def kill_and_reap(process, timeout=15):
+    """SIGKILL the owned group and reap the master within a bound.
+
+    Called while a failure is in flight: an unreapable master must not raise
+    TimeoutExpired over the original assertion, so the bound is swallowed."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass  # The group already exited with its master.
+    try:
+        process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        pass  # Still unreaped: the caller's original failure is the diagnostic.
+
+
 def children(master):
     """Only this fixture master's actual worker children are owned."""
     path = Path(f"/proc/{master}/task/{master}/children")
@@ -166,18 +181,14 @@ class Server:
         try:
             self.process.wait(timeout=15)
         except subprocess.TimeoutExpired:
-            self.process.send_signal(signal.SIGQUIT)
-            self.process.wait(timeout=15)
+            kill_and_reap(self.process)
             raise AssertionError("startup-refused: master kept running") from None
         finally:
             if owned_group_alive(self.process.pid) or self.process.poll() is None:
-                try:
-                    os.killpg(self.process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass  # The group exited while the timeout was handled.
-            # Reap the master on every path, including a timed-out wait.
-            self.process.wait(timeout=15)
-        self.process.communicate()
+                # Reaps within a bound on every path; never raises over a
+                # failure already in flight.
+                kill_and_reap(self.process)
+        self.process.communicate(timeout=15)
         require(self.process.returncode != 0, "startup-refused-exit", self.process.returncode)
         return (self.root / "error.log").read_bytes()
 
@@ -265,11 +276,7 @@ class Server:
         try:
             self.process.communicate(timeout=15)
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(self.process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass  # The process group exited while the timeout was handled.
-            self.process.communicate()
+            kill_and_reap(self.process)
             raise AssertionError("fixture-shutdown: graceful master did not exit") from None
         # The master is reaped, so its /proc children are gone: reparented
         # survivors are found by the owned session's process group instead,
