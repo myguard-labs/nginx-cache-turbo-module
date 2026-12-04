@@ -1033,11 +1033,15 @@ ngx_int_t ngx_http_cache_turbo_blob_validate(const u_char *blob, size_t len,
  * byte is trusted.
  *
  * Why: a cleanly framed reply proves only that the peer spoke the protocol,
- * not that the bytes belong to the requested key. A hostile or confused L2
- * (a copied/renamed key, another tenant's write, a MITM) could answer with a
- * valid CTB5 blob stored for a DIFFERENT URL and have it served -- and
- * promoted to L1 -- as this one. The CTB5 header carries no key, so nothing
- * downstream could tell.
+ * not that the bytes belong to the requested key. A confused or out-of-step
+ * L2 (a desynced keepalive connection, a copied or renamed key, a misrouted
+ * reply) could answer with a valid CTB5 blob stored for a DIFFERENT URL and
+ * have it served -- and promoted to L1 -- as this one. The CTB5 header carries
+ * no key, so nothing downstream could tell.
+ *
+ * Limit: the digest is not a secret; anyone who can write to the L2 can
+ * compute it from the key, so this does not defend against a hostile writer.
+ * That would need a keyed/authenticated binding.
  *
  * A value that fails the envelope (short, wrong magic, other digest) takes the
  * existing invalid-blob path: L2 answered, no blob is used. Old bare-CTB5

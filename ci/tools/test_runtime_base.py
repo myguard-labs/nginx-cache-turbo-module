@@ -1115,14 +1115,34 @@ def gen_tls_expired_cert(dirpath: pathlib.Path, ca_key: str, ca: str) -> dict:
 L2ENV_MAGIC = b"CTK1"
 
 
+def _l2_digest(key: str) -> bytes | None:
+    """The 32-byte digest ending an object key (its last 64 hex chars), or
+    None when the key does not end in 64 hex chars."""
+    tail = key[-64:]
+    if len(tail) != 64:
+        return None
+    try:
+        return bytes.fromhex(tail)
+    except ValueError:
+        return None
+
+
 def l2_envelope(key: str, blob: bytes) -> bytes:
-    """Wrap a CTB5 blob for L2 key `key` (digest = the key's 64-hex suffix)."""
-    return L2ENV_MAGIC + bytes.fromhex(key[-64:]) + blob
+    """Wrap a CTB5 blob for L2 key `key` (digest = the key's 64-hex suffix).
+    Raises ValueError for a key that is not an object key."""
+    digest = _l2_digest(key)
+    if digest is None:
+        raise ValueError(f"not an object key: {key}")
+    return L2ENV_MAGIC + digest + blob
 
 
 def l2_unwrap(key: str, value: bytes) -> bytes:
-    """Strip a valid envelope for `key`; any other value is returned as-is."""
-    env = L2ENV_MAGIC + bytes.fromhex(key[-64:])
+    """Strip a valid envelope for `key`; any other value is returned as-is,
+    including every value of a key that is not an object key."""
+    digest = _l2_digest(key)
+    if digest is None:
+        return value
+    env = L2ENV_MAGIC + digest
     if len(value) > len(env) and value.startswith(env):
         return value[len(env):]
     return value
@@ -1208,8 +1228,9 @@ class RedisServer:
     def get_raw(self, key: str) -> bytes | None:
         """GET key over raw RESP — binary-safe, so a blob with embedded NULs is
         returned intact (redis-cli text decoding would mangle it). Returns the
-        value bytes with a valid L2 envelope stripped (lock keys hold raw
-        tokens and pass through), or None on a miss ($-1)."""
+        value bytes with a valid L2 envelope stripped (a key that is not an
+        object key, e.g. a lock key holding a raw token, passes through
+        unchanged), or None on a miss ($-1)."""
         args = [b"GET", key.encode()]
         cmd = b"*%d\r\n" % len(args)
         for a in args:

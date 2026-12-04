@@ -131,6 +131,19 @@ def test_known_red_is_empty() -> None:
     assert "GET-WRONG-KEY" in IDS and "MCGET-WRONG-KEY-BODY" in IDS
 
 
+def test_envelope_helpers_tolerate_non_object_keys() -> None:
+    """l2_unwrap passes a value through for a key with no 64-hex suffix;
+    l2_envelope refuses such a key with a clear error."""
+    from test_runtime_base import l2_envelope, l2_unwrap
+    odd = "hl:k"
+    assert l2_unwrap(odd, b"raw-value") == b"raw-value"
+    assert l2_unwrap("x" * 64, b"raw-value") == b"raw-value"
+    with pytest.raises(ValueError, match="not an object key: hl:k"):
+        l2_envelope(odd, b"blob")
+    good = "p:" + "ab" * 32
+    assert l2_unwrap(good, l2_envelope(good, b"blob")) == b"blob"
+
+
 ENV_MUST_MISS = ("GET-WRONG-KEY", "GET-BARE-CTB5", "GET-ENV-DIGEST-OFF1",
                  "GET-ENV-BAD-MAGIC", "MCGET-WRONG-KEY-BODY",
                  "MCGET-BARE-CTB5")
