@@ -125,6 +125,28 @@ def test_drip_watch_never_consumes_a_pipelined_command() -> None:
                                                   (b"GET", b"j")]
 
 
+def test_drip_watch_sees_a_command_pipelined_mid_drip() -> None:
+    """A command the client sends while the drip is paused takes the
+    peek-sees-data branch of _pause: the watch does not treat it as a close,
+    the drip runs to the end, and the pipelined command gets its own reply."""
+    script = [Step(reply=b"abcd", chunk=1, delay=0.2),
+              Step(reply=b"+OK\r\n")]
+    with Peer([script]) as p, dial(p) as s:
+        s.sendall(resp(b"GET", b"k"))
+        s.settimeout(3)
+        assert s.recv(1) == b"a"            # first chunk: the drip is running
+        s.sendall(resp(b"GET", b"j"))       # lands inside a later pause
+        assert p.connections[0].closed is None
+        got = b"a"
+        while len(got) < len(b"abcd+OK\r\n"):
+            d = s.recv(4096)
+            assert d
+            got += d
+        assert got == b"abcd+OK\r\n"
+        assert [c.args for c in p.commands()] == [(b"GET", b"k"),
+                                                  (b"GET", b"j")]
+
+
 class _RecSock:
     def __init__(self) -> None:
         self.sent: list[bytes] = []

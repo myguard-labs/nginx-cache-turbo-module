@@ -536,7 +536,9 @@ class Peer:
         whole drip delay late.  The watch peeks for EOF/reset and never
         consumes bytes; a client that sent something (a pipelined command)
         just gets the plain wait for the rest.  TLS sockets refuse MSG_PEEK
-        and keep the plain wait."""
+        and keep the plain wait.  A client FIN is treated as a full close:
+        the nginx L2 client never half-closes (close only), so a half-closing
+        client would lose the rest of a dripped reply."""
         if isinstance(conn, ssl.SSLSocket):
             return self._stop.wait(delay)
         end = time.monotonic() + delay
