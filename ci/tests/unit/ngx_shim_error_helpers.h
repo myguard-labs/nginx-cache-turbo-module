@@ -174,6 +174,24 @@ typedef struct {
     ngx_msec_t  redis_timeout;
 } ngx_http_cache_turbo_loc_conf_t;
 
+/* CT-STATS-OUTCOMES-L2: the extracted l2_account bodies hand a failed
+ * is_store op's reason to the zone helper in shm.c (BACKOFF ->
+ * l2_backoff_skips, any other reason -> l2_store_errors). The zone is not
+ * mirrored here, so this stand-in records each call: how many arrived and
+ * the last reason, which is what a test of l2_account's routing and its
+ * accounted latch needs. */
+static ngx_uint_t  ngx_test_l2_store_failed_calls;
+static ngx_uint_t  ngx_test_l2_store_failed_reason;
+
+static void
+ngx_http_cache_turbo_shm_l2_store_failed(
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_uint_t reason)
+{
+    (void) clcf;
+    ngx_test_l2_store_failed_calls++;
+    ngx_test_l2_store_failed_reason = reason;
+}
+
 /* CT-SSCAN-TERMINATE-LEAK: the tagpurge names its zone only as a pointer, and
  * nothing on the completion paths under test dereferences it. An opaque type
  * keeps the real struct out of this shim without a hand-copy that could drift. */
@@ -202,6 +220,8 @@ typedef struct {
     /* CT-STATS-VHOST-BACKEND: mirrors the shipped op's reason/accounted/vhost. */
     unsigned                          reason:3;
     unsigned                          accounted:1;
+    /* CT-STATS-OUTCOMES-L2: mirrors the shipped op's SET-issue flag. */
+    unsigned                          is_store:1;
     ngx_http_cache_turbo_vhost_slot_t *vhost;
     /* GET-WRONG-KEY: the digest get_finish binds the value to. EXERCISED --
      * the envelope tests set it and assert the strip outcome. */
@@ -243,6 +263,8 @@ typedef struct {
     /* CT-STATS-VHOST-BACKEND: mirrors the shipped op's reason/accounted/vhost. */
     unsigned                               reason:3;
     unsigned                               accounted:1;
+    /* CT-STATS-OUTCOMES-L2: mirrors the shipped op's SET-issue flag. */
+    unsigned                               is_store:1;
     ngx_http_cache_turbo_vhost_slot_t     *vhost;
     /* TODO-REDIS-PAGINATION: read_sscan's per-page rotation state. The stubbed
      * parse_scan always yields cursor "0", so the rotation branch is never

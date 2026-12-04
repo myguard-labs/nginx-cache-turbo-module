@@ -396,6 +396,9 @@ ngx_http_cache_turbo_shm_init_zone(ngx_shm_zone_t *shm_zone, void *data)
     st->sh->stores = 0;
     st->sh->refresh_successes = 0;
     st->sh->refresh_failures = 0;
+    st->sh->l2_lookup_errors = 0;
+    st->sh->l2_store_errors = 0;
+    st->sh->l2_backoff_skips = 0;
     st->sh->refuse_set_cookie = 0;
     st->sh->refuse_encoded = 0;
     st->sh->refuse_vary_unsafe = 0;
@@ -2320,6 +2323,36 @@ ngx_http_cache_turbo_shm_freshen(ngx_http_cache_turbo_zone_t *z,
 }
 
 
+/* CT-STATS-OUTCOMES-L2: see the prototype in module.h. Off the request path:
+ * a SET op reaches it from its own teardown (or launch failure), and only
+ * when it failed. The zone pointer comes from clcf (cycle lifetime), the same
+ * route redis.c's varidx_inflight accounting uses. */
+void
+ngx_http_cache_turbo_shm_l2_store_failed(
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_uint_t reason)
+{
+    ngx_atomic_t                 *n;
+    ngx_http_cache_turbo_zone_t  *z;
+
+    if (reason == NGX_HTTP_CACHE_TURBO_L2_REASON_NONE
+        || clcf == NULL || clcf->shm_zone == NULL)
+    {
+        return;
+    }
+
+    z = clcf->shm_zone->data;
+    if (z == NULL || ngx_http_cache_turbo_zone_sh(z) == NULL) {
+        return;
+    }
+
+    n = (reason == NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF)
+        ? &ngx_http_cache_turbo_zone_sh(z)->l2_backoff_skips
+        : &ngx_http_cache_turbo_zone_sh(z)->l2_store_errors;
+
+    (void) ngx_atomic_fetch_add(n, 1);
+}
+
+
 void
 ngx_http_cache_turbo_shm_stats(ngx_http_cache_turbo_zone_t *z,
     ngx_http_cache_turbo_stats_t *out)
@@ -2340,6 +2373,9 @@ ngx_http_cache_turbo_shm_stats(ngx_http_cache_turbo_zone_t *z,
     out->stores       = ngx_http_cache_turbo_zone_sh(z)->stores;
     out->refresh_successes = ngx_http_cache_turbo_zone_sh(z)->refresh_successes;
     out->refresh_failures  = ngx_http_cache_turbo_zone_sh(z)->refresh_failures;
+    out->l2_lookup_errors  = ngx_http_cache_turbo_zone_sh(z)->l2_lookup_errors;
+    out->l2_store_errors   = ngx_http_cache_turbo_zone_sh(z)->l2_store_errors;
+    out->l2_backoff_skips  = ngx_http_cache_turbo_zone_sh(z)->l2_backoff_skips;
 
     out->refuse_set_cookie    = ngx_http_cache_turbo_zone_sh(z)->refuse_set_cookie;
     out->refuse_encoded       = ngx_http_cache_turbo_zone_sh(z)->refuse_encoded;

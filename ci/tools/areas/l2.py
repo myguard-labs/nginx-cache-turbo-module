@@ -3949,6 +3949,180 @@ def test_l2_set_fail_releases_cross_node_lock(ng: Nginx, origin: Origin,
         drain_origin(origin)
 
 
+_L2_OUTCOME_KEYS = ("l2_lookup_errors", "l2_store_errors", "l2_backoff_skips")
+
+
+def _l2_outcomes(ng: Nginx) -> tuple[int, int, int]:
+    """The three CT-STATS-OUTCOMES-L2 zone counters off zone main's endpoint."""
+    _, b, _ = fetch(ng.port, "/_cache")
+    d = json.loads(b)
+    return (int(d[_L2_OUTCOME_KEYS[0]]), int(d[_L2_OUTCOME_KEYS[1]]),
+            int(d[_L2_OUTCOME_KEYS[2]]))
+
+
+class _PlantedRedis(DirtyRedis):
+    """A fake Redis whose GET and SET replies are chosen per test: "nil" /
+    "ok" (a well-formed reply), "garbage" (a frame no RESP parser accepts) or
+    "silent" (never answers, so the driver's own timeout fires)."""
+
+    def __init__(self, port: int, get: str, set_: str) -> None:
+        super().__init__(port)
+        self.modes = {b"GET": get, b"SET": set_}
+
+    def _serve(self, conn: socket.socket) -> None:
+        buf = b""
+        try:
+            conn.settimeout(10)
+            while self._running:
+                parsed = self._pop_command(buf)
+                while parsed is None:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        return
+                    buf += chunk
+                    parsed = self._pop_command(buf)
+                command, buf = parsed
+                mode = self.modes.get(command, "ok")
+                if mode == "silent":
+                    continue
+                if mode == "garbage":
+                    conn.sendall(b"?garbage\r\n")
+                elif command == b"GET":
+                    conn.sendall(b"$-1\r\n")
+                else:
+                    conn.sendall(b"+OK\r\n")
+        except OSError:
+            return
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def test_l2_outcome_counters(ng: Nginx, origin: Origin, redis: RedisServer,
+                             mc: MemcachedServer) -> None:
+    """CT-STATS-OUTCOMES-L2: the zone l2_lookup_errors / l2_store_errors /
+    l2_backoff_skips counters move exactly once per failed L2 object GET, per
+    failed L2 object SET and per backoff-skipped attempt, and never for a
+    healthy backend or an admin purge.
+
+    Oracles are exact deltas off the zone stats endpoint (response equality
+    cannot tell: every L2 failure is a plain origin serve). The write-through
+    SET after a cold miss is a counted op too, so each leg names which of the
+    GET and SET legs fail. Deltas are (lookup_errors, store_errors,
+    backoff_skips).
+
+    Negative controls (scratch src edits, each must turn this test red):
+    drop the l2_lookup_errors bump in access_l2_miss_account; move it outside
+    the l2_miss_counted guard; count a backoff-skipped GET as a lookup error;
+    drop the is_store gate in l2_account so a DEL/tag op counts as a SET."""
+    stamp = int(time.time() * 1000)
+
+    def delta(before: tuple[int, int, int]) -> tuple[int, int, int]:
+        now = _l2_outcomes(ng)
+        return (now[0] - before[0], now[1] - before[1], now[2] - before[2])
+
+    def settle(before: tuple[int, int, int], want: tuple[int, int, int],
+               what: str) -> None:
+        """The write-through SET is fire-and-forget: wait for the expected
+        delta, then re-read after a beat to prove nothing counts twice."""
+        wait_for(lambda: delta(before) == want, timeout=3.0)
+        got = delta(before)
+        assert got == want, (f"{what}: (lookup_errors, store_errors, "
+                             f"backoff_skips) delta {got}, expected {want}")
+        time.sleep(0.4)  # window for an erroneous second count
+        got = delta(before)
+        assert got == want, f"{what}: delta drifted {want} -> {got}"
+
+    # --- healthy Redis and memcached, then an admin purge: all stay 0 ------
+    before = _l2_outcomes(ng)
+    s, _, _ = fetch(ng.port, f"/l2/outcome-ok-{stamp}")
+    assert s == 200
+    s, _, _ = fetch(ng.port, f"/mc/outcome-ok-{stamp}")
+    assert s == 200
+    assert wait_for(lambda: redis.cli(
+        "EXISTS", l2_key(f"/l2/outcome-ok-{stamp}")) == "1"), \
+        "healthy write-through never reached Redis"
+    settle(before, (0, 0, 0), "healthy redis + memcached cold fills")
+    before = _l2_outcomes(ng)
+    s, b, _ = fetch(ng.port, f"/_cache_l2?key=/l2/outcome-ok-{stamp}",
+                    method="POST")
+    assert s == 200 and json.loads(b)["purged"] == 1, f"purge: {s} {b}"
+    assert wait_for(lambda: redis.cli(
+        "EXISTS", l2_key(f"/l2/outcome-ok-{stamp}")) == "0")
+    settle(before, (0, 0, 0), "admin purge (DEL) against healthy Redis")
+
+    # --- connect backoff window: GET and SET skips, never a lookup error ---
+    for loc, label, _drv in (("/l2backoff/", "redis", "redis"),
+                             ("/mcbackoff/", "memcached", "memcached")):
+        conn = http.client.HTTPConnection("127.0.0.1", ng.port,
+                                          timeout=HTTP_TIMEOUT)
+        try:
+            # request 1 may pay the refused connect that arms the window
+            s, _, _ = _fetch_keepalive(conn, f"{loc}arm-{stamp}")
+            assert s == 200
+            time.sleep(0.4)
+            before = _l2_outcomes(ng)
+            s, _, _ = _fetch_keepalive(conn, f"{loc}skip-{stamp}")
+            assert s == 200, f"{label} backoff request: {s}"
+            settle(before, (0, 0, 2),
+                   f"{label} request inside the backoff window "
+                   f"(GET skip + write-through SET skip)")
+        finally:
+            conn.close()
+
+    # --- lock-ON cold miss whose GET is refused (-NOPERM) ------------------
+    # /coldl2/ parks on the L2 GET and then on the cross-node NX lock (the
+    # lock SET still works), so the access handler re-enters from the top;
+    # the lookup error must still be counted once per request (the
+    # l2_miss_counted latch). A framed error reply arms no connect backoff.
+    uri = f"/coldl2/outcome-noperm-{stamp}"
+    redis.cli("ACL", "SETUSER", "default", "-get")
+    try:
+        before = _l2_outcomes(ng)
+        s, _, _ = fetch(ng.port, uri)
+        assert s == 200, f"refused-GET cold miss: {s}"
+    finally:
+        redis.cli("ACL", "SETUSER", "default", "+get")
+    settle(before, (1, 0, 0), "lock-ON cold miss with a refused L2 GET")
+    redis.cli("DEL", l2_key(uri), lock_key(uri))
+
+    # --- planted Redis peer (one listener; modes switched per leg) ---------
+    port = ng.port + PORT_OFFSETS["redis_dirty_reply"]
+    peer = _PlantedRedis(port, "nil", "ok")
+    peer.start()
+    try:
+        # GET failures count once per request (the SET answers normally)
+        for get_mode, what in (("garbage", "garbage GET reply"),
+                               ("silent", "GET timeout")):
+            peer.modes[b"GET"] = get_mode
+            before = _l2_outcomes(ng)
+            s, _, _ = fetch(ng.port, f"/redisdirty/get-{get_mode}-{stamp}")
+            assert s == 200
+            settle(before, (1, 0, 0), f"Redis {what}")
+
+        # a failed write-through SET is a store error; the GET stays healthy
+        peer.modes[b"GET"] = "nil"
+        for set_mode, what in (("garbage", "garbage SET reply"),
+                               ("silent", "SET timeout")):
+            peer.modes[b"SET"] = set_mode
+            before = _l2_outcomes(ng)
+            s, _, _ = fetch(ng.port, f"/redisdirty/set-{set_mode}-{stamp}")
+            assert s == 200
+            settle(before, (0, 1, 0), f"Redis {what}")
+
+        # control: the same peer answering both normally counts nothing
+        peer.modes[b"SET"] = "ok"
+        before = _l2_outcomes(ng)
+        s, _, _ = fetch(ng.port, f"/redisdirty/clean-{stamp}")
+        assert s == 200
+        settle(before, (0, 0, 0), "Redis planted peer, well-formed replies")
+    finally:
+        peer.stop()
+    drain_origin(origin)
+
+
 def test_l2_unlock_refused_is_logged(ng: Nginx, origin: Origin,
                                      redis: RedisServer) -> None:
     """CT-L2-UNLOCK-EVAL-SILENT: when Redis refuses the owner-checked unlock

@@ -148,6 +148,8 @@ reset_observations(void)
     ngx_test_mc_clear_calls = 0;
     ngx_test_mc_done_calls = 0;
     ngx_test_mc_done_op = NULL;
+    ngx_test_l2_store_failed_calls = 0;
+    ngx_test_l2_store_failed_reason = 0;
     ngx_test_del_event_result = NGX_OK;
     ngx_test_add_event_calls = 0;
     ngx_test_add_event_result = NGX_OK;
@@ -2735,6 +2737,40 @@ test_l2_backend_memcached(void)
     check_mc_slots(&sl, L2_NONE, "memcached op without a vhost slot counts nothing");
     CHECK(ngx_test_mc_done_calls == 1 && op.accounted == 1,
           "memcached op without a slot must still end once and latch");
+    /* CT-STATS-OUTCOMES-L2: a failed SET reaches the zone helper exactly once
+     * with the op's reason, even when l2_account runs twice. */
+    MC_CASE_BEGIN(0);
+    op.is_store = 1;
+    op.unconnected = 0;
+    ngx_http_cache_turbo_l2_reason(&op, NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT);
+    ngx_http_cache_turbo_mc_l2_account(&op);
+    ngx_http_cache_turbo_mc_l2_account(&op);
+    CHECK(ngx_test_l2_store_failed_calls == 1
+              && ngx_test_l2_store_failed_reason
+                 == NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT,
+          "memcached SET failure must reach the zone once with the op reason");
+    ngx_http_cache_turbo_mc_op_done(&op);
+    CHECK(ngx_test_l2_store_failed_calls == 1,
+          "memcached SET failure then op_done must still count once");
+
+    /* a non-store (DEL / tag / GET) failure never reaches the zone. */
+    MC_CASE_BEGIN(0);
+    op.unconnected = 0;
+    ngx_http_cache_turbo_l2_reason(&op, NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+    ngx_http_cache_turbo_mc_l2_account(&op);
+    CHECK(ngx_test_l2_store_failed_calls == 0,
+          "memcached non-store failure must not reach the zone");
+
+    /* a backoff-skipped SET reaches the zone once, tagged BACKOFF. */
+    MC_CASE_BEGIN(0);
+    op.is_store = 1;
+    ngx_http_cache_turbo_l2_reason(&op, NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF);
+    ngx_http_cache_turbo_mc_l2_account(&op);
+    ngx_http_cache_turbo_mc_l2_account(&op);
+    CHECK(ngx_test_l2_store_failed_calls == 1
+              && ngx_test_l2_store_failed_reason
+                 == NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF,
+          "memcached backoff SET must reach the zone once with reason BACKOFF");
 #undef MC_CASE_BEGIN
     reset_observations();
 }
@@ -2939,6 +2975,40 @@ test_l2_backend_redis(void)
     check_redis_slots(&sl, L2_NONE, "Redis op without a vhost slot counts nothing");
     CHECK(ngx_test_redis_done_calls == 1 && op.accounted == 1,
           "Redis op without a slot must still end once and latch");
+    /* CT-STATS-OUTCOMES-L2: a failed SET reaches the zone helper exactly once
+     * with the op's reason, even when l2_account runs twice. */
+    REDIS_CASE_BEGIN(0);
+    op.is_store = 1;
+    op.unconnected = 0;
+    ngx_http_cache_turbo_l2_reason(&op, NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT);
+    ngx_http_cache_turbo_redis_l2_account(&op);
+    ngx_http_cache_turbo_redis_l2_account(&op);
+    CHECK(ngx_test_l2_store_failed_calls == 1
+              && ngx_test_l2_store_failed_reason
+                 == NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT,
+          "Redis SET failure must reach the zone once with the op reason");
+    ngx_http_cache_turbo_redis_op_done(&op);
+    CHECK(ngx_test_l2_store_failed_calls == 1,
+          "Redis SET failure then op_done must still count once");
+
+    /* a non-store (DEL / tag / GET) failure never reaches the zone. */
+    REDIS_CASE_BEGIN(0);
+    op.unconnected = 0;
+    ngx_http_cache_turbo_l2_reason(&op, NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+    ngx_http_cache_turbo_redis_l2_account(&op);
+    CHECK(ngx_test_l2_store_failed_calls == 0,
+          "Redis non-store failure must not reach the zone");
+
+    /* a backoff-skipped SET reaches the zone once, tagged BACKOFF. */
+    REDIS_CASE_BEGIN(0);
+    op.is_store = 1;
+    ngx_http_cache_turbo_l2_reason(&op, NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF);
+    ngx_http_cache_turbo_redis_l2_account(&op);
+    ngx_http_cache_turbo_redis_l2_account(&op);
+    CHECK(ngx_test_l2_store_failed_calls == 1
+              && ngx_test_l2_store_failed_reason
+                 == NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF,
+          "Redis backoff SET must reach the zone once with reason BACKOFF");
 #undef REDIS_CASE_BEGIN
     reset_observations();
 }

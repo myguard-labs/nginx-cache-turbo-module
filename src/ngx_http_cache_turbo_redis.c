@@ -115,6 +115,10 @@ typedef struct {
      * latches it so op_done and a launch failure can never both count. */
     unsigned                     reason:3;
     unsigned                     accounted:1;
+    /* CT-STATS-OUTCOMES-L2: set at SET issue (redis_set) only, so l2_account
+     * also moves the zone l2_store_errors / l2_backoff_skips for a failed
+     * object write-through; DEL, tag, purge and lock ops never set it. */
+    unsigned                     is_store:1;
     ngx_http_cache_turbo_vhost_slot_t *vhost;
 
     /* AUTH/SELECT preamble (v5 DSN). When the backend needs auth or a non-zero
@@ -1450,6 +1454,7 @@ ngx_http_cache_turbo_redis_set(ngx_http_request_t *r,
         return NGX_ERROR;
     }
     pool = op->pool;
+    op->is_store = 1;
 
     /* Copy the blob out of the request pool: this op may outlive the request.
      * GET-WRONG-KEY: the same buffer carries the key-binding envelope first. */
@@ -2270,6 +2275,12 @@ ngx_http_cache_turbo_redis_get(ngx_http_request_t *r,
     if (ngx_http_cache_turbo_redis_launch(op, clcf,
             ngx_http_cache_turbo_redis_read_get) != NGX_OK)
     {
+        /* CT-STATS-OUTCOMES-L2: the access phase counts a backoff-skipped
+         * GET once per request from this ctx bit (zone l2_backoff_skips);
+         * launch() already counted the op's vhost reason. */
+        if (op->reason == NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF) {
+            ctx->l2_backoff_skipped = 1;
+        }
         op->req_cln->handler = NULL;
         op->req_cln = NULL;
         ngx_destroy_pool(pool);
@@ -5216,6 +5227,14 @@ ngx_http_cache_turbo_redis_l2_account(ngx_http_cache_turbo_redis_op_t *op)
     }
 
     op->accounted = 1;
+
+    /* CT-STATS-OUTCOMES-L2: a failed object SET also moves the zone
+     * (BACKOFF -> l2_backoff_skips, any other reason -> l2_store_errors),
+     * under the same latch, whether or not the location has a vhost slot.
+     * A SET never registers walk_detach, so it is never detached here. */
+    if (op->is_store && op->reason != NGX_HTTP_CACHE_TURBO_L2_REASON_NONE) {
+        ngx_http_cache_turbo_shm_l2_store_failed(op->clcf, op->reason);
+    }
 
     if (op->detached || op->vhost == NULL) {
         return;

@@ -43,6 +43,9 @@
     "stores",
     "refresh_successes",
     "refresh_failures",
+    "l2_lookup_errors",
+    "l2_store_errors",
+    "l2_backoff_skips",
     "lock_ttl"
   ],
   "prometheus_families": [
@@ -260,6 +263,21 @@
       "name": "cache_turbo_refresh_failures_total",
       "help": "Background refresh subrequests that ended with a 5xx or without storing or freshening the entry (admin warm excluded).",
       "type": "counter"
+    },
+    {
+      "name": "cache_turbo_l2_lookup_errors_total",
+      "help": "L2 object GETs that failed (connect, timeout, protocol or other error) and went to origin; counted once per request.",
+      "type": "counter"
+    },
+    {
+      "name": "cache_turbo_l2_store_errors_total",
+      "help": "L2 object SETs that failed after the write-through was issued.",
+      "type": "counter"
+    },
+    {
+      "name": "cache_turbo_l2_backoff_skips_total",
+      "help": "L2 object GET/SET attempts skipped while the connect backoff window was open (disjoint from l2_lookup_errors).",
+      "type": "counter"
     }
   ],
   "json_types": {
@@ -306,6 +324,9 @@
     "stores": "integer",
     "refresh_successes": "integer",
     "refresh_failures": "integer",
+    "l2_lookup_errors": "integer",
+    "l2_store_errors": "integer",
+    "l2_backoff_skips": "integer",
     "lock_ttl": "integer"
   },
   "vhost_registry": {

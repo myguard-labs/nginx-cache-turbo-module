@@ -994,6 +994,20 @@ typedef struct ngx_http_cache_turbo_shctx_s {
     ngx_atomic_t             refresh_successes;
     ngx_atomic_t             refresh_failures;
 
+    /* CT-STATS-OUTCOMES-L2: L2 object GET/SET outcomes (zone-wide; DEL, tag,
+     * purge and lock ops never move them -- the vhost backend_errors slots
+     * count those). l2_lookup_errors counts a request whose object GET failed
+     * (connect, timeout, protocol or other: ctx->l2_result == NGX_ERROR) and
+     * went to origin, once per request from access_l2_miss_account behind
+     * l2_miss_counted. l2_store_errors counts an object SET (op->is_store)
+     * that failed after the write-through was issued, once from the driver's
+     * per-op l2_account (op->accounted latch). l2_backoff_skips counts a
+     * GET/SET attempt the driver skipped synchronously because the connect
+     * backoff window was open; disjoint from l2_lookup_errors (A8). */
+    ngx_atomic_t             l2_lookup_errors;
+    ngx_atomic_t             l2_store_errors;
+    ngx_atomic_t             l2_backoff_skips;
+
     /* P0-1: ngx_http_cache_turbo_response_policy()'s cacheable_reason.
      * NONE (0) means no response-policy veto fired. */
 #define NGX_HTTP_CACHE_TURBO_REFUSE_NONE            0
@@ -1754,6 +1768,10 @@ typedef struct {
     ngx_atomic_uint_t   stores;
     ngx_atomic_uint_t   refresh_successes;
     ngx_atomic_uint_t   refresh_failures;
+    /* CT-STATS-OUTCOMES-L2: see the shctx fields of the same names. */
+    ngx_atomic_uint_t   l2_lookup_errors;
+    ngx_atomic_uint_t   l2_store_errors;
+    ngx_atomic_uint_t   l2_backoff_skips;
 } ngx_http_cache_turbo_stats_t;
 
 
@@ -2734,6 +2752,17 @@ typedef struct {
     unsigned                 store_counted:1;
     unsigned                 refresh_outcome:2;
     unsigned                 refresh_tracked:1;
+    /* CT-STATS-OUTCOMES-L2: l2_backoff_skipped is the driver's out-channel
+     * from a synchronous backend->get() NGX_DECLINED: set by redis_get /
+     * memcached_get when the op's first-wins reason is BACKOFF (the connect
+     * backoff window skipped the attempt). l2_backoff_counted latches the
+     * zone l2_backoff_skips bump in access_l2_backoff() so a marker GET and
+     * the object GET skipped in one request, or a cold-wait re-poll skipped
+     * again, count once per request. A skip never sets l2_done, so it can
+     * never reach the l2_lookup_errors count in access_l2_miss_account()
+     * (disjoint, A8). */
+    unsigned                 l2_backoff_skipped:1;
+    unsigned                 l2_backoff_counted:1;
     unsigned                 l2_neg_force:1;   /* L13: consult L2 for real on
                                                 * this re-entry, ignoring any
                                                 * memo -- set by the cold-miss
@@ -3207,6 +3236,15 @@ extern ngx_module_t  ngx_http_cache_turbo_module
 
 /* ---- shm.c ---- */
 ngx_int_t ngx_http_cache_turbo_shm_init_zone(ngx_shm_zone_t *zone, void *data);
+
+/* CT-STATS-OUTCOMES-L2: count one failed L2 object SET (an op the driver
+ * flagged is_store at SET issue) in the zone that owns clcf. reason is the
+ * op's first-wins NGX_HTTP_CACHE_TURBO_L2_REASON_*: BACKOFF -> the zone
+ * l2_backoff_skips, any other non-zero reason -> l2_store_errors, NONE ->
+ * nothing. Called only from the drivers' per-op l2_account(), whose
+ * `accounted` latch makes it at most once per op. */
+void ngx_http_cache_turbo_shm_l2_store_failed(
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_uint_t reason);
 
 /* PERF-7 zero-copy serve refcount. acquire() pins a blob for an in-flight serve
  * and MUST be called with shpool->mutex held (same critical section as the

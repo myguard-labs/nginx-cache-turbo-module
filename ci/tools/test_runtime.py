@@ -732,6 +732,7 @@ def run_all(ng: Nginx, origin: Origin,
             # child redis over parent memcached — precedence regression lock
             test_l2_backend_inheritance_child_redis_over_parent_memcached(
                 ng, origin, redis, mc)
+            test_l2_outcome_counters(ng, origin, redis, mc)  # CT-STATS-OUTCOMES-L2
         test_mc_keepalive_reuse(ng, origin, mc)            # D-O1 reuse+re-pool
         test_mc_keepalive_zero_does_not_drain_pool(ng, origin, mc)  # MC-A2
         test_mc_keepalive_idle_timeout_drops(ng, origin, mc)  # D-O1 timedout br

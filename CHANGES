@@ -1,5 +1,11 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Feature: the l2_lookup_errors, l2_store_errors and l2_backoff_skips
+       zone counters are now updated. A failed L2 object GET counts once
+       per request, a failed L2 SET (including the Vary marker write-through)
+       once per op, and a GET or SET skipped by the connect backoff window
+       counts as a backoff skip only, never as a lookup or store error.
+
     *) Feature: the stores, refresh_successes and refresh_failures counters
        are now updated. stores counts each object written to L1 once (not
        Vary markers, refused, failed or rolled-back stores); every

@@ -111,6 +111,9 @@ typedef struct {
      * for the slot. */
     unsigned                          reason:3;
     unsigned                          accounted:1;
+    /* CT-STATS-OUTCOMES-L2: set at SET issue (memcached_set) only; see the
+     * redis op's twin field. */
+    unsigned                          is_store:1;
     ngx_http_cache_turbo_vhost_slot_t *vhost;
 } ngx_http_cache_turbo_mc_op_t;
 
@@ -715,6 +718,7 @@ ngx_http_cache_turbo_memcached_set(ngx_http_request_t *r,
         return NGX_ERROR;
     }
     pool = op->pool;
+    op->is_store = 1;
 
     keybuf = ngx_pnalloc(pool, clcf->redis_prefix.len + 64);
     if (keybuf == NULL) {
@@ -901,6 +905,11 @@ ngx_http_cache_turbo_memcached_get(ngx_http_request_t *r,
     if (ngx_http_cache_turbo_mc_connect(op, &clcf->redis_addr,
             ngx_http_cache_turbo_mc_read_get) != NGX_OK)
     {
+        /* CT-STATS-OUTCOMES-L2: see redis_get -- counted once per request
+         * by the access phase from this ctx bit. */
+        if (op->reason == NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF) {
+            ctx->l2_backoff_skipped = 1;
+        }
         cln->handler = NULL;
         op->req_cln = NULL;
         ngx_destroy_pool(pool);
@@ -1497,6 +1506,12 @@ ngx_http_cache_turbo_mc_l2_account(ngx_http_cache_turbo_mc_op_t *op)
     }
 
     op->accounted = 1;
+
+    /* CT-STATS-OUTCOMES-L2: a failed object SET also moves the zone, under
+     * the same latch -- see the redis twin. */
+    if (op->is_store && op->reason != NGX_HTTP_CACHE_TURBO_L2_REASON_NONE) {
+        ngx_http_cache_turbo_shm_l2_store_failed(op->clcf, op->reason);
+    }
 
     if (op->vhost == NULL) {
         return;

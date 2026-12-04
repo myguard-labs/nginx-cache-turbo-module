@@ -102,6 +102,8 @@ completeness calculations are not writers.
 | alloc_failures | `shm:shm_alloc_evict` (terminal NULL after retries, including S24) |
 | stores | `filters:body_filter_store_tail` (once per stored object, guarded by the per-request `store_counted` latch) |
 | refresh_successes, refresh_failures | `module:warm_one` outcome cleanup, exactly one of the two per background refresh subrequest; success is set by `filters:body_filter_store_tail` and `header_filter_freshen_304` |
+| l2_lookup_errors, l2_backoff_skips | `access:access_l2_miss_account` (lookup errors, once per request) and `access:access_l2_backoff` (GET skips, once per request); SET skips are counted by the L2 op accounting |
+| l2_store_errors | `redis`/`memcached` `l2_account` for a SET op (`is_store`), once per op |
 | markers | `shm:shm_store_marker` (new marker), `shm_evict_one` (both LRU branches), `shm_drop_locked` |
 | lock_ttl | `conf:lock_ttl_conf` parses and clamps; `conf:merge_presets` sets the effective admin-location configuration |
 
@@ -137,10 +139,28 @@ Store and refresh outcome counters:
   it moves when the triggering request is released, not when the warm
   subrequest ends. It does not depend on `background_update_max`.
 
+L2 outcome counters (zone level, object GET and SET only):
+
+- `l2_lookup_errors` counts L2 object GETs that failed (connect, timeout,
+  protocol or other error) and fell through to origin, once per request. A
+  GET skipped by the connect backoff window is not a lookup error.
+- `l2_backoff_skips` counts L2 object GET or SET attempts skipped while the
+  connect backoff window was open: a GET once per request, a SET once per op.
+  It is disjoint from `l2_lookup_errors`.
+- `l2_store_errors` counts L2 SET ops that failed after the write-through was
+  issued, once per op, whatever the failure reason other than backoff. The
+  Vary marker write-through SET counts as an L2 object SET.
+- A GET whose launch fails synchronously for a non-backoff reason keeps its
+  existing semantics: only the vhost `backend_errors` slot moves, not
+  `l2_misses` or `l2_lookup_errors`.
+- Admin purge, lock, tag and DEL operations never move these zone counters;
+  the vhost `backend_errors` slots still count every slot-bearing op.
+
 The lifetime counters (`hits`, `misses`, `stale_serves`, `refreshes`,
 `evictions`, `l2_hits`, `l2_misses`, `lock_waits`, `min_uses_skips`,
 `l2_neg_skips`, `bypasses`, `stores`, `refresh_successes`,
-`refresh_failures`, all `refuse_*`, `breaker_opens`, `sie_serves`,
+`refresh_failures`, `l2_lookup_errors`, `l2_store_errors`,
+`l2_backoff_skips`, all `refuse_*`, `breaker_opens`, `sie_serves`,
 `breaker_serves`, `origin_failures`, `varidx_drops`, `tag_index_drops`, and
 `tag_cap_drops`) are `ngx_atomic_t` and increment with unsigned machine-word
 arithmetic. They wrap modulo the atomic width, with no saturating or reset
