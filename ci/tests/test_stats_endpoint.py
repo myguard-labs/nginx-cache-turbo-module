@@ -134,14 +134,18 @@ def frozen_bodies(values: dict, zone: str) -> dict[str, bytes]:
 
 
 def check_body(name: str, status: int, body: bytes, ctype: str,
-               kind: str, expected: dict[str, bytes]) -> None:
+               kind: str, expected: dict[str, bytes],
+               escaping: str | None = None) -> None:
     assert status == 200, (name, status)
     if kind == "openmetrics":
         assert body.endswith(b"# EOF\n") and body.count(b"# EOF\n") == 1, \
             "openmetrics-exact-eof"
     else:
         assert b"# EOF\n" not in body, "legacy-no-eof"
-    assert ctype == TYPES[kind], (name, "content-type", ctype)
+    want = TYPES[kind]
+    if escaping:  # CT-OM-ESCAPING: the negotiated scheme is echoed
+        want = want.replace("; charset", f"; escaping={escaping}; charset")
+    assert ctype == want, (name, "content-type", ctype)
     assert body == expected[kind], (name, "frozen-exact-body")
     ROWS.append({"name": name, "kind": kind, "status": status, "body_bytes": len(body)})
 
@@ -173,9 +177,9 @@ def framing(port: int, expected: dict[str, bytes], case: str) -> None:
 
 
 def selection(port: int, expected: dict[str, bytes]) -> None:
-    def check(name, query="", fields=(), kind="json"):
+    def check(name, query="", fields=(), kind="json", escaping=None):
         status, body, headers = fetch_dup(port, "/stats" + ("?" + query if query else ""), list(fields))
-        check_body(name, status, body.encode(), headers["content-type"], kind, expected)
+        check_body(name, status, body.encode(), headers["content-type"], kind, expected, escaping)
 
     for query in ("", "x=1", "%66ormat=prometheus", "xformat=json", "&&x=1&&"):
         check("query-default:" + query, query)
@@ -222,6 +226,10 @@ def selection(port: int, expected: dict[str, bytes]) -> None:
                                         + OM + ";version=0.0.1;q=0.4,text/plain;version=1.0.0;"
                                         "escaping=allow-utf-8;q=0.3,text/plain;version=0.0.4;"
                                         "q=0.2,*/*;q=0.1")], "openmetrics"),
+        ("escaping-underscores", [("Accept", OM + ";version=1.0.0;escaping=underscores")], "openmetrics"),
+        ("escaping-values-quoted", [("Accept", OM + ';escaping="values"')], "openmetrics"),
+        ("escaping-loser-range", [("Accept", OM + ";escaping=values;q=0.4," + OM +
+                                   ";version=1.0.0;q=0.8")], "openmetrics"),
         ("escaping-dots", [("Accept", OM + ";version=1.0.0;escaping=dots")], "json"),
         ("specific-range-q0", [("Accept", OM + ";q=1," + OM + ";version=1.0.0;q=0,"
                                 "text/plain;version=0.0.4;q=0.5")], "prometheus"),
@@ -253,8 +261,10 @@ def selection(port: int, expected: dict[str, bytes]) -> None:
         value = OM + ";q=1" + ";x=a" * (count - 1)
         cases.append(("parameters:" + str(count), [("Accept", value)],
                       "json" if count > 16 else "openmetrics"))
+    echoed = {"prometheus-default-scrape": "allow-utf-8",
+              "escaping-underscores": "underscores", "escaping-values-quoted": "values"}
     for name, fields, kind in cases:
-        check(name, fields=fields, kind=kind)
+        check(name, fields=fields, kind=kind, escaping=echoed.get(name))
     # Raw transport has exactly Host, Connection, Accept, then these entries.
     for count in (127, 128, 129):
         fields = [("Accept", OM)] + [("X-Unrelated", "a")] * (count - 3)

@@ -200,38 +200,38 @@ static void selection_cases(void)
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         r.args = str(cases[i].query); entries[0] = header("aCcEpT", cases[i].accept);
         r.headers_in.headers.part = (ngx_list_part_t) {entries, 1, NULL};
-        CHECK("adapter-selection", ngx_http_cache_turbo_admin_stats_select(&r) == cases[i].format);
+        CHECK("adapter-selection", ngx_http_cache_turbo_admin_stats_select(&r, NULL) == cases[i].format);
     }
     r.args = str("");
     entries[0] = header("Accept", "application/openmetrics-text;q=0.5");
     entries[1] = header("Accept", "text/plain;q=0.9");
     parts[0] = (ngx_list_part_t) {entries + 1, 1, NULL};
     r.headers_in.headers.part = (ngx_list_part_t) {entries, 1, parts};
-    CHECK("adapter-next-part", ngx_http_cache_turbo_admin_stats_select(&r) == CT_STATS_PROMETHEUS);
+    CHECK("adapter-next-part", ngx_http_cache_turbo_admin_stats_select(&r, NULL) == CT_STATS_PROMETHEUS);
     entries[1] = header("Accept", "bad");
-    CHECK("adapter-late-malformed", ngx_http_cache_turbo_admin_stats_select(&r) == CT_STATS_JSON);
+    CHECK("adapter-late-malformed", ngx_http_cache_turbo_admin_stats_select(&r, NULL) == CT_STATS_JSON);
     /* Many unrelated entries must consume the same total header budget. */
     for (i = 1; i < 129; i++) { entries[i] = header("X", "ignored"); }
     r.headers_in.headers.part = (ngx_list_part_t) {entries, 128, NULL};
-    CHECK("adapter-header-at-limit", ngx_http_cache_turbo_admin_stats_select(&r) == CT_STATS_OPENMETRICS);
+    CHECK("adapter-header-at-limit", ngx_http_cache_turbo_admin_stats_select(&r, NULL) == CT_STATS_OPENMETRICS);
     r.headers_in.headers.part.nelts = 129;
-    CHECK("adapter-header-limit", ngx_http_cache_turbo_admin_stats_select(&r) == CT_STATS_JSON);
+    CHECK("adapter-header-limit", ngx_http_cache_turbo_admin_stats_select(&r, NULL) == CT_STATS_JSON);
     /* Empty list parts and even a cycle must stop at the shared part budget. */
     for (i = 0; i < 129; i++) {
         parts[i] = (ngx_list_part_t) {NULL, 0, i < 128 ? &parts[i + 1] : NULL};
     }
     r.headers_in.headers.part = (ngx_list_part_t) {entries, 1, parts};
     parts[126].next = NULL;
-    CHECK("adapter-part-at-limit", ngx_http_cache_turbo_admin_stats_select(&r) == CT_STATS_OPENMETRICS);
+    CHECK("adapter-part-at-limit", ngx_http_cache_turbo_admin_stats_select(&r, NULL) == CT_STATS_OPENMETRICS);
     parts[126].next = &parts[127];
-    CHECK("adapter-part-limit", ngx_http_cache_turbo_admin_stats_select(&r) == CT_STATS_JSON);
+    CHECK("adapter-part-limit", ngx_http_cache_turbo_admin_stats_select(&r, NULL) == CT_STATS_JSON);
     parts[0].next = parts;
-    CHECK("adapter-part-cycle", ngx_http_cache_turbo_admin_stats_select(&r) == CT_STATS_JSON);
+    CHECK("adapter-part-cycle", ngx_http_cache_turbo_admin_stats_select(&r, NULL) == CT_STATS_JSON);
     r.headers_in.headers.part = (ngx_list_part_t) {entries, 32, NULL};
     for (i = 1; i < 33; i++) { entries[i] = header("Accept", ""); }
-    CHECK("adapter-field-at-limit", ngx_http_cache_turbo_admin_stats_select(&r) == CT_STATS_OPENMETRICS);
+    CHECK("adapter-field-at-limit", ngx_http_cache_turbo_admin_stats_select(&r, NULL) == CT_STATS_OPENMETRICS);
     r.headers_in.headers.part.nelts = 33;
-    CHECK("adapter-field-limit", ngx_http_cache_turbo_admin_stats_select(&r) == CT_STATS_JSON);
+    CHECK("adapter-field-limit", ngx_http_cache_turbo_admin_stats_select(&r, NULL) == CT_STATS_JSON);
     /* Byte/member totals remain shared across actual nginx list parts. */
     memset(large, ' ', sizeof(large));
     memcpy(large, "text/plain;q=0", 14);
@@ -240,31 +240,31 @@ static void selection_cases(void)
     entries[1].value = (ngx_str_t) {8192 - entries[0].value.len, (u_char *) large};
     parts[0] = (ngx_list_part_t) {entries + 1, 1, NULL};
     r.headers_in.headers.part = (ngx_list_part_t) {entries, 1, parts};
-    CHECK("adapter-byte-at-limit", ngx_http_cache_turbo_admin_stats_select(&r) == CT_STATS_OPENMETRICS);
+    CHECK("adapter-byte-at-limit", ngx_http_cache_turbo_admin_stats_select(&r, NULL) == CT_STATS_OPENMETRICS);
     entries[1].value.len++;
-    CHECK("adapter-byte-limit", ngx_http_cache_turbo_admin_stats_select(&r) == CT_STATS_JSON);
+    CHECK("adapter-byte-limit", ngx_http_cache_turbo_admin_stats_select(&r, NULL) == CT_STATS_JSON);
     used = 0;
     for (i = 0; i < 31; i++) {
         if (i) { members[used++] = ','; }
         memcpy(members + used, "text/plain;q=0", 14); used += 14;
     }
     entries[1].value = (ngx_str_t) {used, (u_char *) members};
-    CHECK("adapter-member-at-limit", ngx_http_cache_turbo_admin_stats_select(&r) == CT_STATS_OPENMETRICS);
+    CHECK("adapter-member-at-limit", ngx_http_cache_turbo_admin_stats_select(&r, NULL) == CT_STATS_OPENMETRICS);
     memcpy(members + used, ",text/plain;q=0", 15); used += 15;
     entries[1].value.len = used;
-    CHECK("adapter-member-limit", ngx_http_cache_turbo_admin_stats_select(&r) == CT_STATS_JSON);
+    CHECK("adapter-member-limit", ngx_http_cache_turbo_admin_stats_select(&r, NULL) == CT_STATS_JSON);
     r.args = (ngx_str_t) {8192, (u_char *) large};
-    CHECK("adapter-query-at-limit", ngx_http_cache_turbo_admin_stats_select(&r) == CT_STATS_JSON);
+    CHECK("adapter-query-at-limit", ngx_http_cache_turbo_admin_stats_select(&r, NULL) == CT_STATS_JSON);
     r.args.len++;
-    CHECK("adapter-query-byte-limit", ngx_http_cache_turbo_admin_stats_select(&r) == CT_STATS_INVALID_QUERY);
+    CHECK("adapter-query-byte-limit", ngx_http_cache_turbo_admin_stats_select(&r, NULL) == CT_STATS_INVALID_QUERY);
     /* Terminal queries must not dereference even the first header payload. */
     r.headers_in.headers.part = (ngx_list_part_t) {(void *) (uintptr_t) 1, 999, NULL};
     r.args = str("format=json");
-    CHECK("adapter-query-bypass", ngx_http_cache_turbo_admin_stats_select(&r) == CT_STATS_JSON);
+    CHECK("adapter-query-bypass", ngx_http_cache_turbo_admin_stats_select(&r, NULL) == CT_STATS_JSON);
     r.args = str("format=prometheus");
-    CHECK("adapter-query-bypass", ngx_http_cache_turbo_admin_stats_select(&r) == CT_STATS_PROMETHEUS);
+    CHECK("adapter-query-bypass", ngx_http_cache_turbo_admin_stats_select(&r, NULL) == CT_STATS_PROMETHEUS);
     r.args = str("format=oops");
-    CHECK("adapter-query-error", ngx_http_cache_turbo_admin_stats_select(&r) == CT_STATS_INVALID_QUERY);
+    CHECK("adapter-query-error", ngx_http_cache_turbo_admin_stats_select(&r, NULL) == CT_STATS_INVALID_QUERY);
 }
 static void framing_cases(void)
 {
@@ -475,10 +475,43 @@ static void dispatch_cases(void)
             }
         }
     }
+    {
+        /* CT-OM-ESCAPING: the negotiated escaping= scheme is echoed in the
+         * OpenMetrics Content-Type; no escaping keeps the default type. */
+        static const struct { const char *accept, *type; } esc[] = {
+            {"application/openmetrics-text",
+             "application/openmetrics-text; version=1.0.0; charset=utf-8"},
+            {"application/openmetrics-text;escaping=allow-utf-8",
+             "application/openmetrics-text; version=1.0.0; "
+             "escaping=allow-utf-8; charset=utf-8"},
+            {"application/openmetrics-text;escaping=underscores",
+             "application/openmetrics-text; version=1.0.0; "
+             "escaping=underscores; charset=utf-8"},
+            {"application/openmetrics-text;escaping=\"values\"",
+             "application/openmetrics-text; version=1.0.0; "
+             "escaping=values; charset=utf-8"},
+        };
+        for (format = 0; format < 4; format++) {
+            reset(&r, out); r.args = str("");
+            input = header("Accept", esc[format].accept);
+            r.headers_in.headers.part = (ngx_list_part_t) {&input, 1, NULL};
+            CHECK("dispatch-escaping-status",
+                  ngx_http_cache_turbo_admin_stats_dispatch(&r, &conf, &z, 0) == 200);
+            CHECK("dispatch-escaping-content-type",
+                  strcmp(content_type, esc[format].type) == 0);
+        }
+        /* Explicit ?format= is terminal: Accept escaping is not echoed. */
+        reset(&r, out); r.args = str("format=prometheus");
+        input = header("Accept", "application/openmetrics-text;escaping=values");
+        r.headers_in.headers.part = (ngx_list_part_t) {&input, 1, NULL};
+        CHECK("dispatch-escaping-explicit-format",
+              ngx_http_cache_turbo_admin_stats_dispatch(&r, &conf, &z, 0) == 200
+              && strcmp(content_type, types[1]) == 0);
+    }
     reset(&r, out);
     { ngx_http_cache_turbo_stats_snapshot_t invalid = {0}; invalid.vhost_count = 1025;
       CHECK("reply-invalid-snapshot", ngx_http_cache_turbo_admin_stats_reply(&r, &conf,
-            &invalid, CT_STATS_JSON) == 500 && alloc_calls == 0 && sends == 0);
+            &invalid, CT_STATS_JSON, 0) == 500 && alloc_calls == 0 && sends == 0);
     }
     reset(&r, out); alloc_fail = 1;
     CHECK("allocation-failure", ngx_http_cache_turbo_admin_stats_dispatch(&r, &conf, &z, 0) == 500 && sends == 0);

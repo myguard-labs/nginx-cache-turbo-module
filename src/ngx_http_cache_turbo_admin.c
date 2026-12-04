@@ -510,33 +510,41 @@ ngx_http_cache_turbo_admin_purge_dispatch(ngx_http_request_t *r,
 /* The query is terminal. Otherwise report every list part and header to the
  * shared parser budgets, stopping when a traversal budget is exceeded. */
 static ct_stats_format_t
-ngx_http_cache_turbo_admin_stats_select(ngx_http_request_t *r)
+ngx_http_cache_turbo_admin_stats_select(ngx_http_request_t *r,
+    unsigned *escaping)
 {
     ct_stats_negotiate_t  selection;
+    ct_stats_format_t     format;
     ngx_list_part_t      *part;
     ngx_table_elt_t      *headers;
     ngx_uint_t           i;
 
     ct_stats_negotiate_init(&selection, r->args.data, r->args.len);
-    if (!ct_negotiate_active(&selection)) {
-        return ct_stats_negotiate_final(&selection);
-    }
-
-    for (part = &r->headers_in.headers.part; part != NULL; part = part->next) {
-        if (!ct_stats_negotiate_part(&selection)) {
-            break;
-        }
-        headers = part->elts;
-        for (i = 0; i < part->nelts; i++) {
-            if (!ct_stats_negotiate_header(&selection,
-                    headers[i].key.data, headers[i].key.len,
-                    headers[i].value.data, headers[i].value.len))
-            {
-                return ct_stats_negotiate_final(&selection);
+    if (ct_negotiate_active(&selection)) {
+        for (part = &r->headers_in.headers.part; part != NULL;
+             part = part->next)
+        {
+            if (!ct_stats_negotiate_part(&selection)) {
+                break;
+            }
+            headers = part->elts;
+            for (i = 0; i < part->nelts; i++) {
+                if (!ct_stats_negotiate_header(&selection,
+                        headers[i].key.data, headers[i].key.len,
+                        headers[i].value.data, headers[i].value.len))
+                {
+                    goto done;
+                }
             }
         }
     }
-    return ct_stats_negotiate_final(&selection);
+
+done:
+    format = ct_stats_negotiate_final(&selection);
+    if (escaping != NULL) {
+        *escaping = ct_stats_negotiate_escaping(&selection, format);
+    }
+    return format;
 }
 
 
@@ -643,7 +651,8 @@ ngx_http_cache_turbo_admin_stats_frame(
 static ngx_int_t
 ngx_http_cache_turbo_admin_stats_reply(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf,
-    const ngx_http_cache_turbo_stats_snapshot_t *snapshot, ct_stats_format_t format)
+    const ngx_http_cache_turbo_stats_snapshot_t *snapshot, ct_stats_format_t format,
+    unsigned escaping)
 {
     ngx_str_t         body, zone;
     size_t            capacity;
@@ -678,6 +687,30 @@ ngx_http_cache_turbo_admin_stats_reply(ngx_http_request_t *r,
     ngx_str_set(&vary->value, "Accept");
 
     if (format == CT_STATS_OPENMETRICS) {
+        /* Echo the negotiated name-escaping scheme (the body is unchanged by
+         * it: every exposed name is already a legacy name). */
+        switch (escaping) {
+        case CT_ESCAPING_ALLOW_UTF_8:
+            return ngx_http_cache_turbo_send_body(r, NGX_HTTP_OK, &body,
+                "application/openmetrics-text; version=1.0.0; "
+                "escaping=allow-utf-8; charset=utf-8",
+                sizeof("application/openmetrics-text; version=1.0.0; "
+                       "escaping=allow-utf-8; charset=utf-8") - 1);
+        case CT_ESCAPING_UNDERSCORES:
+            return ngx_http_cache_turbo_send_body(r, NGX_HTTP_OK, &body,
+                "application/openmetrics-text; version=1.0.0; "
+                "escaping=underscores; charset=utf-8",
+                sizeof("application/openmetrics-text; version=1.0.0; "
+                       "escaping=underscores; charset=utf-8") - 1);
+        case CT_ESCAPING_VALUES:
+            return ngx_http_cache_turbo_send_body(r, NGX_HTTP_OK, &body,
+                "application/openmetrics-text; version=1.0.0; "
+                "escaping=values; charset=utf-8",
+                sizeof("application/openmetrics-text; version=1.0.0; "
+                       "escaping=values; charset=utf-8") - 1);
+        default:
+            break;
+        }
         return ngx_http_cache_turbo_send_body(r, NGX_HTTP_OK, &body,
             "application/openmetrics-text; version=1.0.0; charset=utf-8",
             sizeof("application/openmetrics-text; version=1.0.0; charset=utf-8") - 1);
@@ -701,8 +734,9 @@ ngx_http_cache_turbo_admin_stats_dispatch(ngx_http_request_t *r,
 {
     ngx_http_cache_turbo_stats_snapshot_t  snapshot;
     ct_stats_format_t                      format;
+    unsigned                               escaping;
 
-    format = ngx_http_cache_turbo_admin_stats_select(r);
+    format = ngx_http_cache_turbo_admin_stats_select(r, &escaping);
     if (format == CT_STATS_INVALID_QUERY) {
         return NGX_HTTP_BAD_REQUEST;
     }
@@ -715,7 +749,7 @@ ngx_http_cache_turbo_admin_stats_dispatch(ngx_http_request_t *r,
     if (ngx_http_cache_turbo_admin_stats_registry(r, z, &snapshot) != NGX_OK) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
-    return ngx_http_cache_turbo_admin_stats_reply(r, clcf, &snapshot, format);
+    return ngx_http_cache_turbo_admin_stats_reply(r, clcf, &snapshot, format, escaping);
 }
 
 
