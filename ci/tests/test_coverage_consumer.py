@@ -54,6 +54,22 @@ spec = importlib.util.spec_from_file_location('coverage_run', ROOT / 'ci/coverag
 runner = load_runner(spec)
 
 
+def test_default_consumer_is_the_vendored_copy_inside_the_repo():
+    default = Path(runner.CONSUMER)
+    assert default == VENDORED
+    assert default.is_file()
+    assert ROOT in default.parents
+    assert not str(default).startswith('/opt/myguard')
+    assert runner.run.__defaults__ == (runner.CONSUMER,)
+
+
+def test_explicit_consumer_is_honored(repo):
+    missing = repo.parent / 'no-such-consumer'
+    result, code = check(repo, report(repo), consumer=missing)
+    assert code == 2 and result['status'] == 'unavailable', result
+    assert 'no-such-consumer' in result['reason']
+
+
 def git(root, *args):
     return subprocess.run(['git', '-C', str(root), *args], check=True, capture_output=True, text=True).stdout.strip()
 

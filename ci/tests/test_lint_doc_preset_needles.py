@@ -55,7 +55,7 @@ GOOD = {
 
 
 class PresetNeedleLintTest(unittest.TestCase):
-    def run_lint(self, presets=PRESETS, conf=CONF, **cells):
+    def run_lint(self, presets=PRESETS, conf=CONF, lead="", **cells):
         fields = dict(GOOD, **cells)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -64,7 +64,7 @@ class PresetNeedleLintTest(unittest.TestCase):
             (root / "src/ngx_http_cache_turbo_conf.c").write_text(conf, encoding="utf-8")
             (root / "src/ngx_http_cache_turbo_presets.c").write_text(presets, encoding="utf-8")
             (root / "README.md").write_text(README, encoding="utf-8")
-            (root / "docs/demo.md").write_text(DOC.format(**fields), encoding="utf-8")
+            (root / "docs/demo.md").write_text(lead + DOC.format(**fields), encoding="utf-8")
             return subprocess.run(
                 [sys.executable, str(LINT), str(root)],
                 capture_output=True, text=True, check=False,
@@ -116,6 +116,15 @@ class PresetNeedleLintTest(unittest.TestCase):
         res = self.run_lint(uris="`/admin/` and some other login paths")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("3 doc needle rows", res.stdout)
+
+    def test_needle_table_after_a_needle_less_table_is_scanned(self):
+        lead = "| Check | Values |\n|---|---|\n| Notes | see below |\n\n"
+        res = self.run_lint(lead=lead)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("4 doc needle rows", res.stdout)
+        bad = self.run_lint(lead=lead, uris="`/admin/`, `/logon`")
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("documents `/logon`", bad.stderr)
 
 
 if __name__ == "__main__":
