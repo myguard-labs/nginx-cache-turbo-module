@@ -38,6 +38,20 @@
 
 static void check_stream_get(const ngx_fuzz_stream_t *s);
 
+/* The key every harness op asks for: the "k" the corpus and fuzz_mc.dict use.
+ * A VALUE line naming anything else must not be a hit (HARD-L3c). */
+#define MC_FUZZ_KEY      "k"
+#define MC_FUZZ_KEY_LEN  (sizeof(MC_FUZZ_KEY) - 1)
+
+static void
+mc_op_init(ngx_http_cache_turbo_mc_op_t *op, u_char *rbuf, size_t rlen)
+{
+    op->rbuf = rbuf;
+    op->rlen = rlen;
+    op->key.data = (u_char *) MC_FUZZ_KEY;
+    op->key.len = MC_FUZZ_KEY_LEN;
+}
+
 /* Validate that an ngx_str_t the parser handed back references INTO the input
  * buffer (or is the NULL nil sentinel), never outside it. A parser that returns
  * NGX_OK with a blob pointing past the buffer is a bug ASAN would not otherwise
@@ -67,6 +81,51 @@ check_in_bounds(const u_char *blob, size_t blob_len,
     }
 }
 
+/* HARD-L3c oracle, written independently of the parser: an NGX_OK verdict
+ * on buf[0..size) means the reply is "VALUE <key> <flags> ..." where <key> is
+ * exactly the requested key and <flags> is a non-empty run of decimal digits
+ * whose value fits in a u32, and the hit frame ends exactly at `size`
+ * (`consumed == size`: no trailing bytes). Overflow is judged by digit count
+ * after leading zeros, never by arithmetic. */
+static void
+check_hit_header(const u_char *buf, size_t size, size_t consumed)
+{
+    static const char  u32_max[] = "4294967295";
+    const u_char      *p, *end, *f, *fend;
+    size_t             skip = sizeof("VALUE ") - 1;
+
+    if (consumed != size) {
+        __builtin_trap();                  /* hit served despite trailing bytes */
+    }
+    if (size < skip + MC_FUZZ_KEY_LEN + 1
+        || memcmp(buf, "VALUE ", skip) != 0
+        || memcmp(buf + skip, MC_FUZZ_KEY, MC_FUZZ_KEY_LEN) != 0
+        || buf[skip + MC_FUZZ_KEY_LEN] != ' ')
+    {
+        __builtin_trap();                  /* hit for another key */
+    }
+
+    end = buf + size;
+    f = buf + skip + MC_FUZZ_KEY_LEN + 1;
+    for (fend = f; fend < end && *fend != ' '; fend++) {
+        if (*fend < '0' || *fend > '9') {
+            __builtin_trap();              /* non-digit flags */
+        }
+    }
+    if (fend == f || fend == end) {
+        __builtin_trap();                  /* empty flags, or no <bytes> */
+    }
+    for (p = f; p < fend && *p == '0'; p++) {
+        /* skip leading zeros */
+    }
+    if ((size_t) (fend - p) > sizeof(u32_max) - 1
+        || ((size_t) (fend - p) == sizeof(u32_max) - 1
+            && memcmp(p, u32_max, sizeof(u32_max) - 1) > 0))
+    {
+        __builtin_trap();                  /* flags over u32 */
+    }
+}
+
 int
 LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
@@ -92,8 +151,7 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         memcpy(buf, data, size);
     }
 
-    op.rbuf = buf;
-    op.rlen = size;
+    mc_op_init(&op, buf, size);
 
     rc = ngx_http_cache_turbo_mc_parse(&op, &blob, &blob_len, &consumed);
     /* L13-fix: tri-state on failure, mirroring the RESP parser. NGX_DECLINED is
@@ -107,6 +165,7 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     }
     if (rc == NGX_OK) {
         check_in_bounds(blob, blob_len, buf, size);
+        check_hit_header(buf, size, consumed);
     }
     /* D-O2: `consumed` (bytes framed for this reply, used by the keepalive
      * clean-gate to detect trailing garbage) is written only on a complete
@@ -120,6 +179,7 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     }
 
     free(buf);
+    buf = NULL;
 
     /* STREAMING SPLIT MODE. Everything above hands the parser the whole reply
      * in one buffer. read_get() in the memcached driver instead re-enters the
@@ -166,8 +226,7 @@ mc_get_once(const u_char *bytes, size_t n, u_char **copy, u_char **blob,
         memcpy(*copy, bytes, n);
     }
 
-    op.rbuf = *copy;
-    op.rlen = n;
+    mc_op_init(&op, *copy, n);
 
     return ngx_http_cache_turbo_mc_parse(&op, blob, blob_len, consumed);
 }
@@ -184,13 +243,17 @@ mc_get_once(const u_char *bytes, size_t n, u_char **copy, u_char **blob,
  *       identical prefix -- verdict, blob offset and length, and `consumed`.
  *       The parser re-parses rbuf from the start on every call; anything it
  *       carried across calls shows up here.
- *   (b) end to end: the stream ends with the verdict, blob and `consumed` of
- *       the whole reply R. Unlike the RESP GET parser this one never rejects
- *       bytes behind a complete reply (it reports them through `consumed`,
- *       and the caller declines to pool), and every verdict is settled by a
- *       prefix: once a prefix is decided, the longer buffer decides the same
- *       way. So the segmentation can move WHEN the verdict arrives, never
- *       WHAT it is.
+ *   (b) end to end, only where it holds: when the whole reply R parses to
+ *       NGX_OK, NGX_DECLINED or NGX_AGAIN, the stream ends with the verdict,
+ *       blob and `consumed` of R. A miss ("END") reports bytes behind it
+ *       through `consumed` (the caller declines to pool) and is settled by
+ *       its first line, so the segmentation can move WHEN it arrives, never
+ *       WHAT it is. A hit is an exact frame (HARD-L3c: bytes behind it make
+ *       it NGX_ERROR), so no strict prefix can be one: an NGX_OK R ends the
+ *       stream only once ALL of R has arrived. NOT asserted when R is
+ *       NGX_ERROR: R may be a complete hit followed by trailing bytes, and a
+ *       cut right after the hit legitimately answers before the trailer
+ *       arrives (same as the RESP GET oracle).
  *
  * Exact-size heap blocks per step make a read at or past op->rlen an ASan
  * heap-buffer-overflow and a pointer kept across calls a use-after-free. */
@@ -210,8 +273,7 @@ check_stream_get(const ngx_fuzz_stream_t *s)
         return;
     }
 
-    op.rbuf = NULL;
-    op.rlen = 0;
+    mc_op_init(&op, NULL, 0);
 
     for (pos = 0, step = 0; pos < s->len; step++) {
         u_char    *grow, *rcopy, *rblob;
@@ -263,15 +325,19 @@ check_stream_get(const ngx_fuzz_stream_t *s)
             }
         }
         free(rcopy);
+        rcopy = NULL;
 
         if (rc != NGX_AGAIN) {
             break;                         /* read_get() stops here */
         }
     }
 
-    if (!oom) {
+    if (!oom && rc_whole != NGX_ERROR) {
         if (rc != rc_whole) {
             __builtin_trap();              /* (b) segmentation changed verdict */
+        }
+        if (rc == NGX_OK && op.rlen != s->len) {
+            __builtin_trap();              /* (b) hit decided on a prefix */
         }
         if ((rc == NGX_OK || rc == NGX_DECLINED) && consumed != wconsumed) {
             __builtin_trap();              /* (b) segmentation moved the frame */
@@ -285,4 +351,5 @@ check_stream_get(const ngx_fuzz_stream_t *s)
 
     free(op.rbuf);
     free(wcopy);
+    wcopy = NULL;
 }

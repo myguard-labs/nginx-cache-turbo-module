@@ -3708,6 +3708,7 @@ ngx_http_cache_turbo_redis_parse_scan(ngx_http_cache_turbo_redis_op_t *op,
     ngx_str_t *cursor, ngx_str_t **keys, ngx_uint_t *nkeys)
 {
     u_char     *p, *crlf, *end;
+    uint64_t    cur, d;
     ngx_int_t   count, rc;
     ngx_uint_t  i;
     ngx_str_t  *list;
@@ -3736,6 +3737,30 @@ ngx_http_cache_turbo_redis_parse_scan(ngx_http_cache_turbo_redis_op_t *op,
     rc = ngx_http_cache_turbo_redis_parse_bulk(&p, end, 0, cursor);
     if (rc != NGX_OK) {
         return rc;
+    }
+
+    /* HARD-L3b: the walk echoes this cursor into its next SCAN/SSCAN, so it
+     * must be what Redis sends: a non-empty unsigned decimal within u64.
+     * Anything else (empty, a non-digit, an overflow) is not a cursor; it
+     * fails the walk here instead of being sent back to the server. The
+     * bytes are complete once parse_bulk returned NGX_OK, so this verdict
+     * does not depend on how the reply was split across reads. */
+    if (cursor->len == 0) {
+        return NGX_DECLINED;
+    }
+    cur = 0;
+    for (i = 0; i < cursor->len; i++) {
+        d = cursor->data[i];
+        if (d < '0' || d > '9') {
+            return NGX_DECLINED;
+        }
+        d -= '0';
+        if (cur > (uint64_t) -1 / 10
+            || (cur == (uint64_t) -1 / 10 && d > (uint64_t) -1 % 10))
+        {
+            return NGX_DECLINED;           /* past 18446744073709551615 */
+        }
+        cur = cur * 10 + d;
     }
 
     /* element 1: the array of matched keys */
@@ -5139,8 +5164,14 @@ ngx_http_cache_turbo_redis_read_lock(ngx_event_t *rev)
          * fill nobody owns (and, if the late "+OK" was ours, every node
          * waited out the lock's PX); it is a protocol failure like -ERR:
          * NGX_ERROR, per-box single-flight. Unlike a framed -ERR, the stream
-         * offset is suspect, so the connection is not pooled. */
-        if (op->recv[0] == '+') {
+         * offset is suspect, so the connection is not pooled.
+         *
+         * HARD-L3a: the same holds for a simple string other than the exact
+         * "+OK" (a "+QUEUED" from a MULTI on a shared connection, a "+OKX"):
+         * it is not SET's answer, so it neither wins the lock nor pools. */
+        if (op->recv_len == sizeof("+OK" CRLF) - 1
+            && ngx_memcmp(op->recv, "+OK" CRLF, sizeof("+OK" CRLF) - 1) == 0)
+        {
             rc = NGX_OK;                   /* lock acquired */
         } else if (op->recv_len == sizeof("$-1" CRLF) - 1
                    && ngx_memcmp(op->recv, "$-1" CRLF,

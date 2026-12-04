@@ -39,8 +39,12 @@ def test_every_listed_family_present(fam: str) -> None:
     # DEL's own reply is an integer: it gets the simple-string wrong type.
     want.append("TYPE-SIMPLE" if fam in ("GET", "DEL") else "TYPE-INT")
     if fam in ("SCAN", "SSCAN"):
-        want += ["TYPE-NIL", "CURSOR-NONDIGIT", "KEYS-NOT-ARRAY",
+        want += ["TYPE-NIL", "CURSOR-NONDIGIT", "CURSOR-EMPTY",
+                 "CURSOR-OVER-U64", "CURSOR-U64-MAX", "KEYS-NOT-ARRAY",
                  "KEYS-BADLEN", "ARRAY-3"]
+    if fam == "LOCK":
+        want += ["TYPE-BULK", "HELD-NIL", "ACQUIRED-OK", "PLUS-QUEUED",
+                 "PLUS-OKX"]
     missing = [w for w in want if f"{fam}-{w}" not in IDS]
     assert not missing, missing
     assert "AUTH-EARLY-HIT" in IDS
@@ -53,6 +57,7 @@ def test_memcached_cases_present() -> None:
             "MCGET-HIT-THEN-TRAIL", "MCGET-TRAIL", "MCGET-TRAIL-LATE",
             "MCSET-SERVER-ERROR", "MCSET-CLIENT-ERROR", "MCSET-NOT-STORED",
             "MCSET-TRAIL", "MCSET-TRAIL-LATE", "CTRL-MC-PLANTED-FRESH",
+            "CTRL-MC-FLAGS-U32-MAX", "MCGET-FLAGS-HUGE",
             "GET-DRIP-REARM", "MCGET-DRIP-REARM"}
     assert not want - set(IDS), want - set(IDS)
     for c in CASES:
@@ -78,6 +83,55 @@ def test_drip_bytes_stay_clear_of_the_deadline() -> None:
 def test_get_wrong_key_and_control_present() -> None:
     assert "GET-WRONG-KEY" in IDS
     assert hl.CONTROL_IDS <= set(IDS)
+
+
+def test_strict_reply_cases_are_not_waived() -> None:
+    """HARD-L3a/b fixed the lock "+OK" and walk-cursor checks: none of their
+    cases may be parked in KNOWN_RED."""
+    strict = {f"{fam}-{w}" for fam in ("SCAN", "SSCAN")
+              for w in ("CURSOR-NONDIGIT", "CURSOR-EMPTY", "CURSOR-OVER-U64",
+                        "CURSOR-U64-MAX")}
+    strict |= {"LOCK-PLUS-QUEUED", "LOCK-PLUS-OKX", "LOCK-ACQUIRED-OK"}
+    assert strict <= set(IDS), strict - set(IDS)
+    assert not strict & set(hl.KNOWN_RED), strict & set(hl.KNOWN_RED)
+
+
+MC_STRICT = ("MCGET-FLAGS-OVER-U32", "MCGET-FLAGS-HUGE",
+             "MCGET-FLAGS-NONDIGIT", "MCGET-VALUE-KEY-MISMATCH",
+             "MCGET-HIT-THEN-TRAIL")
+
+
+def test_strict_mc_value_cases_are_not_waived() -> None:
+    """HARD-L3c: mc_parse refuses a VALUE line with a bad flags word or
+    another key, and a hit with bytes behind it.  None of those cases may be
+    parked in KNOWN_RED, and each refusal closes the connection."""
+    by_id = {c.id: c for c in CASES}
+    assert set(MC_STRICT) <= set(IDS), set(MC_STRICT) - set(IDS)
+    assert not set(MC_STRICT) & set(hl.KNOWN_RED)
+    for cid in MC_STRICT:
+        c = by_id[cid]
+        assert c.expect_close and not c.expect_reuse, cid
+        assert c.needs_planted and cid not in hl.CONTROL_IDS, cid
+
+
+def test_mc_flags_u32_boundary_pair() -> None:
+    """u32 max is the accepted side (a planted-body control: P1 must fire),
+    u32 max + 1 the refused side; otherwise both replies are identical."""
+    planted = hl.Planted(same=b"$1\r\nS\r\n", other=b"$1\r\nO\r\n",
+                         probe=b"$1\r\nP\r\n", key=b"hl:k",
+                         other_key=b"hl:o")
+    by_id = {c.id: c for c in CASES}
+    ok = by_id["CTRL-MC-FLAGS-U32-MAX"]
+    over = by_id["MCGET-FLAGS-OVER-U32"]
+    assert ok.id in hl.CONTROL_IDS and ok.family == "mcctrl"
+    assert not ok.expect_close and ok.needs_planted
+    assert ok.step(planted).reply == b"VALUE hl:k 4294967295 1\r\nS\r\nEND\r\n"
+    assert over.step(planted).reply == (
+        b"VALUE hl:k 4294967296 1\r\nS\r\nEND\r\n")
+    assert by_id["MCGET-VALUE-KEY-MISMATCH"].step(planted).reply.startswith(
+        b"VALUE hl:o 0 1\r\n")
+    assert by_id["MCGET-HIT-THEN-TRAIL"].step(planted).reply == (
+        b"VALUE hl:k 0 1\r\nS\r\nEND\r\nEND\r\n")
 
 
 def test_known_red_rows_name_real_cases_and_props() -> None:
@@ -193,6 +247,8 @@ def test_lock_reply_verdict_cases() -> None:
     ("LOCK-LEN-NEG2", 1, True),
     ("LOCK-ACQUIRED-OK", 0, False),
     ("LOCK-ACQUIRED-OK", 2, True),
+    ("LOCK-PLUS-QUEUED", 0, False),     # not "+OK": per-box regen
+    ("LOCK-PLUS-OKX", 1, True),         # must never park as held
     ("SET-TYPE-NIL", 3, False),         # not a lock case: no verdict
 ])
 def test_lock_verdict_problem(cid: str, delta: int, bad: bool) -> None:
@@ -203,7 +259,10 @@ def test_lock_verdict_problem(cid: str, delta: int, bad: bool) -> None:
 def test_mcget_crlf_split_must_be_accepted() -> None:
     c = next(c for c in CASES if c.id == "MCGET-CRLF-SPLIT")
     assert c.expect_reuse and not c.expect_close
-    assert not any(x.expect_reuse for x in CASES if x.id != c.id)
+    # The only other accepted-reply cases: the largest legal walk cursor,
+    # which the walk must carry to its next page on the same connection.
+    assert {x.id for x in CASES if x.expect_reuse} == {
+        c.id, "SCAN-CURSOR-U64-MAX", "SSCAN-CURSOR-U64-MAX"}
 
 
 def test_fire_publishes_command_and_time_together() -> None:

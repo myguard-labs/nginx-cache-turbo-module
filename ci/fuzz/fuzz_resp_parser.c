@@ -83,6 +83,37 @@ check_in_bounds(const u_char *blob, size_t blob_len,
     }
 }
 
+/* HARD-L3b: a SCAN/SSCAN cursor parse_scan() accepts is echoed into the next
+ * page's command, so it must be a non-empty ASCII decimal within u64. Checked
+ * independently of the production loop: strip leading zeros, then at most 20
+ * significant digits, and a 20-digit value no greater than 2^64 - 1. */
+static void
+check_scan_cursor(const ngx_str_t *cursor)
+{
+    static const char  u64_max[] = "18446744073709551615";
+    size_t             i, lead;
+
+    if (cursor->len == 0 || cursor->data == NULL) {
+        __builtin_trap();                  /* empty cursor accepted */
+    }
+    for (i = 0; i < cursor->len; i++) {
+        if (cursor->data[i] < '0' || cursor->data[i] > '9') {
+            __builtin_trap();              /* non-digit cursor accepted */
+        }
+    }
+    for (lead = 0; lead + 1 < cursor->len && cursor->data[lead] == '0';
+         lead++)
+    {
+        /* skip leading zeros, keeping at least one digit */
+    }
+    if (cursor->len - lead > sizeof(u64_max) - 1
+        || (cursor->len - lead == sizeof(u64_max) - 1
+            && memcmp(cursor->data + lead, u64_max, sizeof(u64_max) - 1) > 0))
+    {
+        __builtin_trap();                  /* cursor past u64 accepted */
+    }
+}
+
 int
 LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
@@ -161,6 +192,7 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         }
         if (rc == NGX_OK) {
             check_in_bounds(cursor.data, cursor.len, buf, size);
+            check_scan_cursor(&cursor);
             for (ngx_uint_t i = 0; i < nkeys; i++) {
                 check_in_bounds(keys[i].data, keys[i].len, buf, size);
             }
@@ -689,11 +721,15 @@ drive_reader(unsigned lock, const u_char *r, size_t len,
         /* HARD-L-READLOCK-BULK: SET NX PX answers "+OK", the nil "$-1" or
          * -ERR. Only that exact nil is "a peer holds it" (any other reply
          * read as held parks the request for a fill nobody owns), and only
-         * those three in-grammar replies leave the stream poolable. */
+         * those three in-grammar replies leave the stream poolable.
+         * HARD-L3a: only the exact "+OK" wins; a clean non-OK simple string
+         * ("+QUEUED", "+OKX") falls through to the foreign-reply trap. */
         if (op->clean) {
             ngx_int_t  want;
 
-            if (op->recv[0] == '+') {
+            if (op->recv_len == sizeof("+OK\r\n") - 1
+                && memcmp(op->recv, "+OK\r\n", op->recv_len) == 0)
+            {
                 want = NGX_OK;
             } else if (op->recv_len == sizeof("$-1\r\n") - 1
                        && memcmp(op->recv, "$-1\r\n", op->recv_len) == 0)
@@ -835,7 +871,7 @@ check_str(const char *name, const ngx_str_t *got, const char *want)
     if (got->len != len
         || (len != 0 && memcmp(got->data, want, len) != 0))
     {
-        fprintf(stderr, "%s: string mismatch\n", name);
+        (void)fprintf(stderr, "%s: string mismatch\n", name);
         return 1;
     }
     return 0;
@@ -861,7 +897,7 @@ check_get_fixture(const char *name, const u_char *wire, size_t wire_len,
 
     got = ngx_http_cache_turbo_redis_parse(&op, &blob, &blob_len);
     if (got != want) {
-        fprintf(stderr, "%s: got rc=%ld, want rc=%ld\n",
+        (void)fprintf(stderr, "%s: got rc=%ld, want rc=%ld\n",
                 name, (long) got, (long) want);
         return 1;
     }
@@ -869,11 +905,11 @@ check_get_fixture(const char *name, const u_char *wire, size_t wire_len,
         && (blob_len != want_blob_len
             || memcmp(blob, want_blob, want_blob_len) != 0))
     {
-        fprintf(stderr, "%s: payload mismatch\n", name);
+        (void)fprintf(stderr, "%s: payload mismatch\n", name);
         return 1;
     }
     if (got != NGX_OK && (blob != NULL || blob_len != 0)) {
-        fprintf(stderr, "%s: failure returned a payload\n", name);
+        (void)fprintf(stderr, "%s: failure returned a payload\n", name);
         return 1;
     }
     return 0;
@@ -939,12 +975,12 @@ check_scan_split_fixture(const char *name, const u_char *wire, size_t wire_len,
     rc_split = parse_scan_dribbled((u_char *) wire, wire_len, &pool, want,
                                    &cursor_split, &keys_split, &nkeys_split);
     if (rc_one != want || rc_split != want) {
-        fprintf(stderr, "%s: got rc one=%ld split=%ld, want=%ld\n",
+        (void)fprintf(stderr, "%s: got rc one=%ld split=%ld, want=%ld\n",
                 name, (long) rc_one, (long) rc_split, (long) want);
         failures++;
     }
     if (nkeys_one != want_nkeys || nkeys_split != want_nkeys) {
-        fprintf(stderr, "%s: got keys one=%lu split=%lu, want=%lu\n",
+        (void)fprintf(stderr, "%s: got keys one=%lu split=%lu, want=%lu\n",
                 name, (unsigned long) nkeys_one, (unsigned long) nkeys_split,
                 (unsigned long) want_nkeys);
         failures++;
@@ -963,7 +999,7 @@ check_scan_split_fixture(const char *name, const u_char *wire, size_t wire_len,
                     && memcmp(keys_one[i].data, keys_split[i].data,
                               keys_one[i].len) != 0))
             {
-                fprintf(stderr, "%s: key %lu changed under split delivery\n",
+                (void)fprintf(stderr, "%s: key %lu changed under split delivery\n",
                         name, (unsigned long) i);
                 failures++;
             }
@@ -1031,12 +1067,42 @@ main(void)
     failures += check_scan_split_fixture("scan more empty keys",
         (const u_char *) "*2\r\n$2\r\n42\r\n*0\r\n",
         sizeof("*2\r\n$2\r\n42\r\n*0\r\n") - 1, NGX_OK, "42", 0, NULL);
+    /* HARD-L3b: the cursor is a non-empty decimal within u64, or the page
+     * is malformed (the walk fails instead of echoing it back). */
+    failures += check_scan_split_fixture("scan cursor u64 max",
+        (const u_char *) "*2\r\n$20\r\n18446744073709551615\r\n*0\r\n",
+        sizeof("*2\r\n$20\r\n18446744073709551615\r\n*0\r\n") - 1,
+        NGX_OK, "18446744073709551615", 0, NULL);
+    failures += check_scan_split_fixture("scan cursor leading zero",
+        (const u_char *) "*2\r\n$22\r\n0018446744073709551615\r\n*0\r\n",
+        sizeof("*2\r\n$22\r\n0018446744073709551615\r\n*0\r\n") - 1,
+        NGX_OK, "0018446744073709551615", 0, NULL);
+    failures += check_scan_split_fixture("scan cursor over u64",
+        (const u_char *) "*2\r\n$20\r\n18446744073709551616\r\n*0\r\n",
+        sizeof("*2\r\n$20\r\n18446744073709551616\r\n*0\r\n") - 1,
+        NGX_DECLINED, "", 0, NULL);
+    failures += check_scan_split_fixture("scan cursor 21 digits",
+        (const u_char *) "*2\r\n$21\r\n100000000000000000000\r\n*0\r\n",
+        sizeof("*2\r\n$21\r\n100000000000000000000\r\n*0\r\n") - 1,
+        NGX_DECLINED, "", 0, NULL);
+    failures += check_scan_split_fixture("scan cursor empty",
+        (const u_char *) "*2\r\n$0\r\n\r\n*0\r\n",
+        sizeof("*2\r\n$0\r\n\r\n*0\r\n") - 1, NGX_DECLINED, "", 0, NULL);
+    failures += check_scan_split_fixture("scan cursor non-digit",
+        (const u_char *) "*2\r\n$1\r\nx\r\n*0\r\n",
+        sizeof("*2\r\n$1\r\nx\r\n*0\r\n") - 1, NGX_DECLINED, "", 0, NULL);
+    failures += check_scan_split_fixture("scan cursor signed",
+        (const u_char *) "*2\r\n$2\r\n-1\r\n*0\r\n",
+        sizeof("*2\r\n$2\r\n-1\r\n*0\r\n") - 1, NGX_DECLINED, "", 0, NULL);
+    failures += check_scan_split_fixture("scan cursor digit then junk",
+        (const u_char *) "*2\r\n$2\r\n4x\r\n*0\r\n",
+        sizeof("*2\r\n$2\r\n4x\r\n*0\r\n") - 1, NGX_DECLINED, "", 0, NULL);
     failures += check_scan_split_fixture("scan malformed tuple",
         (const u_char *) "*1\r\n$1\r\n0\r\n",
         sizeof("*1\r\n$1\r\n0\r\n") - 1, NGX_DECLINED, "", 0, NULL);
 
     if (failures == 0) {
-        fprintf(stderr, "RESP parser fixtures: split parity checks passed\n");
+        (void)fprintf(stderr, "RESP parser fixtures: split parity checks passed\n");
     }
     return failures != 0;
 }

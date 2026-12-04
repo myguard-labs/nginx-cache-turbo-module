@@ -85,6 +85,8 @@ typedef struct {
     void                            (*read_handler)(ngx_event_t *);
 
     u_char                           *rbuf;     /* GET: growable reply buffer  */
+    ngx_str_t                         key;      /* GET: requested key; the
+                                                 * VALUE line must name it    */
     size_t                            rcap;
     size_t                            rlen;
 
@@ -837,6 +839,8 @@ ngx_http_cache_turbo_memcached_get(ngx_http_request_t *r,
     }
     keylen = ngx_http_cache_turbo_redis_key(&clcf->redis_prefix, ctx->key_hash,
                                             keybuf);
+    op->key.data = keybuf;
+    op->key.len = keylen;
 
     b = ngx_create_temp_buf(pool, sizeof("get ") - 1 + keylen + 2);
     if (b == NULL) {
@@ -1131,8 +1135,10 @@ ngx_http_cache_turbo_mc_fill(ngx_http_cache_turbo_mc_op_t *op, ngx_event_t *rev)
  *   NGX_AGAIN    - need more bytes
  *   NGX_DECLINED - DEFINITIVE miss: a bare "END" line. The key is absent.
  *   NGX_ERROR    - not a usable answer: an ERROR/CLIENT_ERROR/SERVER_ERROR reply,
- *                  a malformed header line, or an unparseable field. The request
- *                  still proceeds as a miss, but L2's answer is UNKNOWN.
+ *                  a malformed header line, an unparseable field, a VALUE line
+ *                  naming another key than op->key, flags outside a decimal
+ *                  u32, or bytes behind a complete hit. The request still
+ *                  proceeds as a miss, but L2's answer is UNKNOWN.
  *
  * ⚠ The NGX_DECLINED / NGX_ERROR split is load-bearing: only NGX_DECLINED may arm
  * the L13 negative memo. Collapsing them (as this function did before) lets a
@@ -1143,7 +1149,8 @@ static ngx_int_t
 ngx_http_cache_turbo_mc_parse(ngx_http_cache_turbo_mc_op_t *op,
     u_char **blob, size_t *blob_len, size_t *consumed)
 {
-    u_char    *p, *end, *cr, *q, *sp, *data;
+    u_char    *p, *end, *cr, *q, *sp, *data, *tail;
+    uint32_t   flags, d;
     ngx_int_t  len;
 
     p = op->rbuf;
@@ -1185,11 +1192,33 @@ ngx_http_cache_turbo_mc_parse(ngx_http_cache_turbo_mc_op_t *op,
     if (sp == NULL) {
         return NGX_ERROR;
     }
+
+    /* The reply must be for the key we asked for: a VALUE line naming another
+     * key is a desynchronised or misrouted stream, not a hit. */
+    if ((size_t) (sp - q) != op->key.len
+        || ngx_memcmp(q, op->key.data, op->key.len) != 0)
+    {
+        return NGX_ERROR;
+    }
     q = sp + 1;
 
     sp = ngx_strlchr(q, cr, ' ');          /* end of flags */
-    if (sp == NULL) {
+    if (sp == NULL || sp == q) {
         return NGX_ERROR;
+    }
+
+    /* <flags> is memcached's 32-bit client flags word: non-empty decimal
+     * digits, at most 4294967295. The value is unused; anything else is not a
+     * reply a memcached server sends. */
+    for (flags = 0; q < sp; q++) {
+        if (*q < '0' || *q > '9') {
+            return NGX_ERROR;
+        }
+        d = (uint32_t) (*q - '0');
+        if (flags > (NGX_MAX_UINT32_VALUE - d) / 10) {
+            return NGX_ERROR;              /* over u32 */
+        }
+        flags = flags * 10 + d;
     }
     q = sp + 1;                            /* start of <bytes> */
 
@@ -1217,9 +1246,17 @@ ngx_http_cache_turbo_mc_parse(ngx_http_cache_turbo_mc_op_t *op,
         return NGX_ERROR;
     }
 
+    /* A hit is exactly one frame. Bytes behind it (a second END, a pipelined
+     * reply) mean the stream is not where we think it is: refuse the hit too,
+     * not only the pooling, as the Redis GET parser does. */
+    tail = data + len + (sizeof("\r\nEND\r\n") - 1);
+    if (tail != end) {
+        return NGX_ERROR;
+    }
+
     *blob = data;
     *blob_len = (size_t) len;
-    *consumed = (size_t) (data + len + (sizeof("\r\nEND\r\n") - 1) - op->rbuf);
+    *consumed = (size_t) (tail - op->rbuf);
     return NGX_OK;
 }
 
