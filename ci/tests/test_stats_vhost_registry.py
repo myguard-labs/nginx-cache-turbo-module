@@ -170,8 +170,13 @@ class Server:
             self.process.wait(timeout=15)
             raise AssertionError("startup-refused: master kept running") from None
         finally:
-            if owned_group_alive(self.process.pid):
-                os.killpg(self.process.pid, signal.SIGKILL)
+            if owned_group_alive(self.process.pid) or self.process.poll() is None:
+                try:
+                    os.killpg(self.process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass  # The group exited while the timeout was handled.
+            # Reap the master on every path, including a timed-out wait.
+            self.process.wait(timeout=15)
         self.process.communicate()
         require(self.process.returncode != 0, "startup-refused-exit", self.process.returncode)
         return (self.root / "error.log").read_bytes()

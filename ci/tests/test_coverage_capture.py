@@ -11,6 +11,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -1402,12 +1403,14 @@ def test_coverage_wrapper_execution_regression(
 
 
 @pytest.mark.parametrize("abi", ["unix64", "unix32"], ids=str)
-def test_coverage_wrapper_retained_outputs(wrapper_fixture, tmp_path, abi):
+def test_coverage_wrapper_retained_outputs(wrapper_fixture, tmp_path, abi, capture_parent):
     root, env, events, _reports = wrapper_fixture
     plan = wrapper_plan(root, env)
     plan["platform"] = abi
     env["UNIT_CFLAGS"] = "-m32" if abi == "unix32" else ""
-    done = run_retained_wrapper(wrapper_fixture, tmp_path, plan)
+    done = run_retained_wrapper(
+        wrapper_fixture, tmp_path, plan, capture_parent=capture_parent
+    )
     assert done.returncode == 0, done.stderr
     observed = json.loads(Path(env["WRAPPER_UNIT_ENV"]).read_text())
     unit = root / "ci/tests/unit"
@@ -1425,6 +1428,15 @@ def test_coverage_wrapper_retained_outputs(wrapper_fixture, tmp_path, abi):
     }
     assert " " in str(unit)
     assert "capture:finish:" in events.read_text()
+
+
+@pytest.fixture(name="capture_parent")
+def shell_safe_capture_parent():
+    """A shell-safe capture parent: pytest's basetemp may contain spaces, which
+    coverage.sh rejects for the capture directory (nginx configure re-parses CC)."""
+    parent = Path(tempfile.mkdtemp(prefix="ct-capture-"))
+    yield parent
+    shutil.rmtree(parent, ignore_errors=True)
 
 
 def run_retained_wrapper(fixture, tmp_path, plan, capture_parent=None):
@@ -1515,7 +1527,7 @@ def run_retained_wrapper(fixture, tmp_path, plan, capture_parent=None):
     ],
     ids=str,
 )
-def test_coverage_wrapper_retained_rejections(wrapper_fixture, tmp_path, change):
+def test_coverage_wrapper_retained_rejections(wrapper_fixture, tmp_path, change, capture_parent):
     root, env, events, reports = wrapper_fixture
     plan = wrapper_plan(root, env)
     unit = root / "ci/tests/unit"
@@ -1722,7 +1734,9 @@ def test_coverage_wrapper_retained_rejections(wrapper_fixture, tmp_path, change)
         assert change == "missing-configure-probe"
         env["STUB_NO_PROBES"] = "1"
         expected = "configure lacks recorded compiler probes"
-    done = run_retained_wrapper(wrapper_fixture, tmp_path, plan)
+    done = run_retained_wrapper(
+        wrapper_fixture, tmp_path, plan, capture_parent=capture_parent
+    )
     assert done.returncode != 0, "incomplete unit capture accepted: " + change
     assert expected in done.stderr
     text = events.read_text()
@@ -1733,7 +1747,7 @@ def test_coverage_wrapper_retained_rejections(wrapper_fixture, tmp_path, change)
 
 
 @pytest.mark.parametrize("enabled", [False, True], ids=["default", "capture"])
-def test_coverage_wrapper_compiler_failure_status(wrapper_fixture, tmp_path, enabled):
+def test_coverage_wrapper_compiler_failure_status(wrapper_fixture, tmp_path, enabled, capture_parent):
     root, env, events, reports = wrapper_fixture
     compiler = tmp_path / "failing compiler"
     compiler.write_text("#!/bin/sh\nexit 37\n")
@@ -1743,10 +1757,12 @@ def test_coverage_wrapper_compiler_failure_status(wrapper_fixture, tmp_path, ena
         'set -eu\n"$BLOB_CC" fixture.c -o fixture\n'
     )
     if enabled:
-        done = run_retained_wrapper(wrapper_fixture, tmp_path, wrapper_plan(root, env))
+        done = run_retained_wrapper(
+            wrapper_fixture, tmp_path, wrapper_plan(root, env), capture_parent=capture_parent
+        )
         assert done.returncode == 2
         receipt = (
-            tmp_path
+            capture_parent
             / "captured/records"
             / ("step-" + capture._key("unit-tests") + ".json")
         )

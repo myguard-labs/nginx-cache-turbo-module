@@ -27,6 +27,7 @@ in its own log: the two pass in either order in one process.
 from __future__ import annotations
 
 import http.client
+import math
 import os
 import random
 import time
@@ -191,7 +192,15 @@ def _ready_sie(sw: _Sweep, uri: str) -> None:
     key = uri.split("k=", 1)[1]
     st, _, h = sw.get_uri(f"/fa-sieprime/{key}?k={key}")
     assert st == 200, f"stale-if-error prime of {key}: {st} {h}"
-    time.sleep(1.4)  # past fresh (1s) and the stale window (mult 1)
+    # Wait to a clock-second deadline, not a fixed span. The store sets
+    # fresh_until = ngx_time() + 1, with ngx_time() <= floor(t_ref) because
+    # the store ran before this response returned. Past the stale window
+    # (mult 1) means ngx_time() >= fresh_until + 1, so floor(t_ref) + 2 is the
+    # latest second needed; 0.02s keeps the deadline off the second edge.
+    t_ref = time.time()
+    deadline = math.floor(t_ref) + 1 + 1 + 0.02
+    while (left := deadline - time.time()) > 0:
+        time.sleep(left)
 
 
 def _ready_purge(sw: _Sweep, uri: str) -> None:

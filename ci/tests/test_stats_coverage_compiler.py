@@ -3,6 +3,7 @@
 """The stats coverage control must compile with the caller's selected CC."""
 
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,6 @@ def test_selected_compiler_runs_behind_the_wrapper(tmp_path):
     selected = tmp_path / "selected cc"
     selected.write_text('#!/bin/sh\necho used >> "$SELECTED_MARK"\nexec cc "$@"\n')
     selected.chmod(0o755)
-    env = dict(os.environ, CC=f"'{selected}'", SELECTED_MARK=str(marker))
+    env = dict(os.environ, CC=shlex.quote(str(selected)), SELECTED_MARK=str(marker))
     subprocess.run([sys.executable, str(CONTROL)], env=env, check=True, capture_output=True)
     assert marker.exists(), "selected CC was never invoked behind the wrapper"

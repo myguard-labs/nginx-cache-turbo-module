@@ -295,6 +295,29 @@ ngx_http_cache_turbo_stats_write(ngx_http_cache_turbo_stats_writer_t *w,
 #define CT_STATS_LITERAL(w, text) \
     ngx_http_cache_turbo_stats_write(w, text, sizeof(text) - 1)
 
+/* OpenMetrics names a counter family without its "_total" suffix. Strip only
+ * after proving the suffix is present; otherwise fail the render so a
+ * renamed counter cannot silently lose real name bytes. */
+static void
+ngx_http_cache_turbo_stats_strip_total(ngx_http_cache_turbo_stats_writer_t *w,
+    ngx_str_t *name)
+{
+    static const char  suffix[] = "_total";
+    size_t             i, n = sizeof(suffix) - 1;
+
+    if (name->len < n) {
+        w->error = NGX_ERROR;
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        if (name->data[name->len - n + i] != (u_char) suffix[i]) {
+            w->error = NGX_ERROR;
+            return;
+        }
+    }
+    name->len -= n;
+}
+
 /* JSON requires all control bytes escaped. Prometheus requires exactly
  * backslash, quote and LF escaping; ordinary configuration label bytes stay
  * byte-identical. No request-controlled labels are introduced. */
@@ -472,7 +495,7 @@ ngx_http_cache_turbo_stats_vhosts_prom(ngx_http_cache_turbo_stats_writer_t *w,
     for (f = 0; f < 3; f++) {
         name = ngx_http_cache_turbo_stats_vhost_families[f].name;
         if (openmetrics) {
-            name.len -= sizeof("_total") - 1;
+            ngx_http_cache_turbo_stats_strip_total(w, &name);
         }
         help = ngx_http_cache_turbo_stats_vhost_families[f].help;
         CT_STATS_LITERAL(w, "# HELP ");
@@ -577,7 +600,7 @@ ngx_http_cache_turbo_stats_render(
             if (prometheus == CT_STATS_TEXT_OPENMETRICS
                 && d->kind == CT_STATS_COUNTER)
             {
-                family.len -= sizeof("_total") - 1;
+                ngx_http_cache_turbo_stats_strip_total(&w, &family);
             }
             CT_STATS_LITERAL(&w, "# HELP ");
             ngx_http_cache_turbo_stats_write(&w, family.data, family.len);

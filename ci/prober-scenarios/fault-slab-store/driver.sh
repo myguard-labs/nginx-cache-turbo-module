@@ -197,7 +197,7 @@ echo "1..16"
 # then be arming a hook that is never reached. `lookups` is the cheapest such
 # field and is present from the first request onward.
 PROBE_BODY="$(prober_probe_body "$HOST" "$PORT" || true)"
-if [ -n "$PROBE_BODY" ] && printf '%s' "$PROBE_BODY" | grep -q '"lookups"'; then
+if [ -n "$PROBE_BODY" ] && grep -q '"lookups"' <<<"$PROBE_BODY"; then
     echo "ok 1 - the probe answers and renders cache_turbo's own zone fields"
 else
     echo "not ok 1 - the probe document carries no zone.lookups, so cache_turbo_probe is not pointed at a zone this module created and no fault_slab arm could reach our fault_set hook"
@@ -575,17 +575,22 @@ else
         L13=0
         if fa_probe "fault_palloc=$C" && [ "$ARM_APPLIED" = "1" ]; then
             route_hit
-            route_hit
+            # The second HIT must itself be served: HTTP 200 with X-Cache HIT.
+            SECOND_HIT_OK=0
+            if raw_get /cached/route "$ROUTE_OUT" \
+                && [ "$(x_cache "$ROUTE_OUT")" = "HIT" ]; then
+                SECOND_HIT_OK=1
+            fi
             if fa_probe "fault_palloc=-1" && [ "$FA_FIRED" = "1" ] \
                 && [ "$FA_FIRED_AT" = "$C" ] && [ "$FA_LEFT" = "0" ] \
-                && [ "$FA_CALLS" = "$C" ]; then
+                && [ "$FA_CALLS" = "$C" ] && [ "$SECOND_HIT_OK" = "1" ]; then
                 L13=1
             fi
         fi
         if [ "$L13" -eq 1 ]; then
             echo "ok 13 - fault_palloc=$C failed exactly call $C once and disarmed: fired=1 fired_at=$C left=0"
         else
-            echo "not ok 13 - fault_palloc=$C wanted fired=1 fired_at=$C left=0 calls=$C after two HITs: $(fa_state)"
+            echo "not ok 13 - fault_palloc=$C wanted fired=1 fired_at=$C left=0 calls=$C and a 200 HIT on the second request after two HITs: $(fa_state)"
             FAILED=$((FAILED + 1))
         fi
     else
