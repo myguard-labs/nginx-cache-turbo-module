@@ -1481,6 +1481,129 @@ def test_warm_populates(ng: Nginx, origin: Origin) -> None:
         f"GET after warm hit the origin ({origin.hits_for('warm-pop')} vs {after})"
 
 
+_OUTCOME_FIELDS = ("stores", "refresh_successes", "refresh_failures",
+                   "refreshes")
+
+
+def _outcome_snap(ng: Nginx) -> dict:
+    """One /_cache read of the four counters the outcome test pins."""
+    _, b, _ = fetch(ng.port, "/_cache")
+    d = json.loads(b)
+    return {k: int(d[k]) for k in _OUTCOME_FIELDS}
+
+
+def _outcome_delta(ng: Nginx, base: dict, want: dict, what: str,
+                   timeout: float = 5.0, settle: float = 0.4) -> dict:
+    """Poll /_cache to a bounded deadline until every counter's delta against
+    `base` equals `want` EXACTLY (missing keys must stay 0). refresh_successes
+    and refresh_failures are bumped by a pool cleanup that runs when the
+    PARENT request's pool is freed, so they land after the response; a short
+    bounded stability window then proves the value did not overshoot."""
+    full = {k: want.get(k, 0) for k in _OUTCOME_FIELDS}
+    state: dict = {}
+
+    def _match() -> bool:
+        cur = _outcome_snap(ng)
+        state["d"] = {k: cur[k] - base[k] for k in _OUTCOME_FIELDS}
+        return state["d"] == full
+
+    assert wait_for(_match, timeout=timeout, interval=0.05), \
+        f"{what}: counter deltas {state.get('d')} != expected {full}"
+    # exactness: no overshoot while the response path settles
+    moved = wait_for(lambda: not _match(), timeout=settle, interval=0.05) \
+        if settle else False
+    assert not moved, \
+        f"{what}: counters moved past the expected {full} -> {state['d']}"
+    return state["d"]
+
+
+def test_stats_outcomes_store_refresh(ng: Nginx, origin: Origin) -> None:
+    """CT-STATS-OUTCOMES-STORE-REFRESH: `stores`, `refresh_successes` and
+    `refresh_failures` move by EXACT deltas on the real request paths.
+
+    (a) cold miss stores +1; an L1 hit moves nothing.
+    (b) stale serve + background refresh: origin 200 -> successes +1 (and the
+        refresh's own store +1); origin 304 freshen -> successes +1, no store;
+        origin 503 and a dropped connection -> failures +1, no store.
+    (c) admin warm (POST /_cache?url=) stores but moves neither refresh counter.
+    (d) `refreshes` moves per won dice AND per 304 freshen, while successes +
+        failures count once per warm subrequest: the 304 case shows
+        refreshes +2 against successes +1.
+    Refresh counters land when the parent request pool is freed (after the
+    response), hence the bounded polling; every assertion is an exact delta.
+    """
+    drain_origin(origin)
+
+    def _stale_read(uri: str, base_body: str) -> None:
+        s, b, h = fetch(ng.port, uri)
+        assert s == 200 and h.get("x-cache") == "STALE" and b == base_body, \
+            f"{uri}: expected the stale copy, got {s} {h.get('x-cache')} {b!r}"
+
+    def _prime(uri: str):
+        base = _outcome_snap(ng)
+        s, b, _h = fetch(ng.port, uri)
+        assert s == 200 and b, f"prime {uri} failed: {s} {b!r}"
+        # fetch the HIT right after the miss, with no stats read between: the
+        # 1s fresh window must still be open. One combined exact delta then
+        # covers both: the cold miss stores +1 and the L1 hit moves nothing.
+        s2, b2, h2 = fetch(ng.port, uri)
+        assert s2 == 200 and h2.get("x-cache") == "HIT" and b2 == b, \
+            f"{uri}: expected HIT, got {s2} {h2.get('x-cache')}"
+        # the store runs inside the response path: no async settle needed
+        _outcome_delta(ng, base, {"stores": 1},
+                       f"(a) cold miss + (a) L1 hit {uri}", settle=0)
+        return b
+
+    tag = f"{time.time_ns()}"
+
+    # (b1) origin 200 refresh: stale serve, refresh stores, success +1.
+    uri = f"/swr/so200-{tag}"
+    body = _prime(uri)
+    time.sleep(2.3)                      # >=1s INTO the stale window: the
+                                         # dice threshold is whole-second based
+    base = _outcome_snap(ng)
+    _stale_read(uri, body)
+    _outcome_delta(ng, base, {"stores": 1, "refresh_successes": 1,
+                              "refreshes": 1}, "(b) origin 200 refresh")
+    drain_origin(origin)
+
+    # (b2) origin 304 freshen: success +1, nothing stored, refreshes +2 (d).
+    uri = f"/swr304/vld304-so-{tag}"
+    body = _prime(uri)
+    time.sleep(2.3)
+    base = _outcome_snap(ng)
+    _stale_read(uri, body)
+    _outcome_delta(ng, base, {"refresh_successes": 1, "refreshes": 2},
+                   "(b)/(d) origin 304 freshen")
+    drain_origin(origin)
+
+    # (b3) origin 503 and (b4) dropped connection: failures +1 each.
+    for label, attr in (("503", "fail"), ("dropped", "drop")):
+        uri = f"/swr/so{label}-{tag}"
+        body = _prime(uri)
+        time.sleep(2.3)
+        base = _outcome_snap(ng)
+        setattr(origin, attr, True)
+        try:
+            _stale_read(uri, body)
+            _outcome_delta(ng, base, {"refresh_failures": 1, "refreshes": 1},
+                           f"(b) origin {label} refresh")
+        finally:
+            setattr(origin, attr, False)
+            drain_origin(origin)
+
+    # (c) admin warm: the store counts, the refresh counters never move.
+    uri = f"/swr/sowarm-{tag}"
+    path = uri.rsplit("/", 1)[1]
+    base = _outcome_snap(ng)
+    s, b, _ = fetch(ng.port, f"/_cache?url={uri}", method="POST")
+    assert s == 200 and json.loads(b)["warmed"] == 1, f"warm: {s} {b!r}"
+    assert wait_for(lambda: origin.hits_for(path) == 1), \
+        "warm subrequest never reached the origin"
+    _outcome_delta(ng, base, {"stores": 1}, "(c) admin warm")
+    drain_origin(origin)
+
+
 def test_warm_root_and_trailing_slash_still_warm(ng: Nginx, origin: Origin) -> None:
     """ADMIN-WARM-ONEPAST: the URI-segment scanner must accept both the root
     path (`/`) and a trailing-slash path without ever walking past the tail

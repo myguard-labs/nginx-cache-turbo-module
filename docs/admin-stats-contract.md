@@ -100,6 +100,8 @@ completeness calculations are not writers.
 | sketch_gen, sketch_bumps, admission_refused | `shm:sketch_halve`, `shm_sketch_bump`, `shm_admit`, respectively |
 | used_bytes | `shm:shm_alloc_evict` (successful allocation), `shm_free_locked` (free or underflow clamp) |
 | alloc_failures | `shm:shm_alloc_evict` (terminal NULL after retries, including S24) |
+| stores | `filters:body_filter_store_tail` (once per stored object, guarded by the per-request `store_counted` latch) |
+| refresh_successes, refresh_failures | `module:warm_one` outcome cleanup, exactly one of the two per background refresh subrequest; success is set by `filters:body_filter_store_tail` and `header_filter_freshen_304` |
 | markers | `shm:shm_store_marker` (new marker), `shm_evict_one` (both LRU branches), `shm_drop_locked` |
 | lock_ttl | `conf:lock_ttl_conf` parses and clamps; `conf:merge_presets` sets the effective admin-location configuration |
 
@@ -114,9 +116,31 @@ counter. The focused runtime test checks hits and misses over reload and full
 restart; the other fields' lifecycle here is traced from the initialization and
 reuse paths, not individually exercised across a reload.
 
+Store and refresh outcome counters:
+
+- `stores` counts cache objects written to L1 by the origin-to-cache store
+  tail, once per stored object. It excludes Vary markers and variant indexes,
+  stores refused by `store_if`, failed stores, stores rolled back after an
+  auto-Vary marker or index failure, and the L2-to-L1 fill.
+- `refresh_successes` and `refresh_failures` count background refresh warm
+  subrequests, exactly one of the two per subrequest (decision A6). A refresh
+  succeeds when it stored the entry or freshened it by a 304. A 5xx answer is
+  a failure even when negative caching stored it (it still counts in
+  `stores`); every other end is a failure too, so a subrequest whose context
+  was lost to an internal redirect counts as a failure. The sum is therefore
+  not required to equal `refreshes`.
+- Every other warm subrequest counts the same way, including the GET fill
+  that `cache_turbo_store_head` starts for a cold HEAD miss (which does not
+  move `refreshes`).
+- The admin warm endpoint is excluded (decision A7): neither counter moves for
+  it. The outcome is recorded once per warm subrequest, at request-pool free, so
+  it moves when the triggering request is released, not when the warm
+  subrequest ends. It does not depend on `background_update_max`.
+
 The lifetime counters (`hits`, `misses`, `stale_serves`, `refreshes`,
 `evictions`, `l2_hits`, `l2_misses`, `lock_waits`, `min_uses_skips`,
-`l2_neg_skips`, `bypasses`, all `refuse_*`, `breaker_opens`, `sie_serves`,
+`l2_neg_skips`, `bypasses`, `stores`, `refresh_successes`,
+`refresh_failures`, all `refuse_*`, `breaker_opens`, `sie_serves`,
 `breaker_serves`, `origin_failures`, `varidx_drops`, `tag_index_drops`, and
 `tag_cap_drops`) are `ngx_atomic_t` and increment with unsigned machine-word
 arithmetic. They wrap modulo the atomic width, with no saturating or reset
@@ -200,8 +224,52 @@ after the legacy scalars. Each retained slot has `vhost` (canonical identity),
 `requests` (`hit`, `miss`) and `backend_errors`. The fixed backend objects are
 `origin` (`transport`, `http_5xx`), `redis` and `memcached` (each `connect`,
 `timeout`, `protocol`, `auth_tls`, `backoff`, `other`). Every counter is emitted,
-including zero. No request path updates the `backend_errors` counters yet:
-they always export zero until backend attribution ships as its own change.
+including zero; a counter is zero until its failure occurs.
+
+The request path increments these counters at the terminal site of the
+failing operation, in the slot of the vhost that issued it:
+
+- `origin.transport` counts an upstream transport failure and
+  `origin.http_5xx` a returned status 500 to 599, each once per request and
+  before `stale-if-error` can rewrite the response. A cache hit, a
+  module-generated response and an `error_page` internal redirect do not
+  count.
+- `redis` and `memcached` count every operation of that backend that
+  carries a vhost slot, exactly once per failed operation. One cache miss
+  can issue several (the lookup GETs and the write-through SET), so one
+  request can add more than one. The zone `l2_*` counters count object GET
+  and SET only.
+- The first classification of an operation wins. A refused or failed
+  connect is `connect`; any deadline (including one that expires while the
+  connect or the TLS handshake is still pending) is `timeout`; a reply that
+  cannot be framed or parsed is `protocol`; an operation skipped inside the
+  `connect_backoff` window is `backoff`.
+- A framed Redis error reply (exactly one complete `-ERR ...` line, with
+  no bytes after it) is `other`; it is classified only once complete, so a
+  `-ERR` split across reads counts `other`, not `protocol`. A memcached reply that is not the expected
+  answer is `other` when it is exactly one complete line that is an error
+  line (`ERROR`, `CLIENT_ERROR ...`, `SERVER_ERROR ...`) or a failure status
+  (`NOT_STORED`, `EXISTS`, `NOT_FOUND`), the same rule for a GET and for a
+  SET or DELETE. A SET or DELETE acknowledgement is only the exact line
+  `STORED`, `DELETED` or `NOT_FOUND`; a longer word such as `STOREDX` is an
+  unexpected line. Any other unexpected line, a bare LF inside a Redis or
+  memcached error line, and any of these lines followed by more bytes, is
+  `protocol`. This holds in the Redis connection preamble (a framed
+  `AUTH` or `SELECT` error stays `auth_tls`; a bare LF is `protocol`) and
+  in the write and lock drains, whose connection is then not pooled. A
+  memcached GET answered `END\r\n` followed by more bytes is `protocol`,
+  and a bare LF on the GET first line is `protocol` at once, without
+  waiting for more bytes. A local failure, such as an allocation
+  failure while reading a valid reply, is `other`. An error reply to a
+  Redis `AUTH` and a TLS handshake or certificate refusal are `auth_tls`.
+  `memcached.auth_tls` is zero by construction: the memcached driver has no
+  authentication or TLS.
+- A deliberate local abort (the SCAN page cap or deadline, an `UNLINK`-driven
+  abort of a walk) and an operation detached by a finished request are not
+  backend errors and count nothing; a detached operation never counts,
+  including a suspended `SSCAN` walk whose read timer fired before the
+  request ended.
+
 Slots remain in registration order after removal from a newer
 configuration, until a new mapping replaces the zone (restart, or a reload
 that changes the zone `SIZE`). Disabled registration emits
@@ -223,7 +291,20 @@ The three additional counter families and their exact HELP strings are:
 pairs above. A fresh entry that the serve step refuses (for example a credentialed
 request against an entry without RFC 9111 section 3.5 reuse authorization) goes
 to origin and counts as a vhost `miss`; the legacy zone `hits` counter keeps its
-existing classification. Drops have one sample per zone, including disabled zones. A drop
+existing classification. Every cache-eligible request lands in exactly one of
+`hit` or `miss`, with one exception: an `only-if-cached` request that neither
+cache can answer gets a 504 that counts in neither the zone `hits`/`misses`
+nor the vhost `hit`/`miss` totals (one that also asks for revalidation with
+`no-cache` counts as a `miss` in both). The rest land by whether the request
+was answered from cache: any stale serve
+(plain stale, background-refresh stale, the stale-breaker serve and the
+cold-wait stale-if-error serve) counts as a vhost `hit`, while the breaker
+probe that leaves for the origin and an inline stale regeneration count as a
+vhost `miss`. A stale serve whose serve step declines goes to origin and counts
+as one `miss`. The zone counters are unchanged: `stale_serves` stays a separate
+zone total, so per-vhost `hit` + `miss` is not a per-zone `hits` + `misses`
+total. The breaker probe and the inline stale regeneration bump no zone counter
+and a declined fresh serve stays a zone `hit`, while each is one vhost `miss`. Drops have one sample per zone, including disabled zones. A drop
 counts one refused distinct identity per configuration load (start or reload).
 An identity is refused when the registry is at capacity, or on a reload that
 reuses the mapping when the slab has no room for its slot or the registry

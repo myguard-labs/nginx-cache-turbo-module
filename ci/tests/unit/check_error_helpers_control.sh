@@ -178,3 +178,19 @@ run_mutant CTRL_ERROR_HELPERS_MC_L2ENV_REJECT \
 run_mutant CTRL_ERROR_HELPERS_REDIS_L2ENV_REJECT \
 	'redis GET bad-magic: a rejected L2 value must take' \
 	'Redis refused L2 value drops the blob'
+
+# CT-STATS-VHOST-BACKEND: the vhost backend-error accounting. Each mutant breaks
+# one leg of l2_account (increment, exactly-once latch, reason -> counter) or
+# one tag site, and must fail the exact assertion that pins it.
+run_mutant CTRL_ERROR_HELPERS_L2_OMIT \
+	'memcached unconnected failure -> connect' \
+	'L2 accounting omitted increment'
+run_mutant CTRL_ERROR_HELPERS_L2_DOUBLE \
+	'memcached launch-failure then op_done must count once' \
+	'L2 accounting double count'
+run_mutant CTRL_ERROR_HELPERS_L2_WRONG \
+	'memcached connect/write timeout (unconnected) -> timeout, not connect' \
+	'L2 accounting wrong reason counter'
+run_mutant CTRL_ERROR_HELPERS_L2_TAG \
+	'Redis drain read timeout (unconnected) -> timeout' \
+	'L2 drain timer-expiry tag'

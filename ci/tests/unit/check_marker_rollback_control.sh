@@ -17,7 +17,8 @@ trap restore EXIT
 CTRL_MARKER_ROLLBACK_UNCONDITIONAL=1 \
 	bash "$DIR/extract_marker_rollback.sh" >/dev/null
 
-"$CC" -g -O0 -Wall -Wextra -Werror -Wno-unused-parameter -pthread \
+"$CC" -g -O0 -Wall -Wextra -Werror -Wno-unused-parameter \
+	-D_POSIX_C_SOURCE=200809L -pthread \
 	-I"$DIR" \
 	"$DIR/test_marker_rollback.c" -o "$TMP_DIR/test_marker_rollback"
 
@@ -42,7 +43,8 @@ echo "✓ unconditional marker rollback fails replacement-survival assertion"
 CTRL_MARKER_ROLLBACK_UNCONDITIONAL=0 CTRL_MARKER_ROLLBACK_NO_WARN=1 \
 	bash "$DIR/extract_marker_rollback.sh" >/dev/null
 
-"$CC" -g -O0 -Wall -Wextra -Werror -Wno-unused-parameter -pthread \
+"$CC" -g -O0 -Wall -Wextra -Werror -Wno-unused-parameter \
+	-D_POSIX_C_SOURCE=200809L -pthread \
 	-I"$DIR" \
 	"$DIR/test_marker_rollback.c" -o "$TMP_DIR/test_marker_rollback_no_warn"
 

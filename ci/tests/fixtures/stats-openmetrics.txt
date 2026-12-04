@@ -118,6 +118,15 @@ cache_turbo_entries{zone="zone"} 0
 # HELP cache_turbo_zone_alloc_failures Payload and metadata allocations that failed after eviction retries were exhausted.
 # TYPE cache_turbo_zone_alloc_failures counter
 cache_turbo_zone_alloc_failures_total{zone="zone"} 0
+# HELP cache_turbo_stores Cache objects stored in L1 after a complete response was captured (excludes Vary markers, refused and rolled-back stores).
+# TYPE cache_turbo_stores counter
+cache_turbo_stores_total{zone="zone"} 0
+# HELP cache_turbo_refresh_successes Background refresh subrequests (non-5xx) that ended with the entry stored or freshened (admin warm excluded).
+# TYPE cache_turbo_refresh_successes counter
+cache_turbo_refresh_successes_total{zone="zone"} 0
+# HELP cache_turbo_refresh_failures Background refresh subrequests that ended with a 5xx or without storing or freshening the entry (admin warm excluded).
+# TYPE cache_turbo_refresh_failures counter
+cache_turbo_refresh_failures_total{zone="zone"} 0
 # HELP cache_turbo_vhost_registry_drops Canonical vhost identities refused by the bounded registry.
 # TYPE cache_turbo_vhost_registry_drops counter
 cache_turbo_vhost_registry_drops_total{zone="zone"} 3

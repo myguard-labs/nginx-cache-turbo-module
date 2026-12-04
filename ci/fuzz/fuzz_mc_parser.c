@@ -167,6 +167,14 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         check_in_bounds(blob, blob_len, buf, size);
         check_hit_header(buf, size, consumed);
     }
+    /* CT-STATS-OUTCOMES: the definitive miss is exactly one "END" line; bytes
+     * behind it are a desynced stream (NGX_ERROR), never a miss. */
+    if (rc == NGX_DECLINED
+        && (size != sizeof("END\r\n") - 1
+            || memcmp(buf, "END\r\n", sizeof("END\r\n") - 1) != 0))
+    {
+        __builtin_trap();                  /* miss with bytes behind it */
+    }
     /* D-O2: `consumed` (bytes framed for this reply, used by the keepalive
      * clean-gate to detect trailing garbage) is written only on a complete
      * reply, and must never point past the buffer the parser was given. */
@@ -245,15 +253,13 @@ mc_get_once(const u_char *bytes, size_t n, u_char **copy, u_char **blob,
  *       carried across calls shows up here.
  *   (b) end to end, only where it holds: when the whole reply R parses to
  *       NGX_OK, NGX_DECLINED or NGX_AGAIN, the stream ends with the verdict,
- *       blob and `consumed` of R. A miss ("END") reports bytes behind it
- *       through `consumed` (the caller declines to pool) and is settled by
- *       its first line, so the segmentation can move WHEN it arrives, never
- *       WHAT it is. A hit is an exact frame (HARD-L3c: bytes behind it make
- *       it NGX_ERROR), so no strict prefix can be one: an NGX_OK R ends the
- *       stream only once ALL of R has arrived. NOT asserted when R is
- *       NGX_ERROR: R may be a complete hit followed by trailing bytes, and a
- *       cut right after the hit legitimately answers before the trailer
- *       arrives (same as the RESP GET oracle).
+ *       blob and `consumed` of R. A hit and a miss ("END") are both exact
+ *       frames (HARD-L3c, CT-STATS-OUTCOMES: bytes behind either make it
+ *       NGX_ERROR), so no strict prefix can be one: an NGX_OK or NGX_DECLINED
+ *       R ends the stream only once ALL of R has arrived. NOT asserted when
+ *       R is NGX_ERROR: R may be a complete hit or miss followed by trailing
+ *       bytes, and a cut right after the frame legitimately answers before
+ *       the trailer arrives (same as the RESP GET oracle).
  *
  * Exact-size heap blocks per step make a read at or past op->rlen an ASan
  * heap-buffer-overflow and a pointer kept across calls a use-after-free. */

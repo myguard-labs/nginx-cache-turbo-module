@@ -1193,6 +1193,38 @@ typedef struct {
 extern ngx_http_cache_turbo_memcached_ka_t ngx_http_cache_turbo_memcached_ka;
 
 
+/* L2 backend failure reason (redis.c and memcached.c). An op carries one in
+ * op->reason (0 = no failure seen) and its l2_account helper turns it into
+ * exactly one increment of the matching vhost_backend_t counter of the slot
+ * copied into the op at issue. Reasons are tagged at the drivers' existing
+ * terminal branch points, never from reply text: a timer expiry is TIMEOUT,
+ * a failure before the first reply byte of a fresh connect is CONNECT, an
+ * AUTH/SELECT `-` reply or any TLS handshake/verify failure is AUTH_TLS, a
+ * framing/size violation is PROTOCOL, a skip inside the connect-backoff
+ * window is BACKOFF, and the rest (a framed error reply, a local allocation
+ * or event failure, a peer close after the first byte) is OTHER. The values
+ * fit a 3-bit op field; mirrored by the unit and fuzz shims. */
+enum {
+    NGX_HTTP_CACHE_TURBO_L2_REASON_NONE = 0,
+    NGX_HTTP_CACHE_TURBO_L2_REASON_CONNECT,
+    NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT,
+    NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+    NGX_HTTP_CACHE_TURBO_L2_REASON_AUTH_TLS,
+    NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF,
+    NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER
+};
+
+/* First-wins: the earliest, most specific classification of a failure stands
+ * (a timer expiry beats the CONNECT that the same no-reply teardown would
+ * derive, and every later generic fallback is a no-op). */
+#define ngx_http_cache_turbo_l2_reason(op, why)                               \
+    do {                                                                      \
+        if ((op)->reason == 0) {                                              \
+            (op)->reason = (why) & 7u;                                        \
+        }                                                                     \
+    } while (0)
+
+
 /* ---- vary.c (Vary/variant/Accept-Encoding classification group) ----
  *
  * module.c's access/header/body-filter phases (above this group's old

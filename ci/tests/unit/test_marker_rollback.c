@@ -1,5 +1,3 @@
-#define _POSIX_C_SOURCE 200809L
-
 /* A failed marker write may roll back A, but must never delete replacement B. */
 #include <signal.h>
 #include <stdio.h>
@@ -10,6 +8,13 @@
 #include "generated_marker_rollback.inc"
 
 static int         failures;
+ngx_int_t          ngx_test_store_rc;
+ngx_uint_t         ngx_test_store_stored;
+u_char            *ngx_test_store_data;
+unsigned           ngx_test_store_calls;
+ngx_int_t          ngx_test_varidx_rc;
+unsigned           ngx_test_varidx_calls;
+u_char             ngx_test_variant_key[32];
 unsigned           ngx_test_release_calls;
 u_char            *ngx_test_released_data;
 unsigned           ngx_test_warning_calls;
@@ -24,7 +29,8 @@ static pthread_barrier_t replacement_done;
 #define CHECK(cond, msg)                                                     \
     do {                                                                     \
         if (!(cond)) {                                                       \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, msg);   \
+            (void) fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__,             \
+                           __LINE__, msg);                                   \
             failures++;                                                      \
         }                                                                    \
     } while (0)
@@ -50,7 +56,7 @@ static void
 require_zero(int rc, const char *message)
 {
     if (rc != 0) {
-        fprintf(stderr, "FAIL: %s (rc=%d)\n", message, rc);
+        (void) fprintf(stderr, "FAIL: %s (rc=%d)\n", message, rc);
         exit(2);
     }
 }
@@ -61,7 +67,7 @@ wait_barrier(pthread_barrier_t *barrier)
     int rc = pthread_barrier_wait(barrier);
 
     if (rc != 0 && rc != PTHREAD_BARRIER_SERIAL_THREAD) {
-        fprintf(stderr, "barrier wait failed: %d\n", rc);
+        (void) fprintf(stderr, "barrier wait failed: %d\n", rc);
         abort();
     }
 }
@@ -105,6 +111,137 @@ reset_zone(ngx_http_cache_turbo_zone_t *zone, u_char *data)
     ngx_test_warning_calls = 0;
     ngx_test_warning_level = 0;
     ngx_test_warning_format = NULL;
+}
+
+/* CT-STATS-OUTCOMES-STORE-REFRESH: the production store tail counts `stores`
+ * once per stored object -- not for Vary markers, refused, failed or
+ * rolled-back stores, and not again on a repeated last-buffer pass. */
+static void
+store_tail_scenario(ngx_http_cache_turbo_zone_t *zone,
+    ngx_http_cache_turbo_shctx_t *sh,
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
+    ngx_int_t store_rc, ngx_uint_t stored, ngx_uint_t auto_vary,
+    ngx_int_t varidx_rc)
+{
+    reset_zone(zone, blob_a);
+    sh->stores = 0;
+    memset(ctx, 0, sizeof(*ctx));
+    memcpy(ctx->key_hash, variant_key, 32);
+    ctx->vary_bits = auto_vary ? 1 : 0;
+    clcf->auto_vary = auto_vary;
+    ngx_test_store_rc = store_rc;
+    ngx_test_store_stored = stored;
+    ngx_test_store_data = auto_vary ? blob_a : NULL;
+    ngx_test_store_calls = 0;
+    ngx_test_varidx_rc = varidx_rc;
+    ngx_test_varidx_calls = 0;
+}
+
+static void
+test_store_tail_stores(ngx_http_request_t *request,
+    ngx_cache_turbo_l1_backend_t *l1)
+{
+    ngx_http_cache_turbo_zone_t       zone;
+    ngx_http_cache_turbo_shctx_t      sh;
+    ngx_shm_zone_t                    shm_zone;
+    ngx_http_cache_turbo_loc_conf_t   clcf;
+    ngx_http_cache_turbo_ctx_t        ctx;
+    ngx_int_t                         rc;
+
+    memset(&zone, 0, sizeof(zone));
+    memset(&clcf, 0, sizeof(clcf));
+    require_zero(pthread_mutex_init(&zone.mutex, NULL),
+                 "store tail zone mutex must initialise");
+    zone.sh = &sh;
+    shm_zone.data = &zone;
+    clcf.shm_zone = &shm_zone;
+    clcf.l1 = l1;
+    memcpy(ngx_test_variant_key, variant_key, 32);
+
+    /* stored object: +1, and a warm subrequest marks its refresh successful */
+    store_tail_scenario(&zone, &sh, &clcf, &ctx, NGX_OK, 1, 0, NGX_OK);
+    ctx.warm = 1;
+    rc = ngx_http_cache_turbo_body_filter_store_tail(request, &clcf, &ctx);
+    CHECK(rc == NGX_OK && ngx_test_store_calls == 1,
+          "stored response must run the L1 store once");
+    CHECK(sh.stores == 1, "a stored object must count stores exactly once");
+    CHECK(ctx.refresh_outcome == 1,
+          "a warm subrequest that stored must mark its refresh successful");
+
+    /* repeated last-buffer pass on the same ctx: latch keeps it at one */
+    rc = ngx_http_cache_turbo_body_filter_store_tail(request, &clcf, &ctx);
+    CHECK(rc == NGX_OK && ngx_test_store_calls == 2,
+          "the repeated pass must still reach the L1 store");
+    CHECK(sh.stores == 1,
+          "a second last-buffer call on the same ctx must not count again");
+
+    /* a warm 5xx that negative caching stored counts as a store, but the
+     * refresh itself failed: no success mark */
+    store_tail_scenario(&zone, &sh, &clcf, &ctx, NGX_OK, 1, 0, NGX_OK);
+    ctx.warm = 1;
+    ctx.capture_status = 503;
+    rc = ngx_http_cache_turbo_body_filter_store_tail(request, &clcf, &ctx);
+    CHECK(rc == NGX_OK && sh.stores == 1,
+          "a stored warm 5xx must count stores exactly once");
+    CHECK(ctx.refresh_outcome == 0,
+          "a stored warm 5xx must not mark its refresh successful");
+
+    /* boundary: the highest non-5xx status stored by a warm is a success */
+    store_tail_scenario(&zone, &sh, &clcf, &ctx, NGX_OK, 1, 0, NGX_OK);
+    ctx.warm = 1;
+    ctx.capture_status = 499;
+    rc = ngx_http_cache_turbo_body_filter_store_tail(request, &clcf, &ctx);
+    CHECK(rc == NGX_OK && sh.stores == 1 && ctx.refresh_outcome == 1,
+          "a stored warm status below 500 must mark its refresh successful");
+
+    /* a non-warm request never marks a refresh outcome */
+    store_tail_scenario(&zone, &sh, &clcf, &ctx, NGX_OK, 1, 0, NGX_OK);
+    rc = ngx_http_cache_turbo_body_filter_store_tail(request, &clcf, &ctx);
+    CHECK(rc == NGX_OK && sh.stores == 1 && ctx.refresh_outcome == 0,
+          "a non-warm store counts stores but sets no refresh outcome");
+
+    /* failed L1 store (NGX_OK, stored == 0) */
+    store_tail_scenario(&zone, &sh, &clcf, &ctx, NGX_OK, 0, 0, NGX_OK);
+    ctx.warm = 1;
+    rc = ngx_http_cache_turbo_body_filter_store_tail(request, &clcf, &ctx);
+    CHECK(rc == NGX_OK && ngx_test_store_calls == 1,
+          "a failed store still delegates the response");
+    CHECK(sh.stores == 0, "a failed store must not count stores");
+    CHECK(ctx.refresh_outcome == 0,
+          "a failed warm store must not mark its refresh successful");
+
+    /* store_if() refusal (NGX_DECLINED) */
+    store_tail_scenario(&zone, &sh, &clcf, &ctx, NGX_DECLINED, 0, 0,
+                        NGX_OK);
+    rc = ngx_http_cache_turbo_body_filter_store_tail(request, &clcf, &ctx);
+    CHECK(rc == NGX_DECLINED && sh.stores == 0,
+          "a refused overwrite must not count stores");
+
+    /* auto-Vary: object stored plus its marker -> exactly one count */
+    store_tail_scenario(&zone, &sh, &clcf, &ctx, NGX_OK, 1, 1, NGX_OK);
+    ngx_test_release_calls = 0;
+    rc = ngx_http_cache_turbo_body_filter_store_tail(request, &clcf, &ctx);
+    CHECK(rc == NGX_OK && ngx_test_varidx_calls == 1,
+          "an auto-Vary store must also write its marker and index");
+    CHECK(sh.stores == 1,
+          "the Vary marker store must not add a second stores count");
+    CHECK(zone.present && zone.drops == 0 && ngx_test_release_calls == 1,
+          "a committed auto-Vary store keeps its entry and drops the pin");
+
+    /* auto-Vary marker/index failure: rolled back, so unchanged */
+    store_tail_scenario(&zone, &sh, &clcf, &ctx, NGX_OK, 1, 1,
+                        NGX_ERROR);
+    ctx.warm = 1;
+    rc = ngx_http_cache_turbo_body_filter_store_tail(request, &clcf, &ctx);
+    CHECK(rc == NGX_DECLINED && ngx_test_varidx_calls == 1,
+          "a marker failure must decline the store");
+    CHECK(!zone.present && zone.drops == 1,
+          "the marker failure must roll back the stored variant");
+    CHECK(sh.stores == 0, "a rolled-back store must not count stores");
+    CHECK(ctx.refresh_outcome == 0,
+          "a rolled-back warm store must not mark its refresh successful");
+
+    (void) pthread_mutex_destroy(&zone.mutex);
 }
 
 int
@@ -193,7 +330,9 @@ main(void)
     CHECK(ngx_test_warning_calls == 0,
           "a rollback that deletes nothing must not emit a removal warning");
 
+    test_store_tail_stores(&request, &l1);
+
     (void) pthread_mutex_destroy(&zone.mutex);
-    fprintf(stderr, "marker rollback race: %d failures\n", failures);
+    (void) fprintf(stderr, "marker rollback race: %d failures\n", failures);
     return failures ? 1 : 0;
 }

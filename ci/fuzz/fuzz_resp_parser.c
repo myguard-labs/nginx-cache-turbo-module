@@ -190,6 +190,14 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         if (rc != NGX_OK && rc != NGX_AGAIN && rc != NGX_DECLINED) {
             __builtin_trap();
         }
+        /* The parser tags only a local allocation failure, and only with a
+         * DECLINED verdict; framing verdicts leave the tag to its callers. */
+        if (op.reason != NGX_HTTP_CACHE_TURBO_L2_REASON_NONE
+            && (rc != NGX_DECLINED
+                || op.reason != NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER))
+        {
+            __builtin_trap();
+        }
         if (rc == NGX_OK) {
             check_in_bounds(cursor.data, cursor.len, buf, size);
             check_scan_cursor(&cursor);
@@ -312,6 +320,7 @@ check_split_delivery(u_char *buf, size_t size, ngx_pool_t *pool)
         u_char    *whole = NULL;
         size_t     whole_len = 0, split;
         ngx_int_t  rc_whole;
+        unsigned   error_line;
 
         /* Reference verdict: the identical bytes parsed in one piece. */
         {
@@ -341,6 +350,15 @@ check_split_delivery(u_char *buf, size_t size, ngx_pool_t *pool)
             }
             ngx_fuzz_pool_reset(pool);
         }
+
+        /* CR3-F2: a reply that is exactly one complete error line is a framed
+         * server error (read_get() tags it OTHER). The parser must wait for
+         * the whole line, so no strict prefix may be refused: a refusal on a
+         * prefix is classified from the partial bytes (PROTOCOL), and the
+         * same reply would count differently split than in one read. */
+        error_line = rc_whole == NGX_ERROR
+                     && ngx_http_cache_turbo_redis_error_reason(buf, size)
+                        == NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER;
 
         /* Sweep EVERY boundary rather than sampling one. The reply is short
          * (libFuzzer caps these inputs at a few hundred bytes) and the split
@@ -406,6 +424,9 @@ check_split_delivery(u_char *buf, size_t size, ngx_pool_t *pool)
                      * necessarily inside that reply. */
                     if (rc_whole == NGX_OK && rc == NGX_OK) {
                         __builtin_trap();  /* answered from a partial reply */
+                    }
+                    if (error_line && rc != NGX_AGAIN) {
+                        __builtin_trap();  /* refused a partial error line */
                     }
                     continue;
                 }
@@ -602,7 +623,9 @@ typedef struct {
     ngx_int_t  verdict;    /* preamble: NGX_OK done, NGX_ERROR op_fail();
                             * lock: the lock_finish() result               */
     unsigned   clean;      /* lock: reply framed, connection poolable      */
+    unsigned   reason;     /* op->reason the reader tagged (L2_REASON_*)   */
     size_t     delivered;  /* reply bytes handed to recv() by the end      */
+    unsigned   eof_hit;    /* the verdict came only once recv() said EOF   */
 } resp_reader_out_t;
 
 static u_char  resp_reader_bufs[2];    /* stand-ins for preamble / command */
@@ -611,7 +634,8 @@ static u_char  resp_reader_bufs[2];    /* stand-ins for preamble / command */
 #define RESP_COMMAND_BUF   ((ngx_buf_t *) (void *) &resp_reader_bufs[1])
 
 
-/* Drive read_preamble() (lock == 0) or read_lock() (lock == 1) over the reply
+/* Drive read_preamble() (lock == 0), read_lock() (lock == 1) or, for the
+ * fixtures, read_drain() (lock == 2, `nreplies` expected replies) over the reply
  * r[0..len), delivered in the segments of `s`, or in one segment when s is
  * NULL. The event loop is modelled as: invoke the handler, and when it returns
  * without a verdict (its recv() said NGX_AGAIN), open the next segment and
@@ -630,7 +654,8 @@ static u_char  resp_reader_bufs[2];    /* stand-ins for preamble / command */
  * posted once) and a failed one has done none of that; the lock reader
  * finishes exactly once with NGX_OK/NGX_DECLINED/NGX_ERROR and only a framed
  * reply (clean) may give anything but NGX_ERROR, and a clean reply is "+..."
- * (NGX_OK), exactly "$-1" (NGX_DECLINED) or "-..." (NGX_ERROR); the S231
+ * (NGX_OK), exactly "$-1" (NGX_DECLINED) or exactly one framed "-...\r\n"
+ * line tagged OTHER (NGX_ERROR); the S231
  * first-reply backoff clear happens exactly once iff the op was unconnected
  * and a byte arrived. */
 static void
@@ -656,6 +681,7 @@ drive_reader(unsigned lock, const u_char *r, size_t len,
     op->send = lock ? RESP_COMMAND_BUF : RESP_PREAMBLE_BUF;
     op->in_preamble = !lock;
     op->preamble_replies = nreplies;
+    op->expected_replies = lock == 2 ? nreplies : 0;
     op->unconnected = unconnected;
     op->timeout = 1000;
     ngx_fuzz_poison(op->recv, sizeof(op->recv));
@@ -687,7 +713,10 @@ drive_reader(unsigned lock, const u_char *r, size_t len,
         w.chunk_end = s != NULL && w.pos < len
                       ? ngx_fuzz_stream_end(s, step, w.pos) : len;
 
-        if (lock) {
+        if (lock == 2) {
+            ngx_http_cache_turbo_redis_read_drain(&rev);
+            done = ngx_fuzz_rec.dones != 0;
+        } else if (lock) {
             ngx_http_cache_turbo_redis_read_lock(&rev);
             done = ngx_fuzz_rec.finishes != 0;
         } else {
@@ -703,7 +732,28 @@ drive_reader(unsigned lock, const u_char *r, size_t len,
         }
     }
 
-    if (lock) {
+    if (lock == 2) {
+        /* The drain ends exactly once through op_done(); it pools (clean)
+         * only after framing every expected reply, a framed -ERR among them
+         * marks the command failed and tags OTHER, and only an unpooled end
+         * arms the backoff. The verdict mirrors drain_cb's (clean and no
+         * -ERR = NGX_OK). */
+        if (ngx_fuzz_rec.dones != 1 || ngx_fuzz_rec.finishes != 0
+            || ngx_fuzz_rec.fails != 0 || ngx_fuzz_rec.posted != 0
+            || ngx_fuzz_rec.backoff_fails != (op->clean ? 0u : 1u))
+        {
+            __builtin_trap();
+        }
+        if (op->clean
+            && op->reason != (op->drain_failed
+                              ? NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER
+                              : NGX_HTTP_CACHE_TURBO_L2_REASON_NONE))
+        {
+            __builtin_trap();              /* pooled drain mis-tagged */
+        }
+        out->verdict = (op->clean && !op->drain_failed) ? NGX_OK : NGX_ERROR;
+
+    } else if (lock) {
         if (ngx_fuzz_rec.finishes != 1 || ngx_fuzz_rec.fails != 0
             || ngx_fuzz_rec.posted != 0)
         {
@@ -735,7 +785,16 @@ drive_reader(unsigned lock, const u_char *r, size_t len,
                        && memcmp(op->recv, "$-1\r\n", op->recv_len) == 0)
             {
                 want = NGX_DECLINED;
-            } else if (op->recv[0] == '-') {
+            } else if (op->recv[0] == '-'
+                       && ngx_http_cache_turbo_redis_error_reason(op->recv,
+                              op->recv_len)
+                          == NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER)
+            {
+                /* CT-STATS-OUTCOMES: only one framed "-ERR ...\r\n" line
+                 * pools; an error line with a bare LF inside is PROTOCOL. */
+                if (op->reason != NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER) {
+                    __builtin_trap();      /* pooled -ERR mis-tagged */
+                }
                 want = NGX_ERROR;
             } else {
                 __builtin_trap();          /* pooled after a foreign reply */
@@ -770,7 +829,9 @@ drive_reader(unsigned lock, const u_char *r, size_t len,
     }
 
     out->clean = op->clean;
+    out->reason = op->reason;
     out->delivered = w.pos;
+    out->eof_hit = w.eof_hit;
 
     ngx_fuzz_unpoison(op->recv, sizeof(op->recv));
     free(op);
@@ -916,6 +977,168 @@ check_get_fixture(const char *name, const u_char *wire, size_t wire_len,
 }
 
 
+/* CT-STATS-OUTCOMES: drive read_preamble() (lock 0, `nreplies` AUTH/SELECT
+ * replies) or read_lock() (lock 1) over `wire` in one segment and compare the
+ * verdict and the reason it tagged; the lock reader also its clean (pool)
+ * flag. Only one framed "-ERR ...\r\n" line is a rejection (preamble
+ * AUTH_TLS, lock OTHER, pooled); a bare LF or a stray CR in the error line is
+ * a framing violation (PROTOCOL, never pooled). */
+static int
+check_reader_fixture(const char *name, unsigned lock, const char *wire,
+    ngx_uint_t nreplies, ngx_int_t want, unsigned want_clean,
+    unsigned want_reason)
+{
+    resp_reader_out_t  out;
+
+    memset(&out, 0, sizeof(out));
+    drive_reader(lock, (const u_char *) wire, strlen(wire), NULL, nreplies,
+                 0, 0, &out);
+    if (out.verdict != want || out.reason != want_reason
+        || (lock && out.clean != want_clean))
+    {
+        (void)fprintf(stderr, "%s: got verdict=%ld clean=%u reason=%u, "
+                "want verdict=%ld clean=%u reason=%u\n", name,
+                (long) out.verdict, out.clean, out.reason, (long) want,
+                want_clean, want_reason);
+        return 1;
+    }
+    return 0;
+}
+
+
+/* CT-REDIS-ERRLINE: drive read_lock() (lock 1) or read_drain() (lock 2) over
+ * `wire` with a peer that keeps the connection open after it (late EOF: the
+ * next recv() says NGX_AGAIN, EOF only on a later wake). A reader still
+ * undecided when that EOF arrives would, in production, wait out its read
+ * timeout. want_early 1: the bytes alone decide (no EOF seen) with
+ * want_clean and want_reason. want_early 0: the reply is a valid prefix and
+ * the reader must still be waiting when EOF arrives. */
+static int
+check_reader_open_fixture(const char *name, unsigned lock, const char *wire,
+    ngx_uint_t nreplies, unsigned want_early, unsigned want_clean,
+    unsigned want_reason)
+{
+    resp_reader_out_t  out;
+
+    memset(&out, 0, sizeof(out));
+    drive_reader(lock, (const u_char *) wire, strlen(wire), NULL, nreplies,
+                 0, 1, &out);
+    if (want_early
+        ? (out.eof_hit || out.clean != want_clean
+           || out.reason != want_reason)
+        : (!out.eof_hit || out.clean))
+    {
+        (void)fprintf(stderr, "%s: got eof_hit=%u clean=%u reason=%u, "
+                "want %s clean=%u reason=%u\n", name, out.eof_hit,
+                out.clean, out.reason,
+                want_early ? "a verdict before EOF" : "a wait until EOF",
+                want_clean, want_reason);
+        return 1;
+    }
+    return 0;
+}
+
+
+/* CR3-F2: a GET reply delivered in segments and classified the way
+ * read_get() does it: the parser re-runs over the grown buffer on every
+ * NGX_AGAIN, and an NGX_ERROR takes its reason from the bytes buffered at
+ * that point. `cuts` holds the cumulative segment ends; the last one is the
+ * whole wire. Each step parses an exact-size heap copy, so a read at or past
+ * rlen is an ASan report. A verdict must not come before the last segment. */
+static int
+check_get_reason_fixture(const char *name, const char *wire,
+    const size_t *cuts, size_t ncuts, ngx_int_t want, unsigned want_reason)
+{
+    ngx_http_cache_turbo_loc_conf_t  clcf = { 1024 * 1024 };
+    ngx_pool_t                       pool = { 0 };
+    ngx_http_cache_turbo_redis_op_t  op = { 0 };
+    u_char                          *blob, *grow;
+    size_t                           blob_len, i;
+    ngx_int_t                        rc = NGX_AGAIN;
+    unsigned                         reason = NGX_HTTP_CACHE_TURBO_L2_REASON_NONE;
+    int                              failures = 0;
+
+    op.pool = &pool;
+    op.rpool = &pool;
+    op.clcf = &clcf;
+
+    for (i = 0; i < ncuts; i++) {
+        grow = (u_char *) malloc(cuts[i]);
+        if (grow == NULL) {
+            (void)fprintf(stderr, "%s: out of memory\n", name);
+            free(op.rbuf);
+            return 1;
+        }
+        memcpy(grow, wire, cuts[i]);
+        free(op.rbuf);
+        op.rbuf = grow;
+        op.rlen = cuts[i];
+
+        blob = NULL;
+        blob_len = 0;
+        rc = ngx_http_cache_turbo_redis_parse(&op, &blob, &blob_len);
+        if (rc != NGX_AGAIN) {
+            break;
+        }
+    }
+
+    if (rc == NGX_ERROR) {
+        reason = ngx_http_cache_turbo_redis_error_reason(op.rbuf, op.rlen);
+    }
+    if (rc != want || reason != want_reason) {
+        (void)fprintf(stderr, "%s: got rc=%ld reason=%u, want rc=%ld reason=%u\n",
+                name, (long) rc, reason, (long) want, want_reason);
+        failures++;
+    }
+    if (op.rlen != cuts[ncuts - 1]) {
+        (void)fprintf(stderr, "%s: verdict after %lu of %lu bytes\n", name,
+                (unsigned long) op.rlen, (unsigned long) cuts[ncuts - 1]);
+        failures++;
+    }
+    free(op.rbuf);
+    ngx_fuzz_pool_reset(&pool);
+    return failures;
+}
+
+
+/* CR3-F2: an error line that has filled the whole GET reply cap with no CRLF
+ * is still NGX_AGAIN to the parser. The parser never ends the wait itself:
+ * fill() refuses to grow past reply_max and tags that PROTOCOL, and the read
+ * timeout bounds a peer that stops sending. */
+static int
+check_get_error_line_at_cap(void)
+{
+    ngx_http_cache_turbo_loc_conf_t  clcf = { 1024 };
+    ngx_pool_t                       pool = { 0 };
+    ngx_http_cache_turbo_redis_op_t  op = { 0 };
+    u_char                          *blob = NULL;
+    size_t                           blob_len = 0, cap;
+    ngx_int_t                        rc;
+
+    cap = ngx_http_cache_turbo_redis_get_reply_max(clcf.max_size);
+    op.rbuf = (u_char *) malloc(cap);
+    if (op.rbuf == NULL) {
+        (void)fprintf(stderr, "error line at reply cap: out of memory\n");
+        return 1;
+    }
+    memset(op.rbuf, 'x', cap);
+    op.rbuf[0] = '-';
+    op.rlen = cap;
+    op.pool = &pool;
+    op.rpool = &pool;
+    op.clcf = &clcf;
+
+    rc = ngx_http_cache_turbo_redis_parse(&op, &blob, &blob_len);
+    free(op.rbuf);
+    if (rc != NGX_AGAIN) {
+        (void)fprintf(stderr, "error line at reply cap: got rc=%ld, want AGAIN\n",
+                (long) rc);
+        return 1;
+    }
+    return 0;
+}
+
+
 static ngx_int_t
 parse_scan_dribbled(u_char *buf, size_t total, ngx_pool_t *pool,
     ngx_int_t want, ngx_str_t *cursor, ngx_str_t **keys, ngx_uint_t *nkeys)
@@ -1014,6 +1237,40 @@ check_scan_split_fixture(const char *name, const u_char *wire, size_t wire_len,
 }
 
 
+/* CT-STATS-OUTCOMES: a keys-array allocation failure on a well-formed page is
+ * a local failure, tagged OTHER inside parse_scan so the callers' PROTOCOL
+ * fallback cannot claim it; a malformed page leaves the tag to the callers. */
+static int
+check_scan_reason_fixture(const char *name, const u_char *wire, size_t wire_len,
+    ngx_uint_t exhaust, ngx_int_t want, unsigned want_reason)
+{
+    ngx_pool_t                       pool = { 0 };
+    ngx_http_cache_turbo_redis_op_t  op = { 0 };
+    ngx_str_t                        cursor = { 0, NULL };
+    ngx_str_t                       *keys = NULL;
+    ngx_uint_t                       nkeys = 0;
+    ngx_int_t                        rc;
+    int                              failures = 0;
+
+    if (exhaust) {
+        pool.nallocs = NGX_FUZZ_POOL_MAX_ALLOCS;   /* next ngx_palloc -> NULL */
+    }
+    op.rbuf = (u_char *) wire;
+    op.rlen = wire_len;
+    op.pool = &pool;
+    op.rpool = &pool;
+
+    rc = ngx_http_cache_turbo_redis_parse_scan(&op, &cursor, &keys, &nkeys);
+    if (rc != want || op.reason != want_reason) {
+        (void)fprintf(stderr, "%s: got rc=%ld reason=%u, want rc=%ld reason=%u\n",
+                name, (long) rc, (unsigned) op.reason, (long) want, want_reason);
+        failures++;
+    }
+    ngx_fuzz_pool_reset(&pool);        /* exhausted slots are NULL: free(NULL) */
+    return failures;
+}
+
+
 int
 main(void)
 {
@@ -1040,6 +1297,54 @@ main(void)
     failures += check_get_fixture("trailing partial reply after nil",
         (const u_char *) "$-1\r\n+", sizeof("$-1\r\n+") - 1,
         NGX_ERROR, NULL, 0);
+
+    /* CR3-F2: an error reply is refused only once its line is complete, so
+     * a split one classifies exactly as one read would; a bare LF, a CR
+     * without its LF and bytes after the CRLF are still refused at once. */
+    {
+        static const size_t  dash_then_rest[] = { 1, 8 };
+        static const size_t  before_lf[] = { 7, 8 };
+        static const size_t  dash_only[] = { 1 };
+        static const size_t  no_crlf[] = { 6 };
+        static const size_t  bare_lf[] = { 7 };
+        static const size_t  dash_then_bare_lf[] = { 1, 7 };
+        static const size_t  lf_before_cr[] = { 8 };
+        static const size_t  cr_no_lf[] = { 8 };
+        static const size_t  junk[] = { 12 };
+        static const size_t  whole[] = { 8 };
+
+        failures += check_get_reason_fixture("error line in one read -> other",
+            "-ERR x\r\n", whole, 1, NGX_ERROR,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+        failures += check_get_reason_fixture("'-' then the rest -> other",
+            "-ERR x\r\n", dash_then_rest, 2, NGX_ERROR,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+        failures += check_get_reason_fixture("split between CR and LF -> other",
+            "-ERR x\r\n", before_lf, 2, NGX_ERROR,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+        failures += check_get_reason_fixture("'-' alone waits",
+            "-", dash_only, 1, NGX_AGAIN,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+        failures += check_get_reason_fixture("error line without CRLF waits",
+            "-ERR x", no_crlf, 1, NGX_AGAIN,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+        failures += check_get_reason_fixture("bare LF ends the line -> protocol",
+            "-ERR x\n", bare_lf, 1, NGX_ERROR,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+        failures += check_get_reason_fixture("'-' then a bare LF -> protocol",
+            "-ERR x\n", dash_then_bare_lf, 2, NGX_ERROR,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+        failures += check_get_reason_fixture("bare LF before the CR -> protocol",
+            "-ERR\nx\r\n", lf_before_cr, 1, NGX_ERROR,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+        failures += check_get_reason_fixture("CR without LF -> protocol",
+            "-ERR x\rXY", cr_no_lf, 1, NGX_ERROR,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+        failures += check_get_reason_fixture("bytes after the CRLF -> protocol",
+            "-ERR x\r\nJUNK", junk, 1, NGX_ERROR,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+    }
+    failures += check_get_error_line_at_cap();
 
     /* TODO-REDIS-PAGINATION: these three were check_array_split_fixture cases
      * against parse_array(), which went with the SMEMBERS reader it existed
@@ -1100,6 +1405,93 @@ main(void)
     failures += check_scan_split_fixture("scan malformed tuple",
         (const u_char *) "*1\r\n$1\r\n0\r\n",
         sizeof("*1\r\n$1\r\n0\r\n") - 1, NGX_DECLINED, "", 0, NULL);
+
+    failures += check_scan_reason_fixture("scan keys alloc failure -> other",
+        (const u_char *) "*2\r\n$1\r\n0\r\n*2\r\n$2\r\nk1\r\n$2\r\nk2\r\n",
+        sizeof("*2\r\n$1\r\n0\r\n*2\r\n$2\r\nk1\r\n$2\r\nk2\r\n") - 1, 1,
+        NGX_DECLINED, NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+    failures += check_scan_reason_fixture("scan keys allocated -> no reason",
+        (const u_char *) "*2\r\n$1\r\n0\r\n*2\r\n$2\r\nk1\r\n$2\r\nk2\r\n",
+        sizeof("*2\r\n$1\r\n0\r\n*2\r\n$2\r\nk1\r\n$2\r\nk2\r\n") - 1, 0,
+        NGX_OK, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+    failures += check_scan_reason_fixture("scan empty page, pool exhausted",
+        (const u_char *) "*2\r\n$1\r\n0\r\n*0\r\n",
+        sizeof("*2\r\n$1\r\n0\r\n*0\r\n") - 1, 1,
+        NGX_OK, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+    failures += check_scan_reason_fixture("scan malformed tuple -> caller tags",
+        (const u_char *) "*1\r\n$1\r\n0\r\n", sizeof("*1\r\n$1\r\n0\r\n") - 1, 1,
+        NGX_DECLINED, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+
+    /* CT-STATS-OUTCOMES: preamble and lock error-line classification. */
+    failures += check_reader_fixture("preamble framed -ERR -> auth_tls", 0,
+        "-ERR bad\r\n", 1, NGX_ERROR, 0,
+        NGX_HTTP_CACHE_TURBO_L2_REASON_AUTH_TLS);
+    failures += check_reader_fixture("preamble bare-LF -ERR -> protocol", 0,
+        "-ERR bad\n", 1, NGX_ERROR, 0,
+        NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+    failures += check_reader_fixture("preamble stray CR in -ERR -> protocol",
+        0, "-ERR a\rb\r\n", 1, NGX_ERROR, 0,
+        NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+    failures += check_reader_fixture("preamble +OK, bare-LF -ERR -> protocol",
+        0, "+OK\r\n-ERR x\n", 2, NGX_ERROR, 0,
+        NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+    failures += check_reader_fixture("preamble +OK, framed -ERR -> auth_tls",
+        0, "+OK\r\n-ERR x\r\n", 2, NGX_ERROR, 0,
+        NGX_HTTP_CACHE_TURBO_L2_REASON_AUTH_TLS);
+    failures += check_reader_fixture("preamble -ERR ending on CR waits", 0,
+        "-ERR bad\r", 1, NGX_ERROR, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+    failures += check_reader_fixture("preamble +OK passes", 0,
+        "+OK\r\n", 1, NGX_OK, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+    failures += check_reader_fixture("lock framed -ERR -> other, pooled", 1,
+        "-ERR boom\r\n", 0, NGX_ERROR, 1,
+        NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+    failures += check_reader_fixture("lock bare-LF -ERR -> protocol, unpooled",
+        1, "-ERR a\nb\r\n", 0, NGX_ERROR, 0,
+        NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+    failures += check_reader_fixture("lock foreign reply -> protocol", 1,
+        ":1\r\n", 0, NGX_ERROR, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+    failures += check_reader_fixture("lock +OK -> acquired", 1,
+        "+OK\r\n", 0, NGX_OK, 1, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+    failures += check_reader_fixture("drain +OK -> pooled", 2,
+        "+OK\r\n", 1, NGX_OK, 1, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+    failures += check_reader_fixture("drain framed -ERR -> other, pooled", 2,
+        "-ERR bad\r\n", 1, NGX_ERROR, 1,
+        NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+    failures += check_reader_fixture("drain bare-LF -ERR -> protocol", 2,
+        "-ERR a\nb\r\n", 1, NGX_ERROR, 0,
+        NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+
+    /* CT-REDIS-ERRLINE: an error line whose bad ending is already buffered
+     * is refused at once while the peer keeps the connection open; a line
+     * ending on its CR waits; a complete line stays OTHER and pooled. */
+    {
+        static const char *const bad_end[] = {
+            "-ERR bad\n", "-ERR bad\rX", "-ERR a\rb\r\n"
+        };
+        size_t  i;
+
+        for (i = 0; i < sizeof(bad_end) / sizeof(bad_end[0]); i++) {
+            failures += check_reader_open_fixture(
+                "lock bad-ending -ERR, peer open -> protocol at once", 1,
+                bad_end[i], 0, 1, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+            failures += check_reader_open_fixture(
+                "drain bad-ending -ERR, peer open -> protocol at once", 2,
+                bad_end[i], 1, 1, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+        }
+    }
+    failures += check_reader_open_fixture(
+        "drain +OK then bad-ending -ERR, peer open -> protocol at once", 2,
+        "+OK\r\n-ERR x\n", 2, 1, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+    failures += check_reader_open_fixture("lock -ERR ending on CR waits", 1,
+        "-ERR bad\r", 0, 0, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+    failures += check_reader_open_fixture("drain -ERR ending on CR waits", 2,
+        "-ERR bad\r", 1, 0, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+    failures += check_reader_open_fixture(
+        "lock framed -ERR, peer open -> other, pooled", 1,
+        "-ERR bad\r\n", 0, 1, 1, NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+    failures += check_reader_open_fixture(
+        "drain framed -ERR, peer open -> other, pooled", 2,
+        "-ERR bad\r\n", 1, 1, 1, NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
 
     if (failures == 0) {
         (void)fprintf(stderr, "RESP parser fixtures: split parity checks passed\n");

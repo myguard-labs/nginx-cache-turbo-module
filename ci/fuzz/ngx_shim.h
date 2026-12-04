@@ -101,6 +101,25 @@ typedef ngx_uint_t        ngx_msec_t;
  * thing standing between a nested `*1` chain and stack exhaustion. */
 #define NGX_HTTP_CACHE_TURBO_REDIS_FRAME_MAX_DEPTH  8
 
+/* CT-STATS-VHOST-BACKEND: the L2 failure reason enum and first-wins setter,
+ * mirrored VERBATIM from src/ngx_http_cache_turbo_internal.h (the sliced
+ * readers tag op->reason). Drift-checked by extract_redis_readers.sh. */
+enum {
+    NGX_HTTP_CACHE_TURBO_L2_REASON_NONE = 0,
+    NGX_HTTP_CACHE_TURBO_L2_REASON_CONNECT,
+    NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT,
+    NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+    NGX_HTTP_CACHE_TURBO_L2_REASON_AUTH_TLS,
+    NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF,
+    NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER
+};
+#define ngx_http_cache_turbo_l2_reason(op, why)                               \
+    do {                                                                      \
+        if ((op)->reason == 0) {                                              \
+            (op)->reason = (why) & 7u;                                        \
+        }                                                                     \
+    } while (0)
+
 /*
  * Pool shim. The parsers allocate one ngx_str_t[] per call via ngx_palloc.
  * We back each alloc with malloc and register it so the harness can free the
@@ -178,7 +197,8 @@ typedef struct {
     ngx_uint_t  frame_depth;
 
     /* AUTH/SELECT preamble and lock (SET NX PX) reply readers
-     * (read_preamble / read_lock, sliced by extract_redis_readers.sh). Same
+     * (read_preamble / read_lock / read_drain, sliced by
+     * extract_redis_readers.sh). Same
      * field names and meaning as the shipped struct: the replies accumulate in
      * the fixed recv[] scratch (recv_len bytes), clean marks a framed reply,
      * unconnected arms the first-reply backoff clear, and the preamble path
@@ -187,9 +207,16 @@ typedef struct {
     ngx_buf_t  *command;
     ngx_msec_t  timeout;
     ngx_uint_t  preamble_replies;
+    /* Fire-and-forget reply drain (read_drain): how many replies it frames
+     * before the connection may pool, and whether one was a framed -ERR. */
+    ngx_uint_t  expected_replies;
     unsigned    in_preamble:1;
     unsigned    clean:1;
     unsigned    unconnected:1;
+    unsigned    drain_failed:1;
+    /* CT-STATS-VHOST-BACKEND: failure reason the sliced readers tag (3 bits,
+     * as the shipped op). */
+    unsigned    reason:3;
     u_char      recv[256];
     size_t      recv_len;
 } ngx_http_cache_turbo_redis_op_t;

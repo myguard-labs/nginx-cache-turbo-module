@@ -4819,6 +4819,42 @@ ngx_http_cache_turbo_bginflight_cleanup(void *data)
     (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(c->z)->bg_inflight, -1);
 }
 
+/* CT-STATS-OUTCOMES-STORE-REFRESH: exactly-once terminal for a background
+ * refresh. Armed in sr->pool for every non-admin warm subrequest once its
+ * ctx exists, whatever background_update_max says, so it runs exactly once
+ * when the subrequest's request object is freed -- after completion, after
+ * a warm_one() failure arm that left the posted subrequest live, or on
+ * cancellation/worker stop. Pool cleanups run before the pool's memory is
+ * released, so the wctx (also in sr->pool) is still readable here. Success
+ * means the subrequest stored or freshened its entry (refresh_outcome set in
+ * the filters); anything else -- a 5xx (even one negative caching stored),
+ * transport failure, refused or failed store, a 304 with nothing to freshen,
+ * an unfinished body -- is a failure.
+ * A warm_one() that fails before the subrequest exists arms nothing and is
+ * neither (A6). */
+typedef struct {
+    ngx_http_cache_turbo_zone_t  *z;
+    ngx_http_cache_turbo_ctx_t   *wctx;
+} ngx_http_cache_turbo_refresh_cln_t;
+
+static void
+ngx_http_cache_turbo_refresh_outcome_cleanup(void *data)
+{
+    ngx_http_cache_turbo_refresh_cln_t  *c = data;
+
+    if (!c->wctx->refresh_tracked) {
+        return;
+    }
+
+    if (c->wctx->refresh_outcome == 1) {
+        (void) ngx_atomic_fetch_add(
+                   &ngx_http_cache_turbo_zone_sh(c->z)->refresh_successes, 1);
+    } else {
+        (void) ngx_atomic_fetch_add(
+                   &ngx_http_cache_turbo_zone_sh(c->z)->refresh_failures, 1);
+    }
+}
+
 /*
  * P1-4: push one validator header (If-None-Match from a stored ETag, or
  * If-Modified-Since from a stored Last-Modified) onto a warm/refresh
@@ -4937,6 +4973,7 @@ ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
     ngx_http_cache_turbo_zone_t            *z;
     ngx_pool_cleanup_t                     *cln;
     ngx_http_cache_turbo_bginflight_cln_t  *cc;
+    ngx_http_cache_turbo_refresh_cln_t     *oc;
     ngx_list_part_t                        *part;
     ngx_table_elt_t                        *warm_headers;
     ngx_uint_t                              warm_header_cap;
@@ -5076,6 +5113,23 @@ ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
     }
     wctx->warm = 1;
     ngx_http_set_ctx(sr, wctx, ngx_http_cache_turbo_module);
+
+    /* CT-STATS-OUTCOMES-STORE-REFRESH: arm the always-on refresh outcome
+     * cleanup now that the ctx exists and before the failure arms below, so
+     * a live subrequest is always counted exactly once. Admin warms are
+     * operator work, not traffic health, and are never tracked (A7). An
+     * allocation failure here only loses this one sample. */
+    if (z != NULL && !clcf->admin) {
+        cln = ngx_pool_cleanup_add(sr->pool,
+                  sizeof(ngx_http_cache_turbo_refresh_cln_t));
+        if (cln != NULL) {
+            wctx->refresh_tracked = 1;
+            cln->handler = ngx_http_cache_turbo_refresh_outcome_cleanup;
+            oc = cln->data;
+            oc->z = z;
+            oc->wctx = wctx;
+        }
+    }
 
     /* P5-6: hand the caller the subrequest's ctx so a specialised warm (the
      * HEAD-triggered store) can stamp its own capture flags on it. Published

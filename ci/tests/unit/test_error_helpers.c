@@ -97,6 +97,18 @@ scripted_recv(ngx_connection_t *c, u_char *buf, size_t size)
     return test_recv_result;
 }
 
+/* A peer that sends the fixture once and then keeps the connection open:
+ * every later recv() reports NGX_AGAIN. */
+static ssize_t
+scripted_recv_once(ngx_connection_t *c, u_char *buf, size_t size)
+{
+    ssize_t  n;
+
+    n = scripted_recv(c, buf, size);
+    test_recv_result = NGX_AGAIN;
+    return n;
+}
+
 static ngx_int_t
 members_callback(ngx_http_request_t *r, void *data, ngx_str_t *members,
     ngx_uint_t nmembers, const ngx_http_cache_turbo_redis_walk_t *walk)
@@ -2444,6 +2456,738 @@ test_l2env_get_finish(void)
 }
 
 
+/*
+ * CT-STATS-VHOST-BACKEND: every L2 terminal path lands in EXACTLY ONE counter
+ * of the issuing vhost's backend block, chosen by the reason the driver tagged.
+ * The bodies under test are the real sliced drivers plus the real sliced
+ * l2_account helpers; the shim's op_done stubs call l2_account first, as the
+ * shipped op_done does. Counter layout of the oracle below:
+ *   { connect, timeout, protocol, auth_tls, backoff, other }
+ */
+typedef struct {
+    ngx_uint_t  connect, timeout, protocol, auth_tls, backoff, other;
+} test_l2_want_t;
+
+static ngx_uint_t
+test_l2_total(const ngx_http_cache_turbo_vhost_backend_t *b)
+{
+    return (ngx_uint_t) (b->connect + b->timeout + b->protocol + b->auth_tls
+                         + b->backoff + b->other);
+}
+
+static void
+check_l2_backend(const ngx_http_cache_turbo_vhost_backend_t *b,
+    test_l2_want_t w, const char *where)
+{
+    if (b->connect != w.connect || b->timeout != w.timeout
+        || b->protocol != w.protocol || b->auth_tls != w.auth_tls
+        || b->backoff != w.backoff || b->other != w.other)
+    {
+        (void) fprintf(stderr,
+                       "    %s: got connect=%lu timeout=%lu protocol=%lu "
+                       "auth_tls=%lu backoff=%lu other=%lu\n", where,
+                       (unsigned long) b->connect, (unsigned long) b->timeout,
+                       (unsigned long) b->protocol,
+                       (unsigned long) b->auth_tls,
+                       (unsigned long) b->backoff, (unsigned long) b->other);
+        CHECK(0, where);
+    }
+}
+
+#define L2_NONE      ((test_l2_want_t) {0, 0, 0, 0, 0, 0})
+#define L2_CONNECT   ((test_l2_want_t) {1, 0, 0, 0, 0, 0})
+#define L2_TIMEOUT   ((test_l2_want_t) {0, 1, 0, 0, 0, 0})
+#define L2_PROTOCOL  ((test_l2_want_t) {0, 0, 1, 0, 0, 0})
+#define L2_AUTH_TLS  ((test_l2_want_t) {0, 0, 0, 1, 0, 0})
+#define L2_BACKOFF   ((test_l2_want_t) {0, 0, 0, 0, 1, 0})
+#define L2_OTHER     ((test_l2_want_t) {0, 0, 0, 0, 0, 1})
+
+/* Both slots start zeroed; `mine` is the op's slot, `other` must never move. */
+typedef struct {
+    ngx_http_cache_turbo_vhost_slot_t  mine;
+    ngx_http_cache_turbo_vhost_slot_t  other;
+} test_l2_slots_t;
+
+/* One memcached case: the op's own slot must show `want` on the memcached
+ * backend, nothing on its redis backend, and the sibling slot nothing at all. */
+static void
+check_mc_slots(test_l2_slots_t *sl, test_l2_want_t want, const char *where)
+{
+    check_l2_backend(&sl->mine.memcached, want, where);
+    check_l2_backend(&sl->mine.redis, L2_NONE,
+                     "memcached op must never move the redis backend");
+    CHECK(test_l2_total(&sl->other.memcached) == 0
+              && test_l2_total(&sl->other.redis) == 0,
+          "another vhost's backend counters must never move");
+    CHECK(sl->mine.memcached.auth_tls == 0,
+          "memcached has no AUTH or TLS: auth_tls must stay 0");
+}
+
+static void
+check_redis_slots(test_l2_slots_t *sl, test_l2_want_t want, const char *where)
+{
+    check_l2_backend(&sl->mine.redis, want, where);
+    check_l2_backend(&sl->mine.memcached, L2_NONE,
+                     "Redis op must never move the memcached backend");
+    CHECK(test_l2_total(&sl->other.memcached) == 0
+              && test_l2_total(&sl->other.redis) == 0,
+          "another vhost's backend counters must never move");
+}
+
+static void
+test_l2_backend_memcached(void)
+{
+    static const u_char stored[] = "STORED\r\n";
+    static const u_char trailing[] = "STORED\r\nX";
+    static const u_char bare_lf[] = "STORED\n";
+    static const u_char client_error[] = "CLIENT_ERROR bad data chunk\r\n";
+    static const u_char not_stored[] = "NOT_STORED\r\n";
+    static const u_char unknown_line[] = "!bad\r\n";
+    static const u_char stored_x[] = "STOREDX\r\n";
+    static const u_char deleted[] = "DELETED\r\n";
+    ngx_http_cache_turbo_loc_conf_t clcf;
+    ngx_http_cache_turbo_ctx_t      ctx;
+    ngx_http_cache_turbo_mc_op_t    op;
+    ngx_http_request_t              request;
+    ngx_connection_t                connection;
+    ngx_pool_t                      pool;
+    ngx_event_t                     read, write;
+    test_l2_slots_t                 sl;
+
+    init_request(&request, &connection, &pool, &read, &write);
+
+#define MC_CASE_BEGIN(has_request)                                           \
+    memset(&sl, 0, sizeof(sl));                                              \
+    init_mc_get(&op, &clcf, &ctx, &request);                                 \
+    op.vhost = &sl.mine;                                                     \
+    if (!(has_request)) { op.request = NULL; }                               \
+    connection.data = &op;                                                   \
+    connection.recv = scripted_recv;                                         \
+    read.timedout = 0;                                                       \
+    write.timedout = 0;                                                      \
+    reset_observations()
+
+    /* connect: a terminal failure before any reply byte of a fresh connect. */
+    MC_CASE_BEGIN(1);
+    ngx_http_cache_turbo_mc_op_fail(&op);
+    check_mc_slots(&sl, L2_CONNECT, "memcached unconnected failure -> connect");
+    CHECK(ngx_test_mc_done_calls == 1, "memcached failure must end once");
+
+    /* timeout, including a CONNECT timeout: the timer beats the connect tag. */
+    MC_CASE_BEGIN(1);
+    write.timedout = 1;
+    ngx_http_cache_turbo_mc_write(&write);
+    check_mc_slots(&sl, L2_TIMEOUT,
+        "memcached connect/write timeout (unconnected) -> timeout, not connect");
+
+    MC_CASE_BEGIN(0);
+    read.timedout = 1;
+    ngx_http_cache_turbo_mc_read_drain(&read);
+    check_mc_slots(&sl, L2_TIMEOUT,
+        "memcached read timeout on an unconnected op -> timeout");
+    read.timedout = 0;
+
+    /* protocol: recv[] overflow, bare LF, bytes past the ack line. */
+    MC_CASE_BEGIN(0);
+    op.unconnected = 0;
+    op.recv_len = sizeof(op.recv);
+    ngx_http_cache_turbo_mc_read_drain(&read);
+    check_mc_slots(&sl, L2_PROTOCOL, "memcached recv overflow -> protocol");
+
+    MC_CASE_BEGIN(0);
+    test_recv_data = bare_lf;
+    test_recv_len = sizeof(bare_lf) - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_http_cache_turbo_mc_read_drain(&read);
+    check_mc_slots(&sl, L2_PROTOCOL, "memcached bare LF framing -> protocol");
+
+    MC_CASE_BEGIN(0);
+    test_recv_data = trailing;
+    test_recv_len = sizeof(trailing) - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_http_cache_turbo_mc_read_drain(&read);
+    check_mc_slots(&sl, L2_PROTOCOL,
+                   "memcached bytes past the ack line -> protocol");
+
+    /* other: CLIENT_ERROR to a SET is a framed error reply. */
+    MC_CASE_BEGIN(0);
+    test_recv_data = client_error;
+    test_recv_len = sizeof(client_error) - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_http_cache_turbo_mc_read_drain(&read);
+    check_mc_slots(&sl, L2_OTHER, "memcached CLIENT_ERROR on SET -> other");
+    CHECK(op.clean == 0 && ngx_test_mc_done_calls == 1,
+          "memcached CLIENT_ERROR must end once, unpooled");
+
+    /* other: a framed failure status is an error reply, as on a GET. */
+    MC_CASE_BEGIN(0);
+    test_recv_data = not_stored;
+    test_recv_len = sizeof(not_stored) - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_http_cache_turbo_mc_read_drain(&read);
+    check_mc_slots(&sl, L2_OTHER, "memcached NOT_STORED on SET -> other");
+    CHECK(op.clean == 0, "memcached NOT_STORED must stay unpooled");
+
+    /* protocol: an unknown CRLF line is not a reply the driver knows, the
+     * same rule as a GET. */
+    MC_CASE_BEGIN(0);
+    test_recv_data = unknown_line;
+    test_recv_len = sizeof(unknown_line) - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_http_cache_turbo_mc_read_drain(&read);
+    check_mc_slots(&sl, L2_PROTOCOL, "memcached unknown SET reply line -> protocol");
+    CHECK(op.clean == 0 && ngx_test_mc_done_calls == 1,
+          "memcached unknown reply must end once, unpooled");
+
+    /* protocol: an ack word with a suffix is not the ack line. */
+    MC_CASE_BEGIN(0);
+    test_recv_data = stored_x;
+    test_recv_len = sizeof(stored_x) - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_http_cache_turbo_mc_read_drain(&read);
+    check_mc_slots(&sl, L2_PROTOCOL, "memcached STOREDX ack prefix -> protocol");
+    CHECK(op.clean == 0 && ngx_test_mc_done_calls == 1,
+          "memcached STOREDX must end once, unpooled");
+
+    /* other: a failure on a connection that already proved itself. */
+    MC_CASE_BEGIN(1);
+    op.unconnected = 0;
+    ngx_http_cache_turbo_mc_op_fail(&op);
+    check_mc_slots(&sl, L2_OTHER, "memcached connected failure -> other");
+
+    MC_CASE_BEGIN(0);
+    op.unconnected = 0;
+    test_recv_result = 0;
+    ngx_http_cache_turbo_mc_read_drain(&read);
+    check_mc_slots(&sl, L2_OTHER,
+                   "memcached peer close after the first byte -> other");
+
+    MC_CASE_BEGIN(0);
+    test_recv_result = 0;
+    ngx_http_cache_turbo_mc_read_drain(&read);
+    check_mc_slots(&sl, L2_CONNECT,
+                   "memcached peer close before any byte -> connect");
+
+    /* a good ack counts nothing anywhere. */
+    MC_CASE_BEGIN(0);
+    test_recv_data = stored;
+    test_recv_len = sizeof(stored) - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_http_cache_turbo_mc_read_drain(&read);
+    check_mc_slots(&sl, L2_NONE, "memcached STORED must count nothing");
+    CHECK(op.clean == 1 && ngx_test_mc_done_calls == 1,
+          "memcached STORED must stay poolable");
+
+    MC_CASE_BEGIN(0);
+    test_recv_data = deleted;
+    test_recv_len = sizeof(deleted) - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_http_cache_turbo_mc_read_drain(&read);
+    check_mc_slots(&sl, L2_NONE, "memcached DELETED must count nothing");
+    CHECK(op.clean == 1 && ngx_test_mc_done_calls == 1,
+          "memcached DELETED must stay poolable");
+
+    /* a successful GET completion counts nothing. */
+    MC_CASE_BEGIN(1);
+    {
+        static u_char  blob[] = "x";
+
+        op.unconnected = 0;
+        memset(op.key_hash, 0, sizeof(op.key_hash));
+        ngx_http_cache_turbo_mc_get_finish(&op, NGX_DECLINED, blob, 0);
+    }
+    check_mc_slots(&sl, L2_NONE, "memcached GET miss must count nothing");
+
+    /* backoff: mc_connect tags BACKOFF and accounts before its NGX_ERROR
+     * return; the issuer then destroys the pool without reaching op_done. */
+    MC_CASE_BEGIN(0);
+    ngx_http_cache_turbo_l2_reason(&op, NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF);
+    ngx_http_cache_turbo_mc_l2_account(&op);
+    check_mc_slots(&sl, L2_BACKOFF, "memcached backoff skip -> backoff");
+    /* ... and even if op_done DID run afterwards, nothing counts twice. */
+    ngx_http_cache_turbo_mc_op_done(&op);
+    check_mc_slots(&sl, L2_BACKOFF,
+                   "memcached launch-failure then op_done must count once");
+    ngx_http_cache_turbo_mc_l2_account(&op);
+    check_mc_slots(&sl, L2_BACKOFF,
+                   "memcached accounted guard must make a third call a no-op");
+
+    /* exactly one count per op even when a failure is reported twice. */
+    MC_CASE_BEGIN(0);
+    op.unconnected = 0;
+    ngx_http_cache_turbo_l2_reason(&op, NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+    ngx_http_cache_turbo_mc_op_done(&op);
+    ngx_http_cache_turbo_mc_op_done(&op);
+    check_mc_slots(&sl, L2_OTHER,
+                   "memcached op_done twice must count the op once");
+
+    /* first-wins: the earliest tag stands over a later generic fallback. */
+    MC_CASE_BEGIN(1);
+    ngx_http_cache_turbo_l2_reason(&op, NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+    ngx_http_cache_turbo_mc_op_fail(&op);
+    check_mc_slots(&sl, L2_PROTOCOL,
+                   "memcached first reason must win over the op_fail fallback");
+
+    /* no count without a vhost slot. */
+    MC_CASE_BEGIN(1);
+    op.vhost = NULL;
+    ngx_http_cache_turbo_mc_op_fail(&op);
+    check_mc_slots(&sl, L2_NONE, "memcached op without a vhost slot counts nothing");
+    CHECK(ngx_test_mc_done_calls == 1 && op.accounted == 1,
+          "memcached op without a slot must still end once and latch");
+#undef MC_CASE_BEGIN
+    reset_observations();
+}
+
+static void
+test_l2_backend_redis(void)
+{
+    static const u_char ok_reply[] = "+OK\r\n";
+    static const u_char err_reply[] = "-ERR wrong number of arguments\r\n";
+    static const u_char err_bare_lf[] = "-ERR a\nb\r\n";
+    ngx_http_cache_turbo_loc_conf_t clcf;
+    ngx_http_cache_turbo_ctx_t      ctx;
+    ngx_http_cache_turbo_redis_op_t op;
+    ngx_http_request_t              request;
+    ngx_connection_t                connection;
+    ngx_pool_t                      pool;
+    ngx_event_t                     read, write;
+    test_l2_slots_t                 sl;
+
+    init_request(&request, &connection, &pool, &read, &write);
+
+#define REDIS_CASE_BEGIN(has_request)                                        \
+    memset(&sl, 0, sizeof(sl));                                              \
+    init_redis(&op, &clcf, &ctx, &request, &pool);                           \
+    op.vhost = &sl.mine;                                                     \
+    if (!(has_request)) { op.request = NULL; }                               \
+    connection.data = &op;                                                   \
+    connection.recv = scripted_recv;                                         \
+    read.timedout = 0;                                                       \
+    write.timedout = 0;                                                      \
+    reset_observations()
+
+    /* connect, on a GET (parked request), a lock and a fire-and-forget op. */
+    REDIS_CASE_BEGIN(1);
+    ngx_http_cache_turbo_redis_op_fail(&op);
+    check_redis_slots(&sl, L2_CONNECT, "Redis unconnected GET failure -> connect");
+    CHECK(ngx_test_redis_done_calls == 1, "Redis GET failure must end once");
+    CHECK(ctx.l2_result == NGX_ERROR, "Redis GET failure must publish an error");
+
+    REDIS_CASE_BEGIN(1);
+    op.is_lock = 1;
+    ngx_http_cache_turbo_redis_op_fail(&op);
+    check_redis_slots(&sl, L2_CONNECT, "Redis unconnected lock failure -> connect");
+
+    REDIS_CASE_BEGIN(0);
+    test_recv_result = 0;
+    ngx_http_cache_turbo_redis_read_drain(&read);
+    check_redis_slots(&sl, L2_CONNECT,
+                      "Redis drain close before any byte -> connect");
+
+    /* timeout, including the connect timeout. */
+    REDIS_CASE_BEGIN(0);
+    read.timedout = 1;
+    ngx_http_cache_turbo_redis_read_drain(&read);
+    check_redis_slots(&sl, L2_TIMEOUT,
+                      "Redis drain read timeout (unconnected) -> timeout");
+    read.timedout = 0;
+
+    /* protocol: frame refusal and recv[] overflow. */
+    REDIS_CASE_BEGIN(0);
+    test_recv_data = ok_reply;
+    test_recv_len = sizeof(ok_reply) - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_test_redis_frame_result = NGX_DECLINED;
+    ngx_http_cache_turbo_redis_read_drain(&read);
+    check_redis_slots(&sl, L2_PROTOCOL, "Redis frame refusal -> protocol");
+
+    REDIS_CASE_BEGIN(0);
+    op.unconnected = 0;
+    op.recv_len = sizeof(op.recv);
+    ngx_http_cache_turbo_redis_read_drain(&read);
+    check_redis_slots(&sl, L2_PROTOCOL, "Redis recv overflow -> protocol");
+
+    /* other: a framed -ERR reply is a command error, not a protocol one. */
+    REDIS_CASE_BEGIN(0);
+    test_recv_data = err_reply;
+    test_recv_len = sizeof(err_reply) - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_http_cache_turbo_redis_read_drain(&read);
+    check_redis_slots(&sl, L2_OTHER, "Redis framed -ERR -> other");
+    CHECK(op.drain_failed == 1, "Redis framed -ERR must mark the drain failed");
+    CHECK(op.clean == 1, "Redis framed -ERR must stay poolable");
+
+    /* protocol: frame() finds the CRLF past a bare LF, but the error line
+     * is malformed, so it is neither OTHER nor poolable. */
+    REDIS_CASE_BEGIN(0);
+    test_recv_data = err_bare_lf;
+    test_recv_len = sizeof(err_bare_lf) - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_http_cache_turbo_redis_read_drain(&read);
+    check_redis_slots(&sl, L2_PROTOCOL,
+                      "Redis drain error line with a bare LF -> protocol");
+    CHECK(op.clean == 0 && ngx_test_redis_done_calls == 1,
+          "Redis drain bare-LF error line must end once, unpooled");
+
+    /* protocol at once: frame() still waits (NGX_AGAIN, as the real framer
+     * answers for these bytes), but the error line already ended badly, so
+     * the drain refuses it instead of waiting out the read timeout. */
+    {
+        static const char *const bad_end[] = {
+            "-ERR bad\n", "-ERR bad\rX", "-ERR a\rb\r\n"
+        };
+        ngx_uint_t  i;
+
+        for (i = 0; i < sizeof(bad_end) / sizeof(bad_end[0]); i++) {
+            REDIS_CASE_BEGIN(0);
+            connection.recv = scripted_recv_once;
+            test_recv_data = (const u_char *) bad_end[i];
+            test_recv_len = strlen(bad_end[i]);
+            test_recv_result = (ssize_t) test_recv_len;
+            ngx_test_redis_frame_result = NGX_AGAIN;
+            ngx_http_cache_turbo_redis_read_drain(&read);
+            check_redis_slots(&sl, L2_PROTOCOL,
+                "Redis drain error line with a bad ending -> protocol now");
+            CHECK(op.clean == 0 && ngx_test_redis_done_calls == 1,
+                  "Redis drain bad-ending error line must end once, unpooled");
+        }
+    }
+
+    /* pending: a line that ends on its CR waits for the LF, then counts as
+     * one framed -ERR (other, poolable). */
+    REDIS_CASE_BEGIN(0);
+    connection.recv = scripted_recv_once;
+    test_recv_data = (const u_char *) "-ERR bad\r";
+    test_recv_len = sizeof("-ERR bad\r") - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_test_redis_frame_result = NGX_AGAIN;
+    ngx_http_cache_turbo_redis_read_drain(&read);
+    CHECK(ngx_test_redis_done_calls == 0 && op.reason == 0,
+          "Redis drain -ERR ending on its CR must wait for more bytes");
+    test_recv_data = (const u_char *) "\n";
+    test_recv_len = 1;
+    test_recv_result = 1;
+    ngx_test_redis_frame_result = NGX_OK;
+    ngx_http_cache_turbo_redis_read_drain(&read);
+    check_redis_slots(&sl, L2_OTHER,
+                      "Redis drain -ERR completed by its LF -> other");
+    CHECK(op.clean == 1 && ngx_test_redis_done_calls == 1,
+          "Redis drain split -ERR must end once, poolable");
+
+    REDIS_CASE_BEGIN(1);
+    op.unconnected = 0;
+    ngx_http_cache_turbo_redis_op_fail(&op);
+    check_redis_slots(&sl, L2_OTHER, "Redis connected GET failure -> other");
+
+    REDIS_CASE_BEGIN(0);
+    op.unconnected = 0;
+    test_recv_result = 0;
+    ngx_http_cache_turbo_redis_read_drain(&read);
+    check_redis_slots(&sl, L2_OTHER,
+                      "Redis peer close after the first byte -> other");
+
+    /* a good +OK counts nothing. */
+    REDIS_CASE_BEGIN(0);
+    test_recv_data = ok_reply;
+    test_recv_len = sizeof(ok_reply) - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_http_cache_turbo_redis_read_drain(&read);
+    check_redis_slots(&sl, L2_NONE, "Redis +OK must count nothing");
+    CHECK(op.clean == 1, "Redis +OK must stay poolable");
+
+    /* auth_tls: read_preamble / tls_handshake_done tag it (they are fuzz- and
+     * integration-covered, not sliced here); the terminal fallbacks must not
+     * overwrite it. */
+    REDIS_CASE_BEGIN(1);
+    ngx_http_cache_turbo_l2_reason(&op, NGX_HTTP_CACHE_TURBO_L2_REASON_AUTH_TLS);
+    ngx_http_cache_turbo_redis_op_fail(&op);
+    check_redis_slots(&sl, L2_AUTH_TLS,
+                      "Redis AUTH/TLS tag must win over connect and other");
+
+    /* backoff: redis_launch tags BACKOFF and accounts before NGX_ERROR. */
+    REDIS_CASE_BEGIN(0);
+    ngx_http_cache_turbo_l2_reason(&op, NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF);
+    ngx_http_cache_turbo_redis_l2_account(&op);
+    check_redis_slots(&sl, L2_BACKOFF, "Redis backoff skip -> backoff");
+    ngx_http_cache_turbo_redis_op_done(&op);
+    check_redis_slots(&sl, L2_BACKOFF,
+                      "Redis launch-failure then op_done must count once");
+    ngx_http_cache_turbo_redis_l2_account(&op);
+    check_redis_slots(&sl, L2_BACKOFF,
+                      "Redis accounted guard must make a third call a no-op");
+
+    REDIS_CASE_BEGIN(0);
+    op.unconnected = 0;
+    ngx_http_cache_turbo_l2_reason(&op, NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+    ngx_http_cache_turbo_redis_op_done(&op);
+    ngx_http_cache_turbo_redis_op_done(&op);
+    check_redis_slots(&sl, L2_OTHER,
+                      "Redis op_done twice must count the op once");
+
+    /* first-wins: a timer expiry stays a timeout. */
+    REDIS_CASE_BEGIN(1);
+    ngx_http_cache_turbo_l2_reason(&op, NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT);
+    ngx_http_cache_turbo_redis_op_fail(&op);
+    check_redis_slots(&sl, L2_TIMEOUT,
+                      "Redis first reason must win over the op_fail fallback");
+
+    /* no count without a vhost slot. */
+    REDIS_CASE_BEGIN(1);
+    op.vhost = NULL;
+    ngx_http_cache_turbo_redis_op_fail(&op);
+    check_redis_slots(&sl, L2_NONE, "Redis op without a vhost slot counts nothing");
+    CHECK(ngx_test_redis_done_calls == 1 && op.accounted == 1,
+          "Redis op without a slot must still end once and latch");
+#undef REDIS_CASE_BEGIN
+    reset_observations();
+}
+
+
+/* CT-STATS-OUTCOMES: a refused memcached reply (GET or SET/DELETE) is OTHER
+ * only when it is exactly one framed ERROR / CLIENT_ERROR / SERVER_ERROR line
+ * or failure status (NOT_STORED, EXISTS, NOT_FOUND); every other refusal
+ * (malformed or unknown line, bytes past the line) stays PROTOCOL. */
+static void
+test_mc_error_reason(void)
+{
+    static const struct {
+        const char  *reply;
+        ngx_uint_t   want;
+        const char  *msg;
+    } cases[] = {
+        { "SERVER_ERROR out of memory\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER,
+          "memcached GET SERVER_ERROR line -> other" },
+        { "CLIENT_ERROR bad command line format\r\n",
+          NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER,
+          "memcached GET CLIENT_ERROR line -> other" },
+        { "ERROR\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER,
+          "memcached GET bare ERROR line -> other" },
+        { "SERVER_ERROR\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER,
+          "memcached GET SERVER_ERROR without text -> other" },
+        { "!bad\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached GET unknown line -> protocol" },
+        { "ERRORS\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached GET ERROR prefix word -> protocol" },
+        { "SERVER_ERRORX\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached GET SERVER_ERROR prefix word -> protocol" },
+        { "VALUE k 0 1\r\nxx\r\nEND\r\n",
+          NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached GET malformed VALUE frame -> protocol" },
+        { "SERVER_ERROR busy\r\nEND\r\n",
+          NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached GET error line with trailing bytes -> protocol" },
+        { "SERVER_ERROR busy\rX", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached GET CR without LF -> protocol" },
+        { "SERVER_ERROR a\nb\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached bare LF inside an error line -> protocol" },
+        { "SERVER_ERROR x\n\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached bare LF just before the CR -> protocol" },
+        { "NOT_STORED\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER,
+          "memcached NOT_STORED status -> other" },
+        { "EXISTS\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER,
+          "memcached EXISTS status -> other" },
+        { "NOT_FOUND\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER,
+          "memcached NOT_FOUND status -> other" },
+        { "NOT_STOREDX\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached NOT_STORED prefix word -> protocol" },
+        { "EXISTS now\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached EXISTS with text -> protocol" },
+        { "STORED\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached success status where refused -> protocol" },
+        { "NOT_STORED\r\nX", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached status with trailing bytes -> protocol" },
+        { "", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached empty reply -> protocol" },
+        { "ERROR\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached GET error line ended by a bare LF -> protocol" },
+        { "END\r\nX", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached GET miss with trailing bytes -> protocol" },
+    };
+    ngx_uint_t  i;
+    u_char      buf[64];
+    size_t      len;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        len = strlen(cases[i].reply);
+        memcpy(buf, cases[i].reply, len);
+        CHECK(ngx_http_cache_turbo_mc_error_reason(buf, len)
+              == cases[i].want, cases[i].msg);
+    }
+}
+
+
+/* CT-STATS-OUTCOMES: a refused Redis reply is OTHER only when it is exactly
+ * one complete RESP error line; an error line with bytes behind it, a partial
+ * error line or any other refused reply stays PROTOCOL. */
+static void
+test_redis_error_reason(void)
+{
+    static const struct {
+        const char  *reply;
+        ngx_uint_t   want;
+        const char  *msg;
+    } cases[] = {
+        { "-ERR boom\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER,
+          "Redis single error line -> other" },
+        { "-\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER,
+          "Redis empty error line -> other" },
+        { "-ERR boom\r\nJUNK", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "Redis error line with trailing bytes -> protocol" },
+        { "-ERR boom\r\n-ERR again\r\n",
+          NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "Redis two error lines -> protocol" },
+        { "-ERR boom", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "Redis partial error line -> protocol" },
+        { "-ERR boom\r", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "Redis error line cut at CR -> protocol" },
+        { "-ERR a\rb\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "Redis CR without LF inside an error line -> protocol" },
+        { "-ERR a\nb\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "Redis bare LF inside an error line -> protocol" },
+        { "-\n\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "Redis bare LF just before the CR -> protocol" },
+        { "!bad\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "Redis unknown type byte -> protocol" },
+        { "*0\r\nJUNK", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "Redis array with trailing bytes -> protocol" },
+        { "", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "Redis empty reply -> protocol" },
+    };
+    ngx_uint_t  i;
+    u_char      buf[64];
+    size_t      len;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        len = strlen(cases[i].reply);
+        memcpy(buf, cases[i].reply, len);
+        CHECK(ngx_http_cache_turbo_redis_error_reason(buf, len)
+              == cases[i].want, cases[i].msg);
+    }
+}
+
+
+/* CT-STATS-OUTCOMES: read_sscan's framing refusal tags OTHER for a cleanly
+ * framed single error reply and PROTOCOL when bytes follow it. */
+static void
+test_redis_sscan_error_reason(void)
+{
+    static u_char err_only[] = "-ERR boom\r\n";
+    static u_char err_junk[] = "-ERR boom\r\nJUNK";
+    static u_char err_bare_lf[] = "-ERR a\nb\r\n";
+    static const struct {
+        u_char      *reply;
+        size_t       len;
+        ngx_uint_t   want;
+        const char  *msg;
+    } cases[] = {
+        { err_only, sizeof(err_only) - 1, NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER,
+          "SSCAN single error reply -> other" },
+        { err_junk, sizeof(err_junk) - 1,
+          NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "SSCAN error reply with trailing bytes -> protocol" },
+        { err_bare_lf, sizeof(err_bare_lf) - 1,
+          NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "SSCAN error line with a bare LF inside -> protocol" },
+    };
+    ngx_http_cache_turbo_loc_conf_t clcf;
+    ngx_http_cache_turbo_ctx_t      ctx;
+    ngx_http_cache_turbo_redis_op_t op;
+    ngx_http_request_t              request;
+    ngx_connection_t                connection;
+    ngx_pool_t                      pool;
+    ngx_event_t                     read, write;
+    ngx_uint_t                      i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        init_request(&request, &connection, &pool, &read, &write);
+        init_redis(&op, &clcf, &ctx, &request, &pool);
+        op.members_cb = members_callback;
+        op.members_data = (void *) (uintptr_t) 0x51;
+        op.rbuf = cases[i].reply;
+        op.rlen = cases[i].len;
+        connection.data = &op;
+        reset_observations();
+        ngx_test_redis_fill_result = NGX_OK;
+        ngx_test_redis_frame_scan_result = NGX_DECLINED;
+        ngx_test_redis_frame_scan_next = 0;
+
+        ngx_http_cache_turbo_redis_read_sscan(&read);
+
+        CHECK(op.reason == cases[i].want, cases[i].msg);
+        CHECK(ngx_test_redis_parse_array_calls == 0
+                  && ngx_test_members_calls == 1,
+              "SSCAN refused reply must complete as a failed enumeration");
+    }
+    reset_observations();
+}
+
+
+/* CT-STATS-OUTCOMES: a suspended SSCAN walk whose read timer fires tags
+ * TIMEOUT and waits for its UNLINK. If the request then ends, walk_detach
+ * defers the teardown to sscan_resume, whose op_done must count nothing: a
+ * detached op is not the vhost's failure. The attached twin (same timer, no
+ * detach) still counts the timeout through walk_finish. */
+static void
+test_redis_detached_walk_counts_nothing(void)
+{
+    static u_char                    reply[] = "*2\r\n";
+    ngx_http_cache_turbo_loc_conf_t  clcf;
+    ngx_http_cache_turbo_ctx_t       ctx;
+    ngx_http_cache_turbo_redis_op_t  op;
+    ngx_http_request_t               request;
+    ngx_connection_t                 connection;
+    ngx_pool_t                       pool;
+    ngx_event_t                      read, write;
+    test_l2_slots_t                  sl;
+    unsigned                         detach;
+
+    for (detach = 0; detach < 2; detach++) {
+        init_request(&request, &connection, &pool, &read, &write);
+        init_redis(&op, &clcf, &ctx, &request, &pool);
+        memset(&sl, 0, sizeof(sl));
+        op.vhost = &sl.mine;
+        op.unconnected = 0;
+        op.members_cb = members_callback;
+        op.members_data = (void *) (uintptr_t) 0x51;
+        op.rbuf = reply;
+        op.rlen = sizeof(reply) - 1;
+        op.peer.connection = &connection;
+        connection.data = &op;
+        reset_observations();
+
+        op.suspended = 1;
+        read.timedout = 1;
+        ngx_http_cache_turbo_redis_read_sscan(&read);
+        CHECK(op.reason == NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT
+                  && op.resume_doomed == 1 && ngx_test_redis_done_calls == 0,
+              "suspended SSCAN timer must tag TIMEOUT and wait for resume");
+
+        if (detach) {
+            ngx_http_cache_turbo_redis_walk_detach(&op);
+            CHECK(op.detached == 1 && ngx_test_redis_done_calls == 0,
+                  "detaching a suspended walk must defer its teardown");
+        }
+
+        ngx_http_cache_turbo_redis_sscan_resume(&op, NGX_OK);
+        CHECK(ngx_test_redis_done_calls == 1 && op.accounted == 1,
+              "the resumed walk must end once and latch its accounting");
+
+        if (detach) {
+            check_redis_slots(&sl, L2_NONE,
+                              "detached SSCAN walk with a TIMEOUT tag must "
+                              "count nothing");
+            CHECK(ngx_test_members_calls == 0,
+                  "a detached walk must never call its page callback");
+        } else {
+            check_redis_slots(&sl, L2_TIMEOUT,
+                              "attached SSCAN walk timeout must count once");
+        }
+    }
+    reset_observations();
+}
+
+
 int
 main(void)
 {
@@ -2464,6 +3208,12 @@ main(void)
     test_redis_terminated_await_runs_deferred_teardown();
     test_l2env_strip_direct();
     test_l2env_get_finish();
+    test_l2_backend_memcached();
+    test_mc_error_reason();
+    test_redis_error_reason();
+    test_redis_sscan_error_reason();
+    test_l2_backend_redis();
+    test_redis_detached_walk_counts_nothing();
 
     (void) fprintf(stderr, "terminal error compositions: %d failures\n",
                    failures);
