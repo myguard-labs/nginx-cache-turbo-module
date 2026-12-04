@@ -2758,9 +2758,10 @@ typedef struct {
      * backoff window skipped the attempt). l2_backoff_counted latches the
      * zone l2_backoff_skips bump in access_l2_backoff() so a marker GET and
      * the object GET skipped in one request, or a cold-wait re-poll skipped
-     * again, count once per request. A skip never sets l2_done, so it can
-     * never reach the l2_lookup_errors count in access_l2_miss_account()
-     * (disjoint, A8). */
+     * again, count once per request. A skip never sets l2_done, so the
+     * skipped attempt itself never reaches the l2_lookup_errors count in
+     * access_l2_miss_account() (disjoint per attempt, A8); a request whose
+     * GET was skipped and later re-polled for real can move both counters. */
     unsigned                 l2_backoff_skipped:1;
     unsigned                 l2_backoff_counted:1;
     unsigned                 l2_neg_force:1;   /* L13: consult L2 for real on

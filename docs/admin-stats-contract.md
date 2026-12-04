@@ -142,11 +142,16 @@ Store and refresh outcome counters:
 L2 outcome counters (zone level, object GET and SET only):
 
 - `l2_lookup_errors` counts L2 object GETs that failed (connect, timeout,
-  protocol or other error) and fell through to origin, once per request. A
-  GET skipped by the connect backoff window is not a lookup error.
+  protocol or other error) and fell through to origin, once per request. The
+  outcome is decided by the request's first completed L2 object GET, under
+  the same once-per-request latch as `l2_misses`; a later cold-wait re-poll
+  does not change it. A GET skipped by the connect backoff window is not a
+  lookup error.
 - `l2_backoff_skips` counts L2 object GET or SET attempts skipped while the
   connect backoff window was open: a GET once per request, a SET once per op.
-  It is disjoint from `l2_lookup_errors`.
+  It is disjoint from `l2_lookup_errors` per attempt: a skipped GET never
+  counts as a lookup error, but a request whose GET was skipped and later
+  re-polled for real can move both counters.
 - `l2_store_errors` counts L2 SET ops that failed after the write-through was
   issued, once per op, whatever the failure reason other than backoff. The
   Vary marker write-through SET counts as an L2 object SET.

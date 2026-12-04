@@ -2920,7 +2920,10 @@ ngx_http_cache_turbo_access_l2_miss_account(ngx_http_request_t *r,
          * failure of the GET as the driver's get_finish reported it (its first-wins
          * op->reason already counted the vhost slot) or the synthetic
          * vary_marker_l2_down result of this request's own failed marker
-         * GET; a backoff skip never gets here (l2_done stays 0). */
+         * GET; a backoff skip never gets here (l2_done stays 0). The
+         * outcome is decided by the request's first completed L2 GET: a
+         * later cold-wait re-poll finds l2_miss_counted set and changes
+         * nothing. */
         if (ctx->l2_result == NGX_ERROR) {
             (void) ngx_atomic_fetch_add(
                        &ngx_http_cache_turbo_zone_sh(z)->l2_lookup_errors, 1);

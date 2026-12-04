@@ -1370,6 +1370,14 @@ class DirtyRedis:
     def stop(self) -> None:
         self._running = False
         if self._sock is not None:
+            # shutdown() BEFORE close(): the accept thread is parked in
+            # accept(), and on Linux close() alone does not wake it, so the
+            # listener stays LISTEN and a later bind() on this port (a
+            # subclass or the next test reusing the offset) gets EADDRINUSE.
+            try:
+                self._sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             try:
                 self._sock.close()
             except OSError:
