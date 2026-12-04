@@ -1336,6 +1336,18 @@ ngx_http_cache_turbo_redis_tls_handshake_done(ngx_connection_t *c)
 {
     ngx_http_cache_turbo_redis_op_t  *op = c->data;
 
+    /* nginx's handshake handler calls this directly when the op timer expires
+     * mid-handshake, so an expired deadline must be classified before the
+     * !handshaked check would call it a TLS refusal. */
+    if (c->read->timedout || c->write->timedout) {
+        ngx_log_error(NGX_LOG_INFO, c->log, NGX_ETIMEDOUT,
+                      "cache_turbo: redis TLS handshake timed out");
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT);
+        ngx_http_cache_turbo_redis_op_fail(op);
+        return;
+    }
+
     if (!c->ssl->handshaked) {
         ngx_http_cache_turbo_l2_reason(op,
             NGX_HTTP_CACHE_TURBO_L2_REASON_AUTH_TLS);
@@ -3855,7 +3867,8 @@ ngx_http_cache_turbo_redis_parse_bulk(u_char **p, u_char *end,
  * 2-element array: [ next-cursor (bulk string), [ matched keys (bulk strings) ] ]
  * On NGX_OK *cursor + the keys array (allocated from op->pool, pointing into
  * rbuf) are filled. Returns NGX_AGAIN (need more bytes) or NGX_DECLINED
- * (malformed / not the expected shape).
+ * (malformed / not the expected shape, or a keys-array allocation failure,
+ * which alone tags op->reason OTHER).
  */
 
 
@@ -3962,6 +3975,10 @@ ngx_http_cache_turbo_redis_parse_scan(ngx_http_cache_turbo_redis_op_t *op,
          * overflow. */
         list = ngx_palloc(op->rpool, (size_t) count * sizeof(ngx_str_t));
         if (list == NULL) {
+            /* A local allocation failure, not a bad frame: tag it before the
+             * callers' PROTOCOL fallback (first wins). */
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
             return NGX_DECLINED;
         }
     }

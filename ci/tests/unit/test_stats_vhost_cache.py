@@ -239,6 +239,14 @@ def production():
         assert text.count("*out_rc = NGX_DECLINED;") == expected_count, name
     _, text = function(source, "access_breaker_gate")
     assert text.count("*out_rc = NGX_DECLINED;") == 1, "breaker probe exit"
+    # The cold only-if-cached 504 (both caches exhausted) counts in neither the
+    # zone nor the vhost hit/miss totals, as docs/admin-stats-contract.md says.
+    _, text = function(source, "access_only_if_cached")
+    gateway = text.index("*out_rc = NGX_HTTP_GATEWAY_TIME_OUT;")
+    exit_504 = text[text.rindex("return NGX_DONE;", 0, gateway) : gateway]
+    assert "fetch_add" not in exit_504 and "account" not in exit_504, (
+        "cold only-if-cached 504 must count nothing"
+    )
     expected_vhost = sorted(
         ("ngx_http_cache_turbo_" + owner, kind) for owner, kind in STALE_SITES + EXIT_SITES
     )

@@ -190,6 +190,14 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         if (rc != NGX_OK && rc != NGX_AGAIN && rc != NGX_DECLINED) {
             __builtin_trap();
         }
+        /* The parser tags only a local allocation failure, and only with a
+         * DECLINED verdict; framing verdicts leave the tag to its callers. */
+        if (op.reason != NGX_HTTP_CACHE_TURBO_L2_REASON_NONE
+            && (rc != NGX_DECLINED
+                || op.reason != NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER))
+        {
+            __builtin_trap();
+        }
         if (rc == NGX_OK) {
             check_in_bounds(cursor.data, cursor.len, buf, size);
             check_scan_cursor(&cursor);
@@ -1014,6 +1022,40 @@ check_scan_split_fixture(const char *name, const u_char *wire, size_t wire_len,
 }
 
 
+/* CT-STATS-OUTCOMES: a keys-array allocation failure on a well-formed page is
+ * a local failure, tagged OTHER inside parse_scan so the callers' PROTOCOL
+ * fallback cannot claim it; a malformed page leaves the tag to the callers. */
+static int
+check_scan_reason_fixture(const char *name, const u_char *wire, size_t wire_len,
+    ngx_uint_t exhaust, ngx_int_t want, unsigned want_reason)
+{
+    ngx_pool_t                       pool = { 0 };
+    ngx_http_cache_turbo_redis_op_t  op = { 0 };
+    ngx_str_t                        cursor = { 0, NULL };
+    ngx_str_t                       *keys = NULL;
+    ngx_uint_t                       nkeys = 0;
+    ngx_int_t                        rc;
+    int                              failures = 0;
+
+    if (exhaust) {
+        pool.nallocs = NGX_FUZZ_POOL_MAX_ALLOCS;   /* next ngx_palloc -> NULL */
+    }
+    op.rbuf = (u_char *) wire;
+    op.rlen = wire_len;
+    op.pool = &pool;
+    op.rpool = &pool;
+
+    rc = ngx_http_cache_turbo_redis_parse_scan(&op, &cursor, &keys, &nkeys);
+    if (rc != want || op.reason != want_reason) {
+        (void)fprintf(stderr, "%s: got rc=%ld reason=%u, want rc=%ld reason=%u\n",
+                name, (long) rc, (unsigned) op.reason, (long) want, want_reason);
+        failures++;
+    }
+    ngx_fuzz_pool_reset(&pool);        /* exhausted slots are NULL: free(NULL) */
+    return failures;
+}
+
+
 int
 main(void)
 {
@@ -1100,6 +1142,22 @@ main(void)
     failures += check_scan_split_fixture("scan malformed tuple",
         (const u_char *) "*1\r\n$1\r\n0\r\n",
         sizeof("*1\r\n$1\r\n0\r\n") - 1, NGX_DECLINED, "", 0, NULL);
+
+    failures += check_scan_reason_fixture("scan keys alloc failure -> other",
+        (const u_char *) "*2\r\n$1\r\n0\r\n*2\r\n$2\r\nk1\r\n$2\r\nk2\r\n",
+        sizeof("*2\r\n$1\r\n0\r\n*2\r\n$2\r\nk1\r\n$2\r\nk2\r\n") - 1, 1,
+        NGX_DECLINED, NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+    failures += check_scan_reason_fixture("scan keys allocated -> no reason",
+        (const u_char *) "*2\r\n$1\r\n0\r\n*2\r\n$2\r\nk1\r\n$2\r\nk2\r\n",
+        sizeof("*2\r\n$1\r\n0\r\n*2\r\n$2\r\nk1\r\n$2\r\nk2\r\n") - 1, 0,
+        NGX_OK, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+    failures += check_scan_reason_fixture("scan empty page, pool exhausted",
+        (const u_char *) "*2\r\n$1\r\n0\r\n*0\r\n",
+        sizeof("*2\r\n$1\r\n0\r\n*0\r\n") - 1, 1,
+        NGX_OK, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+    failures += check_scan_reason_fixture("scan malformed tuple -> caller tags",
+        (const u_char *) "*1\r\n$1\r\n0\r\n", sizeof("*1\r\n$1\r\n0\r\n") - 1, 1,
+        NGX_DECLINED, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
 
     if (failures == 0) {
         (void)fprintf(stderr, "RESP parser fixtures: split parity checks passed\n");

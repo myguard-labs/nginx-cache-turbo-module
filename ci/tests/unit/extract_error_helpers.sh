@@ -90,6 +90,11 @@ extract_l2env_defines() {
 		extract_function "$MC_SRC" 'static void' "$fn"
 		printf '\n'
 	done
+	# CT-STATS-OUTCOMES: the GET failure-reason split (framed server error
+	# reply = other, anything unframeable = protocol), tested directly.
+	extract_function "$MC_SRC" 'static ngx_uint_t' \
+		ngx_http_cache_turbo_mc_get_error_reason
+	printf '\n'
 	# CT-SSCAN-TERMINATE-LEAK: the real tagpurge and await-token definitions,
 	# lifted verbatim from the header. The awaited UNLINK's completion in
 	# purge.c is extracted below and reads both; copying their fields by hand

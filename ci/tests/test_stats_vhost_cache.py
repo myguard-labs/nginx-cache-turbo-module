@@ -52,12 +52,60 @@ class Peer:
         self.thread = threading.Thread(target=self.accept, daemon=True)
         self.thread.start()
 
-    def command(self, data):
+    def next_command(self, buffer):
+        """Pop one complete command off `buffer`: (name, True), ("", False) for
+        non-command bytes (consumed), or None while the command is incomplete."""
         if self.kind == "redis":
-            found = re.search(rb"\$\d+\r\n([A-Za-z]+)\r\n", data)
-            return found.group(1).decode() if found else None
-        word = data.split(b" ", 1)[0].decode(errors="replace")
-        return word if word in ("get", "set") else None
+            if not buffer.startswith(b"*"):
+                buffer.clear()
+                return "", False
+            end = buffer.find(b"\r\n")
+            if end < 0:
+                return None
+            try:
+                count = int(buffer[1:end])
+            except ValueError:
+                buffer.clear()
+                return "", False
+            position, parts = end + 2, []
+            for _ in range(count):
+                line_end = buffer.find(b"\r\n", position)
+                if line_end < 0 or buffer[position:position + 1] != b"$":
+                    if line_end >= 0:
+                        buffer.clear()
+                        return "", False
+                    return None
+                try:
+                    size = int(buffer[position + 1:line_end])
+                except ValueError:
+                    buffer.clear()
+                    return "", False
+                start = line_end + 2
+                if len(buffer) < start + size + 2:
+                    return None
+                parts.append(bytes(buffer[start:start + size]))
+                position = start + size + 2
+            del buffer[:position]
+            return (parts[0].decode(errors="replace") if parts else ""), True
+        end = buffer.find(b"\r\n")
+        if end < 0:
+            return None
+        fields = bytes(buffer[:end]).split(b" ")
+        word = fields[0].decode(errors="replace")
+        if word not in ("get", "set"):
+            buffer.clear()
+            return "", False
+        total = end + 2
+        if word == "set":
+            try:
+                total += int(fields[4]) + 2
+            except (IndexError, ValueError):
+                buffer.clear()
+                return "", False
+            if len(buffer) < total:
+                return None
+        del buffer[:total]
+        return word, True
 
     def accept(self):
         while True:
@@ -70,20 +118,28 @@ class Peer:
             threading.Thread(target=self.serve, args=(connection,), daemon=True).start()
 
     def serve(self, connection):
+        buffer = bytearray()
         try:
             while True:
                 data = connection.recv(65536)
                 if not data:
                     return
-                name = self.command(data)
-                if name is not None:
-                    with self.lock:
-                        self.commands.append(name)
-                # Bytes that are no command at all (a TLS ClientHello) get "raw".
-                reply = (self.replies.get(name, self.replies.get("*")) if name
-                         else self.replies.get("raw"))
-                if reply is not None:
-                    connection.sendall(reply)
+                buffer += data
+                # One reply per complete command; a segment boundary inside a
+                # command never yields a reply or a count of its own.
+                while buffer:
+                    found = self.next_command(buffer)
+                    if found is None:
+                        break
+                    name, is_command = found
+                    if is_command:
+                        with self.lock:
+                            self.commands.append(name)
+                    # Bytes that are no command at all (a TLS ClientHello) get "raw".
+                    reply = (self.replies.get(name, self.replies.get("*")) if is_command
+                             else self.replies.get("raw"))
+                    if reply is not None:
+                        connection.sendall(reply)
         except OSError:
             return
 
@@ -438,6 +494,10 @@ def backend_errors(args):
         r_pass = peer("redis", {"AUTH": b"-WRONGPASS invalid username-password pair\r\n"})
         r_tls = peer("redis", {"raw": b"-ERR plain text, not TLS\r\n", "*": b"-ERR plain text\r\n"})
         r_beta = peer("redis", {})
+        # rediss to a peer that never answers the handshake: the connect timer
+        # fires inside the handshake and must count timeout, not auth_tls.
+        r_tlstime = peer("redis", {})
+        m_srverr = peer("memcached", {"get": b"SERVER_ERROR out of memory\r\n", "set": b"STORED\r\n"})
         m_timeout = peer("memcached", {})
         m_get = peer("memcached", {"get": b"!bad\r\n", "set": b"STORED\r\n"})
         m_set = peer("memcached", {"get": b"END\r\n", "set": b"CLIENT_ERROR bad data chunk\r\n"})
@@ -455,6 +515,8 @@ def backend_errors(args):
             l2_location("rpass", 0, o,
                         f"cache_turbo_redis 127.0.0.1:{r_pass.port} password=secret {calm}"),
             l2_location("rtls", 0, o, f"cache_turbo_redis rediss://127.0.0.1:{r_tls.port} {calm}"),
+            l2_location("rtlstime", 0, o,
+                        f"cache_turbo_redis rediss://127.0.0.1:{r_tlstime.port} {silent}"),
             l2_location("rback", 0, o,
                         f"cache_turbo_redis 127.0.0.1:{dead[1]} timeout=2000ms connect_backoff=60000;"),
             l2_location("mconn", 0, o, f"cache_turbo_memcached 127.0.0.1:{dead[0]} {calm}"),
@@ -468,6 +530,7 @@ def backend_errors(args):
             l2_location("mtime", 1, o, f"cache_turbo_memcached 127.0.0.1:{m_timeout.port} {silent}"),
             l2_location("mget", 1, o, f"cache_turbo_memcached 127.0.0.1:{m_get.port} {calm}"),
             l2_location("mset", 1, o, f"cache_turbo_memcached 127.0.0.1:{m_set.port} {calm}"),
+            l2_location("msrv", 1, o, f"cache_turbo_memcached 127.0.0.1:{m_srverr.port} {calm}"),
             l2_location("rswap", 1, o, f"cache_turbo_redis 127.0.0.1:{r_beta.port} {silent}"),
             l2_location("mok", 1, o, f"cache_turbo_memcached 127.0.0.1:{m_ok.port} {calm}"),
             l2_location("odead", 1, origin_dead),
@@ -509,6 +572,9 @@ def backend_errors(args):
         # read_preamble tag); so is a TLS-refused connect (decision A5).
         step("alpha", "rpass", backend="redis", reason="auth_tls", count=2)
         step("alpha", "rtls", backend="redis", reason="auth_tls", count=2)
+        # A handshake that times out is a timeout (the nginx SSL handler runs
+        # on the timed-out event), not a TLS/auth failure.
+        step("alpha", "rtlstime", backend="redis", reason="timeout", count=2)
         # Connect backoff: GET connects (counted), the write-through SET lands
         # inside the armed window. The next request skips three ops: the
         # marker GET and the object GET (a declined marker GET does not prove
@@ -526,6 +592,8 @@ def backend_errors(args):
         step("beta", "mget", backend="memcached", reason="protocol", count=1)
         # CLIENT_ERROR to the SET is a framed non-ack: other (decision A3).
         step("beta", "mset", backend="memcached", reason="other", count=1)
+        # A SERVER_ERROR line answering the GET is a framed server error: other.
+        step("beta", "msrv", backend="memcached", reason="other", count=1)
         # Healthy L2 on either backend counts nothing (positive control).
         step("alpha", "rok")
         step("beta", "mok")
@@ -542,7 +610,8 @@ def backend_errors(args):
         for name, made, counts in (("r_timeout", r_timeout, (1, 1)), ("r_protocol", r_protocol, (1, 1)),
                                    ("r_other", r_other, (1, 1)), ("r_beta", r_beta, (1, 1)),
                                    ("m_timeout", m_timeout, (1, 1)), ("m_get", m_get, (1, 1)),
-                                   ("m_set", m_set, (2, 1)), ("m_alpha", m_alpha, (1, 1)),
+                                   ("m_set", m_set, (2, 1)), ("m_srverr", m_srverr, (1, 1)),
+                                   ("m_alpha", m_alpha, (1, 1)),
                                    ("r_ok", r_ok, (2, 1)), ("m_ok", m_ok, (2, 1))):
             read, write = ("GET", "SET") if made.kind == "redis" else ("get", "set")
             require((made.seen(read), made.seen(write)) == counts, "cache-native-peer-ops",
@@ -551,7 +620,7 @@ def backend_errors(args):
         result = server.exports()
         sums = {label: sum(value for backend in row.values() for value in backend.values())
                 for label, row in server.backend_errors(result).items()}
-        require(sums == {"alpha": 22, "beta": 11}, "cache-native-total-errors", sums)
+        require(sums == {"alpha": 24, "beta": 12}, "cache-native-total-errors", sums)
     finally:
         server.stop()
         for made in peers:

@@ -236,12 +236,15 @@ failing operation, in the slot of the vhost that issued it:
   and SET only.
 - The first classification of an operation wins. A refused or failed
   connect is `connect`; any deadline (including one that expires while the
-  connect is still pending) is `timeout`; a reply that cannot be framed or
-  parsed is `protocol`; an operation skipped inside the `connect_backoff`
-  window is `backoff`.
+  connect or the TLS handshake is still pending) is `timeout`; a reply that
+  cannot be framed or parsed is `protocol`; an operation skipped inside the
+  `connect_backoff` window is `backoff`.
 - A framed Redis error reply (`-ERR ...`) and a memcached reply that is not
-  the expected acknowledgement are `other`. An error reply to a Redis `AUTH`
-  and a TLS handshake or certificate refusal are `auth_tls`.
+  the expected acknowledgement (including a single `ERROR`, `CLIENT_ERROR`
+  or `SERVER_ERROR` line answering a GET) are `other`, as is a local failure
+  such as an allocation failure while reading a valid reply. An error reply
+  to a Redis `AUTH` and a TLS handshake or certificate refusal are
+  `auth_tls`.
   `memcached.auth_tls` is zero by construction: the memcached driver has no
   authentication or TLS.
 - A deliberate local abort (the SCAN page cap or deadline, an `UNLINK`-driven
@@ -270,7 +273,11 @@ pairs above. A fresh entry that the serve step refuses (for example a credential
 request against an entry without RFC 9111 section 3.5 reuse authorization) goes
 to origin and counts as a vhost `miss`; the legacy zone `hits` counter keeps its
 existing classification. Every cache-eligible request lands in exactly one of
-`hit` or `miss` by whether the request was answered from cache: any stale serve
+`hit` or `miss`, with one exception: an `only-if-cached` request that neither
+cache can answer gets a 504 that counts in neither the zone `hits`/`misses`
+nor the vhost `hit`/`miss` totals (one that also asks for revalidation with
+`no-cache` counts as a `miss` in both). The rest land by whether the request
+was answered from cache: any stale serve
 (plain stale, background-refresh stale, the stale-breaker serve and the
 cold-wait stale-if-error serve) counts as a vhost `hit`, while the breaker
 probe that leaves for the origin and an inline stale regeneration count as a

@@ -2830,6 +2830,54 @@ test_l2_backend_redis(void)
 }
 
 
+/* CT-STATS-OUTCOMES: a GET reply mc_parse() refused is OTHER only when it is
+ * exactly one framed ERROR / CLIENT_ERROR / SERVER_ERROR line; every other
+ * refusal (malformed or unknown line, bytes past the line) stays PROTOCOL. */
+static void
+test_mc_get_error_reason(void)
+{
+    static const struct {
+        const char  *reply;
+        ngx_uint_t   want;
+        const char  *msg;
+    } cases[] = {
+        { "SERVER_ERROR out of memory\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER,
+          "memcached GET SERVER_ERROR line -> other" },
+        { "CLIENT_ERROR bad command line format\r\n",
+          NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER,
+          "memcached GET CLIENT_ERROR line -> other" },
+        { "ERROR\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER,
+          "memcached GET bare ERROR line -> other" },
+        { "SERVER_ERROR\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER,
+          "memcached GET SERVER_ERROR without text -> other" },
+        { "!bad\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached GET unknown line -> protocol" },
+        { "ERRORS\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached GET ERROR prefix word -> protocol" },
+        { "SERVER_ERRORX\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached GET SERVER_ERROR prefix word -> protocol" },
+        { "VALUE k 0 1\r\nxx\r\nEND\r\n",
+          NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached GET malformed VALUE frame -> protocol" },
+        { "SERVER_ERROR busy\r\nEND\r\n",
+          NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached GET error line with trailing bytes -> protocol" },
+        { "SERVER_ERROR busy\rX", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached GET CR without LF -> protocol" },
+    };
+    ngx_uint_t  i;
+    u_char      buf[64];
+    size_t      len;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        len = strlen(cases[i].reply);
+        memcpy(buf, cases[i].reply, len);
+        CHECK(ngx_http_cache_turbo_mc_get_error_reason(buf, len)
+              == cases[i].want, cases[i].msg);
+    }
+}
+
+
 int
 main(void)
 {
@@ -2851,6 +2899,7 @@ main(void)
     test_l2env_strip_direct();
     test_l2env_get_finish();
     test_l2_backend_memcached();
+    test_mc_get_error_reason();
     test_l2_backend_redis();
 
     (void) fprintf(stderr, "terminal error compositions: %d failures\n",

@@ -10,7 +10,9 @@ Changes with the nginx-cache-turbo-module (unreleased)
        failed Redis or memcached operation (connect, timeout, protocol,
        auth_tls, backoff or other) and an origin transport failure or 5xx
        response count in the slot of the vhost that issued it, exactly once.
-       Deliberate local aborts count nothing.
+       A TLS handshake timeout counts as timeout, a memcached error line
+       answering a GET and a local allocation failure as other. Deliberate
+       local aborts count nothing.
 
     *) Change: L2 values (Redis and memcached) now carry a key-bound
        envelope (CTK1 + the 32-byte key digest) before the CTB5 blob; a

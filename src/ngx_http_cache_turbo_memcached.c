@@ -1346,6 +1346,40 @@ ngx_http_cache_turbo_mc_parse(ngx_http_cache_turbo_mc_op_t *op,
 }
 
 
+/* Failure reason of a GET reply mc_parse() refused. Exactly one complete
+ * "ERROR", "CLIENT_ERROR ..." or "SERVER_ERROR ..." line is a framed server
+ * error reply (OTHER). Anything else (malformed VALUE framing, an unknown
+ * line, bytes past the error line) is PROTOCOL, as the SET drain does. */
+static ngx_uint_t
+ngx_http_cache_turbo_mc_get_error_reason(u_char *p, size_t len)
+{
+    u_char  *cr;
+    size_t   n;
+
+    cr = ngx_strlchr(p, p + len, CR);
+    if (cr == NULL || (size_t) (cr - p) + 2 != len || cr[1] != LF) {
+        return NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL;
+    }
+
+    n = (size_t) (cr - p);
+
+    if (n == sizeof("ERROR") - 1 && ngx_strncmp(p, "ERROR", n) == 0) {
+        return NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER;
+    }
+
+    if (n >= sizeof("SERVER_ERROR") - 1
+        && (ngx_strncmp(p, "SERVER_ERROR", sizeof("SERVER_ERROR") - 1) == 0
+            || ngx_strncmp(p, "CLIENT_ERROR", sizeof("CLIENT_ERROR") - 1) == 0)
+        && (n == sizeof("SERVER_ERROR") - 1
+            || p[sizeof("SERVER_ERROR") - 1] == ' '))
+    {
+        return NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER;
+    }
+
+    return NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL;
+}
+
+
 /* GET reply: accumulate, parse, then resume the parked request with the value
  * (hit) or a miss. */
 static void
@@ -1389,11 +1423,10 @@ ngx_http_cache_turbo_mc_read_get(ngx_event_t *rev)
         }
         if (rc == NGX_ERROR) {
             /* server error / malformed: stream offset UNKNOWN, must not pool
-             * (clean stays 0) and must NOT arm the L13 memo. Every bad
-             * first line is PROTOCOL: mc_parse is a pure framing parser and
-             * the reply text is never inspected. */
+             * (clean stays 0) and must NOT arm the L13 memo. A framed
+             * server error reply is OTHER, anything unframeable PROTOCOL. */
             ngx_http_cache_turbo_l2_reason(op,
-                NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+                ngx_http_cache_turbo_mc_get_error_reason(op->rbuf, op->rlen));
             ngx_http_cache_turbo_mc_get_finish(op, NGX_ERROR, NULL, 0);
             return;
         }
