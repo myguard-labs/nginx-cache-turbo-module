@@ -352,6 +352,7 @@ def run_all(ng: Nginx, origin: Origin,
     test_admin_purge_key(ng)
     test_admin_gating(ng)
     test_warm_populates(ng, origin)
+    test_stats_outcomes_store_refresh(ng, origin)
     test_warm_root_and_trailing_slash_still_warm(ng, origin)
     test_warm_admin_no_uri_proxy_pass_no_ubsan_abort(ng, origin)
     test_warm_multi(ng, origin)

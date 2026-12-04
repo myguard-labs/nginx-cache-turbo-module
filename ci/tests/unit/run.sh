@@ -248,7 +248,7 @@ bash "$DIR/extract_marker_store_key.sh"
 # drops the identity comparison and must fail the exact survival assertion.
 bash "$DIR/extract_marker_rollback.sh"
 # shellcheck disable=SC2086
-"$CC" $CFLAGS -pthread "$DIR/test_marker_rollback.c" \
+"$CC" $CFLAGS -D_POSIX_C_SOURCE=200809L -pthread "$DIR/test_marker_rollback.c" \
 	-o "$DIR/test_marker_rollback"
 "$DIR/test_marker_rollback"
 bash "$DIR/check_marker_rollback_control.sh"

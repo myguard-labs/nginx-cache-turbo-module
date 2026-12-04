@@ -100,6 +100,8 @@ completeness calculations are not writers.
 | sketch_gen, sketch_bumps, admission_refused | `shm:sketch_halve`, `shm_sketch_bump`, `shm_admit`, respectively |
 | used_bytes | `shm:shm_alloc_evict` (successful allocation), `shm_free_locked` (free or underflow clamp) |
 | alloc_failures | `shm:shm_alloc_evict` (terminal NULL after retries, including S24) |
+| stores | `filters:body_filter_store_tail` (once per stored object, guarded by the per-request `store_counted` latch) |
+| refresh_successes, refresh_failures | `module:warm_one` outcome cleanup, exactly one of the two per background refresh subrequest; success is set by `filters:body_filter_store_tail` and `header_filter_freshen_304` |
 | markers | `shm:shm_store_marker` (new marker), `shm_evict_one` (both LRU branches), `shm_drop_locked` |
 | lock_ttl | `conf:lock_ttl_conf` parses and clamps; `conf:merge_presets` sets the effective admin-location configuration |
 
@@ -114,9 +116,26 @@ counter. The focused runtime test checks hits and misses over reload and full
 restart; the other fields' lifecycle here is traced from the initialization and
 reuse paths, not individually exercised across a reload.
 
+Store and refresh outcome counters:
+
+- `stores` counts cache objects written to L1 by the origin-to-cache store
+  tail, once per stored object. It excludes Vary markers and variant indexes,
+  stores refused by `store_if`, failed stores, stores rolled back after an
+  auto-Vary marker or index failure, and the L2-to-L1 fill.
+- `refresh_successes` and `refresh_failures` count background refresh warm
+  subrequests, exactly one of the two per subrequest (decision A6). A refresh
+  succeeds when it stored the entry or freshened it by a 304; every other end
+  is a failure, so a subrequest whose context was lost to an internal redirect
+  counts as a failure. The sum is therefore not required to equal `refreshes`.
+- The admin warm endpoint is excluded (decision A7): neither counter moves for
+  it. The outcome is recorded once per warm subrequest, at request-pool free, so
+  it moves when the triggering request is released, not when the warm
+  subrequest ends. It does not depend on `background_update_max`.
+
 The lifetime counters (`hits`, `misses`, `stale_serves`, `refreshes`,
 `evictions`, `l2_hits`, `l2_misses`, `lock_waits`, `min_uses_skips`,
-`l2_neg_skips`, `bypasses`, all `refuse_*`, `breaker_opens`, `sie_serves`,
+`l2_neg_skips`, `bypasses`, `stores`, `refresh_successes`,
+`refresh_failures`, all `refuse_*`, `breaker_opens`, `sie_serves`,
 `breaker_serves`, `origin_failures`, `varidx_drops`, `tag_index_drops`, and
 `tag_cap_drops`) are `ngx_atomic_t` and increment with unsigned machine-word
 arithmetic. They wrap modulo the atomic width, with no saturating or reset

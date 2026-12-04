@@ -1,5 +1,11 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Feature: the stores, refresh_successes and refresh_failures counters
+       are now updated. stores counts each object written to L1 once (not
+       Vary markers, refused, failed or rolled-back stores); every
+       background refresh subrequest counts exactly one success or failure,
+       and the admin warm endpoint counts neither.
+
     *) Feature: the per-vhost backend_errors counters are now updated. A
        failed Redis or memcached operation (connect, timeout, protocol,
        auth_tls, backoff or other) and an origin transport failure or 5xx

@@ -5,12 +5,21 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
 
 typedef intptr_t       ngx_int_t;
 typedef unsigned char  u_char;
 
+typedef uintptr_t      ngx_uint_t;
+typedef intptr_t       ngx_msec_int_t;
+typedef unsigned long  ngx_atomic_t;
+
 #define NGX_OK  0
+#define NGX_ERROR  -1
+#define NGX_DECLINED  -5
 #define NGX_LOG_WARN  4
+#define NGX_LOG_DEBUG_HTTP  0x100
+#define NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE  64
 
 typedef struct {
     size_t   len;
@@ -24,6 +33,9 @@ typedef struct {
 typedef struct {
     ngx_connection_t  *connection;
     ngx_str_t           uri;
+    void               *pool;
+    time_t              start_sec;
+    ngx_uint_t          start_msec;
 } ngx_http_request_t;
 
 typedef struct ngx_http_cache_turbo_node_s {
@@ -31,8 +43,13 @@ typedef struct ngx_http_cache_turbo_node_s {
     u_char *data;
 } ngx_http_cache_turbo_node_t;
 
+typedef struct {
+    ngx_atomic_t  stores;
+} ngx_http_cache_turbo_shctx_t;
+
 typedef struct ngx_http_cache_turbo_zone_s {
     pthread_mutex_t                 mutex;
+    ngx_http_cache_turbo_shctx_t   *sh;
     ngx_http_cache_turbo_node_t     node;
     unsigned                        present;
     unsigned                        drops;
@@ -43,9 +60,46 @@ typedef struct ngx_cache_turbo_l1_backend_s {
         u_char *key_hash, uint32_t hash, u_char *stored_data);
 } ngx_cache_turbo_l1_backend_t;
 
-typedef struct ngx_http_cache_turbo_loc_conf_s {
-    ngx_cache_turbo_l1_backend_t *l1;
-} ngx_http_cache_turbo_loc_conf_t;
+struct ngx_http_cache_turbo_loc_conf_s;
+typedef struct ngx_http_cache_turbo_loc_conf_s  ngx_http_cache_turbo_loc_conf_t;
+
+typedef struct {
+    ngx_int_t (*set)(ngx_http_request_t *r, ngx_http_cache_turbo_loc_conf_t *clcf,
+        u_char *key, u_char *blob, size_t len, time_t ttl, time_t retain);
+    void      (*tag_add)(void);
+} ngx_http_cache_turbo_backend_t;
+
+typedef struct {
+    void  *data;
+} ngx_shm_zone_t;
+
+struct ngx_http_cache_turbo_loc_conf_s {
+    ngx_cache_turbo_l1_backend_t    *l1;
+    size_t                           max_size;
+    ngx_uint_t                       auto_vary;
+    ngx_http_cache_turbo_backend_t  *backend;
+    void                            *tag;
+    ngx_shm_zone_t                  *shm_zone;
+};
+
+typedef struct { int unused; } ngx_list_t;
+typedef struct { int unused; } ngx_http_cache_turbo_hdr_verdicts_t;
+
+typedef struct {
+    ngx_list_t   capture_headers;
+    ngx_str_t    capture_content_type;
+    ngx_str_t    cache_key;
+    size_t       body_len;
+    u_char       key_hash[32];
+    ngx_int_t    vary_bits;
+    ngx_uint_t   vary_gen;
+    uint64_t     cold_owner;
+    unsigned     cold_winner:1;
+    unsigned     cold_stored:1;
+    unsigned     warm:1;
+    unsigned     store_counted:1;
+    unsigned     refresh_outcome:2;
+} ngx_http_cache_turbo_ctx_t;
 
 extern unsigned  ngx_test_release_calls;
 extern u_char   *ngx_test_released_data;
@@ -105,6 +159,166 @@ ngx_http_cache_turbo_blob_release(ngx_http_cache_turbo_zone_t *z,
     (void) z;
     ngx_test_release_calls++;
     ngx_test_released_data = data;
+}
+
+/* store_tail surface: the sliced body_filter_store_tail() runs against these
+ * stubs. The test drives the three outcome-bearing collaborators (L1 store,
+ * auto-Vary marker/index store, compare-and-delete rollback target) through
+ * the globals below; everything else is inert. */
+extern ngx_int_t  ngx_test_store_rc;
+extern ngx_uint_t ngx_test_store_stored;
+extern u_char    *ngx_test_store_data;
+extern unsigned   ngx_test_store_calls;
+extern ngx_int_t  ngx_test_varidx_rc;
+extern unsigned   ngx_test_varidx_calls;
+extern u_char     ngx_test_variant_key[32];
+
+typedef struct {
+    time_t       sec;
+    ngx_uint_t   msec;
+} ngx_time_t;
+
+#define ngx_memcpy(d, s, n)  memcpy(d, s, n)
+#define ngx_memcmp(a, b, n)  memcmp(a, b, n)
+#define ngx_log_debug4(level, log, err, fmt, a1, a2, a3, a4)                 \
+    do { (void) (log); (void) (a1); (void) (a2); (void) (a3); (void) (a4); } while (0)
+#define ngx_http_cache_turbo_zone_sh(z)  ((z)->sh)
+#define ngx_atomic_fetch_add(p, v)  __atomic_fetch_add((p), (v), __ATOMIC_SEQ_CST)
+
+static ngx_time_t *
+ngx_timeofday(void)
+{
+    static ngx_time_t  now;
+
+    return &now;
+}
+
+static uint32_t
+ngx_crc32_short(u_char *p, size_t len)
+{
+    (void) p;
+    (void) len;
+    return 0x12345678;
+}
+
+static void *
+ngx_pnalloc(void *pool, size_t size)
+{
+    static u_char  arena[4096];
+
+    (void) pool;
+    return size <= sizeof(arena) ? arena : NULL;
+}
+
+static ngx_int_t
+ngx_http_cache_turbo_body_filter_windows(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
+    time_t *out_ttl, time_t *out_stale_window, time_t *out_sie_window)
+{
+    (void) r;
+    (void) clcf;
+    (void) ctx;
+    *out_ttl = 60;
+    *out_stale_window = 120;
+    *out_sie_window = 0;
+    return NGX_OK;
+}
+
+static void
+ngx_http_cache_turbo_body_filter_measure_headers(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_list_t *headers, ngx_str_t *ct,
+    size_t *out_hdr_bytes, uint32_t *out_nheaders,
+    ngx_http_cache_turbo_hdr_verdicts_t *verdicts)
+{
+    (void) r;
+    (void) clcf;
+    (void) headers;
+    (void) ct;
+    (void) verdicts;
+    *out_hdr_bytes = 0;
+    *out_nheaders = 0;
+}
+
+static void
+ngx_http_cache_turbo_body_filter_blob_write(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
+    ngx_list_t *headers, u_char *blob, ngx_str_t *ct, size_t hdr_bytes,
+    uint32_t nheaders, time_t ttl, time_t stale_window, time_t sie_window,
+    ngx_http_cache_turbo_hdr_verdicts_t *verdicts)
+{
+    (void) r; (void) clcf; (void) ctx; (void) headers; (void) blob;
+    (void) ct; (void) hdr_bytes; (void) nheaders; (void) ttl;
+    (void) stale_window; (void) sie_window; (void) verdicts;
+}
+
+static void
+ngx_http_cache_turbo_l2_unlock_failed(ngx_http_cache_turbo_loc_conf_t *clcf,
+    ngx_http_cache_turbo_ctx_t *ctx)
+{
+    (void) clcf;
+    (void) ctx;
+}
+
+static ngx_int_t
+ngx_http_cache_turbo_variant_hash(ngx_http_request_t *r, ngx_str_t *base,
+    ngx_int_t bits, ngx_uint_t gen, u_char out[32])
+{
+    (void) r; (void) base; (void) bits; (void) gen;
+    memcpy(out, ngx_test_variant_key, 32);
+    return NGX_OK;
+}
+
+static void
+ngx_http_cache_turbo_shm_unstub(ngx_http_cache_turbo_zone_t *z,
+    u_char *key_hash, uint32_t hash, uint64_t owner)
+{
+    (void) z; (void) key_hash; (void) hash; (void) owner;
+}
+
+static ngx_int_t
+ngx_http_cache_turbo_body_filter_store(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
+    ngx_http_cache_turbo_zone_t *z, u_char *store_key, uint32_t hash,
+    u_char *blob, size_t blob_len, time_t ttl, time_t stale_window,
+    u_char **stored_data, ngx_uint_t *stored)
+{
+    (void) r; (void) clcf; (void) ctx; (void) z; (void) store_key;
+    (void) hash; (void) blob; (void) blob_len; (void) ttl;
+    (void) stale_window;
+    ngx_test_store_calls++;
+    *stored = ngx_test_store_stored;
+    if (stored_data != NULL) {
+        *stored_data = ngx_test_store_data;
+    }
+    return ngx_test_store_rc;
+}
+
+static ngx_int_t
+ngx_http_cache_turbo_body_filter_varidx_store(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
+    ngx_http_cache_turbo_zone_t *z, u_char *store_key, uint32_t hash,
+    time_t ttl, time_t retain_ttl)
+{
+    (void) r; (void) clcf; (void) ctx; (void) z; (void) store_key;
+    (void) hash; (void) ttl; (void) retain_ttl;
+    ngx_test_varidx_calls++;
+    return ngx_test_varidx_rc;
+}
+
+static void
+ngx_http_cache_turbo_autotune_record_cost(ngx_http_cache_turbo_zone_t *z,
+    ngx_msec_int_t ms)
+{
+    (void) z;
+    (void) ms;
+}
+
+static void
+ngx_http_cache_turbo_body_filter_tag_index(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *z,
+    u_char *store_key, time_t retain_ttl)
+{
+    (void) r; (void) clcf; (void) z; (void) store_key; (void) retain_ttl;
 }
 
 #endif

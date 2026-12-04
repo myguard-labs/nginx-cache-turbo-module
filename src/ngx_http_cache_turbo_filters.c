@@ -909,6 +909,13 @@ ngx_http_cache_turbo_header_filter_freshen_304(ngx_http_request_t *r,
                            "cache_turbo: 304 freshened \"%V\" "
                            "fresh_ttl=%T", &r->uri, fresh_ttl);
             (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->refreshes, 1);
+
+            /* CT-STATS-OUTCOMES-STORE-REFRESH: a warm subrequest that
+             * freshened the resident entry is a successful background
+             * refresh; warm_one()'s outcome cleanup counts it once. */
+            if (ctx->warm) {
+                ctx->refresh_outcome = 1;
+            }
         } else {
             /* No resident entry to freshen (evicted/never stored/not
              * yet this key) -- nothing to extend, and nothing to store
@@ -2318,17 +2325,21 @@ ngx_http_cache_turbo_body_filter_blob_write(ngx_http_request_t *r,
  * Returns NGX_DECLINED when store_if() refused the write because a still-
  * servable good body is resident under store_key (the caller must delegate
  * downstream and must NOT touch ctx->cold_stored -- nothing was written, so
- * the cold-miss stub cleanup must still run); NGX_OK otherwise. */
+ * the cold-miss stub cleanup must still run); NGX_OK otherwise. NGX_OK also
+ * covers a failed store, so *stored reports whether the object was actually
+ * written (1) or not (0). */
 static ngx_int_t
 ngx_http_cache_turbo_body_filter_store(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
     ngx_http_cache_turbo_zone_t *z, u_char *store_key, uint32_t hash,
     u_char *blob, size_t blob_len, time_t ttl, time_t stale_window,
-    u_char **stored_data)
+    u_char **stored_data, ngx_uint_t *stored)
 {
     ngx_int_t  store_rc;
     ngx_uint_t is_5xx = (ctx->capture_status
                           >= NGX_HTTP_INTERNAL_SERVER_ERROR);
+
+    *stored = 0;
 
     if (stored_data != NULL) {
         *stored_data = NULL;
@@ -2386,6 +2397,7 @@ ngx_http_cache_turbo_body_filter_store(ngx_http_request_t *r,
          * we cleared the relocated base stub above), so the cleanup
          * must not remove it. */
         ctx->cold_stored = 1;
+        *stored = 1;
 
     } else {
         /* AUD-STORE-ERR-STUB: a failed store leaves whatever was under
@@ -2780,6 +2792,7 @@ ngx_http_cache_turbo_body_filter_store_tail(ngx_http_request_t *r,
     ngx_str_t                     ct;
     time_t                        ttl, stale_window, sie_window;
     time_t                        retain_ttl;
+    ngx_uint_t                    stored;
     ngx_http_cache_turbo_zone_t  *z;
     ngx_http_cache_turbo_hdr_verdicts_t  verdicts;
 
@@ -2892,7 +2905,8 @@ ngx_http_cache_turbo_body_filter_store_tail(ngx_http_request_t *r,
                                                stale_window,
                                                clcf->auto_vary
                                                && ctx->vary_bits > 0
-                                               ? &stored_data : NULL)
+                                               ? &stored_data : NULL,
+                                               &stored)
         == NGX_DECLINED)
     {
         return NGX_DECLINED;
@@ -2919,6 +2933,23 @@ ngx_http_cache_turbo_body_filter_store_tail(ngx_http_request_t *r,
     ngx_log_debug4(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "cache_turbo: STORE \"%V\" key=%ui len=%uz ttl=%T",
                    &r->uri, (ngx_uint_t) hash, blob_len, ttl);
+
+    /* CT-STATS-OUTCOMES-STORE-REFRESH: the object is final here -- the store
+     * succeeded and any auto-Vary varidx rollback has already returned above.
+     * store_counted keeps a repeated last-buffer pass on the same ctx from
+     * counting the object twice. A warm subrequest that stored its object
+     * marks the background refresh successful for warm_one()'s cleanup. */
+    if (stored) {
+        if (!ctx->store_counted) {
+            ctx->store_counted = 1;
+            (void) ngx_atomic_fetch_add(
+                       &ngx_http_cache_turbo_zone_sh(z)->stores, 1);
+        }
+
+        if (ctx->warm) {
+            ctx->refresh_outcome = 1;
+        }
+    }
 
     /* Record this origin regeneration's cost for the autotune (v4-3).
      * This store site is the origin→cache path only (the L2→L1 fill in

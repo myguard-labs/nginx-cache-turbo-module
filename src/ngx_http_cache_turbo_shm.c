@@ -393,6 +393,9 @@ ngx_http_cache_turbo_shm_init_zone(ngx_shm_zone_t *shm_zone, void *data)
     st->sh->min_uses_skips = 0;
     st->sh->l2_neg_skips = 0;
     st->sh->bypasses = 0;
+    st->sh->stores = 0;
+    st->sh->refresh_successes = 0;
+    st->sh->refresh_failures = 0;
     st->sh->refuse_set_cookie = 0;
     st->sh->refuse_encoded = 0;
     st->sh->refuse_vary_unsafe = 0;
@@ -2334,6 +2337,9 @@ ngx_http_cache_turbo_shm_stats(ngx_http_cache_turbo_zone_t *z,
     out->min_uses_skips = ngx_http_cache_turbo_zone_sh(z)->min_uses_skips;
     out->l2_neg_skips = ngx_http_cache_turbo_zone_sh(z)->l2_neg_skips;
     out->bypasses     = ngx_http_cache_turbo_zone_sh(z)->bypasses;
+    out->stores       = ngx_http_cache_turbo_zone_sh(z)->stores;
+    out->refresh_successes = ngx_http_cache_turbo_zone_sh(z)->refresh_successes;
+    out->refresh_failures  = ngx_http_cache_turbo_zone_sh(z)->refresh_failures;
 
     out->refuse_set_cookie    = ngx_http_cache_turbo_zone_sh(z)->refuse_set_cookie;
     out->refuse_encoded       = ngx_http_cache_turbo_zone_sh(z)->refuse_encoded;

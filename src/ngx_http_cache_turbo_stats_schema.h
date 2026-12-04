@@ -213,6 +213,18 @@ ngx_http_cache_turbo_stats_descriptors[] = {
       ngx_string("cache_turbo_zone_alloc_failures_total"),
       ngx_string("Payload and metadata allocations that failed after eviction retries were exhausted."),
       CT_STATS_COUNTER, offsetof(ngx_http_cache_turbo_stats_t, alloc_failures), 39 },
+    { ngx_string("stores"),
+      ngx_string("cache_turbo_stores_total"),
+      ngx_string("Cache objects stored in L1 after a complete response was captured (excludes Vary markers, refused and rolled-back stores)."),
+      CT_STATS_COUNTER, offsetof(ngx_http_cache_turbo_stats_t, stores), 40 },
+    { ngx_string("refresh_successes"),
+      ngx_string("cache_turbo_refresh_successes_total"),
+      ngx_string("Background refresh subrequests that ended with the entry stored or freshened (admin warm excluded)."),
+      CT_STATS_COUNTER, offsetof(ngx_http_cache_turbo_stats_t, refresh_successes), 41 },
+    { ngx_string("refresh_failures"),
+      ngx_string("cache_turbo_refresh_failures_total"),
+      ngx_string("Background refresh subrequests that ended without storing or freshening the entry (admin warm excluded)."),
+      CT_STATS_COUNTER, offsetof(ngx_http_cache_turbo_stats_t, refresh_failures), 42 },
     { ngx_string("lock_ttl"), ngx_null_string, ngx_null_string,
       CT_STATS_TIME, 0, 0 }
 };

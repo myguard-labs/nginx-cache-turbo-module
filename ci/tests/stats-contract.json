@@ -40,6 +40,9 @@
     "zone_reserved_bytes",
     "entries",
     "alloc_failures",
+    "stores",
+    "refresh_successes",
+    "refresh_failures",
     "lock_ttl"
   ],
   "prometheus_families": [
@@ -242,6 +245,21 @@
       "name": "cache_turbo_zone_alloc_failures_total",
       "help": "Payload and metadata allocations that failed after eviction retries were exhausted.",
       "type": "counter"
+    },
+    {
+      "name": "cache_turbo_stores_total",
+      "help": "Cache objects stored in L1 after a complete response was captured (excludes Vary markers, refused and rolled-back stores).",
+      "type": "counter"
+    },
+    {
+      "name": "cache_turbo_refresh_successes_total",
+      "help": "Background refresh subrequests that ended with the entry stored or freshened (admin warm excluded).",
+      "type": "counter"
+    },
+    {
+      "name": "cache_turbo_refresh_failures_total",
+      "help": "Background refresh subrequests that ended without storing or freshening the entry (admin warm excluded).",
+      "type": "counter"
     }
   ],
   "json_types": {
@@ -285,6 +303,9 @@
     "zone_reserved_bytes": "integer",
     "entries": "integer",
     "alloc_failures": "integer",
+    "stores": "integer",
+    "refresh_successes": "integer",
+    "refresh_failures": "integer",
     "lock_ttl": "integer"
   },
   "vhost_registry": {

@@ -982,6 +982,18 @@ typedef struct ngx_http_cache_turbo_shctx_s {
      * subset for $cache_turbo_status / Prometheus. */
     ngx_atomic_t             bypasses;
 
+    /* CT-STATS-OUTCOMES-STORE-REFRESH: outcome counters, all off the L1-hit
+     * path. stores counts objects that became final in L1 at the response's
+     * last buffer (body_filter_store_tail, after any auto-Vary varidx
+     * rollback; Vary markers, refused and failed stores excluded), once per
+     * ctx. refresh_successes / refresh_failures count each non-admin
+     * background-refresh (warm) subrequest exactly once from its pool
+     * cleanup: success when it stored or freshened the entry, failure
+     * otherwise. They are keyed to warm subrequests, not to `refreshes`. */
+    ngx_atomic_t             stores;
+    ngx_atomic_t             refresh_successes;
+    ngx_atomic_t             refresh_failures;
+
     /* P0-1: ngx_http_cache_turbo_response_policy()'s cacheable_reason.
      * NONE (0) means no response-policy veto fired. */
 #define NGX_HTTP_CACHE_TURBO_REFUSE_NONE            0
@@ -1737,6 +1749,11 @@ typedef struct {
      * saturating cache_turbo_background_update_max, which no per-key
      * metric could ever show. */
     ngx_atomic_uint_t   bg_inflight;
+    /* CT-STATS-OUTCOMES-STORE-REFRESH: see the shctx fields of the same
+     * names. */
+    ngx_atomic_uint_t   stores;
+    ngx_atomic_uint_t   refresh_successes;
+    ngx_atomic_uint_t   refresh_failures;
 } ngx_http_cache_turbo_stats_t;
 
 
@@ -2708,6 +2725,15 @@ typedef struct {
      * (or decided it counts as neither); a second header-filter pass on the
      * same ctx must not count it again. */
     unsigned                 origin_outcome_counted:1;
+    /* CT-STATS-OUTCOMES-STORE-REFRESH: store_counted latches the zone
+     * `stores` bump in body_filter_store_tail so a repeated last-buffer pass
+     * cannot count one object twice. refresh_outcome (warm ctx only) is 1
+     * once the warm subrequest stored or freshened its entry, 0 otherwise;
+     * refresh_tracked marks a warm ctx whose outcome warm_one()'s pool
+     * cleanup counts (0 for an admin warm, A7). */
+    unsigned                 store_counted:1;
+    unsigned                 refresh_outcome:2;
+    unsigned                 refresh_tracked:1;
     unsigned                 l2_neg_force:1;   /* L13: consult L2 for real on
                                                 * this re-entry, ignoring any
                                                 * memo -- set by the cold-miss
