@@ -2568,6 +2568,15 @@ cache_turbo_redis rediss://10.0.0.5:6380/0 tls_ca=/etc/ssl/redis-ca.pem tls_name
                   keepalive=32 keepalive_timeout=60s;
 ```
 
+**Stored value format (Redis and memcached).** Each L2 value is the `CTB5` blob
+behind a 36-byte envelope: the magic `CTK1` followed by the 32-byte digest of
+the cache key it was stored for. A value whose envelope is missing, has another
+magic, or names a different key is a plain L2 miss (never served, never
+promoted to L1), so a desynced or misrouted reply cannot hand one URL another
+URL's body. On upgrade, values written by older builds carry no envelope and
+read as misses: the L2 keyspace turns over once, refilled from the origin and
+expired by its TTL.
+
 The driver pipelines `AUTH` (+ ACL user) and `SELECT <db>` before each command;
 `rediss://` wraps the socket in TLS. Any DSN field can also be given as a
 trailing option, which **overrides** the DSN:

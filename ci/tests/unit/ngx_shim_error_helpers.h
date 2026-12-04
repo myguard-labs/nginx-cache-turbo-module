@@ -26,6 +26,8 @@ typedef unsigned char  u_char;
 #define LF                              '\n'
 
 #define ngx_memcpy  memcpy
+#define ngx_memcmp(s1, s2, n)  memcmp(s1, s2, n)
+#define ngx_inline  inline
 #define ngx_strncmp(s1, s2, n) \
     strncmp((const char *) (s1), (const char *) (s2), (n))
 
@@ -153,6 +155,9 @@ typedef struct {
     size_t                            recv_len;
     unsigned                          clean:1;
     unsigned                          unconnected:1;
+    /* GET-WRONG-KEY: the digest get_finish binds the value to. EXERCISED --
+     * the envelope tests set it and assert the strip outcome. */
+    u_char                            key_hash[32];
 } ngx_http_cache_turbo_mc_op_t;
 
 typedef struct ngx_http_cache_turbo_redis_walk_s {
@@ -225,6 +230,9 @@ typedef struct {
     ngx_pool_cleanup_t                    *req_cln;
     ngx_str_t                              resume_cursor;
     u_char                                 resume_cursor_buf[64];
+    /* GET-WRONG-KEY: the digest get_finish binds the value to. EXERCISED --
+     * the envelope tests set it and assert the strip outcome. */
+    u_char                                 key_hash[32];
 } ngx_http_cache_turbo_redis_op_t;
 
 /* Matching the real file's file-scope "page delivery on the stack" pointer. */

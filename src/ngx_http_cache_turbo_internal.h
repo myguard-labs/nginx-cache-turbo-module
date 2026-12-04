@@ -1026,6 +1026,69 @@ ngx_int_t ngx_http_cache_turbo_blob_validate(const u_char *blob, size_t len,
 #define NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE 76
 
 /*
+ * GET-WRONG-KEY: L2 key-binding envelope. Every value the module stores in
+ * Redis or memcached is "CTK1" + the 32-byte object digest the L2 key was
+ * derived from, followed by the unchanged CTB5 blob. The GET path compares
+ * that digest against the one its own request asked for before a single blob
+ * byte is trusted.
+ *
+ * Why: a cleanly framed reply proves only that the peer spoke the protocol,
+ * not that the bytes belong to the requested key. A hostile or confused L2
+ * (a copied/renamed key, another tenant's write, a MITM) could answer with a
+ * valid CTB5 blob stored for a DIFFERENT URL and have it served -- and
+ * promoted to L1 -- as this one. The CTB5 header carries no key, so nothing
+ * downstream could tell.
+ *
+ * A value that fails the envelope (short, wrong magic, other digest) takes the
+ * existing invalid-blob path: L2 answered, no blob is used. Old bare-CTB5
+ * values therefore read as a miss after upgrade -- a one-time keyspace
+ * turnover, exactly like a CTB version bump; no migration is needed.
+ */
+#define NGX_HTTP_CACHE_TURBO_L2ENV_MAGIC      "CTK1"
+#define NGX_HTTP_CACHE_TURBO_L2ENV_MAGIC_LEN  4
+#define NGX_HTTP_CACHE_TURBO_L2ENV_LEN        36  /* MAGIC_LEN + 32 */
+
+/* Write the envelope for key_hash at p; returns the first byte after it. The
+ * caller sizes the buffer as NGX_HTTP_CACHE_TURBO_L2ENV_LEN + blob length. */
+static ngx_inline u_char *
+ngx_http_cache_turbo_l2env_write(u_char *p, const u_char *key_hash)
+{
+    p = ngx_cpymem(p, NGX_HTTP_CACHE_TURBO_L2ENV_MAGIC,
+                   NGX_HTTP_CACHE_TURBO_L2ENV_MAGIC_LEN);
+    return ngx_cpymem(p, key_hash, 32);
+}
+
+/* Verify and strip the envelope in place. NGX_OK advances *value and *len
+ * to the CTB5 bytes; anything else leaves them untouched. The length is
+ * checked before any byte is read, and an envelope with no payload is
+ * rejected. */
+static ngx_inline ngx_int_t
+ngx_http_cache_turbo_l2env_strip(const u_char *key_hash, u_char **value,
+    size_t *len)
+{
+    u_char  *p;
+
+    if (*len <= NGX_HTTP_CACHE_TURBO_L2ENV_LEN) {
+        return NGX_DECLINED;
+    }
+
+    p = *value;
+
+    if (ngx_memcmp(p, NGX_HTTP_CACHE_TURBO_L2ENV_MAGIC,
+                   NGX_HTTP_CACHE_TURBO_L2ENV_MAGIC_LEN) != 0
+        || ngx_memcmp(p + NGX_HTTP_CACHE_TURBO_L2ENV_MAGIC_LEN, key_hash, 32)
+           != 0)
+    {
+        return NGX_DECLINED;
+    }
+
+    *value = p + NGX_HTTP_CACHE_TURBO_L2ENV_LEN;
+    *len -= NGX_HTTP_CACHE_TURBO_L2ENV_LEN;
+
+    return NGX_OK;
+}
+
+/*
  * CTB5 / PERF-AUD2-03: per-TLV-entry header ROLE tag.
  *
  * The store path already knows which of the three specially-handled response

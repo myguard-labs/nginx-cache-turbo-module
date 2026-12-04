@@ -46,8 +46,12 @@
 #define NGX_HTTP_CACHE_TURBO_REDIS_MAX_VALUE  (64 * 1024 * 1024)
 #endif
 #define NGX_HTTP_CACHE_TURBO_REDIS_GET_FRAMING_MAX  (NGX_INT_T_LEN + 5)
+/* GET-WRONG-KEY: a stored value is the L2 key-binding envelope plus the
+ * serialized object, so every GET payload cap adds L2ENV_LEN on top of the
+ * object limit (max_size stays the serialized-CTB5 cap). */
 #define NGX_HTTP_CACHE_TURBO_REDIS_MAX_REPLY  \
     (NGX_HTTP_CACHE_TURBO_REDIS_MAX_VALUE \
+     + NGX_HTTP_CACHE_TURBO_L2ENV_LEN \
      + NGX_HTTP_CACHE_TURBO_REDIS_GET_FRAMING_MAX)
 
 /* SCAN and tag enumeration are iteration operations, not object transfers.
@@ -248,6 +252,11 @@ typedef struct {
 
     u_char                       recv[256];/* SET/lock/preamble reply scratch */
     size_t                       recv_len; /* bytes buffered in recv[]        */
+
+    /* GET-WRONG-KEY: the object digest this GET asked for, copied at issue.
+     * ctx->key_hash cannot be read at get_finish: the vary-marker GET swaps
+     * it and restores it before the reply lands. */
+    u_char                       key_hash[32];
 } ngx_http_cache_turbo_redis_op_t;
 
 
@@ -1383,15 +1392,17 @@ ngx_http_cache_turbo_redis_set(ngx_http_request_t *r,
     }
     pool = op->pool;
 
-    /* Copy the blob out of the request pool: this op may outlive the request. */
-    blobcopy = ngx_pnalloc(pool, blob_len);
+    /* Copy the blob out of the request pool: this op may outlive the request.
+     * GET-WRONG-KEY: the same buffer carries the key-binding envelope first. */
+    blobcopy = ngx_pnalloc(pool, NGX_HTTP_CACHE_TURBO_L2ENV_LEN + blob_len);
     keybuf = ngx_pnalloc(pool, clcf->redis_prefix.len + 64);
     msbuf = ngx_pnalloc(pool, NGX_INT64_LEN);
     if (blobcopy == NULL || keybuf == NULL || msbuf == NULL) {
         ngx_destroy_pool(pool);
         return NGX_ERROR;
     }
-    ngx_memcpy(blobcopy, blob, blob_len);
+    ngx_memcpy(ngx_http_cache_turbo_l2env_write(blobcopy, key_hash),
+               blob, blob_len);
 
     argv[0].data = (u_char *) "SET";
     argv[0].len = sizeof("SET") - 1;
@@ -1399,7 +1410,7 @@ ngx_http_cache_turbo_redis_set(ngx_http_request_t *r,
     argv[1].len = ngx_http_cache_turbo_redis_key(&clcf->redis_prefix,
                                                  key_hash, keybuf);
     argv[2].data = blobcopy;
-    argv[2].len = blob_len;
+    argv[2].len = NGX_HTTP_CACHE_TURBO_L2ENV_LEN + blob_len;
     argv[3].data = (u_char *) "PX";
     argv[3].len = sizeof("PX") - 1;
     argv[4].data = msbuf;
@@ -2100,16 +2111,18 @@ ngx_http_cache_turbo_redis_tag_add(ngx_http_cache_turbo_loc_conf_t *clcf,
 
 
 /* Wire budget for one GET bulk reply. The configured serialized-object limit
- * is a payload limit; '$', the decimal length, and two CRLF pairs live outside
- * it. Config validation guarantees 1..MAX_VALUE; the defensive zero fallback
- * keeps this helper total for fuzz/unit callers and incomplete config state. */
+ * is a payload limit; the L2 key-binding envelope (GET-WRONG-KEY), '$', the
+ * decimal length, and two CRLF pairs live outside it. Config validation
+ * guarantees 1..MAX_VALUE; the defensive zero fallback keeps this helper
+ * total for fuzz/unit callers and incomplete config state. */
 static size_t
 ngx_http_cache_turbo_redis_get_reply_max(size_t max_size)
 {
     if (max_size == 0) {
         return NGX_HTTP_CACHE_TURBO_REDIS_MAX_REPLY;
     }
-    return max_size + NGX_HTTP_CACHE_TURBO_REDIS_GET_FRAMING_MAX;
+    return max_size + NGX_HTTP_CACHE_TURBO_L2ENV_LEN
+           + NGX_HTTP_CACHE_TURBO_REDIS_GET_FRAMING_MAX;
 }
 
 
@@ -2158,9 +2171,13 @@ ngx_http_cache_turbo_redis_get(ngx_http_request_t *r,
     pool = op->pool;
     op->request = r;
     op->ctx = ctx;
+    /* GET-WRONG-KEY: bind the reply to the digest asked for NOW; the
+     * vary-marker GET restores ctx->key_hash before the reply lands. */
+    ngx_memcpy(op->key_hash, ctx->key_hash, sizeof(op->key_hash));
 
-    /* max_size is the serialized object ceiling. RESP adds '$', decimal
-     * length, two CRLF pairs; NGX_INT_T_LEN bounds the decimal digits. */
+    /* max_size is the serialized object ceiling. The stored value adds the
+     * key-binding envelope; RESP adds '$', decimal length, two CRLF pairs;
+     * NGX_INT_T_LEN bounds the decimal digits. */
     op->reply_max = ngx_http_cache_turbo_redis_get_reply_max(clcf->max_size);
     op->rcap = ngx_min(ngx_pagesize * 4, op->reply_max);
     op->rbuf = ngx_pnalloc(pool, op->rcap);
@@ -3244,9 +3261,12 @@ ngx_http_cache_turbo_redis_parse(ngx_http_cache_turbo_redis_op_t *op,
         return NGX_ERROR;                  /* malformed length line */
     }
 
+    /* GET-WRONG-KEY: the payload is the key-binding envelope + the object, so
+     * the envelope rides on top of the serialized-object limit. */
     if ((size_t) len > (op->clcf != NULL && op->clcf->max_size > 0
                          ? op->clcf->max_size
-                         : NGX_HTTP_CACHE_TURBO_REDIS_MAX_VALUE))
+                         : NGX_HTTP_CACHE_TURBO_REDIS_MAX_VALUE)
+                       + NGX_HTTP_CACHE_TURBO_L2ENV_LEN)
     {
         return NGX_ERROR;                  /* refuse absurd payloads */
     }
@@ -5042,6 +5062,17 @@ ngx_http_cache_turbo_redis_get_finish(ngx_http_cache_turbo_redis_op_t *op,
      * only a genuine connect-phase failure can. */
     if (result == NGX_ERROR) {
         ngx_http_cache_turbo_redis_backoff_fail(op);
+    }
+
+    /* GET-WRONG-KEY: a value not bound to the digest this GET asked for
+     * (another key's blob, a bare pre-envelope CTB5, garbage) takes the
+     * invalid-blob path -- L2 answered, but no blob is used. Only the
+     * stripped object bytes are copied. */
+    if (result == NGX_OK
+        && ngx_http_cache_turbo_l2env_strip(op->key_hash, &blob, &blob_len)
+           != NGX_OK)
+    {
+        blob_len = 0;
     }
 
     if (result == NGX_OK && blob_len > 0) {

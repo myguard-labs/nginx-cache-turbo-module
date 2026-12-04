@@ -9,6 +9,7 @@ MC_SRC="$SRC_DIR/ngx_http_cache_turbo_memcached.c"
 REDIS_SRC="$SRC_DIR/ngx_http_cache_turbo_redis.c"
 PURGE_SRC="$SRC_DIR/ngx_http_cache_turbo_purge.c"
 HDR_SRC="$SRC_DIR/ngx_http_cache_turbo_module.h"
+HDR_INT="$SRC_DIR/ngx_http_cache_turbo_internal.h"
 OUT="$DIR/generated_error_helpers.inc"
 
 extract_function() {
@@ -54,7 +55,25 @@ extract_struct() {
     ' "$file"
 }
 
+# GET-WRONG-KEY: lift the L2 key-binding envelope defines VERBATIM out of the
+# real header, so the extracted get_finish strips exactly the shipped layout.
+extract_l2env_defines() {
+	awk -v source_name="$HDR_INT" '
+        /^#define NGX_HTTP_CACHE_TURBO_L2ENV_(MAGIC|MAGIC_LEN|LEN)[[:space:]]/ {
+            printf "#line %d \"%s\"\n", NR, source_name
+            print
+        }
+    ' "$HDR_INT"
+}
+
 {
+	# GET-WRONG-KEY: both get_finish twins call l2env_strip, so it and its
+	# defines must precede them.
+	extract_l2env_defines
+	printf '\n'
+	extract_function "$HDR_INT" 'static ngx_inline ngx_int_t' \
+		ngx_http_cache_turbo_l2env_strip
+	printf '\n'
 	extract_function "$ADMIN_SRC" 'static ngx_int_t' \
 		'ngx_http_cache_turbo_warm_file_prereq_error'
 	printf '\n'
@@ -130,7 +149,19 @@ extract_struct() {
 	printf '#line 1 "%s"\n' "$DIR/test_error_helpers.c"
 } >"$OUT"
 
+for define_name in \
+	NGX_HTTP_CACHE_TURBO_L2ENV_MAGIC \
+	NGX_HTTP_CACHE_TURBO_L2ENV_MAGIC_LEN \
+	NGX_HTTP_CACHE_TURBO_L2ENV_LEN; do
+	if ! grep -qE "^#define ${define_name}[[:space:]]" "$OUT"; then
+		echo "✗ failed to extract define $define_name" >&2
+		rm -f "$OUT"
+		exit 1
+	fi
+done
+
 for symbol in \
+	ngx_http_cache_turbo_l2env_strip \
 	ngx_http_cache_turbo_warm_file_prereq_error \
 	ngx_http_cache_turbo_warm_file_schedule_error \
 	ngx_http_cache_turbo_mc_backoff_fail \
@@ -482,6 +513,58 @@ if [ "${CTRL_ERROR_HELPERS_REDIS_EXACT_FRAME:-0}" = 1 ]; then
 	mutate_function_exact ngx_http_cache_turbo_redis_read_sscan \
 		'next != op->rbuf + op->rlen' '0' \
 		'Redis SSCAN exact-frame gate'
+fi
+
+# GET-WRONG-KEY controls. The L2 key-binding envelope is a FOUR-part gate in
+# l2env_strip plus one routing decision in each get_finish, one mutation each:
+#
+#   L2ENV_DIGEST0  - the digest compare must run at all (compare 0 bytes)
+#   L2ENV_DIGEST31 - the digest compare must cover all 32 bytes, not 31
+#   L2ENV_MAGIC    - the magic compare must run at all
+#   L2ENV_SHORT    - the length gate must run BEFORE any byte is read
+#   L2ENV_EMPTY    - an envelope with no payload is refused (<=, not <)
+#   MC_L2ENV_REJECT / REDIS_L2ENV_REJECT - a refused value must drop the blob
+#
+# Mutations shrink a compare length, compile a gate off (`&& 0`) or neutralize
+# the statement, so no variable becomes unused and -Werror stays satisfied.
+if [ "${CTRL_ERROR_HELPERS_L2ENV_DIGEST0:-0}" = 1 ]; then
+	mutate_function_exact ngx_http_cache_turbo_l2env_strip \
+		'key_hash, 32)' 'key_hash, 0)' 'L2 envelope digest compare runs'
+fi
+
+if [ "${CTRL_ERROR_HELPERS_L2ENV_DIGEST31:-0}" = 1 ]; then
+	mutate_function_exact ngx_http_cache_turbo_l2env_strip \
+		'key_hash, 32)' 'key_hash, 31)' 'L2 envelope digest compare width'
+fi
+
+if [ "${CTRL_ERROR_HELPERS_L2ENV_MAGIC:-0}" = 1 ]; then
+	mutate_function_exact ngx_http_cache_turbo_l2env_strip \
+		'NGX_HTTP_CACHE_TURBO_L2ENV_MAGIC_LEN) != 0' '0) != 0' \
+		'L2 envelope magic compare runs'
+fi
+
+if [ "${CTRL_ERROR_HELPERS_L2ENV_SHORT:-0}" = 1 ]; then
+	mutate_function_exact ngx_http_cache_turbo_l2env_strip \
+		'len <= NGX_HTTP_CACHE_TURBO_L2ENV_LEN)' \
+		'len <= NGX_HTTP_CACHE_TURBO_L2ENV_LEN && 0)' \
+		'L2 envelope length gate runs'
+fi
+
+if [ "${CTRL_ERROR_HELPERS_L2ENV_EMPTY:-0}" = 1 ]; then
+	mutate_function_exact ngx_http_cache_turbo_l2env_strip \
+		'len <= NGX_HTTP_CACHE_TURBO_L2ENV_LEN)' \
+		'len < NGX_HTTP_CACHE_TURBO_L2ENV_LEN)' \
+		'L2 envelope refuses an empty payload'
+fi
+
+if [ "${CTRL_ERROR_HELPERS_MC_L2ENV_REJECT:-0}" = 1 ]; then
+	mutate_function_exact ngx_http_cache_turbo_mc_get_finish \
+		'blob_len = 0;' '(void) 0;' 'memcached refused L2 value drops the blob'
+fi
+
+if [ "${CTRL_ERROR_HELPERS_REDIS_L2ENV_REJECT:-0}" = 1 ]; then
+	mutate_function_exact ngx_http_cache_turbo_redis_get_finish \
+		'blob_len = 0;' '(void) 0;' 'Redis refused L2 value drops the blob'
 fi
 
 echo "✓ extracted terminal error compositions → $(basename "$OUT")"

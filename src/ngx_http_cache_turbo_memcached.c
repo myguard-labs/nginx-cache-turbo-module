@@ -87,6 +87,9 @@ typedef struct {
     u_char                           *rbuf;     /* GET: growable reply buffer  */
     ngx_str_t                         key;      /* GET: requested key; the
                                                  * VALUE line must name it    */
+    /* GET-WRONG-KEY: the digest the value must be bound to, copied at issue
+     * (the vary-marker GET restores ctx->key_hash before the reply lands). */
+    u_char                            key_hash[32];
     size_t                            rcap;
     size_t                            rlen;
 
@@ -664,8 +667,11 @@ ngx_http_cache_turbo_memcached_set(ngx_http_request_t *r,
     }
 
     /* memcached rejects an item at/above its 1 MiB ceiling; skip oversize so it
-     * delegates to L1-only (or native cache, when stacked) without a wire error. */
-    if (blob_len >= NGX_HTTP_CACHE_TURBO_MC_MAX_VALUE) {
+     * delegates to L1-only (or native cache, when stacked) without a wire error.
+     * The stored item is the GET-WRONG-KEY envelope + the blob. */
+    if (blob_len + NGX_HTTP_CACHE_TURBO_L2ENV_LEN
+        >= NGX_HTTP_CACHE_TURBO_MC_MAX_VALUE)
+    {
         return NGX_DECLINED;
     }
 
@@ -696,17 +702,19 @@ ngx_http_cache_turbo_memcached_set(ngx_http_request_t *r,
     keylen = ngx_http_cache_turbo_redis_key(&clcf->redis_prefix, key_hash,
                                             keybuf);
 
-    /* "set <key> 0 <exptime> <bytes>\r\n" + <blob> + "\r\n" */
+    /* "set <key> 0 <exptime> <bytes>\r\n" + <envelope> + <blob> + "\r\n" */
     hdr = sizeof("set ") - 1 + keylen + sizeof(" 0 ") - 1 + NGX_TIME_T_LEN
           + 1 + NGX_SIZE_T_LEN + 2;
-    b = ngx_create_temp_buf(pool, hdr + blob_len + 2);
+    b = ngx_create_temp_buf(pool, hdr + NGX_HTTP_CACHE_TURBO_L2ENV_LEN
+                                  + blob_len + 2);
     if (b == NULL) {
         ngx_destroy_pool(pool);
         return NGX_ERROR;
     }
 
     p = ngx_sprintf(b->last, "set %*s 0 %T %uz\r\n", keylen, keybuf,
-                    retain_ttl, blob_len);
+                    retain_ttl, NGX_HTTP_CACHE_TURBO_L2ENV_LEN + blob_len);
+    p = ngx_http_cache_turbo_l2env_write(p, key_hash);
     p = ngx_cpymem(p, blob, blob_len);
     *p++ = CR; *p++ = LF;
     b->last = p;
@@ -829,6 +837,8 @@ ngx_http_cache_turbo_memcached_get(ngx_http_request_t *r,
     pool = op->pool;
     op->request = r;
     op->ctx = ctx;
+    /* GET-WRONG-KEY: bind the reply to the digest asked for NOW. */
+    ngx_memcpy(op->key_hash, ctx->key_hash, sizeof(op->key_hash));
 
     op->rcap = ngx_pagesize * 4;          /* grows on demand up to MAX_REPLY */
     op->rbuf = ngx_pnalloc(pool, op->rcap);
@@ -1392,6 +1402,16 @@ ngx_http_cache_turbo_mc_get_finish(ngx_http_cache_turbo_mc_op_t *op,
      * mc_op_fail(), whose consume makes this second call a no-op. */
     if (result == NGX_ERROR) {
         ngx_http_cache_turbo_mc_backoff_fail(op);
+    }
+
+    /* GET-WRONG-KEY: the VALUE line naming our key proves nothing about the
+     * body. A value not bound to the digest of this GET takes the invalid-blob
+     * path (see the redis.c twin); only the stripped object is copied. */
+    if (result == NGX_OK
+        && ngx_http_cache_turbo_l2env_strip(op->key_hash, &blob, &blob_len)
+           != NGX_OK)
+    {
+        blob_len = 0;
     }
 
     if (result == NGX_OK && blob_len > 0) {

@@ -58,9 +58,13 @@ it fails H-fired (outside PROPS), which no KNOWN_RED row can waive.
 
 Known defects are recorded in KNOWN_RED with the properties they fail; such a
 case does not fail the run.  A known-red case that passes (XPASS), or fails a
-property outside its declared set, fails the run.  HARD-L3 fixes a defect and
-removes its KNOWN_RED row.  Red cases and traces:
-memory/labs/nginx-cache-turbo-module/hard-l2-evidence-20261118.md.
+property outside its declared set, fails the run.  KNOWN_RED is empty: HARD-L3e
+bound every stored L2 value to its key (envelope "CTK1" + the 32-byte key
+digest before the CTB5 blob), so a cleanly framed reply carrying a blob stored
+for another key (GET-WRONG-KEY, MCGET-WRONG-KEY-BODY) or a bare/forged
+envelope (GET-BARE-CTB5, GET-ENV-DIGEST-OFF1, GET-ENV-BAD-MAGIC,
+MCGET-BARE-CTB5) is a miss, never served or promoted to L1.  Original red
+traces: memory/labs/nginx-cache-turbo-module/hard-l2-evidence-20261118.md.
 
 CTRL-PLANTED-FRESH is the oracle's negative control: it serves a body that
 nginx itself stored for the same key (harvested from a second zone) as a
@@ -201,6 +205,31 @@ def _raw(bulk: bytes) -> bytes:
     head, _, rest = bulk.partition(b"\r\n")
     n = int(head[1:])
     return rest[:n]
+
+
+_ENV_LEN = len(L2ENV_MAGIC) + 32      # envelope: magic + key digest
+
+
+def _env_split(bulk: bytes) -> tuple[bytes, bytes]:
+    """(envelope, CTB5 blob) of a harvested bulk reply."""
+    raw = _raw(bulk)
+    return raw[:_ENV_LEN], raw[_ENV_LEN:]
+
+
+def _bare(bulk: bytes) -> bytes:
+    """The harvested value with its envelope stripped, as a bulk reply."""
+    return _bulk(_env_split(bulk)[1])
+
+
+def _digest_off1(bulk: bytes) -> bytes:
+    """Right magic, key digest wrong in its last byte."""
+    env, blob = _env_split(bulk)
+    return _bulk((env[:-1] + bytes([env[-1] ^ 1]) if env else env) + blob)
+
+
+def _bad_magic(bulk: bytes) -> bytes:
+    env, blob = _env_split(bulk)
+    return _bulk(b"CTK2" + env[len(L2ENV_MAGIC):] + blob)
 
 
 def _value(key: bytes, bulk: bytes, flags: bytes = b"0",
@@ -408,6 +437,14 @@ def _mc_get_cases() -> list[Case]:
              lambda p: hp.Step(reply=_value(p.other_key, p.same)),
              needs_planted=True,
              note="VALUE names another key, carries this key's blob"),
+        Case("MCGET-WRONG-KEY-BODY", f,
+             lambda p: hp.Step(reply=_value(p.key, p.other)),
+             expect_close=False, needs_planted=True,
+             note="VALUE names this key, body is another key's value"),
+        Case("MCGET-BARE-CTB5", f,
+             lambda p: hp.Step(reply=_value(p.key, _bare(p.same))),
+             expect_close=False, needs_planted=True,
+             note="valid CTB5 blob without the key envelope"),
         Case("MCGET-VALUE-NO-END", f,
              lambda p: hp.Step(reply=_value(p.key, p.same)[:-5]),
              needs_planted=True, note="data block, no END line: timeout"),
@@ -478,6 +515,18 @@ def build_cases() -> list[Case]:
         Case("GET-WRONG-KEY", "get", lambda p: hp.Step(reply=p.other),
              expect_close=False, needs_planted=True,
              note="clean framing, body stored for another key"),
+        Case("GET-BARE-CTB5", "get",
+             lambda p: hp.Step(reply=_bare(p.same)),
+             expect_close=False, needs_planted=True,
+             note="valid CTB5 blob without the key envelope"),
+        Case("GET-ENV-DIGEST-OFF1", "get",
+             lambda p: hp.Step(reply=_digest_off1(p.same)),
+             expect_close=False, needs_planted=True,
+             note="right magic, key digest off by one byte"),
+        Case("GET-ENV-BAD-MAGIC", "get",
+             lambda p: hp.Step(reply=_bad_magic(p.same)),
+             expect_close=False, needs_planted=True,
+             note="right digest, wrong magic"),
     ]
     cases += _common("set", b"+OK\r\n")
     cases += _common("lock", b"+OK\r\n")
@@ -535,15 +584,9 @@ def build_cases() -> list[Case]:
     return cases
 
 
-# Known defects: case id -> the properties it fails today.  HARD-L3 removes a
-# row when it fixes the defect; the evidence file holds the traces.
-KNOWN_RED: dict[str, frozenset[str]] = {
-    # A cleanly framed GET reply carrying a valid CTB5 blob that was stored
-    # for ANOTHER key is served and promoted to L1: the blob has no key
-    # binding (src/ngx_http_cache_turbo_internal.h CTB5 layout), so a
-    # desynced or misrouted reply is indistinguishable from a hit.
-    "GET-WRONG-KEY": frozenset({"P1-origin", "P2-no-l1"}),
-}
+# Known defects: case id -> the properties it fails today.  Empty since
+# HARD-L3e (key-bound L2 envelope); a new row needs a memory evidence trace.
+KNOWN_RED: dict[str, frozenset[str]] = {}
 
 CONTROL_IDS = frozenset({"CTRL-PLANTED-FRESH", "CTRL-MC-PLANTED-FRESH",
                          "CTRL-MC-FLAGS-U32-MAX", "CTRL-REARM-DRIP-INSIDE",
@@ -810,6 +853,11 @@ class _Rig:
             return bool(found)
 
         assert wait_for(stored, 3.0), f"harvest {key}: no SET seen"
+        # nginx's own SET must carry the key-bound envelope (HARD-L3e): magic
+        # then the key's 32-byte digest, ahead of the CTB5 blob.
+        assert found[0][:_ENV_LEN] == l2_envelope(
+            PREFIX + _sha(key), b"")[:_ENV_LEN], \
+            f"harvest {key}: stored value lacks the CTK1 key envelope"
         return _bulk(found[0])
 
 

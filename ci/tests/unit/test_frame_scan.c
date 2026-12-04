@@ -45,6 +45,7 @@
 #include "../../fuzz/generated_parser.inc"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int failures = 0;
@@ -55,7 +56,8 @@ static int checks   = 0;
         checks++;                                                            \
         if (!(cond)) {                                                       \
             failures++;                                                      \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, (msg));  \
+            (void) fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__,  \
+                           (msg));                                           \
         }                                                                    \
     } while (0)
 
@@ -487,11 +489,34 @@ parse_get_dribbled(ngx_http_cache_turbo_redis_op_t *op, size_t total,
     return rc;
 }
 
+/* Lay out a "$<len>\r\n<len payload bytes>\r\n" GET reply in buf. */
+static size_t
+make_get_reply(u_char *buf, size_t cap, size_t len)
+{
+    int  n;
+
+    n = snprintf((char *) buf, cap, "$%zu\r\n", len);
+    if (n < 0 || (size_t) n + len + 2 > cap) {
+        (void) fprintf(stderr, "make_get_reply: %zu-byte payload overflows\n",
+                       len);
+        exit(2);
+    }
+    memset(buf + n, 'x', len);
+    buf[(size_t) n + len] = '\r';
+    buf[(size_t) n + len + 1] = '\n';
+
+    return (size_t) n + len + 2;
+}
+
 /* CT-AUD31-REDIS-RSS: GET accepts the configured serialized-object boundary,
  * rejects boundary+1 as soon as its length line is complete, and makes the
  * same decision under one-byte delivery. This is the parser-side guard that
  * prevents fill() from geometrically growing toward the old shared 64 MiB
- * ceiling for an object the location could never store. */
+ * ceiling for an object the location could never store.
+ *
+ * GET-WRONG-KEY: the stored value is the L2 key-binding envelope followed by
+ * the serialized object, so the payload boundary is max_size + L2ENV_LEN
+ * (32 + 36 = 68): $68 is accepted, $69 rejected. */
 static void
 test_get_serialized_cap_exact_and_dribbled(void)
 {
@@ -503,8 +528,8 @@ test_get_serialized_cap_exact_and_dribbled(void)
     ngx_int_t                        rc;
 
     clcf.max_size = 32;
-    total = (size_t) snprintf((char *) buf, sizeof(buf),
-                              "$32\r\n01234567890123456789012345678901\r\n");
+    total = make_get_reply(buf, sizeof(buf),
+                           32 + NGX_HTTP_CACHE_TURBO_L2ENV_LEN);
     memset(&op, 0, sizeof(op));
     pool.nallocs = 0;
     op.rbuf = buf;
@@ -513,10 +538,10 @@ test_get_serialized_cap_exact_and_dribbled(void)
     op.clcf = &clcf;
     rc = parse_get_dribbled(&op, total, &blob, &blob_len);
     CHECK(rc == NGX_OK, "configured GET cap accepts an exact-boundary blob");
-    CHECK(blob_len == 32, "exact-boundary GET preserves the complete payload");
+    CHECK(blob_len == 68, "exact-boundary GET preserves the complete payload");
 
-    total = (size_t) snprintf((char *) buf, sizeof(buf),
-                              "$33\r\n012345678901234567890123456789012\r\n");
+    total = make_get_reply(buf, sizeof(buf),
+                           32 + NGX_HTTP_CACHE_TURBO_L2ENV_LEN + 1);
     memset(&op, 0, sizeof(op));
     op.rbuf = buf;
     op.pool = &pool;
@@ -542,8 +567,12 @@ test_get_serialized_cap_exact_and_dribbled(void)
     CHECK(ngx_http_cache_turbo_redis_get_reply_max(
               NGX_HTTP_CACHE_TURBO_REDIS_MAX_VALUE)
           == NGX_HTTP_CACHE_TURBO_REDIS_MAX_VALUE
+             + NGX_HTTP_CACHE_TURBO_L2ENV_LEN
              + NGX_HTTP_CACHE_TURBO_REDIS_GET_FRAMING_MAX,
-          "historical 64 MiB payload boundary includes full RESP framing");
+          "64 MiB payload boundary includes the L2 envelope and RESP framing");
+    CHECK(ngx_http_cache_turbo_redis_get_reply_max(32)
+          == 32 + 36 + NGX_HTTP_CACHE_TURBO_REDIS_GET_FRAMING_MAX,
+          "configured GET wire budget is max_size + envelope + framing");
     CHECK(ngx_http_cache_turbo_redis_get_reply_max(0)
           == NGX_HTTP_CACHE_TURBO_REDIS_MAX_REPLY,
           "incomplete config state retains a bounded 64 MiB payload fallback");
@@ -563,11 +592,11 @@ main(void)
     test_max_key_scan_page_fits_iteration_cap();
     test_get_serialized_cap_exact_and_dribbled();
 
-    fprintf(stderr, "%d checks, %d failed\n", checks, failures);
+    (void) fprintf(stderr, "%d checks, %d failed\n", checks, failures);
     if (failures == 0) {
-        fprintf(stderr, "OK: frame_scan() resumable RESP array framer "
-                         "(S231-L2-FRAMEQUAD: linear, not quadratic; "
-                         "split-boundary parity; realloc-safe resume)\n");
+        (void) fprintf(stderr, "OK: frame_scan() resumable RESP array framer "
+                               "(S231-L2-FRAMEQUAD: linear, not quadratic; "
+                               "split-boundary parity; realloc-safe resume)\n");
     }
     return failures == 0 ? 0 : 1;
 }

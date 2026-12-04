@@ -41,17 +41,18 @@ fi
 # different control flow than production. Fail the build if they diverge.
 check_define() {
     name="$1"
-    got=$(grep -E "^#define[[:space:]]+${name}[[:space:]]" "$SRC" \
+    src="${2:-$SRC}"
+    got=$(grep -E "^#define[[:space:]]+${name}[[:space:]]" "$src" \
           | head -n1 | sed -E "s/^#define[[:space:]]+${name}[[:space:]]+//; s/[[:space:]]*$//")
     shim=$(grep -E "^#define[[:space:]]+${name}[[:space:]]" "$SHIM" \
           | head -n1 | sed -E "s/^#define[[:space:]]+${name}[[:space:]]+//; s/[[:space:]]*$//")
     if [ -z "$got" ]; then
-        echo "✗ $name not found in $SRC (renamed? update extract_parser.sh)" >&2
+        echo "✗ $name not found in $src (renamed? update extract_parser.sh)" >&2
         exit 1
     fi
     if [ "$got" != "$shim" ]; then
         echo "✗ $name drifted: source='$got' shim='$shim'" >&2
-        echo "  update ci/fuzz/ngx_shim.h to match src/ngx_http_cache_turbo_redis.c" >&2
+        echo "  update ci/fuzz/ngx_shim.h to match $src" >&2
         exit 1
     fi
 }
@@ -61,6 +62,11 @@ check_define NGX_HTTP_CACHE_TURBO_REDIS_GET_FRAMING_MAX
 check_define NGX_HTTP_CACHE_TURBO_REDIS_MAX_ITER_REPLY
 check_define NGX_HTTP_CACHE_TURBO_REDIS_MAX_MEMBERS
 check_define NGX_HTTP_CACHE_TURBO_REDIS_FRAME_MAX_DEPTH
+# GET-WRONG-KEY: redis_parse and get_reply_max add the L2 key-binding envelope
+# length to their caps; it lives in _internal.h, not redis.c.
+INTERNAL_H="$FUZZ_DIR/../../src/ngx_http_cache_turbo_internal.h"
+check_define NGX_HTTP_CACHE_TURBO_L2ENV_MAGIC_LEN "$INTERNAL_H"
+check_define NGX_HTTP_CACHE_TURBO_L2ENV_LEN "$INTERNAL_H"
 
 # --- slice the four parser bodies + the MAX_MEMBERS / FRAME_MAX_DEPTH defines,
 # in source order. Each opens with a bare `static ngx_int_t` line immediately

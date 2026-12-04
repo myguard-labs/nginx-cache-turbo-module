@@ -1701,9 +1701,10 @@ def test_l2_memcached_forged_vetted_bit_does_not_bypass_header_gate(
         "the seeded blob does not carry BLOBF_HDRS_VETTED; this test would " \
         "prove nothing about the forged-bit path"
 
+    wire = l2_envelope(key, blob)      # key-bound L2 envelope + CTB5 blob
     resp = mc.command(
         b"set " + key.encode() + b" 0 60 "
-        + str(len(blob)).encode() + b"\r\n" + blob + b"\r\n")
+        + str(len(wire)).encode() + b"\r\n" + wire + b"\r\n")
     assert b"STORED" in resp, f"failed to seed the forged blob: {resp!r}"
 
     origin_before = origin.hits
