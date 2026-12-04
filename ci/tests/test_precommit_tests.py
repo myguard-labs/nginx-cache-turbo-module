@@ -546,6 +546,27 @@ class RealMap(unittest.TestCase):
             self.assertNotIn("areas/core.py", line)
             self.assertNotIn("areas/l2.py", line)
 
+    def test_hostile_peer_helper_selects_its_pytest_row(self):
+        # c1072: editing the shared peer helper printed "no tests mapped".
+        for path in ("ci/tools/hostile_peer.py", "ci/tests/test_hostile_peer.py"):
+            plan = self.plan(path)
+            self.assertEqual(len(plan), 1, plan)
+            self.assertIn("python3 -m pytest -q ci/tests/test_hostile_peer.py",
+                          plan[0])
+
+    def test_make_check_arm_opts_in_to_old_pahole_skip(self):
+        # Only the hook opts in; CI workflows must stay strict (c1075).
+        text = SELECTOR.read_text(encoding="utf-8")
+        arm = text.split('"@make-check")', 1)[1].split(";;", 1)[0]
+        # Opted in only outside PRECOMMIT_TESTS=require (header contract).
+        self.assertIn('old_pahole_skip=1', arm)
+        self.assertIn('[ "$MODE" != require ] || old_pahole_skip=""', arm)
+        self.assertIn('SHM_PAHOLE_OLD_TOOL_SKIP="$old_pahole_skip"', arm)
+        for wf in (REPO / ".github").rglob("*"):
+            if wf.is_file():
+                self.assertNotIn("SHM_PAHOLE_OLD_TOOL_SKIP",
+                                 wf.read_text(encoding="utf-8", errors="replace"))
+
     def test_selector_script_selects_every_test_that_exercises_it(self):
         # c1052: an unmapped consumer (test_fault_gate.py) let a script change
         # reach CI red. Every test that names the script must be selected.
