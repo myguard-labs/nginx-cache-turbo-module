@@ -1,4 +1,4 @@
-# sync-sha: d5faae8812ce33b299cf557a26e5783a51d394de7983141a3cb8c2cdf5c5104d
+# sync-sha: ea22743a5821c33a78f27d8da352fa6522aec353b9319d38acfccdadfa8abf73
 name: Build & Test
 
 # Lane L-build (CI-L3). One job, sequential, no artifact hop: build, unit
@@ -189,9 +189,12 @@ jobs:
         run: ci/tools/max-port.sh "$TEST_BASE_PORT"
 
       - name: Run runtime suite
-        # Preserve the original 2100s hang watchdog. The 780s performance
-        # target was measured on 588 tests; the complete 594-test suite has
-        # since completed normally in about 828s, so it is not a hang bound.
+        # Preserve the original 2100s hang watchdog. The performance targets are
+        # <=870s for this step and <=1050s for the whole Build&Test lane (CI-L10d-RT,
+        # re-baselined from 780s/1020s after the faults ready-wait change). Basis:
+        # builder03* post-RT-B maxima of 841s step / 1015s lane, +3%, rounded up to
+        # 10s; builder02* has one post-RT-B run (791s / 903s), under both. These are
+        # documentation only and not a hang bound; never drop or weaken a test to meet them.
         # Soft capture is passive: an advancing suite must not lose nginx to
         # diagnostic SIGQUIT. The finite 2400s hard bound still fails closed.
         # The hard bound includes TERM/KILL/reaping; capture runs separately so
