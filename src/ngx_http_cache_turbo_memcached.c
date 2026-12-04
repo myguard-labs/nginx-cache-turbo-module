@@ -911,6 +911,17 @@ ngx_http_cache_turbo_mc_write(ngx_event_t *wev)
 
     b = op->send;
 
+    /* HARD-L3d: a readiness event after the command went out (EPOLLET
+     * reports EPOLLOUT with every EPOLLIN of the reply). The read deadline
+     * was armed once, by the send that emptied the buffer; re-running that
+     * tail would push it out on every dripped chunk. See redis_write. */
+    if (b->pos == b->last) {
+        if (ngx_handle_write_event(wev, 0) != NGX_OK) {
+            ngx_http_cache_turbo_mc_op_fail(op);
+        }
+        return;
+    }
+
     while (b->pos < b->last) {
         n = c->send(c, b->pos, b->last - b->pos);
 
@@ -931,7 +942,9 @@ ngx_http_cache_turbo_mc_write(ngx_event_t *wev)
         b->pos += n;
     }
 
-    /* fully sent; switch the timer onto the read side and wait for the reply */
+    /* fully sent; switch the timer onto the read side and wait for the reply.
+     * Reached once per op: the early return above stops later readiness
+     * events from re-arming it. */
     if (wev->timer_set) {
         ngx_del_timer(wev);
     }

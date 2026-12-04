@@ -83,7 +83,9 @@ class Step:
     expect: bytes | None = None
     reply: bytes = b""
     chunk: int = 0              # 0 = one send; N = N-byte sends
-    delay: float = 0.0          # seconds slept BEFORE each chunk
+    delay: float = 0.0          # seconds slept BEFORE each chunk; a client
+    #                             close seen meanwhile ends the connection
+    #                             then (_pause), not on a later send
     then: str = NONE
     never: bool = False         # consume the command, send nothing, hold open
     on_mismatch: str = CLOSE    # CLOSE | RST | "ignore" (reply anyway)
@@ -515,7 +517,7 @@ class Peer:
         try:
             for i in range(0, len(data), size):
                 if step.delay:
-                    if self._stop.wait(step.delay):
+                    if self._pause(conn, step.delay):
                         return False
                 conn.sendall(data[i:i + size])
             if step.late:
@@ -525,6 +527,40 @@ class Peer:
         except OSError:
             return False
         return True
+
+    def _pause(self, conn: socket.socket, delay: float) -> bool:
+        """Wait `delay` s before a drip chunk.  True: stop() was called, or
+        the client closed the connection meanwhile.  A send after the client's
+        FIN still succeeds (its RST comes back later), so without this watch a
+        dripping peer recorded the close only on the SECOND send after it: a
+        whole drip delay late.  The watch peeks for EOF/reset and never
+        consumes bytes; a client that sent something (a pipelined command)
+        just gets the plain wait for the rest.  TLS sockets refuse MSG_PEEK
+        and keep the plain wait.  A client FIN is treated as a full close:
+        the nginx L2 client never half-closes (close only), so a half-closing
+        client would lose the rest of a dripped reply."""
+        if isinstance(conn, ssl.SSLSocket):
+            return self._stop.wait(delay)
+        end = time.monotonic() + delay
+        old = conn.gettimeout()
+        try:
+            while not self._stop.is_set():
+                left = end - time.monotonic()
+                if left <= 0:
+                    return False
+                conn.settimeout(min(left, 0.02))
+                try:
+                    if not conn.recv(1, socket.MSG_PEEK):
+                        return True                     # client FIN
+                except TimeoutError:
+                    continue
+                except OSError:
+                    return True                         # client RST
+                return self._stop.wait(max(0.0, end - time.monotonic()))
+            return True
+        finally:
+            with contextlib.suppress(OSError):
+                conn.settimeout(old)
 
     def _hold(self, conn: socket.socket) -> None:
         """Never reply: hold the connection until the client or stop() ends it."""

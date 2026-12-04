@@ -90,6 +90,63 @@ def test_chunking_with_per_chunk_delay() -> None:
     assert elapsed >= 0.2
 
 
+def test_drip_records_client_close_during_the_delay() -> None:
+    """A client that closes mid-drip is recorded closed while the peer waits
+    for its next chunk, not one whole drip delay later: a send after the FIN
+    still succeeds, only the one after it fails."""
+    with Peer([[Step(reply=b"x" * 8, chunk=1, delay=0.3)]]) as p:
+        s = dial(p)
+        s.sendall(resp(b"GET", b"k"))
+        assert s.recv(1) == b"x"                 # first chunk, at ~0.3 s
+        t_close = time.monotonic()
+        s.close()
+        assert p.wait_for_closed(1, timeout=3.0)
+        closed = p.connections[0].closed
+    assert closed is not None
+    # Without the watch: next send at +0.3 s succeeds, +0.6 s fails.
+    assert closed - t_close < 0.2, closed - t_close
+
+
+def test_drip_watch_never_consumes_a_pipelined_command() -> None:
+    """Bytes the client sends during a drip are not a close: the drip runs
+    to the end and the pipelined command still gets its own reply."""
+    script = [Step(reply=b"abcd", chunk=1, delay=0.05),
+              Step(reply=b"+OK\r\n")]
+    with Peer([script]) as p, dial(p) as s:
+        s.sendall(resp(b"GET", b"k") + resp(b"GET", b"j"))
+        s.settimeout(3)
+        got = b""
+        while len(got) < len(b"abcd+OK\r\n"):
+            d = s.recv(4096)
+            assert d
+            got += d
+        assert got == b"abcd+OK\r\n"
+        assert [c.args for c in p.commands()] == [(b"GET", b"k"),
+                                                  (b"GET", b"j")]
+
+
+def test_drip_watch_sees_a_command_pipelined_mid_drip() -> None:
+    """A command the client sends while the drip is paused takes the
+    peek-sees-data branch of _pause: the watch does not treat it as a close,
+    the drip runs to the end, and the pipelined command gets its own reply."""
+    script = [Step(reply=b"abcd", chunk=1, delay=0.2),
+              Step(reply=b"+OK\r\n")]
+    with Peer([script]) as p, dial(p) as s:
+        s.sendall(resp(b"GET", b"k"))
+        s.settimeout(3)
+        assert s.recv(1) == b"a"            # first chunk: the drip is running
+        s.sendall(resp(b"GET", b"j"))       # lands inside a later pause
+        assert p.connections[0].closed is None
+        got = b"a"
+        while len(got) < len(b"abcd+OK\r\n"):
+            d = s.recv(4096)
+            assert d
+            got += d
+        assert got == b"abcd+OK\r\n"
+        assert [c.args for c in p.commands()] == [(b"GET", b"k"),
+                                                  (b"GET", b"j")]
+
+
 class _RecSock:
     def __init__(self) -> None:
         self.sent: list[bytes] = []
