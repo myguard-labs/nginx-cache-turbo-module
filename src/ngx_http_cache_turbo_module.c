@@ -959,8 +959,14 @@ ngx_http_cache_turbo_build_key(ngx_http_request_t *r,
         if (k == NULL) {
             return NGX_ERROR;
         }
-        p = ngx_cpymem(k, host.data, host.len);
-        ngx_memcpy(p, r->unparsed_uri.data, r->unparsed_uri.len);
+        /* host.data is NULL for HTTP/1.0 without Host: memcpy(NULL, 0) is UB */
+        p = k;
+        if (host.len) {
+            p = ngx_cpymem(p, host.data, host.len);
+        }
+        if (r->unparsed_uri.len) {
+            ngx_memcpy(p, r->unparsed_uri.data, r->unparsed_uri.len);
+        }
         ctx->cache_key.data = k;
         ctx->cache_key.len = klen;
     }

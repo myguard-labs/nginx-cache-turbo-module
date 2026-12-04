@@ -16,6 +16,12 @@ typedef enum {
     CT_STATS_INVALID_QUERY
 } ct_stats_format_t;
 
+/* Name-escaping schemes an OpenMetrics Accept range may request. */
+enum {
+    CT_ESCAPING_NONE, CT_ESCAPING_ALLOW_UTF_8, CT_ESCAPING_UNDERSCORES,
+    CT_ESCAPING_VALUES
+};
+
 typedef enum {
     CT_NEGOTIATE_OK, CT_NEGOTIATE_QUERY_INVALID, CT_NEGOTIATE_QUERY_LIMIT,
     CT_NEGOTIATE_ACCEPT_INVALID, CT_NEGOTIATE_ACCEPT_LIMIT
@@ -35,6 +41,8 @@ typedef struct {
     ct_negotiate_reason_t   reason;
     unsigned               explicit_format;
     unsigned               om_q, text_q, json_q;
+    /* Escaping scheme (CT_ESCAPING_*) of the OpenMetrics range that set om_q. */
+    unsigned               om_esc;
     /* Matching-range specificity plus one per format; zero means unseen. */
     unsigned               om_s, text_s, json_s;
     size_t                 bytes;
@@ -230,7 +238,7 @@ ct_negotiate_accept(ct_stats_negotiate_t *st,
     const unsigned char *s, size_t n)
 {
     size_t i, start, type, name, name_len, value, value_len;
-    unsigned params, seen_q, quoted, spec;
+    unsigned params, seen_q, quoted, spec, esc;
     int q, supported, om, text, json;
     if (n == 0) {
         return 1;
@@ -272,7 +280,7 @@ ct_negotiate_accept(ct_stats_negotiate_t *st,
         json = ct_negotiate_equal(s + start, i - start,
                                   "application/json", 16, 1);
         q = 1000;
-        seen_q = params = spec = 0;
+        seen_q = params = spec = esc = 0;
         supported = 1;
         ct_negotiate_space(s, n, &i);
         while (i < n && s[i] == ';') {
@@ -351,13 +359,26 @@ ct_negotiate_accept(ct_stats_negotiate_t *st,
                     /* Prometheus name escaping. Every exposed name is a legacy
                      * metric name, so these schemes leave the body unchanged;
                      * "dots" also doubles underscores and is not offered. */
-                    supported &= om
-                        && (ct_negotiate_value(s + value, value_len, quoted,
-                                               "allow-utf-8", 11, 0)
-                            || ct_negotiate_value(s + value, value_len, quoted,
-                                                  "underscores", 11, 0)
-                            || ct_negotiate_value(s + value, value_len, quoted,
-                                                  "values", 6, 0));
+                    unsigned scheme = CT_ESCAPING_NONE;
+
+                    if (om && ct_negotiate_value(s + value, value_len, quoted,
+                                                 "allow-utf-8", 11, 0))
+                    {
+                        scheme = CT_ESCAPING_ALLOW_UTF_8;
+                    } else if (om && ct_negotiate_value(s + value, value_len,
+                                                 quoted, "underscores", 11, 0))
+                    {
+                        scheme = CT_ESCAPING_UNDERSCORES;
+                    } else if (om && ct_negotiate_value(s + value, value_len,
+                                                 quoted, "values", 6, 0))
+                    {
+                        scheme = CT_ESCAPING_VALUES;
+                    }
+                    /* Repeated parameters must all hold: two different
+                     * schemes in one range cannot both be satisfied. */
+                    supported &= scheme != CT_ESCAPING_NONE
+                                 && (esc == CT_ESCAPING_NONE || esc == scheme);
+                    esc = scheme;
                 } else {
                     supported = 0;
                 }
@@ -365,6 +386,13 @@ ct_negotiate_accept(ct_stats_negotiate_t *st,
             ct_negotiate_space(s, n, &i);
         }
         if (supported && om) {
+            /* Same winner rule as ct_negotiate_score: the echoed scheme is
+             * the one of the range that set the OpenMetrics weight. */
+            if (spec + 1 > st->om_s
+                || (spec + 1 == st->om_s && (unsigned) q > st->om_q))
+            {
+                st->om_esc = esc;
+            }
             ct_negotiate_score(&st->om_q, &st->om_s, (unsigned) q, spec);
         }
         if (supported && text) {
@@ -439,6 +467,20 @@ ct_stats_negotiate_final(const ct_stats_negotiate_t *st)
         return CT_STATS_OPENMETRICS;
     }
     return st->text_q > 0 ? CT_STATS_PROMETHEUS : CT_STATS_JSON;
+}
+
+/* Escaping scheme to echo in the OpenMetrics Content-Type: only when the
+ * Accept negotiation (not an explicit ?format=) selected OpenMetrics. */
+static unsigned
+ct_stats_negotiate_escaping(const ct_stats_negotiate_t *st,
+    ct_stats_format_t format)
+{
+    if (format != CT_STATS_OPENMETRICS || st->explicit_format
+        || st->reason != CT_NEGOTIATE_OK)
+    {
+        return CT_ESCAPING_NONE;
+    }
+    return st->om_esc;
 }
 
 #endif /* NGX_HTTP_CACHE_TURBO_NEGOTIATE_H */

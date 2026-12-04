@@ -499,12 +499,18 @@ def lifecycle(args):
         server.stop()
 
 
-def boundary(args, capacity):
+def boundary(args, capacity, wide=False):
+    """`wide` fills every slot with a maximum-length label (CT-PROBE-BUFFER):
+    the probe buffer is sized from the configured capacity, so a full registry
+    of 255-byte labels must still come back as one complete document."""
     effective = 64 if capacity is None else capacity
-    server = Server(args, f"capacity-{effective}" if capacity is not None else "capacity-default")
-    labels = [f"v{index:04}" for index in range(max(effective, 1))]
+    name = f"capacity-{effective}" if capacity is not None else "capacity-default"
+    server = Server(args, name + ("-wide" if wide else ""))
+    labels = [f"v{index:04}" + "w" * 250 if wide else f"v{index:04}"
+              for index in range(max(effective, 1))]
     # The longest admitted static label is observed byte-for-byte in real slab.
     labels[0] = "L" * 255
+    require(not wide or all(len(label) == 255 for label in labels), "wide-label-width")
     try:
         server.configure(labels + [labels[0], "overflow", "overflow"], capacity)
         first = server.start()
@@ -512,6 +518,9 @@ def boundary(args, capacity):
         pointers = registry(first, accepted, effective, int(effective > 0), "boundary", labels[0],
                             server.probed)
         public_export(server, accepted, int(effective > 0))
+        if wide:
+            require(first["zone"]["registry"]["count"] == effective == len(first["zone"]["registry"]["slots"]),
+                    "wide-registry-full", effective)
         if effective:
             require(first["binding"] == pointers[labels[0].encode().hex()], "boundary-binding")
         else:
@@ -633,9 +642,11 @@ def main():
     lifecycle(args)
     for capacity in (0, 1, None, 1024):
         boundary(args, capacity)
+    for capacity in (1, 64, 1024):
+        boundary(args, capacity, wide=True)
     small_zone(args)
     routing(args)
-    (args.output / "result.json").write_text(json.dumps({"status": "PASS", "cases": 7}) + "\n")
+    (args.output / "result.json").write_text(json.dumps({"status": "PASS", "cases": 10}) + "\n")
     print("native vhost registry: public export, Host/SNI, lifecycle, capacities PASS")
 
 

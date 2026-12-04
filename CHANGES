@@ -1,5 +1,12 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Change: the OpenMetrics stats response echoes a negotiated Accept
+       escaping= scheme (allow-utf-8, underscores or values) in its
+       Content-Type; without it the Content-Type is unchanged.
+
+    *) Bugfix: the default cache key no longer passes a NULL source to
+       memcpy for an HTTP/1.0 request without Host (key bytes unchanged).
+
     *) Bugfix: a non-nil bulk reply to the cross-node lock SET NX PX is now
        treated as a failed lock channel (per-box single-flight, connection
        closed) instead of "peer holds the lock"; only a nil reply makes a

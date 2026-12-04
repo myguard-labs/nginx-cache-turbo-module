@@ -212,6 +212,45 @@ ngx_http_cache_turbo_probe_registry(u_char *buf, u_char *last,
 }
 
 
+/* Probe buffer bounds; see the sizing note on the handler. */
+#define CT_PROBE_LIT(s)     (sizeof(s) - 1)
+#define CT_PROBE_PTR_MAX    (2 + 2 * sizeof(void *))     /* "%p": 0x + hex */
+#define CT_PROBE_SLOT_MAX                                                    \
+    (CT_PROBE_LIT(",{\"pointer\":\"") + CT_PROBE_PTR_MAX                      \
+     + CT_PROBE_LIT("\",\"shared\":") + NGX_INT_T_LEN                       \
+     + CT_PROBE_LIT(",\"label\":\"") + 2 * 255                              \
+     + CT_PROBE_LIT("\",\"hits\":") + NGX_ATOMIC_T_LEN                      \
+     + CT_PROBE_LIT(",\"misses\":") + NGX_ATOMIC_T_LEN + CT_PROBE_LIT("}"))
+#define CT_PROBE_HEAD_MAX                                                    \
+    (CT_PROBE_LIT(",\"registry\":{\"capacity\":") + NGX_INT_T_LEN            \
+     + CT_PROBE_LIT(",\"count\":") + NGX_INT_T_LEN                           \
+     + CT_PROBE_LIT(",\"drops\":") + NGX_ATOMIC_T_LEN                        \
+     + CT_PROBE_LIT(",\"used_bytes\":") + NGX_ATOMIC_T_LEN                   \
+     + CT_PROBE_LIT(",\"table\":\"") + CT_PROBE_PTR_MAX                      \
+     + CT_PROBE_LIT("\",\"slots\":[") + CT_PROBE_LIT("]}"))
+/* Hook scalars (varidx_inflight, hits, misses, lookups, ct_digest) and the
+ * handler's binding/cycle_pool/arm_applied members and closing brace. */
+#define CT_PROBE_TAIL_MAX                                                    \
+    (5 * (NGX_INT_T_LEN + 24) + 2 * (CT_PROBE_PTR_MAX + 24)                  \
+     + NGX_INT_T_LEN + 24 + 1)
+
+
+/* Upper bound of the registry text for a zone: zero when the registry is not
+ * rendered (no initialised zone), else head plus capacity widest rows. */
+static size_t
+ngx_http_cache_turbo_probe_registry_bound(ngx_shm_zone_t *zone)
+{
+    ngx_http_cache_turbo_zone_t *z;
+
+    z = zone->data;
+    if (z == NULL || z->nstripes == 0 || ngx_http_cache_turbo_zone_sh(z) == NULL) {
+        return 0;
+    }
+    return CT_PROBE_HEAD_MAX
+           + ngx_http_cache_turbo_zone_sh(z)->vhost_capacity * CT_PROBE_SLOT_MAX;
+}
+
+
 /*
  * Append this module's shared counters to the probe's "zone" object.
  *
@@ -495,11 +534,13 @@ ngx_http_cache_turbo_probe(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
  *
  * Buffer sizing: NGX_TEST_PROBE_JSON_MAX covers the generic document; the zone
  * name is rendered escaped (up to 6x raw, \u00XX being the longest expansion).
- * Registry space covers 1024 slots with 255-byte hex labels and fixed fields;
- * the trailing allowance covers scalar counters and configuration pointers.
- * Undersizing truncates the JSON --
+ * Registry space is the configured slot capacity (immutable, validated <= 1024
+ * at init) times the widest slot row (255-byte hex label, widest counters and
+ * pointers) plus the registry header; the writers render at most vhost_count
+ * <= vhost_capacity rows. CT_PROBE_TAIL_MAX covers the hook scalars and the
+ * handler's own trailing members. Undersizing truncates the JSON --
  * ngx_slprintf stops at `last` -- which surfaces as a parse error on EVERY
- * case rather than a wrong assertion on one, so it is deliberately oversized.
+ * case rather than a wrong assertion on one.
  */
 static ngx_int_t
 ngx_http_cache_turbo_probe_handler(ngx_http_request_t *r)
@@ -576,20 +617,23 @@ ngx_http_cache_turbo_probe_handler(ngx_http_request_t *r)
     }
 #endif
 
-    /* 1024 slots, each at most 255 hex-encoded bytes plus fixed fields. */
-    size = NGX_TEST_PROBE_JSON_MAX + 1024 * 768 + 256;
+    size = NGX_TEST_PROBE_JSON_MAX + CT_PROBE_TAIL_MAX;
     if (ngx_http_cache_turbo_probe_zone != NULL) {
         size += ngx_http_cache_turbo_probe_zone->shm.name.len * 6 + 64;
+        size += ngx_http_cache_turbo_probe_registry_bound(
+                    ngx_http_cache_turbo_probe_zone);
     }
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
     && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
     size += (size_t) (fa_last - fa);
 #endif
 
-    buf = ngx_pnalloc(r->pool, size);
-    if (buf == NULL) {
+    /* Render straight into the response buffer: no second copy on GET. */
+    b = ngx_create_temp_buf(r->pool, size);
+    if (b == NULL) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
+    buf = b->pos;
 
     last = ngx_test_probe_json(buf, buf + size,
                                ngx_http_cache_turbo_probe_zone);
@@ -620,12 +664,7 @@ ngx_http_cache_turbo_probe_handler(ngx_http_request_t *r)
         return ngx_http_send_header(r);
     }
 
-    b = ngx_create_temp_buf(r->pool, len);
-    if (b == NULL) {
-        return NGX_HTTP_INTERNAL_SERVER_ERROR;
-    }
-
-    b->last = ngx_cpymem(b->pos, buf, len);
+    b->last = last;
     b->memory = 1;
     b->last_buf = (r == r->main) ? 1 : 0;
     b->last_in_chain = 1;

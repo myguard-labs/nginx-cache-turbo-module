@@ -307,11 +307,58 @@ quoted_decoded(void)
           "quoted-pair-wrong-version");
 }
 
+/* Scheme echoed in the OpenMetrics Content-Type for one query + Accept. */
+static unsigned
+echoed_escaping(const char *query, const char *accept)
+{
+    ct_stats_negotiate_t s;
+    ct_stats_negotiate_init(&s, U(query), strlen(query));
+    if (accept != NULL) {
+        header(&s, accept);
+    }
+    return ct_stats_negotiate_escaping(&s, ct_stats_negotiate_final(&s));
+}
+
 /* Prometheus 3 offers OpenMetrics 1.0.0 with a name escaping scheme. */
 static void
 escaping(void)
 {
     ct_stats_negotiate_t s;
+    check(echoed_escaping("", OM ";version=1.0.0;escaping=allow-utf-8")
+          == CT_ESCAPING_ALLOW_UTF_8, "echo-allow-utf-8");
+    check(echoed_escaping("", OM ";version=1.0.0;escaping=underscores")
+          == CT_ESCAPING_UNDERSCORES, "echo-underscores");
+    check(echoed_escaping("", OM ";version=1.0.0;ESCAPING=\"values\"")
+          == CT_ESCAPING_VALUES, "echo-values-quoted");
+    /* Default: no escaping requested, nothing echoed. */
+    check(echoed_escaping("", OM) == CT_ESCAPING_NONE, "echo-default-none");
+    check(echoed_escaping("", NULL) == CT_ESCAPING_NONE, "echo-no-accept");
+    /* Only the winning OpenMetrics range counts (equal specificity here, so
+     * the higher weight wins). */
+    check(echoed_escaping("", OM ";escaping=values;q=0.4," OM ";version=1.0.0;q=0.8")
+          == CT_ESCAPING_NONE, "echo-loser-range-ignored");
+    check(echoed_escaping("", OM ";version=1.0.0;q=0.4," OM ";escaping=values;q=0.8")
+          == CT_ESCAPING_VALUES, "echo-winner-range");
+    /* Not OpenMetrics, rejected scheme, or explicit/invalid selection. */
+    check(echoed_escaping("", TEXT ";q=0.9,"
+                          OM ";escaping=values;q=0.1") == CT_ESCAPING_NONE,
+          "echo-text-wins");
+    check(echoed_escaping("", OM ";escaping=dots") == CT_ESCAPING_NONE,
+          "echo-rejected-scheme");
+    check(echoed_escaping("format=prometheus", OM ";escaping=values")
+          == CT_ESCAPING_NONE, "echo-explicit-format");
+    check(echoed_escaping("", OM ";escaping=values,bad;") == CT_ESCAPING_NONE,
+          "echo-malformed-accept");
+    /* Conflicting repeats cannot both hold: the range is unsupported and the
+     * text alternative wins; an identical repeat stays supported. */
+    check(echoed_escaping("", OM ";escaping=values;escaping=underscores,"
+                          TEXT ";q=0.5") == CT_ESCAPING_NONE,
+          "echo-conflict-escaping");
+    check(select_format("", OM ";escaping=values;escaping=underscores,"
+                        TEXT ";q=0.5") == CT_STATS_PROMETHEUS,
+          "conflict-escaping-selects-text");
+    check(echoed_escaping("", OM ";escaping=values;escaping=values")
+          == CT_ESCAPING_VALUES, "echo-repeat-same-escaping");
     check(select_format("", OM ";version=1.0.0;escaping=allow-utf-8")
           == CT_STATS_OPENMETRICS, "escaping-allow-utf-8");
     check(select_format("", OM ";version=1.0.0;escaping=underscores")

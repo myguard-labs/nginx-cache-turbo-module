@@ -61,9 +61,16 @@ def test_known_red_rows_name_real_cases_and_props() -> None:
 
 
 SINGLE_FAIL = {"P4-victim", "P7-sanitizer"}
+# HARD-R3 emptied the real tables; the classification mechanism is still
+# exercised against a synthetic row so a future known-red row stays covered.
+_ROW = frozenset({"P7-sanitizer"})
+_ROW_SINGLE = frozenset({"P7-sanitizer", "P4-victim"})
 
 
-def test_single_process_variant_classifies_known_red() -> None:
+def test_single_process_variant_classifies_known_red(monkeypatch) -> None:
+    monkeypatch.setitem(hh.HTTP_KNOWN_RED_UBSAN, "HR-HTTP10-NOHOST", _ROW)
+    monkeypatch.setitem(hh.HTTP_KNOWN_RED_UBSAN_SINGLE, "HR-HTTP10-NOHOST",
+                        _ROW_SINGLE)
     known = hh.known_red(True, True)
     assert hh.classify("HR-HTTP10-NOHOST", SINGLE_FAIL, known) == "known-red"
     assert hh.classify("HR-HTTP10-NOHOST", {"P7-sanitizer"},
@@ -73,7 +80,10 @@ def test_single_process_variant_classifies_known_red() -> None:
                        known) == "known-red-drift"
 
 
-def test_single_process_set_on_multi_worker_is_drift() -> None:
+def test_single_process_set_on_multi_worker_is_drift(monkeypatch) -> None:
+    monkeypatch.setitem(hh.HTTP_KNOWN_RED_UBSAN, "HR-HTTP10-NOHOST", _ROW)
+    monkeypatch.setitem(hh.HTTP_KNOWN_RED_UBSAN_SINGLE, "HR-HTTP10-NOHOST",
+                        _ROW_SINGLE)
     known = hh.known_red(True, False)
     assert hh.classify("HR-HTTP10-NOHOST", SINGLE_FAIL,
                        known) == "known-red-drift"
@@ -81,11 +91,12 @@ def test_single_process_set_on_multi_worker_is_drift() -> None:
                        known) == "known-red"
 
 
-def test_plain_build_has_no_known_red_row() -> None:
-    for single in (False, True):
-        known = hh.known_red(False, single)
-        assert "HR-HTTP10-NOHOST" not in known
-        assert hh.classify("HR-HTTP10-NOHOST", set(), known) == "green"
+def test_http10_nohost_has_no_known_red_row() -> None:
+    for ubsan in (False, True):
+        for single in (False, True):
+            known = hh.known_red(ubsan, single)
+            assert "HR-HTTP10-NOHOST" not in known
+            assert hh.classify("HR-HTTP10-NOHOST", set(), known) == "green"
 
 
 @pytest.mark.parametrize("text,want", [

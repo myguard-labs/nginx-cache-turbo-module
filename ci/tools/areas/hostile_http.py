@@ -287,26 +287,21 @@ def build_cases() -> list[Case]:
 
 
 # Known defects: case id -> the properties it fails today (filled from runs;
-# see the evidence file).  HARD-R3 removes a row when it fixes the defect.
+# see the evidence file).  A fix removes its row.
 HTTP_KNOWN_RED: dict[str, frozenset[str]] = {}
 
 # Known defects only a UBSan build can observe (on a plain build the case is
 # green, so the row must not apply there or it would read as an xpass).
-# HR-HTTP10-NOHOST: HTTP/1.0 without Host leaves r->headers_in.server.data
-# NULL and the default-key build copies it (memcpy(k, NULL, 0), UB); UBSan
-# halts the worker mid-request.  Evidence: HARD-R1 section.
-HTTP_KNOWN_RED_UBSAN: dict[str, frozenset[str]] = {
-    "HR-HTTP10-NOHOST": frozenset({"P7-sanitizer"}),
-}
+# Empty: HR-HTTP10-NOHOST (memcpy(k, NULL, 0) in the default-key build) was
+# fixed by HARD-R3.  Evidence: HARD-R1 section of the HARD-L2 evidence file.
+HTTP_KNOWN_RED_UBSAN: dict[str, frozenset[str]] = {}
 
 
-# Single-process variant (master_process off): the UBSan halt kills the whole
-# server, so the same-connection victim fails too (P4-victim).  These rows
-# replace the HTTP_KNOWN_RED_UBSAN row only in single-process mode; the
+# Single-process variant (master_process off): a UBSan halt kills the whole
+# server, so the same-connection victim fails too (P4-victim).  A row here
+# replaces the HTTP_KNOWN_RED_UBSAN row only in single-process mode; the
 # multi-worker expectation stays narrow, so P4-victim there is drift.
-HTTP_KNOWN_RED_UBSAN_SINGLE: dict[str, frozenset[str]] = {
-    "HR-HTTP10-NOHOST": frozenset({"P7-sanitizer", "P4-victim"}),
-}
+HTTP_KNOWN_RED_UBSAN_SINGLE: dict[str, frozenset[str]] = {}
 
 
 def known_red(ubsan: bool,
