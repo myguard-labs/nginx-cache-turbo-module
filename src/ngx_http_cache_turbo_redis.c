@@ -107,6 +107,16 @@ typedef struct {
      * when shared write failure dispatch nests an op-specific finish. */
     unsigned                     unconnected:1;
 
+    /* CT-STATS-VHOST-BACKEND: first-wins failure reason (NGX_HTTP_CACHE_TURBO_
+     * L2_REASON_*, 0 = none) tagged at the terminal branch points below, and
+     * the vhost slot of the issuing location, copied at op_create so no reply
+     * path ever reads clcf/r for it (a fire-and-forget op outlives its
+     * request). l2_account() turns reason into one slot increment; accounted
+     * latches it so op_done and a launch failure can never both count. */
+    unsigned                     reason:3;
+    unsigned                     accounted:1;
+    ngx_http_cache_turbo_vhost_slot_t *vhost;
+
     /* AUTH/SELECT preamble (v5 DSN). When the backend needs auth or a non-zero
      * db, `preamble` holds the pipelined AUTH (+SELECT) RESP; it is written
      * first and its `preamble_replies` simple replies consumed before `command`
@@ -278,6 +288,8 @@ static void ngx_http_cache_turbo_redis_read_scan(ngx_event_t *rev);
 static void ngx_http_cache_turbo_redis_lock_finish(
     ngx_http_cache_turbo_redis_op_t *op, ngx_int_t result);
 static void ngx_http_cache_turbo_redis_op_done(
+    ngx_http_cache_turbo_redis_op_t *op);
+static void ngx_http_cache_turbo_redis_l2_account(
     ngx_http_cache_turbo_redis_op_t *op);
 static void ngx_http_cache_turbo_redis_get_finish(
     ngx_http_cache_turbo_redis_op_t *op, ngx_int_t result,
@@ -977,6 +989,8 @@ ngx_http_cache_turbo_redis_backoff_fail(ngx_http_cache_turbo_redis_op_t *op)
     }
 
     op->unconnected = 0;
+    ngx_http_cache_turbo_l2_reason(op,
+        NGX_HTTP_CACHE_TURBO_L2_REASON_CONNECT);
     if (op->clcf != NULL) {
         ngx_http_cache_turbo_redis_backoff_arm(&op->clcf->redis_addr,
             op->clcf->redis_connect_backoff);
@@ -1007,6 +1021,8 @@ ngx_http_cache_turbo_redis_connect(ngx_http_cache_turbo_redis_op_t *op,
             ngx_close_connection(op->peer.connection);
             op->peer.connection = NULL;
         }
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_CONNECT);
         if (op->clcf != NULL) {
             ngx_http_cache_turbo_redis_backoff_arm(addr,
                 op->clcf->redis_connect_backoff);
@@ -1039,6 +1055,8 @@ ngx_http_cache_turbo_redis_connect(ngx_http_cache_turbo_redis_op_t *op,
          * connection is finally closed (op_done non-park / ka_drop). */
         c->pool = ngx_create_pool(ngx_pagesize, ngx_cycle->log);
         if (c->pool == NULL) {
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
             ngx_close_connection(c);
             op->peer.connection = NULL;
             return NGX_ERROR;
@@ -1194,6 +1212,9 @@ ngx_http_cache_turbo_redis_launch(ngx_http_cache_turbo_redis_op_t *op,
     && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
         ngx_atomic_fetch_add(&ngx_http_cache_turbo_redis_test_backoff_skips, 1);
 #endif
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF);
+        ngx_http_cache_turbo_redis_l2_account(op);
         return NGX_ERROR;
     }
 
@@ -1229,6 +1250,9 @@ ngx_http_cache_turbo_redis_launch(ngx_http_cache_turbo_redis_op_t *op,
     if (rc == NGX_ERROR) {
         /* STAB-2: fail closed. Connecting without the AUTH/SELECT preamble
          * would authenticate nothing and, for db > 0, silently target db 0. */
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+        ngx_http_cache_turbo_redis_l2_account(op);
         return NGX_ERROR;
     }
     if (rc == NGX_OK) {
@@ -1236,8 +1260,16 @@ ngx_http_cache_turbo_redis_launch(ngx_http_cache_turbo_redis_op_t *op,
         op->in_preamble = 1;
     }
 
-    return ngx_http_cache_turbo_redis_connect(op, &clcf->redis_addr,
-               read_handler);
+    /* A failed start never reaches op_done (the issuer destroys op->pool), so
+     * its connect()-tagged reason is accounted here, once. */
+    if (ngx_http_cache_turbo_redis_connect(op, &clcf->redis_addr, read_handler)
+        != NGX_OK)
+    {
+        ngx_http_cache_turbo_redis_l2_account(op);
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
 }
 
 
@@ -1255,6 +1287,8 @@ ngx_http_cache_turbo_redis_tls_handshake(ngx_event_t *ev)
     if (c->read->timedout || c->write->timedout) {
         ngx_log_error(NGX_LOG_INFO, c->log, NGX_ETIMEDOUT,
                       "cache_turbo: redis TLS handshake timed out");
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT);
         ngx_http_cache_turbo_redis_op_fail(op);
         return;
     }
@@ -1263,6 +1297,8 @@ ngx_http_cache_turbo_redis_tls_handshake(ngx_event_t *ev)
         if (ngx_ssl_create_connection(op->clcf->redis_ssl, c,
                 NGX_SSL_BUFFER|NGX_SSL_CLIENT) != NGX_OK)
         {
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
             ngx_http_cache_turbo_redis_op_fail(op);
             return;
         }
@@ -1301,6 +1337,8 @@ ngx_http_cache_turbo_redis_tls_handshake_done(ngx_connection_t *c)
     ngx_http_cache_turbo_redis_op_t  *op = c->data;
 
     if (!c->ssl->handshaked) {
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_AUTH_TLS);
         ngx_http_cache_turbo_redis_op_fail(op);
         return;
     }
@@ -1313,12 +1351,16 @@ ngx_http_cache_turbo_redis_tls_handshake_done(ngx_connection_t *c)
         if (SSL_get_verify_result(c->ssl->connection) != X509_V_OK) {
             ngx_log_error(NGX_LOG_ERR, c->log, 0,
                           "cache_turbo: redis TLS certificate verify failed");
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_AUTH_TLS);
             ngx_http_cache_turbo_redis_op_fail(op);
             return;
         }
         if (name.len && ngx_ssl_check_host(c, &name) != NGX_OK) {
             ngx_log_error(NGX_LOG_ERR, c->log, 0,
                           "cache_turbo: redis TLS host \"%V\" mismatch", &name);
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_AUTH_TLS);
             ngx_http_cache_turbo_redis_op_fail(op);
             return;
         }
@@ -1361,6 +1403,7 @@ ngx_http_cache_turbo_redis_op_create(ngx_http_cache_turbo_loc_conf_t *clcf)
     op->pool = pool;
     op->rpool = pool;                      /* scan_del re-points this per page */
     op->timeout = clcf->redis_timeout;
+    op->vhost = clcf->vhost_binding != NULL ? clcf->vhost_binding->slot : NULL;
 
     return op;
 }
@@ -2766,6 +2809,8 @@ ngx_http_cache_turbo_redis_write(ngx_event_t *wev)
     if (wev->timedout) {
         ngx_log_error(NGX_LOG_INFO, c->log, NGX_ETIMEDOUT,
                       "cache_turbo: redis write timed out");
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT);
         ngx_http_cache_turbo_redis_op_fail(op);
         return;
     }
@@ -2783,6 +2828,8 @@ ngx_http_cache_turbo_redis_write(ngx_event_t *wev)
      * event delivers the reply bytes on its own. */
     if (b->pos == b->last) {
         if (ngx_handle_write_event(wev, 0) != NGX_OK) {
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
             ngx_http_cache_turbo_redis_op_fail(op);
         }
         return;
@@ -2794,6 +2841,8 @@ ngx_http_cache_turbo_redis_write(ngx_event_t *wev)
 
         if (n == NGX_AGAIN) {
             if (ngx_handle_write_event(wev, 0) != NGX_OK) {
+                ngx_http_cache_turbo_l2_reason(op,
+                    NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
                 ngx_http_cache_turbo_redis_op_fail(op);
             }
             return;
@@ -2822,6 +2871,8 @@ ngx_http_cache_turbo_redis_write(ngx_event_t *wev)
         ngx_del_timer(wev);
     }
     if (ngx_handle_write_event(wev, 0) != NGX_OK) {
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
         ngx_http_cache_turbo_redis_op_fail(op);
         return;
     }
@@ -2860,6 +2911,8 @@ ngx_http_cache_turbo_redis_read_preamble(ngx_event_t *rev)
     if (rev->timedout) {
         ngx_log_error(NGX_LOG_INFO, c->log, NGX_ETIMEDOUT,
                       "cache_turbo: redis AUTH/SELECT timed out");
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT);
         ngx_http_cache_turbo_redis_op_fail(op);
         return;
     }
@@ -2867,6 +2920,8 @@ ngx_http_cache_turbo_redis_read_preamble(ngx_event_t *rev)
     for ( ;; ) {
         if (op->recv_len >= sizeof(op->recv)) {
             /* preamble replies should never be this large */
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
             ngx_http_cache_turbo_redis_op_fail(op);
             return;
         }
@@ -2876,6 +2931,8 @@ ngx_http_cache_turbo_redis_read_preamble(ngx_event_t *rev)
 
         if (n == NGX_AGAIN) {
             if (ngx_handle_read_event(rev, 0) != NGX_OK) {
+                ngx_http_cache_turbo_l2_reason(op,
+                    NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
                 ngx_http_cache_turbo_redis_op_fail(op);
             }
             return;
@@ -2911,6 +2968,8 @@ ngx_http_cache_turbo_redis_read_preamble(ngx_event_t *rev)
                 ngx_log_error(NGX_LOG_ERR, c->log, 0,
                     "cache_turbo: redis AUTH/SELECT rejected: %*s",
                     (size_t) (crlf - p > 96 ? 96 : crlf - p), p);
+                ngx_http_cache_turbo_l2_reason(op,
+                    NGX_HTTP_CACHE_TURBO_L2_REASON_AUTH_TLS);
                 ngx_http_cache_turbo_redis_op_fail(op);
                 return;
             }
@@ -2968,6 +3027,8 @@ ngx_http_cache_turbo_redis_read_drain(ngx_event_t *rev)
     if (rev->timedout) {
         ngx_log_error(NGX_LOG_INFO, c->log, NGX_ETIMEDOUT,
                       "cache_turbo: redis read timed out");
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT);
         ngx_http_cache_turbo_redis_backoff_fail(op);
         ngx_http_cache_turbo_redis_op_done(op);   /* clean stays 0: not pooled */
         return;
@@ -2978,6 +3039,8 @@ ngx_http_cache_turbo_redis_read_drain(ngx_event_t *rev)
             /* Replies to our fire-and-forget commands (integers, +OK, a short
              * -ERR) never fill the scratch buffer; if one somehow does, just
              * don't pool the connection rather than grow it unbounded. */
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
             ngx_http_cache_turbo_redis_backoff_fail(op);
             ngx_http_cache_turbo_redis_op_done(op);
             return;
@@ -2988,6 +3051,8 @@ ngx_http_cache_turbo_redis_read_drain(ngx_event_t *rev)
 
         if (n == NGX_AGAIN) {
             if (ngx_handle_read_event(rev, 0) != NGX_OK) {
+                ngx_http_cache_turbo_l2_reason(op,
+                    NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
                 ngx_http_cache_turbo_redis_backoff_fail(op);
                 ngx_http_cache_turbo_redis_op_done(op);
             }
@@ -2995,7 +3060,9 @@ ngx_http_cache_turbo_redis_read_drain(ngx_event_t *rev)
         }
         if (n == NGX_ERROR || n == 0) {
             /* Peer closed/errored before all replies framed: don't pool. */
-            ngx_http_cache_turbo_redis_backoff_fail(op);
+            ngx_http_cache_turbo_redis_backoff_fail(op);   /* CONNECT, or: */
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
             ngx_http_cache_turbo_redis_op_done(op);
             return;
         }
@@ -3025,6 +3092,8 @@ ngx_http_cache_turbo_redis_read_drain(ngx_event_t *rev)
             }
             if (rc == NGX_DECLINED) {
                 /* Malformed reply: drain is best-effort, don't pool. */
+                ngx_http_cache_turbo_l2_reason(op,
+                    NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
                 ngx_http_cache_turbo_redis_backoff_fail(op);
                 ngx_http_cache_turbo_redis_op_done(op);
                 return;
@@ -3036,6 +3105,8 @@ ngx_http_cache_turbo_redis_read_drain(ngx_event_t *rev)
                  * per-page UNLINK) reports NGX_ERROR rather than treating
                  * "the server answered" as "the delete happened". */
                 op->drain_failed = 1;
+                ngx_http_cache_turbo_l2_reason(op,
+                    NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
                 ngx_log_error(NGX_LOG_INFO, c->log, 0,
                               "cache_turbo: redis command error: %*s",
                               (size_t) (next - p > 64 ? 64 : next - p), p);
@@ -3051,6 +3122,8 @@ ngx_http_cache_turbo_redis_read_drain(ngx_event_t *rev)
         if (p != last) {
             /* Extra buffered bytes are an unexpected partial/additional reply.
              * Closing is the only safe boundary; pooling would discard them. */
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
             ngx_http_cache_turbo_redis_backoff_fail(op);
             ngx_http_cache_turbo_redis_op_done(op);
             return;
@@ -3125,6 +3198,8 @@ ngx_http_cache_turbo_redis_fill(ngx_http_cache_turbo_redis_op_t *op,
 
     if (op->rlen == op->rcap) {
         if (op->rcap >= op->reply_max) {
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
             return NGX_ERROR;
         }
         ncap = op->rcap * 2;
@@ -3133,6 +3208,8 @@ ngx_http_cache_turbo_redis_fill(ngx_http_cache_turbo_redis_op_t *op,
         }
         nbuf = ngx_pnalloc(op->rpool, ncap);
         if (nbuf == NULL) {
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
             return NGX_ERROR;
         }
         ngx_memcpy(nbuf, op->rbuf, op->rlen);
@@ -3144,11 +3221,19 @@ ngx_http_cache_turbo_redis_fill(ngx_http_cache_turbo_redis_op_t *op,
 
     if (n == NGX_AGAIN) {
         if (ngx_handle_read_event(rev, 0) != NGX_OK) {
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
             return NGX_ERROR;
         }
         return NGX_AGAIN;
     }
     if (n == NGX_ERROR || n == 0) {
+        /* Before any reply byte the caller's terminal backoff_fail() tags
+         * CONNECT; after one, the peer dropped a live exchange. */
+        if (!op->unconnected) {
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+        }
         return NGX_ERROR;
     }
 
@@ -3330,6 +3415,8 @@ ngx_http_cache_turbo_redis_read_get(ngx_event_t *rev)
     if (rev->timedout) {
         ngx_log_error(NGX_LOG_INFO, c->log, NGX_ETIMEDOUT,
                       "cache_turbo: redis GET timed out");
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT);
         /* L13: transport failure, NOT a definitive miss -- must not arm the memo */
         ngx_http_cache_turbo_redis_get_finish(op, NGX_ERROR, NULL, 0);
         return;
@@ -3354,8 +3441,14 @@ ngx_http_cache_turbo_redis_read_get(ngx_event_t *rev)
         /* A hit or a nil means a complete, well-formed reply was consumed: the
          * connection is at a clean boundary and may be pooled (v15). NGX_ERROR
          * (malformed / error reply) leaves the stream at an UNKNOWN offset, so
-         * the connection must NOT be pooled -- a later op would resync mid-reply. */
+         * the connection must NOT be pooled -- a later op would resync mid-reply.
+         * A RESP error type byte is a framed error reply (OTHER); any other
+         * parse failure is a framing violation (PROTOCOL). */
         if (rc == NGX_ERROR) {
+            ngx_http_cache_turbo_l2_reason(op,
+                (op->rlen > 0 && op->rbuf[0] == '-')
+                ? NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER
+                : NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
             ngx_http_cache_turbo_redis_get_finish(op, NGX_ERROR, NULL, 0);
             return;
         }
@@ -3934,6 +4027,8 @@ ngx_http_cache_turbo_redis_read_scan(ngx_event_t *rev)
     if (rev->timedout) {
         ngx_log_error(NGX_LOG_INFO, c->log, NGX_ETIMEDOUT,
                       "cache_turbo: redis SCAN timed out");
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT);
         ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
         return;
     }
@@ -3961,6 +4056,10 @@ ngx_http_cache_turbo_redis_read_scan(ngx_event_t *rev)
             continue;                      /* read more before parsing */
         }
         if (rc != NGX_OK || next != op->rbuf + op->rlen) {
+            ngx_http_cache_turbo_l2_reason(op,
+                (op->rlen > 0 && op->rbuf[0] == '-')
+                ? NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER
+                : NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
             /* SCAN is likewise one request/reply per connection.  Reject a
              * complete first frame followed by any unconsumed bytes. */
             ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
@@ -3969,6 +4068,10 @@ ngx_http_cache_turbo_redis_read_scan(ngx_event_t *rev)
 
         rc = ngx_http_cache_turbo_redis_parse_scan(op, &cursor, &keys, &nkeys);
         if (rc != NGX_OK) {
+            ngx_http_cache_turbo_l2_reason(op,
+                (op->rlen > 0 && op->rbuf[0] == '-')
+                ? NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER
+                : NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
             ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
             return;
         }
@@ -4094,6 +4197,8 @@ ngx_http_cache_turbo_redis_read_scan(ngx_event_t *rev)
          * after — and must be dropped, or the walk grows without bound. */
         np = ngx_create_pool(ngx_pagesize, ngx_cycle->log);
         if (np == NULL) {
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
             ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
             return;
         }
@@ -4103,6 +4208,8 @@ ngx_http_cache_turbo_redis_read_scan(ngx_event_t *rev)
                     ngx_min(ngx_pagesize * 4, op->reply_max)) : NULL;
         if (rbuf == NULL) {
             ngx_destroy_pool(np);
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
             ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
             return;
         }
@@ -4448,6 +4555,8 @@ ngx_http_cache_turbo_redis_sscan_advance(
      * bound. op->sscan_key lives in op->pool and survives the rotation. */
     np = ngx_create_pool(ngx_pagesize, ngx_cycle->log);
     if (np == NULL) {
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
         ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
         return;
     }
@@ -4457,6 +4566,8 @@ ngx_http_cache_turbo_redis_sscan_advance(
                 ngx_min(ngx_pagesize * 4, op->reply_max)) : NULL;
     if (rbuf == NULL) {
         ngx_destroy_pool(np);
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
         ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
         return;
     }
@@ -4511,6 +4622,8 @@ ngx_http_cache_turbo_redis_sscan_advance(
     c->read->ready = 0;
 
     if (ngx_handle_read_event(c->read, 0) != NGX_OK) {
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
         ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
         return;
     }
@@ -4634,6 +4747,8 @@ ngx_http_cache_turbo_redis_read_sscan(ngx_event_t *rev)
                           "SUSPENDED walk; the resume will abandon it");
             op->scan_status = NGX_ERROR;
             op->resume_doomed = 1;
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT);
         }
         return;
     }
@@ -4645,6 +4760,8 @@ ngx_http_cache_turbo_redis_read_sscan(ngx_event_t *rev)
     if (rev->timedout) {
         ngx_log_error(NGX_LOG_INFO, c->log, NGX_ETIMEDOUT,
                       "cache_turbo: redis SSCAN timed out");
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT);
         ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
         return;
     }
@@ -4666,6 +4783,10 @@ ngx_http_cache_turbo_redis_read_sscan(ngx_event_t *rev)
             continue;                      /* read more before parsing */
         }
         if (rc != NGX_OK || next != op->rbuf + op->rlen) {
+            ngx_http_cache_turbo_l2_reason(op,
+                (op->rlen > 0 && op->rbuf[0] == '-')
+                ? NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER
+                : NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
             /* One command owns this connection. Accepting a valid first frame
              * while ignoring trailing bytes would turn a desynchronised reply
              * into a successful purge enumeration. */
@@ -4680,6 +4801,10 @@ ngx_http_cache_turbo_redis_read_sscan(ngx_event_t *rev)
         rc = ngx_http_cache_turbo_redis_parse_scan(op, &cursor, &members,
                                                    &nmembers);
         if (rc != NGX_OK) {
+            ngx_http_cache_turbo_l2_reason(op,
+                (op->rlen > 0 && op->rbuf[0] == '-')
+                ? NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER
+                : NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
             ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
             return;
         }
@@ -4952,12 +5077,65 @@ ngx_http_cache_turbo_redis_walk_finish(
 }
 
 
+/* CT-STATS-VHOST-BACKEND: turn op->reason into exactly one increment of the
+ * issuing vhost slot's redis counters. Called from op_done() and from the
+ * launch() failure branches (a failed start never reaches op_done); the
+ * accounted latch makes a second call a no-op whichever ran first. reason 0
+ * (the op succeeded) and an op without a slot count nothing. */
+static void
+ngx_http_cache_turbo_redis_l2_account(ngx_http_cache_turbo_redis_op_t *op)
+{
+    ngx_atomic_t                          *n;
+    ngx_http_cache_turbo_vhost_backend_t  *b;
+
+    if (op->accounted) {
+        return;
+    }
+
+    op->accounted = 1;
+
+    if (op->vhost == NULL) {
+        return;
+    }
+
+    b = &op->vhost->redis;
+
+    switch (op->reason) {
+    case NGX_HTTP_CACHE_TURBO_L2_REASON_CONNECT:
+        n = &b->connect;
+        break;
+    case NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT:
+        n = &b->timeout;
+        break;
+    case NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL:
+        n = &b->protocol;
+        break;
+    case NGX_HTTP_CACHE_TURBO_L2_REASON_AUTH_TLS:
+        n = &b->auth_tls;
+        break;
+    case NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF:
+        n = &b->backoff;
+        break;
+    case NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER:
+        n = &b->other;
+        break;
+    default:
+        return;
+    }
+
+    (void) ngx_atomic_fetch_add(n, 1);
+}
+
 /* SET path teardown: close the connection and free the op pool. */
 static void
 ngx_http_cache_turbo_redis_op_done(ngx_http_cache_turbo_redis_op_t *op)
 {
     ngx_pool_t        *pool = op->pool;
     ngx_connection_t  *c = op->peer.connection;
+
+    /* CT-STATS-VHOST-BACKEND: every live op reaches this teardown exactly
+     * once (it destroys op->pool), so its failure reason is counted here. */
+    ngx_http_cache_turbo_redis_l2_account(op);
 
     /* CT-SSCAN-TERMINATE-LEAK: this op is about to die, so its r->pool cleanup
      * must not survive it. Left registered, walk_detach would run at the
@@ -5089,6 +5267,8 @@ ngx_http_cache_turbo_redis_get_finish(ngx_http_cache_turbo_redis_op_t *op,
      * only a genuine connect-phase failure can. */
     if (result == NGX_ERROR) {
         ngx_http_cache_turbo_redis_backoff_fail(op);
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
     }
 
     /* GET-WRONG-KEY: a value not bound to the digest this GET asked for
@@ -5109,6 +5289,8 @@ ngx_http_cache_turbo_redis_get_finish(ngx_http_cache_turbo_redis_op_t *op,
              * a miss here would arm a memo asserting the key is ABSENT, which is
              * the exact opposite of what L2 just told us. NGX_ERROR: unknown. */
             result = NGX_ERROR;
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
         } else {
             ngx_memcpy(copy, blob, blob_len);
             /* P4-3: these bytes came from L2 -- a writer this worker does not
@@ -5160,7 +5342,7 @@ ngx_http_cache_turbo_redis_read_lock(ngx_event_t *rev)
 {
     ssize_t                           n;
     ngx_int_t                         rc;
-    u_char                           *next;
+    u_char                           *next = NULL;
     ngx_connection_t                 *c;
     ngx_http_cache_turbo_redis_op_t  *op;
 
@@ -5170,6 +5352,8 @@ ngx_http_cache_turbo_redis_read_lock(ngx_event_t *rev)
     if (rev->timedout) {
         ngx_log_error(NGX_LOG_INFO, c->log, NGX_ETIMEDOUT,
                       "cache_turbo: redis lock timed out");
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT);
         ngx_http_cache_turbo_redis_lock_finish(op, NGX_ERROR);
         return;
     }
@@ -5188,6 +5372,8 @@ ngx_http_cache_turbo_redis_read_lock(ngx_event_t *rev)
             /* A SET NX PX reply is "+OK\r\n", "$-1\r\n" or a short -ERR; it
              * never fills the scratch buffer. If one somehow does, fail the
              * lock rather than grow the buffer or pool an unframed stream. */
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
             ngx_http_cache_turbo_redis_lock_finish(op, NGX_ERROR);
             return;
         }
@@ -5197,6 +5383,8 @@ ngx_http_cache_turbo_redis_read_lock(ngx_event_t *rev)
 
         if (n == NGX_AGAIN) {
             if (ngx_handle_read_event(rev, 0) != NGX_OK) {
+                ngx_http_cache_turbo_l2_reason(op,
+                    NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
                 ngx_http_cache_turbo_redis_lock_finish(op, NGX_ERROR);
             }
             return;
@@ -5226,6 +5414,8 @@ ngx_http_cache_turbo_redis_read_lock(ngx_event_t *rev)
         if (rc == NGX_DECLINED || next != op->recv + op->recv_len) {
             /* Malformed, or a complete reply with trailing bytes behind it:
              * either way the offset is unknown -- do not pool. */
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
             ngx_http_cache_turbo_redis_lock_finish(op, NGX_ERROR);
             return;
         }
@@ -5256,6 +5446,10 @@ ngx_http_cache_turbo_redis_read_lock(ngx_event_t *rev)
             rc = NGX_DECLINED;             /* nil: a peer holds the lock */
         } else {
             rc = NGX_ERROR;                /* -ERR / foreign reply: unusable */
+            ngx_http_cache_turbo_l2_reason(op,
+                op->recv[0] == '-'
+                ? NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER
+                : NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
         }
 
         if (rc != NGX_ERROR || op->recv[0] == '-') {
@@ -5286,6 +5480,8 @@ ngx_http_cache_turbo_redis_lock_finish(ngx_http_cache_turbo_redis_op_t *op,
      * calls this directly instead of through op_fail(). */
     if (result == NGX_ERROR) {
         ngx_http_cache_turbo_redis_backoff_fail(op);
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
     }
 
     ctx->lock_result = result;
@@ -5318,6 +5514,8 @@ static void
 ngx_http_cache_turbo_redis_op_fail(ngx_http_cache_turbo_redis_op_t *op)
 {
     ngx_http_cache_turbo_redis_backoff_fail(op);
+    ngx_http_cache_turbo_l2_reason(op,
+        NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
 
     if (op->members_cb) {
         ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);

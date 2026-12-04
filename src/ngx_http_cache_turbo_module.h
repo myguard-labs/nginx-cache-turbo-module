@@ -2703,6 +2703,11 @@ typedef struct {
     u_char                  *l2_blob;     /* L2-hit blob, copied to r->pool  */
     size_t                   l2_blob_len;
     unsigned                 l2_miss_counted:1;/* l2_misses stat already bumped*/
+    /* CT-STATS-VHOST-BACKEND: the header filter already classified this
+     * origin response into the vhost slot's origin_transport/origin_http_5xx
+     * (or decided it counts as neither); a second header-filter pass on the
+     * same ctx must not count it again. */
+    unsigned                 origin_outcome_counted:1;
     unsigned                 l2_neg_force:1;   /* L13: consult L2 for real on
                                                 * this re-entry, ignoring any
                                                 * memo -- set by the cold-miss

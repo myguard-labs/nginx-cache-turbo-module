@@ -61,6 +61,44 @@ if [ "$got" != "$shim" ]; then
     exit 1
 fi
 
+# --- guard: the L2 failure-reason enum, the first-wins setter macro and the op
+# `reason:3` field the sliced readers tag. The shim mirrors them verbatim from
+# src/ngx_http_cache_turbo_internal.h; any drift (a renumbered reason, a new
+# one, a changed first-wins rule) would fuzz a different classification than
+# production ships.
+l2_reason_text() {
+    awk '
+        /^enum \{$/ { buf = $0 ORS; inblk = 1; next }
+        inblk { buf = buf $0 ORS
+                if ($0 == "};") { if (buf ~ /L2_REASON_NONE/) printf "%s", buf
+                                  inblk = 0; buf = "" } }
+    ' "$1"
+    awk '
+        /^#define ngx_http_cache_turbo_l2_reason\(/ { p = 1 }
+        p { print }
+        p && /while \(0\)$/ { exit }
+    ' "$1"
+}
+INTERNAL_H="${FUZZ_REDIS_READERS_INTERNAL:-$FUZZ_DIR/../../src/ngx_http_cache_turbo_internal.h}"
+want_reason=$(l2_reason_text "$INTERNAL_H")
+if [ -z "$want_reason" ] || ! grep -q 'ngx_http_cache_turbo_l2_reason(' <<<"$want_reason"; then
+    echo "✗ L2 reason enum/macro not found in $INTERNAL_H (update extract_redis_readers.sh)" >&2
+    rm -f "$OUT"
+    exit 1
+fi
+if [ "$want_reason" != "$(l2_reason_text "$SHIM")" ]; then
+    echo "✗ L2 reason enum/macro drifted between $INTERNAL_H and shim $SHIM" >&2
+    echo "  update ci/fuzz/ngx_shim.h to match src/ngx_http_cache_turbo_internal.h" >&2
+    rm -f "$OUT"
+    exit 1
+fi
+if ! grep -qE '^[[:space:]]+unsigned[[:space:]]+reason:3;' "$SRC" \
+    || ! grep -qE '^[[:space:]]+unsigned[[:space:]]+reason:3;' "$SHIM"; then
+    echo "✗ op->reason:3 field missing from $SRC or shim $SHIM" >&2
+    rm -f "$OUT"
+    exit 1
+fi
+
 fail() {
     echo "✗ failed to extract $1 from $SRC" >&2
     echo "  (source layout changed? update extract_redis_readers.sh)" >&2

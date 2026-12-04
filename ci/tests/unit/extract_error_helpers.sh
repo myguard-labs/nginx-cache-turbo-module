@@ -85,7 +85,8 @@ extract_l2env_defines() {
 		ngx_http_cache_turbo_mc_write \
 		ngx_http_cache_turbo_mc_read_drain \
 		ngx_http_cache_turbo_mc_get_finish \
-		ngx_http_cache_turbo_mc_op_fail; do
+		ngx_http_cache_turbo_mc_op_fail \
+		ngx_http_cache_turbo_mc_l2_account; do
 		extract_function "$MC_SRC" 'static void' "$fn"
 		printf '\n'
 	done
@@ -119,7 +120,8 @@ extract_l2env_defines() {
 		ngx_http_cache_turbo_redis_walk_finish \
 		ngx_http_cache_turbo_redis_get_finish \
 		ngx_http_cache_turbo_redis_lock_finish \
-		ngx_http_cache_turbo_redis_op_fail; do
+		ngx_http_cache_turbo_redis_op_fail \
+		ngx_http_cache_turbo_redis_l2_account; do
 		extract_function "$REDIS_SRC" 'static void' "$fn"
 		printf '\n'
 	done
@@ -169,6 +171,7 @@ for symbol in \
 	ngx_http_cache_turbo_mc_read_drain \
 	ngx_http_cache_turbo_mc_get_finish \
 	ngx_http_cache_turbo_mc_op_fail \
+	ngx_http_cache_turbo_mc_l2_account \
 	ngx_http_cache_turbo_redis_backoff_fail \
 	ngx_http_cache_turbo_redis_read_drain \
 	ngx_http_cache_turbo_redis_walk_detach \
@@ -181,6 +184,7 @@ for symbol in \
 	ngx_http_cache_turbo_redis_get_finish \
 	ngx_http_cache_turbo_redis_lock_finish \
 	ngx_http_cache_turbo_redis_op_fail \
+	ngx_http_cache_turbo_redis_l2_account \
 	ngx_http_cache_turbo_redis_scan_del \
 	ngx_http_cache_turbo_tag_purge_page_unlinked \
 	ngx_http_cache_turbo_tag_purge_await_gone; do
@@ -199,6 +203,53 @@ for struct_name in \
 		rm -f "$OUT"
 		exit 1
 	fi
+done
+
+# CT-STATS-VHOST-BACKEND drift guard. The shim mirrors the L2 reason enum, the
+# first-wins setter macro and the two vhost counter structs VERBATIM from the
+# real headers (the sliced bodies compile against the shim, not internal.h or
+# module.h). Compare them here so a renumbered reason, an added counter or a
+# changed first-wins rule fails the extraction instead of testing a stale copy.
+SHIM="$DIR/ngx_shim_error_helpers.h"
+
+l2_reason_text() {
+	awk '
+        /^enum \{$/ { buf = $0 ORS; inblk = 1; next }
+        inblk { buf = buf $0 ORS
+                if ($0 == "};") { if (buf ~ /L2_REASON_NONE/) printf "%s", buf
+                                  inblk = 0; buf = "" } }
+    ' "$1"
+	awk '
+        /^#define ngx_http_cache_turbo_l2_reason\(/ { p = 1 }
+        p { print }
+        p && /while \(0\)$/ { exit }
+    ' "$1"
+}
+
+check_mirror() {
+	label="$1"
+	real="$2"
+	mirror="$3"
+	if [ -z "$real" ]; then
+		echo "✗ $label not found in the real header" >&2
+		rm -f "$OUT"
+		exit 1
+	fi
+	if [ "$real" != "$mirror" ]; then
+		echo "✗ $label drifted between the real header and $SHIM" >&2
+		rm -f "$OUT"
+		exit 1
+	fi
+}
+
+check_mirror 'L2 reason enum and first-wins macro' \
+	"$(l2_reason_text "$HDR_INT")" "$(l2_reason_text "$SHIM")"
+for struct_name in \
+	ngx_http_cache_turbo_vhost_backend_t \
+	ngx_http_cache_turbo_vhost_slot_t; do
+	check_mirror "$struct_name" \
+		"$(extract_struct "$HDR_SRC" "$struct_name" | tail -n +2)" \
+		"$(extract_struct "$SHIM" "$struct_name" | tail -n +2)"
 done
 
 mutate_exact() {
@@ -565,6 +616,53 @@ fi
 if [ "${CTRL_ERROR_HELPERS_REDIS_L2ENV_REJECT:-0}" = 1 ]; then
 	mutate_function_exact ngx_http_cache_turbo_redis_get_finish \
 		'blob_len = 0;' '(void) 0;' 'Redis refused L2 value drops the blob'
+fi
+
+# CT-STATS-VHOST-BACKEND controls. l2_account is the one place a reason becomes
+# a counter, and op_done / launch failure both call it, so each leg of the
+# contract gets its own mutation:
+#
+#   L2_OMIT   - the increment must happen at all
+#   L2_DOUBLE - the `accounted` latch must stop a second count
+#   L2_WRONG  - a reason must land in ITS counter (timeout, not connect)
+#   L2_TAG    - the drain's timer expiry must be tagged TIMEOUT (not CONNECT),
+#               so a connect timeout is still a timeout
+#
+# Mutations neutralize the statement, compile the guard off or swap one
+# operand, so no variable becomes unused and -Werror stays satisfied.
+if [ "${CTRL_ERROR_HELPERS_L2_OMIT:-0}" = 1 ]; then
+	mutate_function_exact ngx_http_cache_turbo_mc_l2_account \
+		'(void) ngx_atomic_fetch_add(n, 1);' '(void) n;' \
+		'memcached l2_account increments'
+	mutate_function_exact ngx_http_cache_turbo_redis_l2_account \
+		'(void) ngx_atomic_fetch_add(n, 1);' '(void) n;' \
+		'Redis l2_account increments'
+fi
+
+if [ "${CTRL_ERROR_HELPERS_L2_DOUBLE:-0}" = 1 ]; then
+	mutate_function_exact ngx_http_cache_turbo_mc_l2_account \
+		'if (op->accounted) {' 'if (0 && op->accounted) {' \
+		'memcached l2_account accounted guard'
+	mutate_function_exact ngx_http_cache_turbo_redis_l2_account \
+		'if (op->accounted) {' 'if (0 && op->accounted) {' \
+		'Redis l2_account accounted guard'
+fi
+
+if [ "${CTRL_ERROR_HELPERS_L2_WRONG:-0}" = 1 ]; then
+	mutate_function_exact ngx_http_cache_turbo_mc_l2_account \
+		'n = &b->timeout;' 'n = &b->connect;' \
+		'memcached timeout reason lands in connect'
+	mutate_function_exact ngx_http_cache_turbo_redis_l2_account \
+		'n = &b->timeout;' 'n = &b->connect;' \
+		'Redis timeout reason lands in connect'
+fi
+
+if [ "${CTRL_ERROR_HELPERS_L2_TAG:-0}" = 1 ]; then
+	mutate_function_block_exact ngx_http_cache_turbo_redis_read_drain \
+		'if (rev->timedout) {' \
+		'NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT' \
+		'NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER' \
+		'Redis drain timer expiry tag'
 fi
 
 echo "✓ extracted terminal error compositions → $(basename "$OUT")"

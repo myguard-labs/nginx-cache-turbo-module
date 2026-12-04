@@ -200,8 +200,35 @@ after the legacy scalars. Each retained slot has `vhost` (canonical identity),
 `requests` (`hit`, `miss`) and `backend_errors`. The fixed backend objects are
 `origin` (`transport`, `http_5xx`), `redis` and `memcached` (each `connect`,
 `timeout`, `protocol`, `auth_tls`, `backoff`, `other`). Every counter is emitted,
-including zero. No request path updates the `backend_errors` counters yet:
-they always export zero until backend attribution ships as its own change.
+including zero; a counter is zero until its failure occurs.
+
+The request path increments these counters at the terminal site of the
+failing operation, in the slot of the vhost that issued it:
+
+- `origin.transport` counts an upstream transport failure and
+  `origin.http_5xx` a returned status 500 to 599, each once per request and
+  before `stale-if-error` can rewrite the response. A cache hit, a
+  module-generated response and an `error_page` internal redirect do not
+  count.
+- `redis` and `memcached` count every operation of that backend that
+  carries a vhost slot, exactly once per failed operation. One cache miss
+  can issue several (the lookup GETs and the write-through SET), so one
+  request can add more than one. The zone `l2_*` counters count object GET
+  and SET only.
+- The first classification of an operation wins. A refused or failed
+  connect is `connect`; any deadline (including one that expires while the
+  connect is still pending) is `timeout`; a reply that cannot be framed or
+  parsed is `protocol`; an operation skipped inside the `connect_backoff`
+  window is `backoff`.
+- A framed Redis error reply (`-ERR ...`) and a memcached reply that is not
+  the expected acknowledgement are `other`. An error reply to a Redis `AUTH`
+  and a TLS handshake or certificate refusal are `auth_tls`.
+  `memcached.auth_tls` is zero by construction: the memcached driver has no
+  authentication or TLS.
+- A deliberate local abort (the SCAN page cap or deadline, an `UNLINK`-driven
+  abort of a walk) and an operation detached by a finished request are not
+  backend errors and count nothing.
+
 Slots remain in registration order after removal from a newer
 configuration, until a new mapping replaces the zone (restart, or a reload
 that changes the zone `SIZE`). Disabled registration emits

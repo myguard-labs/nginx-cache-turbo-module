@@ -103,6 +103,15 @@ typedef struct {
      * fresh (non-reused) connect() until the first reply byte proves the peer
      * or a terminal no-reply path consumes the classification. */
     unsigned                          unconnected:1;
+
+    /* CT-STATS-VHOST-BACKEND: first-wins failure reason (NGX_HTTP_CACHE_TURBO_
+     * L2_REASON_*, 0 = none), its count-once latch and the issuing location's
+     * vhost slot copied at op_create -- see the redis op's twin fields. A
+     * fire-and-forget op outlives its request, so no reply path reads clcf/r
+     * for the slot. */
+    unsigned                          reason:3;
+    unsigned                          accounted:1;
+    ngx_http_cache_turbo_vhost_slot_t *vhost;
 } ngx_http_cache_turbo_mc_op_t;
 
 
@@ -110,6 +119,8 @@ static void ngx_http_cache_turbo_mc_write(ngx_event_t *wev);
 static void ngx_http_cache_turbo_mc_read_drain(ngx_event_t *rev);
 static void ngx_http_cache_turbo_mc_read_get(ngx_event_t *rev);
 static void ngx_http_cache_turbo_mc_op_done(ngx_http_cache_turbo_mc_op_t *op);
+static void ngx_http_cache_turbo_mc_l2_account(
+    ngx_http_cache_turbo_mc_op_t *op);
 static void ngx_http_cache_turbo_mc_get_finish(
     ngx_http_cache_turbo_mc_op_t *op, ngx_int_t result,
     u_char *blob, size_t blob_len);
@@ -508,6 +519,8 @@ ngx_http_cache_turbo_mc_backoff_fail(ngx_http_cache_turbo_mc_op_t *op)
     }
 
     op->unconnected = 0;
+    ngx_http_cache_turbo_l2_reason(op,
+        NGX_HTTP_CACHE_TURBO_L2_REASON_CONNECT);
     if (op->clcf != NULL) {
         ngx_http_cache_turbo_mc_backoff_arm(&op->clcf->redis_addr,
             op->clcf->redis_connect_backoff);
@@ -539,6 +552,11 @@ ngx_http_cache_turbo_mc_connect(ngx_http_cache_turbo_mc_op_t *op,
     && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
         ngx_atomic_fetch_add(&ngx_http_cache_turbo_mc_test_backoff_skips, 1);
 #endif
+        /* A failed start never reaches mc_op_done (the issuer destroys
+         * op->pool), so it is accounted here, once. */
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF);
+        ngx_http_cache_turbo_mc_l2_account(op);
         return NGX_ERROR;
     }
 
@@ -590,6 +608,9 @@ ngx_http_cache_turbo_mc_connect(ngx_http_cache_turbo_mc_op_t *op,
             ngx_http_cache_turbo_mc_backoff_arm(addr,
                 op->clcf->redis_connect_backoff);
         }
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_CONNECT);
+        ngx_http_cache_turbo_mc_l2_account(op);
         return NGX_ERROR;
     }
 
@@ -646,6 +667,7 @@ ngx_http_cache_turbo_mc_op_create(ngx_http_cache_turbo_loc_conf_t *clcf)
     op->pool = pool;
     op->clcf = clcf;
     op->timeout = clcf->redis_timeout;
+    op->vhost = clcf->vhost_binding != NULL ? clcf->vhost_binding->slot : NULL;
 
     return op;
 }
@@ -915,6 +937,8 @@ ngx_http_cache_turbo_mc_write(ngx_event_t *wev)
     if (wev->timedout) {
         ngx_log_error(NGX_LOG_INFO, c->log, NGX_ETIMEDOUT,
                       "cache_turbo: memcached write timed out");
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT);
         ngx_http_cache_turbo_mc_op_fail(op);
         return;
     }
@@ -927,6 +951,8 @@ ngx_http_cache_turbo_mc_write(ngx_event_t *wev)
      * tail would push it out on every dripped chunk. See redis_write. */
     if (b->pos == b->last) {
         if (ngx_handle_write_event(wev, 0) != NGX_OK) {
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
             ngx_http_cache_turbo_mc_op_fail(op);
         }
         return;
@@ -938,6 +964,8 @@ ngx_http_cache_turbo_mc_write(ngx_event_t *wev)
 
         if (n == NGX_AGAIN) {
             if (ngx_handle_write_event(wev, 0) != NGX_OK) {
+                ngx_http_cache_turbo_l2_reason(op,
+                    NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
                 ngx_http_cache_turbo_mc_op_fail(op);
             }
             return;
@@ -960,6 +988,8 @@ ngx_http_cache_turbo_mc_write(ngx_event_t *wev)
         ngx_del_timer(wev);
     }
     if (ngx_handle_write_event(wev, 0) != NGX_OK) {
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
         ngx_http_cache_turbo_mc_op_fail(op);
         return;
     }
@@ -996,6 +1026,8 @@ ngx_http_cache_turbo_mc_read_drain(ngx_event_t *rev)
                       "cache_turbo: memcached read timed out");
         /* Fire-and-forget SET/DELETE bypasses mc_op_fail(); consume the
          * no-reply classification here before teardown. */
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT);
         ngx_http_cache_turbo_mc_backoff_fail(op);
         ngx_http_cache_turbo_mc_op_done(op);   /* clean stays 0: not pooled */
         return;
@@ -1005,6 +1037,8 @@ ngx_http_cache_turbo_mc_read_drain(ngx_event_t *rev)
         if (op->recv_len >= sizeof(op->recv)) {
             /* A SET/DELETE ack ("STORED\r\n" etc.) never fills 128 bytes; if one
              * somehow does, don't pool rather than grow unbounded. */
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
             ngx_http_cache_turbo_mc_op_done(op);
             return;
         }
@@ -1014,6 +1048,8 @@ ngx_http_cache_turbo_mc_read_drain(ngx_event_t *rev)
 
         if (n == NGX_AGAIN) {
             if (ngx_handle_read_event(rev, 0) != NGX_OK) {
+                ngx_http_cache_turbo_l2_reason(op,
+                    NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
                 ngx_http_cache_turbo_mc_backoff_fail(op);
                 ngx_http_cache_turbo_mc_op_done(op);
             }
@@ -1021,7 +1057,9 @@ ngx_http_cache_turbo_mc_read_drain(ngx_event_t *rev)
         }
         if (n == NGX_ERROR || n == 0) {
             /* Peer closed/errored before the ack framed: don't pool. */
-            ngx_http_cache_turbo_mc_backoff_fail(op);
+            ngx_http_cache_turbo_mc_backoff_fail(op);   /* CONNECT, or: */
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
             ngx_http_cache_turbo_mc_op_done(op);
             return;
         }
@@ -1043,6 +1081,8 @@ ngx_http_cache_turbo_mc_read_drain(ngx_event_t *rev)
             continue;                          /* line not complete yet */
         }
         if (lf == op->recv || lf[-1] != CR) {
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
             ngx_http_cache_turbo_mc_op_done(op);   /* malformed framing */
             return;
         }
@@ -1079,6 +1119,13 @@ ngx_http_cache_turbo_mc_read_drain(ngx_event_t *rev)
         if (ack) {
             op->clean = 1;
         } else {
+            /* Bytes past the line are a framing violation (PROTOCOL); a
+             * single framed non-ack line (NOT_STORED, SERVER_ERROR,
+             * CLIENT_ERROR, ...) is an error reply (OTHER). */
+            ngx_http_cache_turbo_l2_reason(op,
+                (line != op->recv_len)
+                ? NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL
+                : NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
             ngx_log_error(NGX_LOG_INFO, c->log, 0,
                           "cache_turbo: memcached reply not poolable: %*s",
                           (size_t) (op->recv_len > 64 ? 64 : op->recv_len),
@@ -1108,6 +1155,8 @@ ngx_http_cache_turbo_mc_fill(ngx_http_cache_turbo_mc_op_t *op, ngx_event_t *rev)
 
     if (op->rlen == op->rcap) {
         if (op->rcap >= NGX_HTTP_CACHE_TURBO_MC_MAX_REPLY) {
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
             return NGX_ERROR;
         }
         ncap = op->rcap * 2;
@@ -1116,6 +1165,8 @@ ngx_http_cache_turbo_mc_fill(ngx_http_cache_turbo_mc_op_t *op, ngx_event_t *rev)
         }
         nbuf = ngx_pnalloc(op->pool, ncap);
         if (nbuf == NULL) {
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
             return NGX_ERROR;
         }
         ngx_memcpy(nbuf, op->rbuf, op->rlen);
@@ -1127,11 +1178,19 @@ ngx_http_cache_turbo_mc_fill(ngx_http_cache_turbo_mc_op_t *op, ngx_event_t *rev)
 
     if (n == NGX_AGAIN) {
         if (ngx_handle_read_event(rev, 0) != NGX_OK) {
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
             return NGX_ERROR;
         }
         return NGX_AGAIN;
     }
     if (n == NGX_ERROR || n == 0) {
+        /* Before any reply byte the caller's terminal backoff_fail() tags
+         * CONNECT; after one, the peer dropped a live exchange. */
+        if (!op->unconnected) {
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+        }
         return NGX_ERROR;
     }
 
@@ -1306,6 +1365,8 @@ ngx_http_cache_turbo_mc_read_get(ngx_event_t *rev)
                       "cache_turbo: memcached GET timed out");
         /* L13: transport failure, NOT a definitive miss -- must not arm the memo.
          * clean stays 0: a half-read reply is on the wire, don't pool. */
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT);
         ngx_http_cache_turbo_mc_get_finish(op, NGX_ERROR, NULL, 0);
         return;
     }
@@ -1328,7 +1389,11 @@ ngx_http_cache_turbo_mc_read_get(ngx_event_t *rev)
         }
         if (rc == NGX_ERROR) {
             /* server error / malformed: stream offset UNKNOWN, must not pool
-             * (clean stays 0) and must NOT arm the L13 memo. */
+             * (clean stays 0) and must NOT arm the L13 memo. Every bad
+             * first line is PROTOCOL: mc_parse is a pure framing parser and
+             * the reply text is never inspected. */
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
             ngx_http_cache_turbo_mc_get_finish(op, NGX_ERROR, NULL, 0);
             return;
         }
@@ -1352,12 +1417,67 @@ ngx_http_cache_turbo_mc_read_get(ngx_event_t *rev)
 }
 
 
+/* CT-STATS-VHOST-BACKEND: turn op->reason into exactly one increment of the
+ * issuing vhost slot's memcached counters. Called from mc_op_done() and from
+ * mc_connect()'s failure branches (a failed start never reaches mc_op_done);
+ * the accounted latch makes a second call a no-op whichever ran first. reason
+ * 0 (the op succeeded) and an op without a slot count nothing. memcached has
+ * no AUTH or TLS, so its auth_tls counter stays 0 by construction. */
+static void
+ngx_http_cache_turbo_mc_l2_account(ngx_http_cache_turbo_mc_op_t *op)
+{
+    ngx_atomic_t                          *n;
+    ngx_http_cache_turbo_vhost_backend_t  *b;
+
+    if (op->accounted) {
+        return;
+    }
+
+    op->accounted = 1;
+
+    if (op->vhost == NULL) {
+        return;
+    }
+
+    b = &op->vhost->memcached;
+
+    switch (op->reason) {
+    case NGX_HTTP_CACHE_TURBO_L2_REASON_CONNECT:
+        n = &b->connect;
+        break;
+    case NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT:
+        n = &b->timeout;
+        break;
+    case NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL:
+        n = &b->protocol;
+        break;
+    case NGX_HTTP_CACHE_TURBO_L2_REASON_AUTH_TLS:
+        n = &b->auth_tls;
+        break;
+    case NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF:
+        n = &b->backoff;
+        break;
+    case NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER:
+        n = &b->other;
+        break;
+    default:
+        return;
+    }
+
+    (void) ngx_atomic_fetch_add(n, 1);
+}
+
+
 /* Op teardown: close the connection and free the op pool. */
 static void
 ngx_http_cache_turbo_mc_op_done(ngx_http_cache_turbo_mc_op_t *op)
 {
     ngx_pool_t        *pool = op->pool;
     ngx_connection_t  *c = op->peer.connection;
+
+    /* CT-STATS-VHOST-BACKEND: every live op reaches this teardown exactly
+     * once (it destroys op->pool), so its failure reason is counted here. */
+    ngx_http_cache_turbo_mc_l2_account(op);
 
     /* CT-PARKED-SHUTDOWN: the op dies here, so its r->pool cleanup must not
      * outlive it (same as the Redis driver's op_done). */
@@ -1405,6 +1525,8 @@ ngx_http_cache_turbo_mc_get_finish(ngx_http_cache_turbo_mc_op_t *op,
      * mc_op_fail(), whose consume makes this second call a no-op. */
     if (result == NGX_ERROR) {
         ngx_http_cache_turbo_mc_backoff_fail(op);
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
     }
 
     /* GET-WRONG-KEY: the VALUE line naming our key proves nothing about the
@@ -1423,6 +1545,8 @@ ngx_http_cache_turbo_mc_get_finish(ngx_http_cache_turbo_mc_op_t *op,
             /* L13: L2 HAD the key -- we merely failed to copy it locally. A miss
              * here would arm a memo asserting the key is ABSENT. NGX_ERROR. */
             result = NGX_ERROR;
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
         } else {
             ngx_memcpy(copy, blob, blob_len);
             /* P4-3: these bytes came from L2 -- a writer this worker does not
@@ -1489,6 +1613,8 @@ static void
 ngx_http_cache_turbo_mc_op_fail(ngx_http_cache_turbo_mc_op_t *op)
 {
     ngx_http_cache_turbo_mc_backoff_fail(op);
+    ngx_http_cache_turbo_l2_reason(op,
+        NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
 
     if (op->request) {
         /* Terminal transport failure: not an answer about the key, so NGX_ERROR

@@ -112,6 +112,50 @@ typedef struct {
     ngx_connection_t  *connection;
 } ngx_peer_connection_t;
 
+/* CT-STATS-VHOST-BACKEND: the vhost counters the extracted l2_account helpers
+ * bump, and the L2 failure-reason enum + first-wins setter the extracted
+ * terminal paths tag. ALL of it is mirrored VERBATIM from the real headers and
+ * drift-checked by extract_error_helpers.sh (a renumbered reason, an added
+ * counter or a changed first-wins rule fails the extraction). ngx_atomic_t and
+ * the add are the single-threaded stand-ins for nginx's ngx_atomic_*. */
+typedef volatile ngx_uint_t  ngx_atomic_t;
+#define ngx_atomic_fetch_add(p, add)  __sync_fetch_and_add(p, add)
+
+typedef struct {
+    ngx_atomic_t             connect;
+    ngx_atomic_t             timeout;
+    ngx_atomic_t             protocol;
+    ngx_atomic_t             auth_tls;
+    ngx_atomic_t             backoff;
+    ngx_atomic_t             other;
+} ngx_http_cache_turbo_vhost_backend_t;
+
+typedef struct {
+    ngx_str_t                identity;
+    ngx_atomic_t             hits;
+    ngx_atomic_t             misses;
+    ngx_atomic_t             origin_transport;
+    ngx_atomic_t             origin_http_5xx;
+    ngx_http_cache_turbo_vhost_backend_t redis;
+    ngx_http_cache_turbo_vhost_backend_t memcached;
+} ngx_http_cache_turbo_vhost_slot_t;
+
+enum {
+    NGX_HTTP_CACHE_TURBO_L2_REASON_NONE = 0,
+    NGX_HTTP_CACHE_TURBO_L2_REASON_CONNECT,
+    NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT,
+    NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+    NGX_HTTP_CACHE_TURBO_L2_REASON_AUTH_TLS,
+    NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF,
+    NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER
+};
+#define ngx_http_cache_turbo_l2_reason(op, why)                               \
+    do {                                                                      \
+        if ((op)->reason == 0) {                                              \
+            (op)->reason = (why);                                             \
+        }                                                                     \
+    } while (0)
+
 typedef struct {
     ngx_addr_t  redis_addr;
     ngx_msec_t  redis_connect_backoff;
@@ -155,6 +199,10 @@ typedef struct {
     size_t                            recv_len;
     unsigned                          clean:1;
     unsigned                          unconnected:1;
+    /* CT-STATS-VHOST-BACKEND: mirrors the shipped op's reason/accounted/vhost. */
+    unsigned                          reason:3;
+    unsigned                          accounted:1;
+    ngx_http_cache_turbo_vhost_slot_t *vhost;
     /* GET-WRONG-KEY: the digest get_finish binds the value to. EXERCISED --
      * the envelope tests set it and assert the strip outcome. */
     u_char                            key_hash[32];
@@ -192,6 +240,10 @@ typedef struct {
     unsigned                               unconnected:1;
     unsigned                               is_scan:1;
     unsigned                               is_lock:1;
+    /* CT-STATS-VHOST-BACKEND: mirrors the shipped op's reason/accounted/vhost. */
+    unsigned                               reason:3;
+    unsigned                               accounted:1;
+    ngx_http_cache_turbo_vhost_slot_t     *vhost;
     /* TODO-REDIS-PAGINATION: read_sscan's per-page rotation state. The stubbed
      * parse_scan always yields cursor "0", so the rotation branch is never
      * TAKEN here -- these fields exist so it still COMPILES against the mock
@@ -393,9 +445,18 @@ ngx_strlchr(u_char *p, u_char *last, u_char c)
     return NULL;
 }
 
+/* CT-STATS-VHOST-BACKEND: the real helpers are sliced from the shipped sources
+ * (extract_error_helpers.sh); the stub op_dones call them first exactly as the
+ * shipped op_done does, so the exactly-once guard is exercised end to end. */
+static void ngx_http_cache_turbo_mc_l2_account(
+    ngx_http_cache_turbo_mc_op_t *op);
+static void ngx_http_cache_turbo_redis_l2_account(
+    ngx_http_cache_turbo_redis_op_t *op);
+
 static void
 ngx_http_cache_turbo_mc_op_done(ngx_http_cache_turbo_mc_op_t *op)
 {
+    ngx_http_cache_turbo_mc_l2_account(op);
     ngx_test_mc_done_calls++;
     ngx_test_mc_done_op = op;
 }
@@ -403,6 +464,7 @@ ngx_http_cache_turbo_mc_op_done(ngx_http_cache_turbo_mc_op_t *op)
 static void
 ngx_http_cache_turbo_redis_op_done(ngx_http_cache_turbo_redis_op_t *op)
 {
+    ngx_http_cache_turbo_redis_l2_account(op);
     ngx_test_redis_done_calls++;
     ngx_test_redis_done_op = op;
 }

@@ -12,11 +12,12 @@ import re
 import socket
 import ssl
 import subprocess
+import threading
 import time
 from pathlib import Path
 
 from test_stats_endpoint import frozen_bodies, nginx_quote, raw
-from test_stats_vhost_registry import Server, children, require, wait_for
+from test_stats_vhost_registry import Server, children, free_ports, require, wait_for
 
 # serve() declined before tagging the request, so $cache_turbo_status says MISS.
 DECLINED_STATUS = "MISS"
@@ -25,6 +26,79 @@ DECLINED_STATUS = "MISS"
 # under nginx's header timer, so a slow run fails here instead of as a 408.
 HELD_DEADLINE = 90
 HEADER_TIMEOUT = 120
+BACKENDS = ("redis", "memcached")
+REASONS = ("connect", "timeout", "protocol", "auth_tls", "backoff", "other")
+SETTLE_DEADLINE = 15
+
+
+class Peer:
+    """Inline stdlib L2 peer replying per command; records what it was sent.
+
+    `replies` maps a command name (Redis: GET/SET/AUTH; memcached: get/set) or
+    "*" to the reply bytes, and "raw" answers input that is no command; an
+    absent entry keeps the connection silent (a timeout)."""
+
+    def __init__(self, kind, replies):
+        self.kind = kind
+        self.replies = replies
+        self.commands = []
+        self.lock = threading.Lock()
+        self.connections = []
+        self.listener = socket.socket()
+        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(16)
+        self.port = self.listener.getsockname()[1]
+        self.thread = threading.Thread(target=self.accept, daemon=True)
+        self.thread.start()
+
+    def command(self, data):
+        if self.kind == "redis":
+            found = re.search(rb"\$\d+\r\n([A-Za-z]+)\r\n", data)
+            return found.group(1).decode() if found else None
+        word = data.split(b" ", 1)[0].decode(errors="replace")
+        return word if word in ("get", "set") else None
+
+    def accept(self):
+        while True:
+            try:
+                connection, _ = self.listener.accept()
+            except OSError:
+                return
+            with self.lock:
+                self.connections.append(connection)
+            threading.Thread(target=self.serve, args=(connection,), daemon=True).start()
+
+    def serve(self, connection):
+        try:
+            while True:
+                data = connection.recv(65536)
+                if not data:
+                    return
+                name = self.command(data)
+                if name is not None:
+                    with self.lock:
+                        self.commands.append(name)
+                # Bytes that are no command at all (a TLS ClientHello) get "raw".
+                reply = (self.replies.get(name, self.replies.get("*")) if name
+                         else self.replies.get("raw"))
+                if reply is not None:
+                    connection.sendall(reply)
+        except OSError:
+            return
+
+    def seen(self, name):
+        with self.lock:
+            return self.commands.count(name)
+
+    def close(self):
+        self.listener.close()
+        with self.lock:
+            for connection in self.connections:
+                try:
+                    connection.close()
+                except OSError:
+                    pass
 
 
 class CacheServer(Server):
@@ -36,11 +110,14 @@ class CacheServer(Server):
         super().__init__(args, name)
         (self.origin_port,) = self.extra_ports
         self.expected = {}
+        # label -> backend -> reason -> n: every counter not listed is zero.
+        self.errors = {}
         self.zone = {"hit": 0, "miss": 0}
         self.witnesses = []
         self.actions = []
 
-    def configure(self, labels, capacity):
+    def configure(self, labels, capacity, extra=None, origin_extra=""):
+        extra = extra or {}
         servers = []
         for index, label in enumerate(labels):
             literal = label.replace("\\", "\\\\").replace('"', '\\"')
@@ -64,7 +141,8 @@ class CacheServer(Server):
                 "cache_turbo_lock off; cache_turbo_serve_authorized on; "
                 f"add_header X-Fixture-Route r{index} always; "
                 "add_header X-CT-Status $cache_turbo_status always; "
-                f"proxy_pass http://127.0.0.1:{self.origin_port}; }} }}"
+                f"proxy_pass http://127.0.0.1:{self.origin_port}; }} "
+                f"{extra.get(label, '')} }}"
             )
         level = "debug" if self.args.require_pool_retirement_log else "notice"
         cert = (f"ssl_certificate {nginx_quote(self.root / 'cert.pem')}; "
@@ -82,7 +160,8 @@ class CacheServer(Server):
             'return 200 "origin-body:$uri"; } '
             # Shareable for anonymous requests only (no public/s-maxage).
             "location /auth/ { add_header Cache-Control max-age=600; "
-            'return 200 "origin-body:$uri"; } } '
+            'return 200 "origin-body:$uri"; } '
+            + origin_extra + "} "
             + " ".join(servers) + " }\n"
         )
         self.config.write_text(text)
@@ -104,9 +183,9 @@ class CacheServer(Server):
                 and values["misses"] == self.zone["miss"],
                 "cache-native-legacy-zone-delta", values)
         require(values["vhost_registry_drops"] == drops, "cache-native-exact-drops", values)
-        for row in values["vhosts"]:
-            require(all(value == 0 for reasons in row["backend_errors"].values()
-                        for value in reasons.values()), "cache-native-no-backend-side-effects")
+        require(self.backend_errors(values) == self.expected_errors(),
+                "cache-native-exact-backend-errors",
+                {"actual": self.backend_errors(values), "expected": self.expected_errors()})
         expected = frozen_bodies(values, "main")
         for kind, target in (("json", "/stats"), ("prometheus", "/stats?format=prometheus")):
             status, body, _ = raw(self.port, target, host="s0.test")
@@ -115,6 +194,42 @@ class CacheServer(Server):
         self.witnesses.append(values)
         (self.root / "deltas.json").write_text(json.dumps(self.witnesses, indent=2) + "\n")
         return values
+
+    def expected_errors(self):
+        """Exact oracle: label -> origin/redis/memcached -> reason -> n, default zero."""
+        result = {}
+        for label in self.expected:
+            planned = self.errors.get(label, {})
+            result[label] = {"origin": {"transport": planned.get("origin", {}).get("transport", 0),
+                                        "http_5xx": planned.get("origin", {}).get("http_5xx", 0)}}
+            for backend in BACKENDS:
+                result[label][backend] = {reason: planned.get(backend, {}).get(reason, 0)
+                                          for reason in REASONS}
+        return result
+
+    @staticmethod
+    def backend_errors(values):
+        return {row["vhost"]: row["backend_errors"] for row in values["vhosts"]}
+
+    def expect_error(self, label, backend, reason, count=1):
+        bucket = self.errors.setdefault(label, {}).setdefault(backend, {})
+        bucket[reason] = bucket.get(reason, 0) + count
+
+    def settle(self):
+        """Backend ops finish after the response (write-through SET): wait for the
+        exact expected counters, then check the whole export, so a missing or an
+        extra increment fails here with both sides shown."""
+        deadline = time.monotonic() + SETTLE_DEADLINE
+        while True:
+            status, body, _ = raw(self.port, "/stats", host="s0.test")
+            require(status == 200, "cache-native-json-status", status)
+            actual = self.backend_errors(json.loads(body))
+            if actual == self.expected_errors() or time.monotonic() > deadline:
+                break
+            time.sleep(0.02)
+        require(actual == self.expected_errors(), "cache-native-backend-errors-delta",
+                {"actual": actual, "expected": self.expected_errors()})
+        return self.exports()
 
     def record_action(self, action):
         self.actions.append(action)
@@ -286,6 +401,163 @@ def null_slots(args, capacity):
         server.stop()
 
 
+def l2_location(name, route, upstream_port, l2=""):
+    return (f"location /{name}/ {{ cache_turbo_key $uri; cache_turbo_valid 600s; "
+            f"cache_turbo_lock off; {l2} "
+            f"add_header X-Fixture-Route r{route} always; "
+            "add_header X-CT-Status $cache_turbo_status always; "
+            f"proxy_pass http://127.0.0.1:{upstream_port}; }} ")
+
+
+REDIS_OK = {"GET": b"$-1\r\n", "SET": b"+OK\r\n"}
+MC_OK = {"get": b"END\r\n", "set": b"STORED\r\n"}
+
+
+def backend_errors(args):
+    """Real Redis/memcached faults and origin failures land in the issuing vhost only.
+
+    Every MISS issues two L2 ops (the GET, then the write-through SET), so a
+    peer that fails both counts twice; the peers record the commands they saw
+    and the fixture checks that count against the oracle too."""
+    server = CacheServer(args, "backend-errors")
+    peers = []
+    try:
+        dead = free_ports(3)
+        origin_dead = dead[2]
+        silent = "timeout=250ms connect_backoff=0;"
+        calm = "timeout=2000ms connect_backoff=0;"
+
+        def peer(kind, replies):
+            made = Peer(kind, replies)
+            peers.append(made)
+            return made
+
+        r_timeout = peer("redis", {})
+        r_protocol = peer("redis", {"GET": b"!bad\r\n", "SET": b"+OK\r\n"})
+        r_other = peer("redis", {"*": b"-ERR boom\r\n"})
+        r_pass = peer("redis", {"AUTH": b"-WRONGPASS invalid username-password pair\r\n"})
+        r_tls = peer("redis", {"raw": b"-ERR plain text, not TLS\r\n", "*": b"-ERR plain text\r\n"})
+        r_beta = peer("redis", {})
+        m_timeout = peer("memcached", {})
+        m_get = peer("memcached", {"get": b"!bad\r\n", "set": b"STORED\r\n"})
+        m_set = peer("memcached", {"get": b"END\r\n", "set": b"CLIENT_ERROR bad data chunk\r\n"})
+        m_alpha = peer("memcached", {})
+        # Healthy peers: the positive control that a working L2 counts nothing.
+        r_ok = peer("redis", REDIS_OK)
+        m_ok = peer("memcached", MC_OK)
+
+        o = server.origin_port
+        alpha = "".join((
+            l2_location("rconn", 0, o, f"cache_turbo_redis 127.0.0.1:{dead[0]} {calm}"),
+            l2_location("rtime", 0, o, f"cache_turbo_redis 127.0.0.1:{r_timeout.port} {silent}"),
+            l2_location("rprot", 0, o, f"cache_turbo_redis 127.0.0.1:{r_protocol.port} {calm}"),
+            l2_location("rother", 0, o, f"cache_turbo_redis 127.0.0.1:{r_other.port} {calm}"),
+            l2_location("rpass", 0, o,
+                        f"cache_turbo_redis 127.0.0.1:{r_pass.port} password=secret {calm}"),
+            l2_location("rtls", 0, o, f"cache_turbo_redis rediss://127.0.0.1:{r_tls.port} {calm}"),
+            l2_location("rback", 0, o,
+                        f"cache_turbo_redis 127.0.0.1:{dead[1]} timeout=2000ms connect_backoff=60000;"),
+            l2_location("mconn", 0, o, f"cache_turbo_memcached 127.0.0.1:{dead[0]} {calm}"),
+            l2_location("mswap", 0, o, f"cache_turbo_memcached 127.0.0.1:{m_alpha.port} {silent}"),
+            l2_location("rok", 0, o, f"cache_turbo_redis 127.0.0.1:{r_ok.port} {calm}"),
+            l2_location("odead", 0, origin_dead),
+            l2_location("o503", 0, o),
+        ))
+        beta = "".join((
+            l2_location("mconn", 1, o, f"cache_turbo_memcached 127.0.0.1:{dead[0]} {calm}"),
+            l2_location("mtime", 1, o, f"cache_turbo_memcached 127.0.0.1:{m_timeout.port} {silent}"),
+            l2_location("mget", 1, o, f"cache_turbo_memcached 127.0.0.1:{m_get.port} {calm}"),
+            l2_location("mset", 1, o, f"cache_turbo_memcached 127.0.0.1:{m_set.port} {calm}"),
+            l2_location("rswap", 1, o, f"cache_turbo_redis 127.0.0.1:{r_beta.port} {silent}"),
+            l2_location("mok", 1, o, f"cache_turbo_memcached 127.0.0.1:{m_ok.port} {calm}"),
+            l2_location("odead", 1, origin_dead),
+            l2_location("o503", 1, o),
+        ))
+        server.configure(["alpha", "beta"], 4, extra={"alpha": alpha, "beta": beta},
+                         origin_extra='location /o503/ { return 503 "origin-503"; } ')
+        server.start()
+        server.settle()
+
+        def step(label, name, status=200, backend=None, reason=None, count=0, origin=None, also=()):
+            index = 0 if label == "alpha" else 1
+            path = f"/{name}/{len(server.actions)}"
+            code, body, headers = raw(server.port, path, host=f"s{index}.test")
+            require(code == status, "cache-native-fault-response-status", (path, code, body))
+            require(headers.get("x-fixture-route") == [f"r{index}"], "cache-native-configured-route")
+            if status == 200:
+                require(body == ("origin-body:" + path).encode(), "cache-native-fault-body", body)
+            server.record_action({"path": path, "label": label, "status": code,
+                                  "expect": [backend or origin, reason, count]})
+            if backend:
+                server.expect_error(label, backend, reason, count)
+            for more in also:
+                server.expect_error(label, *more)
+            if origin:
+                server.expect_error(label, "origin", origin)
+            # The write-through SET finishes after the response, so the export
+            # is only checked once settle() has the exact backend counters.
+            server.zone["miss"] += 1
+            server.expected[label]["miss"] += 1
+            server.settle()
+
+        # Redis faults on alpha: each miss = GET + write-through SET.
+        step("alpha", "rconn", backend="redis", reason="connect", count=2)
+        step("alpha", "rtime", backend="redis", reason="timeout", count=2)
+        step("alpha", "rprot", backend="redis", reason="protocol", count=1)
+        step("alpha", "rother", backend="redis", reason="other", count=2)
+        # A Redis AUTH failure (-WRONGPASS in the preamble) is auth_tls (the
+        # read_preamble tag); so is a TLS-refused connect (decision A5).
+        step("alpha", "rpass", backend="redis", reason="auth_tls", count=2)
+        step("alpha", "rtls", backend="redis", reason="auth_tls", count=2)
+        # Connect backoff: GET connects (counted), the write-through SET lands
+        # inside the armed window. The next request skips three ops: the
+        # marker GET and the object GET (a declined marker GET does not prove
+        # L2 down), then the SET.
+        step("alpha", "rback", backend="redis", reason="connect", count=1,
+             also=(("redis", "backoff", 1),))
+        step("alpha", "rback", backend="redis", reason="backoff", count=3)
+        # Memcached on alpha, redis on beta: a swapped slot would show here.
+        step("alpha", "mconn", backend="memcached", reason="connect", count=2)
+        step("alpha", "mswap", backend="memcached", reason="timeout", count=2)
+        step("beta", "rswap", backend="redis", reason="timeout", count=2)
+        # Memcached faults on beta; auth_tls stays 0 for it by construction.
+        step("beta", "mconn", backend="memcached", reason="connect", count=2)
+        step("beta", "mtime", backend="memcached", reason="timeout", count=2)
+        step("beta", "mget", backend="memcached", reason="protocol", count=1)
+        # CLIENT_ERROR to the SET is a framed non-ack: other (decision A3).
+        step("beta", "mset", backend="memcached", reason="other", count=1)
+        # Healthy L2 on either backend counts nothing (positive control).
+        step("alpha", "rok")
+        step("beta", "mok")
+        # Origin: an unreachable origin (transport) and a returned 5xx.
+        step("alpha", "o503", status=503, origin="http_5xx")
+        step("beta", "odead", status=502, origin="transport")
+        step("beta", "odead", status=502, origin="transport")
+        step("beta", "o503", status=503, origin="http_5xx")
+        step("alpha", "odead", status=502, origin="transport")
+        # The peers saw exactly the ops the oracle counted (independent of the
+        # exported counters). A failed marker GET proves L2 down, so the object
+        # GET is skipped (GET + SET); a peer that answers misses sees the
+        # marker GET, the object GET and the SET.
+        for name, made, counts in (("r_timeout", r_timeout, (1, 1)), ("r_protocol", r_protocol, (1, 1)),
+                                   ("r_other", r_other, (1, 1)), ("r_beta", r_beta, (1, 1)),
+                                   ("m_timeout", m_timeout, (1, 1)), ("m_get", m_get, (1, 1)),
+                                   ("m_set", m_set, (2, 1)), ("m_alpha", m_alpha, (1, 1)),
+                                   ("r_ok", r_ok, (2, 1)), ("m_ok", m_ok, (2, 1))):
+            read, write = ("GET", "SET") if made.kind == "redis" else ("get", "set")
+            require((made.seen(read), made.seen(write)) == counts, "cache-native-peer-ops",
+                    (name, made.commands))
+        require(r_pass.seen("AUTH") == 2, "cache-native-peer-auth", r_pass.commands)
+        result = server.exports()
+        sums = {label: sum(value for backend in row.values() for value in backend.values())
+                for label, row in server.backend_errors(result).items()}
+        require(sums == {"alpha": 22, "beta": 11}, "cache-native-total-errors", sums)
+    finally:
+        server.stop()
+        for made in peers:
+            made.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("nginx-binary", "module", "testkit-module", "output"):
@@ -304,12 +576,13 @@ def main():
          for path in inputs}, indent=2) + "\n")
     attribution(args)
     declined_serve(args)
+    backend_errors(args)
     lifecycle(args)
     routing(args)
     for capacity in (0, 1):
         null_slots(args, capacity)
-    (args.output / "result.json").write_text(json.dumps({"status": "PASS", "cases": 6}) + "\n")
-    print("native cache attribution: exact deltas, declined serve, reload, Host/SNI, null slots PASS")
+    (args.output / "result.json").write_text(json.dumps({"status": "PASS", "cases": 7}) + "\n")
+    print("native cache attribution: exact deltas, declined serve, backend errors, reload, Host/SNI, null slots PASS")
 
 
 if __name__ == "__main__":

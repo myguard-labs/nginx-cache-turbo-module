@@ -1116,6 +1116,60 @@ ngx_http_cache_turbo_header_filter_capture(ngx_http_request_t *r,
 }
 
 
+/* CT-STATS-VHOST-BACKEND: classify this origin response into the vhost
+ * slot's origin_transport / origin_http_5xx counters, at most once per ctx.
+ *
+ * The origin predicate is the breaker's (record_breaker above): a response
+ * from r->upstream that nginx's native cache did not answer, on the main
+ * request or this module's warm subrequest. It is NOT gated on the breaker
+ * being configured. An L1 hit never gets here (the caller returns on
+ * ctx->served first), so the hit path carries no new atomic. A response the
+ * module generated itself (its own 504s) has no r->upstream and is excluded.
+ *
+ * Transport vs status uses ngx_http_cache_turbo_transport_failure(): no
+ * response header from the final attempt is a transport failure, whatever
+ * status nginx then synthesised; otherwise a 5xx status from the origin is
+ * origin_http_5xx. Counted BEFORE try_sie, which replaces the 5xx with a
+ * stale copy.
+ *
+ * Exactly once: origin_outcome_counted latches as soon as the response is
+ * classified, whatever the verdict. An error_page internal redirect starts a
+ * fresh ctx, so a redirected 5xx is not counted (the breaker's blind spot). */
+static void
+ngx_http_cache_turbo_header_filter_account_origin(ngx_http_request_t *r,
+    ngx_http_cache_turbo_ctx_t *ctx, ngx_http_cache_turbo_loc_conf_t *clcf)
+{
+    ngx_http_cache_turbo_vhost_slot_t  *slot;
+
+    if (ctx->origin_outcome_counted
+        || clcf->vhost_binding == NULL
+        || clcf->vhost_binding->slot == NULL
+        || !ngx_http_cache_turbo_breaker_from_origin(
+               r->upstream != NULL,
+#if (NGX_HTTP_CACHE)
+               r->cached)
+#else
+               0)
+#endif
+        || (r != r->main && !ctx->warm))
+    {
+        return;
+    }
+
+    ctx->origin_outcome_counted = 1;
+    slot = clcf->vhost_binding->slot;
+
+    if (ngx_http_cache_turbo_transport_failure(r)) {
+        (void) ngx_atomic_fetch_add(&slot->origin_transport, 1);
+
+    } else if (r->headers_out.status >= NGX_HTTP_INTERNAL_SERVER_ERROR
+               && r->headers_out.status < 600)
+    {
+        (void) ngx_atomic_fetch_add(&slot->origin_http_5xx, 1);
+    }
+}
+
+
 /* MAINT-H1: this filter is a fixed SEQUENCE of independent phases, each
  * extracted above into a named helper. The ordering between them is
  * load-bearing (see each helper's own comment) but no phase reads state a
@@ -1139,6 +1193,7 @@ ngx_http_cache_turbo_header_filter(ngx_http_request_t *r)
     clcf = ngx_http_get_module_loc_conf(r, ngx_http_cache_turbo_module);
 
     ngx_http_cache_turbo_header_filter_record_breaker(r, ctx, clcf);
+    ngx_http_cache_turbo_header_filter_account_origin(r, ctx, clcf);
 
     switch (ngx_http_cache_turbo_header_filter_try_sie(r, ctx, clcf)) {
     case NGX_ERROR:

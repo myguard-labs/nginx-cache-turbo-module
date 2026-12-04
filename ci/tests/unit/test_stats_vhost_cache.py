@@ -11,6 +11,10 @@ A second census covers the paths that never touch the zone hits/misses
 counters: every stale_serves site records the vhost result from its serve()
 (stale serve = vhost hit, a declined serve = miss), and the origin exits
 (inline stale regeneration, breaker probe) record a vhost miss, exactly once.
+A third census covers the origin classifier (filters.c
+header_filter_account_origin plus the real transport_failure and
+breaker_from_origin predicates it calls from module.c): an origin transport
+failure or 5xx counts into the vhost slot exactly once per request.
 Enclosing branches outside the selected complete bodies need native coverage.
 """
 
@@ -72,6 +76,46 @@ def function(source, name):
     return start, source[start:end]
 
 
+def origin_bodies(mutation):
+    """Slice the origin classifier and the two real predicates it calls."""
+    filters_path = ROOT / "src/ngx_http_cache_turbo_filters.c"
+    module_path = ROOT / "src/ngx_http_cache_turbo_module.c"
+    filters = filters_path.read_text()
+    module = module_path.read_text()
+    out = []
+    for path, source, name in (
+        (module_path, module, "transport_failure"),
+        (module_path, module, "breaker_from_origin"),
+        (filters_path, filters, "header_filter_account_origin"),
+    ):
+        start, body = function(source, name)
+        if name == "header_filter_account_origin":
+            latch = "ctx->origin_outcome_counted = 1;"
+            transport = "(void) ngx_atomic_fetch_add(&slot->origin_transport, 1);"
+            status = "(void) ngx_atomic_fetch_add(&slot->origin_http_5xx, 1);"
+            for needle in (latch, transport, status):
+                assert body.count(needle) == 1, "origin classifier shape changed"
+            if mutation == "origin_nolatch":
+                body = body.replace(latch, "(void) ctx;")
+            elif mutation == "origin_swap":
+                body = body.replace(transport, "@T@").replace(status, transport)
+                body = body.replace("@T@", status)
+            elif mutation == "origin_omit":
+                body = body.replace(transport, "(void) slot;")
+            # The caller returns on an L1 hit (ctx->served) before the classifier,
+            # so the hit path carries no new atomic: pin that ordering and that the
+            # classifier is called exactly once.
+            _, driver = function(source, "header_filter")
+            call = "ngx_http_cache_turbo_header_filter_account_origin(r, ctx, clcf);"
+            assert driver.count(call) == 1, "origin classifier call site changed"
+            served = driver.index("ctx->served")
+            assert served < driver.index(call) and "return" in driver[served : driver.index(call)], (
+                "origin classifier must sit after the served early return"
+            )
+        out.append(f'#line {source[:start].count(chr(10)) + 1} "{path}"\n' + body)
+    return out
+
+
 def production():
     path = ROOT / "src/ngx_http_cache_turbo_access.c"
     source = path.read_text()
@@ -101,7 +145,7 @@ def production():
         f"{kind}:{index}"
         for kind in ("vomit", "vwrong_slot", "vblind")
         for index in range(len(STALE_SITES) + len(EXIT_SITES))
-    }, "unknown vhost cache mutation"
+    } | {"origin_nolatch", "origin_swap", "origin_omit"}, "unknown vhost cache mutation"
     for index, match in enumerate(pattern.finditer(source)):
         owner = next(f[1] for f in reversed(functions) if f.start() < match.start())
         kind = match[1]
@@ -248,6 +292,7 @@ def production():
     ):
         start, body = function(source, name)
         bodies.append(f'#line {source[:start].count(chr(10)) + 1} "{path}"\n' + body)
+    bodies = origin_bodies(mutation) + bodies
     return types, wrappers, "\n\n".join(bodies), census + vhost_census
 
 
@@ -280,6 +325,8 @@ def run(output):
     subprocess.run(command, check=True)
     inputs = [
         ROOT / "src/ngx_http_cache_turbo_access.c",
+        ROOT / "src/ngx_http_cache_turbo_filters.c",
+        ROOT / "src/ngx_http_cache_turbo_module.c",
         ROOT / "src/ngx_http_cache_turbo_module.h",
         Path(__file__),
         ROOT / "ci/tests/unit/test_stats_vhost_cache.c",
