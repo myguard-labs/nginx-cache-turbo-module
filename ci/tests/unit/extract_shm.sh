@@ -324,6 +324,52 @@ except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
 PYTHON
 }
 
+# Typed tool-version SKIP, opt-in only (SHM_PAHOLE_OLD_TOOL_SKIP=1, set by the
+# pre-commit hook's @make-check arm, never by CI). A pahole older than 1.31
+# fails on the fat-LTO DWARF 5 objects host gcc 14 builds ("Invalid argument"),
+# so on such a host the layout check cannot run at all. The hook reports that
+# as a loud typed SKIP instead of a red FAIL; CI installs dwarves >= 1.31 and
+# does not opt in, so there it stays a hard failure. The predicate is silent:
+# it returns 0 only when opted in, not in coverage-capture mode, and
+# `pahole --version` parses to a version strictly below 1.31; anything else
+# (unparsable, >= 1.31) returns 1. The SKIP line is printed where a skip is
+# taken: strict mode on the failing object, ordinary mode only after every
+# candidate object failed, so a later object that measures always wins.
+# Narrowing: the failing run's stderr ($1, always re-emitted) must contain the
+# "Invalid argument" symptom, and in ordinary mode a candidate pahole read
+# successfully (even with no size line), or any candidate failing for another
+# reason, rules the skip out.
+pahole_old_tool_skip() {
+    local ver major minor
+    grep -q 'Invalid argument' <<<"${1:-}" || return 1
+    [ "${SHM_PAHOLE_OLD_TOOL_SKIP:-}" = 1 ] || return 1
+    [ -z "${CT_COVERAGE_CAPTURE:-}" ] || return 1
+    ver=$(pahole --version 2>/dev/null | head -1)
+    if [[ ! "$ver" =~ ^v([0-9]+)\.([0-9]+)$ ]]; then
+        return 1
+    fi
+    major=${BASH_REMATCH[1]}
+    minor=${BASH_REMATCH[2]}
+    if [ "$major" -gt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -ge 31 ]; }; then
+        return 1
+    fi
+    return 0
+}
+
+pahole_old_tool_skip_report() {
+    local obj="$1" ver
+    ver=$(pahole --version 2>/dev/null | head -1)
+    echo "SKIP (tool-version): host pahole $ver < v1.31 cannot read $obj;" \
+         "node-size layout check NOT RUN (CI enforces it with dwarves >= 1.31)" >&2
+}
+
+# One stderr temp file per check_node_size call; the EXIT trap removes it on
+# every return path and, with the INT/TERM traps, on interrupt.
+NODE_ERRF=""
+trap '[ -z "$NODE_ERRF" ] || rm -f "$NODE_ERRF"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 check_node_size() {
     # pahole (dwarves package) is a required CI dependency -- see the
     # "Install build dependencies" step in .github/workflows/build-test.yml.
@@ -336,7 +382,7 @@ check_node_size() {
         return 1
     fi
 
-    local obj size layout
+    local obj size layout skipped_obj="" errf perr read_ok="" hard_fail=""
     local -a objects
     if [ -n "${CT_COVERAGE_CAPTURE:-}" ] || [ -n "${NGINX_OBJS:-}" ]; then
         # An explicit tree is authoritative; an old .build object cannot rescue
@@ -346,6 +392,8 @@ check_node_size() {
         # Preserve ordinary callers that rely on the repo-relative build search.
         objects=("$UNIT_DIR"/../../../.build/nginx-*/objs/addon/src/ngx_http_cache_turbo_module.o)
     fi
+    errf=$(mktemp) || return 1
+    NODE_ERRF=$errf
     for obj in "${objects[@]}"; do
         if [ -n "${CT_COVERAGE_CAPTURE:-}" ]; then
             check_node_object "$obj" || return 1
@@ -358,10 +406,29 @@ check_node_size() {
         # with no size line and the loop silently tries the next object.
         # DWARF is always present from a normal -g compile, so pin the
         # source format explicitly rather than relying on pahole's fallback.
-        if ! layout=$(pahole -F dwarf -C ngx_http_cache_turbo_node_t "$obj"); then
-            echo "✗ pahole failed to measure ngx_http_cache_turbo_node_t in $obj" >&2
+        # stderr goes to a temp file so the skip predicate can inspect it; it
+        # is always re-emitted so no pahole diagnostic is lost.
+        : >"$errf"
+        if layout=$(pahole -F dwarf -C ngx_http_cache_turbo_node_t "$obj" 2>"$errf"); then
+            read_ok=1
+            perr=$(cat "$errf")
+            [ -z "$perr" ] || printf '%s\n' "$perr" >&2
+        else
+            perr=$(cat "$errf")
+            [ -z "$perr" ] || printf '%s\n' "$perr" >&2
             if [ -n "${CT_COVERAGE_CAPTURE:-}" ] || [ -n "${NGINX_OBJS:-}" ]; then
+                if pahole_old_tool_skip "$perr"; then
+                    pahole_old_tool_skip_report "$obj"
+                    return 0
+                fi
+                echo "✗ pahole failed to measure ngx_http_cache_turbo_node_t in $obj" >&2
                 return 1
+            fi
+            if pahole_old_tool_skip "$perr"; then
+                [ -n "$skipped_obj" ] || skipped_obj="$obj"
+            else
+                hard_fail=1
+                echo "✗ pahole failed to measure ngx_http_cache_turbo_node_t in $obj" >&2
             fi
             continue
         fi
@@ -385,6 +452,10 @@ check_node_size() {
             return 0
         fi
     done
+    if [ -n "$skipped_obj" ] && [ -z "$read_ok" ] && [ -z "$hard_fail" ]; then
+        pahole_old_tool_skip_report "$skipped_obj"
+        return 0
+    fi
     # If the struct size could not be measured (pahole ran but found nothing),
     # that is unexpected and should fail.
     echo "✗ could not measure ngx_http_cache_turbo_node_t size with pahole" >&2

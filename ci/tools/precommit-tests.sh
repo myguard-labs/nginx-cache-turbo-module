@@ -776,7 +776,7 @@ warning_baseline() {
 }
 
 run_one() {
-    local cmd="$1" a n names=() all=() l2=() srv=() kept=() faultflag=()
+    local cmd="$1" a n names=() all=() l2=() srv=() kept=() faultflag=() old_pahole_skip
     cd "$ROOT" || return 1
     case "$cmd" in
         "@area "*)
@@ -837,8 +837,13 @@ run_one() {
             run_area "${all[@]}" ;;
         "@fuzz-replay") fuzz_replay ;;
         "@make-check")
+            # An old host pahole may SKIP the layout check, except under
+            # PRECOMMIT_TESTS=require where it must stay a FAIL.
+            old_pahole_skip=1
+            [ "$MODE" != require ] || old_pahole_skip=""
             make -C ci/tests/unit --no-print-directory check \
-                NGINX_SRC="$NGX_SRC" NGINX_OBJS="$NGX_OBJS" ;;
+                NGINX_SRC="$NGX_SRC" NGINX_OBJS="$NGX_OBJS" \
+                SHM_PAHOLE_OLD_TOOL_SKIP="$old_pahole_skip" ;;
         *) # The command is reviewed map text; run it as a script file, not as
            # an interpolated string for a nested shell.
            printf '%s\n' "$cmd" >"$PCT_TMP/cmd.sh"

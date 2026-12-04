@@ -64,6 +64,9 @@ def _extractor_fixture(tmp_path):
         f"#!{sys.executable}\n"
         "import json, os, sys\n"
         "from pathlib import Path\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print(os.environ.get('SHM_PAHOLE_VERSION', 'v1.31'))\n"
+        "    raise SystemExit(0)\n"
         "with Path(os.environ['SHM_CALLS']).open('a') as stream:\n"
         "    stream.write(json.dumps(sys.argv[1:]) + '\\n')\n"
         "if sys.argv[1:5] != ['-F', 'dwarf', '-C', 'ngx_http_cache_turbo_node_t']:\n"
@@ -74,13 +77,19 @@ def _extractor_fixture(tmp_path):
         "if os.environ.get('SHM_REPLACE'):\n"
         "    target = Path(os.environ['SHM_REPLACE'])\n"
         "    target.write_bytes(b'replaced during pahole\\n')\n"
-        "if os.environ.get('SHM_SIZE', '200') != 'empty':\n"
+        "if (os.environ.get('SHM_SIZE', '200') != 'empty'\n"
+        "        and not obj.read_bytes().startswith(b'no size')):\n"
         "    print('struct { /* size: ' + os.environ.get('SHM_SIZE', '200') + ', cachelines: 4 */ };')\n"
         "if os.environ.get('SHM_REJECT_BAD_DWARF') and obj.read_bytes().startswith(b'bad dwarf'):\n"
-        "    print('unreadable dwarf witness', file=sys.stderr)\n"
+        "    text = os.environ.get('SHM_PAHOLE_ERROR_TEXT', 'unreadable dwarf witness')\n"
+        "    if obj.read_bytes().startswith(b'bad dwarf alt'):\n"
+        "        text = os.environ.get('SHM_PAHOLE_ERROR_TEXT_ALT', text)\n"
+        "    print(text,\n"
+        "          file=sys.stderr)\n"
         "    raise SystemExit(37)\n"
         "if os.environ.get('SHM_PAHOLE_ERROR'):\n"
-        "    print('pahole witness error', file=sys.stderr)\n"
+        "    print(os.environ.get('SHM_PAHOLE_ERROR_TEXT', 'pahole witness error'),\n"
+        "          file=sys.stderr)\n"
         "    raise SystemExit(37)\n"
     )
     pahole.chmod(0o755)
@@ -589,3 +598,204 @@ def test_ordinary_exhausted_bad_dwarf_fails(extractor):
     assert done.returncode == 1
     assert "could not measure" in done.stderr
     assert [Path(call[-1]).resolve() for call in calls(extractor)] == [extractor["decoy"]]
+
+
+SKIP_LINE = "SKIP (tool-version): host pahole {} < v1.31 cannot read"
+
+
+INVALID_ARG = "pahole: x.o: Invalid argument"
+
+
+def old_tool_env(fixture, version, *, error=True, opt_in=True, coverage=False,
+                 error_text=INVALID_ARG):
+    env = fixture["env"]
+    if not coverage:
+        del env["CT_COVERAGE_CAPTURE"]
+    if error:
+        env["SHM_PAHOLE_ERROR"] = "1"
+    if opt_in:
+        env["SHM_PAHOLE_OLD_TOOL_SKIP"] = "1"
+    env["SHM_PAHOLE_VERSION"] = version
+    env["SHM_PAHOLE_ERROR_TEXT"] = error_text
+
+
+def test_old_pahole_opt_in_error_is_typed_skip(extractor):
+    old_tool_env(extractor, "v1.30")
+    done = run_extractor(extractor)
+    assert done.returncode == 0, done.stderr
+    assert SKIP_LINE.format("v1.30") in done.stderr
+    assert "node-size layout check NOT RUN" in done.stderr
+    assert str(extractor["obj"]) in done.stderr
+    assert "pahole failed to measure" not in done.stderr
+    assert done.stderr.count("SKIP (tool-version)") == 1
+
+
+@pytest.mark.parametrize("version", ["v1.31", "v1.32", "v2.0"])
+def test_new_pahole_error_still_fails_with_opt_in(extractor, version):
+    old_tool_env(extractor, version)
+    done = run_extractor(extractor)
+    assert done.returncode == 1
+    assert "SKIP (tool-version)" not in done.stderr
+    assert "pahole failed to measure" in done.stderr
+
+
+def test_old_pahole_error_fails_in_coverage_capture(extractor):
+    old_tool_env(extractor, "v1.30", coverage=True)
+    done = run_extractor(extractor)
+    assert done.returncode == 1
+    assert "SKIP (tool-version)" not in done.stderr
+    assert "pahole failed to measure" in done.stderr
+
+
+def test_old_pahole_error_without_opt_in_fails(extractor):
+    old_tool_env(extractor, "v1.30", opt_in=False)
+    done = run_extractor(extractor)
+    assert done.returncode == 1
+    assert "SKIP (tool-version)" not in done.stderr
+    assert "pahole failed to measure" in done.stderr
+
+
+def test_old_pahole_success_is_measured_not_skipped(extractor):
+    old_tool_env(extractor, "v1.30", error=False)
+    done = run_extractor(extractor)
+    assert done.returncode == 0, done.stderr
+    assert "SKIP (tool-version)" not in done.stderr
+    assert len(calls(extractor)) == 1
+
+
+@pytest.mark.parametrize("version", ["garbage", "", "v1.x", "1.30"])
+def test_unparsable_pahole_version_fails_with_opt_in(extractor, version):
+    old_tool_env(extractor, version)
+    done = run_extractor(extractor)
+    assert done.returncode == 1
+    assert "SKIP (tool-version)" not in done.stderr
+    assert "pahole failed to measure" in done.stderr
+
+
+def ordinary_old_tool_env(fixture):
+    old_tool_env(fixture, "v1.30", error=False)
+    del fixture["env"]["NGINX_OBJS"]
+    del fixture["env"]["NGINX_SRC"]
+    first = fixture["root"] / ".build/nginx-first/objs/addon/src/ngx_http_cache_turbo_module.o"
+    first.parent.mkdir(parents=True)
+    first.write_bytes(b"bad dwarf witness")
+    fixture["env"]["SHM_REJECT_BAD_DWARF"] = "1"
+    return first
+
+
+def test_old_pahole_ordinary_later_object_wins_over_skip(extractor):
+    first = ordinary_old_tool_env(extractor)
+    extractor["env"]["SHM_SIZE"] = "300"
+    done = run_extractor(extractor)
+    assert done.returncode == 1
+    assert "must be in the 256B slab class" in done.stderr
+    assert "SKIP (tool-version)" not in done.stderr
+    assert "pahole failed to measure" not in done.stderr
+    assert [Path(call[-1]).resolve() for call in calls(extractor)] == [first, extractor["decoy"]]
+
+
+def test_old_pahole_ordinary_fallback_measures_without_skip(extractor):
+    first = ordinary_old_tool_env(extractor)
+    done = run_extractor(extractor)
+    assert done.returncode == 0, done.stderr
+    assert "SKIP (tool-version)" not in done.stderr
+    assert "pahole failed to measure" not in done.stderr
+    assert [Path(call[-1]).resolve() for call in calls(extractor)] == [first, extractor["decoy"]]
+
+
+def test_old_pahole_ordinary_all_fail_is_single_skip(extractor):
+    ordinary_old_tool_env(extractor)
+    extractor["decoy"].write_bytes(b"bad dwarf witness")
+    done = run_extractor(extractor)
+    assert done.returncode == 0, done.stderr
+    assert done.stderr.count("SKIP (tool-version)") == 1
+    assert SKIP_LINE.format("v1.30") in done.stderr
+    assert "nginx-first/objs/addon/src/ngx_http_cache_turbo_module.o;" in done.stderr
+    assert "pahole failed to measure" not in done.stderr
+    assert "could not measure" not in done.stderr
+    assert len(calls(extractor)) == 2
+
+
+def test_old_pahole_skip_reemits_pahole_stderr(extractor):
+    old_tool_env(extractor, "v1.30", error_text="pahole: x.o: Invalid argument")
+    done = run_extractor(extractor)
+    assert done.returncode == 0, done.stderr
+    assert "pahole: x.o: Invalid argument" in done.stderr
+    assert done.stderr.count("SKIP (tool-version)") == 1
+
+
+@pytest.mark.parametrize("coverage", [False, True])
+def test_old_pahole_other_failure_is_not_skipped_strict(extractor, coverage):
+    old_tool_env(extractor, "v1.30", coverage=coverage,
+                 error_text="pahole: segfault witness")
+    done = run_extractor(extractor)
+    assert done.returncode == 1
+    assert "SKIP (tool-version)" not in done.stderr
+    assert "✗ pahole failed to measure" in done.stderr
+    assert "pahole: segfault witness" in done.stderr
+
+
+def test_old_pahole_other_failure_is_not_skipped_ordinary(extractor):
+    ordinary_old_tool_env(extractor)
+    extractor["env"]["SHM_PAHOLE_ERROR_TEXT"] = "pahole: segfault witness"
+    extractor["decoy"].write_bytes(b"bad dwarf witness")
+    done = run_extractor(extractor)
+    assert done.returncode == 1
+    assert "SKIP (tool-version)" not in done.stderr
+    assert done.stderr.count("✗ pahole failed to measure") == 2
+    assert "pahole: segfault witness" in done.stderr
+    assert "could not measure" in done.stderr
+
+
+def test_old_pahole_ordinary_readable_candidate_without_size_fails(extractor):
+    first = ordinary_old_tool_env(extractor)
+    extractor["env"]["SHM_PAHOLE_ERROR_TEXT"] = INVALID_ARG
+    extractor["decoy"].write_bytes(b"no size witness")
+    done = run_extractor(extractor)
+    assert done.returncode == 1
+    assert "SKIP (tool-version)" not in done.stderr
+    assert "could not measure" in done.stderr
+    assert [Path(call[-1]).resolve() for call in calls(extractor)] == [first, extractor["decoy"]]
+
+
+def tmpdir_env(fixture):
+    tmpdir = fixture["root"].parent / "scratch-tmpdir"
+    tmpdir.mkdir()
+    fixture["env"]["TMPDIR"] = str(tmpdir)
+    return tmpdir
+
+
+@pytest.mark.parametrize("skip_first", [True, False])
+def test_old_pahole_ordinary_mixed_failures_are_not_skipped(extractor, skip_first):
+    first = ordinary_old_tool_env(extractor)
+    tmpdir = tmpdir_env(extractor)
+    eligible, other = INVALID_ARG, "pahole: segfault witness"
+    first_text, second_text = (eligible, other) if skip_first else (other, eligible)
+    extractor["env"]["SHM_PAHOLE_ERROR_TEXT"] = first_text
+    extractor["env"]["SHM_PAHOLE_ERROR_TEXT_ALT"] = second_text
+    first.write_bytes(b"bad dwarf witness")
+    extractor["decoy"].write_bytes(b"bad dwarf alt witness")
+    done = run_extractor(extractor)
+    assert done.returncode == 1
+    assert "SKIP (tool-version)" not in done.stderr
+    assert done.stderr.count("✗ pahole failed to measure") == 1
+    assert "could not measure" in done.stderr
+    assert eligible in done.stderr and other in done.stderr
+    assert len(calls(extractor)) == 2
+    assert list(tmpdir.iterdir()) == []
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_ordinary_node_size_leaves_no_temp_file(extractor, fail):
+    ordinary_old_tool_env(extractor)
+    tmpdir = tmpdir_env(extractor)
+    if fail:
+        extractor["env"]["SHM_PAHOLE_ERROR_TEXT"] = "pahole: segfault witness"
+        extractor["decoy"].write_bytes(b"bad dwarf witness")
+    else:
+        extractor["env"]["SHM_PAHOLE_ERROR_TEXT"] = INVALID_ARG
+        extractor["decoy"].write_bytes(b"bad dwarf witness")
+    done = run_extractor(extractor)
+    assert done.returncode == (1 if fail else 0), done.stderr
+    assert ("SKIP (tool-version)" in done.stderr) != fail
+    assert list(tmpdir.iterdir()) == []
