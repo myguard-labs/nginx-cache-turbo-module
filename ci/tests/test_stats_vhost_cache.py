@@ -519,6 +519,9 @@ def backend_errors(args):
         # An error line with bytes behind it is a framing violation, and an
         # unknown line answering a SET is not a reply the driver knows.
         r_errjunk = peer("redis", {"GET": b"-ERR boom\r\nJUNK\r\n", "SET": b"+OK\r\n"})
+        # The same rule on the write drain: an -ERR answering the SET with
+        # bytes behind it in one send is protocol, not other.
+        r_seterrjunk = peer("redis", {"GET": b"$-1\r\n", "SET": b"-ERR x\r\nJUNK\r\n"})
         m_unknown = peer("memcached", {"get": b"END\r\n", "set": b"WHAT\r\n"})
         m_timeout = peer("memcached", {})
         m_get = peer("memcached", {"get": b"!bad\r\n", "set": b"STORED\r\n"})
@@ -535,6 +538,8 @@ def backend_errors(args):
             l2_location("rprot", 0, o, f"cache_turbo_redis 127.0.0.1:{r_protocol.port} {calm}"),
             l2_location("rother", 0, o, f"cache_turbo_redis 127.0.0.1:{r_other.port} {calm}"),
             l2_location("rerrjunk", 0, o, f"cache_turbo_redis 127.0.0.1:{r_errjunk.port} {calm}"),
+            l2_location("rseterrjunk", 0, o,
+                        f"cache_turbo_redis 127.0.0.1:{r_seterrjunk.port} {calm}"),
             l2_location("rpass", 0, o,
                         f"cache_turbo_redis 127.0.0.1:{r_pass.port} password=secret {calm}"),
             l2_location("rtls", 0, o, f"cache_turbo_redis rediss://127.0.0.1:{r_tls.port} {calm}"),
@@ -594,6 +599,7 @@ def backend_errors(args):
         step("alpha", "rother", backend="redis", reason="other", count=2)
         # -ERR followed by more bytes: protocol, not other.
         step("alpha", "rerrjunk", backend="redis", reason="protocol", count=1)
+        step("alpha", "rseterrjunk", backend="redis", reason="protocol", count=1)
         # A Redis AUTH failure (-WRONGPASS in the preamble) is auth_tls (the
         # read_preamble tag); so is a TLS-refused connect (decision A5).
         step("alpha", "rpass", backend="redis", reason="auth_tls", count=2)
@@ -641,7 +647,8 @@ def backend_errors(args):
                     ("r_other", r_other, (1, 1)), ("r_beta", r_beta, (1, 1)),
                     ("m_timeout", m_timeout, (1, 1)), ("m_get", m_get, (1, 1)),
                     ("m_set", m_set, (2, 1)), ("m_srverr", m_srverr, (1, 1)),
-                    ("r_errjunk", r_errjunk, (1, 1)), ("m_unknown", m_unknown, (2, 1)),
+                    ("r_errjunk", r_errjunk, (1, 1)),
+                    ("r_seterrjunk", r_seterrjunk, (2, 1)), ("m_unknown", m_unknown, (2, 1)),
                     ("m_alpha", m_alpha, (1, 1)),
                     ("r_ok", r_ok, (2, 1)), ("m_ok", m_ok, (2, 1)))
 
@@ -661,7 +668,7 @@ def backend_errors(args):
         result = server.exports()
         sums = {label: sum(value for backend in row.values() for value in backend.values())
                 for label, row in server.backend_errors(result).items()}
-        require(sums == {"alpha": 25, "beta": 13}, "cache-native-total-errors", sums)
+        require(sums == {"alpha": 26, "beta": 13}, "cache-native-total-errors", sums)
     finally:
         server.stop()
         for made in peers:

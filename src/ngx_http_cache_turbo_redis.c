@@ -3026,7 +3026,7 @@ ngx_http_cache_turbo_redis_read_drain(ngx_event_t *rev)
 {
     ssize_t                           n;
     ngx_int_t                         rc;
-    ngx_uint_t                        seen, expected;
+    ngx_uint_t                        seen, expected, err_reply;
     u_char                           *p, *last, *next;
     ngx_connection_t                 *c;
     ngx_http_cache_turbo_redis_op_t  *op;
@@ -3095,6 +3095,7 @@ ngx_http_cache_turbo_redis_read_drain(ngx_event_t *rev)
         /* Frame every expected reply; only when ALL are fully buffered is the
          * stream at a clean boundary and the connection poolable. */
         seen = 0;
+        err_reply = 0;
         p = op->recv;
         last = op->recv + op->recv_len;
         while (seen < expected) {
@@ -3115,10 +3116,12 @@ ngx_http_cache_turbo_redis_read_drain(ngx_event_t *rev)
                  * reply, so the connection stays poolable -- but the COMMAND
                  * failed. Record it so a drain_cb consumer (the tag purge's
                  * per-page UNLINK) reports NGX_ERROR rather than treating
-                 * "the server answered" as "the delete happened". */
+                 * "the server answered" as "the delete happened". The
+                 * reason tag waits for the trailing-bytes check below: an
+                 * error line with bytes behind it is a framing violation
+                 * (protocol), and the first reason wins. */
                 op->drain_failed = 1;
-                ngx_http_cache_turbo_l2_reason(op,
-                    NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+                err_reply = 1;
                 ngx_log_error(NGX_LOG_INFO, c->log, 0,
                               "cache_turbo: redis command error: %*s",
                               (size_t) (next - p > 64 ? 64 : next - p), p);
@@ -3139,6 +3142,13 @@ ngx_http_cache_turbo_redis_read_drain(ngx_event_t *rev)
             ngx_http_cache_turbo_redis_backoff_fail(op);
             ngx_http_cache_turbo_redis_op_done(op);
             return;
+        }
+
+        if (err_reply) {
+            /* Exact boundary and a framed -ERR: a failed command, not a
+             * framing fault. */
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
         }
 
         op->clean = 1;                     /* exact reply boundary: poolable */
