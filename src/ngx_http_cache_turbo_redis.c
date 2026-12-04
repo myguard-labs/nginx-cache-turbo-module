@@ -2752,6 +2752,22 @@ ngx_http_cache_turbo_redis_write(ngx_event_t *wev)
 
     b = op->send;
 
+    /* HARD-L3d: nothing left to send means this is a readiness event AFTER
+     * the command went out -- under EPOLLET every EPOLLIN of a dripping reply
+     * arrives with EPOLLOUT, so this handler runs once per reply chunk. The
+     * read deadline was armed exactly once, by the send that emptied the
+     * buffer (below); running that tail again would re-arm it and let a peer
+     * that drips a byte just inside each timeout (and past nginx's 300 ms
+     * NGX_TIMER_LAZY_DELAY) hold the op forever, and then pool the
+     * connection. Only keep the write event's registration right; the read
+     * event delivers the reply bytes on its own. */
+    if (b->pos == b->last) {
+        if (ngx_handle_write_event(wev, 0) != NGX_OK) {
+            ngx_http_cache_turbo_redis_op_fail(op);
+        }
+        return;
+    }
+
     while (b->pos < b->last) {
         n = c->send(c, b->pos, b->last - b->pos);
 
@@ -2778,7 +2794,9 @@ ngx_http_cache_turbo_redis_write(ngx_event_t *wev)
         b->pos += n;
     }
 
-    /* fully sent; switch the timer onto the read side and wait for the reply */
+    /* fully sent; switch the timer onto the read side and wait for the reply.
+     * Reached once per sent buffer (preamble, command, each walk page): the
+     * early return above keeps later readiness events from re-arming it. */
     if (wev->timer_set) {
         ngx_del_timer(wev);
     }

@@ -58,7 +58,8 @@ def test_memcached_cases_present() -> None:
             "MCSET-SERVER-ERROR", "MCSET-CLIENT-ERROR", "MCSET-NOT-STORED",
             "MCSET-TRAIL", "MCSET-TRAIL-LATE", "CTRL-MC-PLANTED-FRESH",
             "CTRL-MC-FLAGS-U32-MAX", "MCGET-FLAGS-HUGE",
-            "GET-DRIP-REARM", "MCGET-DRIP-REARM"}
+            "GET-DRIP-REARM", "MCGET-DRIP-REARM", "CTRL-REARM-DRIP-INSIDE",
+            "CTRL-MC-REARM-DRIP-INSIDE"}
     assert not want - set(IDS), want - set(IDS)
     for c in CASES:
         assert c.family in hl._FAMILY_LOC, c.id
@@ -78,6 +79,44 @@ def test_drip_bytes_stay_clear_of_the_deadline() -> None:
             hl.Planted(b"", b"", b"", key=b"hl:k"))
         assert hl.LAZY_S + 0.05 <= step.delay <= hl.REARM_TIMEOUT_MS / 2000
         assert hl.REARM_TIMEOUT_MS / 1000 >= 2 * hl.LAZY_S
+
+
+def test_drip_rearm_cases_are_not_waived() -> None:
+    """HARD-L3d: the deadline is armed once, so both drips are cut and their
+    half-read connections closed: ordinary must-pass cases."""
+    by_id = {c.id: c for c in CASES}
+    for cid, fam in (("GET-DRIP-REARM", "rearm"),
+                     ("MCGET-DRIP-REARM", "mcrearm")):
+        c = by_id[cid]
+        assert cid not in hl.KNOWN_RED and cid not in hl.CONTROL_IDS, cid
+        assert c.family == fam and c.family in hl.REARM_FAMILIES, cid
+        assert c.expect_close and not c.expect_reuse, cid
+
+
+@pytest.mark.parametrize(("cid", "fam"), [
+    ("CTRL-REARM-DRIP-INSIDE", "rearm"),
+    ("CTRL-MC-REARM-DRIP-INSIDE", "mcrearm"),
+])
+def test_drip_inside_deadline_controls(cid: str, fam: str) -> None:
+    """The accepting side of the *-DRIP-REARM boundary: the planted hit
+    arrives in exactly two sends, every gap past the lazy delay, the last one
+    past the 300 ms timeout of the other locations but inside the re-arm
+    probes' own 900 ms deadline; nginx must serve it and pool the conn."""
+    planted = hl.Planted(same=b"$5\r\nSSSSS\r\n", other=b"", probe=b"",
+                         key=b"hl:k")
+    c = next(c for c in CASES if c.id == cid)
+    assert c.id in hl.CONTROL_IDS and c.family == fam
+    assert c.needs_planted and c.expect_reuse and not c.expect_close
+    step = c.step(planted)
+    want = (planted.same if fam == "rearm"
+            else hl._value(planted.key, planted.same))
+    assert step.reply == want
+    sends = [step.reply[i:i + step.chunk]
+             for i in range(0, len(step.reply), step.chunk)]
+    assert len(sends) == 2 and b"".join(sends) == want
+    assert step.delay >= hl.LAZY_S + 0.05
+    done = len(sends) * step.delay
+    assert hl.TIMEOUT_MS / 1000 < done <= hl.REARM_TIMEOUT_MS / 1000 - 0.15
 
 
 def test_get_wrong_key_and_control_present() -> None:
@@ -205,9 +244,11 @@ def test_unfired_known_red_case_is_not_waived() -> None:
     DRIP-REARM known-red row allows: the case went known-red without ever
     running its fault.  The new H-fired property is not waivable."""
     for cid in ("GET-DRIP-REARM", "MCGET-DRIP-REARM"):
-        assert hl.classify(cid, {"P4-closed"}) == "known-red"      # old shape
-        assert hl.classify(cid, {"H-fired"}) == "harness-fail"
-        assert hl.classify(cid, {"H-fired", "P4-closed"}) == "harness-fail"
+        old = {cid: frozenset({"P4-closed", "P5-latency"})}  # pre-HARD-L3d row
+        assert hl.classify(cid, {"P4-closed"}, old) == "known-red"
+        assert hl.classify(cid, {"H-fired"}, old) == "harness-fail"
+        assert hl.classify(cid, {"H-fired", "P4-closed"}, old) == "harness-fail"
+        assert hl.classify(cid, {"P4-closed"}) == "red"   # row removed
     assert "harness-fail" not in hl.ACCEPTED
     assert hl.HARNESS_PROP not in hl.PROPS
 
@@ -260,9 +301,11 @@ def test_mcget_crlf_split_must_be_accepted() -> None:
     c = next(c for c in CASES if c.id == "MCGET-CRLF-SPLIT")
     assert c.expect_reuse and not c.expect_close
     # The only other accepted-reply cases: the largest legal walk cursor,
-    # which the walk must carry to its next page on the same connection.
+    # which the walk must carry to its next page on the same connection, and
+    # the drip-inside-the-deadline hits, pooled for the probe's lookup.
     assert {x.id for x in CASES if x.expect_reuse} == {
-        c.id, "SCAN-CURSOR-U64-MAX", "SSCAN-CURSOR-U64-MAX"}
+        c.id, "SCAN-CURSOR-U64-MAX", "SSCAN-CURSOR-U64-MAX",
+        "CTRL-REARM-DRIP-INSIDE", "CTRL-MC-REARM-DRIP-INSIDE"}
 
 
 def test_fire_publishes_command_and_time_together() -> None:

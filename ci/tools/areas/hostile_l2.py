@@ -10,7 +10,8 @@ the admin purge commands DEL (?key=), SCAN (?all=1) and SSCAN (?tag=), and
 memcached get/set (/m/: VALUE key mismatch, flags/bytes overflow,
 SERVER_ERROR/CLIENT_ERROR...), and the read-deadline re-arm probes
 GET-DRIP-REARM / MCGET-DRIP-REARM (/rs/, /ms/: timeout=900ms, a drip slower
-than nginx's 300 ms timer lazy delay).
+than nginx's 300 ms timer lazy delay), which the once-armed deadline must cut
+(HARD-L3d).
 
 The admin families have their own request driver: a seed GET puts the case
 key in L1 first, then the purge POST is the faulted request.  For them P1
@@ -73,7 +74,11 @@ over memcached (a well-formed VALUE reply), which also proves the harvested
 blob is a valid memcached value, so a memcached case that differs from it in
 one header field (key, flags, bytes) tests exactly that field.
 CTRL-MC-FLAGS-U32-MAX is the same control with flags = 4294967295, the
-accepting side of the MCGET-FLAGS-OVER-U32 boundary.
+accepting side of the MCGET-FLAGS-OVER-U32 boundary.  CTRL-REARM-DRIP-INSIDE
+and CTRL-MC-REARM-DRIP-INSIDE are the accepting side of the *-DRIP-REARM
+boundary: a planted hit dripped in two halves INSIDE_S apart completes inside
+the 900 ms deadline, so it must be served and its connection pooled (the
+probe's lookup rides it: Case.expect_reuse).
 
 Environment: HOSTILE_L2_ONLY=ID[,ID...] runs a subset; HOSTILE_L2_REPORT=path
 writes the per-case results as JSON.
@@ -106,8 +111,12 @@ REARM_TIMEOUT_MS = 900    # timeout= on /rs/ and /ms/ (> 2 x the lazy delay)
 LAZY_S = 0.3              # nginx NGX_TIMER_LAZY_DELAY (event/ngx_event_timer.h)
 # Drip byte interval: 0.4 x timeout puts the bytes at 0.12/0.24/0.36 s, never
 # within 60 ms of the 0.30 s deadline, so the drip cases measure the deadline
-# itself and not the re-arm race the *-DRIP-REARM cases expose.
+# itself and not the re-arm race the *-DRIP-REARM cases probe.
 DRIP_S = TIMEOUT_MS / 1000 * 0.4
+# The *-DRIP-INSIDE controls: two halves, each sent INSIDE_S after the last,
+# complete 0.7 s after the command -- past the 300 ms timeout of every other
+# location, 0.2 s inside REARM_TIMEOUT_MS -- with each gap past the lazy delay.
+INSIDE_S = LAZY_S + 0.05
 LOCK_TIMEOUT_S = 1.0      # cache_turbo_lock_timeout on /rl/
 MAX_SIZE = 65536          # cache_turbo_max_size: the GET payload ceiling
 SLACK_S = 0.3             # scheduling + close-detection slack on the bound
@@ -204,6 +213,12 @@ def _value(key: bytes, bulk: bytes, flags: bytes = b"0",
 
 _JUNK40 = (MARK * 6)[:40]
 SCAN_OK = b"*2\r\n$1\r\n0\r\n*0\r\n"   # one page, cursor 0, no keys
+
+
+def _halves(reply: bytes) -> hp.Step:
+    """`reply` in two sends, each INSIDE_S after the last."""
+    return hp.Step(reply=reply, chunk=max(1, (len(reply) + 1) // 2),
+                   delay=INSIDE_S)
 
 
 def _s(reply: bytes, **kw) -> Callable[[Planted], hp.Step]:
@@ -473,12 +488,15 @@ def build_cases() -> list[Case]:
     cases += _common("sscan", SCAN_OK)
     cases += _mc_get_cases()
     cases += _mc_set_cases()
-    # The read deadline is re-armed while a reply drips in: every readiness
-    # event also runs the connection's write handler, whose "fully sent" tail
-    # calls ngx_add_timer(c->read, timeout) again (redis.c redis_write,
-    # memcached.c mc_write).  nginx skips a re-add that moves the key by less
-    # than NGX_TIMER_LAZY_DELAY (300 ms), so with timeout=900ms a byte every
-    # 0.4 s pushes the deadline out on every byte and the drip is never cut.
+    # HARD-L3d: the read deadline is armed once, when the command is fully
+    # sent.  Every readiness event also runs the connection's write handler
+    # (EPOLLET reports EPOLLOUT with every EPOLLIN); before the fix its "fully
+    # sent" tail ran again and re-armed ngx_add_timer(c->read, timeout)
+    # (redis.c redis_write, memcached.c mc_write).  nginx skips a re-add that
+    # moves the key by less than NGX_TIMER_LAZY_DELAY (300 ms), so with
+    # timeout=900ms a byte every 0.4 s pushed the deadline out on every byte,
+    # the drip was never cut and the completed reply was pooled.  Now the drip
+    # is cut at 0.9 s and the half-read connection closed.
     rd = LAZY_S + 0.1
     cases.append(Case("GET-DRIP-REARM", "rearm",
                       _s(b"$4\r\nabcd\r\n", chunk=1, delay=rd),
@@ -487,6 +505,17 @@ def build_cases() -> list[Case]:
                       lambda p: hp.Step(reply=b"VALUE %s 0 4\r\nabcd\r\nEND\r\n"
                                         % p.key, chunk=12, delay=rd),
                       note="12 bytes every 0.4 s against timeout=900ms"))
+    # The accepting side of the *-DRIP-REARM boundary (CONTROL_IDS: P1 must
+    # fire, the planted body be served, the connection pooled).
+    cases.append(Case("CTRL-REARM-DRIP-INSIDE", "rearm",
+                      lambda p: _halves(p.same), expect_close=False,
+                      expect_reuse=True, needs_planted=True,
+                      note="hit dripped in two halves, done inside 900ms"))
+    cases.append(Case("CTRL-MC-REARM-DRIP-INSIDE", "mcrearm",
+                      lambda p: _halves(_value(p.key, p.same)),
+                      expect_close=False, expect_reuse=True,
+                      needs_planted=True,
+                      note="mc hit dripped in two halves, done inside 900ms"))
     cases.append(Case("CTRL-PLANTED-FRESH", "ctrl",
                       lambda p: hp.Step(reply=p.same), expect_close=False,
                       needs_planted=True,
@@ -514,15 +543,11 @@ KNOWN_RED: dict[str, frozenset[str]] = {
     # binding (src/ngx_http_cache_turbo_internal.h CTB5 layout), so a
     # desynced or misrouted reply is indistinguishable from a hit.
     "GET-WRONG-KEY": frozenset({"P1-origin", "P2-no-l1"}),
-    # The read deadline is re-armed by the write handler on every readiness
-    # event (build_cases, *-DRIP-REARM): a slow drip is never cut, and the
-    # reply that completes after 3-4 s leaves the connection poolable.
-    "GET-DRIP-REARM": frozenset({"P4-closed", "P5-latency"}),
-    "MCGET-DRIP-REARM": frozenset({"P4-closed", "P5-latency"}),
 }
 
 CONTROL_IDS = frozenset({"CTRL-PLANTED-FRESH", "CTRL-MC-PLANTED-FRESH",
-                         "CTRL-MC-FLAGS-U32-MAX"})
+                         "CTRL-MC-FLAGS-U32-MAX", "CTRL-REARM-DRIP-INSIDE",
+                         "CTRL-MC-REARM-DRIP-INSIDE"})
 
 
 HARNESS_PROP = "H-fired"   # the armed command never arrived: not waivable
