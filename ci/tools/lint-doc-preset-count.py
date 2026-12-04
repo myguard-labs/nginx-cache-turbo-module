@@ -155,7 +155,8 @@ def doc_needles(text):
                 found[NEEDLE_ROWS[cells[0]]] = (cells[0], set(items))
             elif not items and rest == "\u2014":
                 found[NEEDLE_ROWS[cells[0]]] = (cells[0], set())
-        break
+        if found:
+            break
     return found
 
 

@@ -19,6 +19,16 @@ cache_turbo         ct;
 cache_turbo_backend punbb;
 ```
 
+<!-- markdownlint-disable MD013 -->
+
+| Check | Values |
+| --- | --- |
+| Cookie substrings | `forum_cookie`, `punbb_cookie` |
+| URI prefixes | `/admin/`, `/login`, `/post.php`, `/edit.php`, `/delete.php`, `/moderate.php`, `/profile.php`, `/register`, `/misc.php` |
+| Query args | — |
+
+<!-- markdownlint-enable MD013 -->
+
 ## Why presence-only (not the value predicate)
 
 The `punbb` preset matches two substrings of the `Cookie` header — the search is

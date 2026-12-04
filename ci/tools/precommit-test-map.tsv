@@ -117,6 +117,7 @@ ci/tools/ci-gate-verdict.py|ci/tests/test_ci_gate_verdict.py|.github/workflows/c
 ci/tests/test_fault_gate.py|ci/tools/fault_only_tests.py|ci/tools/lint-fault-gate.py|ci/tools/precommit-tests.sh	none	python3 ci/tests/test_fault_gate.py
 ci/tools/precommit-tests.sh|ci/tools/precommit-test-map.tsv|ci/tools/lint-precommit-map.py|ci/tests/test_precommit_tests.py|ci/tools/run_named.py	none	python3 ci/tests/test_precommit_tests.py
 ci/tools/run_named.py|ci/tests/test_run_named_timings.py	none	python3 ci/tests/test_run_named_timings.py
+ci/tools/abort_fixture.py|ci/tests/test_abort_fixture_hpack.py|ci/tests/test_abort_fixture_accounting.py	none	python3 -m pytest -q ci/tests/test_abort_fixture_hpack.py ci/tests/test_abort_fixture_accounting.py
 ci/tools/check-hardening.sh|ci/tests/test_check_hardening.py	none	python3 ci/tests/test_check_hardening.py
 ci/tools/ci_guard_lifecycle.py|ci/tools/ci_child_observer.py|ci/tools/ci_hang_capture.py|ci/tools/ci-hang-guard.sh|ci/tests/test_guard_lifecycle.py|ci/tests/test_child_termination.py|ci/tests/test_hang_guard_capture.py|ci/tests/test_workflow_outcome.py	none	python3 -m unittest ci.tests.test_guard_lifecycle ci.tests.test_child_termination ci.tests.test_hang_guard_capture ci.tests.test_workflow_outcome
 src/ngx_http_cache_turbo_stats_schema.h|ci/tests/unit/test_stats_schema.c|ci/tests/unit/test_stats_schema.py|ci/tests/stats-contract.json	none	python3 ci/tests/unit/test_stats_schema.py

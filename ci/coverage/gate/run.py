@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Run the maintained changed-coverage consumer from the repository root.
 
-The host tool is not provisioned by this project; portable provisioning and
-coverage provenance are separate work. Unsafe Git names cannot be attributed
+The consumer defaults to the vendored copy at vendor/changed-coverage next to
+this file; coverage provenance is separate work. Unsafe Git names cannot be attributed
 reliably by the consumer and therefore fail closed.
 """
 import argparse
@@ -12,7 +12,7 @@ import re
 import subprocess
 import sys
 
-CONSUMER = '/opt/myguard/tools/changed-coverage'
+CONSUMER = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'vendor', 'changed-coverage')
 SAFE_PATH = re.compile(rb'[A-Za-z0-9_./-]+\Z')
 # Inherited variables that make Git ignore `-C root` and select another
 # repository, index or object store (Git's own `rev-parse --local-env-vars`).
