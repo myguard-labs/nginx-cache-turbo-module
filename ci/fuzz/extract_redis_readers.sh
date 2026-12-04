@@ -72,21 +72,20 @@ l2_reason_text() {
         inblk { buf = buf $0 ORS
                 if ($0 == "};") { if (buf ~ /L2_REASON_NONE/) printf "%s", buf
                                   inblk = 0; buf = "" } }
-    ' "$1"
+    ' "$1" || return 1
     awk '
         /^#define ngx_http_cache_turbo_l2_reason\(/ { p = 1 }
         p { print }
         p && /while \(0\)$/ { exit }
-    ' "$1"
+    ' "$1" || return 1
 }
 INTERNAL_H="${FUZZ_REDIS_READERS_INTERNAL:-$FUZZ_DIR/../../src/ngx_http_cache_turbo_internal.h}"
-want_reason=$(l2_reason_text "$INTERNAL_H")
-if [ -z "$want_reason" ] || ! grep -q 'ngx_http_cache_turbo_l2_reason(' <<<"$want_reason"; then
+if ! want_reason=$(l2_reason_text "$INTERNAL_H") || [ -z "$want_reason" ] || ! grep -q 'ngx_http_cache_turbo_l2_reason(' <<<"$want_reason"; then
     echo "✗ L2 reason enum/macro not found in $INTERNAL_H (update extract_redis_readers.sh)" >&2
     rm -f "$OUT"
     exit 1
 fi
-if [ "$want_reason" != "$(l2_reason_text "$SHIM")" ]; then
+if ! shim_reason=$(l2_reason_text "$SHIM") || [ "$want_reason" != "$shim_reason" ]; then
     echo "✗ L2 reason enum/macro drifted between $INTERNAL_H and shim $SHIM" >&2
     echo "  update ci/fuzz/ngx_shim.h to match src/ngx_http_cache_turbo_internal.h" >&2
     rm -f "$OUT"

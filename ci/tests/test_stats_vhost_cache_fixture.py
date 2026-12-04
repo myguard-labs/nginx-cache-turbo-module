@@ -35,16 +35,18 @@ def test_exports_rejects_duplicate_rows(monkeypatch, tmp_path):
 
 
 def check_exports(monkeypatch, tmp_path, labels):
-    rows = [{"vhost": label, "requests": {"hit": 0, "miss": 0},
-             "backend_errors": {}} for label in labels]
-    values = {"vhosts": rows, "hits": 0, "misses": 0, "vhost_registry_drops": 0}
-    body = json.dumps(values).encode()
-    monkeypatch.setattr(fixture, "raw", lambda *args, **kwargs: (200, body, {}))
-    monkeypatch.setattr(fixture, "frozen_bodies", lambda *args: {"json": body, "prometheus": body})
     server = object.__new__(fixture.CacheServer)
     server.port, server.root = 1, tmp_path
     server.expected = {label: {"hit": 0, "miss": 0} for label in labels}
     server.zone, server.witnesses = {"hit": 0, "miss": 0}, []
+    server.errors = {}
+    zero_errors = server.expected_errors()
+    rows = [{"vhost": label, "requests": {"hit": 0, "miss": 0},
+             "backend_errors": zero_errors[label]} for label in labels]
+    values = {"vhosts": rows, "hits": 0, "misses": 0, "vhost_registry_drops": 0}
+    body = json.dumps(values).encode()
+    monkeypatch.setattr(fixture, "raw", lambda *args, **kwargs: (200, body, {}))
+    monkeypatch.setattr(fixture, "frozen_bodies", lambda *args: {"json": body, "prometheus": body})
     server.exports()
 
 
