@@ -1,5 +1,11 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Change: L2 values (Redis and memcached) now carry a key-bound
+       envelope (CTK1 + the 32-byte key digest) before the CTB5 blob; a
+       value with a missing or mismatched envelope is a miss, so a reply
+       stored for another key is never served. Values stored by older
+       builds read as misses once (one-time L2 keyspace turnover).
+
     *) Change: the OpenMetrics stats response echoes a negotiated Accept
        escaping= scheme (allow-utf-8, underscores or values) in its
        Content-Type; without it the Content-Type is unchanged.

@@ -124,6 +124,77 @@ def test_get_wrong_key_and_control_present() -> None:
     assert hl.CONTROL_IDS <= set(IDS)
 
 
+def test_known_red_is_empty() -> None:
+    """HARD-L3e bound every L2 value to its key: the wrong-key defect is
+    fixed, so no case may be parked as a known defect."""
+    assert hl.KNOWN_RED == {}
+    assert "GET-WRONG-KEY" in IDS and "MCGET-WRONG-KEY-BODY" in IDS
+
+
+def test_envelope_helpers_tolerate_non_object_keys() -> None:
+    """l2_unwrap passes a value through for a key with no 64-hex suffix;
+    l2_envelope refuses such a key with a clear error."""
+    from test_runtime_base import l2_envelope, l2_unwrap
+    odd = "hl:k"
+    assert l2_unwrap(odd, b"raw-value") == b"raw-value"
+    assert l2_unwrap("x" * 64, b"raw-value") == b"raw-value"
+    with pytest.raises(ValueError, match="not an object key: hl:k"):
+        l2_envelope(odd, b"blob")
+    good = "p:" + "ab" * 32
+    assert l2_unwrap(good, l2_envelope(good, b"blob")) == b"blob"
+
+
+ENV_MUST_MISS = ("GET-WRONG-KEY", "GET-BARE-CTB5", "GET-ENV-DIGEST-OFF1",
+                 "GET-ENV-BAD-MAGIC", "MCGET-WRONG-KEY-BODY",
+                 "MCGET-BARE-CTB5")
+
+
+def _fake_planted() -> hl.Planted:
+    """Harvest-shaped values: CTK1 + 32-byte digest + a CTB5-looking blob."""
+    def bulk(digest: bytes, blob: bytes) -> bytes:
+        return hl._bulk(hl.L2ENV_MAGIC + digest + blob)
+    return hl.Planted(same=bulk(b"\x11" * 32, b"CTB5-same"),
+                      other=bulk(b"\x22" * 32, b"CTB5-other"),
+                      probe=bulk(b"\x33" * 32, b"CTB5-probe"),
+                      key=b"hl:k", other_key=b"hl:o", probe_key=b"hl:p")
+
+
+def test_envelope_must_miss_cases_present_and_strict() -> None:
+    by_id = {c.id: c for c in CASES}
+    assert set(ENV_MUST_MISS) <= set(by_id), set(ENV_MUST_MISS) - set(by_id)
+    for cid in ENV_MUST_MISS:
+        c = by_id[cid]
+        assert c.needs_planted and not c.expect_close and not c.expect_reuse
+        assert cid not in hl.KNOWN_RED and cid not in hl.CONTROL_IDS, cid
+        assert c.family == ("mcget" if cid.startswith("MCGET") else "get")
+
+
+def test_envelope_must_miss_replies() -> None:
+    """Each id sends exactly the value its name says (the real blob, framed
+    cleanly); the digest/magic variants differ from the good value in
+    exactly one place."""
+    planted = _fake_planted()
+    by_id = {c.id: c for c in CASES}
+    good = hl._raw(planted.same)
+    env, blob = good[:36], good[36:]
+    assert env == hl.L2ENV_MAGIC + b"\x11" * 32 and blob == b"CTB5-same"
+
+    assert hl._raw(by_id["GET-BARE-CTB5"].step(planted).reply) == blob
+    off1 = hl._raw(by_id["GET-ENV-DIGEST-OFF1"].step(planted).reply)
+    assert len(off1) == len(good) and off1[:35] == good[:35]
+    assert off1[35] == good[35] ^ 1 and off1[36:] == blob
+    bad = hl._raw(by_id["GET-ENV-BAD-MAGIC"].step(planted).reply)
+    assert bad[:4] == b"CTK2" and bad[4:] == good[4:]
+    assert by_id["GET-WRONG-KEY"].step(planted).reply == planted.other
+
+    wrong = by_id["MCGET-WRONG-KEY-BODY"].step(planted).reply
+    assert wrong == hl._value(b"hl:k", planted.other)
+    assert wrong.startswith(b"VALUE hl:k 0 ")
+    assert hl.L2ENV_MAGIC + b"\x22" * 32 in wrong       # the other key's body
+    mc_bare = by_id["MCGET-BARE-CTB5"].step(planted).reply
+    assert mc_bare == b"VALUE hl:k 0 9\r\nCTB5-same\r\nEND\r\n"
+
+
 def test_strict_reply_cases_are_not_waived() -> None:
     """HARD-L3a/b fixed the lock "+OK" and walk-cursor checks: none of their
     cases may be parked in KNOWN_RED."""

@@ -151,3 +151,30 @@ run_mutant CTRL_ERROR_HELPERS_REDIS_RESUME_READY_CLEAR \
 run_mutant CTRL_ERROR_HELPERS_REDIS_RESUME_REARM \
 	'a resumed walk must genuinely RE-REGISTER its read event' \
 	'Redis sscan-advance re-arms the read event'
+
+# GET-WRONG-KEY: each envelope mutant must fail the exact case it opens. The
+# short-35 value is laid out with a full matching envelope behind its length,
+# so only the length gate can refuse it; the envelope-only case is asserted on
+# l2env_strip directly because get_finish cannot tell an empty strip from a
+# refusal.
+run_mutant CTRL_ERROR_HELPERS_L2ENV_DIGEST0 \
+	'redis GET digest-first-byte: a rejected L2 value must take' \
+	'L2 envelope digest compare runs'
+run_mutant CTRL_ERROR_HELPERS_L2ENV_DIGEST31 \
+	'memcached GET digest-last-byte: a rejected L2 value must take' \
+	'L2 envelope digest compare width'
+run_mutant CTRL_ERROR_HELPERS_L2ENV_MAGIC \
+	'redis GET bad-magic: a rejected L2 value must take' \
+	'L2 envelope magic compare runs'
+run_mutant CTRL_ERROR_HELPERS_L2ENV_SHORT \
+	'memcached GET short-35: a rejected L2 value must take' \
+	'L2 envelope length gate runs'
+run_mutant CTRL_ERROR_HELPERS_L2ENV_EMPTY \
+	'an envelope with no payload must be refused by l2env_strip' \
+	'L2 envelope refuses an empty payload'
+run_mutant CTRL_ERROR_HELPERS_MC_L2ENV_REJECT \
+	'memcached GET digest-first-byte: a rejected L2 value must take' \
+	'memcached refused L2 value drops the blob'
+run_mutant CTRL_ERROR_HELPERS_REDIS_L2ENV_REJECT \
+	'redis GET bad-magic: a rejected L2 value must take' \
+	'Redis refused L2 value drops the blob'

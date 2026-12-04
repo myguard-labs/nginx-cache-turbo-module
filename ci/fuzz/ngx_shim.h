@@ -84,8 +84,14 @@ typedef ngx_uint_t        ngx_msec_t;
  * so these can never silently drift. */
 #define NGX_HTTP_CACHE_TURBO_REDIS_MAX_VALUE    (64 * 1024 * 1024)
 #define NGX_HTTP_CACHE_TURBO_REDIS_GET_FRAMING_MAX  (NGX_INT_T_LEN + 5)
+/* GET-WRONG-KEY: the L2 key-binding envelope rides on top of every GET
+ * payload cap. Mirrors src/ngx_http_cache_turbo_internal.h (drift-checked by
+ * extract_parser.sh). */
+#define NGX_HTTP_CACHE_TURBO_L2ENV_MAGIC_LEN  4
+#define NGX_HTTP_CACHE_TURBO_L2ENV_LEN        36  /* MAGIC_LEN + 32 */
 #define NGX_HTTP_CACHE_TURBO_REDIS_MAX_REPLY  \
     (NGX_HTTP_CACHE_TURBO_REDIS_MAX_VALUE \
+     + NGX_HTTP_CACHE_TURBO_L2ENV_LEN \
      + NGX_HTTP_CACHE_TURBO_REDIS_GET_FRAMING_MAX)
 #define NGX_HTTP_CACHE_TURBO_REDIS_MAX_ITER_REPLY  (128 * 1024)
 #define NGX_HTTP_CACHE_TURBO_REDIS_MAX_MEMBERS  (1024 * 1024)

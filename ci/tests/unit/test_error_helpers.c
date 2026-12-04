@@ -56,6 +56,7 @@ ngx_uint_t  ngx_test_members_calls;
 ngx_str_t  *ngx_test_members;
 ngx_uint_t  ngx_test_nmembers;
 const ngx_http_cache_turbo_redis_walk_t *ngx_test_walk;
+static ngx_http_cache_turbo_redis_walk_t ngx_test_walk_copy;
 ngx_int_t   ngx_test_members_result;
 
 static const u_char *test_recv_data;
@@ -106,7 +107,12 @@ members_callback(ngx_http_request_t *r, void *data, ngx_str_t *members,
     ngx_test_members_calls++;
     ngx_test_members = members;
     ngx_test_nmembers = nmembers;
-    ngx_test_walk = walk;
+    if (walk != NULL) {
+        ngx_test_walk_copy = *walk;
+        ngx_test_walk = &ngx_test_walk_copy;
+    } else {
+        ngx_test_walk = NULL;
+    }
     return ngx_test_members_result;
 }
 
@@ -239,6 +245,7 @@ test_warm_prerequisite_error(void)
     CHECK(ngx_test_log_format != NULL
               && strcmp(ngx_test_log_format, log_format) == 0,
           "warm prerequisite error log must retain its exact operator message");
+    reset_observations();
 }
 
 static void
@@ -277,6 +284,7 @@ test_warm_schedule_error(void)
     CHECK(ngx_test_log_format != NULL
               && strcmp(ngx_test_log_format, log_format) == 0,
           "warm schedule error log must retain its exact operator message");
+    reset_observations();
 }
 
 static void
@@ -366,6 +374,7 @@ test_memcached_compositions(void)
     ngx_http_cache_turbo_mc_get_finish(&op, NGX_ERROR, NULL, 0);
     check_mc_get_completion(&op, &ctx, &request,
         "direct memcached read failure must still own one backoff arm");
+    reset_observations();
 }
 
 static void
@@ -407,6 +416,7 @@ test_memcached_drain_ownership(void)
           "memcached drain first reply byte must clear, never arm, backoff state");
     CHECK(op.clean == 1 && ngx_test_mc_done_calls == 1,
           "memcached complete first reply must remain poolable and tear down once");
+    reset_observations();
 }
 
 static void
@@ -482,6 +492,7 @@ test_redis_get_and_lock_compositions(void)
     ngx_http_cache_turbo_redis_get_finish(&op, NGX_ERROR, NULL, 0);
     check_redis_resume(&op, &request,
         "direct Redis GET read failure must still arm exactly once");
+    reset_observations();
 }
 
 static void
@@ -524,6 +535,7 @@ test_redis_sscan_zero_byte(void)
           "Redis op_fail -> real walk finish must not double-arm");
     CHECK(ngx_test_members_calls == 1 && ngx_test_redis_done_calls == 1,
           "Redis op_fail must retain walk callback and cleanup");
+    reset_observations();
 }
 
 static void
@@ -621,6 +633,7 @@ test_redis_drain_ownership(void)
           "Redis drain first reply byte must clear, never arm, backoff state");
     CHECK(op.clean == 1 && ngx_test_redis_done_calls == 1,
           "Redis complete first reply must remain poolable and tear down once");
+    reset_observations();
 }
 
 /*
@@ -930,6 +943,8 @@ test_redis_sscan_resume_rearms_read_event(void)
           "arms a wakeup on a freed connection");
     CHECK(op.scan_pages == 0,
           "a detached walk's resume must not enter sscan_advance at all");
+    reset_observations();
+    sus_done_data = NULL;
 }
 
 static void
@@ -1104,6 +1119,7 @@ test_redis_sscan_suspension_disarms_connection(void)
     ngx_test_redis_parse_cursor = NULL;
     ngx_test_redis_parse_members = NULL;
     ngx_test_redis_parse_nmembers = 0;
+    sus_done_data = NULL;
 }
 
 
@@ -1370,6 +1386,7 @@ test_redis_sscan_suspended_walk_ignores_stray_events(void)
     ngx_test_redis_parse_members = NULL;
     ngx_test_redis_parse_nmembers = 0;
     read.timedout = 0;
+    reset_observations();
 }
 
 
@@ -1777,6 +1794,7 @@ test_redis_walk_detach_on_request_teardown(void)
     CHECK(read.timer_set == 0 && read.active == 0,
           "walk_finish's detached arm must disarm the connection before "
           "op_done closes it");
+    reset_observations();
 }
 
 
@@ -2246,6 +2264,183 @@ test_redis_scan_del_registers_walk_detach(void)
           "will ever run to release it");
     CHECK(ngx_test_destroy_pool_calls == 2,
           "the unwound walk must release BOTH its pools");
+    reset_observations();
+    memset(&ngx_test_scan_op, 0, sizeof(ngx_test_scan_op));
+}
+
+/*
+ * GET-WRONG-KEY: the L2 key-binding envelope. Both real get_finish twins must
+ * hand downstream ONLY the CTB5 bytes of a value bound to the digest the GET
+ * asked for, and must route everything else -- another key's digest, a bad
+ * magic, a value too short to carry an envelope, an envelope with no payload
+ * -- down the existing invalid-blob path: NGX_OK, no blob, no allocation.
+ */
+#define TEST_L2ENV_PAYLOAD      "CTB5blob"
+#define TEST_L2ENV_PAYLOAD_LEN  (sizeof(TEST_L2ENV_PAYLOAD) - 1)
+
+typedef struct {
+    const char  *name;
+    const char  *magic;     /* 4 bytes */
+    size_t       len;       /* value length handed to get_finish */
+    int          flip;      /* digest byte to corrupt, or -1 */
+    int          bound;     /* 1: must yield the stripped payload */
+} test_l2env_case_t;
+
+static const test_l2env_case_t  test_l2env_cases[] = {
+    { "bound", "CTK1",
+      NGX_HTTP_CACHE_TURBO_L2ENV_LEN + TEST_L2ENV_PAYLOAD_LEN, -1, 1 },
+    { "digest-first-byte", "CTK1",
+      NGX_HTTP_CACHE_TURBO_L2ENV_LEN + TEST_L2ENV_PAYLOAD_LEN, 0, 0 },
+    { "digest-last-byte", "CTK1",
+      NGX_HTTP_CACHE_TURBO_L2ENV_LEN + TEST_L2ENV_PAYLOAD_LEN, 31, 0 },
+    { "bad-magic", "CTK2",
+      NGX_HTTP_CACHE_TURBO_L2ENV_LEN + TEST_L2ENV_PAYLOAD_LEN, -1, 0 },
+    { "short-35", "CTK1", NGX_HTTP_CACHE_TURBO_L2ENV_LEN - 1, -1, 0 },
+    { "envelope-only-36", "CTK1", NGX_HTTP_CACHE_TURBO_L2ENV_LEN, -1, 0 },
+};
+
+static void
+test_l2env_hash(u_char hash[32])
+{
+    size_t  i;
+
+    for (i = 0; i < 32; i++) {
+        hash[i] = (u_char) (0xa0 + i);
+    }
+}
+
+/* Lay out the FULL envelope + payload in buf whatever c->len says, so a
+ * length check that is skipped reads bytes that would otherwise match. */
+static void
+test_l2env_value(u_char *buf, const u_char hash[32],
+    const test_l2env_case_t *c)
+{
+    memcpy(buf, c->magic, NGX_HTTP_CACHE_TURBO_L2ENV_MAGIC_LEN);
+    memcpy(buf + NGX_HTTP_CACHE_TURBO_L2ENV_MAGIC_LEN, hash, 32);
+    if (c->flip >= 0) {
+        buf[NGX_HTTP_CACHE_TURBO_L2ENV_MAGIC_LEN + c->flip] ^= 0x01;
+    }
+    memcpy(buf + NGX_HTTP_CACHE_TURBO_L2ENV_LEN, TEST_L2ENV_PAYLOAD,
+           TEST_L2ENV_PAYLOAD_LEN);
+}
+
+static void
+check_l2env_outcome(const char *backend, const test_l2env_case_t *c,
+    ngx_http_cache_turbo_ctx_t *ctx, ngx_uint_t arm_calls,
+    ngx_uint_t done_calls)
+{
+    char  msg[192];
+    int   n;
+
+    if (c->bound) {
+        n = snprintf(msg, sizeof(msg), "%s GET %s: a key-bound envelope must "
+                     "yield exactly the stripped CTB5 bytes", backend, c->name);
+        CHECK(n > 0 && ctx->l2_result == NGX_OK && ctx->l2_done == 1
+                  && ctx->l2_blob != NULL
+                  && ctx->l2_blob_len == TEST_L2ENV_PAYLOAD_LEN
+                  && memcmp(ctx->l2_blob, TEST_L2ENV_PAYLOAD,
+                            TEST_L2ENV_PAYLOAD_LEN) == 0,
+              msg);
+        n = snprintf(msg, sizeof(msg), "%s GET %s: only the stripped bytes "
+                     "may be copied (pnalloc == len - L2ENV_LEN)", backend,
+                     c->name);
+        CHECK(n > 0 && ngx_test_pnalloc_used
+                  == c->len - NGX_HTTP_CACHE_TURBO_L2ENV_LEN,
+              msg);
+    } else {
+        n = snprintf(msg, sizeof(msg), "%s GET %s: a rejected L2 value must "
+                     "take the invalid-blob path", backend, c->name);
+        CHECK(n > 0 && ctx->l2_result == NGX_OK && ctx->l2_done == 1
+                  && ctx->l2_blob == NULL && ctx->l2_blob_len == 0,
+              msg);
+        n = snprintf(msg, sizeof(msg), "%s GET %s: a rejected L2 value must "
+                     "not allocate", backend, c->name);
+        CHECK(n > 0 && ngx_test_pnalloc_used == 0, msg);
+    }
+
+    n = snprintf(msg, sizeof(msg), "%s GET %s: an answered GET must resume "
+                 "once and arm no backoff", backend, c->name);
+    CHECK(n > 0 && arm_calls == 0 && done_calls == 1
+              && ngx_test_phase_calls == 1 && ngx_test_finalize_calls == 1,
+          msg);
+}
+
+static void
+test_l2env_strip_direct(void)
+{
+    u_char       hash[32], buf[NGX_HTTP_CACHE_TURBO_L2ENV_LEN + 16];
+    u_char      *value;
+    size_t       len;
+    ngx_int_t    rc;
+
+    test_l2env_hash(hash);
+    test_l2env_value(buf, hash, &test_l2env_cases[0]);
+
+    value = buf;
+    len = NGX_HTTP_CACHE_TURBO_L2ENV_LEN + TEST_L2ENV_PAYLOAD_LEN;
+    rc = ngx_http_cache_turbo_l2env_strip(hash, &value, &len);
+    CHECK(rc == NGX_OK && value == buf + NGX_HTTP_CACHE_TURBO_L2ENV_LEN
+              && len == TEST_L2ENV_PAYLOAD_LEN,
+          "l2env_strip must advance a key-bound value past its 36 bytes");
+
+    /* The bytes after the envelope still match, so only the length gate can
+     * refuse this: an envelope with no payload is not an object. */
+    value = buf;
+    len = NGX_HTTP_CACHE_TURBO_L2ENV_LEN;
+    rc = ngx_http_cache_turbo_l2env_strip(hash, &value, &len);
+    CHECK(rc != NGX_OK && value == buf
+              && len == NGX_HTTP_CACHE_TURBO_L2ENV_LEN,
+          "an envelope with no payload must be refused by l2env_strip, "
+          "leaving value and len untouched");
+
+    value = buf;
+    len = NGX_HTTP_CACHE_TURBO_L2ENV_LEN - 1;
+    rc = ngx_http_cache_turbo_l2env_strip(hash, &value, &len);
+    CHECK(rc != NGX_OK && value == buf
+              && len == NGX_HTTP_CACHE_TURBO_L2ENV_LEN - 1,
+          "a value shorter than the envelope must be refused by l2env_strip");
+}
+
+static void
+test_l2env_get_finish(void)
+{
+    ngx_http_cache_turbo_loc_conf_t clcf;
+    ngx_http_cache_turbo_ctx_t      ctx;
+    ngx_http_cache_turbo_mc_op_t    mc;
+    ngx_http_cache_turbo_redis_op_t redis;
+    ngx_http_request_t              request;
+    ngx_connection_t                connection;
+    ngx_pool_t                      pool;
+    ngx_event_t                     read, write;
+    u_char                          hash[32];
+    u_char                          buf[NGX_HTTP_CACHE_TURBO_L2ENV_LEN + 16];
+    size_t                          i;
+
+    test_l2env_hash(hash);
+
+    for (i = 0; i < sizeof(test_l2env_cases) / sizeof(test_l2env_cases[0]);
+         i++)
+    {
+        const test_l2env_case_t  *c = &test_l2env_cases[i];
+
+        init_request(&request, &connection, &pool, &read, &write);
+        init_mc_get(&mc, &clcf, &ctx, &request);
+        memcpy(mc.key_hash, hash, sizeof(mc.key_hash));
+        test_l2env_value(buf, hash, c);
+        reset_observations();
+        ngx_http_cache_turbo_mc_get_finish(&mc, NGX_OK, buf, c->len);
+        check_l2env_outcome("memcached", c, &ctx, ngx_test_mc_arm_calls,
+                            ngx_test_mc_done_calls);
+
+        init_request(&request, &connection, &pool, &read, &write);
+        init_redis(&redis, &clcf, &ctx, &request, &pool);
+        memcpy(redis.key_hash, hash, sizeof(redis.key_hash));
+        test_l2env_value(buf, hash, c);
+        reset_observations();
+        ngx_http_cache_turbo_redis_get_finish(&redis, NGX_OK, buf, c->len);
+        check_l2env_outcome("redis", c, &ctx, ngx_test_redis_arm_calls,
+                            ngx_test_redis_done_calls);
+    }
 }
 
 
@@ -2267,6 +2462,8 @@ main(void)
     test_redis_walk_detach_on_request_teardown();
     test_redis_scan_del_registers_walk_detach();
     test_redis_terminated_await_runs_deferred_teardown();
+    test_l2env_strip_direct();
+    test_l2env_get_finish();
 
     (void) fprintf(stderr, "terminal error compositions: %d failures\n",
                    failures);
