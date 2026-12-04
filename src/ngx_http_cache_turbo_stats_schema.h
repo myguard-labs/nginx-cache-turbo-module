@@ -219,11 +219,11 @@ ngx_http_cache_turbo_stats_descriptors[] = {
       CT_STATS_COUNTER, offsetof(ngx_http_cache_turbo_stats_t, stores), 40 },
     { ngx_string("refresh_successes"),
       ngx_string("cache_turbo_refresh_successes_total"),
-      ngx_string("Background refresh subrequests that ended with the entry stored or freshened (admin warm excluded)."),
+      ngx_string("Background refresh subrequests (non-5xx) that ended with the entry stored or freshened (admin warm excluded)."),
       CT_STATS_COUNTER, offsetof(ngx_http_cache_turbo_stats_t, refresh_successes), 41 },
     { ngx_string("refresh_failures"),
       ngx_string("cache_turbo_refresh_failures_total"),
-      ngx_string("Background refresh subrequests that ended without storing or freshening the entry (admin warm excluded)."),
+      ngx_string("Background refresh subrequests that ended with a 5xx or without storing or freshening the entry (admin warm excluded)."),
       CT_STATS_COUNTER, offsetof(ngx_http_cache_turbo_stats_t, refresh_failures), 42 },
     { ngx_string("lock_ttl"), ngx_null_string, ngx_null_string,
       CT_STATS_TIME, 0, 0 }

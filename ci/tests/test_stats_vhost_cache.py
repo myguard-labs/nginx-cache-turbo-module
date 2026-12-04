@@ -152,7 +152,12 @@ class Peer:
                     # Bytes that are no command at all (a TLS ClientHello) get "raw".
                     reply = (self.replies.get(name, self.replies.get("*")) if is_command
                              else self.replies.get("raw"))
-                    if reply is not None:
+                    if isinstance(reply, tuple):
+                        # Segments with a short gap: a reply split across reads.
+                        for segment in reply:
+                            connection.sendall(segment)
+                            time.sleep(0.05)
+                    elif reply is not None:
                         connection.sendall(reply)
         except OSError:
             return
@@ -522,6 +527,10 @@ def backend_errors(args):
         # The same rule on the write drain: an -ERR answering the SET with
         # bytes behind it in one send is protocol, not other.
         r_seterrjunk = peer("redis", {"GET": b"$-1\r\n", "SET": b"-ERR x\r\nJUNK\r\n"})
+        # A "-" then "ERR x\r\n" in two sends is one complete error line: other.
+        r_split = peer("redis", {"GET": (b"-", b"ERR x\r\n"), "SET": b"+OK\r\n"})
+        # An error reply that reaches the reply cap with no CRLF is protocol.
+        r_cap = peer("redis", {"GET": b"-" + b"x" * 8192, "SET": b"+OK\r\n"})
         m_unknown = peer("memcached", {"get": b"END\r\n", "set": b"WHAT\r\n"})
         m_timeout = peer("memcached", {})
         m_get = peer("memcached", {"get": b"!bad\r\n", "set": b"STORED\r\n"})
@@ -540,6 +549,9 @@ def backend_errors(args):
             l2_location("rerrjunk", 0, o, f"cache_turbo_redis 127.0.0.1:{r_errjunk.port} {calm}"),
             l2_location("rseterrjunk", 0, o,
                         f"cache_turbo_redis 127.0.0.1:{r_seterrjunk.port} {calm}"),
+            l2_location("rsplit", 0, o, f"cache_turbo_redis 127.0.0.1:{r_split.port} {calm}"),
+            l2_location("rcap", 0, o,
+                        f"cache_turbo_max_size 1k; cache_turbo_redis 127.0.0.1:{r_cap.port} {calm}"),
             l2_location("rpass", 0, o,
                         f"cache_turbo_redis 127.0.0.1:{r_pass.port} password=secret {calm}"),
             l2_location("rtls", 0, o, f"cache_turbo_redis rediss://127.0.0.1:{r_tls.port} {calm}"),
@@ -600,6 +612,9 @@ def backend_errors(args):
         # -ERR followed by more bytes: protocol, not other.
         step("alpha", "rerrjunk", backend="redis", reason="protocol", count=1)
         step("alpha", "rseterrjunk", backend="redis", reason="protocol", count=1)
+        # A split -ERR is classified once complete (other); no CRLF by the reply cap is protocol.
+        step("alpha", "rsplit", backend="redis", reason="other", count=1)
+        step("alpha", "rcap", backend="redis", reason="protocol", count=1)
         # A Redis AUTH failure (-WRONGPASS in the preamble) is auth_tls (the
         # read_preamble tag); so is a TLS-refused connect (decision A5).
         step("alpha", "rpass", backend="redis", reason="auth_tls", count=2)
@@ -648,6 +663,7 @@ def backend_errors(args):
                     ("m_timeout", m_timeout, (1, 1)), ("m_get", m_get, (1, 1)),
                     ("m_set", m_set, (2, 1)), ("m_srverr", m_srverr, (1, 1)),
                     ("r_errjunk", r_errjunk, (1, 1)),
+                    ("r_split", r_split, (1, 1)), ("r_cap", r_cap, (1, 1)),
                     ("r_seterrjunk", r_seterrjunk, (2, 1)), ("m_unknown", m_unknown, (2, 1)),
                     ("m_alpha", m_alpha, (1, 1)),
                     ("r_ok", r_ok, (2, 1)), ("m_ok", m_ok, (2, 1)))
@@ -668,7 +684,7 @@ def backend_errors(args):
         result = server.exports()
         sums = {label: sum(value for backend in row.values() for value in backend.values())
                 for label, row in server.backend_errors(result).items()}
-        require(sums == {"alpha": 26, "beta": 13}, "cache-native-total-errors", sums)
+        require(sums == {"alpha": 28, "beta": 13}, "cache-native-total-errors", sums)
     finally:
         server.stop()
         for made in peers:

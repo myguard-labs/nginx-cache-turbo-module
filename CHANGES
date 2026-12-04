@@ -15,6 +15,8 @@ Changes with the nginx-cache-turbo-module (unreleased)
        error line, a single memcached error or failure-status line (GET,
        SET or DELETE) and a local allocation failure count as other; any
        other unexpected reply, or one followed by extra bytes, as protocol.
+       A Redis error line is classified only once complete (a split -ERR
+       counts other).
        Deliberate local aborts count nothing.
 
     *) Change: L2 values (Redis and memcached) now carry a key-bound

@@ -245,7 +245,8 @@ failing operation, in the slot of the vhost that issued it:
   cannot be framed or parsed is `protocol`; an operation skipped inside the
   `connect_backoff` window is `backoff`.
 - A framed Redis error reply (exactly one complete `-ERR ...` line, with
-  no bytes after it) is `other`. A memcached reply that is not the expected
+  no bytes after it) is `other`; it is classified only once complete, so a
+  `-ERR` split across reads counts `other`, not `protocol`. A memcached reply that is not the expected
   answer is `other` when it is exactly one complete line that is an error
   line (`ERROR`, `CLIENT_ERROR ...`, `SERVER_ERROR ...`) or a failure status
   (`NOT_STORED`, `EXISTS`, `NOT_FOUND`), the same rule for a GET and for a

@@ -745,6 +745,72 @@ test_resp_len_line_span(void)
     free(buf);
 }
 
+/* CR3-F2: a SCAN/SSCAN reply opening with an error line waits for the
+ * whole line before frame_scan() refuses it, so read_scan/read_sscan classify
+ * a split "-ERR" from the complete line (other), as one read would. A bare
+ * LF, a CR without its LF and bytes after the CRLF are refused at once and
+ * classify as protocol. Exact-size heap copies: a read past rlen is an ASan
+ * report. */
+static void
+frame_scan_error_step(const char *wire, size_t len, ngx_int_t want,
+    ngx_uint_t want_reason, const char *msg)
+{
+    ngx_http_cache_turbo_redis_op_t  op;
+    ngx_pool_t                       pool;
+    u_char                          *buf, *next = NULL;
+    ngx_int_t                        rc;
+    ngx_uint_t                       reason;
+
+    buf = heap_fixture(wire, len);
+    memset(&op, 0, sizeof(op));
+    pool.nallocs = 0;
+    op.rbuf = buf;
+    op.rlen = len;
+    op.pool = &pool;
+    op.rpool = &pool;
+
+    rc = ngx_http_cache_turbo_redis_frame_scan(&op, &next);
+    reason = NGX_HTTP_CACHE_TURBO_L2_REASON_NONE;
+    if (rc != NGX_AGAIN) {
+        reason = ngx_http_cache_turbo_redis_error_reason(op.rbuf, op.rlen);
+    }
+    CHECK(rc == want && reason == want_reason, msg);
+    CHECK(op.frame_depth == 0 && op.frame_off == 0,
+          "an error reply leaves no frame_scan resume state");
+    free(buf);
+}
+
+static void
+test_scan_error_line_waits_for_crlf(void)
+{
+    static const char  line[] = "-ERR x\r\n";
+
+    frame_scan_error_step(line, 1, NGX_AGAIN,
+                          NGX_HTTP_CACHE_TURBO_L2_REASON_NONE,
+                          "SCAN '-' alone waits");
+    frame_scan_error_step(line, 6, NGX_AGAIN,
+                          NGX_HTTP_CACHE_TURBO_L2_REASON_NONE,
+                          "SCAN error line without CRLF waits");
+    frame_scan_error_step(line, 7, NGX_AGAIN,
+                          NGX_HTTP_CACHE_TURBO_L2_REASON_NONE,
+                          "SCAN error line ending on its CR waits");
+    frame_scan_error_step(line, 8, NGX_DECLINED,
+                          NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER,
+                          "SCAN complete error line is refused as other");
+    frame_scan_error_step("-ERR x\n", 7, NGX_DECLINED,
+                          NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+                          "SCAN bare LF in the error line is protocol at once");
+    frame_scan_error_step("-ERR x\rX", 8, NGX_DECLINED,
+                          NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+                          "SCAN CR without LF is protocol at once");
+    frame_scan_error_step("-ERR x\r\nJUNK", 12, NGX_DECLINED,
+                          NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+                          "SCAN bytes after the error line are protocol");
+    frame_scan_error_step("+OK\r\n", 5, NGX_DECLINED,
+                          NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+                          "SCAN non-array, non-error reply is protocol");
+}
+
 int
 main(void)
 {
@@ -762,6 +828,7 @@ main(void)
     test_bulk_len_vs_remaining_boundary();
     test_scan_count_guard_boundary();
     test_resp_len_line_span();
+    test_scan_error_line_waits_for_crlf();
 
     (void) fprintf(stderr, "%d checks, %d failed\n", checks, failures);
     if (failures == 0) {

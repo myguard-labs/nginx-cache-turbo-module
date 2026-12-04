@@ -320,6 +320,7 @@ check_split_delivery(u_char *buf, size_t size, ngx_pool_t *pool)
         u_char    *whole = NULL;
         size_t     whole_len = 0, split;
         ngx_int_t  rc_whole;
+        unsigned   error_line;
 
         /* Reference verdict: the identical bytes parsed in one piece. */
         {
@@ -349,6 +350,15 @@ check_split_delivery(u_char *buf, size_t size, ngx_pool_t *pool)
             }
             ngx_fuzz_pool_reset(pool);
         }
+
+        /* CR3-F2: a reply that is exactly one complete error line is a framed
+         * server error (read_get() tags it OTHER). The parser must wait for
+         * the whole line, so no strict prefix may be refused: a refusal on a
+         * prefix is classified from the partial bytes (PROTOCOL), and the
+         * same reply would count differently split than in one read. */
+        error_line = rc_whole == NGX_ERROR
+                     && ngx_http_cache_turbo_redis_error_reason(buf, size)
+                        == NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER;
 
         /* Sweep EVERY boundary rather than sampling one. The reply is short
          * (libFuzzer caps these inputs at a few hundred bytes) and the split
@@ -414,6 +424,9 @@ check_split_delivery(u_char *buf, size_t size, ngx_pool_t *pool)
                      * necessarily inside that reply. */
                     if (rc_whole == NGX_OK && rc == NGX_OK) {
                         __builtin_trap();  /* answered from a partial reply */
+                    }
+                    if (error_line && rc != NGX_AGAIN) {
+                        __builtin_trap();  /* refused a partial error line */
                     }
                     continue;
                 }
@@ -924,6 +937,106 @@ check_get_fixture(const char *name, const u_char *wire, size_t wire_len,
 }
 
 
+/* CR3-F2: a GET reply delivered in segments and classified the way
+ * read_get() does it: the parser re-runs over the grown buffer on every
+ * NGX_AGAIN, and an NGX_ERROR takes its reason from the bytes buffered at
+ * that point. `cuts` holds the cumulative segment ends; the last one is the
+ * whole wire. Each step parses an exact-size heap copy, so a read at or past
+ * rlen is an ASan report. A verdict must not come before the last segment. */
+static int
+check_get_reason_fixture(const char *name, const char *wire,
+    const size_t *cuts, size_t ncuts, ngx_int_t want, unsigned want_reason)
+{
+    ngx_http_cache_turbo_loc_conf_t  clcf = { 1024 * 1024 };
+    ngx_pool_t                       pool = { 0 };
+    ngx_http_cache_turbo_redis_op_t  op = { 0 };
+    u_char                          *blob, *grow;
+    size_t                           blob_len, i;
+    ngx_int_t                        rc = NGX_AGAIN;
+    unsigned                         reason = NGX_HTTP_CACHE_TURBO_L2_REASON_NONE;
+    int                              failures = 0;
+
+    op.pool = &pool;
+    op.rpool = &pool;
+    op.clcf = &clcf;
+
+    for (i = 0; i < ncuts; i++) {
+        grow = (u_char *) malloc(cuts[i]);
+        if (grow == NULL) {
+            (void)fprintf(stderr, "%s: out of memory\n", name);
+            free(op.rbuf);
+            return 1;
+        }
+        memcpy(grow, wire, cuts[i]);
+        free(op.rbuf);
+        op.rbuf = grow;
+        op.rlen = cuts[i];
+
+        blob = NULL;
+        blob_len = 0;
+        rc = ngx_http_cache_turbo_redis_parse(&op, &blob, &blob_len);
+        if (rc != NGX_AGAIN) {
+            break;
+        }
+    }
+
+    if (rc == NGX_ERROR) {
+        reason = ngx_http_cache_turbo_redis_error_reason(op.rbuf, op.rlen);
+    }
+    if (rc != want || reason != want_reason) {
+        (void)fprintf(stderr, "%s: got rc=%ld reason=%u, want rc=%ld reason=%u\n",
+                name, (long) rc, reason, (long) want, want_reason);
+        failures++;
+    }
+    if (op.rlen != cuts[ncuts - 1]) {
+        (void)fprintf(stderr, "%s: verdict after %lu of %lu bytes\n", name,
+                (unsigned long) op.rlen, (unsigned long) cuts[ncuts - 1]);
+        failures++;
+    }
+    free(op.rbuf);
+    ngx_fuzz_pool_reset(&pool);
+    return failures;
+}
+
+
+/* CR3-F2: an error line that has filled the whole GET reply cap with no CRLF
+ * is still NGX_AGAIN to the parser. The parser never ends the wait itself:
+ * fill() refuses to grow past reply_max and tags that PROTOCOL, and the read
+ * timeout bounds a peer that stops sending. */
+static int
+check_get_error_line_at_cap(void)
+{
+    ngx_http_cache_turbo_loc_conf_t  clcf = { 1024 };
+    ngx_pool_t                       pool = { 0 };
+    ngx_http_cache_turbo_redis_op_t  op = { 0 };
+    u_char                          *blob = NULL;
+    size_t                           blob_len = 0, cap;
+    ngx_int_t                        rc;
+
+    cap = ngx_http_cache_turbo_redis_get_reply_max(clcf.max_size);
+    op.rbuf = (u_char *) malloc(cap);
+    if (op.rbuf == NULL) {
+        (void)fprintf(stderr, "error line at reply cap: out of memory\n");
+        return 1;
+    }
+    memset(op.rbuf, 'x', cap);
+    op.rbuf[0] = '-';
+    op.rlen = cap;
+    op.pool = &pool;
+    op.rpool = &pool;
+    op.clcf = &clcf;
+
+    rc = ngx_http_cache_turbo_redis_parse(&op, &blob, &blob_len);
+    free(op.rbuf);
+    if (rc != NGX_AGAIN) {
+        (void)fprintf(stderr, "error line at reply cap: got rc=%ld, want AGAIN\n",
+                (long) rc);
+        return 1;
+    }
+    return 0;
+}
+
+
 static ngx_int_t
 parse_scan_dribbled(u_char *buf, size_t total, ngx_pool_t *pool,
     ngx_int_t want, ngx_str_t *cursor, ngx_str_t **keys, ngx_uint_t *nkeys)
@@ -1082,6 +1195,54 @@ main(void)
     failures += check_get_fixture("trailing partial reply after nil",
         (const u_char *) "$-1\r\n+", sizeof("$-1\r\n+") - 1,
         NGX_ERROR, NULL, 0);
+
+    /* CR3-F2: an error reply is refused only once its line is complete, so
+     * a split one classifies exactly as one read would; a bare LF, a CR
+     * without its LF and bytes after the CRLF are still refused at once. */
+    {
+        static const size_t  dash_then_rest[] = { 1, 8 };
+        static const size_t  before_lf[] = { 7, 8 };
+        static const size_t  dash_only[] = { 1 };
+        static const size_t  no_crlf[] = { 6 };
+        static const size_t  bare_lf[] = { 7 };
+        static const size_t  dash_then_bare_lf[] = { 1, 7 };
+        static const size_t  lf_before_cr[] = { 8 };
+        static const size_t  cr_no_lf[] = { 8 };
+        static const size_t  junk[] = { 12 };
+        static const size_t  whole[] = { 8 };
+
+        failures += check_get_reason_fixture("error line in one read -> other",
+            "-ERR x\r\n", whole, 1, NGX_ERROR,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+        failures += check_get_reason_fixture("'-' then the rest -> other",
+            "-ERR x\r\n", dash_then_rest, 2, NGX_ERROR,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+        failures += check_get_reason_fixture("split between CR and LF -> other",
+            "-ERR x\r\n", before_lf, 2, NGX_ERROR,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+        failures += check_get_reason_fixture("'-' alone waits",
+            "-", dash_only, 1, NGX_AGAIN,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+        failures += check_get_reason_fixture("error line without CRLF waits",
+            "-ERR x", no_crlf, 1, NGX_AGAIN,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+        failures += check_get_reason_fixture("bare LF ends the line -> protocol",
+            "-ERR x\n", bare_lf, 1, NGX_ERROR,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+        failures += check_get_reason_fixture("'-' then a bare LF -> protocol",
+            "-ERR x\n", dash_then_bare_lf, 2, NGX_ERROR,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+        failures += check_get_reason_fixture("bare LF before the CR -> protocol",
+            "-ERR\nx\r\n", lf_before_cr, 1, NGX_ERROR,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+        failures += check_get_reason_fixture("CR without LF -> protocol",
+            "-ERR x\rXY", cr_no_lf, 1, NGX_ERROR,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+        failures += check_get_reason_fixture("bytes after the CRLF -> protocol",
+            "-ERR x\r\nJUNK", junk, 1, NGX_ERROR,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+    }
+    failures += check_get_error_line_at_cap();
 
     /* TODO-REDIS-PAGINATION: these three were check_array_split_fixture cases
      * against parse_array(), which went with the SMEMBERS reader it existed

@@ -253,12 +253,12 @@
     },
     {
       "name": "cache_turbo_refresh_successes_total",
-      "help": "Background refresh subrequests that ended with the entry stored or freshened (admin warm excluded).",
+      "help": "Background refresh subrequests (non-5xx) that ended with the entry stored or freshened (admin warm excluded).",
       "type": "counter"
     },
     {
       "name": "cache_turbo_refresh_failures_total",
-      "help": "Background refresh subrequests that ended without storing or freshening the entry (admin warm excluded).",
+      "help": "Background refresh subrequests that ended with a 5xx or without storing or freshening the entry (admin warm excluded).",
       "type": "counter"
     }
   ],

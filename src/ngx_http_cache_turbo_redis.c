@@ -3361,6 +3361,33 @@ ngx_http_cache_turbo_redis_error_reason(u_char *p, size_t len)
 
 
 /*
+ * Whether a reply opening with an error line ('-' at p) is ready to refuse.
+ * NGX_AGAIN while the line has no CR yet, or ends on its CR, and holds no
+ * bare LF: a TCP-split "-ERR ...\r\n" is classified only once whole, so
+ * error_reason() sees the same bytes it would in a single read. NGX_OK as
+ * soon as the line is complete or already malformed (a bare LF before the
+ * CR, a CR not followed by LF); the caller then refuses the reply. The wait
+ * stays inside the reader's timeout and fill()'s reply cap, which tags a
+ * full buffer PROTOCOL.
+ */
+static ngx_int_t
+ngx_http_cache_turbo_redis_error_line_ready(u_char *p, u_char *end)
+{
+    u_char  *cr;
+
+    cr = ngx_strlchr(p + 1, end, CR);
+    if (ngx_strlchr(p + 1, cr != NULL ? cr : end, LF) != NULL) {
+        return NGX_OK;                     /* bare LF: refuse now */
+    }
+    if (cr == NULL || cr + 1 == end) {
+        return NGX_AGAIN;                  /* line not complete yet */
+    }
+
+    return NGX_OK;
+}
+
+
+/*
  * Parse an accumulated GET reply in op->rbuf[0..op->rlen]. Returns:
  *   NGX_OK       - one exact bulk-string frame; blob/blob_len point into rbuf
  *   NGX_AGAIN    - need more bytes
@@ -3391,7 +3418,14 @@ ngx_http_cache_turbo_redis_parse(ngx_http_cache_turbo_redis_op_t *op,
 
     /* Only a bulk string carries a stored value. An error reply (`-ERR ...`) or
      * any other type byte is a protocol-level failure, not an answer about this
-     * key: NGX_ERROR, so it cannot arm the memo. */
+     * key: NGX_ERROR, so it cannot arm the memo. An error reply is refused
+     * only once its line is complete (or already malformed), so a split
+     * "-ERR" classifies exactly as one read would. */
+    if (*p == '-'
+        && ngx_http_cache_turbo_redis_error_line_ready(p, end) == NGX_AGAIN)
+    {
+        return NGX_AGAIN;
+    }
     if (*p != '$') {
         return NGX_ERROR;
     }
@@ -3493,7 +3527,10 @@ ngx_http_cache_turbo_redis_read_get(ngx_event_t *rev)
          * the connection must NOT be pooled -- a later op would resync mid-reply.
          * Exactly one complete RESP error line is a framed error reply
          * (OTHER); any other parse failure, including an error line with
-         * bytes behind it, is a framing violation (PROTOCOL). */
+         * bytes behind it, is a framing violation (PROTOCOL). parse() waits
+         * (NGX_AGAIN) for an unfinished error line, so a split "-ERR" lands
+         * here whole; one that never finishes ends in fill()'s reply cap
+         * (PROTOCOL) or the read timeout. */
         if (rc == NGX_ERROR) {
             ngx_http_cache_turbo_l2_reason(op,
                 ngx_http_cache_turbo_redis_error_reason(op->rbuf, op->rlen));
@@ -3624,6 +3661,8 @@ ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end, ngx_uint_t depth,
  *     entrypoint (the GET reply path keeps using plain frame(), unchanged).
  *   - same return values: NGX_OK with *next one byte past the reply,
  *     NGX_AGAIN on a short buffer, NGX_DECLINED on malformed/too-deep/oversize.
+ *     A top-level error reply is NGX_AGAIN until its line is complete (or
+ *     already malformed), then NGX_DECLINED for the reader to classify.
  *   - same mutations: this function and frame() are both read-only over
  *     [rbuf, rbuf+rlen) -- neither touches the bytes. The only new mutation is
  *     to op->frame_off/frame_remain/frame_depth, which are pure resume state
@@ -3666,6 +3705,14 @@ ngx_http_cache_turbo_redis_frame_scan_prologue(
 
     p = op->rbuf;
     if (p >= end) {
+        return NGX_AGAIN;
+    }
+    /* An error reply is refused (and classified by the reader) only once
+     * its line is complete or already malformed, the same wait as the GET
+     * parser: a split "-ERR" must not read as a truncated frame. */
+    if (*p == '-'
+        && ngx_http_cache_turbo_redis_error_line_ready(p, end) == NGX_AGAIN)
+    {
         return NGX_AGAIN;
     }
     if (*p != '*') {
