@@ -2531,6 +2531,8 @@ test_l2_backend_memcached(void)
     static const u_char client_error[] = "CLIENT_ERROR bad data chunk\r\n";
     static const u_char not_stored[] = "NOT_STORED\r\n";
     static const u_char unknown_line[] = "!bad\r\n";
+    static const u_char stored_x[] = "STOREDX\r\n";
+    static const u_char deleted[] = "DELETED\r\n";
     ngx_http_cache_turbo_loc_conf_t clcf;
     ngx_http_cache_turbo_ctx_t      ctx;
     ngx_http_cache_turbo_mc_op_t    op;
@@ -2625,6 +2627,16 @@ test_l2_backend_memcached(void)
     CHECK(op.clean == 0 && ngx_test_mc_done_calls == 1,
           "memcached unknown reply must end once, unpooled");
 
+    /* protocol: an ack word with a suffix is not the ack line. */
+    MC_CASE_BEGIN(0);
+    test_recv_data = stored_x;
+    test_recv_len = sizeof(stored_x) - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_http_cache_turbo_mc_read_drain(&read);
+    check_mc_slots(&sl, L2_PROTOCOL, "memcached STOREDX ack prefix -> protocol");
+    CHECK(op.clean == 0 && ngx_test_mc_done_calls == 1,
+          "memcached STOREDX must end once, unpooled");
+
     /* other: a failure on a connection that already proved itself. */
     MC_CASE_BEGIN(1);
     op.unconnected = 0;
@@ -2653,6 +2665,15 @@ test_l2_backend_memcached(void)
     check_mc_slots(&sl, L2_NONE, "memcached STORED must count nothing");
     CHECK(op.clean == 1 && ngx_test_mc_done_calls == 1,
           "memcached STORED must stay poolable");
+
+    MC_CASE_BEGIN(0);
+    test_recv_data = deleted;
+    test_recv_len = sizeof(deleted) - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_http_cache_turbo_mc_read_drain(&read);
+    check_mc_slots(&sl, L2_NONE, "memcached DELETED must count nothing");
+    CHECK(op.clean == 1 && ngx_test_mc_done_calls == 1,
+          "memcached DELETED must stay poolable");
 
     /* a successful GET completion counts nothing. */
     MC_CASE_BEGIN(1);
@@ -2887,6 +2908,10 @@ test_mc_error_reason(void)
           "memcached GET error line with trailing bytes -> protocol" },
         { "SERVER_ERROR busy\rX", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
           "memcached GET CR without LF -> protocol" },
+        { "SERVER_ERROR a\nb\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached bare LF inside an error line -> protocol" },
+        { "SERVER_ERROR x\n\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "memcached bare LF just before the CR -> protocol" },
         { "NOT_STORED\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER,
           "memcached NOT_STORED status -> other" },
         { "EXISTS\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER,
@@ -2943,6 +2968,10 @@ test_redis_error_reason(void)
           "Redis error line cut at CR -> protocol" },
         { "-ERR a\rb\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
           "Redis CR without LF inside an error line -> protocol" },
+        { "-ERR a\nb\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "Redis bare LF inside an error line -> protocol" },
+        { "-\n\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "Redis bare LF just before the CR -> protocol" },
         { "!bad\r\n", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
           "Redis unknown type byte -> protocol" },
         { "*0\r\nJUNK", NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
@@ -2970,6 +2999,7 @@ test_redis_sscan_error_reason(void)
 {
     static u_char err_only[] = "-ERR boom\r\n";
     static u_char err_junk[] = "-ERR boom\r\nJUNK";
+    static u_char err_bare_lf[] = "-ERR a\nb\r\n";
     static const struct {
         u_char      *reply;
         size_t       len;
@@ -2981,6 +3011,9 @@ test_redis_sscan_error_reason(void)
         { err_junk, sizeof(err_junk) - 1,
           NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
           "SSCAN error reply with trailing bytes -> protocol" },
+        { err_bare_lf, sizeof(err_bare_lf) - 1,
+          NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL,
+          "SSCAN error line with a bare LF inside -> protocol" },
     };
     ngx_http_cache_turbo_loc_conf_t clcf;
     ngx_http_cache_turbo_ctx_t      ctx;

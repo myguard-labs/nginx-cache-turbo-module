@@ -4827,8 +4827,9 @@ ngx_http_cache_turbo_bginflight_cleanup(void *data)
  * cancellation/worker stop. Pool cleanups run before the pool's memory is
  * released, so the wctx (also in sr->pool) is still readable here. Success
  * means the subrequest stored or freshened its entry (refresh_outcome set in
- * the filters); anything else -- 5xx, transport failure, refused or failed
- * store, a 304 with nothing to freshen, an unfinished body -- is a failure.
+ * the filters); anything else -- a 5xx (even one negative caching stored),
+ * transport failure, refused or failed store, a 304 with nothing to freshen,
+ * an unfinished body -- is a failure.
  * A warm_one() that fails before the subrequest exists arms nothing and is
  * neither (A6). */
 typedef struct {

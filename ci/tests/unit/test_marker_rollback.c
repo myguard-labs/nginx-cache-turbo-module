@@ -175,6 +175,25 @@ test_store_tail_stores(ngx_http_request_t *request,
     CHECK(sh.stores == 1,
           "a second last-buffer call on the same ctx must not count again");
 
+    /* a warm 5xx that negative caching stored counts as a store, but the
+     * refresh itself failed: no success mark */
+    store_tail_scenario(&zone, &sh, &clcf, &ctx, NGX_OK, 1, 0, NGX_OK);
+    ctx.warm = 1;
+    ctx.capture_status = 503;
+    rc = ngx_http_cache_turbo_body_filter_store_tail(request, &clcf, &ctx);
+    CHECK(rc == NGX_OK && sh.stores == 1,
+          "a stored warm 5xx must count stores exactly once");
+    CHECK(ctx.refresh_outcome == 0,
+          "a stored warm 5xx must not mark its refresh successful");
+
+    /* boundary: the highest non-5xx status stored by a warm is a success */
+    store_tail_scenario(&zone, &sh, &clcf, &ctx, NGX_OK, 1, 0, NGX_OK);
+    ctx.warm = 1;
+    ctx.capture_status = 499;
+    rc = ngx_http_cache_turbo_body_filter_store_tail(request, &clcf, &ctx);
+    CHECK(rc == NGX_OK && sh.stores == 1 && ctx.refresh_outcome == 1,
+          "a stored warm status below 500 must mark its refresh successful");
+
     /* a non-warm request never marks a refresh outcome */
     store_tail_scenario(&zone, &sh, &clcf, &ctx, NGX_OK, 1, 0, NGX_OK);
     rc = ngx_http_cache_turbo_body_filter_store_tail(request, &clcf, &ctx);

@@ -2938,7 +2938,9 @@ ngx_http_cache_turbo_body_filter_store_tail(ngx_http_request_t *r,
      * succeeded and any auto-Vary varidx rollback has already returned above.
      * store_counted keeps a repeated last-buffer pass on the same ctx from
      * counting the object twice. A warm subrequest that stored its object
-     * marks the background refresh successful for warm_one()'s cleanup. */
+     * marks the background refresh successful for warm_one()'s cleanup,
+     * unless the origin answered 5xx: a negatively cached 5xx still counts
+     * as a store, but the refresh itself failed. */
     if (stored) {
         if (!ctx->store_counted) {
             ctx->store_counted = 1;
@@ -2946,7 +2948,9 @@ ngx_http_cache_turbo_body_filter_store_tail(ngx_http_request_t *r,
                        &ngx_http_cache_turbo_zone_sh(z)->stores, 1);
         }
 
-        if (ctx->warm) {
+        if (ctx->warm
+            && ctx->capture_status < NGX_HTTP_INTERNAL_SERVER_ERROR)
+        {
             ctx->refresh_outcome = 1;
         }
     }

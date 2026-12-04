@@ -124,9 +124,11 @@ Store and refresh outcome counters:
   auto-Vary marker or index failure, and the L2-to-L1 fill.
 - `refresh_successes` and `refresh_failures` count background refresh warm
   subrequests, exactly one of the two per subrequest (decision A6). A refresh
-  succeeds when it stored the entry or freshened it by a 304; every other end
-  is a failure, so a subrequest whose context was lost to an internal redirect
-  counts as a failure. The sum is therefore not required to equal `refreshes`.
+  succeeds when it stored the entry or freshened it by a 304. A 5xx answer is
+  a failure even when negative caching stored it (it still counts in
+  `stores`); every other end is a failure too, so a subrequest whose context
+  was lost to an internal redirect counts as a failure. The sum is therefore
+  not required to equal `refreshes`.
 - Every other warm subrequest counts the same way, including the GET fill
   that `cache_turbo_store_head` starts for a cold HEAD miss (which does not
   move `refreshes`).
@@ -247,8 +249,11 @@ failing operation, in the slot of the vhost that issued it:
   answer is `other` when it is exactly one complete line that is an error
   line (`ERROR`, `CLIENT_ERROR ...`, `SERVER_ERROR ...`) or a failure status
   (`NOT_STORED`, `EXISTS`, `NOT_FOUND`), the same rule for a GET and for a
-  SET or DELETE. Any other unexpected line, and any of these lines followed
-  by more bytes, is `protocol`. A local failure, such as an allocation
+  SET or DELETE. A SET or DELETE acknowledgement is only the exact line
+  `STORED`, `DELETED` or `NOT_FOUND`; a longer word such as `STOREDX` is an
+  unexpected line. Any other unexpected line, a bare LF inside a Redis or
+  memcached error line, and any of these lines followed by more bytes, is
+  `protocol`. A local failure, such as an allocation
   failure while reading a valid reply, is `other`. An error reply to a
   Redis `AUTH` and a TLS handshake or certificate refusal are `auth_tls`.
   `memcached.auth_tls` is zero by construction: the memcached driver has no

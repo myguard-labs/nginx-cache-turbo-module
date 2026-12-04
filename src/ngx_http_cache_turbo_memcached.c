@@ -1007,8 +1007,8 @@ ngx_http_cache_turbo_mc_write(ngx_event_t *wev)
  * line filling the whole buffer that is a memcached error line ("ERROR",
  * "CLIENT_ERROR ...", "SERVER_ERROR ...") or a failure status ("NOT_STORED",
  * "EXISTS", "NOT_FOUND") is a framed error reply (OTHER). Anything else (an
- * unknown or garbled line, malformed VALUE framing, bytes past the line) is
- * PROTOCOL. */
+ * unknown or garbled line, a bare LF inside the line, malformed VALUE
+ * framing, bytes past the line) is PROTOCOL. */
 static ngx_uint_t
 ngx_http_cache_turbo_mc_error_reason(u_char *p, size_t len)
 {
@@ -1016,7 +1016,9 @@ ngx_http_cache_turbo_mc_error_reason(u_char *p, size_t len)
     size_t   n;
 
     cr = ngx_strlchr(p, p + len, CR);
-    if (cr == NULL || (size_t) (cr - p) + 2 != len || cr[1] != LF) {
+    if (cr == NULL || (size_t) (cr - p) + 2 != len || cr[1] != LF
+        || ngx_strlchr(p, cr, LF) != NULL)
+    {
         return NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL;
     }
 
@@ -1145,16 +1147,21 @@ ngx_http_cache_turbo_mc_read_drain(ngx_event_t *rev)
          * another path (:1210). This stays a pure function of THIS reply. */
         ack = 0;
 
+        /* The ack must be the exact whole line ("STORED\r\n"), never a
+         * prefix of a longer word: "STOREDX\r\n" reaches the classifier. */
         if (line == op->recv_len) {
             switch (op->recv[0]) {
             case 'S':
-                ack = (ngx_strncmp(op->recv, "STORED", 6) == 0);
+                ack = (line == sizeof("STORED\r\n") - 1
+                       && ngx_strncmp(op->recv, "STORED\r\n", line) == 0);
                 break;
             case 'D':
-                ack = (ngx_strncmp(op->recv, "DELETED", 7) == 0);
+                ack = (line == sizeof("DELETED\r\n") - 1
+                       && ngx_strncmp(op->recv, "DELETED\r\n", line) == 0);
                 break;
             case 'N':
-                ack = (ngx_strncmp(op->recv, "NOT_FOUND", 9) == 0);
+                ack = (line == sizeof("NOT_FOUND\r\n") - 1
+                       && ngx_strncmp(op->recv, "NOT_FOUND\r\n", line) == 0);
                 break;
             }
         }

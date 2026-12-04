@@ -3326,8 +3326,9 @@ ngx_http_cache_turbo_redis_resp_len_line(u_char *p, u_char *crlf,
 /*
  * Failure reason of a reply a reader refused. Exactly one complete RESP
  * error line ("-ERR ...\r\n") filling the whole buffer is a framed server
- * error reply (OTHER). An error line with bytes behind it, a partial line,
- * or any other refused reply is a framing violation (PROTOCOL).
+ * error reply (OTHER). An error line with bytes behind it, a bare LF inside
+ * the line, a partial line, or any other refused reply is a framing
+ * violation (PROTOCOL).
  */
 static ngx_uint_t
 ngx_http_cache_turbo_redis_error_reason(u_char *p, size_t len)
@@ -3339,7 +3340,9 @@ ngx_http_cache_turbo_redis_error_reason(u_char *p, size_t len)
     }
 
     cr = ngx_strlchr(p + 1, p + len, CR);
-    if (cr == NULL || (size_t) (cr - p) + 2 != len || cr[1] != LF) {
+    if (cr == NULL || (size_t) (cr - p) + 2 != len || cr[1] != LF
+        || ngx_strlchr(p + 1, cr, LF) != NULL)
+    {
         return NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL;
     }
 

@@ -17,6 +17,7 @@ typedef unsigned long  ngx_atomic_t;
 #define NGX_OK  0
 #define NGX_ERROR  -1
 #define NGX_DECLINED  -5
+#define NGX_HTTP_INTERNAL_SERVER_ERROR  500
 #define NGX_LOG_WARN  4
 #define NGX_LOG_DEBUG_HTTP  0x100
 #define NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE  64
@@ -94,6 +95,7 @@ typedef struct {
     ngx_int_t    vary_bits;
     ngx_uint_t   vary_gen;
     uint64_t     cold_owner;
+    ngx_uint_t   capture_status;
     unsigned     cold_winner:1;
     unsigned     cold_stored:1;
     unsigned     warm:1;

@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 
 from test_stats_endpoint import frozen_bodies, nginx_quote, raw
-from test_stats_vhost_registry import Server, children, free_ports, require, wait_for
+from test_stats_vhost_registry import Server, children, require, wait_for
 
 # serve() declined before tagging the request, so $cache_turbo_status says MISS.
 DECLINED_STATUS = "MISS"
@@ -29,6 +29,20 @@ HEADER_TIMEOUT = 120
 BACKENDS = ("redis", "memcached")
 REASONS = ("connect", "timeout", "protocol", "auth_tls", "backoff", "other")
 SETTLE_DEADLINE = 15
+
+
+def reserve_ports(held, count):
+    """Bind `count` loopback ports without listening and append the sockets to
+    `held`; the caller closes them in its cleanup. A connect to a bound,
+    non-listening port is refused, and while the port stays bound no other
+    socket (a Peer listener included) can be given it."""
+    ports = []
+    for _ in range(count):
+        reserved = socket.socket()
+        held.append(reserved)
+        reserved.bind(("127.0.0.1", 0))
+        ports.append(reserved.getsockname()[1])
+    return ports
 
 
 class Peer:
@@ -477,8 +491,12 @@ def backend_errors(args):
     and the fixture checks that count against the oracle too."""
     server = CacheServer(args, "backend-errors")
     peers = []
+    held = []
     try:
-        dead = free_ports(3)
+        # Refused ports stay bound (never listening) until the cleanup below,
+        # so no peer started later can reuse one and turn a refusal into a
+        # connection.
+        dead = reserve_ports(held, 3)
         origin_dead = dead[2]
         silent = "timeout=250ms connect_backoff=0;"
         calm = "timeout=2000ms connect_backoff=0;"
@@ -616,17 +634,29 @@ def backend_errors(args):
         # The peers saw exactly the ops the oracle counted (independent of the
         # exported counters). A failed marker GET proves L2 down, so the object
         # GET is skipped (GET + SET); a peer that answers misses sees the
-        # marker GET, the object GET and the SET.
-        for name, made, counts in (("r_timeout", r_timeout, (1, 1)), ("r_protocol", r_protocol, (1, 1)),
-                                   ("r_other", r_other, (1, 1)), ("r_beta", r_beta, (1, 1)),
-                                   ("m_timeout", m_timeout, (1, 1)), ("m_get", m_get, (1, 1)),
-                                   ("m_set", m_set, (2, 1)), ("m_srverr", m_srverr, (1, 1)),
-                                   ("r_errjunk", r_errjunk, (1, 1)), ("m_unknown", m_unknown, (2, 1)),
-                                   ("m_alpha", m_alpha, (1, 1)),
-                                   ("r_ok", r_ok, (2, 1)), ("m_ok", m_ok, (2, 1))):
+        # marker GET, the object GET and the SET. The write-through SET may
+        # still be in flight after the response, so wait (bounded) for every
+        # peer to reach the oracle before requiring it.
+        peer_ops = (("r_timeout", r_timeout, (1, 1)), ("r_protocol", r_protocol, (1, 1)),
+                    ("r_other", r_other, (1, 1)), ("r_beta", r_beta, (1, 1)),
+                    ("m_timeout", m_timeout, (1, 1)), ("m_get", m_get, (1, 1)),
+                    ("m_set", m_set, (2, 1)), ("m_srverr", m_srverr, (1, 1)),
+                    ("r_errjunk", r_errjunk, (1, 1)), ("m_unknown", m_unknown, (2, 1)),
+                    ("m_alpha", m_alpha, (1, 1)),
+                    ("r_ok", r_ok, (2, 1)), ("m_ok", m_ok, (2, 1)))
+
+        def seen_ops(made):
             read, write = ("GET", "SET") if made.kind == "redis" else ("get", "set")
-            require((made.seen(read), made.seen(write)) == counts, "cache-native-peer-ops",
-                    (name, made.commands))
+            return made.seen(read), made.seen(write)
+
+        deadline = time.monotonic() + SETTLE_DEADLINE
+        while not all(seen_ops(made) == counts for _, made, counts in peer_ops):
+            if time.monotonic() > deadline:
+                break
+            time.sleep(0.02)
+        for name, made, counts in peer_ops:
+            require(seen_ops(made) == counts, "cache-native-peer-ops",
+                    (name, counts, made.commands))
         require(r_pass.seen("AUTH") == 2, "cache-native-peer-auth", r_pass.commands)
         result = server.exports()
         sums = {label: sum(value for backend in row.values() for value in backend.values())
@@ -636,6 +666,8 @@ def backend_errors(args):
         server.stop()
         for made in peers:
             made.close()
+        for reserved in held:
+            reserved.close()
 
 
 def main():
