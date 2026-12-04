@@ -1543,16 +1543,15 @@ def test_stats_outcomes_store_refresh(ng: Nginx, origin: Origin) -> None:
         base = _outcome_snap(ng)
         s, b, _h = fetch(ng.port, uri)
         assert s == 200 and b, f"prime {uri} failed: {s} {b!r}"
-        # the store runs inside the response path: no async settle needed,
-        # and the 1s fresh window must still be open for the HIT below.
-        _outcome_delta(ng, base, {"stores": 1}, f"(a) cold miss {uri}",
-                       settle=0)
-        # (a) L1 hit moves nothing
-        base = _outcome_snap(ng)
+        # fetch the HIT right after the miss, with no stats read between: the
+        # 1s fresh window must still be open. One combined exact delta then
+        # covers both: the cold miss stores +1 and the L1 hit moves nothing.
         s2, b2, h2 = fetch(ng.port, uri)
         assert s2 == 200 and h2.get("x-cache") == "HIT" and b2 == b, \
             f"{uri}: expected HIT, got {s2} {h2.get('x-cache')}"
-        _outcome_delta(ng, base, {}, f"(a) L1 hit {uri}", settle=0)
+        # the store runs inside the response path: no async settle needed
+        _outcome_delta(ng, base, {"stores": 1},
+                       f"(a) cold miss + (a) L1 hit {uri}", settle=0)
         return b
 
     tag = f"{time.time_ns()}"
