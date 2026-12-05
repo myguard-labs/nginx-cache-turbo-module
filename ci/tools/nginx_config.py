@@ -82,6 +82,13 @@ PORT_OFFSETS: dict[str, int] = {
     # same keepalive-bucket reason: a stopped peer keeps accepted sockets, so
     # sharing redis_dirty_reply would leak them into the /redisdirty/ legs.
     "redis_purge_reply": 41,
+    # _launch_fail_legs() peer (/l2launchfail/, /avlaunchfail/,
+    # /mclaunchfail/): never bound. It is the port of 127.255.255.255, whose
+    # connect() fails synchronously (ENETUNREACH), so no process ever sees it.
+    # Reserved so the registry keeps a future fixture off it. A loopback TCP
+    # port would not do: connect() to a refusing 127.0.0.1 port is EINPROGRESS
+    # and the refusal surfaces later, which is not a launch failure.
+    "l2_launch_fail_peer": 42,
     # abort_fixture.py: one-worker node (HTTP/1, HTTP/2) and its delay proxy.
     "abort_node": 31,
     "abort_node_h2": 32,
@@ -4855,9 +4862,9 @@ def nginx_config(root: pathlib.Path, port: int, module: pathlib.Path | None,
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
 
-        # CT-STATS-OUTCOMES-L2 (CR5-F2): the peer is a unix socket file the
-        # test binds and closes without listening, so every connect() is
-        # refused synchronously (ECONNREFUSED at once, never EINPROGRESS)
+        # CT-STATS-OUTCOMES-L2 (CR5-F2): the peer is the loopback-range
+        # broadcast address 127.255.255.255, so every connect() fails
+        # synchronously (ENETUNREACH at once, never EINPROGRESS)
         # and the GET cannot launch. connect_backoff=0 keeps it a launch
         # failure, never a backoff skip. /avlaunchfail/ adds auto-Vary so a
         # cold varied miss fails to launch both its marker GET and its
@@ -4868,7 +4875,7 @@ def nginx_config(root: pathlib.Path, port: int, module: pathlib.Path | None,
             cache_turbo_key   $uri;
             cache_turbo_valid 30s;
             cache_turbo_lock  off;
-            cache_turbo_redis unix:{root}/l2-refused.sock prefix=ctlf: timeout=250ms connect_backoff=0;
+            cache_turbo_redis 127.255.255.255:{port + PORT_OFFSETS["l2_launch_fail_peer"]} prefix=ctlf: timeout=250ms connect_backoff=0;
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
 
@@ -4878,7 +4885,7 @@ def nginx_config(root: pathlib.Path, port: int, module: pathlib.Path | None,
             cache_turbo_valid               30s;
             cache_turbo_lock               off;
             cache_turbo_auto_vary          on;
-            cache_turbo_redis              unix:{root}/l2-refused.sock prefix=ctavlf: timeout=250ms connect_backoff=0;
+            cache_turbo_redis              127.255.255.255:{port + PORT_OFFSETS["l2_launch_fail_peer"]} prefix=ctavlf: timeout=250ms connect_backoff=0;
             add_header                     X-CT-Status $cache_turbo_status always;
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
@@ -5088,14 +5095,14 @@ def nginx_config(root: pathlib.Path, port: int, module: pathlib.Path | None,
         }}
 
         # CT-STATS-OUTCOMES-L2 (CR5-F2), memcached side of /l2launchfail/:
-        # the same bound-but-not-listening unix socket, so the connect() of
-        # the GET is refused synchronously and the op never launches.
+        # the same broadcast-address peer, so the connect() of
+        # the GET fails synchronously and the op never launches.
         location /mclaunchfail/ {{
             cache_turbo            main;
             cache_turbo_key        $uri;
             cache_turbo_valid      30s;
             cache_turbo_lock       off;
-            cache_turbo_memcached  unix:{root}/l2-refused.sock prefix=mclf: timeout=250ms connect_backoff=0;
+            cache_turbo_memcached  127.255.255.255:{port + PORT_OFFSETS["l2_launch_fail_peer"]} prefix=mclf: timeout=250ms connect_backoff=0;
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
 

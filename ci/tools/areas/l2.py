@@ -3991,6 +3991,8 @@ class _PlantedRedis(DirtyRedis):
         self.expired: list[bytes] = []
         self.replies: list[tuple[bytes, str]] = []
         self.get_log: list[tuple[bytes, str]] = []
+        # time.monotonic() at which each command arrived, per command name
+        self.received: dict[bytes, list[float]] = {}
         self._conns: list[socket.socket] = []
         self._handlers: list[threading.Thread] = []
 
@@ -4047,6 +4049,13 @@ class _PlantedRedis(DirtyRedis):
         with self._lock:
             return self.seen.get(command, 0)
 
+    def received_at(self, command: bytes, nth: int) -> float | None:
+        """time.monotonic() at which the nth (1-based) command of this name
+        arrived, or None if fewer have."""
+        with self._lock:
+            times = self.received.get(command, [])
+            return times[nth - 1] if len(times) >= nth else None
+
     def _serve(self, conn: socket.socket) -> None:
         buf = b""
         try:
@@ -4064,6 +4073,8 @@ class _PlantedRedis(DirtyRedis):
                 raw = raw[:len(raw) - len(buf)]
                 with self._lock:
                     self.seen[command] = self.seen.get(command, 0) + 1
+                    self.received.setdefault(command, []).append(
+                        time.monotonic())
                     mode = self.modes.get(command, "ok")
                     if isinstance(mode, list):
                         mode = mode.pop(0) if len(mode) > 1 else mode[0]
@@ -4262,17 +4273,22 @@ def _held_get_legs(ng: Nginx, peer: _PlantedRedis, stamp: int,
         f"{what}: winner B's NX lock SET never reached the peer"
     # B is parked on its lock: A's initial GET misses, its re-polls fail.
     # nginx's L2 op timeout and lock_timeout are 5 s, so every wait before
-    # B's release shares ONE deadline measured from B's held SET arriving
-    # (the peer hold is 10 s and outlasts it).
+    # B's release shares ONE monotonic deadline measured from the peer's own
+    # receipt of B's held SET (the peer hold is 10 s and outlasts it). It is
+    # unscaled (no sanitizer scaling) and a check past it fails at once.
     budget_s = 4.0
-    deadline = time.time() + budget_s
+    held_at = peer.received_at(b"SET", set_seen + 1)
+    assert held_at is not None, f"{what}: no receipt time for B's held SET"
+    deadline = held_at + budget_s
 
     def within(pred: Callable[[], bool], msg: str) -> None:
-        left = max(0.05, deadline - time.time())
-        assert wait_for(pred, timeout=left), \
-            f"{msg} (pre-release budget {budget_s:.0f}s from B's held SET, " \
-            f"under nginx's 5s lock_timeout; peer saw {peer.seen}, garbage " \
-            f"replies {peer.garbage_sent - garbage})"
+        while not pred():
+            assert time.monotonic() < deadline, \
+                f"{msg} (pre-release budget {budget_s:.0f}s from the peer's " \
+                f"receipt of B's held SET, under nginx's 5s lock_timeout; " \
+                f"peer saw {peer.seen}, garbage replies " \
+                f"{peer.garbage_sent - garbage})"
+            time.sleep(0.02)
 
     peer.modes[b"GET"] = ["nil", "garbage"]
     mark = len(peer.replies)
@@ -4353,18 +4369,13 @@ def _launch_fail_legs(ng: Nginx,
                                         tuple[int, int, int], str], None],
                       stamp: int) -> None:
     """test_l2_outcome_counters legs for a GET that cannot launch for a
-    non-backoff reason (CR5-F2): the peer is a unix socket bound and closed
-    without listen(), so connect() is refused synchronously and the driver
+    non-backoff reason (CR5-F2): the peer is the loopback-range broadcast
+    address 127.255.255.255, so connect() fails synchronously (ENETUNREACH,
+    no packet is sent and nothing is bound) and the driver
     returns NGX_DECLINED before any op is in flight. The lookup counts once
     per request in l2_lookup_errors (never a backoff skip, connect_backoff=0)
     and l2_misses does not move (l2_done stays 0). The write-through SETs
     fail to launch the same way and count as store errors, once per op."""
-    sock_path = ng.root / "l2-refused.sock"
-    sock_path.unlink(missing_ok=True)
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as us:
-        # never listen(): connect() -> ECONNREFUSED at once (a worker that
-        # may not enter the root dir gets EACCES at once: same outcome)
-        us.bind(str(sock_path))
     for uri, label, want in (
             (f"/l2launchfail/obj-{stamp}", "redis object GET", (1, 1, 0)),
             (f"/mclaunchfail/obj-{stamp}", "memcached object GET", (1, 1, 0)),
@@ -4377,10 +4388,9 @@ def _launch_fail_legs(ng: Nginx,
         s, _, _ = fetch(ng.port, uri, headers={"Accept-Language": "en"})
         assert s == 200, f"{label} launch failure: {s}"
         settle(before, want,
-               f"{label} that could not launch (synchronous connect refusal)")
+               f"{label} that could not launch (synchronous connect failure)")
         assert _l2_misses(ng) == misses, \
             f"{label} launch failure moved l2_misses"
-    sock_path.unlink(missing_ok=True)
 
 
 def test_l2_outcome_counters(ng: Nginx, origin: Origin, redis: RedisServer,
