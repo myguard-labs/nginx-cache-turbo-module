@@ -1,5 +1,7 @@
 /* Copyright (C) 2026 Thijs Eilander
  * SPDX-License-Identifier: BSD-2-Clause */
+#include <errno.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,10 +18,18 @@ typedef ngx_int_t ngx_flag_t;
 typedef uintptr_t ngx_atomic_uint_t;
 typedef intptr_t ngx_atomic_int_t;
 typedef volatile ngx_atomic_uint_t ngx_atomic_t;
+typedef uintptr_t ngx_msec_t;
+typedef struct { int unused; } ngx_log_t;
 typedef struct { size_t len; u_char *data; } ngx_str_t;
 typedef struct { void *elts; ngx_uint_t nelts; } ngx_array_t;
 typedef struct { unsigned depth, locks, unlocks; } ngx_shmtx_t;
-typedef struct { void *data; ngx_shmtx_t mutex; int log_nomem; } ngx_slab_pool_t;
+typedef struct {
+    void *data;
+    ngx_shmtx_t mutex;
+    int log_nomem;
+    ngx_uint_t pfree;
+    size_t page_charge_size;
+} ngx_slab_pool_t;
 typedef struct { int unused; } ngx_rbtree_t;
 typedef struct { int unused; } ngx_rbtree_node_t;
 typedef struct ngx_queue_s ngx_queue_t;
@@ -30,6 +40,7 @@ typedef struct { void *data; ngx_shm_t shm; } ngx_shm_zone_t;
 #define NGX_OK 0
 #define NGX_ERROR -1
 #define NGX_LOG_EMERG 1
+#define NGX_LOG_ERR 4
 #define NGX_MAX_SIZE_T_VALUE SIZE_MAX
 #define NGX_HTTP_CACHE_TURBO_TEST_FAULTS 1
 #define ngx_memcmp memcmp
@@ -44,28 +55,33 @@ static unsigned checks, failures;
 #define CHECK(name,condition) do { checks++; if (!(condition)) { \
     (void) fprintf(stderr,"FAIL %s at %s:%d\n",name,__FILE__,__LINE__); exit(1); \
 } } while (0)
-static unsigned diagnostics;
-#define ngx_log_error(...) ((void) diagnostics++)
+static unsigned diagnostics, held_locks;
+#define ngx_log_error(level, log, ...) do { \
+    (void) (level); (void) (log); diagnostics++; \
+    CHECK("no-logging-under-slab-lock",held_locks==0); \
+} while (0)
 static void ngx_http_cache_turbo_rbtree_insert_value(void) {}
 static void ngx_shmtx_lock(ngx_shmtx_t *m) {
-    CHECK("lock-nonrecursive",m->depth==0); m->depth=1; m->locks++;
+    CHECK("lock-nonrecursive",m->depth==0); m->depth=1; m->locks++; held_locks++;
 }
 static void ngx_shmtx_unlock(ngx_shmtx_t *m) {
-    CHECK("unlock-owned",m->depth==1); m->depth=0; m->unlocks++;
+    CHECK("unlock-owned",m->depth==1); m->depth=0; m->unlocks++; held_locks--;
 }
 
-typedef struct { void *ptr; ngx_slab_pool_t *pool; } allocation_t;
+typedef struct { void *ptr; ngx_slab_pool_t *pool; unsigned pages; } allocation_t;
 static allocation_t allocations[4096];
 static unsigned live, attempts, fail_at;
 static void *ngx_slab_alloc_locked(ngx_slab_pool_t *pool, size_t size) {
-    void *p; unsigned i;
+    void *p; unsigned i, pages=size==pool->page_charge_size;
     CHECK("slab-lock-held",pool->mutex.depth==1);
     CHECK("allocation-positive",size>0);
     if (++attempts==fail_at) { failures++; return NULL; }
+    if (pages && pool->pfree==0) return NULL;
     p=aligned_alloc(64,(size+63)/64*64);
     CHECK("malloc",p!=NULL); memset(p,0xa5,size);
     for(i=0;i<4096;i++) if(allocations[i].ptr==NULL) {
-        allocations[i]=(allocation_t){p,pool}; live++; return p;
+        pool->pfree-=pages;
+        allocations[i]=(allocation_t){p,pool,pages}; live++; return p;
     }
     CHECK("allocation-ledger-space",0); return NULL;
 }
@@ -74,6 +90,7 @@ static void ngx_slab_free_locked(ngx_slab_pool_t *pool, void *p) {
     CHECK("slab-free-lock-held",pool->mutex.depth==1);
     for(i=0;i<4096;i++) if(allocations[i].ptr==p) {
         CHECK("free-own-zone",allocations[i].pool==pool);
+        pool->pfree+=allocations[i].pages;
         free(p); allocations[i].ptr=NULL; live--; return;
     }
     CHECK("no-double-or-foreign-free",0);
@@ -89,8 +106,26 @@ static void ngx_slab_free(ngx_slab_pool_t *pool,void *p) {
     ngx_shmtx_lock(&pool->mutex); ngx_slab_free_locked(pool,p);
     ngx_shmtx_unlock(&pool->mutex);
 }
+static unsigned fail_writer_init, writer_attempts, live_writers;
+static int registry_writer_init(pthread_mutex_t *mutex, const pthread_mutexattr_t *attr) {
+    int err;
+    if (++writer_attempts==fail_writer_init) return ENOMEM;
+    err=pthread_mutex_init(mutex,attr);
+    if(err==0) live_writers++;
+    return err;
+}
+static int registry_writer_destroy(pthread_mutex_t *mutex) {
+    int err=pthread_mutex_destroy(mutex);
+    CHECK("destroy-live-unlocked-writer",err==0 && live_writers>0);
+    live_writers--;
+    return err;
+}
+#define pthread_mutex_init registry_writer_init
+#define pthread_mutex_destroy registry_writer_destroy
 #include "registry_types.h"
 #include "registry_impl.h"
+#undef pthread_mutex_init
+#undef pthread_mutex_destroy
 
 typedef struct {
     ngx_http_cache_turbo_zone_t ctx;
@@ -139,6 +174,9 @@ static ngx_int_t reload_commit(config_t *c,ngx_http_cache_turbo_zone_t *octx) {
 }
 static void pool_free(ngx_slab_pool_t *pool) {
     unsigned i;
+    ngx_http_cache_turbo_shctx_t *sh=pool->data;
+    if(sh) for(i=0;i<sh->vhost_count;i++)
+        ngx_http_cache_turbo_reach_writers_destroy(sh->vhost_slots[i],NGX_HTTP_CACHE_TURBO_REACH_BACKENDS);
     for(i=0;i<4096;i++) if(allocations[i].ptr && allocations[i].pool==pool)
         ngx_slab_free(pool,allocations[i].ptr);
     CHECK("mutex-balanced",pool->mutex.depth==0 && pool->mutex.locks==pool->mutex.unlocks);
@@ -185,7 +223,14 @@ static void labels_and_reload(void) {
     a->hits=91; b->redis.timeout=37; shared(&old)->used_bytes=123; shared(&old)->hits=19;
     config_init(&next,&pool,4,3); label(&next,0,second,sizeof(second));
     label(&next,1,first,sizeof(first));
+    CHECK("lock-fresh-reach-writer",pthread_mutex_lock(&a->reach[0].writer)==0);
+    CHECK("lock-fresh-reach-drain",pthread_mutex_lock(&a->reach[0].drain)==0);
+    a->reach[0].tail=2;
     CHECK("reload-octx",ngx_http_cache_turbo_shm_init_zone(&next.zone,&old.ctx)==NGX_OK);
+    CHECK("reload-retains-locked-reach-writer",shared(&next)==shared(&old)
+          && pthread_mutex_trylock(&a->reach[0].writer)==EBUSY
+          && pthread_mutex_trylock(&a->reach[0].drain)==EBUSY
+          && a->reach[0].tail==2);
     CHECK("reload-unbound-before-commit",binding(&next,0)->slot==NULL && binding(&next,1)->slot==NULL
           && shared(&next)->vhost_registry_drops==0 && next.ctx.vhost_commit_pending==1);
     CHECK("reload-commit",ngx_http_cache_turbo_vhost_commit(&next.zone)==NGX_OK && next.ctx.vhost_commit_pending==0);
@@ -202,9 +247,87 @@ static void labels_and_reload(void) {
     CHECK("immutable-label-lifetime",memcmp(a->identity.data,first,sizeof(first))==0);
     config_init(&exists,&pool,4,1); label(&exists,0,first,sizeof(first)); exists.zone.shm.exists=1;
     CHECK("reload-shm-exists",reload_commit(&exists,NULL)==NGX_OK);
+    CHECK("existing-mapping-retains-locked-reach-writer",shared(&exists)==shared(&next)
+          && pthread_mutex_trylock(&a->reach[0].writer)==EBUSY);
+    CHECK("unlock-reused-reach-writer",pthread_mutex_unlock(&a->reach[0].writer)==0);
+    CHECK("unlock-reused-reach-drain",pthread_mutex_unlock(&a->reach[0].drain)==0);
     CHECK("shm-exists-binding",binding(&exists,0)->slot==a && a->hits==91);
     CHECK("absent-identities-retained",shared(&exists)->vhost_count==4);
     config_free(&next); config_free(&exists); pool_free(&pool);
+}
+static void reach_writer_init_failure(void) {
+    ngx_slab_pool_t pool={0}; config_t c,next;
+    unsigned before=live, writers=live_writers, logs=diagnostics;
+    config_init(&c,&pool,4,2);
+    fail_writer_init=writer_attempts+2*NGX_HTTP_CACHE_TURBO_REACH_BACKENDS+4;
+    CHECK("reject-failed-reach-writer",ngx_http_cache_turbo_shm_init_zone(&c.zone,NULL)==NGX_ERROR);
+    fail_writer_init=0;
+    CHECK("failed-reach-writer-not-published",!shared(&c) && !pool.data
+          && binding(&c,0)->slot==NULL && live==before && live_writers==writers
+          && diagnostics==logs+1);
+    config_free(&c); pool_free(&pool);
+
+    config_init(&c,&pool,4,2);
+    c.ctx.vhost_capacity_implicit=1;
+    fail_writer_init=writer_attempts+2;
+    CHECK("implicit-failed-writer-is-drop",ngx_http_cache_turbo_shm_init_zone(&c.zone,NULL)==NGX_OK
+          && binding(&c,0)->slot==NULL && binding(&c,1)->slot!=NULL
+          && shared(&c)->vhost_registry_drops==1
+          && live_writers==writers+2*NGX_HTTP_CACHE_TURBO_REACH_BACKENDS);
+
+    config_init(&next,&pool,4,3);
+    fail_writer_init=writer_attempts+2;
+    CHECK("reload-failed-writer-is-drop",reload_commit(&next,&c.ctx)==NGX_OK
+          && binding(&next,0)->slot==NULL && binding(&next,1)->slot==binding(&c,1)->slot
+          && binding(&next,2)->slot!=NULL && shared(&next)->vhost_registry_drops==2
+          && live_writers==writers+4*NGX_HTTP_CACHE_TURBO_REACH_BACKENDS);
+    fail_writer_init=0;
+    CHECK("reload-retries-dropped-writer",reload_commit(&next,&c.ctx)==NGX_OK
+          && binding(&next,0)->slot!=NULL && shared(&next)->vhost_registry_drops==2);
+    config_free(&c); config_free(&next); pool_free(&pool);
+}
+static void implicit_cache_headroom(void) {
+    ngx_slab_pool_t pool={0}; config_t fresh, rejected, reused, explicit;
+    ngx_http_cache_turbo_vhost_slot_t *first;
+    size_t slot_size=sizeof(*first)+sizeof("vhost-0")-1;
+
+    pool.pfree=2; pool.page_charge_size=4*sizeof(void *);
+    config_init(&fresh,&pool,4,2); fresh.ctx.vhost_capacity_implicit=1;
+    CHECK("implicit-table-preserves-cache-headroom",ngx_http_cache_turbo_shm_init_zone(&fresh.zone,NULL)==NGX_OK
+          && !shared(&fresh)->vhost_slots && shared(&fresh)->vhost_registry_drops==2
+          && !binding(&fresh,0)->slot && !binding(&fresh,1)->slot && pool.pfree==2);
+    config_free(&fresh); pool_free(&pool);
+
+    pool.pfree=3; pool.page_charge_size=slot_size;
+    config_init(&fresh,&pool,4,2); fresh.ctx.vhost_capacity_implicit=1;
+    CHECK("implicit-slot-preserves-cache-headroom",ngx_http_cache_turbo_shm_init_zone(&fresh.zone,NULL)==NGX_OK
+          && binding(&fresh,0)->slot && !binding(&fresh,1)->slot
+          && shared(&fresh)->vhost_count==1 && shared(&fresh)->vhost_registry_drops==1
+          && pool.pfree==2);
+    first=binding(&fresh,0)->slot; first->hits=17;
+
+    /* A cache allocation took one protected page before the next reload. */
+    pool.pfree=1;
+    config_init(&rejected,&pool,4,3); rejected.ctx.vhost_capacity_implicit=1;
+    CHECK("implicit-reload-preserves-cache-headroom",reload_commit(&rejected,&fresh.ctx)==NGX_OK
+          && binding(&rejected,0)->slot==first && first->hits==17
+          && !binding(&rejected,1)->slot && !binding(&rejected,2)->slot
+          && shared(&rejected)->vhost_count==1 && shared(&rejected)->vhost_registry_drops==3
+          && pool.pfree==1);
+
+    pool.page_charge_size=0;
+    config_init(&reused,&pool,4,2); reused.ctx.vhost_capacity_implicit=1;
+    CHECK("implicit-reload-fits-existing-slab-chunk",reload_commit(&reused,&rejected.ctx)==NGX_OK
+          && binding(&reused,1)->slot && shared(&reused)->vhost_count==2
+          && shared(&reused)->vhost_registry_drops==3 && pool.pfree==1);
+
+    pool.page_charge_size=slot_size;
+    config_init(&explicit,&pool,4,3);
+    CHECK("explicit-reload-can-use-last-page",reload_commit(&explicit,&reused.ctx)==NGX_OK
+          && binding(&explicit,2)->slot && shared(&explicit)->vhost_count==3
+          && shared(&explicit)->vhost_registry_drops==3 && pool.pfree==0);
+    config_free(&fresh); config_free(&rejected); config_free(&reused); config_free(&explicit);
+    pool_free(&pool);
 }
 static void capacity_changes(void) {
     const unsigned pairs[][2]={{0,1},{1,0},{1,2},{64,1}}; unsigned t,path;
@@ -323,10 +446,11 @@ static void validation_failures(void) {
         if(mode==1) binding(&c,1)->identity.data=saved;
         config_free(&c);
     }
-    { config_t c; config_init(&c,&pool,1025,0);
+    { ngx_slab_pool_t invalid_pool={0}; config_t c; config_init(&c,&invalid_pool,1025,0);
       CHECK("invalid-capacity-rejected",ngx_http_cache_turbo_shm_init_zone(&c.zone,NULL)==NGX_ERROR); config_free(&c);
-      config_init(&c,&pool,0,0); c.ctx.vhost_capacity=SIZE_MAX;
-      CHECK("capacity-arithmetic-rejected",ngx_http_cache_turbo_shm_init_zone(&c.zone,NULL)==NGX_ERROR); config_free(&c); }
+      config_init(&c,&invalid_pool,0,0); c.ctx.vhost_capacity=SIZE_MAX;
+      CHECK("capacity-arithmetic-rejected",ngx_http_cache_turbo_shm_init_zone(&c.zone,NULL)==NGX_ERROR);
+      config_free(&c); pool_free(&invalid_pool); }
     config_free(&old); pool_free(&pool);
 }
 static void disabled_reload(void) {
@@ -383,9 +507,12 @@ static void later_zone_failure(void) {
     config_free(&a); config_free(&b); config_free(&ra); config_free(&rb); pool_free(&pa); pool_free(&pb);
 }
 int main(void) {
-    capacities(); labels_and_reload(); capacity_changes(); allocation_failures(); implicit_default();
+    capacities(); labels_and_reload(); reach_writer_init_failure(); capacity_changes();
+    implicit_cache_headroom();
+    allocation_failures(); implicit_default();
     validation_failures(); disabled_reload(); later_zone_failure();
     CHECK("all-allocations-owned-and-freed",live==0);
+    CHECK("all-reach-writers-destroyed",live_writers==0);
     (void) printf("registry: %u checks PASS; %u injected allocation failures; all three init paths\n",checks,failures);
     return 0;
 }

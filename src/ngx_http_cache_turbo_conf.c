@@ -1093,6 +1093,10 @@ ngx_http_cache_turbo_merge_zone_and_lock(
      * lock_timeout (default 5s) and serve the filled entry. */
     ngx_conf_merge_value(conf->lock, prev->lock, 1);
     ngx_conf_merge_msec_value(conf->lock_timeout, prev->lock_timeout, 5000);
+    /* CT-STATS-REACHABILITY-LOG: outage summaries at most every 60s by
+     * default; 0 (`off`) keeps the state machine but writes no records. */
+    ngx_conf_merge_msec_value(conf->backend_log_interval,
+                              prev->backend_log_interval, 60000);
 
     /* P3-6: miss_count window resets (seconds). 0 = OFF (default, v15
      * behavior: counter persists until LRU eviction). 1..86400 = enabled,
@@ -1679,6 +1683,36 @@ ngx_http_cache_turbo_vhost(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
             "without dollar signs");
     }
     scf->vhost_override = value[1];
+    return NGX_CONF_OK;
+}
+
+
+/* CT-STATS-REACHABILITY-LOG: `off` or a time of 1s..1h. A value outside
+ * the range is a configuration error rather than a silent clamp. */
+char *
+ngx_http_cache_turbo_backend_log_interval(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf)
+{
+    ngx_http_cache_turbo_loc_conf_t *clcf = conf;
+    ngx_str_t                       *value;
+    ngx_int_t                        ms;
+
+    (void) cmd;
+    if (clcf->backend_log_interval != NGX_CONF_UNSET_MSEC) {
+        return "is duplicate";
+    }
+    value = cf->args->elts;
+    if (value[1].len == 3 && ngx_strncmp(value[1].data, "off", 3) == 0) {
+        clcf->backend_log_interval = 0;
+        return NGX_CONF_OK;
+    }
+    ms = ngx_parse_time(&value[1], 0);
+    if (ms == NGX_ERROR || ms < 1000 || ms > 3600000) {
+        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
+            "cache_turbo_backend_log_interval must be \"off\" or a time "
+            "of 1s..1h, got \"%V\"", &value[1]);
+    }
+    clcf->backend_log_interval = (ngx_msec_t) ms;
     return NGX_CONF_OK;
 }
 

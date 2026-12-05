@@ -5254,6 +5254,13 @@ ngx_http_cache_turbo_redis_l2_account(ngx_http_cache_turbo_redis_op_t *op)
         return;
     }
 
+    /* A walk proves reachability by completing at cursor zero. It does not
+     * set clean, which controls connection reuse for other framed replies. */
+    ngx_http_cache_turbo_vhost_reach(op->clcf, op->vhost,
+                                     NGX_HTTP_CACHE_TURBO_REACH_REDIS,
+                                     op->reason, op->is_scan
+                                         ? op->scan_status == NGX_OK : op->clean);
+
     b = &op->vhost->redis;
 
     switch (op->reason) {

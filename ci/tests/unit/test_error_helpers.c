@@ -150,6 +150,11 @@ reset_observations(void)
     ngx_test_mc_done_op = NULL;
     ngx_test_l2_store_failed_calls = 0;
     ngx_test_l2_store_failed_reason = 0;
+    ngx_test_reach_calls = 0;
+    ngx_test_reach_backend = 99;
+    ngx_test_reach_reason = 99;
+    ngx_test_reach_proven = 99;
+    ngx_test_reach_slot = NULL;
     ngx_test_del_event_result = NGX_OK;
     ngx_test_add_event_calls = 0;
     ngx_test_add_event_result = NGX_OK;
@@ -2518,11 +2523,51 @@ typedef struct {
     ngx_http_cache_turbo_vhost_slot_t  other;
 } test_l2_slots_t;
 
+/* CT-STATS-REACHABILITY-LOG: l2_account hands every accounted op that has a
+ * slot to vhost_reach exactly once, on the op's own slot and backend, with
+ * the reason it counted; an op that counted no failure hands over NONE or
+ * nothing (not yet terminal, no slot). */
+static ngx_uint_t
+test_l2_reason_of(test_l2_want_t w)
+{
+    return w.connect ? NGX_HTTP_CACHE_TURBO_L2_REASON_CONNECT
+           : w.timeout ? NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT
+           : w.protocol ? NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL
+           : w.auth_tls ? NGX_HTTP_CACHE_TURBO_L2_REASON_AUTH_TLS
+           : w.backoff ? NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF
+           : w.other ? NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER
+           : NGX_HTTP_CACHE_TURBO_L2_REASON_NONE;
+}
+
+static void
+check_l2_reach(test_l2_slots_t *sl, ngx_uint_t backend, test_l2_want_t want,
+    const char *where)
+{
+    ngx_uint_t  reason = test_l2_reason_of(want);
+
+    if (reason != NGX_HTTP_CACHE_TURBO_L2_REASON_NONE) {
+        CHECK(ngx_test_reach_calls == 1 && ngx_test_reach_slot == &sl->mine
+                  && ngx_test_reach_backend == backend
+                  && ngx_test_reach_reason == reason,
+              where);
+        return;
+    }
+
+    CHECK(ngx_test_reach_calls == 0
+              || (ngx_test_reach_calls == 1
+                  && ngx_test_reach_slot == &sl->mine
+                  && ngx_test_reach_backend == backend
+                  && ngx_test_reach_reason
+                     == NGX_HTTP_CACHE_TURBO_L2_REASON_NONE),
+          where);
+}
+
 /* One memcached case: the op's own slot must show `want` on the memcached
  * backend, nothing on its redis backend, and the sibling slot nothing at all. */
 static void
 check_mc_slots(test_l2_slots_t *sl, test_l2_want_t want, const char *where)
 {
+    check_l2_reach(sl, NGX_HTTP_CACHE_TURBO_REACH_MEMCACHED, want, where);
     check_l2_backend(&sl->mine.memcached, want, where);
     check_l2_backend(&sl->mine.redis, L2_NONE,
                      "memcached op must never move the redis backend");
@@ -2536,6 +2581,7 @@ check_mc_slots(test_l2_slots_t *sl, test_l2_want_t want, const char *where)
 static void
 check_redis_slots(test_l2_slots_t *sl, test_l2_want_t want, const char *where)
 {
+    check_l2_reach(sl, NGX_HTTP_CACHE_TURBO_REACH_REDIS, want, where);
     check_l2_backend(&sl->mine.redis, want, where);
     check_l2_backend(&sl->mine.memcached, L2_NONE,
                      "Redis op must never move the memcached backend");
@@ -2734,6 +2780,19 @@ test_l2_backend_memcached(void)
     check_mc_slots(&sl, L2_NONE, "memcached STORED on SET must count nothing");
     CHECK(op.clean == 1 && ngx_test_mc_done_calls == 1,
           "memcached STORED on SET must stay poolable");
+    CHECK(ngx_test_reach_calls == 1
+              && ngx_test_reach_reason == NGX_HTTP_CACHE_TURBO_L2_REASON_NONE
+              && ngx_test_reach_proven == 1,
+          "memcached clean STORED must prove the peer reachable");
+
+    /* an unframed end with no failure tag proves nothing. */
+    MC_CASE_BEGIN(0);
+    op.clean = 0;
+    ngx_http_cache_turbo_mc_l2_account(&op);
+    CHECK(ngx_test_reach_calls == 1
+              && ngx_test_reach_reason == NGX_HTTP_CACHE_TURBO_L2_REASON_NONE
+              && ngx_test_reach_proven == 0,
+          "memcached unclean NONE must not prove the peer reachable");
 
     MC_CASE_BEGIN(0);
     op.is_store = 0;
@@ -2987,6 +3046,61 @@ test_l2_backend_redis(void)
     ngx_http_cache_turbo_redis_read_drain(&read);
     check_redis_slots(&sl, L2_NONE, "Redis +OK must count nothing");
     CHECK(op.clean == 1, "Redis +OK must stay poolable");
+    CHECK(ngx_test_reach_calls == 1
+              && ngx_test_reach_reason == NGX_HTTP_CACHE_TURBO_L2_REASON_NONE
+              && ngx_test_reach_proven == 1,
+          "Redis clean +OK must prove the peer reachable");
+
+    /* an unframed end with no failure tag proves nothing. */
+    REDIS_CASE_BEGIN(0);
+    op.clean = 0;
+    ngx_http_cache_turbo_redis_l2_account(&op);
+    CHECK(ngx_test_reach_calls == 1
+              && ngx_test_reach_reason == NGX_HTTP_CACHE_TURBO_L2_REASON_NONE
+              && ngx_test_reach_proven == 0,
+          "Redis unclean NONE must not prove the peer reachable");
+
+    /* SCAN and SSCAN use the same cursor-zero terminal status. They do not
+     * mark their connection poolable even when the walk reached that cursor. */
+    REDIS_CASE_BEGIN(0);
+    op.is_scan = 1;
+    op.scan_status = NGX_OK;
+    ngx_http_cache_turbo_redis_op_done(&op);
+    ngx_http_cache_turbo_redis_l2_account(&op);
+    CHECK(ngx_test_reach_calls == 1
+              && ngx_test_reach_reason == NGX_HTTP_CACHE_TURBO_L2_REASON_NONE
+              && ngx_test_reach_proven == 1,
+          "Redis cursor-zero walk must prove the peer reachable exactly once");
+    CHECK(op.clean == 0 && ngx_test_l2_store_failed_calls == 0,
+          "completed Redis walk must not change pooling or SET accounting");
+    check_redis_slots(&sl, L2_NONE, "completed Redis walk must not count a failure");
+
+    REDIS_CASE_BEGIN(0);
+    op.is_scan = 1;
+    op.scan_status = NGX_ERROR;
+    ngx_http_cache_turbo_redis_op_done(&op);
+    CHECK(ngx_test_reach_calls == 1 && ngx_test_reach_proven == 0,
+          "Redis walk without a terminal cursor must not prove reachability");
+    check_redis_slots(&sl, L2_NONE, "incomplete untagged Redis walk must not count a failure");
+
+    REDIS_CASE_BEGIN(0);
+    op.is_scan = 1;
+    op.scan_status = NGX_ABORT;
+    ngx_http_cache_turbo_l2_reason(&op, NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT);
+    ngx_http_cache_turbo_redis_op_done(&op);
+    CHECK(ngx_test_reach_calls == 1 && ngx_test_reach_proven == 0
+              && ngx_test_reach_reason == NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT,
+          "aborted Redis walk must keep its failure and not prove reachability");
+    check_redis_slots(&sl, L2_TIMEOUT, "aborted Redis walk must still count its reason");
+
+    REDIS_CASE_BEGIN(0);
+    op.is_scan = 1;
+    op.scan_status = NGX_OK;
+    op.detached = 1;
+    ngx_http_cache_turbo_redis_op_done(&op);
+    CHECK(ngx_test_reach_calls == 0,
+          "detached Redis walk must not vote even with a success status");
+    check_redis_slots(&sl, L2_NONE, "detached Redis walk must not count a failure");
 
     /* auth_tls: read_preamble / tls_handshake_done tag it (they are fuzz- and
      * integration-covered, not sliced here); the terminal fallbacks must not

@@ -4610,12 +4610,12 @@ UNIT_ONLY_CASES = [
         "cc_delta",
         "generated slice only",
     ),
-    ("vary_gen", "test_vary_gen", 85, [], None, "arithmetic mirror"),
-    ("vary_encoding_collapse", "test_vary_encoding_collapse", 94, [], None, "mirror"),
+    ("vary_gen", "test_vary_gen", 86, [], None, "arithmetic mirror"),
+    ("vary_encoding_collapse", "test_vary_encoding_collapse", 95, [], None, "mirror"),
     (
         "variant_gen",
         "test_variant_gen",
-        113,
+        114,
         ["-lssl", "-lcrypto"],
         "variant",
         "generated slice only",
@@ -4623,17 +4623,17 @@ UNIT_ONLY_CASES = [
     (
         "key_fold",
         "test_key_fold",
-        125,
+        126,
         ["-lssl", "-lcrypto"],
         "key_fold",
         "generated slice only",
     ),
-    ("tok_sort", "test_tok_sort", 138, [], "tok_sort", "generated slice only"),
-    ("vary_marker_fastpath", "test_vary_marker_fastpath", 149, [], None, "mirror"),
+    ("tok_sort", "test_tok_sort", 139, [], "tok_sort", "generated slice only"),
+    ("vary_marker_fastpath", "test_vary_marker_fastpath", 150, [], None, "mirror"),
     (
         "digest_fail",
         "test_digest_fail",
-        157,
+        158,
         ["-lssl", "-lcrypto"],
         None,
         "local mirror; no production include",
@@ -4641,7 +4641,7 @@ UNIT_ONLY_CASES = [
     (
         "digest",
         "test_digest",
-        169,
+        170,
         ["-lssl", "-lcrypto"],
         "digest",
         "generated slice only",
@@ -4649,7 +4649,7 @@ UNIT_ONLY_CASES = [
     (
         "admin_purge_key",
         "test_admin_purge_key",
-        185,
+        186,
         [],
         "admin_purge_key",
         "generated slice only",
@@ -4657,7 +4657,7 @@ UNIT_ONLY_CASES = [
     (
         "admin_purge_key",
         "test_admin_purge_key.san",
-        192,
+        193,
         [
             "-fsanitize=address,undefined",
             "-fno-omit-frame-pointer",
@@ -4669,7 +4669,7 @@ UNIT_ONLY_CASES = [
     (
         "access_marker_resolve",
         "test_access_marker_resolve",
-        232,
+        233,
         [],
         "access_marker_resolve",
         "generated slice only",
@@ -4677,7 +4677,7 @@ UNIT_ONLY_CASES = [
     (
         "marker_store_key",
         "test_marker_store_key",
-        241,
+        242,
         [],
         "marker_store_key",
         "generated slice only",
@@ -4685,7 +4685,7 @@ UNIT_ONLY_CASES = [
     (
         "admin_purge_all",
         "test_admin_purge_all",
-        262,
+        263,
         [],
         "admin_purge_all",
         "generated slice only",
@@ -4693,7 +4693,7 @@ UNIT_ONLY_CASES = [
     (
         "purge_digest_order",
         "test_purge_digest_order",
-        270,
+        271,
         [],
         "purge_digest_order",
         "generated slice only",
@@ -4701,7 +4701,7 @@ UNIT_ONLY_CASES = [
     (
         "stripe_resolver",
         "test_stripe_resolver",
-        322,
+        323,
         [],
         "stripe_resolver",
         "generated slice only",
