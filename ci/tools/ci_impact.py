@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 Thijs Eilander
+# SPDX-License-Identifier: BSD-2-Clause
+"""Select PR checks from the tested merge commit diff and publish GitHub job outputs.
+
+Uses EVENT_NAME, BASE_SHA, HEAD_SHA, GITHUB_SHA and GITHUB_OUTPUT. Manual CI
+dispatch selects every lane. Unmapped paths and failed diffs return nonzero without
+publishing a partial decision. Extend impact_for_path when adding consumers.
+"""
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+
+FLAGS = frozenset({"asan", "build", "code", "fuzz", "testkit", "width", "lifetime"})
+RUNTIME = frozenset({"asan", "build", "code", "width"})
+TESTKIT = frozenset({"code", "testkit", "width"})
+STATIC_CODE = frozenset({"code"})
+FUZZ_REPLAY = frozenset({"code", "fuzz", "width"})
+EXACT_IMPACT = {
+    b"config": FLAGS,
+    b".gitattributes": FLAGS,
+    b".github/versions.env": FLAGS,
+    b"ci/tools/assert-fixtures.sh": RUNTIME | {"fuzz"},
+    b"ci/fuzz/targets.tsv": FUZZ_REPLAY,
+    b"ci/tests/unit/check_testkit_contract.sh": TESTKIT,
+    **{b"ci/tools/" + name: RUNTIME for name in (
+        b"abort_fixture.py", b"ci-hang-guard.sh", b"ci_child_observer.py",
+        b"ci_guard_lifecycle.py", b"ci_hang_capture.py", b"hostile_peer.py",
+        b"nginx_config.py", b"origin.py", b"test_runtime.py", b"test_runtime_base.py",
+    )},
+    **{b"ci/tools/" + name: TESTKIT for name in (
+        b"testkit-stage.sh", b"testkit-run.sh", b"testkit-scenarios.sh", b"testkit-host-guard.sh",
+    )},
+    **dict.fromkeys((b".clang-tidy", b".perlcriticrc", b".pre-commit-config.yaml",
+                     b".vale.ini", b".yamllint", b"ruff.toml", b".github/actionlint.yaml"),
+                    STATIC_CODE),
+    **dict.fromkeys((b"BENCHMARK.md", b"CHANGES", b"CONTRIBUTING.md", b"LICENSE",
+                     b"PERF-PROFILE.md", b"README.md", b"refactor.md", b".gitignore",
+                     b".github/pull_request_template.md", b"ci/fuzz/README.md",
+                     b"ci/fuzz/regressions/README.md"), frozenset()),
+}
+# More-specific CI directories precede the shared CI fallback. Other CI
+# harness files may be imported by several lanes, so select every consumer.
+PREFIX_IMPACT: tuple[tuple[bytes | tuple[bytes, ...], frozenset[str]], ...] = (
+    ((b"src/", b".github/workflows/", b".github/actions/", b".github/scripts/"), FLAGS),
+    (b"ci/tools/areas/", RUNTIME),
+    (b"ci/prober-scenarios/", TESTKIT),
+    (b"ci/fuzz/regressions/", FUZZ_REPLAY),
+    # Build & Test's unit Makefile also consumes fuzz shims and slicers.
+    (b"ci/fuzz/", FUZZ_REPLAY | {"build"}),
+    (b"ci/codeql/nginx-lifetime/", frozenset({"code", "lifetime", "width"})),
+    (b"ci/", FLAGS),
+    ((b".githooks/", b".vale/", b"contrib/"), STATIC_CODE),
+    (b".github/ISSUE_TEMPLATE/", frozenset()),
+)
+SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def impact_for_path(path):
+    """Return required inputs for a path, or reject an unclassified input."""
+    if path in EXACT_IMPACT:
+        return EXACT_IMPACT[path]
+    for prefix, impact in PREFIX_IMPACT:
+        if path.startswith(prefix):
+            return impact
+    if path.startswith(b"docs/") and path.endswith(b".md"):
+        return frozenset()
+    raise ValueError(f"unmapped change {path!r}; map its CI consumers before merging")
+
+
+def select(event, base, head, merge):
+    if event == "workflow_dispatch":
+        return FLAGS
+    if event != "pull_request" or not all(SHA.fullmatch(sha) for sha in (base, head, merge)):
+        raise ValueError("a pull_request needs full base, head and merge commit SHAs")
+    # The source branch need not contain a rename made on the base branch.
+    # Classify the merged paths that the jobs actually test, and verify that
+    # the checkout is the event commit of exactly this base and PR head.
+    checkout = subprocess.check_output(
+        ["git", "show", "-s", "--format=%H %P", "HEAD", "--"], text=True
+    ).split()
+    if checkout != [merge, base, head]:
+        raise ValueError("checkout is not the event merge of the PR base and head")
+    # Do not let rename detection hide the previous location of a consumer.
+    diff = subprocess.check_output(
+        ["git", "diff", "--name-only", "--no-renames", "-z", base, merge, "--"]
+    )
+    selected = set()
+    for path in diff.split(b"\0")[:-1]:
+        selected.update(impact_for_path(path))
+    return selected
+
+
+def main():
+    argparse.ArgumentParser(description=__doc__).parse_args()
+    try:
+        selected = select(os.getenv("EVENT_NAME", ""), os.getenv("BASE_SHA", ""),
+                          os.getenv("HEAD_SHA", ""), os.getenv("GITHUB_SHA", ""))
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            for_flag = (f"{flag}={str(flag in selected).lower()}\n" for flag in sorted(FLAGS))
+            output.write("".join(for_flag))
+    except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as exc:
+        print(f"CI impact: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

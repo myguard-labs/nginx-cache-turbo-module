@@ -1,36 +1,15 @@
-# sync-sha: 2a758f686b2c8ead2ce772235f5f21a4a676b766c0a387a82e85c9444db7dacd
+# sync-sha: 81860608b1ee78ef17b5ff77492345a9cea76c4976d2c6f1ec02d2ddac64ad86
 name: CI
 
 # Single entry point for the PR suite. The checks below used to be independent
 # workflows, each carrying its own push/pull_request trigger, so a PR asked for
 # all of them at once.
 #
-# LANES (CI-L3..L5). The PR suite is four lanes plus the gate; each lane is
-# one runner slot except A/UBSan, which is two self-contained jobs that run
-# concurrently:
-#
-#   L-build   build-test.yml  build + unit (ASan/UBSan, TSan) + strict compile
-#                             + runtime suite + preset suite, sequential, no
-#                             artifact hop                         (~16-17m)
-#   L-asan1   asan.yml        ASan/UBSan build + single-process runtime (~15m)
-#   L-asan2   asan.yml        ASan/UBSan build + multi-worker runtime   (~16m)
-#   L-static  static.yml      lint + validation + security scanners + fuzz
-#                             regression + testkit prober, sequential (~15m)
-#
-# Earlier measurements showed this gate is WORK-bound at the pool's 4 slots, not
-# latency-bound, so sharding a job makes it slower (each shard re-pays fixture
-# setup) and only REMOVING work shortens it. Folding jobs into lanes removes the
-# repeated checkout/tool setup and the artifact upload/download; no test was
-# dropped (see the step inventory in the PR that introduced the lanes).
-#
-# WHAT IS DELIBERATELY *NOT* HERE, and where it went: Valgrind memcheck lite ->
-# ci-deep.yml `memcheck`; CodeQL -> codeql.yml's own monthly cron. Fuzzing stays
-# at a reduced 60s/target budget; its recorded-crash REPLAY step is the actual
-# regression gate. Long exploration is ci-deep.yml's `fuzz` job.
-#
-# NOTE: every job here resolves `runs-on` from vars.POOL and so consumes a
-# self-hosted slot; there are no hosted jobs in this gate.
-#
+# One runner per lane except ASan/UBSan, which has single- and multi-worker
+# jobs. Static always performs lint and security checks. Reusable jobs select
+# only affected work from the same Git diff. Timed fuzz exploration and long
+# soaks run in CI Deep; sanitizer smoke and regression replay stay on PRs.
+
 # No `push:` trigger, by repo policy: CI runs on the PR, and the merge commit is
 # identical to the tested PR head, so re-running it on merge buys nothing.
 
@@ -53,10 +32,6 @@ permissions:
 
 jobs:
   # --- changed-files gate --------------------------------------------------
-  # asan.yml and fuzzing.yml (now static.yml) previously carried their own `paths:` filters. A
-  # reusable workflow cannot filter its own triggering, so those gates move here
-  # as explicit job-level `if`s over this job's outputs. Dropping them silently
-  # would run the ~800s sanitizer and ~680s fuzz jobs on every docs-only PR.
   changes:
     name: Detect relevant changes
     runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
@@ -65,6 +40,7 @@ jobs:
       contents: read
     outputs:
       asan: ${{ steps.filter.outputs.asan }}
+      build: ${{ steps.filter.outputs.build }}
       fuzz: ${{ steps.filter.outputs.fuzz }}
       code: ${{ steps.filter.outputs.code }}
       testkit: ${{ steps.filter.outputs.testkit }}
@@ -74,89 +50,14 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
-          # Full history: a shallow clone has no common ancestor with the base,
-          # so `base...HEAD` dies with "no merge base" and the gate would fall
-          # through to false -- skipping the sanitizer on exactly the PRs that
-          # need it.
+          # The event merge and both of its parents must be available.
           fetch-depth: 0
       - id: filter
         env:
+          EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          set -euo pipefail
-          # workflow_dispatch has no PR base; treat that as "run everything".
-          if [ -z "${BASE_SHA:-}" ]; then
-            {
-              echo "asan=true"
-              echo "fuzz=true"
-              echo "code=true"
-              echo "testkit=true"
-              echo "width=true"
-              echo "lifetime=true"
-            } >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # Fail loudly rather than fail open. A gate that cannot compute its
-          # diff must stop the run, not report "nothing relevant changed".
-          if ! changed=$(git diff --name-only "$BASE_SHA"...HEAD); then
-            echo "::error::cannot diff $BASE_SHA...HEAD -- refusing to fail open" >&2
-            exit 1
-          fi
-          printf '%s\n' "$changed"
-          # Mirrors the paths: filters asan.yml and fuzzing.yml carried before
-          # the demotion. Keep in sync with what each job actually consumes.
-          # ci/tools/areas/ holds the split-out runtime tests (MAINT-T1). It
-          # MUST stay in this alternation: the suite used to be one file, and a
-          # filter naming only the former monolithic runtime driver would stop triggering ASan the
-          # moment a test moved into an area module -- coverage lost silently,
-          # on every later PR, with nothing red to notice.
-          if grep -qE '^(src/|ci/tools/(ci-build\.sh|test_runtime\.py|test_runtime_base\.py|abort_fixture\.py|hostile_peer\.py|origin\.py|nginx_config\.py|areas/|ci-hang-guard\.sh|ci_child_observer\.py|ci_guard_lifecycle\.py|ci_hang_capture\.py|assert-fixtures\.sh)|\.github/actions/build-cache/|\.github/workflows/(asan|ci)\.yml)' <<< "$changed"; then
-            echo "asan=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "asan=false" >> "$GITHUB_OUTPUT"
-          fi
-          if printf '%s\n' "$changed" | grep -qE '^(src/|ci/fuzz/|ci/tools/assert-fixtures\.sh|\.github/actions/build-cache/|\.github/workflows/(static|ci)\.yml)'; then
-            echo "fuzz=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "fuzz=false" >> "$GITHUB_OUTPUT"
-          fi
-          # testkit: the prober leg reads src/, its local scenarios and its
-          # driver/manifest scripts. Keep the matcher in one tested script so
-          # a scenario-only oracle change cannot silently skip this job.
-          # It does NOT depend on the runtime-suite driver or its area modules --
-          # it drives testkit's scenario, not our runtime suite -- so this
-          # alternation is deliberately narrower than asan's above.
-          if ci/tools/testkit-impact-filter.sh <<<"$changed"; then
-            echo "testkit=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "testkit=false" >> "$GITHUB_OUTPUT"
-          fi
-          # NUL-delimited Git output preserves unusual filenames; diff errors fail the job.
-          width=$(python3 ci/tools/width-impact-filter.py "$BASE_SHA")
-          echo "width=$width" >> "$GITHUB_OUTPUT"
-          lifetime_paths='^(src/|ci/codeql/nginx-lifetime/|ci/tools/codeql-lifetime-gate\.py$'
-          lifetime_paths+='|ci/tests/test_codeql_lifetime_gate\.py$|\.github/workflows/(ci|codeql-lifetime)\.yml$'
-          lifetime_paths+='|\.github/actions/build-cache/|ci/tools/ci-build\.sh$'
-          lifetime_paths+='|\.github/scripts/load-versions\.sh$|\.github/versions\.env$)'
-          if grep -qE "$lifetime_paths" <<<"$changed"; then
-            echo "lifetime=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "lifetime=false" >> "$GITHUB_OUTPUT"
-          fi
-          # code: detect changes to code, CI workflows, or tests (anything that
-          # isn't docs-only). gates Build&Test to skip on docs-only PRs.
-          # NOTE: this must anchor the DOCS-ONLY exclusions at the END of the
-          # path (`\.md$`, not `^\.md`) or the start of the whole relative
-          # path (`^\.gitignore$`, `^\.github/ISSUE_TEMPLATE/`) -- an earlier
-          # version anchored everything at `^\.`, which only matches a path
-          # beginning with a literal dot. `README.md` never matches that, so
-          # `grep -qv` always found a "non-docs" line and `code` was ALWAYS
-          # true. Verified against a fixture path list before landing.
-          if printf '%s\n' "$changed" | grep -qvE '\.md$|^\.gitignore$|^\.github/ISSUE_TEMPLATE/'; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "code=false" >> "$GITHUB_OUTPUT"
-          fi
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 ci/tools/ci_impact.py
 
   # --- lane L-asan: two self-contained sanitizer jobs (CI-L4) ----------------
   # asan.yml holds asan-single and asan-multi; each builds for itself (shared
@@ -170,16 +71,13 @@ jobs:
     uses: ./.github/workflows/asan.yml  # zizmor: ignore[self-repository] -- $/ not yet accepted by actionlint
 
   # --- lane L-build: build, units, strict compile, runtime, presets (CI-L3) --
-  # One job, sequential, no artifact hop. On docs-only PRs the whole lane is
-  # skipped via skip-expensive-jobs; the gate job counts a skipped lane as green.
   build-test:
     name: Build&Test
     needs: changes
+    if: ${{ needs.changes.outputs.build == 'true' }}
     permissions:
       contents: read
     uses: ./.github/workflows/build-test.yml  # zizmor: ignore[self-repository] -- $/ not yet accepted by actionlint
-    with:
-      skip-expensive-jobs: ${{ needs.changes.outputs.code == 'false' }}
 
   # --- lane L-static: lint, validation, scanners, fuzz, testkit (CI-L5) -------
   # One job of sequential steps (static.yml). Each section is gated by the
@@ -215,11 +113,7 @@ jobs:
   # failed or was cancelled; without it a failed lane would leave the gate
   # skipped, which GitHub reports as passing for a required check.
   #
-  # Verdict: any needed job failure/cancelled -> red; success or skipped ->
-  # green (change detection legitimately skips asan/fuzzing/testkit). A job
-  # skipped because its own upstream failed cannot hide: every lane's only
-  # upstream is `changes`, which is in `needs` and must be exactly `success`.
-  # An empty or malformed needs blob also fails (ci/tools/ci-gate-verdict.py).
+  # Missing flags, skipped selected jobs and failed dependencies are red.
   # Keep `needs` equal to every other job; ci/tests/test_ci_gate_verdict.py
   # asserts it.
   gate:
@@ -234,15 +128,29 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
-      - name: Check lifetime lane selection
+          fetch-depth: 2
+      # Keep this assertion in the workflow so an edited selector or verdict
+      # helper cannot certify its own skipped lanes. Workflow edits themselves
+      # still require review under the project's existing trust boundary.
+      - name: Require all checks for CI policy edits
+        if: ${{ github.event_name == 'pull_request' }}
         env:
-          IMPACT: ${{ needs.changes.outputs.lifetime }}
-          RESULT: ${{ needs.lifetime.result }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+          ALL_SELECTED: >-
+            ${{ needs.changes.outputs.asan == 'true' && needs.changes.outputs.build == 'true' &&
+                needs.changes.outputs.code == 'true' && needs.changes.outputs.fuzz == 'true' &&
+                needs.changes.outputs.lifetime == 'true' && needs.changes.outputs.testkit == 'true' &&
+                needs.changes.outputs.width == 'true' }}
         run: |
-          case "$IMPACT:$RESULT" in
-            true:success|false:skipped) ;;
-            *) echo "::error::lifetime lane: impact=$IMPACT result=$RESULT"; exit 1 ;;
-          esac
+          set -euo pipefail
+          policy=$(git diff --name-only --no-renames "$BASE_SHA" "$GITHUB_SHA" -- \
+            .gitattributes .github/workflows/ci.yml ci/tools/ci_impact.py ci/tools/ci-gate-verdict.py)
+          if [[ -n "$policy" && ( "$RESULTS" != 'success success success success success' ||
+                                  "$ALL_SELECTED" != true ) ]]; then
+            echo '::error::CI policy changes must run every PR check'
+            exit 1
+          fi
       - name: Evaluate lane results
         env:
           NEEDS: ${{ toJSON(needs) }}

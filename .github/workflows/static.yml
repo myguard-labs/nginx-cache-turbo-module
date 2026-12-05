@@ -1,4 +1,4 @@
-# sync-sha: 65dc6023607225189ca4a647bec37b01b5fac32d2784b2871fedccfc055788a4
+# sync-sha: 5e56412b15c6e44dd9839b821c3257e62a56eadd86031f0b1e641834aae53518
 name: Static
 
 # Lane L-static (CI-L5): lint, validation, security scanners, fuzz regression
@@ -93,20 +93,12 @@ jobs:
     # Sum of the five former jobs' measured wall (~41s + 50s + 174s + 370s +
     # a ccache-warm testkit build) plus setup; 45 min is a hang bound only.
     timeout-minutes: 45
-    env:
-      # Single source for the per-target fuzz exploration budget (REGRESSION
-      # gate: the recorded-crash replay is what proves known bugs stay fixed and
-      # is unaffected by this budget; long exploration lives in ci-deep.yml).
-      FUZZ_SECONDS: 60
     steps:
       - name: Checkout
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
           fetch-depth: 0  # gitleaks scans git history
-
-      - name: Test 32-bit change selector
-        run: python3 -m unittest ci.tests.test_width_impact_filter
 
       - name: Load version pins
         run: bash .github/scripts/load-versions.sh
@@ -648,38 +640,13 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:abort_on_error=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: ci/fuzz/auto_classify_empty_smoke
-      # Recorded crashes first: deterministic, seconds, and a returning bug fails
-      # here rather than waiting on the fresh budget below to rediscover it.
+      # Replay is deterministic and covers every registered target.
       # Each unit is replayed as a single input (no -max_total_time): libFuzzer
       # runs the file once and exits non-zero if it still reproduces.
       - name: Replay recorded regressions
         if: ${{ inputs.fuzz }}
         run: bash ci/fuzz/replay-regressions.sh
-      # Name carries the literal, not ${{ env.FUZZ_SECONDS }}: the run: block
-      # below is the single consumer of that value, and a step name is not
-      # worth an expression. Update both together if the budget changes.
-      - name: Run each target 60s
-        if: ${{ inputs.fuzz }}
-        run: |
-          set -euo pipefail
-          cd ci/fuzz
-          # target:corpus:dict — dict empty where a token dictionary does not help.
-          # Registry: ci/fuzz/targets.tsv via targets.sh.
-          targets="$(bash targets.sh specs all)" || { echo "::error::cannot list fuzz targets"; exit 1; }
-          [ -n "$targets" ] || { echo "::error::no fuzz targets in the registry"; exit 1; }
-          for t in $targets; do
-            bin="${t%%:*}"; rest="${t#*:}"; corp="${rest%%:*}"; dict="${rest#*:}"
-            echo "=== $bin over $corp (${FUZZ_SECONDS}s)${dict:+ dict=$dict} ==="
-            args="-max_total_time=${FUZZ_SECONDS} -print_final_stats=1 -artifact_prefix=crash-${bin}-"
-            [ -n "$dict" ] && args="$args -dict=$dict"
-            set +e
-            # shellcheck disable=SC2086
-            "./$bin" $args "$corp/"
-            rc=$?
-            set -e
-            [ $rc -eq 0 ] || { echo "❌ $bin crash (exit $rc)"; exit 1; }
-            echo "✓ $bin: no crashes in ${FUZZ_SECONDS}s"
-          done
+      # Timed exploration of the same target registry runs in CI Deep.
       - name: Upload crash artifacts
         if: ${{ failure() && inputs.fuzz }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
