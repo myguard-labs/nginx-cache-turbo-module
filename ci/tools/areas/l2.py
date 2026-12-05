@@ -3991,6 +3991,50 @@ class _PlantedRedis(DirtyRedis):
         self.expired: list[bytes] = []
         self.replies: list[tuple[bytes, str]] = []
         self.get_log: list[tuple[bytes, str]] = []
+        self._conns: list[socket.socket] = []
+        self._handlers: list[threading.Thread] = []
+
+    def _accept_loop(self) -> None:
+        sock = self._sock
+        assert sock is not None
+        while self._running:
+            try:
+                conn, _ = sock.accept()
+            except OSError:
+                return
+            handler = threading.Thread(target=self._serve, args=(conn,),
+                                       daemon=True)
+            with self._lock:
+                self.accepts += 1
+                if not self._running:
+                    conn.close()
+                    return
+                self._conns.append(conn)
+                self._handlers.append(handler)
+            handler.start()
+
+    def stop(self) -> None:
+        """Stop the listener and every accepted connection: pending holds are
+        cancelled (a cancelled hold replies nothing), every accepted socket is
+        shut and closed and the handler threads are joined, so no handler can
+        reply once stop() has returned."""
+        self._running = False
+        self.release.set()
+        super().stop()
+        with self._lock:
+            conns, self._conns = self._conns, []
+            handlers, self._handlers = self._handlers, []
+        for conn in conns:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+        for handler in handlers:
+            handler.join(timeout=5)
 
     @staticmethod
     def _first_arg(raw: bytes) -> bytes:
@@ -4027,7 +4071,10 @@ class _PlantedRedis(DirtyRedis):
                     if command == b"GET":
                         self.get_log.append((self._first_arg(raw), mode))
                 if mode.startswith("held"):
-                    if not self.release.wait(10):
+                    released = self.release.wait(10)
+                    if not self._running:
+                        return  # stop() cancelled the hold: reply nothing
+                    if not released:
                         with self._lock:
                             self.expired.append(command)
                         return
@@ -4194,9 +4241,9 @@ def _held_get_legs(ng: Nginx, peer: _PlantedRedis, stamp: int,
 
     # PA7-F2: lock-ON cold miss. B wins the per-box claim and its NX lock
     # SET is held; A misses L2, cold-waits behind B and its re-poll GETs
-    # fail. Once one re-poll failure was sent, B's lock is granted and B
-    # fills; A is served from L1 and counts one lookup error however many
-    # re-polls failed (the l2_lookup_error_counted latch).
+    # fail. B's lock is held until A processed two failed re-polls; then B's
+    # lock is granted and B fills; A is served from L1 and counts one lookup
+    # error however many re-polls failed (the l2_lookup_error_counted latch).
     what = "cold-wait re-poll GET failed (lock ON)"
 
     def delta_lookup(before: tuple[int, int, int]) -> int:
@@ -4213,24 +4260,45 @@ def _held_get_legs(ng: Nginx, peer: _PlantedRedis, stamp: int,
     join_b = background(uri, {})
     assert wait_for(lambda: peer.count(b"SET") >= set_seen + 1), \
         f"{what}: winner B's NX lock SET never reached the peer"
-    # B is parked on its lock: A's initial GET misses, its re-polls fail
+    # B is parked on its lock: A's initial GET misses, its re-polls fail.
+    # nginx's L2 op timeout and lock_timeout are 5 s, so every wait before
+    # B's release shares ONE deadline measured from B's held SET arriving
+    # (the peer hold is 10 s and outlasts it).
+    budget_s = 4.0
+    deadline = time.time() + budget_s
+
+    def within(pred: Callable[[], bool], msg: str) -> None:
+        left = max(0.05, deadline - time.time())
+        assert wait_for(pred, timeout=left), \
+            f"{msg} (pre-release budget {budget_s:.0f}s from B's held SET, " \
+            f"under nginx's 5s lock_timeout; peer saw {peer.seen}, garbage " \
+            f"replies {peer.garbage_sent - garbage})"
+
     peer.modes[b"GET"] = ["nil", "garbage"]
     mark = len(peer.replies)
     join_a = background(uri, {})
-    assert wait_for(lambda: peer.garbage_sent >= garbage + 1,
-                    timeout=10.0), \
-        (f"{what}: A's re-poll GET never failed behind B's lock (peer saw "
-         f"{peer.seen}, garbage replies {peer.garbage_sent - garbage})")
-    # the garbage is on the wire; release B's lock only once nginx has
-    # counted A's failed re-poll, so the order is fixed by the counter and
-    # not by how fast the two replies race
-    assert wait_for(lambda: delta_lookup(before) >= 1, timeout=10.0), \
-        f"{what}: nginx never counted A's failed re-poll before B's release"
-    a_gets = [m for c, m in peer.replies[mark:] if c == b"GET"]
+
+    def a_get_modes() -> list[str]:
+        with peer._lock:
+            return [m for c, m in peer.replies[mark:] if c == b"GET"]
+
+    # A's initial miss, then two failed re-polls on the wire, then a further
+    # re-poll GET: A processed the second failure and polled again
+    within(lambda: peer.garbage_sent >= garbage + 2,
+           f"{what}: A's re-poll GETs never failed twice behind B's lock")
+    within(lambda: len(a_get_modes()) >= 4,
+           f"{what}: A sent no further GET after its second failed re-poll")
+    a_gets = a_get_modes()
+    assert a_gets[:3] == ["nil", "garbage", "garbage"], \
+        f"{what}: A's GETs {a_gets}: wanted an initial miss, then two " \
+        f"failed re-polls"
+    # B's lock is still held: nginx counted two failed re-polls as ONE lookup
+    # error (the l2_lookup_error_counted latch)
+    assert delta_lookup(before) == 1, \
+        f"{what}: {delta_lookup(before)} lookup errors after two failed " \
+        f"re-polls: the latch must count one"
+    assert join_a.pending(), f"{what}: A completed before B's release"
     peer.release.set()
-    assert a_gets[:2] == ["nil", "garbage"], \
-        f"{what}: A's GETs {a_gets}: wanted an initial miss, then a failed " \
-        f"re-poll"
     s, _, _ = join_b()
     assert s == 200, f"{what}: winner B {s}"
     s, _, h = join_a()

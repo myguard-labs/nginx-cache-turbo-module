@@ -1645,6 +1645,12 @@ def test_stats_refresh_store_head(ng: Nginx, origin: Origin) -> None:
                 assert origin.hits_for_method("GET", uri) == 0, \
                     f"{what}: a fill GET was fired with store_head off"
             _outcome_delta(ng, base, want, what)
+            if not fills:
+                # and the window did not hide a late fill GET or a repeat HEAD
+                assert origin.hits_for_method("HEAD", uri) == 1, \
+                    f"{what}: origin HEAD count moved during the window"
+                assert origin.hits_for_method("GET", uri) == 0, \
+                    f"{what}: a fill GET arrived during the window"
         finally:
             origin.fail = False
             drain_origin(origin)
