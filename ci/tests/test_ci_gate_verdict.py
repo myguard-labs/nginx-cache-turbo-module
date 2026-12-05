@@ -278,17 +278,23 @@ class Workflow(unittest.TestCase):
             self.assertIn(f"needs.changes.outputs.{flag} == 'true'", jobs[lane]["if"])
         guard = next(step for step in jobs["gate"]["steps"]
                      if step.get("name") == "Require all checks for CI policy edits")
-        for flag in FLAGS:
-            self.assertIn(f"needs.changes.outputs.{flag} == 'true'", guard["env"]["ALL_SELECTED"])
+        terms = " && ".join(f"needs.changes.outputs.{flag} == 'true'" for flag in sorted(FLAGS))
+        self.assertEqual(" ".join(guard["env"]["ALL_SELECTED"].split()), "${{ " + terms + " }}")
+        self.assertEqual(jobs["static"]["if"], "${{ !cancelled() }}")
+        self.assertFalse(jobs["static"].get("continue-on-error", False))
         for flag in ("code", "width", "testkit", "fuzz"):
             expected = f"${{{{ needs.changes.outputs.{flag} == 'true' }}}}"
             self.assertEqual(jobs["static"]["with"][flag], expected)
 
     def test_fuzz_replay_stays_in_pr_and_deep_partitions_cover_the_registry(self):
-        static = yaml.safe_load((WORKFLOWS / "static.yml").read_text())["jobs"]["static"]["steps"]
-        self.assertIn("ci/fuzz/auto_classify_empty_smoke", {s.get("run") for s in static})
-        self.assertIn("bash ci/fuzz/replay-regressions.sh", {s.get("run") for s in static})
-        self.assertFalse(any("max_total_time" in s.get("run", "") for s in static))
+        static = yaml.safe_load((WORKFLOWS / "static.yml").read_text())["jobs"]["static"]
+        self.assertFalse(static.get("continue-on-error", False))
+        steps = {step.get("run"): step for step in static["steps"]}
+        for command in ("ci/fuzz/auto_classify_empty_smoke", "bash ci/fuzz/replay-regressions.sh"):
+            with self.subTest(command=command):
+                self.assertEqual(steps[command]["if"], "${{ inputs.fuzz }}")
+                self.assertFalse(steps[command].get("continue-on-error", False))
+        self.assertFalse(any("max_total_time" in (command or "") for command in steps))
         deep = yaml.safe_load((WORKFLOWS / "ci-deep.yml").read_text())["jobs"]
 
         def specs(part):

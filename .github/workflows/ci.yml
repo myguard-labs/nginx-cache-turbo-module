@@ -1,4 +1,4 @@
-# sync-sha: 81860608b1ee78ef17b5ff77492345a9cea76c4976d2c6f1ec02d2ddac64ad86
+# sync-sha: 053194a1bb0abc2caa25e2c7fb630ee573c1e1df4cec419396928e6bcf9dfcf3
 name: CI
 
 # Single entry point for the PR suite. The checks below used to be independent
@@ -83,12 +83,12 @@ jobs:
   # One job of sequential steps (static.yml). Each section is gated by the
   # matching `changes` output; lint and the security scanners run on every PR
   # (a scanner finding can come from any file, so they are not path-gated).
-  # `needs.changes.result == 'success'` keeps the fail-closed behaviour: a run
-  # whose `changes` gate never produced a verdict does not silently lint/scan.
+  # Keep lint and scanners available even when selection is inconclusive.
+  # The required gate still rejects failed selection or missing flags.
   static:
     name: Static
     needs: changes
-    if: ${{ needs.changes.result == 'success' }}
+    if: ${{ !cancelled() }}
     permissions:
       contents: read
     uses: ./.github/workflows/static.yml  # zizmor: ignore[self-repository] -- $/ not yet accepted by actionlint

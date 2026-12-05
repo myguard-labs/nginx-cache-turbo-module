@@ -149,11 +149,10 @@ The gates it calls, and the classes of bug they exist to catch:
   (tracked `cert-*`/`clang-analyzer-security.*` policy), advisory GCC
   `-fanalyzer`, and semgrep over the module sources. Static analysis reads the
   code without running it and flags dangerous patterns.
-- **Fuzzing** (the fuzz regression section of `static.yml`) — a libFuzzer regression run over the module's
-  input parsers: every recorded past crash is replayed, then each of the nine
-  targets listed in `ci/fuzz/targets.tsv` explores for 60 seconds (`FUZZ_SECONDS` in `static.yml`). Fuzzing feeds a parser millions of mutated
-  inputs and watches for crashes. The replay step is the actual regression
-  gate; the 60s budget is kept short so PR feedback stays fast.
+- **Fuzzing** (`static.yml` and `ci-deep.yml`) — affected PRs build the
+  sanitizer-backed targets, check absent and empty Cookie headers, and replay
+  recorded regressions for every target in `ci/fuzz/targets.tsv`. Scheduled and
+  manual CI Deep runs also explore freshly mutated inputs for longer.
 
 Two checks are deliberately **not** on the PR lane, because the runner pool is
 sized at 4 concurrent slots and at that width the gate is limited by total work
