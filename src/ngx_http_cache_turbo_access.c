@@ -366,7 +366,10 @@ ngx_http_cache_turbo_access_eligible(ngx_http_request_t *r,
  * as before the extraction). Returns NGX_OK with ctxp/zp/hashp populated when
  * the caller should proceed to the L1 lookup; any other value is what the
  * handler must return (NGX_DECLINED for the not-cacheable/skip/bypass gates,
- * NGX_ERROR on ctx alloc / key build failure).
+ * NGX_ERROR on ctx alloc / key build failure). ctxp/zp are written as soon as
+ * the ctx exists, before any later gate can return, so the handler can count
+ * a failed L2 GET a resumed pass declines on (CT-STATS-OUTCOMES-L2); they are
+ * left untouched only by a return that precedes the ctx.
  */
 static ngx_int_t
 ngx_http_cache_turbo_access_prologue(ngx_http_request_t *r,
@@ -393,6 +396,10 @@ ngx_http_cache_turbo_access_prologue(ngx_http_request_t *r,
         ngx_http_set_ctx(r, ctx, ngx_http_cache_turbo_module);
     }
 
+    z = clcf->shm_zone->data;
+    *ctxp = ctx;
+    *zp = z;
+
     if (ngx_http_cache_turbo_build_key(r, clcf, ctx) != NGX_OK) {
         return NGX_ERROR;
     }
@@ -404,7 +411,6 @@ ngx_http_cache_turbo_access_prologue(ngx_http_request_t *r,
      * the fresh response, so native should defer to us on that path too. */
     ctx->ct_active = 1;
 
-    z = clcf->shm_zone->data;
     hash = ngx_crc32_short(ctx->key_hash, 32);
 
     /* Auto-classify (cache_turbo auto / cache_turbo_backend): a curated union of
@@ -660,8 +666,6 @@ ngx_http_cache_turbo_access_prologue(ngx_http_request_t *r,
             NGX_HTTP_CACHE_TURBO_AT_INTERVAL);
     }
 
-    *ctxp = ctx;
-    *zp = z;
     *hashp = hash;
     return NGX_OK;
 }
@@ -1895,6 +1899,78 @@ ngx_http_cache_turbo_access_l1(ngx_http_request_t *r,
 
 
 
+/* CT-STATS-OUTCOMES-L2 helper for the two backend->get() call sites (the
+ * marker GET in access_l2_marker_get() and the object GET in
+ * access_l2_get()). Called on their synchronous NGX_DECLINED branch only,
+ * where the driver reports why its op did not launch through two ctx bits:
+ *
+ *   - l2_backoff_skipped: the armed connect-backoff window skipped the op
+ *     (op reason BACKOFF). One zone l2_backoff_skips bump per request,
+ *     latched by l2_backoff_counted: a request whose marker GET and object
+ *     GET were both skipped, or whose cold-wait re-poll is skipped again
+ *     after a resume, counts once.
+ *   - l2_launch_failed: any other launch failure of an enabled driver (a
+ *     connect() error reported at once, a preamble failure, or an op,
+ *     buffer, command-encode or request-cleanup allocation failure before
+ *     the launch). The lookup could not be made, so it counts in
+ *     l2_lookup_errors, once per request behind l2_lookup_error_counted,
+ *     shared with access_l2_failed(): a cold varied miss whose marker GET
+ *     and object GET both fail to launch counts once.
+ *
+ * Neither sets l2_done, so access_l2_failed() never sees these attempts (a
+ * skipped attempt is never a lookup error; a later attempt of the same
+ * request that fails can be). A driver that is not enabled (no lookup was
+ * due) declines with neither bit set. Never on the L1-hit path: both callers
+ * run only after an L1 miss (or a marker revalidation). */
+static ngx_inline void
+ngx_http_cache_turbo_access_l2_declined(ngx_http_cache_turbo_ctx_t *ctx,
+    ngx_http_cache_turbo_zone_t *z)
+{
+    if (ctx->l2_backoff_skipped && !ctx->l2_backoff_counted) {
+        ctx->l2_backoff_counted = 1;
+        (void) ngx_atomic_fetch_add(
+                   &ngx_http_cache_turbo_zone_sh(z)->l2_backoff_skips, 1);
+    }
+
+    if (ctx->l2_launch_failed && !ctx->l2_lookup_error_counted) {
+        ctx->l2_lookup_error_counted = 1;
+        (void) ngx_atomic_fetch_add(
+                   &ngx_http_cache_turbo_zone_sh(z)->l2_lookup_errors, 1);
+    }
+}
+
+
+/* CT-STATS-OUTCOMES-L2: the completed-GET half of the l2_lookup_errors rule
+ * (access_l2_declined() is the could-not-launch half). A request counts once
+ * when ANY L2 GET it attempted -- object or Vary marker, initial lookup or
+ * cold-wait re-poll -- failed, whatever finally serves it (an L1 serve after
+ * a concurrent fill, a fail-open L1 serve, the origin, a 504 or 503).
+ *
+ * Called once per handler pass, right after the prologue and before the
+ * handler acts on the prologue's verdict, so before any return of the pass
+ * (a prologue gate a resumed pass declines on, an L1 serve). Both drivers
+ * land every GET result (object or marker) in ctx->l2_done/l2_result and
+ * resume the request by re-running the phases, so the first pass after a
+ * failed GET sees l2_done with NGX_ERROR here, before it can return. The synthetic vary_marker_l2_down result
+ * set later in a pass follows a failed marker GET this site already
+ * counted; a backoff skip or launch failure never sets l2_done. A cold-wait
+ * re-poll reseeds l2_done = 0, so each re-poll's own result is seen on its
+ * resume. l2_lookup_error_counted keeps later passes (NX lock and cold-wait
+ * re-entries) and later failed re-polls from counting again. */
+static ngx_inline void
+ngx_http_cache_turbo_access_l2_failed(ngx_http_cache_turbo_ctx_t *ctx,
+    ngx_http_cache_turbo_zone_t *z)
+{
+    if (ctx->l2_done && ctx->l2_result == NGX_ERROR
+        && !ctx->l2_lookup_error_counted)
+    {
+        ctx->l2_lookup_error_counted = 1;
+        (void) ngx_atomic_fetch_add(
+                   &ngx_http_cache_turbo_zone_sh(z)->l2_lookup_errors, 1);
+    }
+}
+
+
 /* P3-5 phase helper for ngx_http_cache_turbo_access_l2().
  * PHASE 0 -- L2-backed vary marker consult, extracted whole.
  *
@@ -2066,6 +2142,7 @@ ngx_http_cache_turbo_access_l2_marker_get(ngx_http_request_t *r,
      * to consume -- key_hash/l2_done are untouched, fall through exactly as
      * an L1 marker miss with no L2 configured always has. */
     ngx_memcpy(ctx->key_hash, saved_key, 32);
+    ngx_http_cache_turbo_access_l2_declined(ctx, z);
 
     /* CT-VARY-REVAL-L2-DECLINE-DEMOTE: a revalidation GET that could not
      * launch (connect backoff, refused connect, alloc failure) left
@@ -2202,7 +2279,11 @@ ngx_http_cache_turbo_access_l2_marker_consume(ngx_http_request_t *r,
         /* CT-VARY-REVAL-L2-DECLINE-DEMOTE: a revalidation whose GET failed
          * has no authoritative answer, so it fails open to the resident L1
          * node; access_l2() re-runs the L1 serve now that the latch is
-         * cleared above. */
+         * cleared above.
+         *
+         * CT-STATS-OUTCOMES-L2: this failed marker GET (revalidation or
+         * cold) was already counted in l2_lookup_errors by
+         * access_l2_failed() at the top of this pass, before any L1 serve. */
         if (revalidate) {
             *reserve = 1;
         }
@@ -2491,7 +2572,7 @@ ngx_http_cache_turbo_access_l2_neg_memo(ngx_http_request_t *r,
 static ngx_int_t
 ngx_http_cache_turbo_access_l2_get(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
-    uint32_t hash, ngx_int_t *out_rc)
+    ngx_http_cache_turbo_zone_t *z, uint32_t hash, ngx_int_t *out_rc)
 {
     /* S231-L2-BACKOFF: this request's own marker GET already proved L2
      * unreachable (transport failure -- see access_l2_marker_consume()).
@@ -2525,6 +2606,7 @@ ngx_http_cache_turbo_access_l2_get(ngx_http_request_t *r,
            /* parked; redis read handler resumes */
         }
         /* NGX_DECLINED: L2 disabled or could not start; go to origin */
+        ngx_http_cache_turbo_access_l2_declined(ctx, z);
     }
 
     return NGX_DECLINED;
@@ -2825,7 +2907,7 @@ ngx_http_cache_turbo_access_l2(ngx_http_request_t *r,
 
     ngx_http_cache_turbo_access_l2_neg_memo(r, clcf, ctx, z, hash);
 
-    if (ngx_http_cache_turbo_access_l2_get(r, clcf, ctx, hash, out_rc)
+    if (ngx_http_cache_turbo_access_l2_get(r, clcf, ctx, z, hash, out_rc)
         == NGX_DONE)
     {
         return NGX_DONE;
@@ -2889,6 +2971,13 @@ ngx_http_cache_turbo_access_l2_miss_account(ngx_http_request_t *r,
     if (clcf->backend && ctx->l2_done && !ctx->l2_miss_counted) {
         ctx->l2_miss_counted = 1;
         (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->l2_misses, 1);
+
+        /* CT-STATS-OUTCOMES-L2: l2_lookup_errors is not counted here. An
+         * NGX_ERROR result (a failed GET, or the synthetic
+         * vary_marker_l2_down result of a failed marker GET) was already
+         * counted by access_l2_failed() at the top of the pass that first
+         * saw it, whatever serves the request; a served-from-L1 request
+         * never reaches this block. */
 
         /* L13: remember this miss so the next cold request skips the GET.
          *
@@ -3688,7 +3777,23 @@ ngx_http_cache_turbo_access_handler(ngx_http_request_t *r)
     /* Prologue: enablement, method/subrequest/auth vetoes, ctx + key, auto-
      * classify, request no-cache, auto-Vary key prep, bypass, autotune. NGX_OK
      * => proceed with ctx/z/hash set; otherwise that is our return value. */
+    ctx = NULL;
+    z = NULL;
     prc = ngx_http_cache_turbo_access_prologue(r, clcf, &ctx, &z, &hash);
+
+    /* CT-STATS-OUTCOMES-L2: count a failed L2 GET whose result this pass is
+     * the first to see, before ANY return of this pass -- the prologue's
+     * own included. A resumed pass can leave there: a no-cache request that
+     * honoured the cache under an OPEN breaker and issued a GET declines to
+     * the origin once the breaker has left OPEN (likewise a bypass-stale
+     * URI), and its failed GET must still count. The prologue therefore
+     * hands back ctx and z as soon as it has them; ctx stays NULL only when
+     * it returned before that, which a resumed pass cannot (a request that
+     * issued a GET already has its ctx and passed the same vetoes). */
+    if (ctx != NULL) {
+        ngx_http_cache_turbo_access_l2_failed(ctx, z);
+    }
+
     if (prc != NGX_OK) {
         return prc;
     }

@@ -353,6 +353,7 @@ def run_all(ng: Nginx, origin: Origin,
     test_admin_gating(ng)
     test_warm_populates(ng, origin)
     test_stats_outcomes_store_refresh(ng, origin)
+    test_stats_refresh_store_head(ng, origin)  # CT-STATS-REFRESH-SH-IT
     test_warm_root_and_trailing_slash_still_warm(ng, origin)
     test_warm_admin_no_uri_proxy_pass_no_ubsan_abort(ng, origin)
     test_warm_multi(ng, origin)
@@ -732,6 +733,7 @@ def run_all(ng: Nginx, origin: Origin,
             # child redis over parent memcached — precedence regression lock
             test_l2_backend_inheritance_child_redis_over_parent_memcached(
                 ng, origin, redis, mc)
+            test_l2_outcome_counters(ng, origin, redis, mc)  # CT-STATS-OUTCOMES-L2
         test_mc_keepalive_reuse(ng, origin, mc)            # D-O1 reuse+re-pool
         test_mc_keepalive_zero_does_not_drain_pool(ng, origin, mc)  # MC-A2
         test_mc_keepalive_idle_timeout_drops(ng, origin, mc)  # D-O1 timedout br

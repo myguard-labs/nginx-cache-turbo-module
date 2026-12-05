@@ -96,8 +96,8 @@ TEST_FAULTS_DEFINE = "NGX_HTTP_CACHE_TURBO_TEST_FAULTS"
 # member disappearing is exactly the AST-shape drift this pin exists to catch,
 # so it must count too.
 EXPECTED_MEMBER_COUNT = {
-    False: 75,  # production configuration
-    True: 79,  # NGX_HTTP_CACHE_TURBO_TEST_FAULTS configuration
+    False: 78,  # production configuration
+    True: 82,  # NGX_HTTP_CACHE_TURBO_TEST_FAULTS configuration
 }
 
 # Calls that genuinely initialise what they are handed. A member set up by a

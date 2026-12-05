@@ -9,6 +9,8 @@ star-imports this module, so every test stays reachable as
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from abort_fixture import (
     COLD_WAIT_POLL,
     AbortRig,
@@ -3947,6 +3949,684 @@ def test_l2_set_fail_releases_cross_node_lock(ng: Nginx, origin: Origin,
     finally:
         node.stop()
         drain_origin(origin)
+
+
+_L2_OUTCOME_KEYS = ("l2_lookup_errors", "l2_store_errors", "l2_backoff_skips")
+
+
+def _l2_misses(ng: Nginx) -> int:
+    """Zone main's l2_misses counter."""
+    _, b, _ = fetch(ng.port, "/_cache")
+    return int(json.loads(b)["l2_misses"])
+
+
+def _l2_outcomes(ng: Nginx) -> tuple[int, int, int]:
+    """The three CT-STATS-OUTCOMES-L2 zone counters off zone main's endpoint."""
+    _, b, _ = fetch(ng.port, "/_cache")
+    d = json.loads(b)
+    return (int(d[_L2_OUTCOME_KEYS[0]]), int(d[_L2_OUTCOME_KEYS[1]]),
+            int(d[_L2_OUTCOME_KEYS[2]]))
+
+
+class _PlantedRedis(DirtyRedis):
+    """A fake Redis whose GET and SET replies are chosen per test: "nil" /
+    "ok" (a well-formed reply), "garbage" (a frame no RESP parser accepts) or
+    "silent" (never answers, so the driver's own timeout fires). "held" and
+    "held-garbage" park the reply until `release` is set, then answer
+    normally or with garbage. A list of modes answers successive commands in
+    order and then keeps its last entry. `seen` counts commands received and
+    `garbage_sent` the garbage replies fully written. A held reply is sent
+    only after an explicit `release`: a hold that expires first is a fixture
+    failure, recorded in `expired` (the connection is dropped, nothing is
+    sent) for the test to assert empty. `get_log` records (key, mode) for
+    every GET so a test can tell which key a failed GET targeted."""
+
+    def __init__(self, port: int, get: str, set_: str) -> None:
+        super().__init__(port)
+        self.modes: dict[bytes, str | list[str]] = {b"GET": get,
+                                                     b"SET": set_}
+        self.release = threading.Event()
+        self.seen: dict[bytes, int] = {}
+        self.garbage_sent = 0
+        self.expired: list[bytes] = []
+        self.replies: list[tuple[bytes, str]] = []
+        self.get_log: list[tuple[bytes, str]] = []
+        # time.monotonic() at which each command arrived, per command name
+        self.received: dict[bytes, list[float]] = {}
+        self._conns: list[socket.socket] = []
+        self._handlers: list[threading.Thread] = []
+
+    def _accept_loop(self) -> None:
+        sock = self._sock
+        assert sock is not None
+        while self._running:
+            try:
+                conn, _ = sock.accept()
+            except OSError:
+                return
+            handler = threading.Thread(target=self._serve, args=(conn,),
+                                       daemon=True)
+            with self._lock:
+                self.accepts += 1
+                if not self._running:
+                    conn.close()
+                    return
+                self._conns.append(conn)
+                self._handlers.append(handler)
+            handler.start()
+
+    def stop(self) -> None:
+        """Stop the listener and every accepted connection: pending holds are
+        cancelled (a cancelled hold replies nothing), every accepted socket is
+        shut and closed and the handler threads are joined, so no handler can
+        reply once stop() has returned."""
+        self._running = False
+        self.release.set()
+        super().stop()
+        with self._lock:
+            conns, self._conns = self._conns, []
+            handlers, self._handlers = self._handlers, []
+        for conn in conns:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+        for handler in handlers:
+            handler.join(timeout=5)
+
+    @staticmethod
+    def _first_arg(raw: bytes) -> bytes:
+        """The first argument (the key) of one complete RESP array."""
+        parts = raw.split(b"\r\n")
+        return parts[4] if len(parts) > 4 else b""
+
+    def count(self, command: bytes) -> int:
+        """Commands of this name received so far."""
+        with self._lock:
+            return self.seen.get(command, 0)
+
+    def received_at(self, command: bytes, nth: int) -> float | None:
+        """time.monotonic() at which the nth (1-based) command of this name
+        arrived, or None if fewer have."""
+        with self._lock:
+            times = self.received.get(command, [])
+            return times[nth - 1] if len(times) >= nth else None
+
+    def _serve(self, conn: socket.socket) -> None:
+        buf = b""
+        try:
+            conn.settimeout(10)
+            while self._running:
+                parsed = self._pop_command(buf)
+                while parsed is None:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        return
+                    buf += chunk
+                    parsed = self._pop_command(buf)
+                raw = buf
+                command, buf = parsed
+                raw = raw[:len(raw) - len(buf)]
+                with self._lock:
+                    self.seen[command] = self.seen.get(command, 0) + 1
+                    self.received.setdefault(command, []).append(
+                        time.monotonic())
+                    mode = self.modes.get(command, "ok")
+                    if isinstance(mode, list):
+                        mode = mode.pop(0) if len(mode) > 1 else mode[0]
+                    self.replies.append((command, mode))
+                    if command == b"GET":
+                        self.get_log.append((self._first_arg(raw), mode))
+                if mode.startswith("held"):
+                    released = self.release.wait(10)
+                    if not self._running:
+                        return  # stop() cancelled the hold: reply nothing
+                    if not released:
+                        with self._lock:
+                            self.expired.append(command)
+                        return
+                    mode = mode[len("held-"):] or "ok"
+                if mode == "silent":
+                    continue
+                if mode == "garbage":
+                    conn.sendall(b"?garbage\r\n")
+                    with self._lock:
+                        self.garbage_sent += 1
+                elif command == b"EVAL":
+                    conn.sendall(b":1\r\n")  # owner-checked lock release
+                elif command == b"GET":
+                    conn.sendall(b"$-1\r\n")
+                else:
+                    conn.sendall(b"+OK\r\n")
+        except OSError:
+            return
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def _avdirty_marker_legs(ng: Nginx, pconn: http.client.HTTPConnection,
+                         peer: _PlantedRedis, stamp: int,
+                         settle: Callable[[tuple[int, int, int],
+                                           tuple[int, int, int], str], None]
+                         ) -> None:
+    """test_l2_outcome_counters legs for Vary marker GET failures without a
+    backoff skip (/avdirty/ on the planted peer, connect_backoff=0)."""
+    # A warm marker revalidation whose GET fails is served from the
+    # resident L1 node and still counts one lookup error; l2_misses does
+    # not move. The same failed revalidation for a
+    # variant not in L1 falls through to origin and counts once, not
+    # twice (fail-open count, then the object phase's synthetic
+    # NGX_ERROR behind the same latch). A cold marker GET that misses
+    # followed by a failed object GET counts once.
+    lang = {"Accept-Language": "en"}
+    warm = f"/avdirty/warm-{stamp}?v=al"
+    before = _l2_outcomes(ng)
+    s, _, h = _fetch_keepalive(pconn, warm, lang)
+    filled = time.monotonic()
+    assert s == 200 and h.get("x-ct-status") != "HIT", \
+        f"cold varied fill: {s} {h}"
+    settle(before, (0, 0, 0), "cold varied fill, healthy planted peer")
+    age = 1.2 - (time.monotonic() - filled)
+    if age > 0:
+        time.sleep(age)  # marker age >= cache_turbo_vary_marker_revalidate
+    peer.modes[b"GET"] = "garbage"
+    before = _l2_outcomes(ng)
+    misses = _l2_misses(ng)
+    mark = len(peer.get_log)
+    s, _, h = _fetch_keepalive(pconn, warm, lang)
+    assert s == 200 and h.get("x-ct-status") == "HIT", \
+        f"warm marker revalidation with a failed GET: {s} {h}"
+    # a served-from-L1 request can only have sent its Vary marker GET: that
+    # is the marker key of this base key, which the "de" request must hit too
+    failed = peer.get_log[mark:]
+    assert len(failed) == 1 and failed[0][1] == "garbage", \
+        f"warm revalidation GETs: {failed}"
+    marker_key = failed[0][0]
+    assert marker_key, "the planted peer did not record the marker GET key"
+    settle(before, (1, 0, 0),
+           "warm Vary marker revalidation GET failed, served from L1")
+    assert _l2_misses(ng) == misses, "a served-from-L1 request moved " \
+        "l2_misses"
+    before = _l2_outcomes(ng)
+    misses = _l2_misses(ng)
+    mark = len(peer.get_log)
+    s, _, h = _fetch_keepalive(pconn, warm, {"Accept-Language": "de"})
+    assert s == 200 and h.get("x-ct-status") != "HIT", \
+        f"failed revalidation for a variant not in L1: {s} {h}"
+    # the failed GET of this request must be the Vary marker GET (the object
+    # phase never sends one behind the latch), not an object GET
+    failed = peer.get_log[mark:]
+    assert failed == [(marker_key, "garbage")], \
+        f"fall-through GETs {failed}: wanted only the failed marker GET " \
+        f"{marker_key!r}"
+    settle(before, (1, 0, 0),
+           "failed warm marker revalidation falling through to origin")
+    assert _l2_misses(ng) == misses + 1, "fall-through l2_misses"
+    peer.modes[b"GET"] = ["nil", "garbage"]
+    before = _l2_outcomes(ng)
+    s, _, h = _fetch_keepalive(pconn, f"/avdirty/cold-{stamp}?v=al", lang)
+    assert s == 200 and h.get("x-ct-status") != "HIT", \
+        f"marker miss then failed object GET: {s} {h}"
+    settle(before, (1, 0, 0),
+           "cold Vary marker GET miss followed by a failed object GET")
+    peer.modes[b"GET"] = "nil"
+
+
+def _held_get_legs(ng: Nginx, peer: _PlantedRedis, stamp: int,
+                   settle: Callable[[tuple[int, int, int],
+                                     tuple[int, int, int], str], None]
+                   ) -> None:
+    """test_l2_outcome_counters legs for a failed GET whose request is then
+    served by something other than the miss path (CR7-F3, PA7-F1, PA7-F2).
+    The planted peer holds request A's GET (or the cold winner's NX lock SET)
+    until request B has filled L1, so the ordering is fixed by the peer, not
+    by timing: A's failure is released only after B's fill is in L1."""
+
+    def background(uri: str, headers: dict[str, str]) -> Callable[[],
+                                                                   tuple]:
+        out: list = []
+        t = threading.Thread(target=lambda: out.append(fetch(
+            ng.port, uri, headers=headers)), daemon=True)
+        t.start()
+
+        def join() -> tuple:
+            t.join(timeout=HTTP_TIMEOUT)
+            assert out, f"{uri}: held request never completed"
+            return out[0]
+        join.pending = t.is_alive  # type: ignore[attr-defined]
+        return join
+
+    lang = {"Accept-Language": "en"}
+    legs = (
+        # CR7-F3: A's object GET fails after B filled L1: A is served from
+        # L1 and still counts one lookup error; only B moves l2_misses.
+        (f"/l2hold/obj-{stamp}", {}, ["held-garbage", "nil"], 1,
+         "object GET failed, request then served from L1 (concurrent fill)"),
+        # PA7-F1: A's cold Vary marker GET fails after B installed the L1
+        # marker and variant: A is served from L1 and counts once.
+        (f"/avhold/marker-{stamp}?v=al", lang,
+         ["held-garbage", "nil", "nil"], 2,
+         "cold Vary marker GET failed, request then served from L1"),
+    )
+    for uri, hdrs, modes, sets, what in legs:
+        peer.release = threading.Event()
+        peer.modes[b"GET"] = list(modes)
+        peer.modes[b"SET"] = "ok"
+        gets, set_seen = peer.count(b"GET"), peer.count(b"SET")
+        before = _l2_outcomes(ng)
+        misses = _l2_misses(ng)
+        garbage = peer.garbage_sent
+        mark = len(peer.get_log)
+        join_a = background(uri, hdrs)
+        assert wait_for(lambda gets=gets: peer.count(b"GET") >= gets + 1), \
+            f"{what}: request A's GET never reached the peer"
+        s, _, h = fetch(ng.port, uri, headers=hdrs)
+        assert s == 200 and h.get("x-ct-status") != "HIT", \
+            f"{what}: filler B {s} {h}"
+        assert wait_for(lambda set_seen=set_seen, sets=sets: peer.count(b"SET") >= set_seen + sets), \
+            f"{what}: B's write-through never reached the peer"
+        # A is still parked on its held GET: its reply has not been sent, so
+        # nginx has not counted a lookup error and A has not completed
+        assert join_a.pending(), \
+            f"{what}: request A completed before the release"
+        assert _l2_outcomes(ng) == before, \
+            f"{what}: outcomes moved before the release: " \
+            f"{_l2_outcomes(ng)} vs {before}"
+        assert peer.garbage_sent == garbage, \
+            f"{what}: garbage was sent before the release"
+        peer.release.set()
+        assert wait_for(lambda garbage=garbage: peer.garbage_sent > garbage), \
+            f"{what}: no garbage reply was sent after the release"
+        s, _, h = join_a()
+        assert s == 200 and h.get("x-ct-status") == "HIT", \
+            f"{what}: request A {s} {h}"
+        settle(before, (1, 0, 0), what)
+        assert _l2_misses(ng) == misses + 1, \
+            f"{what}: only filler B may move l2_misses"
+        # which key the held, failed GET hit: the object leg has no Vary
+        # marker (auto_vary off), so A's failed GET and B's miss are both
+        # on the object key; the marker leg's failed GET is on the marker
+        # key, which differs from the object key B's last GET asked for
+        log = peer.get_log[mark:]
+        assert [m for _, m in log] == modes, \
+            f"{what}: GET modes {log}: wanted {modes}"
+        failed_key = log[0][0]
+        assert failed_key, f"{what}: no recorded key for the failed GET"
+        keys = [k for k, _ in log]
+        if sets == 1:
+            assert keys == [failed_key] * 2, \
+                f"{what}: the failed GET must be on the object key like " \
+                f"B's miss: {keys}"
+        else:
+            assert keys[1] == failed_key and keys[2] != failed_key, \
+                f"{what}: the failed GET must be on the Vary marker key " \
+                f"{failed_key!r}, then B's object GET on another key: " \
+                f"{keys}"
+
+    # PA7-F2: lock-ON cold miss. B wins the per-box claim and its NX lock
+    # SET is held; A misses L2, cold-waits behind B and its re-poll GETs
+    # fail. B's lock is held until A processed two failed re-polls; then B's
+    # lock is granted and B fills; A is served from L1 and counts one lookup
+    # error however many re-polls failed (the l2_lookup_error_counted latch).
+    what = "cold-wait re-poll GET failed (lock ON)"
+
+    def delta_lookup(before: tuple[int, int, int]) -> int:
+        return _l2_outcomes(ng)[0] - before[0]
+
+    uri = f"/coldhold/repoll-{stamp}"
+    peer.release = threading.Event()
+    peer.modes[b"GET"] = "nil"
+    peer.modes[b"SET"] = ["held", "ok"]
+    set_seen = peer.count(b"SET")
+    garbage = peer.garbage_sent
+    before = _l2_outcomes(ng)
+    misses = _l2_misses(ng)
+    join_b = background(uri, {})
+    assert wait_for(lambda: peer.count(b"SET") >= set_seen + 1), \
+        f"{what}: winner B's NX lock SET never reached the peer"
+    # B is parked on its lock: A's initial GET misses, its re-polls fail.
+    # nginx's L2 op timeout and lock_timeout are 5 s, so every wait before
+    # B's release shares ONE monotonic deadline measured from the peer's own
+    # receipt of B's held SET (the peer hold is 10 s and outlasts it). It is
+    # unscaled (no sanitizer scaling) and a check past it fails at once.
+    budget_s = 4.0
+    held_at = peer.received_at(b"SET", set_seen + 1)
+    assert held_at is not None, f"{what}: no receipt time for B's held SET"
+    deadline = held_at + budget_s
+
+    def within(pred: Callable[[], bool], msg: str) -> None:
+        while not pred():
+            assert time.monotonic() < deadline, \
+                f"{msg} (pre-release budget {budget_s:.0f}s from the peer's " \
+                f"receipt of B's held SET, under nginx's 5s lock_timeout; " \
+                f"peer saw {peer.seen}, garbage replies " \
+                f"{peer.garbage_sent - garbage})"
+            time.sleep(0.02)
+
+    peer.modes[b"GET"] = ["nil", "garbage"]
+    mark = len(peer.replies)
+    join_a = background(uri, {})
+
+    def a_get_modes() -> list[str]:
+        with peer._lock:
+            return [m for c, m in peer.replies[mark:] if c == b"GET"]
+
+    # A's initial miss, then two failed re-polls on the wire, then a further
+    # re-poll GET: A processed the second failure and polled again
+    within(lambda: peer.garbage_sent >= garbage + 2,
+           f"{what}: A's re-poll GETs never failed twice behind B's lock")
+    within(lambda: len(a_get_modes()) >= 4,
+           f"{what}: A sent no further GET after its second failed re-poll")
+    a_gets = a_get_modes()
+    assert a_gets[:3] == ["nil", "garbage", "garbage"], \
+        f"{what}: A's GETs {a_gets}: wanted an initial miss, then two " \
+        f"failed re-polls"
+    # B's lock is still held: nginx counted two failed re-polls as ONE lookup
+    # error (the l2_lookup_error_counted latch)
+    assert delta_lookup(before) == 1, \
+        f"{what}: {delta_lookup(before)} lookup errors after two failed " \
+        f"re-polls: the latch must count one"
+    assert join_a.pending(), f"{what}: A completed before B's release"
+    assert time.monotonic() < deadline, \
+        f"{what}: pre-release budget {budget_s:.0f}s from the peer's " \
+        f"receipt of B's held SET has passed before B's release"
+    peer.release.set()
+    s, _, _ = join_b()
+    assert s == 200, f"{what}: winner B {s}"
+    s, _, h = join_a()
+    assert s == 200 and h.get("x-ct-status") == "HIT", \
+        f"{what}: cold-waiting A {s} {h}"
+    settle(before, (1, 0, 0), what)
+    assert _l2_misses(ng) == misses + 2, f"{what}: l2_misses"
+    peer.modes[b"GET"] = "nil"
+    peer.modes[b"SET"] = "ok"
+    assert not peer.expired, \
+        f"held replies expired before their release: {peer.expired}"
+
+
+def _purge_del_error_leg(ng: Nginx,
+                         settle: Callable[[tuple[int, int, int],
+                                           tuple[int, int, int], str], None],
+                         stamp: int) -> None:
+    """test_l2_outcome_counters leg: a PURGE DEL that gets a classified
+    backend error (a garbage reply, reason != NONE) never moves
+    l2_store_errors. A healthy DEL has reason NONE, so only a failing one
+    catches a dropped is_store gate in l2_account (the DEL would count as a
+    failed SET). The fill goes through /redisdirtypurge/ and is dropped from L1
+    by a PURGE of the same zoned location, whose L2 DEL (and lock-key DEL)
+    go to the same planted peer; an admin purge location has no zone, so it
+    could never move the counter."""
+    peer = _PlantedRedis(ng.port + PORT_OFFSETS["redis_purge_reply"], "nil",
+                         "ok")
+    peer.start()
+    try:
+        uri = f"/redisdirtypurge/del-{stamp}"
+        s, _, _ = fetch(ng.port, uri)
+        assert s == 200, f"purge DEL fill: {s}"
+        assert wait_for(lambda: peer.count(b"SET") >= 1), \
+            "purge DEL leg: the write-through SET never reached the peer"
+        peer.modes[b"DEL"] = "garbage"
+        dels = peer.count(b"DEL")
+        garbage = peer.garbage_sent
+        before = _l2_outcomes(ng)
+        s, pb, _ = fetch_raw(ng.port, uri, method="PURGE")
+        assert s == 200, f"PURGE against a garbage-replying peer: {s} {pb}"
+        assert wait_for(lambda: peer.count(b"DEL") > dels
+                        and peer.garbage_sent > garbage), \
+            "purge DEL leg: the DEL never reached the peer or was not failed"
+        settle(before, (0, 0, 0), "PURGE DEL with a classified error")
+        assert not peer.expired, f"held replies expired: {peer.expired}"
+    finally:
+        peer.stop()
+
+
+def _launch_fail_legs(ng: Nginx,
+                      settle: Callable[[tuple[int, int, int],
+                                        tuple[int, int, int], str], None],
+                      stamp: int) -> None:
+    """test_l2_outcome_counters legs for a GET that cannot launch for a
+    non-backoff reason (CR5-F2): the peer is the loopback-range broadcast
+    address 127.255.255.255, so connect() fails synchronously (ENETUNREACH,
+    no packet is sent and nothing is bound) and the driver
+    returns NGX_DECLINED before any op is in flight. The lookup counts once
+    per request in l2_lookup_errors (never a backoff skip, connect_backoff=0)
+    and l2_misses does not move (l2_done stays 0). The write-through SETs
+    fail to launch the same way and count as store errors, once per op."""
+    for uri, label, want in (
+            (f"/l2launchfail/obj-{stamp}", "redis object GET", (1, 1, 0)),
+            (f"/mclaunchfail/obj-{stamp}", "memcached object GET", (1, 1, 0)),
+            # marker GET and object GET both fail to launch: one lookup
+            # error (shared latch), object + marker SETs fail: two stores
+            (f"/avlaunchfail/cold-{stamp}?v=al",
+             "redis Vary marker GET + object GET", (1, 2, 0))):
+        before = _l2_outcomes(ng)
+        misses = _l2_misses(ng)
+        s, _, _ = fetch(ng.port, uri, headers={"Accept-Language": "en"})
+        assert s == 200, f"{label} launch failure: {s}"
+        settle(before, want,
+               f"{label} that could not launch (synchronous connect failure)")
+        assert _l2_misses(ng) == misses, \
+            f"{label} launch failure moved l2_misses"
+
+
+def test_l2_outcome_counters(ng: Nginx, origin: Origin, redis: RedisServer,
+                             mc: MemcachedServer) -> None:
+    """CT-STATS-OUTCOMES-L2: the zone l2_lookup_errors / l2_store_errors /
+    l2_backoff_skips counters move exactly once per failed L2 object GET, per
+    failed L2 object SET and per backoff-skipped attempt, and never for a
+    healthy backend or an admin purge.
+
+    Oracles are exact deltas off the zone stats endpoint (response equality
+    cannot tell: every L2 failure is a plain origin serve). The write-through
+    SET after a cold miss is a counted op too, so each leg names which of the
+    GET and SET legs fail. Deltas are (lookup_errors, store_errors,
+    backoff_skips).
+
+    Negative controls (scratch src edits, each must turn this test red):
+    drop the access_l2_failed() call in the access handler; move it below
+    the L1 phase (the served-from-L1 legs go red); drop its
+    l2_lookup_error_counted check (the lock-ON and re-poll legs count more
+    than once); count a backoff-skipped GET as a lookup error;
+    drop the is_store gate in l2_account so a DEL/tag op counts as a SET
+    (the purge-DEL-with-a-garbage-reply leg, _purge_del_error_leg; a healthy
+    DEL has reason NONE and cannot catch it);
+    drop the access_l2_declined call after the Vary marker GET; drop the
+    l2_backoff_counted latch in access_l2_declined; drop the
+    launch-failure l2_lookup_errors bump in access_l2_declined; drop its
+    l2_lookup_error_counted check; stop the /mc/ location writing through
+    (the healthy memcached key check goes red)."""
+    stamp = int(time.time() * 1000)
+
+    def delta(before: tuple[int, int, int]) -> tuple[int, int, int]:
+        now = _l2_outcomes(ng)
+        return (now[0] - before[0], now[1] - before[1], now[2] - before[2])
+
+    def settle(before: tuple[int, int, int], want: tuple[int, int, int],
+               what: str) -> None:
+        """The write-through SET is fire-and-forget: wait for the expected
+        delta, then re-read after a beat to prove nothing counts twice."""
+        wait_for(lambda: delta(before) == want, timeout=3.0)
+        got = delta(before)
+        assert got == want, (f"{what}: (lookup_errors, store_errors, "
+                             f"backoff_skips) delta {got}, expected {want}")
+        time.sleep(0.4)  # window for an erroneous second count
+        got = delta(before)
+        assert got == want, f"{what}: delta drifted {want} -> {got}"
+
+    # --- healthy Redis and memcached, then an admin purge: all stay 0 ------
+    before = _l2_outcomes(ng)
+    s, _, _ = fetch(ng.port, f"/l2/outcome-ok-{stamp}")
+    assert s == 200
+    s, _, _ = fetch(ng.port, f"/mc/outcome-ok-{stamp}")
+    assert s == 200
+    assert wait_for(lambda: redis.cli(
+        "EXISTS", l2_key(f"/l2/outcome-ok-{stamp}")) == "1"), \
+        "healthy write-through never reached Redis"
+    assert wait_for(lambda: mc.exists(
+        l2_key(f"/mc/outcome-ok-{stamp}", prefix="mc:"))), \
+        "healthy write-through never reached memcached"
+    settle(before, (0, 0, 0), "healthy redis + memcached cold fills")
+    before = _l2_outcomes(ng)
+    s, b, _ = fetch(ng.port, f"/_cache_l2?key=/l2/outcome-ok-{stamp}",
+                    method="POST")
+    assert s == 200 and json.loads(b)["purged"] == 1, f"purge: {s} {b}"
+    assert wait_for(lambda: redis.cli(
+        "EXISTS", l2_key(f"/l2/outcome-ok-{stamp}")) == "0")
+    settle(before, (0, 0, 0), "admin purge (DEL) against healthy Redis")
+    _purge_del_error_leg(ng, settle, stamp)
+
+    # --- a failed GET whose request is served from L1 after all -----------
+    # Ahead of the legs below so each of its legs is the first to go red
+    # for the mutation that targets it. Its own port: stop() closes only the
+    # listener, so its accepted connections stay in nginx's keepalive pool
+    # (keyed by peer address) and each answers one more command with this
+    # peer's modes. On the /redisdirty/ port they served the later planted
+    # peer's legs (a nil or an EOF instead of the planted reply).
+    hold = _PlantedRedis(ng.port + PORT_OFFSETS["redis_held_reply"], "nil",
+                         "ok")
+    hold.start()
+    try:
+        _held_get_legs(ng, hold, stamp, settle)
+    finally:
+        hold.stop()
+    held_replies = len(hold.replies)
+
+    def held_quiet(what: str) -> None:
+        """The stopped held-reply peer answered nothing after its legs."""
+        late = hold.replies[held_replies:]
+        assert not late, f"{what}: the stopped held-reply peer answered {late}"
+
+    # --- connect backoff window: GET and SET skips, never a lookup error ---
+    for loc, label, _drv in (("/l2backoff/", "redis", "redis"),
+                             ("/mcbackoff/", "memcached", "memcached")):
+        conn = http.client.HTTPConnection("127.0.0.1", ng.port,
+                                          timeout=HTTP_TIMEOUT)
+        try:
+            # request 1 may pay the refused connect that arms the window
+            s, _, _ = _fetch_keepalive(conn, f"{loc}arm-{stamp}")
+            assert s == 200
+            time.sleep(0.4)
+            before = _l2_outcomes(ng)
+            s, _, _ = _fetch_keepalive(conn, f"{loc}skip-{stamp}")
+            assert s == 200, f"{label} backoff request: {s}"
+            settle(before, (0, 0, 2),
+                   f"{label} request inside the backoff window "
+                   f"(GET skip + write-through SET skip)")
+        finally:
+            conn.close()
+
+    # --- Vary marker GET: failure and backoff skips ------------------------
+    # The marker GET counts as the request's L2 lookup and shares the
+    # once-per-request latches with the object GET. Request 1's marker GET
+    # pays the refused connect that arms the window: one lookup error, no
+    # object GET, and its two write-through SETs (object and marker) skip.
+    # The warm leg is marker-skip-only: a 1s-old L1 marker arms the
+    # revalidation GET, which the open window skips, and the request is
+    # served from the resident L1 node without any object GET or SET. The
+    # cold leg skips both the marker GET and the object GET (one count) plus
+    # its two write-through SETs. Accept-Language with v=al gives a real
+    # variant split (a Vary: Accept-Encoding on an unencoded body does not).
+    conn = http.client.HTTPConnection("127.0.0.1", ng.port,
+                                      timeout=HTTP_TIMEOUT)
+    try:
+        lang = {"Accept-Language": "en"}
+        warm = f"/avbackoff/warm-{stamp}?v=al"
+        before = _l2_outcomes(ng)
+        s, _, _ = _fetch_keepalive(conn, warm, lang)  # arms, fills L1
+        assert s == 200
+        settle(before, (1, 0, 2),
+               "cold varied miss whose marker GET armed the window")
+        time.sleep(0.8)  # marker age >= cache_turbo_vary_marker_revalidate
+        before = _l2_outcomes(ng)
+        s, _, h = _fetch_keepalive(conn, warm, lang)
+        assert s == 200 and h.get("x-ct-status") == "HIT", \
+            f"warm marker revalidation in the window: {s} {h}"
+        settle(before, (0, 0, 1),
+               "warm Vary marker hit whose revalidation GET was skipped")
+        before = _l2_outcomes(ng)
+        s, _, h = _fetch_keepalive(conn, f"/avbackoff/cold-{stamp}?v=al",
+                                   lang)
+        assert s == 200 and h.get("x-ct-status") != "HIT", \
+            f"cold varied miss in the window: {s} {h}"
+        settle(before, (0, 0, 3),
+               "cold varied miss inside the window (marker GET + object GET "
+               "skip once, object + marker write-through SET skips)")
+    finally:
+        conn.close()
+
+    # --- lock-ON cold miss whose GET is refused (-NOPERM) ------------------
+    # /coldl2/ parks on the L2 GET and then on the cross-node NX lock (the
+    # lock SET still works), so the access handler re-enters from the top;
+    # the lookup error must still be counted once per request (the
+    # l2_miss_counted latch). A framed error reply arms no connect backoff.
+    uri = f"/coldl2/outcome-noperm-{stamp}"
+    redis.cli("ACL", "SETUSER", "default", "-get")
+    try:
+        before = _l2_outcomes(ng)
+        s, _, _ = fetch(ng.port, uri)
+        assert s == 200, f"refused-GET cold miss: {s}"
+    finally:
+        redis.cli("ACL", "SETUSER", "default", "+get")
+    settle(before, (1, 0, 0), "lock-ON cold miss with a refused L2 GET")
+    redis.cli("DEL", l2_key(uri), lock_key(uri))
+
+    _launch_fail_legs(ng, settle, stamp)
+
+    # --- planted Redis peer (one listener; modes switched per leg) ---------
+    port = ng.port + PORT_OFFSETS["redis_dirty_reply"]
+    peer = _PlantedRedis(port, "nil", "ok")
+    peer.start()
+    # One keepalive client connection pins every leg to a single worker. A
+    # silent peer only fails soft (no connect backoff, so no backoff-skip on
+    # the write-through SET) on a POOLED upstream connection; on a fresh one
+    # the unanswered GET counts as an unconnected failure and arms the
+    # window. Fresh client connections spread legs over workers and made the
+    # GET-timeout leg depend on which worker had a pooled connection.
+    pconn = http.client.HTTPConnection("127.0.0.1", ng.port,
+                                       timeout=HTTP_TIMEOUT)
+    try:
+        # GET failures count once per request (the SET answers normally)
+        for get_mode, what in (("garbage", "garbage GET reply"),
+                               ("silent", "GET timeout")):
+            peer.modes[b"GET"] = get_mode
+            before = _l2_outcomes(ng)
+            s, _, _ = _fetch_keepalive(
+                pconn, f"/redisdirty/get-{get_mode}-{stamp}")
+            assert s == 200
+            held_quiet(f"Redis {what}")
+            settle(before, (1, 0, 0), f"Redis {what}")
+
+        # a failed write-through SET is a store error; the GET stays healthy
+        peer.modes[b"GET"] = "nil"
+        for set_mode, what in (("garbage", "garbage SET reply"),
+                               ("silent", "SET timeout")):
+            peer.modes[b"SET"] = set_mode
+            before = _l2_outcomes(ng)
+            s, _, _ = _fetch_keepalive(
+                pconn, f"/redisdirty/set-{set_mode}-{stamp}")
+            assert s == 200
+            settle(before, (0, 1, 0), f"Redis {what}")
+
+        # control: the same peer answering both normally counts nothing
+        peer.modes[b"SET"] = "ok"
+        before = _l2_outcomes(ng)
+        s, _, _ = _fetch_keepalive(pconn, f"/redisdirty/clean-{stamp}")
+        assert s == 200
+        settle(before, (0, 0, 0), "Redis planted peer, well-formed replies")
+
+        _avdirty_marker_legs(ng, pconn, peer, stamp, settle)
+        held_quiet("planted-peer legs")
+    finally:
+        pconn.close()
+        peer.stop()
+    drain_origin(origin)
 
 
 def test_l2_unlock_refused_is_logged(ng: Nginx, origin: Origin,

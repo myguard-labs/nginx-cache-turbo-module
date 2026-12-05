@@ -102,6 +102,8 @@ completeness calculations are not writers.
 | alloc_failures | `shm:shm_alloc_evict` (terminal NULL after retries, including S24) |
 | stores | `filters:body_filter_store_tail` (once per stored object, guarded by the per-request `store_counted` latch) |
 | refresh_successes, refresh_failures | `module:warm_one` outcome cleanup, exactly one of the two per background refresh subrequest; success is set by `filters:body_filter_store_tail` and `header_filter_freshen_304` |
+| l2_lookup_errors, l2_backoff_skips | `access:access_l2_failed` (a completed GET that failed, right after the prologue, before any return of the pass) and `access:access_l2_declined` (launch failures) for lookup errors, once per request; `access:access_l2_declined` for GET skips, once per request; SET skips are counted by the L2 op accounting |
+| l2_store_errors | `redis`/`memcached` `l2_account` for a SET op (`is_store`), once per op |
 | markers | `shm:shm_store_marker` (new marker), `shm_evict_one` (both LRU branches), `shm_drop_locked` |
 | lock_ttl | `conf:lock_ttl_conf` parses and clamps; `conf:merge_presets` sets the effective admin-location configuration |
 
@@ -137,10 +139,57 @@ Store and refresh outcome counters:
   it moves when the triggering request is released, not when the warm
   subrequest ends. It does not depend on `background_update_max`.
 
+L2 outcome counters (zone level, object GET and SET only):
+
+- `l2_lookup_errors` counts a request once when any L2 GET it attempted
+  failed (connect, timeout, protocol or other error) or could not be
+  launched for a reason other than the connect backoff window (a connect
+  error reported at once, a preamble failure, or a local allocation failure
+  before the launch). Any GET means the object GET or the Vary marker GET,
+  on the initial lookup or on a cold-wait re-poll. It counts whatever serves
+  the response: an origin fetch (including a no-cache request that issued
+  its GET under an open breaker and goes to the origin because the breaker
+  left OPEN while the GET was in flight), an L1 serve (after a concurrent
+  fill of the same key, or after a failed warm marker revalidation), an
+  only-if-cached 504 or an open-breaker 503. A marker GET
+  that completes as a miss followed by a failed object GET counts once, and
+  so does a request whose initial GET missed and whose cold-wait re-poll
+  failed. A GET skipped by the connect backoff window is not a lookup error.
+- `l2_backoff_skips` counts L2 object or Vary marker GET or SET attempts
+  skipped while the connect backoff window was open: a GET once per request,
+  a SET once per op.
+  A skipped attempt never counts as a lookup error, but a later attempt of
+  the same request that fails can, so one request can move both counters.
+- `l2_store_errors` counts L2 object and Vary marker SET ops that failed
+  after the write-through was issued, once per op, whatever the failure
+  reason other than backoff.
+- The Vary marker GET counts as the request's L2 lookup, as the marker SET
+  counts as an L2 SET. A failed marker GET counts once in
+  `l2_lookup_errors` (the request does not then try the object GET), whether
+  the request falls through to origin or is served from L1, and a marker
+  GET skipped by the connect backoff
+  window counts in `l2_backoff_skips`, under the same once-per-request
+  latches as the object GET: a request whose marker GET and object GET are
+  both skipped counts one backoff skip.
+- A GET whose launch fails synchronously for a non-backoff reason counts in
+  `l2_lookup_errors` (once per request, under the same latch) and in its
+  vhost `backend_errors` slot; it does not move `l2_misses`. A local
+  allocation failure before the launch reaches no backend, so it counts in
+  `l2_lookup_errors` only.
+- These once-per-request latches live in the module's request context, which
+  an internal redirect (`error_page`, `X-Accel-Redirect`, a rewrite into a new
+  location) clears, as it does for every other per-request latch here. A
+  redirected request that reaches another cache-enabled location starts a
+  fresh lookup there, so a failed or backoff-skipped GET on that pass counts
+  again; each count still matches an L2 GET that was attempted or skipped.
+- Admin purge, lock, tag and DEL operations never move these zone counters;
+  the vhost `backend_errors` slots still count every slot-bearing op.
+
 The lifetime counters (`hits`, `misses`, `stale_serves`, `refreshes`,
 `evictions`, `l2_hits`, `l2_misses`, `lock_waits`, `min_uses_skips`,
 `l2_neg_skips`, `bypasses`, `stores`, `refresh_successes`,
-`refresh_failures`, all `refuse_*`, `breaker_opens`, `sie_serves`,
+`refresh_failures`, `l2_lookup_errors`, `l2_store_errors`,
+`l2_backoff_skips`, all `refuse_*`, `breaker_opens`, `sie_serves`,
 `breaker_serves`, `origin_failures`, `varidx_drops`, `tag_index_drops`, and
 `tag_cap_drops`) are `ngx_atomic_t` and increment with unsigned machine-word
 arithmetic. They wrap modulo the atomic width, with no saturating or reset
@@ -238,7 +287,8 @@ failing operation, in the slot of the vhost that issued it:
   carries a vhost slot, exactly once per failed operation. One cache miss
   can issue several (the lookup GETs and the write-through SET), so one
   request can add more than one. The zone `l2_*` counters count object GET
-  and SET only.
+  and SET only; the Vary marker GET and SET count as the request's object
+  GET and SET.
 - The first classification of an operation wins. A refused or failed
   connect is `connect`; any deadline (including one that expires while the
   connect or the TLS handshake is still pending) is `timeout`; a reply that
@@ -250,11 +300,14 @@ failing operation, in the slot of the vhost that issued it:
   answer is `other` when it is exactly one complete line that is an error
   line (`ERROR`, `CLIENT_ERROR ...`, `SERVER_ERROR ...`) or a failure status
   (`NOT_STORED`, `EXISTS`, `NOT_FOUND`), the same rule for a GET and for a
-  SET or DELETE. A SET or DELETE acknowledgement is only the exact line
-  `STORED`, `DELETED` or `NOT_FOUND`; a longer word such as `STOREDX` is an
-  unexpected line. Any other unexpected line, a bare LF inside a Redis or
-  memcached error line, and any of these lines followed by more bytes, is
-  `protocol`. This holds in the Redis connection preamble (a framed
+  SET or DELETE. A SET acknowledgement is only the exact line `STORED`; a
+  DELETE acknowledgement is only the exact line `DELETED` or `NOT_FOUND`.
+  The acknowledgement of the other op (a SET answered `DELETED` or
+  `NOT_FOUND`, a DELETE answered `STORED`) is a complete status line, so
+  it is `other` and the connection is not pooled; a longer word such as
+  `STOREDX` is an unexpected line. Any other unexpected line, a bare LF
+  inside a Redis or memcached error line, and any of these lines followed
+  by more bytes, is `protocol`. This holds in the Redis connection preamble (a framed
   `AUTH` or `SELECT` error stays `auth_tls`; a bare LF is `protocol`) and
   in the write and lock drains, whose connection is then not pooled. A
   memcached GET answered `END\r\n` followed by more bytes is `protocol`,

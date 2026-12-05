@@ -302,6 +302,7 @@ def production():
         "access_l1_serve_fresh",
         "access_min_uses",
         "cold_resume_locked",
+        "access_l2_failed",
         "access_handler",
     ):
         start, body = function(source, name)

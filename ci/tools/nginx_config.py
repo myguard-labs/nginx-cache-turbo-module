@@ -73,6 +73,22 @@ PORT_OFFSETS: dict[str, int] = {
     # somebody eventually binds.
     "redis_dead": 29,
     "redis_dirty_reply": 30,  # test_redis_dirty_reply_not_pooled()
+    # test_l2_outcome_counters() held-reply peer (/l2hold/, /avhold/,
+    # /coldhold/). Not redis_dirty_reply: the keepalive pool is keyed by peer
+    # address, so a shared port would hand this stopped peer's pooled
+    # connections to the later /redisdirty/ legs.
+    "redis_held_reply": 40,
+    # _purge_del_error_leg() peer (/redisdirtypurge/). Its own port for the
+    # same keepalive-bucket reason: a stopped peer keeps accepted sockets, so
+    # sharing redis_dirty_reply would leak them into the /redisdirty/ legs.
+    "redis_purge_reply": 41,
+    # _launch_fail_legs() peer (/l2launchfail/, /avlaunchfail/,
+    # /mclaunchfail/): never bound. It is the port of 127.255.255.255, whose
+    # connect() fails synchronously (ENETUNREACH), so no process ever sees it.
+    # Reserved so the registry keeps a future fixture off it. A loopback TCP
+    # port would not do: connect() to a refusing 127.0.0.1 port is EINPROGRESS
+    # and the refusal surfaces later, which is not a launch failure.
+    "l2_launch_fail_peer": 42,
     # abort_fixture.py: one-worker node (HTTP/1, HTTP/2) and its delay proxy.
     "abort_node": 31,
     "abort_node_h2": 32,
@@ -1136,6 +1152,27 @@ def _redis_loc_04(origin_port, port, redis_port) -> str:
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
 
+        # CT-STATS-OUTCOMES-L2 (PA2-F1): /avbackoff/ is a variant of
+        # /l2backoff/ with auto-Vary and a 1s marker revalidation, so a warm
+        # L1 marker hit inside the backoff window issues ONLY the Vary marker GET (skipped, then demoted to the
+        # resident L1 node) and no object GET. Drives the marker legs of
+        # test_l2_outcome_counters. Same cache_turbo_lock off reasoning. The
+        # dead peer is 127.0.0.2 on the reserved redis_dead port: the backoff
+        # window is keyed by peer address, so no other location's request can
+        # have armed this one and the test's first request always pays the
+        # refused connect itself.
+        location /avbackoff/ {{
+            cache_turbo                    main;
+            cache_turbo_key                $request_uri;
+            cache_turbo_valid               30s;
+            cache_turbo_lock               off;
+            cache_turbo_auto_vary          on;
+            cache_turbo_vary_marker_revalidate 1;
+            cache_turbo_redis              127.0.0.2:{port + PORT_OFFSETS["redis_dead"]} prefix=ctavbo: timeout=250ms connect_backoff=5000ms;
+            add_header                     X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
         # Exact RESP-boundary gate. The test's fake peer appends one partial
         # reply byte after every GET/SET response. keepalive must reject both
         # the GET parser's and the fire-and-forget drain's dirty boundaries.
@@ -1145,6 +1182,78 @@ def _redis_loc_04(origin_port, port, redis_port) -> str:
             cache_turbo_valid               1s;
             cache_turbo_lock               off;
             cache_turbo_redis              127.0.0.1:{port + PORT_OFFSETS["redis_dirty_reply"]} prefix=ctdirty: timeout=250ms keepalive=4 keepalive_timeout=30s;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
+        # CT-STATS-OUTCOMES-L2 (CRA1-F4): a PURGE here DELs on the planted
+        # peer from a zoned location (an admin location has no zone, so its
+        # DEL could never move a zone counter), so test_l2_outcome_counters
+        # can fail that DEL with a classified error. auto_vary is off so the
+        # purge is the object DEL and its lock-key DEL only.
+        location /redisdirtypurge/ {{
+            cache_turbo                    main;
+            cache_turbo_key                $uri;
+            cache_turbo_valid               30s;
+            cache_turbo_lock               off;
+            cache_turbo_auto_vary          off;
+            cache_turbo_purge              on;
+            cache_turbo_redis              127.0.0.1:{port + PORT_OFFSETS["redis_purge_reply"]} prefix=ctdirtypurge: timeout=250ms keepalive=4 keepalive_timeout=30s connect_backoff=0;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
+        # CT-STATS-OUTCOMES-L2 (CR4-F1): auto-Vary with a 1s marker
+        # revalidation on the same planted peer as /redisdirty/, with
+        # connect_backoff=0 so a failed marker GET is a lookup error and
+        # never a backoff skip. Drives the planted-peer Vary marker legs of
+        # test_l2_outcome_counters.
+        location /avdirty/ {{
+            cache_turbo                    main;
+            cache_turbo_key                $request_uri;
+            cache_turbo_valid               30s;
+            cache_turbo_lock               off;
+            cache_turbo_auto_vary          on;
+            cache_turbo_vary_marker_revalidate 1;
+            cache_turbo_redis              127.0.0.1:{port + PORT_OFFSETS["redis_dirty_reply"]} prefix=ctavdirty: timeout=250ms keepalive=4 keepalive_timeout=30s connect_backoff=0;
+            add_header                     X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
+        # CT-STATS-OUTCOMES-L2 (fx-7): a planted peer with a 5s timeout, so
+        # test_l2_outcome_counters can hold one request's GET (or the cold
+        # winner's NX lock SET) open while a second request fills L1, then
+        # release it as a failure. Its own port (redis_held_reply), never the
+        # /redisdirty/ one: Redis keepalive pools are keyed by peer address.
+        # /l2hold/ is the object GET, /avhold/ the Vary marker GET, /coldhold/
+        # a lock-ON cold-wait re-poll. auto_vary is off on the object-only two
+        # (on by default, it adds a marker GET).
+        location /l2hold/ {{
+            cache_turbo                    main;
+            cache_turbo_key                $uri;
+            cache_turbo_valid               30s;
+            cache_turbo_auto_vary          off;
+            cache_turbo_lock               off;
+            cache_turbo_redis              127.0.0.1:{port + PORT_OFFSETS["redis_held_reply"]} prefix=ctl2hold: timeout=5s keepalive=4 keepalive_timeout=30s connect_backoff=0;
+            add_header                     X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+        location /avhold/ {{
+            cache_turbo                    main;
+            cache_turbo_key                $request_uri;
+            cache_turbo_valid               30s;
+            cache_turbo_lock               off;
+            cache_turbo_auto_vary          on;
+            cache_turbo_redis              127.0.0.1:{port + PORT_OFFSETS["redis_held_reply"]} prefix=ctavhold: timeout=5s keepalive=4 keepalive_timeout=30s connect_backoff=0;
+            add_header                     X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+        location /coldhold/ {{
+            cache_turbo                    main;
+            cache_turbo_key                $uri;
+            cache_turbo_valid               30s;
+            cache_turbo_auto_vary          off;
+            cache_turbo_lock_timeout        5s;
+            cache_turbo_redis              127.0.0.1:{port + PORT_OFFSETS["redis_held_reply"]} prefix=ctcoldhold: timeout=5s keepalive=4 keepalive_timeout=30s connect_backoff=0;
+            add_header                     X-CT-Status $cache_turbo_status always;
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
 
@@ -1570,6 +1679,20 @@ def _conf_01(dsn_loc, fault_loc, mc_loc, origin_port, port, redis_loc, root, sk_
             cache_turbo          main;
             cache_turbo_key      $uri;
             cache_turbo_valid    30s;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+
+        # CT-STATS-REFRESH-SH-IT: store_head ON plus a negative-cache rule for
+        # 503, so a cold HEAD fill whose origin answers 5xx STORES the error
+        # (store_if refuses a 5xx only over an existing entry; a cold key has
+        # none). Drives the stored-5xx leg of test_stats_refresh_store_head.
+        # No trailing slash on proxy_pass, same anti-collapse reason as /sh/.
+        location /shfail/ {{
+            cache_turbo            main;
+            cache_turbo_key        $uri;
+            cache_turbo_valid      30s;
+            cache_turbo_valid      503 1m;
+            cache_turbo_store_head on;
             proxy_pass http://127.0.0.1:{origin_port};
         }}
 
@@ -4738,6 +4861,36 @@ def nginx_config(root: pathlib.Path, port: int, module: pathlib.Path | None,
             cache_turbo_redis 127.0.0.1:{redis_port} db=1;
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
+
+        # CT-STATS-OUTCOMES-L2 (CR5-F2): the peer is the loopback-range
+        # broadcast address 127.255.255.255, so every connect() fails
+        # synchronously (ENETUNREACH at once, never EINPROGRESS)
+        # and the GET cannot launch. connect_backoff=0 keeps it a launch
+        # failure, never a backoff skip. auto-Vary is off there so only the
+        # object GET can fail to launch; /avlaunchfail/ turns it on so a
+        # cold varied miss fails to launch both its marker GET and its
+        # object GET in one request. Same cache_turbo_lock off reasoning as
+        # /l2backoff/.
+        location /l2launchfail/ {{
+            cache_turbo       main;
+            cache_turbo_key   $uri;
+            cache_turbo_valid 30s;
+            cache_turbo_lock  off;
+            cache_turbo_auto_vary off;
+            cache_turbo_redis 127.255.255.255:{port + PORT_OFFSETS["l2_launch_fail_peer"]} prefix=ctlf: timeout=250ms connect_backoff=0;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
+        location /avlaunchfail/ {{
+            cache_turbo                    main;
+            cache_turbo_key                $request_uri;
+            cache_turbo_valid               30s;
+            cache_turbo_lock               off;
+            cache_turbo_auto_vary          on;
+            cache_turbo_redis              127.255.255.255:{port + PORT_OFFSETS["l2_launch_fail_peer"]} prefix=ctavlf: timeout=250ms connect_backoff=0;
+            add_header                     X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
 """
     if redis_tls_port is not None:
         dsn_loc += f"""
@@ -4940,6 +5093,19 @@ def nginx_config(root: pathlib.Path, port: int, module: pathlib.Path | None,
             cache_turbo_valid      1s;
             cache_turbo_lock       off;
             cache_turbo_memcached  127.0.0.1:{port + PORT_OFFSETS["redis_dead"]} prefix=mcbo: timeout=250ms connect_backoff=5000ms;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
+        # CT-STATS-OUTCOMES-L2 (CR5-F2), memcached side of /l2launchfail/:
+        # the same broadcast-address peer, so the connect() of
+        # the GET fails synchronously and the op never launches.
+        location /mclaunchfail/ {{
+            cache_turbo            main;
+            cache_turbo_key        $uri;
+            cache_turbo_valid      30s;
+            cache_turbo_lock       off;
+            cache_turbo_auto_vary  off;
+            cache_turbo_memcached  127.255.255.255:{port + PORT_OFFSETS["l2_launch_fail_peer"]} prefix=mclf: timeout=250ms connect_backoff=0;
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
 

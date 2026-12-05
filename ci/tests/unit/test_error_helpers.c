@@ -148,6 +148,8 @@ reset_observations(void)
     ngx_test_mc_clear_calls = 0;
     ngx_test_mc_done_calls = 0;
     ngx_test_mc_done_op = NULL;
+    ngx_test_l2_store_failed_calls = 0;
+    ngx_test_l2_store_failed_reason = 0;
     ngx_test_del_event_result = NGX_OK;
     ngx_test_add_event_calls = 0;
     ngx_test_add_event_result = NGX_OK;
@@ -168,6 +170,13 @@ reset_observations(void)
     ngx_test_op_create_fails = 0;
     ngx_test_launch_calls = 0;
     ngx_test_launch_result = NGX_OK;
+    ngx_test_launch_reason = 0;
+    ngx_test_encode_fails = 0;
+    ngx_test_mc_op_create_fails = 0;
+    ngx_test_temp_buf_fails = 0;
+    ngx_test_mc_connect_result = NGX_OK;
+    ngx_test_mc_connect_reason = 0;
+    ngx_test_mc_connect_calls = 0;
     ngx_test_destroy_pool_calls = 0;
     ngx_test_last_destroyed_pool = NULL;
     ngx_test_phase_calls = 0;
@@ -416,6 +425,7 @@ test_memcached_drain_ownership(void)
 
     init_mc_get(&op, &clcf, &ctx, &request);
     op.request = NULL;
+    op.is_store = 1;                        /* STORED acks a SET only */
     connection.data = &op;
     connection.recv = scripted_recv;
     reset_observations();
@@ -2545,6 +2555,7 @@ test_l2_backend_memcached(void)
     static const u_char unknown_line[] = "!bad\r\n";
     static const u_char stored_x[] = "STOREDX\r\n";
     static const u_char deleted[] = "DELETED\r\n";
+    static const u_char not_found[] = "NOT_FOUND\r\n";
     ngx_http_cache_turbo_loc_conf_t clcf;
     ngx_http_cache_turbo_ctx_t      ctx;
     ngx_http_cache_turbo_mc_op_t    op;
@@ -2611,6 +2622,7 @@ test_l2_backend_memcached(void)
 
     /* other: CLIENT_ERROR to a SET is a framed error reply. */
     MC_CASE_BEGIN(0);
+    op.is_store = 1;
     test_recv_data = client_error;
     test_recv_len = sizeof(client_error) - 1;
     test_recv_result = (ssize_t) test_recv_len;
@@ -2621,12 +2633,56 @@ test_l2_backend_memcached(void)
 
     /* other: a framed failure status is an error reply, as on a GET. */
     MC_CASE_BEGIN(0);
+    op.is_store = 1;
     test_recv_data = not_stored;
     test_recv_len = sizeof(not_stored) - 1;
     test_recv_result = (ssize_t) test_recv_len;
     ngx_http_cache_turbo_mc_read_drain(&read);
     check_mc_slots(&sl, L2_OTHER, "memcached NOT_STORED on SET -> other");
     CHECK(op.clean == 0, "memcached NOT_STORED must stay unpooled");
+
+    /* other: NOT_FOUND answers a DELETE only; to a SET it is an error line. */
+    MC_CASE_BEGIN(0);
+    op.is_store = 1;
+    test_recv_data = not_found;
+    test_recv_len = sizeof(not_found) - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_http_cache_turbo_mc_read_drain(&read);
+    check_mc_slots(&sl, L2_OTHER, "memcached NOT_FOUND on SET -> other");
+    CHECK(op.clean == 0 && ngx_test_mc_done_calls == 1,
+          "memcached NOT_FOUND on SET must end once, unpooled");
+
+    MC_CASE_BEGIN(0);
+    op.is_store = 0;
+    test_recv_data = not_found;
+    test_recv_len = sizeof(not_found) - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_http_cache_turbo_mc_read_drain(&read);
+    check_mc_slots(&sl, L2_NONE, "memcached NOT_FOUND on DELETE counts nothing");
+    CHECK(op.clean == 1 && ngx_test_mc_done_calls == 1,
+          "memcached NOT_FOUND on DELETE must stay poolable");
+
+    /* other: an exact ack word that answers the other op is a complete
+     * status line, never an ack: DELETED to a SET, STORED to a DELETE. */
+    MC_CASE_BEGIN(0);
+    op.is_store = 1;
+    test_recv_data = deleted;
+    test_recv_len = sizeof(deleted) - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_http_cache_turbo_mc_read_drain(&read);
+    check_mc_slots(&sl, L2_OTHER, "memcached DELETED on SET -> other");
+    CHECK(op.clean == 0 && ngx_test_mc_done_calls == 1,
+          "memcached DELETED on SET must end once, unpooled");
+
+    MC_CASE_BEGIN(0);
+    op.is_store = 0;
+    test_recv_data = stored;
+    test_recv_len = sizeof(stored) - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_http_cache_turbo_mc_read_drain(&read);
+    check_mc_slots(&sl, L2_OTHER, "memcached STORED on DELETE -> other");
+    CHECK(op.clean == 0 && ngx_test_mc_done_calls == 1,
+          "memcached STORED on DELETE must end once, unpooled");
 
     /* protocol: an unknown CRLF line is not a reply the driver knows, the
      * same rule as a GET. */
@@ -2668,24 +2724,26 @@ test_l2_backend_memcached(void)
     check_mc_slots(&sl, L2_CONNECT,
                    "memcached peer close before any byte -> connect");
 
-    /* a good ack counts nothing anywhere. */
+    /* a good ack for its own op counts nothing anywhere. */
     MC_CASE_BEGIN(0);
+    op.is_store = 1;
     test_recv_data = stored;
     test_recv_len = sizeof(stored) - 1;
     test_recv_result = (ssize_t) test_recv_len;
     ngx_http_cache_turbo_mc_read_drain(&read);
-    check_mc_slots(&sl, L2_NONE, "memcached STORED must count nothing");
+    check_mc_slots(&sl, L2_NONE, "memcached STORED on SET must count nothing");
     CHECK(op.clean == 1 && ngx_test_mc_done_calls == 1,
-          "memcached STORED must stay poolable");
+          "memcached STORED on SET must stay poolable");
 
     MC_CASE_BEGIN(0);
+    op.is_store = 0;
     test_recv_data = deleted;
     test_recv_len = sizeof(deleted) - 1;
     test_recv_result = (ssize_t) test_recv_len;
     ngx_http_cache_turbo_mc_read_drain(&read);
-    check_mc_slots(&sl, L2_NONE, "memcached DELETED must count nothing");
+    check_mc_slots(&sl, L2_NONE, "memcached DELETED on DELETE must count nothing");
     CHECK(op.clean == 1 && ngx_test_mc_done_calls == 1,
-          "memcached DELETED must stay poolable");
+          "memcached DELETED on DELETE must stay poolable");
 
     /* a successful GET completion counts nothing. */
     MC_CASE_BEGIN(1);
@@ -2735,6 +2793,40 @@ test_l2_backend_memcached(void)
     check_mc_slots(&sl, L2_NONE, "memcached op without a vhost slot counts nothing");
     CHECK(ngx_test_mc_done_calls == 1 && op.accounted == 1,
           "memcached op without a slot must still end once and latch");
+    /* CT-STATS-OUTCOMES-L2: a failed SET reaches the zone helper exactly once
+     * with the op's reason, even when l2_account runs twice. */
+    MC_CASE_BEGIN(0);
+    op.is_store = 1;
+    op.unconnected = 0;
+    ngx_http_cache_turbo_l2_reason(&op, NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT);
+    ngx_http_cache_turbo_mc_l2_account(&op);
+    ngx_http_cache_turbo_mc_l2_account(&op);
+    CHECK(ngx_test_l2_store_failed_calls == 1
+              && ngx_test_l2_store_failed_reason
+                 == NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT,
+          "memcached SET failure must reach the zone once with the op reason");
+    ngx_http_cache_turbo_mc_op_done(&op);
+    CHECK(ngx_test_l2_store_failed_calls == 1,
+          "memcached SET failure then op_done must still count once");
+
+    /* a non-store (DEL / tag / GET) failure never reaches the zone. */
+    MC_CASE_BEGIN(0);
+    op.unconnected = 0;
+    ngx_http_cache_turbo_l2_reason(&op, NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+    ngx_http_cache_turbo_mc_l2_account(&op);
+    CHECK(ngx_test_l2_store_failed_calls == 0,
+          "memcached non-store failure must not reach the zone");
+
+    /* a backoff-skipped SET reaches the zone once, tagged BACKOFF. */
+    MC_CASE_BEGIN(0);
+    op.is_store = 1;
+    ngx_http_cache_turbo_l2_reason(&op, NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF);
+    ngx_http_cache_turbo_mc_l2_account(&op);
+    ngx_http_cache_turbo_mc_l2_account(&op);
+    CHECK(ngx_test_l2_store_failed_calls == 1
+              && ngx_test_l2_store_failed_reason
+                 == NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF,
+          "memcached backoff SET must reach the zone once with reason BACKOFF");
 #undef MC_CASE_BEGIN
     reset_observations();
 }
@@ -2939,6 +3031,40 @@ test_l2_backend_redis(void)
     check_redis_slots(&sl, L2_NONE, "Redis op without a vhost slot counts nothing");
     CHECK(ngx_test_redis_done_calls == 1 && op.accounted == 1,
           "Redis op without a slot must still end once and latch");
+    /* CT-STATS-OUTCOMES-L2: a failed SET reaches the zone helper exactly once
+     * with the op's reason, even when l2_account runs twice. */
+    REDIS_CASE_BEGIN(0);
+    op.is_store = 1;
+    op.unconnected = 0;
+    ngx_http_cache_turbo_l2_reason(&op, NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT);
+    ngx_http_cache_turbo_redis_l2_account(&op);
+    ngx_http_cache_turbo_redis_l2_account(&op);
+    CHECK(ngx_test_l2_store_failed_calls == 1
+              && ngx_test_l2_store_failed_reason
+                 == NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT,
+          "Redis SET failure must reach the zone once with the op reason");
+    ngx_http_cache_turbo_redis_op_done(&op);
+    CHECK(ngx_test_l2_store_failed_calls == 1,
+          "Redis SET failure then op_done must still count once");
+
+    /* a non-store (DEL / tag / GET) failure never reaches the zone. */
+    REDIS_CASE_BEGIN(0);
+    op.unconnected = 0;
+    ngx_http_cache_turbo_l2_reason(&op, NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+    ngx_http_cache_turbo_redis_l2_account(&op);
+    CHECK(ngx_test_l2_store_failed_calls == 0,
+          "Redis non-store failure must not reach the zone");
+
+    /* a backoff-skipped SET reaches the zone once, tagged BACKOFF. */
+    REDIS_CASE_BEGIN(0);
+    op.is_store = 1;
+    ngx_http_cache_turbo_l2_reason(&op, NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF);
+    ngx_http_cache_turbo_redis_l2_account(&op);
+    ngx_http_cache_turbo_redis_l2_account(&op);
+    CHECK(ngx_test_l2_store_failed_calls == 1
+              && ngx_test_l2_store_failed_reason
+                 == NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF,
+          "Redis backoff SET must reach the zone once with reason BACKOFF");
 #undef REDIS_CASE_BEGIN
     reset_observations();
 }
@@ -3188,6 +3314,156 @@ test_redis_detached_walk_counts_nothing(void)
 }
 
 
+/* CT-STATS-OUTCOMES-L2 (PA8-F1): which ctx bit each exit of the REAL GET
+ * launchers sets. The access phase counts l2_launch_failed in zone
+ * l2_lookup_errors and l2_backoff_skipped in l2_backoff_skips, so a due GET
+ * that could not be launched for a local allocation failure must set
+ * l2_launch_failed, exactly like a synchronous connect error, and a driver
+ * that is not enabled must set neither (no lookup was due). */
+enum {
+    GL_NOT_ENABLED = 0,
+    GL_OP_CREATE,
+    GL_BUFFERS,
+    GL_ENCODE,
+    GL_ATTACH,
+    GL_LAUNCH_BACKOFF,
+    GL_LAUNCH_OTHER,
+    GL_LAUNCHED,
+    GL_LEGS
+};
+
+static const char *const  test_get_launch_leg_names[GL_LEGS] = {
+    "not enabled", "op create", "reply/key buffers",
+    "command encode/buffer", "request cleanup attach", "launch backoff",
+    "launch other failure", "launched"
+};
+
+static void
+test_get_launch_arm(unsigned leg, ngx_http_cache_turbo_loc_conf_t *clcf,
+    int memcached)
+{
+    clcf->redis_enable = leg != GL_NOT_ENABLED;
+
+    switch (leg) {
+    case GL_OP_CREATE:
+        if (memcached) {
+            ngx_test_mc_op_create_fails = 1;
+        } else {
+            ngx_test_op_create_fails = 1;
+        }
+        break;
+    case GL_BUFFERS:
+        ngx_test_pnalloc_fails = 1;
+        break;
+    case GL_ENCODE:
+        if (memcached) {
+            ngx_test_temp_buf_fails = 1;
+        } else {
+            ngx_test_encode_fails = 1;
+        }
+        break;
+    case GL_ATTACH:
+        ngx_test_cleanup_add_fails = 1;
+        break;
+    case GL_LAUNCH_BACKOFF:
+    case GL_LAUNCH_OTHER:
+        if (memcached) {
+            ngx_test_mc_connect_result = NGX_DECLINED;
+            ngx_test_mc_connect_reason = leg == GL_LAUNCH_BACKOFF
+                ? NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF
+                : NGX_HTTP_CACHE_TURBO_L2_REASON_CONNECT;
+        } else {
+            ngx_test_launch_result = NGX_DECLINED;
+            ngx_test_launch_reason = leg == GL_LAUNCH_BACKOFF
+                ? NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF
+                : NGX_HTTP_CACHE_TURBO_L2_REASON_CONNECT;
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static void
+test_l2_get_launch_outcomes(void)
+{
+    int                               memcached, before;
+    unsigned                          leg;
+    ngx_int_t                         rc;
+    ngx_uint_t                        launches;
+    ngx_http_cache_turbo_loc_conf_t   clcf;
+    ngx_http_cache_turbo_ctx_t        ctx;
+    ngx_http_request_t                request;
+    ngx_connection_t                  connection;
+    ngx_pool_t                        pool;
+    ngx_event_t                       read, write;
+    char                              where[160];
+
+    for (memcached = 0; memcached < 2; memcached++) {
+        for (leg = 0; leg < GL_LEGS; leg++) {
+            init_request(&request, &connection, &pool, &read, &write);
+            memset(&clcf, 0, sizeof(clcf));
+            memset(&ctx, 0, sizeof(ctx));
+            ngx_str_set(&clcf.redis_prefix, "ct:");
+            clcf.max_size = 64;
+            reset_observations();
+            test_get_launch_arm(leg, &clcf, memcached);
+            before = failures;
+
+            rc = memcached
+                ? ngx_http_cache_turbo_memcached_get(&request, &clcf, &ctx)
+                : ngx_http_cache_turbo_redis_get(&request, &clcf, &ctx);
+            launches = memcached ? ngx_test_mc_connect_calls
+                                 : ngx_test_launch_calls;
+
+            (void) snprintf(where, sizeof(where), "%s GET launcher, %s",
+                            memcached ? "memcached" : "Redis",
+                            test_get_launch_leg_names[leg]);
+
+            if (leg == GL_LAUNCHED) {
+                CHECK(rc == NGX_AGAIN && launches == 1,
+                      "a launched GET must park the request with NGX_AGAIN");
+                CHECK(request.count == 2
+                          && request.write_event_handler
+                             == ngx_http_cache_turbo_parked_handler,
+                      "a launched GET must hold a reference and park");
+            } else {
+                CHECK(rc == NGX_DECLINED,
+                      "every GET that is not launched must decline");
+                CHECK(request.count == 1
+                          && request.write_event_handler == NULL,
+                      "a declined GET must not park the request");
+                CHECK(launches == (ngx_uint_t) (leg >= GL_LAUNCH_BACKOFF),
+                      "only a launch-stage decline may reach the launch");
+            }
+
+            if (leg == GL_NOT_ENABLED || leg == GL_LAUNCHED) {
+                CHECK(ctx.l2_launch_failed == 0
+                          && ctx.l2_backoff_skipped == 0,
+                      "a GET that was launched, or not due because its "
+                      "driver is not enabled, must set neither "
+                      "l2_launch_failed nor l2_backoff_skipped");
+            } else if (leg == GL_LAUNCH_BACKOFF) {
+                CHECK(ctx.l2_backoff_skipped == 1
+                          && ctx.l2_launch_failed == 0,
+                      "a backoff-skipped GET must set l2_backoff_skipped "
+                      "only");
+            } else {
+                CHECK(ctx.l2_launch_failed == 1
+                          && ctx.l2_backoff_skipped == 0,
+                      "a due GET that could not be launched must set "
+                      "l2_launch_failed only");
+            }
+
+            if (failures != before) {
+                (void) fprintf(stderr, "  at: %s\n", where);
+            }
+        }
+    }
+    reset_observations();
+}
+
+
 int
 main(void)
 {
@@ -3214,6 +3490,7 @@ main(void)
     test_redis_sscan_error_reason();
     test_l2_backend_redis();
     test_redis_detached_walk_counts_nothing();
+    test_l2_get_launch_outcomes();
 
     (void) fprintf(stderr, "terminal error compositions: %d failures\n",
                    failures);
