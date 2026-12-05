@@ -4030,8 +4030,8 @@ def _avdirty_marker_legs(ng: Nginx, pconn: http.client.HTTPConnection,
     lang = {"Accept-Language": "en"}
     warm = f"/avdirty/warm-{stamp}?v=al"
     before = _l2_outcomes(ng)
-    filled = time.monotonic()
     s, _, h = _fetch_keepalive(pconn, warm, lang)
+    filled = time.monotonic()
     assert s == 200 and h.get("x-ct-status") != "HIT", \
         f"cold varied fill: {s} {h}"
     settle(before, (0, 0, 0), "cold varied fill, healthy planted peer")
