@@ -419,6 +419,12 @@ that at a bounded rate, and says when it came back. Records go to the cycle
 error log (`error_log`), never to a request log, so no client, request line,
 `Host` header or upstream address can be appended to them.
 
+Reachability logging requires a registered vhost identity. A zone with
+`vhosts=0` emits no reachability records, even with logging enabled. If a
+registry cannot fit an identity, that identity also emits no records. Check
+the exported `vhost_registry_drops` counter and the zone's configured
+vhost capacity before interpreting a quiet log as evidence of health.
+
 Directive: `cache_turbo_backend_log_interval off|TIME` in `http`, `server` or
 `location` (default `60s`, accepted `1s`..`1h`, `0s` and anything above `1h`
 are rejected, `off` writes no records). The value in force for the request's

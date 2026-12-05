@@ -53,6 +53,32 @@ def test_fixture_uses_eight_system_pages(monkeypatch, tmp_path, page_size, zone_
     assert f"cache_turbo_zone name=tiny {zone_size};" in server.config.read_text()
 
 
+@pytest.mark.parametrize(("label", "backend"), [("redisv", "redis"), ("mcv", "memcached")])
+def test_healthy_probe_does_not_store(monkeypatch, tmp_path, label, backend):
+    server = object.__new__(fixture.OutageServer)
+    server.port, server.origin_port, server.dead_origin = 12001, 12002, 12003
+    server.redis_port, server.memcached_port = 12004, 12005
+    server.root, server.config = tmp_path, tmp_path / "nginx.conf"
+    server.args = SimpleNamespace(module=None)
+    server.configure()
+    events = []
+    server.failures = lambda _label, _backend: 0
+    daemon = SimpleNamespace(up=lambda: events.append("up"), down=lambda: events.append("down"))
+    monkeypatch.setattr(fixture, "expect", lambda _server, host, path: events.append((host, path)))
+    monkeypatch.setattr(fixture, "outage_cycle", lambda *_args: events.append("outage"))
+    fixture.scenario_l2(server, daemon, label, backend)
+    assert events == ["up", (label, f"/healthy/{backend}"), "down", "outage"]
+
+    config = server.config.read_text().split(f"server_name {label}.test;", 1)[1]
+    locations = config.split("server {", 1)[0].split("location /")[1:]
+    probe, = (location for location in locations if location.startswith("healthy/"))
+    regular, = (location for location in locations if location.startswith("x/"))
+    assert f"cache_turbo_{backend} " in probe
+    assert "cache_turbo_no_store 1;" in probe
+    assert f"cache_turbo_{backend} " in regular
+    assert "cache_turbo_no_store" not in regular
+
+
 @pytest.mark.parametrize(("page_size", "registered", "drops", "failure"), [
     (4096, 6, 2, None),
     (4096, 8, 0, "tiny-zone-default-registry-saturated"),

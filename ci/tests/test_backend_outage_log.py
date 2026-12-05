@@ -72,13 +72,17 @@ class OutageServer(Server):
                     f'cache_turbo_vhost "{identity or label}"; '
                     f"cache_turbo {zone}; {setting} {locations} }} ")
 
+        def l2_locations(backend):
+            return (location("x", o, backend)
+                    + location("healthy", o, f"{backend} cache_turbo_no_store 1;"))
+
         servers = (
             f"server {{ listen 127.0.0.1:{self.port}; server_name adm.test; "
             'cache_turbo_vhost "adm"; cache_turbo main; '
             "location = /stats { cache_turbo off; cache_turbo_admin main; } "
             "location = /tiny-stats { cache_turbo off; cache_turbo_admin tiny; } } "
-            + vhost("redisv", location("x", o, redis))
-            + vhost("mcv", location("x", o, mc))
+            + vhost("redisv", l2_locations(redis))
+            + vhost("mcv", l2_locations(mc))
             # The origin breaker would answer 503 without contacting the dead
             # origin after five failures; the outage must keep seeing transport
             # failures, so it is off for this vhost.
@@ -351,8 +355,9 @@ def scenario_l2(server, daemon, label, backend):
         expect(server, label, f"/x/{backend}-ok-{index}")
 
     daemon.up()
-    # Positive control: a healthy backend counts and records nothing.
-    expect(server, label, f"/x/{backend}-healthy")
+    # Probe the healthy backend without starting an asynchronous SET that
+    # could fail when the daemon stops after the HTTP response.
+    expect(server, label, f"/healthy/{backend}")
     require(server.failures(label, backend) == 0, f"{backend}-healthy-no-failures")
     daemon.down()
     return outage_cycle(server, label, backend, miss, recover_get, daemon.up)
