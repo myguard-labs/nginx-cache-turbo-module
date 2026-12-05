@@ -115,6 +115,7 @@ ci/tests/unit/test_vary_gen.c	none	ut vary_gen -
 ci/tests/unit/test_vary_encoding_collapse.c	none	ut vary_encoding_collapse -
 ci/tests/unit/test_vary_marker_fastpath.c	none	ut vary_marker_fastpath -
 ci/tools/ci_impact.py|ci/tools/ci-gate-verdict.py|ci/tests/test_ci_gate_verdict.py|.github/workflows/ci.yml|.github/workflows/static.yml|.github/workflows/build-test.yml|.github/workflows/ci-deep.yml|ci/fuzz/targets.sh|ci/fuzz/targets.tsv	none	python3 ci/tests/test_ci_gate_verdict.py
+ci/tools/ci_impact.py|.github/workflows/ci.yml|ci/tools/codeql-lifetime-gate.py|ci/tests/test_codeql_lifetime_gate.py	none	python3 ci/tests/test_codeql_lifetime_gate.py
 ci/tests/test_fault_gate.py|ci/tools/fault_only_tests.py|ci/tools/lint-fault-gate.py|ci/tools/precommit-tests.sh	none	python3 ci/tests/test_fault_gate.py
 ci/tools/precommit-tests.sh|ci/tools/precommit-test-map.tsv|ci/tools/lint-precommit-map.py|ci/tests/test_precommit_tests.py|ci/tools/run_named.py	none	python3 ci/tests/test_precommit_tests.py
 ci/tools/run_named.py|ci/tests/test_run_named_timings.py	none	python3 ci/tests/test_run_named_timings.py
