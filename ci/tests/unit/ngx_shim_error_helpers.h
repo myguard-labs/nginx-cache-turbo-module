@@ -89,6 +89,9 @@ struct ngx_http_request_s {
     ngx_pool_t          *pool;
     ngx_http_request_t  *main;
     unsigned             count:16;
+    /* CT-STATS-OUTCOMES-L2: a parked GET installs the parked handler here;
+     * the get-launcher tests assert it only on the launched path. */
+    void               (*write_event_handler)(ngx_http_request_t *r);
 };
 
 typedef struct {
@@ -172,6 +175,8 @@ typedef struct {
     ngx_uint_t  redis_enable;
     ngx_str_t   redis_prefix;
     ngx_msec_t  redis_timeout;
+    /* CT-STATS-OUTCOMES-L2: redis_get sizes its reply ceiling from it. */
+    size_t      max_size;
 } ngx_http_cache_turbo_loc_conf_t;
 
 /* CT-STATS-OUTCOMES-L2: the extracted l2_account bodies hand a failed
@@ -204,6 +209,13 @@ typedef struct {
     size_t      l2_blob_len;
     ngx_int_t   lock_result;
     ngx_uint_t  lock_done;
+    /* CT-STATS-OUTCOMES-L2: the GET launchers bind the op to this digest and
+     * report a launch that did not happen through the two bits below. Both
+     * bits are EXERCISED: the launcher tests assert each decline sets exactly
+     * the one the access phase must count. */
+    u_char      key_hash[32];
+    unsigned    l2_backoff_skipped:1;
+    unsigned    l2_launch_failed:1;
 } ngx_http_cache_turbo_ctx_t;
 
 typedef struct {
@@ -226,6 +238,13 @@ typedef struct {
     /* GET-WRONG-KEY: the digest get_finish binds the value to. EXERCISED --
      * the envelope tests set it and assert the strip outcome. */
     u_char                            key_hash[32];
+    /* CT-STATS-OUTCOMES-L2: what the extracted memcached_get fills in before
+     * its connect; present so it compiles against the mock op unchanged. */
+    ngx_pool_t                       *pool;
+    u_char                           *rbuf;
+    size_t                            rcap;
+    ngx_str_t                         key;
+    ngx_pool_cleanup_t               *req_cln;
 } ngx_http_cache_turbo_mc_op_t;
 
 typedef struct ngx_http_cache_turbo_redis_walk_s {
@@ -611,7 +630,10 @@ static size_t  ngx_test_pnalloc_used;
 static void *
 ngx_pnalloc(ngx_pool_t *pool, size_t size)
 {
-    static u_char storage[16 * 1024];
+    /* 32 KiB: memcached_get takes a 16 KiB reply buffer AND its key buffer
+     * from one call, so a 16 KiB arena would fail its key allocation by size
+     * (CT-STATS-OUTCOMES-L2). */
+    static u_char storage[32 * 1024];
 
     (void) pool;
 
@@ -722,6 +744,10 @@ ngx_http_cache_turbo_redis_scan_cmd(ngx_pool_t *pool,
  * failure-path assertion needs to steer. */
 static ngx_uint_t  ngx_test_launch_calls;
 static ngx_int_t   ngx_test_launch_result;
+/* CT-STATS-OUTCOMES-L2: the reason a failed launch tags the op with (the
+ * real launch tags BACKOFF for the armed window, CONNECT/OTHER otherwise);
+ * 0 leaves op->reason alone, as every pre-existing test expects. */
+static ngx_uint_t  ngx_test_launch_reason;
 
 /* The SCAN reply reader, referenced by scan_del only as the handler it hands
  * to the launch. The launch is stubbed, so this is never called -- but taking
@@ -736,11 +762,136 @@ static ngx_int_t
 ngx_http_cache_turbo_redis_launch(ngx_http_cache_turbo_redis_op_t *op,
     ngx_http_cache_turbo_loc_conf_t *clcf, void (*read_handler)(ngx_event_t *))
 {
-    (void) op; (void) clcf; (void) read_handler;
+    (void) clcf; (void) read_handler;
 
     ngx_test_launch_calls++;
 
+    if (ngx_test_launch_result != NGX_OK && ngx_test_launch_reason != 0) {
+        op->reason = ngx_test_launch_reason & 7u;
+    }
+
     return ngx_test_launch_result;
+}
+
+/* CT-STATS-OUTCOMES-L2: the collaborators the extracted GET launchers
+ * (redis_get, memcached_get) call around the code under test, which is only
+ * which ctx bit each NGX_DECLINED sets. Every allocation and the encode have
+ * a fail switch so each decline arm is reached the way production reaches
+ * it; the readers, detach and parked handler are referenced only by address.
+ * Reset by reset_observations. */
+static int         ngx_test_encode_fails;
+static int         ngx_test_mc_op_create_fails;
+static int         ngx_test_temp_buf_fails;
+static ngx_int_t   ngx_test_mc_connect_result;
+static ngx_uint_t  ngx_test_mc_connect_reason;
+static ngx_uint_t  ngx_test_mc_connect_calls;
+
+#define ngx_cpymem(dst, src, n)  (((u_char *) memcpy(dst, src, n)) + (n))
+
+static size_t
+ngx_http_cache_turbo_redis_get_reply_max(size_t max_size)
+{
+    return max_size + 64;
+}
+
+static size_t
+ngx_http_cache_turbo_redis_key(ngx_str_t *prefix, u_char *key_hash,
+    u_char *buf)
+{
+    (void) key_hash;
+
+    memcpy(buf, prefix->data, prefix->len);
+    buf[prefix->len] = 'k';
+
+    return prefix->len + 1;
+}
+
+static ngx_buf_t *
+ngx_http_cache_turbo_redis_encode(ngx_pool_t *pool, ngx_str_t *argv,
+    ngx_uint_t argc)
+{
+    static ngx_buf_t  cmd;
+
+    (void) pool; (void) argv; (void) argc;
+
+    return ngx_test_encode_fails ? NULL : &cmd;
+}
+
+static void
+ngx_http_cache_turbo_redis_read_get(ngx_event_t *rev)
+{
+    (void) rev;
+}
+
+static void
+ngx_http_cache_turbo_parked_handler(ngx_http_request_t *r)
+{
+    (void) r;
+}
+
+static ngx_http_cache_turbo_mc_op_t  ngx_test_mc_get_op;
+
+static ngx_http_cache_turbo_mc_op_t *
+ngx_http_cache_turbo_mc_op_create(ngx_http_cache_turbo_loc_conf_t *clcf)
+{
+    static ngx_pool_t  op_pool;
+
+    if (ngx_test_mc_op_create_fails) {
+        return NULL;
+    }
+
+    memset(&ngx_test_mc_get_op, 0, sizeof(ngx_test_mc_get_op));
+    ngx_test_mc_get_op.pool = &op_pool;
+    ngx_test_mc_get_op.clcf = clcf;
+
+    return &ngx_test_mc_get_op;
+}
+
+static ngx_buf_t *
+ngx_create_temp_buf(ngx_pool_t *pool, size_t size)
+{
+    static ngx_buf_t  b;
+    static u_char     storage[256];
+
+    (void) pool;
+
+    if (ngx_test_temp_buf_fails || size > sizeof(storage)) {
+        return NULL;
+    }
+
+    b.pos = storage;
+    b.last = storage;
+
+    return &b;
+}
+
+static ngx_int_t
+ngx_http_cache_turbo_mc_connect(ngx_http_cache_turbo_mc_op_t *op,
+    ngx_addr_t *addr, void (*read_handler)(ngx_event_t *))
+{
+    (void) addr; (void) read_handler;
+
+    ngx_test_mc_connect_calls++;
+
+    if (ngx_test_mc_connect_result != NGX_OK
+        && ngx_test_mc_connect_reason != 0)
+    {
+        op->reason = ngx_test_mc_connect_reason & 7u;
+    }
+
+    return ngx_test_mc_connect_result;
+}
+
+static void
+ngx_http_cache_turbo_mc_read_get(ngx_event_t *rev)
+{
+    (void) rev;
+}
+
+static void
+ngx_http_cache_turbo_mc_get_detach(void *data)
+{
+    (void) data;
 }
 
 static void

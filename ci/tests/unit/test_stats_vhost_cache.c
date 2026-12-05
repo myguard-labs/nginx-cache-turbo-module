@@ -75,6 +75,7 @@ static ngx_http_cache_turbo_ctx_t context;
 static ngx_http_cache_turbo_zone_t zone;
 static ngx_http_cache_turbo_node_t node;
 static ngx_uint_t prologue_calls, count_miss_calls;
+static int prologue_no_ctx;
 static ngx_int_t serve_result = NGX_OK;
 static void ngx_http_cache_turbo_vhost_account_serve(ngx_http_cache_turbo_loc_conf_t *,
     ngx_int_t);
@@ -113,7 +114,9 @@ static ngx_int_t count_miss(ngx_http_cache_turbo_zone_t *z, u_char *key,
 static ngx_int_t ngx_http_cache_turbo_access_prologue(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *c, ngx_http_cache_turbo_ctx_t **x,
     ngx_http_cache_turbo_zone_t **z, uint32_t *h)
-{ (void) r; (void) c; prologue_calls++; *x = &context; *z = &zone; *h = 42;
+{ (void) r; (void) c; prologue_calls++;
+  if (prologue_no_ctx) { return NGX_ERROR; }
+  *x = &context; *z = &zone; *h = 42;
   return phase_id == -1 ? phase_rc : NGX_OK; }
 static void ngx_http_cache_turbo_head_store_warm(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *c, ngx_http_cache_turbo_ctx_t *x)
@@ -518,9 +521,63 @@ static void origin(void)
     }
 }
 
+/* CT-STATS-OUTCOMES-L2 (CR8-F1): the real handler counts a completed failed
+ * L2 GET before ANY return of the pass, the prologue's own included. The
+ * seam prologue hands back ctx/zone and then returns each verdict a resumed
+ * pass can take (a no-cache request declining once the breaker left OPEN,
+ * a key build error, a park) or proceeds to the miss tail. */
+static void l2_failed(void)
+{
+    static const ngx_int_t verdicts[] = {
+        NGX_DECLINED, NGX_ERROR, NGX_AGAIN, 504, NGX_OK
+    };
+    ngx_http_cache_turbo_vhost_binding_t binding = {0};
+    test_l1_t l1 = {count_miss};
+    ngx_http_cache_turbo_loc_conf_t conf = {0};
+    ngx_http_request_t r = {.conf = &conf};
+    int site, result;
+    conf.vhost_binding = &binding; conf.l1 = &l1;
+    for (site = 0; site < (int) (sizeof(verdicts) / sizeof(verdicts[0])); site++) {
+        for (result = 0; result < 4; result++) {
+            memset(&zone, 0, sizeof(zone)); memset(&context, 0, sizeof(context));
+            phase_id = verdicts[site] == NGX_OK ? 99 : -1; phase_rc = verdicts[site];
+            phase_result = -1;
+            context.l2_done = result != 3;
+            context.l2_result = result == 1 ? NGX_OK
+                              : result == 2 ? NGX_DECLINED : NGX_ERROR;
+            /* NGX_OK proceeds to the true-miss tail, which declines. */
+            CHECK(ngx_http_cache_turbo_access_handler(&r)
+                  == (verdicts[site] == NGX_OK ? NGX_DECLINED : verdicts[site]),
+                  "l2-failed-verdict-preserved");
+            CHECK(zone.l2_lookup_errors == (unsigned long) (result == 0)
+                  && context.l2_lookup_error_counted == (result == 0),
+                  "l2-failed-counted-before-any-return");
+            /* Later passes of the same request (resumes, re-entries) see the
+             * same failed result and must not count it again. */
+            (void) ngx_http_cache_turbo_access_handler(&r);
+            (void) ngx_http_cache_turbo_access_handler(&r);
+            CHECK(zone.l2_lookup_errors == (unsigned long) (result == 0),
+                  "l2-failed-latched-once-per-request");
+        }
+    }
+    /* A request already counted at launch (access_l2_declined) does not count
+     * its later failed GET again. */
+    memset(&zone, 0, sizeof(zone)); memset(&context, 0, sizeof(context));
+    phase_id = -1; phase_rc = NGX_DECLINED;
+    context.l2_done = 1; context.l2_result = NGX_ERROR;
+    context.l2_lookup_error_counted = 1;
+    (void) ngx_http_cache_turbo_access_handler(&r);
+    CHECK(zone.l2_lookup_errors == 0, "l2-failed-shares-launch-latch");
+    /* A prologue that returns before it has a ctx hands nothing back. */
+    memset(&zone, 0, sizeof(zone)); prologue_no_ctx = 1;
+    CHECK(ngx_http_cache_turbo_access_handler(&r) == NGX_ERROR
+          && zone.l2_lookup_errors == 0, "l2-failed-no-ctx-no-count");
+    prologue_no_ctx = 0;
+}
+
 int main(void)
 {
-    blocks(); vhost_only(); routing(); gates(); origin();
+    blocks(); vhost_only(); routing(); gates(); origin(); l2_failed();
     (void) printf("vhost cache accounting: %u checks passed; 20 sites, %d vhost-only sites, "
                   "5 complete bodies, origin classifier\n", checks,
                   (int) (sizeof(vsites) / sizeof(vsites[0])));

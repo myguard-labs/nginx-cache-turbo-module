@@ -856,8 +856,12 @@ ngx_http_cache_turbo_memcached_get(ngx_http_request_t *r,
         return NGX_DECLINED;
     }
 
+    /* CT-STATS-OUTCOMES-L2: as in redis_get, every NGX_DECLINED from here on
+     * is a due GET that could not be launched and sets l2_launch_failed (or
+     * l2_backoff_skipped); only the not-enabled decline above sets neither. */
     op = ngx_http_cache_turbo_mc_op_create(clcf);
     if (op == NULL) {
+        ctx->l2_launch_failed = 1;
         return NGX_DECLINED;
     }
     pool = op->pool;
@@ -870,6 +874,7 @@ ngx_http_cache_turbo_memcached_get(ngx_http_request_t *r,
     op->rbuf = ngx_pnalloc(pool, op->rcap);
     keybuf = ngx_pnalloc(pool, clcf->redis_prefix.len + 64);
     if (op->rbuf == NULL || keybuf == NULL) {
+        ctx->l2_launch_failed = 1;
         ngx_destroy_pool(pool);
         return NGX_DECLINED;
     }
@@ -880,6 +885,7 @@ ngx_http_cache_turbo_memcached_get(ngx_http_request_t *r,
 
     b = ngx_create_temp_buf(pool, sizeof("get ") - 1 + keylen + 2);
     if (b == NULL) {
+        ctx->l2_launch_failed = 1;
         ngx_destroy_pool(pool);
         return NGX_DECLINED;
     }
@@ -895,6 +901,7 @@ ngx_http_cache_turbo_memcached_get(ngx_http_request_t *r,
      * is the use-after-free this closes. */
     cln = ngx_pool_cleanup_add(r->pool, 0);
     if (cln == NULL) {
+        ctx->l2_launch_failed = 1;
         ngx_destroy_pool(pool);
         return NGX_DECLINED;
     }

@@ -170,6 +170,13 @@ reset_observations(void)
     ngx_test_op_create_fails = 0;
     ngx_test_launch_calls = 0;
     ngx_test_launch_result = NGX_OK;
+    ngx_test_launch_reason = 0;
+    ngx_test_encode_fails = 0;
+    ngx_test_mc_op_create_fails = 0;
+    ngx_test_temp_buf_fails = 0;
+    ngx_test_mc_connect_result = NGX_OK;
+    ngx_test_mc_connect_reason = 0;
+    ngx_test_mc_connect_calls = 0;
     ngx_test_destroy_pool_calls = 0;
     ngx_test_last_destroyed_pool = NULL;
     ngx_test_phase_calls = 0;
@@ -3305,6 +3312,156 @@ test_redis_detached_walk_counts_nothing(void)
 }
 
 
+/* CT-STATS-OUTCOMES-L2 (PA8-F1): which ctx bit each exit of the REAL GET
+ * launchers sets. The access phase counts l2_launch_failed in zone
+ * l2_lookup_errors and l2_backoff_skipped in l2_backoff_skips, so a due GET
+ * that could not be launched for a local allocation failure must set
+ * l2_launch_failed, exactly like a synchronous connect error, and a driver
+ * that is not enabled must set neither (no lookup was due). */
+enum {
+    GL_NOT_ENABLED = 0,
+    GL_OP_CREATE,
+    GL_BUFFERS,
+    GL_ENCODE,
+    GL_ATTACH,
+    GL_LAUNCH_BACKOFF,
+    GL_LAUNCH_OTHER,
+    GL_LAUNCHED,
+    GL_LEGS
+};
+
+static const char *const  test_get_launch_leg_names[GL_LEGS] = {
+    "not enabled", "op create", "reply/key buffers",
+    "command encode/buffer", "request cleanup attach", "launch backoff",
+    "launch other failure", "launched"
+};
+
+static void
+test_get_launch_arm(unsigned leg, ngx_http_cache_turbo_loc_conf_t *clcf,
+    int memcached)
+{
+    clcf->redis_enable = leg != GL_NOT_ENABLED;
+
+    switch (leg) {
+    case GL_OP_CREATE:
+        if (memcached) {
+            ngx_test_mc_op_create_fails = 1;
+        } else {
+            ngx_test_op_create_fails = 1;
+        }
+        break;
+    case GL_BUFFERS:
+        ngx_test_pnalloc_fails = 1;
+        break;
+    case GL_ENCODE:
+        if (memcached) {
+            ngx_test_temp_buf_fails = 1;
+        } else {
+            ngx_test_encode_fails = 1;
+        }
+        break;
+    case GL_ATTACH:
+        ngx_test_cleanup_add_fails = 1;
+        break;
+    case GL_LAUNCH_BACKOFF:
+    case GL_LAUNCH_OTHER:
+        if (memcached) {
+            ngx_test_mc_connect_result = NGX_DECLINED;
+            ngx_test_mc_connect_reason = leg == GL_LAUNCH_BACKOFF
+                ? NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF
+                : NGX_HTTP_CACHE_TURBO_L2_REASON_CONNECT;
+        } else {
+            ngx_test_launch_result = NGX_DECLINED;
+            ngx_test_launch_reason = leg == GL_LAUNCH_BACKOFF
+                ? NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF
+                : NGX_HTTP_CACHE_TURBO_L2_REASON_CONNECT;
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static void
+test_l2_get_launch_outcomes(void)
+{
+    int                               memcached, before;
+    unsigned                          leg;
+    ngx_int_t                         rc;
+    ngx_uint_t                        launches;
+    ngx_http_cache_turbo_loc_conf_t   clcf;
+    ngx_http_cache_turbo_ctx_t        ctx;
+    ngx_http_request_t                request;
+    ngx_connection_t                  connection;
+    ngx_pool_t                        pool;
+    ngx_event_t                       read, write;
+    char                              where[160];
+
+    for (memcached = 0; memcached < 2; memcached++) {
+        for (leg = 0; leg < GL_LEGS; leg++) {
+            init_request(&request, &connection, &pool, &read, &write);
+            memset(&clcf, 0, sizeof(clcf));
+            memset(&ctx, 0, sizeof(ctx));
+            ngx_str_set(&clcf.redis_prefix, "ct:");
+            clcf.max_size = 64;
+            reset_observations();
+            test_get_launch_arm(leg, &clcf, memcached);
+            before = failures;
+
+            rc = memcached
+                ? ngx_http_cache_turbo_memcached_get(&request, &clcf, &ctx)
+                : ngx_http_cache_turbo_redis_get(&request, &clcf, &ctx);
+            launches = memcached ? ngx_test_mc_connect_calls
+                                 : ngx_test_launch_calls;
+
+            (void) snprintf(where, sizeof(where), "%s GET launcher, %s",
+                            memcached ? "memcached" : "Redis",
+                            test_get_launch_leg_names[leg]);
+
+            if (leg == GL_LAUNCHED) {
+                CHECK(rc == NGX_AGAIN && launches == 1,
+                      "a launched GET must park the request with NGX_AGAIN");
+                CHECK(request.count == 2
+                          && request.write_event_handler
+                             == ngx_http_cache_turbo_parked_handler,
+                      "a launched GET must hold a reference and park");
+            } else {
+                CHECK(rc == NGX_DECLINED,
+                      "every GET that is not launched must decline");
+                CHECK(request.count == 1
+                          && request.write_event_handler == NULL,
+                      "a declined GET must not park the request");
+                CHECK(launches == (ngx_uint_t) (leg >= GL_LAUNCH_BACKOFF),
+                      "only a launch-stage decline may reach the launch");
+            }
+
+            if (leg == GL_NOT_ENABLED || leg == GL_LAUNCHED) {
+                CHECK(ctx.l2_launch_failed == 0
+                          && ctx.l2_backoff_skipped == 0,
+                      "a GET that was launched, or not due because its "
+                      "driver is not enabled, must set neither "
+                      "l2_launch_failed nor l2_backoff_skipped");
+            } else if (leg == GL_LAUNCH_BACKOFF) {
+                CHECK(ctx.l2_backoff_skipped == 1
+                          && ctx.l2_launch_failed == 0,
+                      "a backoff-skipped GET must set l2_backoff_skipped "
+                      "only");
+            } else {
+                CHECK(ctx.l2_launch_failed == 1
+                          && ctx.l2_backoff_skipped == 0,
+                      "a due GET that could not be launched must set "
+                      "l2_launch_failed only");
+            }
+
+            if (failures != before) {
+                (void) fprintf(stderr, "  at: %s\n", where);
+            }
+        }
+    }
+    reset_observations();
+}
+
+
 int
 main(void)
 {
@@ -3331,6 +3488,7 @@ main(void)
     test_redis_sscan_error_reason();
     test_l2_backend_redis();
     test_redis_detached_walk_counts_nothing();
+    test_l2_get_launch_outcomes();
 
     (void) fprintf(stderr, "terminal error compositions: %d failures\n",
                    failures);

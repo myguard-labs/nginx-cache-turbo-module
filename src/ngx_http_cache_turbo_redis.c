@@ -2231,8 +2231,14 @@ ngx_http_cache_turbo_redis_get(ngx_http_request_t *r,
         return NGX_DECLINED;
     }
 
+    /* CT-STATS-OUTCOMES-L2: from here on every NGX_DECLINED is a GET that was
+     * due and could not be launched, so each one tells the access phase how
+     * (l2_launch_failed, or l2_backoff_skipped for the backoff window). An
+     * allocation failure is a lookup error like a synchronous connect error;
+     * only the not-enabled decline above sets neither bit. */
     op = ngx_http_cache_turbo_redis_op_create(clcf);
     if (op == NULL) {
+        ctx->l2_launch_failed = 1;
         return NGX_DECLINED;
     }
     pool = op->pool;
@@ -2250,6 +2256,7 @@ ngx_http_cache_turbo_redis_get(ngx_http_request_t *r,
     op->rbuf = ngx_pnalloc(pool, op->rcap);
     keybuf = ngx_pnalloc(pool, clcf->redis_prefix.len + 64);
     if (op->rbuf == NULL || keybuf == NULL) {
+        ctx->l2_launch_failed = 1;
         ngx_destroy_pool(pool);
         return NGX_DECLINED;
     }
@@ -2262,12 +2269,14 @@ ngx_http_cache_turbo_redis_get(ngx_http_request_t *r,
 
     op->send = ngx_http_cache_turbo_redis_encode(pool, argv, 2);
     if (op->send == NULL) {
+        ctx->l2_launch_failed = 1;
         ngx_destroy_pool(pool);
         return NGX_DECLINED;
     }
 
     /* CT-PARKED-SHUTDOWN: before the launch, for the reason redis_sscan gives. */
     if (ngx_http_cache_turbo_redis_req_attach(r, op) != NGX_OK) {
+        ctx->l2_launch_failed = 1;
         ngx_destroy_pool(pool);
         return NGX_DECLINED;
     }
@@ -2277,9 +2286,10 @@ ngx_http_cache_turbo_redis_get(ngx_http_request_t *r,
     {
         /* CT-STATS-OUTCOMES-L2: the access phase counts a backoff-skipped
          * GET in zone l2_backoff_skips and any other launch failure (a
-         * synchronous connect error, preamble failure) in l2_lookup_errors,
-         * once per request, from these ctx bits; launch() already counted
-         * the op's vhost reason. */
+         * synchronous connect error, preamble failure, or one of the
+         * allocation failures above) in l2_lookup_errors, once per request,
+         * from these ctx bits; launch() already counted the op's vhost
+         * reason. */
         if (op->reason == NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF) {
             ctx->l2_backoff_skipped = 1;
         } else {

@@ -1000,11 +1000,12 @@ typedef struct ngx_http_cache_turbo_shctx_s {
      * it attempted (object or Vary marker, initial lookup or cold-wait
      * re-poll) failed (connect, timeout, protocol or other) or could not be
      * launched for a reason other than the connect backoff window (a
-     * synchronous connect error), whatever the final response (origin, L1
-     * after a concurrent fill or a failed revalidation, only-if-cached 504,
-     * breaker 503). Latched by ctx->l2_lookup_error_counted between
-     * access_l2_failed (a completed GET failing with NGX_ERROR, at the top of
-     * the pass that first sees it) and access_l2_declined (launch failure).
+     * synchronous connect error, a local allocation failure), whatever the
+     * final response (origin, L1 after a concurrent fill or a failed
+     * revalidation, only-if-cached 504, breaker 503). Latched by
+     * ctx->l2_lookup_error_counted between access_l2_failed (a completed GET
+     * failing with NGX_ERROR, right after the prologue of the pass that first
+     * sees it) and access_l2_declined (launch failure).
      * l2_store_errors counts an object or Vary marker SET (op->is_store)
      * that failed after the write-through was issued, once from the driver's
      * per-op l2_account (op->accounted latch). l2_backoff_skips counts a
@@ -2772,15 +2773,18 @@ typedef struct {
     unsigned                 l2_backoff_skipped:1;
     unsigned                 l2_backoff_counted:1;
     /* CT-STATS-OUTCOMES-L2: the same out-channel for any other synchronous
-     * launch failure of a GET (op reason not BACKOFF: a connect() error
-     * reported at once, a preamble failure). It never sets l2_done, so
+     * launch failure of a GET by an enabled driver (op reason not BACKOFF: a
+     * connect() error reported at once, a preamble failure, or an op, buffer,
+     * encode or request-cleanup allocation failure before the launch; never
+     * a driver that is not enabled). It never sets l2_done, so
      * access_l2_failed() cannot see it; access_l2_declined() counts it in
      * l2_lookup_errors behind l2_lookup_error_counted instead. */
     unsigned                 l2_launch_failed:1;
     /* CT-STATS-OUTCOMES-L2: latches the zone l2_lookup_errors bump, once per
      * request, between its two sites: access_l2_failed() (any completed
      * object or marker GET, initial or cold-wait re-poll, that failed; run
-     * before the L1 phase so an L1 serve cannot skip it) and
+     * right after the prologue, before any return of the pass, so neither a
+     * prologue gate a resumed pass declines on nor an L1 serve skips it) and
      * access_l2_declined() (a marker or object GET that could not be
      * launched). */
     unsigned                 l2_lookup_error_counted:1;

@@ -151,6 +151,20 @@ extract_l2env_defines() {
 	extract_function "$REDIS_SRC" 'ngx_int_t' \
 		ngx_http_cache_turbo_redis_scan_del
 	printf '\n'
+	# CT-STATS-OUTCOMES-L2: both drivers' object/marker GET launchers, so the
+	# test pins which ctx bit each NGX_DECLINED sets (l2_launch_failed for
+	# every post-enable allocation, encode, attach or launch failure,
+	# l2_backoff_skipped for the backoff window, neither when L2 is off).
+	# req_attach must follow walk_detach, whose address it registers.
+	extract_function "$REDIS_SRC" 'static ngx_int_t' \
+		ngx_http_cache_turbo_redis_req_attach
+	printf '\n'
+	extract_function "$REDIS_SRC" 'ngx_int_t' \
+		ngx_http_cache_turbo_redis_get
+	printf '\n'
+	extract_function "$MC_SRC" 'static ngx_int_t' \
+		ngx_http_cache_turbo_memcached_get
+	printf '\n'
 	# CT-SSCAN-TERMINATE-LEAK: the awaited UNLINK's completion and the r->pool
 	# cleanup that neutralizes it. Extracted AFTER sscan_resume, which the
 	# completion's request-is-gone arm now calls through the token's mirrored
@@ -206,6 +220,9 @@ for symbol in \
 	ngx_http_cache_turbo_redis_op_fail \
 	ngx_http_cache_turbo_redis_l2_account \
 	ngx_http_cache_turbo_redis_scan_del \
+	ngx_http_cache_turbo_redis_req_attach \
+	ngx_http_cache_turbo_redis_get \
+	ngx_http_cache_turbo_memcached_get \
 	ngx_http_cache_turbo_tag_purge_page_unlinked \
 	ngx_http_cache_turbo_tag_purge_await_gone; do
 	if ! grep -qF "$symbol(" "$OUT"; then

@@ -102,7 +102,7 @@ completeness calculations are not writers.
 | alloc_failures | `shm:shm_alloc_evict` (terminal NULL after retries, including S24) |
 | stores | `filters:body_filter_store_tail` (once per stored object, guarded by the per-request `store_counted` latch) |
 | refresh_successes, refresh_failures | `module:warm_one` outcome cleanup, exactly one of the two per background refresh subrequest; success is set by `filters:body_filter_store_tail` and `header_filter_freshen_304` |
-| l2_lookup_errors, l2_backoff_skips | `access:access_l2_failed` (a completed GET that failed, before the L1 phase) and `access:access_l2_declined` (launch failures) for lookup errors, once per request; `access:access_l2_declined` for GET skips, once per request; SET skips are counted by the L2 op accounting |
+| l2_lookup_errors, l2_backoff_skips | `access:access_l2_failed` (a completed GET that failed, right after the prologue, before any return of the pass) and `access:access_l2_declined` (launch failures) for lookup errors, once per request; `access:access_l2_declined` for GET skips, once per request; SET skips are counted by the L2 op accounting |
 | l2_store_errors | `redis`/`memcached` `l2_account` for a SET op (`is_store`), once per op |
 | markers | `shm:shm_store_marker` (new marker), `shm_evict_one` (both LRU branches), `shm_drop_locked` |
 | lock_ttl | `conf:lock_ttl_conf` parses and clamps; `conf:merge_presets` sets the effective admin-location configuration |
@@ -144,11 +144,14 @@ L2 outcome counters (zone level, object GET and SET only):
 - `l2_lookup_errors` counts a request once when any L2 GET it attempted
   failed (connect, timeout, protocol or other error) or could not be
   launched for a reason other than the connect backoff window (a connect
-  error reported at once, a preamble failure). Any GET means the object GET
-  or the Vary marker GET, on the initial lookup or on a cold-wait re-poll. It
-  counts whatever serves the response: an origin fetch, an L1 serve (after
-  a concurrent fill of the same key, or after a failed warm marker
-  revalidation), an only-if-cached 504 or an open-breaker 503. A marker GET
+  error reported at once, a preamble failure, or a local allocation failure
+  before the launch). Any GET means the object GET or the Vary marker GET,
+  on the initial lookup or on a cold-wait re-poll. It counts whatever serves
+  the response: an origin fetch (including a no-cache request that issued
+  its GET under an open breaker and goes to the origin because the breaker
+  left OPEN while the GET was in flight), an L1 serve (after a concurrent
+  fill of the same key, or after a failed warm marker revalidation), an
+  only-if-cached 504 or an open-breaker 503. A marker GET
   that completes as a miss followed by a failed object GET counts once, and
   so does a request whose initial GET missed and whose cold-wait re-poll
   failed. A GET skipped by the connect backoff window is not a lookup error.
@@ -169,7 +172,9 @@ L2 outcome counters (zone level, object GET and SET only):
   both skipped counts one backoff skip.
 - A GET whose launch fails synchronously for a non-backoff reason counts in
   `l2_lookup_errors` (once per request, under the same latch) and in its
-  vhost `backend_errors` slot; it does not move `l2_misses`.
+  vhost `backend_errors` slot; it does not move `l2_misses`. A local
+  allocation failure before the launch reaches no backend, so it counts in
+  `l2_lookup_errors` only.
 - Admin purge, lock, tag and DEL operations never move these zone counters;
   the vhost `backend_errors` slots still count every slot-bearing op.
 
