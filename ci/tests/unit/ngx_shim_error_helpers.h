@@ -3,6 +3,7 @@
 #define NGX_CACHE_TURBO_UNIT_SHIM_ERROR_HELPERS_H
 
 #include <stddef.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/types.h>
@@ -133,6 +134,34 @@ typedef struct {
     ngx_atomic_t             other;
 } ngx_http_cache_turbo_vhost_backend_t;
 
+#define NGX_HTTP_CACHE_TURBO_REACH_QUEUE      4
+
+typedef struct {
+    ngx_uint_t               seconds;
+    uint32_t                 suppressed;
+    uint32_t                 generation;
+    u_char                   kind;
+    u_char                   reason;
+} ngx_http_cache_turbo_reach_event_t;
+
+typedef struct {
+    ngx_atomic_t             outage;
+    ngx_atomic_t             logged;
+    ngx_msec_t               started;
+    pthread_mutex_t          writer;
+    pthread_mutex_t          drain;
+    ngx_atomic_t             head;
+    ngx_atomic_t             tail;
+    ngx_uint_t               recovery_reserved;
+    ngx_http_cache_turbo_reach_event_t queue[NGX_HTTP_CACHE_TURBO_REACH_QUEUE];
+} ngx_http_cache_turbo_vhost_reach_t;
+
+#define NGX_HTTP_CACHE_TURBO_REACH_REDIS      0
+#define NGX_HTTP_CACHE_TURBO_REACH_MEMCACHED  1
+#define NGX_HTTP_CACHE_TURBO_REACH_ORIGIN     2
+#define NGX_HTTP_CACHE_TURBO_REACH_BACKENDS   3
+#define NGX_HTTP_CACHE_TURBO_REACH_TRANSPORT  7
+
 typedef struct {
     ngx_str_t                identity;
     ngx_atomic_t             hits;
@@ -141,6 +170,7 @@ typedef struct {
     ngx_atomic_t             origin_http_5xx;
     ngx_http_cache_turbo_vhost_backend_t redis;
     ngx_http_cache_turbo_vhost_backend_t memcached;
+    ngx_http_cache_turbo_vhost_reach_t reach[NGX_HTTP_CACHE_TURBO_REACH_BACKENDS];
 } ngx_http_cache_turbo_vhost_slot_t;
 
 enum {
@@ -197,6 +227,30 @@ ngx_http_cache_turbo_shm_l2_store_failed(
     ngx_test_l2_store_failed_reason = reason;
 }
 
+/* CT-STATS-REACHABILITY-LOG: the reachability state machine and its records
+ * live in shm.c (unit-tested by test_backend_outage_log); l2_account only
+ * hands it the op's terminal outcome. This stand-in records each call so the
+ * l2 tests pin that hand-off: once per accounted op with a slot, on the op's
+ * own slot and backend, with the op's reason and its clean (proven) bit. */
+static ngx_uint_t                          ngx_test_reach_calls;
+static ngx_uint_t                          ngx_test_reach_backend;
+static ngx_uint_t                          ngx_test_reach_reason;
+static ngx_uint_t                          ngx_test_reach_proven;
+static ngx_http_cache_turbo_vhost_slot_t  *ngx_test_reach_slot;
+
+static void
+ngx_http_cache_turbo_vhost_reach(ngx_http_cache_turbo_loc_conf_t *clcf,
+    ngx_http_cache_turbo_vhost_slot_t *slot, ngx_uint_t backend,
+    ngx_uint_t reason, ngx_uint_t proven)
+{
+    (void) clcf;
+    ngx_test_reach_calls++;
+    ngx_test_reach_backend = backend;
+    ngx_test_reach_reason = reason;
+    ngx_test_reach_proven = proven;
+    ngx_test_reach_slot = slot;
+}
+
 /* CT-SSCAN-TERMINATE-LEAK: the tagpurge names its zone only as a pointer, and
  * nothing on the completion paths under test dereferences it. An opaque type
  * keeps the real struct out of this shim without a hand-copy that could drift. */
@@ -231,6 +285,7 @@ typedef struct {
     unsigned                          unconnected:1;
     /* CT-STATS-VHOST-BACKEND: mirrors the shipped op's reason/accounted/vhost. */
     unsigned                          reason:3;
+    unsigned                          incomplete_reply:1;
     unsigned                          accounted:1;
     /* CT-STATS-OUTCOMES-L2: mirrors the shipped op's SET-issue flag. */
     unsigned                          is_store:1;
@@ -281,6 +336,7 @@ typedef struct {
     unsigned                               is_lock:1;
     /* CT-STATS-VHOST-BACKEND: mirrors the shipped op's reason/accounted/vhost. */
     unsigned                               reason:3;
+    unsigned                               incomplete_reply:1;
     unsigned                               accounted:1;
     /* CT-STATS-OUTCOMES-L2: mirrors the shipped op's SET-issue flag. */
     unsigned                               is_store:1;

@@ -214,6 +214,7 @@ typedef struct {
     unsigned    clean:1;
     unsigned    unconnected:1;
     unsigned    drain_failed:1;
+    unsigned    incomplete_reply:1;
     /* CT-STATS-VHOST-BACKEND: failure reason the sliced readers tag (3 bits,
      * as the shipped op). */
     unsigned    reason:3;

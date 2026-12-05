@@ -19,6 +19,7 @@
 #include <ngx_core.h>
 #include <ngx_http.h>
 #include <ngx_md5.h>
+#include <pthread.h>
 
 
 /* Digest-derived cache keys are an integrity boundary: ignoring a failed
@@ -812,6 +813,46 @@ typedef struct {
     ngx_atomic_t             other;
 } ngx_http_cache_turbo_vhost_backend_t;
 
+#define NGX_HTTP_CACHE_TURBO_REACH_QUEUE      4
+
+typedef struct {
+    ngx_uint_t               seconds;
+    uint32_t                 suppressed;
+    uint32_t                 generation;
+    u_char                   kind;
+    u_char                   reason;
+} ngx_http_cache_turbo_reach_event_t;
+
+/* CT-STATS-REACHABILITY-LOG: one backend's passive reachability state in a
+ * vhost slot shared by every worker.
+ *
+ * outage: (u32 generation << 32) | u32 saturating failure count. Zero count
+ *         means closed; the retained generation changes on every open.
+ *         Repeats count with CAS and need neither mutex on an empty FIFO
+ *         unless they may produce a summary.
+ * The writer mutex protects transitions, clocks and the FIFO. The drain
+ * mutex elects a single emitter without holding the writer during I/O.
+ * The queue stores payload only; identity and backend belong to this bucket.
+ * head and tail advance by two; the low bit of tail journals a prepared
+ * open/recovery until its transition is published. recovery_reserved is
+ * writer-protected and applies only to the current open generation. */
+typedef struct {
+    ngx_atomic_t             outage;
+    ngx_atomic_t             logged;
+    ngx_msec_t               started;
+    pthread_mutex_t          writer;
+    pthread_mutex_t          drain;
+    ngx_atomic_t             head;
+    ngx_atomic_t             tail;
+    ngx_uint_t               recovery_reserved;
+    ngx_http_cache_turbo_reach_event_t queue[NGX_HTTP_CACHE_TURBO_REACH_QUEUE];
+} ngx_http_cache_turbo_vhost_reach_t;
+
+#define NGX_HTTP_CACHE_TURBO_REACH_REDIS      0
+#define NGX_HTTP_CACHE_TURBO_REACH_MEMCACHED  1
+#define NGX_HTTP_CACHE_TURBO_REACH_ORIGIN     2
+#define NGX_HTTP_CACHE_TURBO_REACH_BACKENDS   3
+
 /* Shared-owned slot; exact identity bytes follow this allocation. The slot
  * and its bytes never move, reset or recycle while the mapping lives. */
 typedef struct {
@@ -822,6 +863,7 @@ typedef struct {
     ngx_atomic_t             origin_http_5xx;
     ngx_http_cache_turbo_vhost_backend_t redis;
     ngx_http_cache_turbo_vhost_backend_t memcached;
+    ngx_http_cache_turbo_vhost_reach_t reach[NGX_HTTP_CACHE_TURBO_REACH_BACKENDS];
 } ngx_http_cache_turbo_vhost_slot_t;
 
 
@@ -1882,6 +1924,10 @@ typedef struct {
     ngx_flag_t               enable;
     ngx_shm_zone_t          *shm_zone;
     ngx_http_cache_turbo_vhost_binding_t *vhost_binding; /* pending, not inherited */
+    /* CT-STATS-REACHABILITY-LOG: cache_turbo_backend_log_interval, the
+     * minimum spacing of outage summaries; 0 = off (no records, state still
+     * moves). Default 60s, accepted 1s..1h. */
+    ngx_msec_t               backend_log_interval;
     ngx_http_complex_value_t *key;        /* cache key expression           */
 
     /*
@@ -3275,6 +3321,24 @@ ngx_int_t ngx_http_cache_turbo_shm_init_module(ngx_cycle_t *cycle);
 void ngx_http_cache_turbo_shm_l2_store_failed(
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_uint_t reason);
 
+/* CT-STATS-REACHABILITY-LOG: passive per-vhost backend reachability records.
+ * vhost_reach() maps a terminal outcome to slot->reach[backend] and admits
+ * at most one redacted record. A single emitter drains each bucket in
+ * transition order to ngx_cycle->log.
+ * reason is an NGX_HTTP_CACHE_TURBO_L2_REASON_* value or REACH_TRANSPORT
+ * (origin or incomplete L2 reply); NONE counts as a success only when
+ * `proven` (a reply framed at its boundary, or a usable origin response). */
+#define NGX_HTTP_CACHE_TURBO_REACH_TRANSPORT  7
+
+#define NGX_HTTP_CACHE_TURBO_REACH_NONE       0
+#define NGX_HTTP_CACHE_TURBO_REACH_OPEN       1
+#define NGX_HTTP_CACHE_TURBO_REACH_SUMMARY    2
+#define NGX_HTTP_CACHE_TURBO_REACH_RECOVER    3
+
+void ngx_http_cache_turbo_vhost_reach(ngx_http_cache_turbo_loc_conf_t *clcf,
+    ngx_http_cache_turbo_vhost_slot_t *slot, ngx_uint_t backend,
+    ngx_uint_t reason, ngx_uint_t proven);
+
 /* PERF-7 zero-copy serve refcount. acquire() pins a blob for an in-flight serve
  * and MUST be called with shpool->mutex held (same critical section as the
  * lookup that produced `data`). release() is the request-pool cleanup: it drops
@@ -3858,6 +3922,8 @@ extern const ngx_http_cache_turbo_band_t  ngx_http_cache_turbo_bands[];
  * redis_build_ssl are unaffected -- only the storage class changed. */
 char *ngx_http_cache_turbo_vhost(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
+char *ngx_http_cache_turbo_backend_log_interval(ngx_conf_t *cf,
+    ngx_command_t *cmd, void *conf);
 char *ngx_http_cache_turbo_merge_loc_conf(ngx_conf_t *cf, void *parent,
     void *child);
 char *ngx_http_cache_turbo_redis_conf(ngx_conf_t *cf, ngx_command_t *cmd,

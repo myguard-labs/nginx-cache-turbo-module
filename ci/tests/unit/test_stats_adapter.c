@@ -1,4 +1,5 @@
 /* Copyright (C) 2026 Thijs Eilander. BSD-2-Clause. */
+#include <pthread.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -8,6 +9,7 @@
 
 typedef unsigned char u_char;
 typedef uintptr_t ngx_uint_t;
+typedef ngx_uint_t ngx_msec_t;
 typedef uintptr_t ngx_atomic_uint_t;
 typedef volatile uintptr_t ngx_atomic_t;
 typedef intptr_t ngx_int_t;

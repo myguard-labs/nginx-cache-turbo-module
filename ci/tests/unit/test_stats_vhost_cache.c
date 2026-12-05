@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  * Production update blocks plus complete hot-hit/min-uses/NX-resume/handler
  * bodies. Other phase bodies are controlled seams, not native cache proof. */
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,6 +19,9 @@ typedef struct { size_t len; u_char *data; } ngx_str_t;
 typedef unsigned long ngx_msec_t;
 #define NGX_HTTP_CACHE 1
 #define NGX_HTTP_INTERNAL_SERVER_ERROR 500
+#define NGX_HTTP_BAD_GATEWAY 502
+#define NGX_HTTP_GATEWAY_TIME_OUT 504
+#define ngx_memcmp memcmp
 #define NGX_OK 0
 #define NGX_ERROR -1
 #define NGX_AGAIN -2
@@ -52,14 +56,24 @@ typedef struct {
 /* Origin classifier surface: only what the sliced transport_failure /
  * breaker_from_origin / account_origin bodies read. The positional
  * initialisers below stop at `uri`; the rest zero-initialises. */
-typedef struct { ngx_msec_t header_time; } ngx_http_upstream_state_t;
-typedef struct { ngx_http_upstream_state_t *state; } ngx_http_upstream_t;
+typedef struct {
+    ngx_msec_t header_time;
+    ngx_uint_t status;
+    ngx_str_t *peer;
+} ngx_http_upstream_state_t;
+typedef struct { void *elts; ngx_uint_t nelts; } ngx_array_t;
+typedef struct { ngx_str_t host; } test_upstream_conf_t;
+typedef struct {
+    ngx_http_upstream_state_t *state;
+    test_upstream_conf_t *upstream, *resolved;
+} ngx_http_upstream_t;
 typedef struct ngx_http_request_s ngx_http_request_t;
 struct ngx_http_request_s {
     ngx_http_cache_turbo_loc_conf_t *conf;
     ngx_str_t uri;
     ngx_http_request_t *main;
     ngx_http_upstream_t *upstream;
+    ngx_array_t *upstream_states;
     unsigned cached:1;
     struct { ngx_uint_t status; } headers_out;
 };
@@ -69,6 +83,18 @@ struct ngx_http_request_s {
 #define ngx_http_cache_turbo_zone_mutex(z) (z)
 
 static ngx_http_cache_turbo_vhost_slot_t *wrong_slot;
+/* CT-STATS-REACHABILITY-LOG: the origin classifier's hand-off to the shm
+ * reachability state (unit-tested by test_backend_outage_log), recorded. */
+static ngx_uint_t reach_calls, reach_backend, reach_reason, reach_proven;
+static ngx_http_cache_turbo_vhost_slot_t *reach_slot;
+static ngx_http_cache_turbo_loc_conf_t *reach_clcf;
+static void ngx_http_cache_turbo_vhost_reach(ngx_http_cache_turbo_loc_conf_t *clcf,
+    ngx_http_cache_turbo_vhost_slot_t *slot, ngx_uint_t backend, ngx_uint_t reason,
+    ngx_uint_t proven)
+{
+    reach_calls++; reach_clcf = clcf; reach_slot = slot;
+    reach_backend = backend; reach_reason = reason; reach_proven = proven;
+}
 static ngx_uint_t acquires, touches, unlocks, reissues, serves, warms, winners, waits;
 static ngx_int_t count_result, phase_result, phase_rc, phase_id, phase_calls, miss_accounts;
 static ngx_http_cache_turbo_ctx_t context;
@@ -166,9 +192,80 @@ static unsigned checks;
     (void) fprintf(stderr, "FAIL %s (site=%d): %s\n", __func__, site, name); exit(1); \
 } } while (0)
 
+/* Snapshot observable slot state without copying or comparing writer mutexes
+ * or relying on padding. The fixture never mutates the immutable label bytes. */
+typedef struct {
+    ngx_str_t identity;
+    ngx_uint_t hits, misses, origin_transport, origin_http_5xx;
+    ngx_http_cache_turbo_vhost_backend_t redis, memcached;
+    struct {
+        ngx_uint_t outage, logged;
+        ngx_msec_t started;
+    } reach[NGX_HTTP_CACHE_TURBO_REACH_BACKENDS];
+} slot_fields_t;
+
+static void save_slots(slot_fields_t *fields,
+    const ngx_http_cache_turbo_vhost_slot_t *slots, size_t count)
+{
+    size_t i, b;
+
+    for (i = 0; i < count; i++) {
+        fields[i].identity = slots[i].identity;
+        fields[i].hits = slots[i].hits;
+        fields[i].misses = slots[i].misses;
+        fields[i].origin_transport = slots[i].origin_transport;
+        fields[i].origin_http_5xx = slots[i].origin_http_5xx;
+        fields[i].redis = slots[i].redis;
+        fields[i].memcached = slots[i].memcached;
+        for (b = 0; b < NGX_HTTP_CACHE_TURBO_REACH_BACKENDS; b++) {
+            fields[i].reach[b].outage = slots[i].reach[b].outage;
+            fields[i].reach[b].logged = slots[i].reach[b].logged;
+            fields[i].reach[b].started = slots[i].reach[b].started;
+        }
+    }
+}
+
+static int backend_counts_match(const ngx_http_cache_turbo_vhost_backend_t *a,
+    const ngx_http_cache_turbo_vhost_backend_t *b)
+{
+    return a->connect == b->connect && a->timeout == b->timeout
+           && a->protocol == b->protocol && a->auth_tls == b->auth_tls
+           && a->backoff == b->backoff && a->other == b->other;
+}
+
+static int slots_match(const ngx_http_cache_turbo_vhost_slot_t *slots,
+    const slot_fields_t *expected, size_t count)
+{
+    size_t i, b;
+
+    for (i = 0; i < count; i++) {
+        if (slots[i].identity.data != expected[i].identity.data
+            || slots[i].identity.len != expected[i].identity.len
+            || slots[i].hits != expected[i].hits || slots[i].misses != expected[i].misses
+            || slots[i].origin_transport != expected[i].origin_transport
+            || slots[i].origin_http_5xx != expected[i].origin_http_5xx
+            || !backend_counts_match(&slots[i].redis, &expected[i].redis)
+            || !backend_counts_match(&slots[i].memcached, &expected[i].memcached))
+        {
+            return 0;
+        }
+        for (b = 0; b < NGX_HTTP_CACHE_TURBO_REACH_BACKENDS; b++) {
+            if (slots[i].reach[b].outage != expected[i].reach[b].outage
+                || slots[i].reach[b].logged != expected[i].reach[b].logged
+                || slots[i].reach[b].started != expected[i].reach[b].started)
+            {
+                return 0;
+            }
+        }
+    }
+
+    return 1;
+}
+
 static void blocks(void)
 {
-    ngx_http_cache_turbo_vhost_slot_t slots[3], before[3];
+    ngx_http_cache_turbo_vhost_slot_t slots[3];
+    slot_fields_t before[3];
     ngx_http_cache_turbo_vhost_binding_t bindings[2] = {0};
     ngx_http_cache_turbo_loc_conf_t conf = {0};
     ngx_http_cache_turbo_zone_t z;
@@ -186,7 +283,8 @@ static void blocks(void)
             conf.vhost_binding = mode % 5 < 2 ? &bindings[mode % 5] : &bindings[0];
             if (mode % 5 == 2) { conf.vhost_binding = NULL; }
             if (mode % 5 >= 3) { bindings[0].slot = NULL; } /* disabled / overflow */
-            memcpy(before, slots, sizeof(slots)); wrong_slot = &slots[2];
+            save_slots(before, slots, sizeof(slots) / sizeof(slots[0]));
+            wrong_slot = &slots[2];
             sites[site](&conf, &z);
             CHECK(z.hits == (unsigned long) hit_sites[site]
                   && z.misses == (unsigned long) !hit_sites[site], "legacy-zone-delta");
@@ -194,7 +292,7 @@ static void blocks(void)
                 if (vhost_hit) { before[mode % 5].hits++; }
                 else { before[mode % 5].misses++; }
             }
-            CHECK(memcmp(slots, before, sizeof(slots)) == 0,
+            CHECK(slots_match(slots, before, sizeof(slots) / sizeof(slots[0])),
                   "bound-slot-exact-hit-miss-delta-and-other-slot-unchanged");
         }
         for (mode = 0; mode < (hit_sites[site] ? 2 : 1); mode++) {
@@ -217,7 +315,8 @@ static void blocks(void)
  * sites always record one miss, every path exactly one increment. */
 static void vhost_only(void)
 {
-    ngx_http_cache_turbo_vhost_slot_t slots[3], before[3];
+    ngx_http_cache_turbo_vhost_slot_t slots[3];
+    slot_fields_t before[3];
     ngx_http_cache_turbo_vhost_binding_t bindings[2] = {0};
     ngx_http_cache_turbo_loc_conf_t conf = {0};
     int site, mode, hit;
@@ -233,13 +332,14 @@ static void vhost_only(void)
             conf.vhost_binding = mode % 5 < 2 ? &bindings[mode % 5] : &bindings[0];
             if (mode % 5 == 2) { conf.vhost_binding = NULL; }
             if (mode % 5 >= 3) { bindings[0].slot = NULL; }
-            memcpy(before, slots, sizeof(slots)); wrong_slot = &slots[2];
+            save_slots(before, slots, sizeof(slots) / sizeof(slots[0]));
+            wrong_slot = &slots[2];
             vsites[site](&conf);
             if (mode % 5 < 2) {
                 if (hit) { before[mode % 5].hits++; }
                 else { before[mode % 5].misses++; }
             }
-            CHECK(memcmp(slots, before, sizeof(slots)) == 0,
+            CHECK(slots_match(slots, before, sizeof(slots) / sizeof(slots[0])),
                   "vhost-only-exactly-one-increment-on-bound-slot");
         }
     }
@@ -440,51 +540,101 @@ static void gates(void)
 typedef struct {
     const char *name;
     int         status;
-    int         header_time_unset;  /* upstream state header_time == (msec_t) -1 */
+    enum {
+        HEADER_SEEN, HEADER_ZERO, EMPTY_STATE, NO_ATTEMPT,
+        HEADER_MISSING, RESOLVED_PEER, LOCAL_NO_PEER, LOCAL_AFTER_SELECT,
+        NO_LIVE_GROUP, NO_LIVE_RESOLVED, EMPTY_PEER, NO_GROUP
+    } header;
     int         has_upstream, native_cached, is_subrequest, warm, has_slot;
     int         pre_counted;
     int         want_transport, want_5xx, want_latch;
 } origin_case_t;
 
+static void origin_state(const origin_case_t *c, ngx_http_upstream_t *u,
+    ngx_http_upstream_state_t *state)
+{
+    static u_char group_name[] = "backend-origin";
+    static u_char copied_group_name[] = "backend-origin";
+    static u_char resolved_name[] = "backend";
+    static u_char peer_name[] = "127.0.0.1:8080";
+    static test_upstream_conf_t group = {{sizeof(group_name) - 1, group_name}};
+    static test_upstream_conf_t resolved = {{sizeof(resolved_name) - 1, resolved_name}};
+    static ngx_str_t endpoint = {sizeof(peer_name) - 1, peer_name};
+    static ngx_str_t group_copy = {sizeof(copied_group_name) - 1, copied_group_name};
+    static ngx_str_t empty_peer;
+
+    state->header_time = c->header == HEADER_SEEN ? 5 : 0;
+    state->status = c->header == EMPTY_STATE ? 0 : (ngx_uint_t) c->status;
+    state->peer = &endpoint;
+    u->state = c->header == NO_ATTEMPT ? NULL : state;
+    u->upstream = &group;
+    if (c->header >= HEADER_MISSING) {
+        state->header_time = (ngx_msec_t) -1;
+    }
+    switch (c->header) {
+    case LOCAL_NO_PEER: state->peer = NULL; state->status = 0; break;
+    case LOCAL_AFTER_SELECT: state->status = 0; break;
+    case EMPTY_PEER: state->peer = &empty_peer; break;
+    case NO_GROUP: u->upstream = NULL; break;
+    case NO_LIVE_GROUP: state->peer = &group_copy; break;
+    case NO_LIVE_RESOLVED: state->peer = &resolved.host;
+        /* fall through */
+    case RESOLVED_PEER: u->upstream = NULL; u->resolved = &resolved; break;
+    default: break;
+    }
+}
+
 static void origin(void)
 {
     static const origin_case_t cases[] = {
-        /* name, status, hdr_unset, upstream, cached, sub, warm, slot, pre, T, 5, latch */
-        {"transport failure (502 synthesised)", 502, 1, 1, 0, 0, 0, 1, 0, 1, 0, 1},
-        {"transport failure keeps transport even for a 5xx", 504, 1, 1, 0, 0, 0, 1, 0, 1, 0, 1},
-        {"origin 500 is http_5xx", 500, 0, 1, 0, 0, 0, 1, 0, 0, 1, 1},
-        {"origin 503 is http_5xx", 503, 0, 1, 0, 0, 0, 1, 0, 0, 1, 1},
-        {"origin 599 is http_5xx", 599, 0, 1, 0, 0, 0, 1, 0, 0, 1, 1},
-        {"origin 499 is neither (latched)", 499, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1},
-        {"origin 600 is neither (latched)", 600, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1},
-        {"origin 200 is neither (latched)", 200, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1},
-        {"already counted: second pass moves nothing", 503, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1},
-        {"module-generated 504 has no upstream", 504, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0},
-        {"native cache answer is not origin", 503, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0},
-        {"plain subrequest is not counted", 503, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0},
-        {"warm subrequest is counted", 503, 0, 1, 0, 1, 1, 1, 0, 0, 1, 1},
-        {"warm subrequest transport is counted", 502, 1, 1, 0, 1, 1, 1, 0, 1, 0, 1},
-        {"no vhost slot counts nothing", 503, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+        /* name, status, header, upstream, cached, sub, warm, slot, pre, T, 5, latch */
+        {"transport failure (502 synthesised)", 502, HEADER_MISSING, 1, 0, 0, 0, 1, 0, 1, 0, 1},
+        {"transport failure keeps transport even for a 5xx", 504, HEADER_MISSING, 1, 0, 0, 0, 1, 0, 1, 0, 1},
+        {"resolved peer transport failure", 502, RESOLVED_PEER, 1, 0, 0, 0, 1, 0, 1, 0, 1},
+        {"local setup failure must not log an origin outage", 500, LOCAL_NO_PEER, 1, 0, 0, 0, 1, 0, 1, 0, 1},
+        {"local failure after peer selection must not log an origin outage", 500, LOCAL_AFTER_SELECT, 1, 0, 0, 0, 1, 0, 1, 0, 1},
+        {"configured group without a live peer must not vote", 502, NO_LIVE_GROUP, 1, 0, 0, 0, 1, 0, 1, 0, 1},
+        {"resolved group without a live peer must not vote", 502, NO_LIVE_RESOLVED, 1, 0, 0, 0, 1, 0, 1, 0, 1},
+        {"empty peer name must not vote", 502, EMPTY_PEER, 1, 0, 0, 0, 1, 0, 1, 0, 1},
+        {"unknown selection context must not vote", 502, NO_GROUP, 1, 0, 0, 0, 1, 0, 1, 0, 1},
+        {"local 502 with upstream but no attempt", 502, NO_ATTEMPT, 1, 0, 0, 0, 1, 0, 0, 1, 1},
+        {"local 502 with allocated pre-resolution state", 502, EMPTY_STATE, 1, 0, 0, 0, 1, 0, 0, 1, 1},
+        {"origin 500 is http_5xx", 500, HEADER_SEEN, 1, 0, 0, 0, 1, 0, 0, 1, 1},
+        {"origin 503 at zero ms is http_5xx and reachable", 503, HEADER_ZERO, 1, 0, 0, 0, 1, 0, 0, 1, 1},
+        {"origin 599 is http_5xx", 599, HEADER_SEEN, 1, 0, 0, 0, 1, 0, 0, 1, 1},
+        {"origin 499 is neither (latched)", 499, HEADER_SEEN, 1, 0, 0, 0, 1, 0, 0, 0, 1},
+        {"origin 600 is neither (latched)", 600, HEADER_SEEN, 1, 0, 0, 0, 1, 0, 0, 0, 1},
+        {"origin 200 at zero ms is reachable", 200, HEADER_ZERO, 1, 0, 0, 0, 1, 0, 0, 0, 1},
+        {"already counted: second pass moves nothing", 503, HEADER_SEEN, 1, 0, 0, 0, 1, 1, 0, 0, 1},
+        {"module-generated 504 has no upstream", 504, NO_ATTEMPT, 0, 0, 0, 0, 1, 0, 0, 0, 0},
+        {"native cache answer is not origin", 503, HEADER_SEEN, 1, 1, 0, 0, 1, 0, 0, 0, 0},
+        {"plain subrequest is not counted", 503, HEADER_SEEN, 1, 0, 1, 0, 1, 0, 0, 0, 0},
+        {"warm subrequest is counted", 503, HEADER_SEEN, 1, 0, 1, 1, 1, 0, 0, 1, 1},
+        {"warm subrequest transport is counted", 502, HEADER_MISSING, 1, 0, 1, 1, 1, 0, 1, 0, 1},
+        {"no vhost slot counts nothing", 503, HEADER_SEEN, 1, 0, 0, 0, 0, 0, 0, 0, 0},
     };
     size_t i;
     int pass;
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         const origin_case_t *c = &cases[i];
-        ngx_http_cache_turbo_vhost_slot_t slots[3], before[3];
+        ngx_http_cache_turbo_vhost_slot_t slots[3];
+        slot_fields_t before[3];
         ngx_http_cache_turbo_vhost_binding_t binding = {0};
         ngx_http_cache_turbo_loc_conf_t conf = {0};
         ngx_http_cache_turbo_ctx_t ctx;
         ngx_http_upstream_state_t state;
-        ngx_http_upstream_t upstream;
+        ngx_http_upstream_t upstream = {0};
         ngx_http_request_t main_r = {0}, sub = {0}, *r;
         int site = (int) i;
+        unsigned want_reach = c->want_latch && !c->pre_counted
+                              && c->header != NO_ATTEMPT && c->header != EMPTY_STATE
+                              && c->header < LOCAL_NO_PEER;
         memset(slots, 0, sizeof(slots)); memset(&ctx, 0, sizeof(ctx));
         slots[0].origin_transport = 5; slots[0].origin_http_5xx = 7;
         slots[1].origin_transport = 11; slots[1].origin_http_5xx = 13;
         binding.slot = c->has_slot ? &slots[0] : NULL;
         conf.vhost_binding = &binding;
-        state.header_time = c->header_time_unset ? (ngx_msec_t) -1 : 5;
-        upstream.state = &state;
+        origin_state(c, &upstream, &state);
         main_r.main = &main_r;
         r = c->is_subrequest ? &sub : &main_r;
         r->main = &main_r;
@@ -493,15 +643,32 @@ static void origin(void)
         r->headers_out.status = (ngx_uint_t) c->status;
         ctx.warm = (unsigned) c->warm;
         ctx.origin_outcome_counted = (unsigned) c->pre_counted;
-        memcpy(before, slots, sizeof(slots));
+        save_slots(before, slots, sizeof(slots) / sizeof(slots[0]));
         wrong_slot = &slots[2];
+        reach_calls = 0; reach_slot = NULL; reach_clcf = NULL;
+        reach_backend = reach_reason = reach_proven = 99;
         ngx_http_cache_turbo_header_filter_account_origin(r, &ctx, &conf);
+        /* Only an attributed transport failure or an origin header votes.
+         * Local finalizations and non-dial 502s retain the counter and latch. */
+        if (want_reach) {
+            CHECK(reach_calls == 1 && reach_slot == &slots[0] && reach_clcf == &conf
+                      && reach_backend == NGX_HTTP_CACHE_TURBO_REACH_ORIGIN,
+                  "origin-reach-once-on-own-slot");
+            CHECK(c->want_transport
+                      ? reach_reason == NGX_HTTP_CACHE_TURBO_REACH_TRANSPORT
+                            && reach_proven == 0
+                      : reach_reason == NGX_HTTP_CACHE_TURBO_L2_REASON_NONE
+                            && reach_proven == 1,
+                  "origin-reach-outcome");
+        } else {
+            CHECK(reach_calls == 0, c->name);
+        }
         before[0].origin_transport += (unsigned long) c->want_transport;
         before[0].origin_http_5xx += (unsigned long) c->want_5xx;
-        if (memcmp(slots, before, sizeof(slots)) != 0) {
+        if (!slots_match(slots, before, sizeof(slots) / sizeof(slots[0]))) {
             (void) fprintf(stderr, "    case: %s\n", c->name);
         }
-        CHECK(memcmp(slots, before, sizeof(slots)) == 0,
+        CHECK(slots_match(slots, before, sizeof(slots) / sizeof(slots[0])),
               "origin-exact-delta-on-own-slot-only");
         CHECK(ctx.origin_outcome_counted == (unsigned) (c->want_latch),
               "origin-latch-state");
@@ -511,13 +678,68 @@ static void origin(void)
             ngx_http_cache_turbo_header_filter_account_origin(r, &ctx, &conf);
             r->headers_out.status = (ngx_uint_t) (c->status == 503 ? 502 : 503);
             if (c->want_latch) {
-                if (memcmp(slots, before, sizeof(slots)) != 0) {
+                CHECK(reach_calls == want_reach,
+                      "origin-reach-once-per-request");
+                if (!slots_match(slots, before, sizeof(slots) / sizeof(slots[0]))) {
                     (void) fprintf(stderr, "    case: %s\n", c->name);
                 }
-                CHECK(memcmp(slots, before, sizeof(slots)) == 0,
+                CHECK(slots_match(slots, before, sizeof(slots) / sizeof(slots[0])),
                       "origin-counted-once-per-request");
             }
         }
+    }
+}
+
+static void origin_retry(void)
+{
+    static u_char group_name[] = "backend";
+    static u_char peer_name[] = "127.0.0.1:8080";
+    static test_upstream_conf_t group = {{sizeof(group_name) - 1, group_name}};
+    static ngx_str_t endpoint = {sizeof(peer_name) - 1, peer_name};
+#define NO_HEADER ((ngx_msec_t) -1)
+#define FAILED_PEER {NO_HEADER, 502, &endpoint}
+#define NO_LIVE {NO_HEADER, 502, &group.host}
+    static const struct {
+        const char *name;
+        ngx_http_upstream_state_t states[3];
+        ngx_uint_t last, nelts, vote;
+    } cases[] = {
+        {"failed endpoint before no-live selection", {FAILED_PEER, NO_LIVE}, 1, 2, 1},
+        {"selection-only history", {NO_LIVE, NO_LIVE}, 1, 2, 0},
+        {"local setup error after previous failure", {FAILED_PEER, {NO_HEADER, 0, NULL}}, 1, 2, 0},
+        {"previous header is not a transport failure", {{0, 502, &endpoint}, NO_LIVE}, 1, 2, 0},
+        {"do not cross a group separator", {FAILED_PEER, {0, 0, NULL}, NO_LIVE}, 2, 3, 0},
+        {"final origin 5xx still proves reachability", {FAILED_PEER, {0, 500, &endpoint}}, 1, 2, 2},
+        {"unbound current state cannot use history", {FAILED_PEER, NO_LIVE, FAILED_PEER}, 1, 3, 0},
+        {"single no-live state cannot look behind", {NO_LIVE}, 0, 1, 0},
+    };
+#undef NO_LIVE
+#undef FAILED_PEER
+#undef NO_HEADER
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        ngx_http_upstream_state_t histories[3];
+        ngx_http_cache_turbo_vhost_slot_t slots[3] = {0};
+        ngx_http_cache_turbo_vhost_binding_t binding = {.slot = &slots[0]};
+        ngx_http_cache_turbo_loc_conf_t conf = {.vhost_binding = &binding};
+        ngx_http_cache_turbo_ctx_t ctx = {0};
+        ngx_array_t array = {histories, cases[i].nelts};
+        ngx_http_upstream_t u = {.state = &histories[cases[i].last], .upstream = &group};
+        ngx_http_request_t r = {.upstream = &u, .upstream_states = &array, .main = &r};
+        int site = (int) i;
+
+        memcpy(histories, cases[i].states, sizeof(histories));
+        r.headers_out.status = u.state->status == 0 ? 500 : u.state->status;
+        wrong_slot = &slots[2];
+        reach_calls = 0;
+        ngx_http_cache_turbo_header_filter_account_origin(&r, &ctx, &conf);
+        CHECK(reach_calls == (cases[i].vote != 0), cases[i].name);
+        if (cases[i].vote) {
+            CHECK(reach_slot == binding.slot && reach_backend == NGX_HTTP_CACHE_TURBO_REACH_ORIGIN
+                  && reach_proven == (cases[i].vote == 2), "origin-retry-vote");
+        }
+        CHECK(slots[0].origin_transport == (cases[i].vote != 2)
+              && slots[0].origin_http_5xx == (cases[i].vote == 2), "origin-retry-counters-unchanged");
     }
 }
 
@@ -577,7 +799,7 @@ static void l2_failed(void)
 
 int main(void)
 {
-    blocks(); vhost_only(); routing(); gates(); origin(); l2_failed();
+    blocks(); vhost_only(); routing(); gates(); origin(); origin_retry(); l2_failed();
     (void) printf("vhost cache accounting: %u checks passed; 20 sites, %d vhost-only sites, "
                   "5 complete bodies, origin classifier\n", checks,
                   (int) (sizeof(vsites) / sizeof(vsites[0])));
