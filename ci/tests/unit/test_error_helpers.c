@@ -418,6 +418,7 @@ test_memcached_drain_ownership(void)
 
     init_mc_get(&op, &clcf, &ctx, &request);
     op.request = NULL;
+    op.is_store = 1;                        /* STORED acks a SET only */
     connection.data = &op;
     connection.recv = scripted_recv;
     reset_observations();
@@ -2652,6 +2653,28 @@ test_l2_backend_memcached(void)
     CHECK(op.clean == 1 && ngx_test_mc_done_calls == 1,
           "memcached NOT_FOUND on DELETE must stay poolable");
 
+    /* other: an exact ack word that answers the other op is a complete
+     * status line, never an ack: DELETED to a SET, STORED to a DELETE. */
+    MC_CASE_BEGIN(0);
+    op.is_store = 1;
+    test_recv_data = deleted;
+    test_recv_len = sizeof(deleted) - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_http_cache_turbo_mc_read_drain(&read);
+    check_mc_slots(&sl, L2_OTHER, "memcached DELETED on SET -> other");
+    CHECK(op.clean == 0 && ngx_test_mc_done_calls == 1,
+          "memcached DELETED on SET must end once, unpooled");
+
+    MC_CASE_BEGIN(0);
+    op.is_store = 0;
+    test_recv_data = stored;
+    test_recv_len = sizeof(stored) - 1;
+    test_recv_result = (ssize_t) test_recv_len;
+    ngx_http_cache_turbo_mc_read_drain(&read);
+    check_mc_slots(&sl, L2_OTHER, "memcached STORED on DELETE -> other");
+    CHECK(op.clean == 0 && ngx_test_mc_done_calls == 1,
+          "memcached STORED on DELETE must end once, unpooled");
+
     /* protocol: an unknown CRLF line is not a reply the driver knows, the
      * same rule as a GET. */
     MC_CASE_BEGIN(0);
@@ -2692,24 +2715,26 @@ test_l2_backend_memcached(void)
     check_mc_slots(&sl, L2_CONNECT,
                    "memcached peer close before any byte -> connect");
 
-    /* a good ack counts nothing anywhere. */
+    /* a good ack for its own op counts nothing anywhere. */
     MC_CASE_BEGIN(0);
+    op.is_store = 1;
     test_recv_data = stored;
     test_recv_len = sizeof(stored) - 1;
     test_recv_result = (ssize_t) test_recv_len;
     ngx_http_cache_turbo_mc_read_drain(&read);
-    check_mc_slots(&sl, L2_NONE, "memcached STORED must count nothing");
+    check_mc_slots(&sl, L2_NONE, "memcached STORED on SET must count nothing");
     CHECK(op.clean == 1 && ngx_test_mc_done_calls == 1,
-          "memcached STORED must stay poolable");
+          "memcached STORED on SET must stay poolable");
 
     MC_CASE_BEGIN(0);
+    op.is_store = 0;
     test_recv_data = deleted;
     test_recv_len = sizeof(deleted) - 1;
     test_recv_result = (ssize_t) test_recv_len;
     ngx_http_cache_turbo_mc_read_drain(&read);
-    check_mc_slots(&sl, L2_NONE, "memcached DELETED must count nothing");
+    check_mc_slots(&sl, L2_NONE, "memcached DELETED on DELETE must count nothing");
     CHECK(op.clean == 1 && ngx_test_mc_done_calls == 1,
-          "memcached DELETED must stay poolable");
+          "memcached DELETED on DELETE must stay poolable");
 
     /* a successful GET completion counts nothing. */
     MC_CASE_BEGIN(1);

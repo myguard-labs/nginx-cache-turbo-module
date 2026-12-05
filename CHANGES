@@ -1,17 +1,19 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
-    *) Bugfix: a memcached SET answered NOT_FOUND was accepted as an
-       acknowledgement. NOT_FOUND now acknowledges a DELETE only; for a
-       SET it is a complete error line, counted as other and not pooled.
+    *) Bugfix: a memcached SET answered NOT_FOUND or DELETED, or a DELETE
+       answered STORED, was accepted as an acknowledgement. STORED now
+       acknowledges a SET only and DELETED or NOT_FOUND a DELETE only; the
+       other op's acknowledgement is a complete status line, counted as
+       other and not pooled.
 
     *) Feature: the l2_lookup_errors, l2_store_errors and l2_backoff_skips
-       zone counters are now updated. A failed L2 object GET counts once
-       per request (decided by its first completed GET; a later cold-wait
-       re-poll does not change it), a failed L2 SET (including the Vary
-       marker write-through) once per op, and a GET or SET skipped by the
-       connect backoff window counts as a backoff skip, never as a lookup
-       or store error (a request skipped and later re-polled for real can
-       move both).
+       zone counters are now updated. A failed L2 object GET (including
+       the Vary marker GET) counts once per request (decided by its first
+       completed GET; a later cold-wait re-poll does not change it), a
+       failed L2 SET (including the Vary marker write-through) once per
+       op, and a GET or SET skipped by the connect backoff window counts
+       as a backoff skip, never as a lookup or store error (a request
+       skipped and later re-polled for real can move both).
 
     *) Feature: the stores, refresh_successes and refresh_failures counters
        are now updated. stores counts each object written to L1 once (not

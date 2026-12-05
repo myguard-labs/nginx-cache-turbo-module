@@ -1067,7 +1067,7 @@ ngx_http_cache_turbo_mc_read_drain(ngx_event_t *rev)
 {
     ssize_t                        n;
     size_t                         line;
-    ngx_uint_t                     ack;
+    ngx_uint_t                     ack, word, reason;
     u_char                        *lf;
     ngx_connection_t              *c;
     ngx_http_cache_turbo_mc_op_t  *op;
@@ -1155,25 +1155,30 @@ ngx_http_cache_turbo_mc_read_drain(ngx_event_t *rev)
          * depend on the field being 0 on entry, and op->clean is also set on
          * another path (:1210). This stays a pure function of THIS reply. */
         ack = 0;
+        word = 0;
 
         /* The ack must be the exact whole line ("STORED\r\n"), never a
-         * prefix of a longer word: "STOREDX\r\n" reaches the classifier. */
+         * prefix of a longer word: "STOREDX\r\n" reaches the classifier.
+         * `word` marks an exact status word; `ack` additionally requires
+         * that the word answers THIS op: STORED acknowledges a SET only,
+         * DELETED and NOT_FOUND a DELETE only. The drain has exactly two
+         * senders (mc_set and mc_delete), so op->is_store names the op. */
         if (line == op->recv_len) {
             switch (op->recv[0]) {
             case 'S':
-                ack = (line == sizeof("STORED\r\n") - 1
-                       && ngx_strncmp(op->recv, "STORED\r\n", line) == 0);
+                word = (line == sizeof("STORED\r\n") - 1
+                        && ngx_strncmp(op->recv, "STORED\r\n", line) == 0);
+                ack = (word && op->is_store);
                 break;
             case 'D':
-                ack = (line == sizeof("DELETED\r\n") - 1
-                       && ngx_strncmp(op->recv, "DELETED\r\n", line) == 0);
+                word = (line == sizeof("DELETED\r\n") - 1
+                        && ngx_strncmp(op->recv, "DELETED\r\n", line) == 0);
+                ack = (word && !op->is_store);
                 break;
             case 'N':
-                /* NOT_FOUND acknowledges a DELETE only; a SET answered
-                 * NOT_FOUND is a complete error line (OTHER, unpooled). */
-                ack = (!op->is_store
-                       && line == sizeof("NOT_FOUND\r\n") - 1
-                       && ngx_strncmp(op->recv, "NOT_FOUND\r\n", line) == 0);
+                word = (line == sizeof("NOT_FOUND\r\n") - 1
+                        && ngx_strncmp(op->recv, "NOT_FOUND\r\n", line) == 0);
+                ack = (word && !op->is_store);
                 break;
             }
         }
@@ -1183,13 +1188,22 @@ ngx_http_cache_turbo_mc_read_drain(ngx_event_t *rev)
         } else {
             /* Bytes past the line are a framing violation (PROTOCOL). A
              * single framed error line or failure status (SERVER_ERROR,
-             * CLIENT_ERROR, NOT_STORED, ...) is an error reply (OTHER); an
-             * unknown line is PROTOCOL, the same rule as a GET. */
-            ngx_http_cache_turbo_l2_reason(op,
-                (line != op->recv_len)
-                ? NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL
-                : ngx_http_cache_turbo_mc_error_reason(op->recv,
-                                                       op->recv_len));
+             * CLIENT_ERROR, NOT_STORED, ...) is an error reply (OTHER), and
+             * so is a status word that answers the other op (a SET answered
+             * DELETED or NOT_FOUND, a DELETE answered STORED); an unknown
+             * line is PROTOCOL, the same rule as a GET. */
+            if (line != op->recv_len) {
+                reason = NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL;
+
+            } else if (word) {
+                reason = NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER;
+
+            } else {
+                reason = ngx_http_cache_turbo_mc_error_reason(op->recv,
+                                                              op->recv_len);
+            }
+
+            ngx_http_cache_turbo_l2_reason(op, reason);
             ngx_log_error(NGX_LOG_INFO, c->log, 0,
                           "cache_turbo: memcached reply not poolable: %*s",
                           (size_t) (op->recv_len > 64 ? 64 : op->recv_len),

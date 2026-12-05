@@ -1136,6 +1136,27 @@ def _redis_loc_04(origin_port, port, redis_port) -> str:
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
 
+        # CT-STATS-OUTCOMES-L2 (PA2-F1): /l2backoff/ with auto-Vary and a 1s
+        # marker revalidation, so a warm L1 marker hit inside the backoff
+        # window issues ONLY the Vary marker GET (skipped, then demoted to the
+        # resident L1 node) and no object GET. Drives the marker legs of
+        # test_l2_outcome_counters. Same cache_turbo_lock off reasoning. The
+        # dead peer is 127.0.0.2 on the reserved redis_dead port: the backoff
+        # window is keyed by peer address, so no other location's request can
+        # have armed this one and the test's first request always pays the
+        # refused connect itself.
+        location /avbackoff/ {{
+            cache_turbo                    main;
+            cache_turbo_key                $request_uri;
+            cache_turbo_valid               30s;
+            cache_turbo_lock               off;
+            cache_turbo_auto_vary          on;
+            cache_turbo_vary_marker_revalidate 1;
+            cache_turbo_redis              127.0.0.2:{port + PORT_OFFSETS["redis_dead"]} prefix=ctavbo: timeout=250ms connect_backoff=5000ms;
+            add_header                     X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
         # Exact RESP-boundary gate. The test's fake peer appends one partial
         # reply byte after every GET/SET response. keepalive must reject both
         # the GET parser's and the fire-and-forget drain's dirty boundaries.

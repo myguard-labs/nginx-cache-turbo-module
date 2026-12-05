@@ -155,6 +155,13 @@ L2 outcome counters (zone level, object GET and SET only):
 - `l2_store_errors` counts L2 SET ops that failed after the write-through was
   issued, once per op, whatever the failure reason other than backoff. The
   Vary marker write-through SET counts as an L2 object SET.
+- The Vary marker GET counts as the request's L2 lookup, as the marker SET
+  counts as an object SET. A failed marker GET whose request falls through
+  to origin counts once in `l2_lookup_errors` (the request does not then
+  try the object GET), and a marker GET skipped by the connect backoff
+  window counts in `l2_backoff_skips`, under the same once-per-request
+  latches as the object GET: a request whose marker GET and object GET are
+  both skipped counts one backoff skip.
 - A GET whose launch fails synchronously for a non-backoff reason keeps its
   existing semantics: only the vhost `backend_errors` slot moves, not
   `l2_misses` or `l2_lookup_errors`.
@@ -263,7 +270,8 @@ failing operation, in the slot of the vhost that issued it:
   carries a vhost slot, exactly once per failed operation. One cache miss
   can issue several (the lookup GETs and the write-through SET), so one
   request can add more than one. The zone `l2_*` counters count object GET
-  and SET only.
+  and SET only; the Vary marker GET and SET count as the request's object
+  GET and SET.
 - The first classification of an operation wins. A refused or failed
   connect is `connect`; any deadline (including one that expires while the
   connect or the TLS handshake is still pending) is `timeout`; a reply that
@@ -275,12 +283,14 @@ failing operation, in the slot of the vhost that issued it:
   answer is `other` when it is exactly one complete line that is an error
   line (`ERROR`, `CLIENT_ERROR ...`, `SERVER_ERROR ...`) or a failure status
   (`NOT_STORED`, `EXISTS`, `NOT_FOUND`), the same rule for a GET and for a
-  SET or DELETE. A SET or DELETE acknowledgement is only the exact line
-  `STORED` or `DELETED`, or `NOT_FOUND` for a DELETE only (a SET
-  answered `NOT_FOUND` is `other`); a longer word such as `STOREDX` is an
-  unexpected line. Any other unexpected line, a bare LF inside a Redis or
-  memcached error line, and any of these lines followed by more bytes, is
-  `protocol`. This holds in the Redis connection preamble (a framed
+  SET or DELETE. A SET acknowledgement is only the exact line `STORED`; a
+  DELETE acknowledgement is only the exact line `DELETED` or `NOT_FOUND`.
+  The acknowledgement of the other op (a SET answered `DELETED` or
+  `NOT_FOUND`, a DELETE answered `STORED`) is a complete status line, so
+  it is `other` and the connection is not pooled; a longer word such as
+  `STOREDX` is an unexpected line. Any other unexpected line, a bare LF
+  inside a Redis or memcached error line, and any of these lines followed
+  by more bytes, is `protocol`. This holds in the Redis connection preamble (a framed
   `AUTH` or `SELECT` error stays `auth_tls`; a bare LF is `protocol`) and
   in the write and lock drains, whose connection is then not pooled. A
   memcached GET answered `END\r\n` followed by more bytes is `protocol`,

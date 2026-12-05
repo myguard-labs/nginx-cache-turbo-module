@@ -4016,7 +4016,9 @@ def test_l2_outcome_counters(ng: Nginx, origin: Origin, redis: RedisServer,
     Negative controls (scratch src edits, each must turn this test red):
     drop the l2_lookup_errors bump in access_l2_miss_account; move it outside
     the l2_miss_counted guard; count a backoff-skipped GET as a lookup error;
-    drop the is_store gate in l2_account so a DEL/tag op counts as a SET."""
+    drop the is_store gate in l2_account so a DEL/tag op counts as a SET;
+    drop the access_l2_backoff call after the Vary marker GET; drop the
+    l2_backoff_counted latch in access_l2_backoff."""
     stamp = int(time.time() * 1000)
 
     def delta(before: tuple[int, int, int]) -> tuple[int, int, int]:
@@ -4072,6 +4074,45 @@ def test_l2_outcome_counters(ng: Nginx, origin: Origin, redis: RedisServer,
         finally:
             conn.close()
 
+    # --- Vary marker GET: failure and backoff skips ------------------------
+    # The marker GET counts as the request's L2 lookup and shares the
+    # once-per-request latches with the object GET. Request 1's marker GET
+    # pays the refused connect that arms the window: one lookup error, no
+    # object GET, and its two write-through SETs (object and marker) skip.
+    # The warm leg is marker-skip-only: a 1s-old L1 marker arms the
+    # revalidation GET, which the open window skips, and the request is
+    # served from the resident L1 node without any object GET or SET. The
+    # cold leg skips both the marker GET and the object GET (one count) plus
+    # its two write-through SETs. Accept-Language with v=al gives a real
+    # variant split (a Vary: Accept-Encoding on an unencoded body does not).
+    conn = http.client.HTTPConnection("127.0.0.1", ng.port,
+                                      timeout=HTTP_TIMEOUT)
+    try:
+        lang = {"Accept-Language": "en"}
+        warm = f"/avbackoff/warm-{stamp}?v=al"
+        before = _l2_outcomes(ng)
+        s, _, _ = _fetch_keepalive(conn, warm, lang)  # arms, fills L1
+        assert s == 200
+        settle(before, (1, 0, 2),
+               "cold varied miss whose marker GET armed the window")
+        time.sleep(0.8)  # marker age >= cache_turbo_vary_marker_revalidate
+        before = _l2_outcomes(ng)
+        s, _, h = _fetch_keepalive(conn, warm, lang)
+        assert s == 200 and h.get("x-ct-status") == "HIT", \
+            f"warm marker revalidation in the window: {s} {h}"
+        settle(before, (0, 0, 1),
+               "warm Vary marker hit whose revalidation GET was skipped")
+        before = _l2_outcomes(ng)
+        s, _, h = _fetch_keepalive(conn, f"/avbackoff/cold-{stamp}?v=al",
+                                   lang)
+        assert s == 200 and h.get("x-ct-status") != "HIT", \
+            f"cold varied miss in the window: {s} {h}"
+        settle(before, (0, 0, 3),
+               "cold varied miss inside the window (marker GET + object GET "
+               "skip once, object + marker write-through SET skips)")
+    finally:
+        conn.close()
+
     # --- lock-ON cold miss whose GET is refused (-NOPERM) ------------------
     # /coldl2/ parks on the L2 GET and then on the cross-node NX lock (the
     # lock SET still works), so the access handler re-enters from the top;
@@ -4092,13 +4133,22 @@ def test_l2_outcome_counters(ng: Nginx, origin: Origin, redis: RedisServer,
     port = ng.port + PORT_OFFSETS["redis_dirty_reply"]
     peer = _PlantedRedis(port, "nil", "ok")
     peer.start()
+    # One keepalive client connection pins every leg to a single worker. A
+    # silent peer only fails soft (no connect backoff, so no backoff-skip on
+    # the write-through SET) on a POOLED upstream connection; on a fresh one
+    # the unanswered GET counts as an unconnected failure and arms the
+    # window. Fresh client connections spread legs over workers and made the
+    # GET-timeout leg depend on which worker had a pooled connection.
+    pconn = http.client.HTTPConnection("127.0.0.1", ng.port,
+                                       timeout=HTTP_TIMEOUT)
     try:
         # GET failures count once per request (the SET answers normally)
         for get_mode, what in (("garbage", "garbage GET reply"),
                                ("silent", "GET timeout")):
             peer.modes[b"GET"] = get_mode
             before = _l2_outcomes(ng)
-            s, _, _ = fetch(ng.port, f"/redisdirty/get-{get_mode}-{stamp}")
+            s, _, _ = _fetch_keepalive(
+                pconn, f"/redisdirty/get-{get_mode}-{stamp}")
             assert s == 200
             settle(before, (1, 0, 0), f"Redis {what}")
 
@@ -4108,17 +4158,19 @@ def test_l2_outcome_counters(ng: Nginx, origin: Origin, redis: RedisServer,
                                ("silent", "SET timeout")):
             peer.modes[b"SET"] = set_mode
             before = _l2_outcomes(ng)
-            s, _, _ = fetch(ng.port, f"/redisdirty/set-{set_mode}-{stamp}")
+            s, _, _ = _fetch_keepalive(
+                pconn, f"/redisdirty/set-{set_mode}-{stamp}")
             assert s == 200
             settle(before, (0, 1, 0), f"Redis {what}")
 
         # control: the same peer answering both normally counts nothing
         peer.modes[b"SET"] = "ok"
         before = _l2_outcomes(ng)
-        s, _, _ = fetch(ng.port, f"/redisdirty/clean-{stamp}")
+        s, _, _ = _fetch_keepalive(pconn, f"/redisdirty/clean-{stamp}")
         assert s == 200
         settle(before, (0, 0, 0), "Redis planted peer, well-formed replies")
     finally:
+        pconn.close()
         peer.stop()
     drain_origin(origin)
 
