@@ -19,6 +19,7 @@
 #include <ngx_core.h>
 #include <ngx_http.h>
 #include <ngx_md5.h>
+#include <pthread.h>
 
 
 /* Digest-derived cache keys are an integrity boundary: ignoring a failed
@@ -812,22 +813,37 @@ typedef struct {
     ngx_atomic_t             other;
 } ngx_http_cache_turbo_vhost_backend_t;
 
+#define NGX_HTTP_CACHE_TURBO_REACH_QUEUE      4
+
+typedef struct {
+    ngx_uint_t               seconds;
+    uint32_t                 suppressed;
+    uint32_t                 generation;
+    u_char                   kind;
+    u_char                   reason;
+} ngx_http_cache_turbo_reach_event_t;
+
 /* CT-STATS-REACHABILITY-LOG: one backend's passive reachability state in a
- * vhost slot, shared by every worker and updated only by compare-and-swap.
+ * vhost slot shared by every worker.
  *
- * outage: 0 = no open outage; otherwise (u32 start second << 32) | u32
- *         failures (>= 1, saturating). Start and count share one word so the
- *         claim, every repeat and the recovery are single CASes and the
- *         recovery winner reads both atomically.
- * logged: ngx_current_msec of the last record of the outage (the initial
- *         error or a summary); raised before a claim, CAS-advanced by the one
- *         summary winner per interval.
- * Both use the monotonic ngx_current_msec, so a wall-clock step never stalls
- * or floods records. The 64-bit packing relies on the module's 64-bit-atomic
- * build gate (NGX_HTTP_CACHE_TURBO_BREAKER_PROBE_STAMP_BITS). */
+ * outage: (u32 generation << 32) | u32 saturating failure count. Zero count
+ *         means closed; the retained generation changes on every open.
+ *         Repeats count with CAS and need neither mutex on an empty FIFO
+ *         unless they may produce a summary.
+ * The writer mutex protects transitions, clocks and the FIFO. The drain
+ * mutex elects a single emitter without holding the writer during I/O.
+ * The queue stores payload only; identity and backend belong to this bucket.
+ * head and tail advance by two; the low bit of tail journals a prepared
+ * open/recovery until its transition is published. */
 typedef struct {
     ngx_atomic_t             outage;
     ngx_atomic_t             logged;
+    ngx_msec_t               started;
+    pthread_mutex_t          writer;
+    pthread_mutex_t          drain;
+    ngx_atomic_t             head;
+    ngx_atomic_t             tail;
+    ngx_http_cache_turbo_reach_event_t queue[NGX_HTTP_CACHE_TURBO_REACH_QUEUE];
 } ngx_http_cache_turbo_vhost_reach_t;
 
 #define NGX_HTTP_CACHE_TURBO_REACH_REDIS      0
@@ -3304,12 +3320,12 @@ void ngx_http_cache_turbo_shm_l2_store_failed(
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_uint_t reason);
 
 /* CT-STATS-REACHABILITY-LOG: passive per-vhost backend reachability records.
- * The transitions are pure CAS state on slot->reach[backend] (see
- * ngx_http_cache_turbo_vhost_reach_t); vhost_reach() maps a terminal outcome
- * onto them and writes at most one redacted record to ngx_cycle->log.
+ * vhost_reach() maps a terminal outcome to slot->reach[backend] and admits
+ * at most one redacted record. A single emitter drains each bucket in
+ * transition order to ngx_cycle->log.
  * reason is an NGX_HTTP_CACHE_TURBO_L2_REASON_* value or REACH_TRANSPORT
  * (origin); NONE counts as a success only when `proven` (a reply framed at
- * its boundary, or an origin response header). */
+ * its boundary, or a usable origin response). */
 #define NGX_HTTP_CACHE_TURBO_REACH_TRANSPORT  7
 
 #define NGX_HTTP_CACHE_TURBO_REACH_NONE       0
@@ -3317,17 +3333,6 @@ void ngx_http_cache_turbo_shm_l2_store_failed(
 #define NGX_HTTP_CACHE_TURBO_REACH_SUMMARY    2
 #define NGX_HTTP_CACHE_TURBO_REACH_RECOVER    3
 
-typedef struct {
-    ngx_uint_t               suppressed;  /* failures after the first one */
-    ngx_uint_t               seconds;     /* outage duration so far       */
-} ngx_http_cache_turbo_reach_event_t;
-
-ngx_uint_t ngx_http_cache_turbo_reach_fail(
-    ngx_http_cache_turbo_vhost_reach_t *b, ngx_msec_t now,
-    ngx_msec_t interval, ngx_http_cache_turbo_reach_event_t *ev);
-ngx_uint_t ngx_http_cache_turbo_reach_ok(
-    ngx_http_cache_turbo_vhost_reach_t *b, ngx_msec_t now,
-    ngx_http_cache_turbo_reach_event_t *ev);
 void ngx_http_cache_turbo_vhost_reach(ngx_http_cache_turbo_loc_conf_t *clcf,
     ngx_http_cache_turbo_vhost_slot_t *slot, ngx_uint_t backend,
     ngx_uint_t reason, ngx_uint_t proven);

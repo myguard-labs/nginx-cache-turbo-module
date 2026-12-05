@@ -5,10 +5,12 @@ Changes with the nginx-cache-turbo-module (unreleased)
        error-log record when Redis, memcached or the origin becomes
        unreachable for a vhost, a summary with the outage age and suppressed
        failure count at most once per interval, and one notice when a proven
-       success ends the outage. Records carry only the zone, vhost identity,
-       backend and reason, never an address, port, credential, URI, key or
-       Host. An origin 5xx is telemetry only, and an idle backend logs no
-       recovery until request traffic proves it.
+       success ends the outage for the same zone, vhost and backend category.
+       An origin notice does not mean a particular origin endpoint recovered.
+       Records carry only the zone, vhost identity, backend and reason, never
+       an address, port, credential, URI, key or Host. An origin 5xx is
+       telemetry only, and an idle backend logs no recovery until request
+       traffic proves it.
 
     *) Bugfix: a reload that reuses a zone registered its new vhost
        identities (slots, registry count and drops) while nginx could still

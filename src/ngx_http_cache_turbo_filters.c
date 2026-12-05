@@ -1181,12 +1181,14 @@ ngx_http_cache_turbo_header_filter_account_origin(ngx_http_request_t *r,
         (void) ngx_atomic_fetch_add(&slot->origin_http_5xx, 1);
     }
 
-    /* CT-STATS-REACHABILITY-LOG: a response header from the origin, 5xx
-     * included, proves its transport reachable; a returned 5xx stays
-     * telemetry and never opens an outage. */
-    ngx_http_cache_turbo_vhost_reach(clcf, slot,
-                                     NGX_HTTP_CACHE_TURBO_REACH_ORIGIN,
-                                     NGX_HTTP_CACHE_TURBO_L2_REASON_NONE, 1);
+    /* A usable origin response, including a 5xx, proves reachability. A
+     * zeroed pre-resolution state is not a response. A failed attempt can
+     * have a synthetic status, but the transport check above handles it. */
+    if (r->upstream->state != NULL && r->upstream->state->status != 0) {
+        ngx_http_cache_turbo_vhost_reach(clcf, slot,
+                                         NGX_HTTP_CACHE_TURBO_REACH_ORIGIN,
+                                         NGX_HTTP_CACHE_TURBO_L2_REASON_NONE, 1);
+    }
 }
 
 

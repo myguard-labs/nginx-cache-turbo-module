@@ -242,8 +242,19 @@ inequality.
 options are errors. Zero disables vhost registration and automatic-name length
 validation. `NAME` must be well-formed UTF-8. Without `vhosts=`, a fresh
 mapping whose slab cannot hold the default registry drops the identities that
-do not fit and the cache still starts; an explicit `vhosts=N`, including
-`vhosts=64`, makes that startup fail instead.
+do not fit and the cache still starts. At startup and reload the default
+registry itself does not consume the last two wholly free slab pages. It
+can still use space on already assigned pages. Later zone allocations,
+including the W-TinyLFU frequency sketch, can use those pages. This leaves
+headroom at registration, not guaranteed capacity for a response. An
+explicit `vhosts=N`, including `vhosts=64`, does not apply the reserve and
+fails startup if the registry does not fit.
+
+The per-backend reachability writer and fixed record queue increase the size
+of each vhost slot.
+For tightly sized zones with explicit `vhosts=N`, run `nginx -t` with the new
+module and production configuration before deployment. Increase the zone
+`SIZE` and recheck if the registry no longer fits.
 
 A changed `vhosts=` value takes effect only with a new shared mapping. When
 nginx reuses the mapping on reload (same zone name and `SIZE`), the reload is
@@ -362,8 +373,9 @@ counts one refused distinct identity per configuration load (start or reload).
 An identity is refused when the registry is at capacity, or on a reload that
 reuses the mapping when the slab has no room for its slot or the registry
 table: cached entries own that memory, so the reload proceeds without evicting
-entries and leaves the identity unbound. A fresh mapping without `vhosts=`
-refuses identities the same way when its slab runs out. A fresh mapping with an
+entries and leaves the identity unbound. An implicit registry also refuses
+identities at startup or reload when it cannot allocate without consuming
+protected free pages. A fresh mapping with an
 explicit `vhosts=N` that cannot hold its slots still fails startup. Drops count
 per configuration load,
 not distinct identities over the zone lifetime: an identity that stays
@@ -419,18 +431,31 @@ name and the vhost identity of the slot (see [Configured vhost
 identities](#configured-vhost-identities)); `backend` is `redis`, `memcached`
 or `origin`.
 
+The zone and vhost values use JSON string escaping. A quoted value that
+would exceed 768 bytes is replaced as a whole by the unquoted token `-`,
+so the record fits the error log without cutting an escape or field.
+
 | Kind | Level | Exact format |
 |---|---|---|
 | unreachable | `error` | `cache_turbo: backend unreachable: zone="ZONE" vhost="VHOST" backend=BACKEND reason=REASON` |
 | still unreachable | `error` | `cache_turbo: backend still unreachable: zone="ZONE" vhost="VHOST" backend=BACKEND reason=REASON outage=Ns suppressed=K` |
 | recovered | `notice` | `cache_turbo: backend recovered: zone="ZONE" vhost="VHOST" backend=BACKEND outage=Ns suppressed=K` |
 
-`REASON` is the reason of the failure that produced the record: `connect`,
-`timeout`, `protocol` or `auth_tls` for Redis and memcached, `transport` for
-the origin. `outage=Ns` is the whole seconds since the outage opened.
-`suppressed=K` is the number of failures that did not get their own record:
-cumulative since the outage opened for a summary, and the exact total minus
-the one failure that opened it for a recovery.
+Set the cycle's `error_log` level to `notice` or more verbose to see recovery
+records. A level of `warn` or `error` still shows the outage errors but filters
+out recovery notices.
+
+`REASON` identifies the failure that produced the record. Redis and
+memcached can report `connect`, `timeout` or `protocol`. Only Redis can
+report `auth_tls`, and the origin reports `transport`.
+`outage=Ns` is the whole seconds since the outage opened,
+measured in milliseconds before rounding down. The native monotonic clock
+distinguishes earlier observations across timer rollover within its signed
+half range.
+`suppressed=K` is the cumulative number of terminal reachability failures
+after the opening failure. A summary includes the failure that triggered
+it, and a recovery reports the final total. This is not a count of lost
+log records. The count saturates at 4,294,967,294.
 
 Never logged: the endpoint host or address, the port, any password or `AUTH`
 value, a DSN or URL, the request URI, the cache key, the `Host` header, the
@@ -439,16 +464,18 @@ formatter has no access to the endpoint configuration or the request.
 
 ### Rate-limit semantics
 
-- The first failure of a closed bucket opens the outage and writes exactly one
+- The first failure of a closed bucket opens the outage and queues one
   `unreachable` record (none when the interval is `off`).
-- Later failures only count. At most one `still unreachable` record is written
-  per interval per (vhost, backend); with several workers racing, a single
-  winner writes it and the others stay silent.
+- Later failures count. A `still unreachable` record is due only after the
+  interval in force for the current location has elapsed since the previous
+  record for that (zone, vhost, backend) finished, or since the outage opened
+  if no record was written. No new summary is due while that outage's opening
+  record or previous summary is queued or being written.
 - The interval is measured on the monotonic clock shared by all workers, so a
   wall-clock step does not change record spacing.
-- `off` writes nothing but the outage state still moves, so an
-  open/recover pairing stays continuous across a reload that switches the
-  interval on or off.
+- `off` neither queues nor writes records, but it still updates outage
+  state. Switching the interval off does not cancel records already
+  admitted by enabled locations.
 - A reload that reuses the zone keeps an open outage and its last-record
   mark: new workers continue the summaries and the first proven success logs
   one `recovered` with the original start.
@@ -457,10 +484,16 @@ formatter has no access to the endpoint configuration or the request.
 
 Each (vhost, backend) pair has its own outage. Only a proven success of the
 same backend for the same vhost closes it, with exactly one `recovered`
-record:
+record when enabled. An admitted summary remains ahead of that recovery.
+An observation that has not admitted a summary cannot produce one after its
+outage closes.
+
+A proven success is one of the following.
 
 - Redis and memcached: a reply that was framed cleanly at its boundary
   (a hit, a miss or a stored acknowledgement).
+- Redis also accepts a SCAN or SSCAN walk that reaches a validated zero
+  cursor. A partial, failed or detached walk does not prove recovery.
 - Origin: a response header that is not a transport failure.
 
 L1 hits, connect-backoff skips, a framed error reply or a local failure
@@ -468,12 +501,30 @@ L1 hits, connect-backoff skips, a framed error reply or a local failure
 The backoff skip is not a failure: the failure that started the backoff
 already owns the record.
 
-### Origin 5xx is telemetry only
+### Slow log destinations
+
+Each zone, vhost and backend bucket shares a four-record FIFO, including
+the record being written. Separate outages never merge, even when their
+records have the same text. One worker takes responsibility for draining a
+bucket in order to its cycle log. That worker can still stall in nginx's
+synchronous log write. Competing workers can queue records without waiting
+for the sink while the bucket has room. When the FIFO is full, only calls
+that need to add a record to that bucket wait for room instead of losing
+records. A permanently stalled sink can therefore block those calls.
+
+A proven success or repeat failure at an enabled location can take over
+pending records in its bucket without making a new record. If the previous
+emitter died, the new one retries the unacknowledged head. A destination may
+see a duplicate if the previous write reached it before the worker died.
+The queue is not persistent and does not change nginx's log-level filtering
+or write-error handling.
+
+### Origin 5xx proves reachability
 
 An origin that answers `5xx` was reachable: it counts in `http_5xx` and in
-`backend_errors` as before, proves the transport and can recover an open
-outage, but it never opens one and never writes a reachability record. Only a
-transport failure (no usable response) is an origin outage.
+`backend_errors` as before and can log `recovered` for an open outage. It
+never logs `unreachable` or `still unreachable`. Only a transport failure
+(no usable response) opens or extends an origin outage.
 
 ### Passive-health limits
 
@@ -481,5 +532,6 @@ The records reflect observed request traffic only. There is no active probing,
 health-check connection or timer. A backend that is down while no request
 needs it logs nothing new, and an idle backend never logs `recovered` until a
 request reaches it and succeeds; the `outage=` age of that eventual record
-then includes the idle time. A low-traffic vhost can therefore show
-`still unreachable` less often than the interval, never more often.
+then includes the idle time. Low traffic can make summaries less frequent.
+For each (zone, vhost, backend) bucket, the reporting location's effective
+interval sets the minimum spacing between `still unreachable` summaries.

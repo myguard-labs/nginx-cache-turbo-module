@@ -5254,12 +5254,12 @@ ngx_http_cache_turbo_redis_l2_account(ngx_http_cache_turbo_redis_op_t *op)
         return;
     }
 
-    /* CT-STATS-REACHABILITY-LOG: the same terminal outcome drives the
-     * vhost's Redis reachability record; only a reply framed at its
-     * boundary (op->clean) with no failure proves the peer reachable. */
+    /* A walk proves reachability by completing at cursor zero. It does not
+     * set clean, which controls connection reuse for other framed replies. */
     ngx_http_cache_turbo_vhost_reach(op->clcf, op->vhost,
                                      NGX_HTTP_CACHE_TURBO_REACH_REDIS,
-                                     op->reason, op->clean);
+                                     op->reason, op->is_scan
+                                         ? op->scan_status == NGX_OK : op->clean);
 
     b = &op->vhost->redis;
 

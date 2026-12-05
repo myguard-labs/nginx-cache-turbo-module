@@ -283,16 +283,18 @@ check_mirror 'L2 reason enum and first-wins macro' \
 	"$(l2_reason_text "$HDR_INT")" "$(l2_reason_text "$SHIM")"
 for struct_name in \
 	ngx_http_cache_turbo_vhost_backend_t \
+	ngx_http_cache_turbo_reach_event_t \
 	ngx_http_cache_turbo_vhost_reach_t \
 	ngx_http_cache_turbo_vhost_slot_t; do
 	check_mirror "$struct_name" \
 		"$(extract_struct "$HDR_SRC" "$struct_name" | tail -n +2)" \
 		"$(extract_struct "$SHIM" "$struct_name" | tail -n +2)"
 done
-# CT-STATS-REACHABILITY-LOG: the reach[] backend indices l2_account passes.
-check_mirror 'reachability backend indices' \
-	"$(grep -E '^#define NGX_HTTP_CACHE_TURBO_REACH_(REDIS|MEMCACHED|ORIGIN|BACKENDS) ' "$HDR_SRC")" \
-	"$(grep -E '^#define NGX_HTTP_CACHE_TURBO_REACH_(REDIS|MEMCACHED|ORIGIN|BACKENDS) ' "$SHIM")"
+# CT-STATS-REACHABILITY-LOG: backend indices and the bucket queue's size.
+reach_defines='^#define NGX_HTTP_CACHE_TURBO_REACH_(REDIS|MEMCACHED|ORIGIN|BACKENDS|QUEUE) '
+check_mirror 'reachability backend indices and queue capacity' \
+	"$(grep -E "$reach_defines" "$HDR_SRC")" \
+	"$(grep -E "$reach_defines" "$SHIM")"
 
 mutate_exact() {
 	from="$1"

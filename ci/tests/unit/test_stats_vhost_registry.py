@@ -30,6 +30,7 @@ def production():
     types = []
     for name in (
         "ngx_http_cache_turbo_vhost_backend_t",
+        "ngx_http_cache_turbo_reach_event_t",
         "ngx_http_cache_turbo_vhost_reach_t",
         "ngx_http_cache_turbo_vhost_slot_t",
         "ngx_http_cache_turbo_shctx_t",
@@ -44,6 +45,8 @@ def production():
         "ngx_http_cache_turbo_zone_mutex",
         "NGX_HTTP_CACHE_TURBO_STRIPES",
         "NGX_HTTP_CACHE_TURBO_REACH_BACKENDS",
+        "NGX_HTTP_CACHE_TURBO_REACH_QUEUE",
+        "NGX_HTTP_CACHE_TURBO_VHOST_CACHE_PAGES",
         "NGX_HTTP_CACHE_TURBO_BREAKER_CLOSED",
         "NGX_HTTP_CACHE_TURBO_FAULT_DISARMED",
         "NGX_HTTP_CACHE_TURBO_SKETCH_ROWS",
@@ -69,7 +72,11 @@ def production():
                 "vhost_same",
                 "vhost_find",
                 "vhost_validate",
+                "reach_writers_destroy",
+                "reach_writers_init",
+                "vhost_alloc_locked",
                 "vhost_register_locked",
+                "vhost_register",
                 "vhost_bind",
                 "vhost_commit",
                 "shm_init_zone",
@@ -90,6 +97,8 @@ def run(output):
     types, implementation = production()
     mutation = os.environ.get("REGISTRY_MUTATION", "")
     changes = {
+        "cache_headroom": ("p != NULL && implicit && pool->pfree < before",
+                           "p != NULL && implicit && pool->pfree > before"),
         "capacity": ("sh->vhost_capacity != ctx->vhost_capacity", "((void) sh, 0)"),
         "drops": ("zone mutex. */\n            drops++;", "zone mutex. */\n            (void) drops;"),
         "reload_slab_error": ("if (slot == NULL && lenient) {", "if (slot == NULL && lenient > 1) {"),
@@ -126,11 +135,13 @@ def run(output):
     command = [
         *shlex.split(os.environ.get("CC", "cc")),
         "-std=c11",
+        "-D_POSIX_C_SOURCE=200809L",
         "-O0",
         "-g",
         "-Wall",
         "-Wextra",
         "-Werror",
+        "-pthread",
         *shlex.split(os.environ.get("UNIT_CFLAGS", "")),
         "-I" + str(output),
         str(ROOT / "ci/tests/unit/test_stats_vhost_registry.c"),
@@ -156,7 +167,9 @@ def run(output):
     }
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print("compile:", shlex.join(command), flush=True)
-    subprocess.run([str(binary)], check=True)
+    # A regression can block on a lock deliberately held across reload.
+    # The binary has no descendants, so kill and reap it on timeout.
+    subprocess.run([str(binary)], check=True, timeout=30)
 
 
 if __name__ == "__main__":

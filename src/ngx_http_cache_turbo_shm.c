@@ -170,11 +170,86 @@ ngx_http_cache_turbo_vhost_validate(ngx_http_cache_turbo_zone_t *ctx)
 }
 
 
+static void
+ngx_http_cache_turbo_reach_writers_destroy(ngx_http_cache_turbo_vhost_slot_t *slot,
+    ngx_uint_t count)
+{
+    while (count != 0) {
+        count--;
+        (void) pthread_mutex_destroy(&slot->reach[count].drain);
+        (void) pthread_mutex_destroy(&slot->reach[count].writer);
+    }
+}
+
+
+static int
+ngx_http_cache_turbo_reach_writers_init(ngx_http_cache_turbo_vhost_slot_t *slot)
+{
+    int                  err;
+    ngx_uint_t           i;
+    pthread_mutexattr_t  attr;
+
+    err = pthread_mutexattr_init(&attr);
+    if (err != 0) {
+        return err;
+    }
+
+    err = pthread_mutexattr_setpshared(&attr, PTHREAD_PROCESS_SHARED);
+    if (err == 0) {
+        err = pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_ROBUST);
+    }
+
+    for (i = 0; err == 0 && i < NGX_HTTP_CACHE_TURBO_REACH_BACKENDS; i++) {
+        err = pthread_mutex_init(&slot->reach[i].writer, &attr);
+        if (err == 0) {
+            err = pthread_mutex_init(&slot->reach[i].drain, &attr);
+            if (err != 0) {
+                (void) pthread_mutex_destroy(&slot->reach[i].writer);
+            }
+        }
+        if (err != 0) {
+            ngx_http_cache_turbo_reach_writers_destroy(slot, i);
+            break;
+        }
+    }
+
+    (void) pthread_mutexattr_destroy(&attr);
+    return err;
+}
+
+
+/* A small cache entry can need separate slab pages for its node and body.
+ * The implicit registry leaves room for both without denying allocations
+ * that fit already assigned pages. The zone mutex makes the page delta and
+ * any rollback private, so no cache allocation or eviction is needed here. */
+#define NGX_HTTP_CACHE_TURBO_VHOST_CACHE_PAGES  2
+
+static void *
+ngx_http_cache_turbo_vhost_alloc_locked(ngx_slab_pool_t *pool,
+    size_t size, ngx_flag_t implicit)
+{
+    void       *p;
+    ngx_uint_t  before;
+
+    before = pool->pfree;
+    p = ngx_slab_alloc_locked(pool, size);
+    if (p != NULL && implicit && pool->pfree < before
+        && pool->pfree < NGX_HTTP_CACHE_TURBO_VHOST_CACHE_PAGES)
+    {
+        ngx_slab_free_locked(pool, p);
+        return NULL;
+    }
+
+    return p;
+}
+
+
 /* Caller holds the zone mutex. No fallible operation follows publication. */
 static ngx_int_t
 ngx_http_cache_turbo_vhost_register_locked(ngx_http_cache_turbo_zone_t *ctx,
-    ngx_uint_t reused)
+    ngx_uint_t reused, int *writer_err)
 {
+    int err;
     ngx_http_cache_turbo_vhost_slot_t *staged[1024], **slots, *slot;
     ngx_http_cache_turbo_vhost_binding_t **pending;
     ngx_uint_t i, count, old_count, nelts, drops, lenient;
@@ -193,8 +268,9 @@ ngx_http_cache_turbo_vhost_register_locked(ngx_http_cache_turbo_zone_t *ctx,
     count = old_count;
     slots = sh->vhost_slots;
     if (slots == NULL) {
-        slots = ngx_slab_alloc_locked(pool,
-                           ctx->vhost_capacity * sizeof(*slots));
+        slots = ngx_http_cache_turbo_vhost_alloc_locked(pool,
+                           ctx->vhost_capacity * sizeof(*slots),
+                           ctx->vhost_capacity_implicit);
         if (slots == NULL && !lenient) {
             return NGX_ERROR;
         }
@@ -227,8 +303,18 @@ ngx_http_cache_turbo_vhost_register_locked(ngx_http_cache_turbo_zone_t *ctx,
             drops++;
             continue;
         }
-        slot = ngx_slab_alloc_locked(pool,
-                                  sizeof(*slot) + pending[i]->identity.len);
+        slot = ngx_http_cache_turbo_vhost_alloc_locked(pool,
+                                  sizeof(*slot) + pending[i]->identity.len,
+                                  ctx->vhost_capacity_implicit);
+        if (slot != NULL) {
+            ngx_memzero(slot, sizeof(*slot));
+            err = ngx_http_cache_turbo_reach_writers_init(slot);
+            if (err != 0) {
+                *writer_err = err;
+                ngx_slab_free_locked(pool, slot);
+                slot = NULL;
+            }
+        }
         if (slot == NULL && lenient) {
             /* Leave this identity unbound instead of failing the load or
              * evicting entries; the next configuration load retries it. */
@@ -237,14 +323,16 @@ ngx_http_cache_turbo_vhost_register_locked(ngx_http_cache_turbo_zone_t *ctx,
         }
         if (slot == NULL) {
             while (count > old_count) {
-                ngx_slab_free_locked(pool, staged[--count]);
+                slot = staged[--count];
+                ngx_http_cache_turbo_reach_writers_destroy(slot,
+                                      NGX_HTTP_CACHE_TURBO_REACH_BACKENDS);
+                ngx_slab_free_locked(pool, slot);
             }
             if (sh->vhost_slots == NULL) {
                 ngx_slab_free_locked(pool, slots);
             }
             return NGX_ERROR;
         }
-        ngx_memzero(slot, sizeof(*slot));
         slot->identity.len = pending[i]->identity.len;
         slot->identity.data = (u_char *) (slot + 1);
         if (slot->identity.len) {
@@ -269,11 +357,33 @@ ngx_http_cache_turbo_vhost_register_locked(ngx_http_cache_turbo_zone_t *ctx,
 
 
 static ngx_int_t
+ngx_http_cache_turbo_vhost_register(ngx_shm_zone_t *shm_zone, ngx_uint_t reused)
+{
+    int                           writer_err;
+    ngx_int_t                     rc;
+    ngx_uint_t                    level;
+    ngx_http_cache_turbo_zone_t  *ctx = shm_zone->data;
+
+    writer_err = 0;
+    ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(ctx));
+    rc = ngx_http_cache_turbo_vhost_register_locked(ctx, reused, &writer_err);
+    ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(ctx));
+
+    if (writer_err != 0) {
+        level = rc == NGX_OK ? NGX_LOG_ERR : NGX_LOG_EMERG;
+        ngx_log_error(level, shm_zone->shm.log, writer_err,
+                      "cache_turbo: cannot initialize reachability mutex");
+    }
+
+    return rc;
+}
+
+
+static ngx_int_t
 ngx_http_cache_turbo_vhost_bind(ngx_shm_zone_t *shm_zone, ngx_uint_t reused)
 {
     ngx_http_cache_turbo_zone_t *ctx = shm_zone->data;
     ngx_http_cache_turbo_shctx_t *sh;
-    ngx_int_t rc;
 
     sh = ngx_http_cache_turbo_zone_sh(ctx);
     if (sh->vhost_capacity != ctx->vhost_capacity) {
@@ -295,10 +405,7 @@ ngx_http_cache_turbo_vhost_bind(ngx_shm_zone_t *shm_zone, ngx_uint_t reused)
         ctx->vhost_commit_pending = 1;
         return NGX_OK;
     }
-    ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(ctx));
-    rc = ngx_http_cache_turbo_vhost_register_locked(ctx, 0);
-    ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(ctx));
-    return rc;
+    return ngx_http_cache_turbo_vhost_register(shm_zone, 0);
 }
 
 
@@ -308,16 +415,12 @@ static ngx_int_t
 ngx_http_cache_turbo_vhost_commit(ngx_shm_zone_t *shm_zone)
 {
     ngx_http_cache_turbo_zone_t *ctx = shm_zone->data;
-    ngx_int_t rc;
 
     if (!ctx->vhost_commit_pending) {
         return NGX_OK;
     }
     ctx->vhost_commit_pending = 0;
-    ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(ctx));
-    rc = ngx_http_cache_turbo_vhost_register_locked(ctx, 1);
-    ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(ctx));
-    return rc;
+    return ngx_http_cache_turbo_vhost_register(shm_zone, 1);
 }
 
 
@@ -2417,109 +2520,299 @@ ngx_http_cache_turbo_shm_l2_store_failed(
 }
 
 
-/* CT-STATS-REACHABILITY-LOG: the packed `outage` word, see
- * ngx_http_cache_turbo_vhost_reach_t in module.h. */
-#define NGX_HTTP_CACHE_TURBO_REACH_COUNT  ((ngx_atomic_uint_t) 0xffffffff)
+/* Count and generation occupy one native 64-bit CAS word. */
+#define NGX_HTTP_CACHE_TURBO_REACH_COUNT  ((ngx_atomic_uint_t) UINT32_MAX)
+#define NGX_HTTP_CACHE_TURBO_REACH_GEN    ((ngx_atomic_uint_t) 1 << 32)
+#define NGX_HTTP_CACHE_TURBO_REACH_STEP   ((ngx_atomic_uint_t) 2)
+#define NGX_HTTP_CACHE_TURBO_REACH_PREP   ((ngx_atomic_uint_t) 1)
+
+static ngx_msec_t
+ngx_http_cache_turbo_reach_now(void)
+{
+#if (NGX_HAVE_CLOCK_MONOTONIC)
+    struct timespec  ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (ngx_msec_t) ts.tv_sec * 1000 + (ngx_msec_t) ts.tv_nsec / 1000000;
+    }
+#endif
+
+    ngx_time_update();
+    return ngx_current_msec;
+}
+
+
+static ngx_http_cache_turbo_reach_event_t *
+ngx_http_cache_turbo_reach_queue_at(ngx_http_cache_turbo_vhost_reach_t *b,
+    ngx_atomic_uint_t pos)
+{
+    return &b->queue[(pos / NGX_HTTP_CACHE_TURBO_REACH_STEP)
+                    % NGX_HTTP_CACHE_TURBO_REACH_QUEUE];
+}
+
+
+static void
+ngx_http_cache_turbo_reach_publish(ngx_atomic_t *word,
+    ngx_atomic_uint_t next)
+{
+    /* The writer owns this word. Use nginx's full-barrier CAS so an
+     * owner-death observer cannot see a cursor ahead of its payload/state. */
+    (void) ngx_atomic_cmp_set(word, *word, next);
+}
+
+
+static void
+ngx_http_cache_turbo_reach_finish(ngx_http_cache_turbo_vhost_reach_t *b,
+    ngx_uint_t published)
+{
+    ngx_atomic_uint_t  pos;
+
+    pos = b->tail & ~NGX_HTTP_CACHE_TURBO_REACH_PREP;
+    ngx_http_cache_turbo_reach_publish(&b->tail,
+                         pos + (published ? NGX_HTTP_CACHE_TURBO_REACH_STEP : 0));
+}
+
+
+static ngx_int_t
+ngx_http_cache_turbo_reach_writer_lock(ngx_http_cache_turbo_vhost_reach_t *b)
+{
+    int                                 err;
+    ngx_atomic_uint_t                   outage;
+    ngx_http_cache_turbo_reach_event_t  *ev;
+
+    err = pthread_mutex_lock(&b->writer);
+
+    if (err == EOWNERDEAD) {
+        /* A transition snapshots its record before the outage CAS. Only a
+         * successful CAS commits a prepared record after owner death. */
+        if (b->tail & NGX_HTTP_CACHE_TURBO_REACH_PREP) {
+            ev = ngx_http_cache_turbo_reach_queue_at(b, b->tail);
+            outage = b->outage;
+            ngx_http_cache_turbo_reach_finish(b,
+                ev->generation == (uint32_t) (outage >> 32)
+                && ((outage & NGX_HTTP_CACHE_TURBO_REACH_COUNT) != 0)
+                   == (ev->kind == NGX_HTTP_CACHE_TURBO_REACH_OPEN));
+        }
+
+        err = pthread_mutex_consistent(&b->writer);
+        if (err != 0) {
+            (void) pthread_mutex_unlock(&b->writer);
+        }
+    }
+
+    if (err != 0) {
+        ngx_log_error(NGX_LOG_ALERT, ngx_cycle->log, err,
+                      "cache_turbo: cannot lock reachability mutex");
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
 
 static ngx_uint_t
-ngx_http_cache_turbo_reach_seconds(ngx_atomic_uint_t outage, ngx_msec_t now)
+ngx_http_cache_turbo_reach_repeat(ngx_http_cache_turbo_vhost_reach_t *b,
+    ngx_atomic_uint_t observed)
 {
-    /* u32 subtraction: exact across the start-second wrap. */
-    return (uint32_t) ((uint32_t) (now / 1000) - (uint32_t) (outage >> 32));
-}
+    ngx_atomic_uint_t  old, count;
 
-
-ngx_uint_t
-ngx_http_cache_turbo_reach_fail(ngx_http_cache_turbo_vhost_reach_t *b,
-    ngx_msec_t now, ngx_msec_t interval, ngx_http_cache_turbo_reach_event_t *ev)
-{
-    ngx_atomic_uint_t  old, set, last;
+    old = observed;
 
     for ( ;; ) {
-        old = b->outage;
+        count = old & NGX_HTTP_CACHE_TURBO_REACH_COUNT;
 
-        if (old == 0) {
-            /* Raise the record mark to now BEFORE the claim (CAS-max on the
-             * monotonic clock), so no repeater of the new outage can pair it
-             * with an older mark left by a previous one. A claim loser's raise
-             * is at most the same instant. 0 is a never-written mark. */
-            for ( ;; ) {
-                last = b->logged;
-                if ((last != 0 && (ngx_msec_int_t) (now - last) <= 0)
-                    || ngx_atomic_cmp_set(&b->logged, last, now))
-                {
-                    break;
-                }
-            }
-
-            set = ((ngx_atomic_uint_t) (uint32_t) (now / 1000) << 32) | 1;
-            if (ngx_atomic_cmp_set(&b->outage, 0, set)) {
-                ev->suppressed = 0;
-                ev->seconds = 0;
-                return NGX_HTTP_CACHE_TURBO_REACH_OPEN;
-            }
-
-            continue;
-        }
-
-        if ((old & NGX_HTTP_CACHE_TURBO_REACH_COUNT)
-            == NGX_HTTP_CACHE_TURBO_REACH_COUNT)
+        if (count == 0
+            || ((old ^ observed) & ~NGX_HTTP_CACHE_TURBO_REACH_COUNT) != 0)
         {
-            set = old;  /* saturated: the count stops, the outage stays */
-            break;
+            return 0;
         }
 
-        set = old + 1;
-        if (ngx_atomic_cmp_set(&b->outage, old, set)) {
-            break;
+        if (count == NGX_HTTP_CACHE_TURBO_REACH_COUNT
+            || ngx_atomic_cmp_set(&b->outage, old, old + 1))
+        {
+            return 1;
         }
-    }
 
-    if (interval == 0) {
-        return NGX_HTTP_CACHE_TURBO_REACH_NONE;
+        old = b->outage;
     }
-
-    /* One summary per interval: only the worker whose CAS advances the mark
-     * from the value it measured writes it. */
-    last = b->logged;
-    if ((ngx_msec_int_t) (now - last) < (ngx_msec_int_t) interval
-        || !ngx_atomic_cmp_set(&b->logged, last, now))
-    {
-        return NGX_HTTP_CACHE_TURBO_REACH_NONE;
-    }
-
-    ev->suppressed = (ngx_uint_t) ((set & NGX_HTTP_CACHE_TURBO_REACH_COUNT) - 1);
-    ev->seconds = ngx_http_cache_turbo_reach_seconds(set, now);
-    return NGX_HTTP_CACHE_TURBO_REACH_SUMMARY;
 }
 
 
-ngx_uint_t
-ngx_http_cache_turbo_reach_ok(ngx_http_cache_turbo_vhost_reach_t *b,
-    ngx_msec_t now, ngx_http_cache_turbo_reach_event_t *ev)
+static ngx_uint_t
+ngx_http_cache_turbo_reach_due(ngx_http_cache_turbo_vhost_reach_t *b,
+    ngx_msec_t now, ngx_msec_t interval)
 {
-    ngx_atomic_uint_t  old, cur;
+    return interval != 0
+           && (ngx_msec_int_t) (now - b->logged) >= (ngx_msec_int_t) interval;
+}
+
+
+static ngx_uint_t
+ngx_http_cache_turbo_reach_queue_full(ngx_http_cache_turbo_vhost_reach_t *b)
+{
+    return b->tail - b->head
+           == NGX_HTTP_CACHE_TURBO_REACH_QUEUE * NGX_HTTP_CACHE_TURBO_REACH_STEP;
+}
+
+
+static void
+ngx_http_cache_turbo_reach_enqueue(ngx_http_cache_turbo_vhost_reach_t *b,
+    ngx_uint_t kind, ngx_uint_t reason, ngx_atomic_uint_t outage,
+    ngx_msec_t elapsed)
+{
+    ngx_atomic_uint_t                   pos;
+    ngx_http_cache_turbo_reach_event_t  *ev;
+
+    pos = b->tail & ~NGX_HTTP_CACHE_TURBO_REACH_PREP;
+    ev = ngx_http_cache_turbo_reach_queue_at(b, pos);
+    ev->seconds = elapsed / 1000;
+    ev->suppressed = (uint32_t) ((outage & NGX_HTTP_CACHE_TURBO_REACH_COUNT) - 1);
+    ev->generation = (uint32_t) (outage >> 32);
+    ev->kind = (u_char) kind;
+    ev->reason = (u_char) reason;
+
+    /* A summary has no outage CAS; its FIFO publish is the commit.
+     * Open/recovery first mark the slot prepared, then perform their CAS. */
+    ngx_http_cache_turbo_reach_publish(&b->tail,
+                     pos + (kind == NGX_HTTP_CACHE_TURBO_REACH_SUMMARY
+                            ? NGX_HTTP_CACHE_TURBO_REACH_STEP
+                            : NGX_HTTP_CACHE_TURBO_REACH_PREP));
+}
+
+
+static ngx_int_t
+ngx_http_cache_turbo_reach_fail(ngx_http_cache_turbo_vhost_reach_t *b,
+    ngx_atomic_uint_t *observed, ngx_msec_t now, ngx_msec_t interval,
+    ngx_uint_t reason)
+{
+    ngx_atomic_uint_t                   old, opened;
+    ngx_msec_t                          elapsed;
+    ngx_http_cache_turbo_reach_event_t  *last;
 
     old = b->outage;
 
-    while (old != 0) {
-        if (ngx_atomic_cmp_set(&b->outage, old, 0)) {
-            ev->suppressed = (ngx_uint_t)
-                ((old & NGX_HTTP_CACHE_TURBO_REACH_COUNT) - 1);
-            ev->seconds = ngx_http_cache_turbo_reach_seconds(old, now);
-            return NGX_HTTP_CACHE_TURBO_REACH_RECOVER;
+    if ((*observed & NGX_HTTP_CACHE_TURBO_REACH_COUNT) == 0) {
+        /* This failure has not been counted. Linearize it now against the
+         * current state, even if another outage came and went while waiting. */
+        if ((old & NGX_HTTP_CACHE_TURBO_REACH_COUNT) == 0) {
+            if (interval != 0 && ngx_http_cache_turbo_reach_queue_full(b)) {
+                return NGX_AGAIN;
+            }
+
+            /* The writer owns this closed generation. Publish only after
+             * both clock fields are initialized for lockless repeaters. */
+            opened = (old + NGX_HTTP_CACHE_TURBO_REACH_GEN) | 1;
+            b->started = now;
+            b->logged = now;
+
+            if (interval != 0) {
+                ngx_http_cache_turbo_reach_enqueue(b,
+                    NGX_HTTP_CACHE_TURBO_REACH_OPEN, reason, opened, 0);
+            }
+
+            if (ngx_atomic_cmp_set(&b->outage, old, opened)) {
+                if (interval != 0) {
+                    ngx_http_cache_turbo_reach_finish(b, 1);
+                }
+                return NGX_OK;
+            }
+
+            if (interval != 0) {
+                ngx_http_cache_turbo_reach_finish(b, 0);
+            }
+            return NGX_OK;
         }
 
-        /* Retry only a concurrent repeat of the SAME outage (same start);
-         * a closed or re-opened outage is not this success's to close. */
-        cur = b->outage;
-        if ((cur >> 32) != (old >> 32)) {
-            break;
+        *observed = old;
+        if (!ngx_http_cache_turbo_reach_repeat(b, *observed)) {
+            return NGX_OK;
         }
-        old = cur;
+        old = b->outage;
     }
 
-    return NGX_HTTP_CACHE_TURBO_REACH_NONE;
+    if ((old & NGX_HTTP_CACHE_TURBO_REACH_COUNT) == 0
+        || ((old ^ *observed) & ~NGX_HTTP_CACHE_TURBO_REACH_COUNT) != 0
+        || !ngx_http_cache_turbo_reach_due(b, now, interval))
+    {
+        return NGX_OK;
+    }
+
+    elapsed = now - b->started;
+    if ((ngx_msec_int_t) elapsed < 0) {
+        return NGX_OK;
+    }
+
+    if (b->head != b->tail) {
+        last = ngx_http_cache_turbo_reach_queue_at(b,
+                                    b->tail - NGX_HTTP_CACHE_TURBO_REACH_STEP);
+        if (last->generation == (uint32_t) (old >> 32)
+            && last->kind != NGX_HTTP_CACHE_TURBO_REACH_RECOVER)
+        {
+            /* A current-generation open/summary has not completed yet.
+             * No summary is due until the interval after that completion. */
+            return NGX_OK;
+        }
+    }
+
+    if (ngx_http_cache_turbo_reach_queue_full(b)) {
+        return NGX_AGAIN;
+    }
+
+    ngx_http_cache_turbo_reach_enqueue(b, NGX_HTTP_CACHE_TURBO_REACH_SUMMARY,
+                                      reason, old, elapsed);
+    /* A lower bound for lockless repeaters. The FIFO suppresses earlier
+     * summaries while this record is pending and completion moves the mark. */
+    b->logged = now;
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_cache_turbo_reach_ok(ngx_http_cache_turbo_vhost_reach_t *b,
+    ngx_atomic_uint_t observed, ngx_msec_t now,
+    ngx_msec_t interval)
+{
+    ngx_atomic_uint_t  old, closed;
+    ngx_msec_t         elapsed;
+
+    closed = observed & ~NGX_HTTP_CACHE_TURBO_REACH_COUNT;
+    old = b->outage;
+
+    if ((old & ~NGX_HTTP_CACHE_TURBO_REACH_COUNT) != closed
+        || (old & NGX_HTTP_CACHE_TURBO_REACH_COUNT) == 0)
+    {
+        return NGX_OK;
+    }
+
+    elapsed = now - b->started;
+    if ((ngx_msec_int_t) elapsed < 0) {
+        return NGX_OK;
+    }
+
+    if (interval != 0 && ngx_http_cache_turbo_reach_queue_full(b)) {
+        return NGX_AGAIN;
+    }
+
+    /* Only repeats can change the count while the writer owns the bucket. */
+    while ((old & NGX_HTTP_CACHE_TURBO_REACH_COUNT) != 0) {
+        if (interval != 0) {
+            ngx_http_cache_turbo_reach_enqueue(b,
+                NGX_HTTP_CACHE_TURBO_REACH_RECOVER,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_NONE, old, elapsed);
+        }
+        if (ngx_atomic_cmp_set(&b->outage, old, closed)) {
+            if (interval != 0) {
+                ngx_http_cache_turbo_reach_finish(b, 1);
+            }
+            return NGX_OK;
+        }
+        old = b->outage;
+    }
+
+    if (interval != 0) {
+        ngx_http_cache_turbo_reach_finish(b, 0);
+    }
+    return NGX_OK;
 }
 
 
@@ -2561,21 +2854,204 @@ typedef char ngx_http_cache_turbo_reach_reasons_check
          == NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER + 1) ? 1 : -1];
 
 
+/* Leave at least 512 bytes for the nginx prefix, fixed message, two
+ * full-width counts, and line ending. This is a cycle log with no request log
+ * handler or errno suffix. Values are omitted whole rather than cut mid-escape. */
+#define NGX_HTTP_CACHE_TURBO_REACH_LOG_VALUE  768
+
+typedef char ngx_http_cache_turbo_reach_log_budget_check
+    [(2 * NGX_HTTP_CACHE_TURBO_REACH_LOG_VALUE + 512 <= NGX_MAX_ERROR_STR)
+      ? 1 : -1];
+
+
+static ngx_str_t
+ngx_http_cache_turbo_reach_label(ngx_str_t *raw, u_char *quoted)
+{
+    size_t     room;
+    uintptr_t  extra;
+    ngx_str_t  value = ngx_string("-");
+
+    room = NGX_HTTP_CACHE_TURBO_REACH_LOG_VALUE - 2;
+    if (raw->len > room) {
+        return value;
+    }
+
+    extra = ngx_escape_json(NULL, raw->data, raw->len);
+    if (extra > room - raw->len) {
+        return value;
+    }
+
+    quoted[0] = '"';
+    (void) ngx_escape_json(quoted + 1, raw->data, raw->len);
+    quoted[raw->len + extra + 1] = '"';
+    value.data = quoted;
+    value.len = raw->len + extra + 2;
+    return value;
+}
+
+
 /* The record carries only the configured zone name, the slot's configured
  * vhost identity, the fixed backend and reason names and two counts. It is
  * written to the cycle log, never r->connection->log, whose handler would
  * append the client, request line, Host and upstream address. */
+static void
+ngx_http_cache_turbo_reach_log(ngx_http_cache_turbo_loc_conf_t *clcf,
+    ngx_http_cache_turbo_vhost_slot_t *slot, ngx_uint_t backend,
+    const ngx_http_cache_turbo_reach_event_t *ev)
+{
+    u_char     zn[NGX_HTTP_CACHE_TURBO_REACH_LOG_VALUE];
+    u_char     vn[NGX_HTTP_CACHE_TURBO_REACH_LOG_VALUE];
+    ngx_str_t  zone, vhost;
+
+    const char  **backends = ngx_http_cache_turbo_reach_backends;
+    const char  **reasons = ngx_http_cache_turbo_reach_reasons;
+
+    zone = ngx_http_cache_turbo_reach_label(&clcf->shm_zone->shm.name, zn);
+    vhost = ngx_http_cache_turbo_reach_label(&slot->identity, vn);
+
+    switch (ev->kind) {
+    case NGX_HTTP_CACHE_TURBO_REACH_OPEN:
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                      "cache_turbo: backend unreachable: zone=%V "
+                      "vhost=%V backend=%s reason=%s",
+                      &zone, &vhost,
+                      backends[backend], reasons[ev->reason]);
+        break;
+
+    case NGX_HTTP_CACHE_TURBO_REACH_SUMMARY:
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                      "cache_turbo: backend still unreachable: zone=%V "
+                      "vhost=%V backend=%s reason=%s outage=%uis "
+                      "suppressed=%ui",
+                      &zone, &vhost,
+                      backends[backend], reasons[ev->reason], ev->seconds,
+                      (ngx_uint_t) ev->suppressed);
+        break;
+
+    case NGX_HTTP_CACHE_TURBO_REACH_RECOVER:
+        ngx_log_error(NGX_LOG_NOTICE, ngx_cycle->log, 0,
+                      "cache_turbo: backend recovered: zone=%V "
+                      "vhost=%V backend=%s outage=%uis suppressed=%ui",
+                      &zone, &vhost,
+                      backends[backend], ev->seconds, (ngx_uint_t) ev->suppressed);
+        break;
+
+    default:
+        break;
+    }
+}
+
+
+static void
+ngx_http_cache_turbo_reach_unlock(pthread_mutex_t *mutex)
+{
+    int  err;
+
+    err = pthread_mutex_unlock(mutex);
+    if (err != 0) {
+        ngx_log_error(NGX_LOG_ALERT, ngx_cycle->log, err,
+                      "cache_turbo: cannot unlock reachability mutex");
+    }
+}
+
+
+static int
+ngx_http_cache_turbo_reach_drain_try(pthread_mutex_t *mutex)
+{
+    int  err;
+
+    err = pthread_mutex_trylock(mutex);
+    if (err == EOWNERDEAD) {
+        /* The old emitter did not acknowledge the head. Retry it: nginx
+         * cannot tell us whether the old call reached any destination. */
+        err = pthread_mutex_consistent(mutex);
+        if (err != 0) {
+            ngx_http_cache_turbo_reach_unlock(mutex);
+        }
+    }
+
+    return err;
+}
+
+
+/* Caller owns both mutexes. The head remains reserved during I/O so the
+ * record stays immutable, including if another worker fills the queue. */
+static void
+ngx_http_cache_turbo_reach_drain(ngx_http_cache_turbo_loc_conf_t *clcf,
+    ngx_http_cache_turbo_vhost_slot_t *slot, ngx_uint_t backend)
+{
+    ngx_msec_t                                completed;
+    ngx_http_cache_turbo_vhost_reach_t        *b;
+    const ngx_http_cache_turbo_reach_event_t  *ev;
+
+    b = &slot->reach[backend];
+    while (b->head != b->tail) {
+        ev = ngx_http_cache_turbo_reach_queue_at(b, b->head);
+        ngx_http_cache_turbo_reach_unlock(&b->writer);
+        ngx_http_cache_turbo_reach_log(clcf, slot, backend, ev);
+        completed = ngx_http_cache_turbo_reach_now();
+        if (ngx_http_cache_turbo_reach_writer_lock(b) != NGX_OK) {
+            ngx_http_cache_turbo_reach_unlock(&b->drain);
+            return;
+        }
+
+        if (ev->kind != NGX_HTTP_CACHE_TURBO_REACH_RECOVER
+            && ev->generation == (uint32_t) (b->outage >> 32))
+        {
+            /* A completed record cannot move a newer outage's mark. */
+            b->logged = completed;
+        }
+        ngx_http_cache_turbo_reach_publish(&b->head,
+                                     b->head + NGX_HTTP_CACHE_TURBO_REACH_STEP);
+    }
+
+    /* Release the drain election before opening admission again so a
+     * producer cannot queue a record against a now-idle emitter. */
+    ngx_http_cache_turbo_reach_unlock(&b->drain);
+    ngx_http_cache_turbo_reach_unlock(&b->writer);
+}
+
+
+static void
+ngx_http_cache_turbo_reach_service(ngx_http_cache_turbo_loc_conf_t *clcf,
+    ngx_http_cache_turbo_vhost_slot_t *slot, ngx_uint_t backend)
+{
+    int                                 err;
+    ngx_http_cache_turbo_vhost_reach_t *b;
+
+    b = &slot->reach[backend];
+    if (b->head == b->tail) {
+        return;
+    }
+
+    /* A prepared record also makes the cursors unequal. A valid observation
+     * that needs no new record can take over, without touching the writer
+     * when another emitter is alive. Enqueue only tries the drain lock,
+     * so obtaining the writer in the opposite order cannot deadlock. */
+    err = ngx_http_cache_turbo_reach_drain_try(&b->drain);
+    if (err == 0) {
+        if (ngx_http_cache_turbo_reach_writer_lock(b) == NGX_OK) {
+            ngx_http_cache_turbo_reach_drain(clcf, slot, backend);
+        } else {
+            ngx_http_cache_turbo_reach_unlock(&b->drain);
+        }
+    } else if (err != EBUSY) {
+        ngx_log_error(NGX_LOG_ALERT, ngx_cycle->log, err,
+                      "cache_turbo: cannot elect reachability emitter");
+    }
+}
+
+
 void
 ngx_http_cache_turbo_vhost_reach(ngx_http_cache_turbo_loc_conf_t *clcf,
     ngx_http_cache_turbo_vhost_slot_t *slot, ngx_uint_t backend,
     ngx_uint_t reason, ngx_uint_t proven)
 {
-    ngx_uint_t                          kind;
-    ngx_msec_t                          interval;
-    ngx_http_cache_turbo_reach_event_t  ev;
-
-    const char  **backends = ngx_http_cache_turbo_reach_backends;
-    const char  **reasons = ngx_http_cache_turbo_reach_reasons;
+    int                                 err;
+    ngx_int_t                           rc;
+    ngx_msec_t                          interval, now;
+    ngx_atomic_uint_t                   observed;
+    ngx_http_cache_turbo_vhost_reach_t *b;
 
     if (slot == NULL || clcf == NULL || clcf->shm_zone == NULL
         || backend >= NGX_HTTP_CACHE_TURBO_REACH_BACKENDS)
@@ -2583,15 +3059,22 @@ ngx_http_cache_turbo_vhost_reach(ngx_http_cache_turbo_loc_conf_t *clcf,
         return;
     }
 
+    b = &slot->reach[backend];
+    observed = b->outage;
     interval = clcf->backend_log_interval;
+    now = ngx_current_msec;
 
     switch (reason) {
     case NGX_HTTP_CACHE_TURBO_L2_REASON_NONE:
         if (!proven) {
             return;
         }
-        kind = ngx_http_cache_turbo_reach_ok(&slot->reach[backend],
-                                             ngx_current_msec, &ev);
+        if ((observed & NGX_HTTP_CACHE_TURBO_REACH_COUNT) == 0) {
+            if (interval != 0) {
+                ngx_http_cache_turbo_reach_service(clcf, slot, backend);
+            }
+            return;
+        }
         break;
 
     case NGX_HTTP_CACHE_TURBO_L2_REASON_CONNECT:
@@ -2599,9 +3082,20 @@ ngx_http_cache_turbo_vhost_reach(ngx_http_cache_turbo_loc_conf_t *clcf,
     case NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL:
     case NGX_HTTP_CACHE_TURBO_L2_REASON_AUTH_TLS:
     case NGX_HTTP_CACHE_TURBO_REACH_TRANSPORT:
-        kind = ngx_http_cache_turbo_reach_fail(&slot->reach[backend],
-                                               ngx_current_msec, interval,
-                                               &ev);
+        while ((observed & NGX_HTTP_CACHE_TURBO_REACH_COUNT) != 0) {
+            if (ngx_http_cache_turbo_reach_repeat(b, observed)) {
+                if (!ngx_http_cache_turbo_reach_due(b, now, interval)) {
+                    if (interval != 0) {
+                        ngx_http_cache_turbo_reach_service(clcf, slot, backend);
+                    }
+                    return;
+                }
+                break;
+            }
+            /* A recovery won before this repeat committed. Retry the
+             * uncounted failure rather than attributing it twice or losing it. */
+            observed = b->outage;
+        }
         break;
 
     default:
@@ -2611,39 +3105,46 @@ ngx_http_cache_turbo_vhost_reach(ngx_http_cache_turbo_loc_conf_t *clcf,
         return;
     }
 
-    if (interval == 0) {
-        return;
-    }
+    for ( ;; ) {
+        if (ngx_http_cache_turbo_reach_writer_lock(b) != NGX_OK) {
+            return;
+        }
 
-    switch (kind) {
-    case NGX_HTTP_CACHE_TURBO_REACH_OPEN:
-        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
-                      "cache_turbo: backend unreachable: zone=\"%V\" "
-                      "vhost=\"%V\" backend=%s reason=%s",
-                      &clcf->shm_zone->shm.name, &slot->identity,
-                      backends[backend], reasons[reason]);
-        break;
+        now = ngx_http_cache_turbo_reach_now();
+        rc = (reason == NGX_HTTP_CACHE_TURBO_L2_REASON_NONE)
+             ? ngx_http_cache_turbo_reach_ok(b, observed, now, interval)
+             : ngx_http_cache_turbo_reach_fail(b, &observed, now, interval,
+                                             reason);
 
-    case NGX_HTTP_CACHE_TURBO_REACH_SUMMARY:
-        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
-                      "cache_turbo: backend still unreachable: zone=\"%V\" "
-                      "vhost=\"%V\" backend=%s reason=%s outage=%uis "
-                      "suppressed=%ui",
-                      &clcf->shm_zone->shm.name, &slot->identity,
-                      backends[backend], reasons[reason], ev.seconds,
-                      ev.suppressed);
-        break;
+        /* Updating state at an off location still leaves previously
+         * admitted records for an enabled emitter. */
+        if (interval == 0 || b->head == b->tail) {
+            ngx_http_cache_turbo_reach_unlock(&b->writer);
+            return;
+        }
 
-    case NGX_HTTP_CACHE_TURBO_REACH_RECOVER:
-        ngx_log_error(NGX_LOG_NOTICE, ngx_cycle->log, 0,
-                      "cache_turbo: backend recovered: zone=\"%V\" "
-                      "vhost=\"%V\" backend=%s outage=%uis suppressed=%ui",
-                      &clcf->shm_zone->shm.name, &slot->identity,
-                      backends[backend], ev.seconds, ev.suppressed);
-        break;
+        err = ngx_http_cache_turbo_reach_drain_try(&b->drain);
+        if (err == 0) {
+            ngx_http_cache_turbo_reach_drain(clcf, slot, backend);
+        } else {
+            ngx_http_cache_turbo_reach_unlock(&b->writer);
+            if (err != EBUSY) {
+                ngx_log_error(NGX_LOG_ALERT, ngx_cycle->log, err,
+                              "cache_turbo: cannot elect reachability emitter");
+                return;
+            }
+        }
 
-    default:
-        break;
+        if (rc != NGX_AGAIN) {
+            return;
+        }
+
+        if (err == EBUSY) {
+            /* A real record needs room before its transition can commit.
+             * Retry outside both locks, even if the emitter stalls again
+             * before draining the entire queue. */
+            ngx_msleep(5);
+        }
     }
 }
 

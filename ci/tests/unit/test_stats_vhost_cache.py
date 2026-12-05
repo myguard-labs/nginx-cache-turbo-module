@@ -124,6 +124,7 @@ def production():
         declaration(header, name)
         for name in (
             "ngx_http_cache_turbo_vhost_backend_t",
+            "ngx_http_cache_turbo_reach_event_t",
             "ngx_http_cache_turbo_vhost_reach_t",
             "ngx_http_cache_turbo_vhost_slot_t",
             "ngx_http_cache_turbo_vhost_binding_t",
@@ -140,11 +141,11 @@ def production():
     assert reasons, "L2 reason enum not found"
     defines = re.findall(
         r"^#define NGX_HTTP_CACHE_TURBO_REACH_"
-        r"(?:REDIS|MEMCACHED|ORIGIN|BACKENDS|TRANSPORT) +\d+$",
+        r"(?:REDIS|MEMCACHED|ORIGIN|BACKENDS|TRANSPORT|QUEUE) +\d+$",
         header,
         re.MULTILINE,
     )
-    assert len(defines) == 5, "reachability constants changed"
+    assert len(defines) == 6, "reachability constants changed"
     types = "\n".join(defines) + "\n" + reasons.group() + "\n\n" + types
     functions = list(re.finditer(r"\n(ngx_http_cache_turbo_\w+)\([^;]*?\n\{", source))
     pattern = re.compile(

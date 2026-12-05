@@ -23,6 +23,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -34,10 +35,12 @@ INTERVAL = 3  # seconds; the shortest useful value is 1, this leaves a burst roo
 POLL = 0.02
 DEADLINE = 20
 FAILURE_REASONS = ("connect", "timeout", "protocol", "auth_tls")
+TINY_IDENTITIES = tuple(f"z{index:03}" + "x" * 251 for index in range(8))
+LABEL = r'"(?:[^"\\]|\\.)*"|-'
 RECORD = re.compile(
     r"^(?P<ts>\d{4}/\d\d/\d\d \d\d:\d\d:\d\d) \[(?P<level>\w+)\] \d+#\d+: "
     r"cache_turbo: backend (?P<kind>unreachable|still unreachable|recovered): "
-    r'zone="(?P<zone>[^"]*)" vhost="(?P<vhost>[^"]*)" backend=(?P<backend>\w+)'
+    rf"zone=(?P<zone>{LABEL}) vhost=(?P<vhost>{LABEL}) backend=(?P<backend>\w+)"
     r"(?: reason=(?P<reason>\w+))?(?: outage=(?P<outage>\d+)s)?"
     r"(?: suppressed=(?P<suppressed>\d+))?$")
 
@@ -54,22 +57,26 @@ class OutageServer(Server):
 
     def configure(self, interval=f"{INTERVAL}s"):
         o, d = self.origin_port, self.dead_origin
+        tiny_size = 8 * os.sysconf("SC_PAGE_SIZE")
         redis = f"cache_turbo_redis 127.0.0.1:{self.redis_port} timeout=500ms connect_backoff=0;"
         mc = (f"cache_turbo_memcached 127.0.0.1:{self.memcached_port} "
               "timeout=500ms connect_backoff=0;")
 
-        def location(name, upstream, l2=""):
+        def location(name, upstream, extra=""):
             return (f"location /{name}/ {{ cache_turbo_key $uri; cache_turbo_valid 600s; "
-                    f"cache_turbo_lock off; {l2} proxy_pass http://127.0.0.1:{upstream}; }} ")
+                    f"cache_turbo_lock off; {extra} proxy_pass http://127.0.0.1:{upstream}; }} ")
 
-        def vhost(label, locations, setting=f"cache_turbo_backend_log_interval {interval};"):
+        def vhost(label, locations, setting=f"cache_turbo_backend_log_interval {interval};",
+                  zone="main", identity=None):
             return (f"server {{ listen 127.0.0.1:{self.port}; server_name {label}.test; "
-                    f'cache_turbo_vhost "{label}"; cache_turbo main; {setting} {locations} }} ')
+                    f'cache_turbo_vhost "{identity or label}"; '
+                    f"cache_turbo {zone}; {setting} {locations} }} ")
 
         servers = (
             f"server {{ listen 127.0.0.1:{self.port}; server_name adm.test; "
             'cache_turbo_vhost "adm"; cache_turbo main; '
-            "location = /stats { cache_turbo off; cache_turbo_admin main; } } "
+            "location = /stats { cache_turbo off; cache_turbo_admin main; } "
+            "location = /tiny-stats { cache_turbo off; cache_turbo_admin tiny; } } "
             + vhost("redisv", location("x", o, redis))
             + vhost("mcv", location("x", o, mc))
             # The origin breaker would answer 503 without contacting the dead
@@ -81,6 +88,10 @@ class OutageServer(Server):
             + vhost("offv", location("r", o, redis) + location("dead", d),
                     "cache_turbo_backend_log_interval off;")
         )
+        servers += "".join(vhost(f"tiny{index}",
+                                 location("tiny", o, "add_header X-CT-Status $cache_turbo_status;"),
+                                 zone="tiny", identity=identity)
+                           for index, identity in enumerate(TINY_IDENTITIES))
         module = (f"load_module {nginx_quote(self.args.module)};\n"
                   if self.args.module else "")
         text = (
@@ -89,6 +100,7 @@ class OutageServer(Server):
             "events { worker_connections 128; }\n"
             "http { access_log off; keepalive_timeout 0; "
             "cache_turbo_zone name=main 4m vhosts=8; "
+            f"cache_turbo_zone name=tiny {tiny_size}; "
             f"server {{ listen 127.0.0.1:{o}; cache_turbo off; "
             "location / { add_header Cache-Control public,max-age=600; "
             'return 200 "origin-body:$uri"; } '
@@ -153,13 +165,14 @@ class OutageServer(Server):
 
     def records(self, label=None, backend=None):
         found = []
-        for line in (self.root / "error.log").read_text(errors="replace").splitlines():
+        for line in (self.root / "error.log").read_text(errors="replace").split("\n"):
             if "cache_turbo: backend " not in line:
                 continue
             match = RECORD.match(line)
             require(match, "record-format", line)
             row = match.groupdict()
-            row["epoch"] = time.mktime(time.strptime(row["ts"], "%Y/%m/%d %H:%M:%S"))
+            for name in ("zone", "vhost"):
+                row[name] = None if row[name] == "-" else json.loads(row[name])
             if (label is None or row["vhost"] == label) and (
                     backend is None or row["backend"] == backend):
                 found.append(row)
@@ -191,8 +204,11 @@ class Daemon:
             return [shutil.which("redis-server") or "redis-server", "--port", str(self.port),
                     "--bind", "127.0.0.1", "--save", "", "--appendonly", "no",
                     "--dir", str(self.root), "--loglevel", "warning"]
-        return [shutil.which("memcached") or "memcached", "-l", "127.0.0.1",
-                "-p", str(self.port), "-U", "0"]
+        command = [shutil.which("memcached") or "memcached", "-l", "127.0.0.1",
+                   "-p", str(self.port), "-U", "0"]
+        if os.geteuid() == 0:
+            command.extend(("-u", "nobody"))
+        return command
 
     def up(self):
         require(self.process is None, "daemon-state", self.kind)
@@ -239,68 +255,59 @@ def outage_cycle(server, label, backend, miss, recover_get, drive_up):
     one request that proves the backend reachable again after `drive_up()`."""
     quiet = server.records(label, backend)
     require(quiet == [], "no-record-while-healthy", quiet)
-    started = time.monotonic()
     miss(0)
     opened = server.wait_record("unreachable", label, backend, 1, f"{backend}-open")
     seen = time.monotonic()
     per_request = server.stable_failures(label, backend, 1)
     require(per_request in (1, 2), f"{backend}-failures-per-request", per_request)
-    require(server.kinds(label, backend) == ["unreachable"], f"{backend}-one-initial-record",
-            server.records(label, backend))
-    require(opened[0]["level"] == "error", f"{backend}-open-level", opened[0])
+    require(len(opened) == 1 and opened[0]["level"] == "error",
+            f"{backend}-one-open-error", opened)
     require(opened[0]["suppressed"] is None and opened[0]["outage"] is None,
             f"{backend}-open-fields", opened[0])
-    # A burst inside the interval is fully suppressed: failures are counted,
-    # no summary appears.
-    total = per_request
-    for index in range(1, 4):
-        miss(index)
-        total += per_request
-    server.wait_failures(label, backend, total, f"{backend}-burst-counted")
-    require(time.monotonic() - started < INTERVAL,
-            f"{backend}-burst-inside-interval", time.monotonic() - started)
-    require(server.kinds(label, backend) == ["unreachable"], f"{backend}-no-early-summary",
-            server.records(label, backend))
-    # The mark was written no later than `seen`: past seen + interval the next
-    # failure is the one summary, carrying exactly the failures before it.
-    summaries, mark, index = [], seen, 4
-    for cycle in (1, 2):
-        wait_for_time(mark + INTERVAL + 0.1)
-        before = total
-        miss(index)
-        index += 1
-        total += per_request
-        found = server.wait_record("still unreachable", label, backend, cycle,
-                                   f"{backend}-summary-{cycle}")
-        mark = time.monotonic()
-        server.wait_failures(label, backend, total, f"{backend}-summary-counted")
-        require(len(found) == cycle, f"{backend}-one-summary-per-interval", found)
-        summaries.append(found[-1])
-        require(int(found[-1]["suppressed"]) == before, f"{backend}-summary-{cycle}-suppressed",
-                (found[-1], before))
-        require(found[-1]["level"] == "error", f"{backend}-summary-level", found[-1])
-        require(int(found[-1]["outage"]) >= cycle * INTERVAL, f"{backend}-summary-outage",
-                found[-1])
-        if cycle == 1:
-            # Failures after the summary stay inside the new interval.
-            for _ in range(2):
-                miss(index)
-                index += 1
-                total += per_request
-            server.wait_failures(label, backend, total, f"{backend}-second-burst-counted")
-            require(len([r for r in server.records(label, backend)
-                         if r["kind"] == "still unreachable"]) == 1,
-                    f"{backend}-summary-rate-limit", server.records(label, backend))
-    first, second = summaries
-    require(second["epoch"] - first["epoch"] >= INTERVAL, f"{backend}-summary-spacing",
-            (first["ts"], second["ts"]))
-    require(first["epoch"] - opened[0]["epoch"] >= INTERVAL, f"{backend}-first-summary-spacing",
-            (opened[0]["ts"], first["ts"]))
-    require(int(second["suppressed"]) > int(first["suppressed"]), f"{backend}-suppressed-grows",
-            (first, second))
-    require(server.kinds(label, backend) == ["unreachable", "still unreachable",
-                                             "still unreachable"],
-            f"{backend}-record-sequence", server.records(label, backend))
+    if backend == "origin":
+        require(per_request == 1, "origin-one-transport-failure-per-request", per_request)
+        require(opened[0]["reason"] == "transport", "origin-open-transport-reason", opened[0])
+
+    # Offer bursts promptly, but a delayed runner can legitimately cross a
+    # deadline during one. Accept such a summary only with the same spacing,
+    # ordering and counted-failure checks as an explicitly paced summary.
+    total, previous_count = per_request, 0
+    summaries, mark, burst = [], seen, 3
+    for index in range(12):
+        if index != 0:
+            if burst:
+                burst -= 1
+            else:
+                wait_for_time(mark + INTERVAL + 0.1)
+            miss(index)
+            total += per_request
+            server.wait_failures(label, backend, total, f"{backend}-failure-counted")
+
+        rows = server.records(label, backend)
+        require(rows[0] == opened[0]
+                and all(row["kind"] == "still unreachable" for row in rows[1:]),
+                f"{backend}-open-then-summaries", rows)
+        for row in rows[len(summaries) + 1:]:
+            previous = summaries[-1] if summaries else opened[0]
+            count = int(row["suppressed"])
+            require(previous_count < count < total, f"{backend}-summary-counted",
+                    (row, previous_count, total))
+            if backend == "origin":
+                require(row["reason"] == "transport", "origin-summary-transport-reason", row)
+                require(count == total - 1, "origin-summary-exact-suppressed", (row, total))
+            previous_age, age = int(previous["outage"] or 0), int(row["outage"])
+            # Whole-second ages measure elapsed monotonic time, unlike the
+            # display timestamps. The controlled-clock unit pins the exact ms.
+            require(age - previous_age >= INTERVAL, f"{backend}-summary-spacing",
+                    (previous_age, age, previous["ts"], row["ts"]))
+            require(row["level"] == "error" and age >= (len(summaries) + 1) * INTERVAL,
+                    f"{backend}-summary-level-and-outage", row)
+            summaries.append(row)
+            previous_count, mark, burst = count, time.monotonic(), 2
+        if len(summaries) >= 2:
+            break
+    require(len(summaries) >= 2, f"{backend}-bounded-summary-progress", summaries)
+
     # Back: exactly one notice, with every failure after the first suppressed.
     drive_up()
     recover_get(0)
@@ -363,6 +370,32 @@ def scenario_origin(server):
     return outage_cycle(server, "originv", "origin", dead, live, lambda: None)
 
 
+def scenario_small_zone(server):
+    """Long identities can consume whole pages, but small responses must still cache."""
+    path = "/tiny/cache-probe"
+    statuses = []
+    for _ in range(2):
+        status, body, headers = raw(server.port, path, host="tiny0.test")
+        require(status == 200 and body == ("origin-body:" + path).encode(),
+                "tiny-zone-response", (status, body))
+        statuses.append(headers.get("x-ct-status", []))
+    require(statuses == [["MISS"], ["HIT"]], "tiny-zone-miss-then-hit", statuses)
+    status, body, _ = raw(server.port, "/tiny-stats", host="adm.test")
+    require(status == 200, "tiny-zone-export", status)
+    values = json.loads(body)
+    identities = [row["vhost"] for row in values["vhosts"]]
+    drops = values["vhost_registry_drops"]
+    require(0 < len(identities) <= len(TINY_IDENTITIES)
+            and len(identities) == len(set(identities))
+            and set(identities) <= set(TINY_IDENTITIES)
+            and len(identities) + drops == len(TINY_IDENTITIES),
+            "tiny-zone-refuses-only-configured-identities", (identities, drops))
+    if os.sysconf("SC_PAGE_SIZE") == 4096:
+        require(drops > 0, "tiny-zone-default-registry-saturated", drops)
+    require(values["entries"] == 1, "tiny-zone-cache-entry-stored", values["entries"])
+    return {"statuses": [row[0] for row in statuses], "registered": len(identities), "drops": drops}
+
+
 def scenario_5xx(server):
     for index in range(3):
         expect(server, "fivexx", f"/o503/{index}", 503)
@@ -391,9 +424,11 @@ def scenario_off(server, redis):
 def scan_records(server, secrets):
     rows = server.records()
     require(rows, "records-present")
+    prefix = "cache_turbo: backend "
     text = "\n".join(
-        line for line in (server.root / "error.log").read_text(errors="replace").splitlines()
-        if "cache_turbo: backend " in line)
+        line.partition(prefix)[2]
+        for line in (server.root / "error.log").read_text(errors="replace").split("\n")
+        if prefix in line)
     for secret in ("127.0.0.1", "localhost", ".test", "/x/", "/dead/", "/live/", *secrets):
         require(secret not in text, "record-leaks-endpoint-or-request", secret)
     require({row["zone"] for row in rows} == {"main"}, "record-zone")
@@ -445,6 +480,22 @@ def config_test(args, root):
     return 15
 
 
+def cleanup_fixture(server, daemons, held):
+    """Attempt every release without replacing an in-flight scenario failure."""
+    primary = sys.exc_info()[1]
+    cleanup_error = None
+    for release in (server.stop, *(d.down for d in daemons), *(s.close for s in held)):
+        try:
+            release()
+        except Exception as exc:
+            if primary is None and cleanup_error is None:
+                cleanup_error = exc
+            else:
+                print(f"outage fixture cleanup failed: {exc}", file=sys.stderr)
+    if cleanup_error is not None:
+        raise cleanup_error
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nginx-binary", type=Path, required=True)
@@ -471,6 +522,7 @@ def main():
         daemons.extend((redis, memcached))
         server.configure()
         server.start()
+        small_zone = scenario_small_zone(server)
         cases = {}
         cases["redis"] = scenario_l2(server, redis, "redisv", "redis")
         cases["memcached"] = scenario_l2(server, memcached, "mcv", "memcached")
@@ -479,21 +531,16 @@ def main():
         scenario_off(server, redis)
         scan_records(server, [str(server.redis_port), str(server.memcached_port),
                               str(server.origin_port), str(server.dead_origin)])
-        # Records stay exactly the three scenarios' four-record shape each.
-        require(len(server.records()) == 12, "total-records", len(server.records()))
-        (args.output / "records.json").write_text(json.dumps(
-            {name: [{k: v for k, v in row.items() if k != "epoch"} for row in rows]
-             for name, rows in cases.items()}, indent=2) + "\n")
+        expected = sum(len(rows) for rows in cases.values())
+        require(len(server.records()) == expected, "total-records", len(server.records()))
+        (args.output / "records.json").write_text(json.dumps(cases, indent=2) + "\n")
     finally:
-        for daemon in daemons:
-            daemon.down()
-        server.stop()
-        for reserved in held:
-            reserved.close()
+        cleanup_fixture(server, daemons, held)
     configs = config_test(args, server.root)
     counts = {name: len(rows) for name, rows in cases.items()}
     (args.output / "result.json").write_text(json.dumps(
-        {"status": "PASS", "records": counts, "config_cases": configs}) + "\n")
+        {"status": "PASS", "records": counts, "config_cases": configs,
+         "small_zone": small_zone}) + "\n")
     print(f"backend outage log: records {counts}, origin 5xx none, off none, "
           f"{configs} config cases PASS")
 

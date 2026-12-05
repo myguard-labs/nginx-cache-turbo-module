@@ -3,6 +3,7 @@
 #define NGX_CACHE_TURBO_UNIT_SHIM_ERROR_HELPERS_H
 
 #include <stddef.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/types.h>
@@ -133,9 +134,25 @@ typedef struct {
     ngx_atomic_t             other;
 } ngx_http_cache_turbo_vhost_backend_t;
 
+#define NGX_HTTP_CACHE_TURBO_REACH_QUEUE      4
+
+typedef struct {
+    ngx_uint_t               seconds;
+    uint32_t                 suppressed;
+    uint32_t                 generation;
+    u_char                   kind;
+    u_char                   reason;
+} ngx_http_cache_turbo_reach_event_t;
+
 typedef struct {
     ngx_atomic_t             outage;
     ngx_atomic_t             logged;
+    ngx_msec_t               started;
+    pthread_mutex_t          writer;
+    pthread_mutex_t          drain;
+    ngx_atomic_t             head;
+    ngx_atomic_t             tail;
+    ngx_http_cache_turbo_reach_event_t queue[NGX_HTTP_CACHE_TURBO_REACH_QUEUE];
 } ngx_http_cache_turbo_vhost_reach_t;
 
 #define NGX_HTTP_CACHE_TURBO_REACH_REDIS      0

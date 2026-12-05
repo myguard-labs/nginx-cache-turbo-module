@@ -3060,6 +3060,48 @@ test_l2_backend_redis(void)
               && ngx_test_reach_proven == 0,
           "Redis unclean NONE must not prove the peer reachable");
 
+    /* SCAN and SSCAN use the same cursor-zero terminal status. They do not
+     * mark their connection poolable even when the walk reached that cursor. */
+    REDIS_CASE_BEGIN(0);
+    op.is_scan = 1;
+    op.scan_status = NGX_OK;
+    ngx_http_cache_turbo_redis_op_done(&op);
+    ngx_http_cache_turbo_redis_l2_account(&op);
+    CHECK(ngx_test_reach_calls == 1
+              && ngx_test_reach_reason == NGX_HTTP_CACHE_TURBO_L2_REASON_NONE
+              && ngx_test_reach_proven == 1,
+          "Redis cursor-zero walk must prove the peer reachable exactly once");
+    CHECK(op.clean == 0 && ngx_test_l2_store_failed_calls == 0,
+          "completed Redis walk must not change pooling or SET accounting");
+    check_redis_slots(&sl, L2_NONE, "completed Redis walk must not count a failure");
+
+    REDIS_CASE_BEGIN(0);
+    op.is_scan = 1;
+    op.scan_status = NGX_ERROR;
+    ngx_http_cache_turbo_redis_op_done(&op);
+    CHECK(ngx_test_reach_calls == 1 && ngx_test_reach_proven == 0,
+          "Redis walk without a terminal cursor must not prove reachability");
+    check_redis_slots(&sl, L2_NONE, "incomplete untagged Redis walk must not count a failure");
+
+    REDIS_CASE_BEGIN(0);
+    op.is_scan = 1;
+    op.scan_status = NGX_ABORT;
+    ngx_http_cache_turbo_l2_reason(&op, NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT);
+    ngx_http_cache_turbo_redis_op_done(&op);
+    CHECK(ngx_test_reach_calls == 1 && ngx_test_reach_proven == 0
+              && ngx_test_reach_reason == NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT,
+          "aborted Redis walk must keep its failure and not prove reachability");
+    check_redis_slots(&sl, L2_TIMEOUT, "aborted Redis walk must still count its reason");
+
+    REDIS_CASE_BEGIN(0);
+    op.is_scan = 1;
+    op.scan_status = NGX_OK;
+    op.detached = 1;
+    ngx_http_cache_turbo_redis_op_done(&op);
+    CHECK(ngx_test_reach_calls == 0,
+          "detached Redis walk must not vote even with a success status");
+    check_redis_slots(&sl, L2_NONE, "detached Redis walk must not count a failure");
+
     /* auth_tls: read_preamble / tls_handshake_done tag it (they are fuzz- and
      * integration-covered, not sliced here); the terminal fallbacks must not
      * overwrite it. */
