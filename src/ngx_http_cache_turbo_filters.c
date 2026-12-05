@@ -1129,17 +1129,29 @@ ngx_http_cache_turbo_header_filter_capture(ngx_http_request_t *r,
  * A named endpoint plus nginx's 502/504 attempt status is log evidence even
  * when a refused connect never set connect_time. This is not a stats gate. */
 static ngx_uint_t
-ngx_http_cache_turbo_origin_attempt_failed(ngx_http_upstream_t *u)
+ngx_http_cache_turbo_origin_failed_endpoint(ngx_http_upstream_state_t *state,
+    ngx_str_t *group)
 {
-    ngx_str_t  *peer, *group;
+    ngx_str_t  *peer = state->peer;
 
-    peer = u->state->peer;
-    if (peer == NULL || peer->len == 0
-        || (u->state->status != NGX_HTTP_BAD_GATEWAY
-            && u->state->status != NGX_HTTP_GATEWAY_TIME_OUT))
-    {
-        return 0;
-    }
+    /* A zone-backed nginx upstream can copy the name, so compare bytes. */
+    return peer != NULL && peer->len != 0
+           && state->header_time == (ngx_msec_t) -1
+           && (state->status == NGX_HTTP_BAD_GATEWAY
+               || state->status == NGX_HTTP_GATEWAY_TIME_OUT)
+           && (peer->len != group->len
+               || ngx_memcmp(peer->data, group->data, peer->len) != 0);
+}
+
+
+static ngx_uint_t
+ngx_http_cache_turbo_origin_attempt_failed(ngx_http_request_t *r)
+{
+    ngx_http_upstream_t        *u = r->upstream;
+    ngx_http_upstream_state_t  *states;
+    ngx_array_t                *history;
+    ngx_str_t                  *peer, *group;
+    ngx_uint_t                  last;
 
     if (u->upstream != NULL) {
         group = &u->upstream->host;
@@ -1149,9 +1161,28 @@ ngx_http_cache_turbo_origin_attempt_failed(ngx_http_upstream_t *u)
         return 0;
     }
 
-    /* A zone-backed nginx upstream can copy the name, so compare bytes. */
-    return peer->len != group->len
-           || ngx_memcmp(peer->data, group->data, peer->len) != 0;
+    if (ngx_http_cache_turbo_origin_failed_endpoint(u->state, group)) {
+        return 1;
+    }
+
+    /* nginx stops on no-live-peer selection. Its immediate predecessor can
+     * be a failed endpoint in this group or the null-peer group separator.
+     * Look at exactly that entry, never across redirects or local errors. */
+    peer = u->state->peer;
+    history = r->upstream_states;
+    if (u->state->status != NGX_HTTP_BAD_GATEWAY
+        || peer == NULL || peer->len == 0 || peer->len != group->len
+        || ngx_memcmp(peer->data, group->data, peer->len) != 0
+        || history == NULL || history->nelts < 2)
+    {
+        return 0;
+    }
+
+    states = history->elts;
+    last = history->nelts - 1;
+    return u->state == &states[last]
+           && ngx_http_cache_turbo_origin_failed_endpoint(&states[last - 1],
+                                                            group);
 }
 
 
@@ -1200,7 +1231,7 @@ ngx_http_cache_turbo_header_filter_account_origin(ngx_http_request_t *r,
 
     if (ngx_http_cache_turbo_transport_failure(r)) {
         (void) ngx_atomic_fetch_add(&slot->origin_transport, 1);
-        if (ngx_http_cache_turbo_origin_attempt_failed(r->upstream)) {
+        if (ngx_http_cache_turbo_origin_attempt_failed(r)) {
             ngx_http_cache_turbo_vhost_reach(clcf, slot,
                                              NGX_HTTP_CACHE_TURBO_REACH_ORIGIN,
                                              NGX_HTTP_CACHE_TURBO_REACH_TRANSPORT,

@@ -61,6 +61,7 @@ typedef struct {
     ngx_uint_t status;
     ngx_str_t *peer;
 } ngx_http_upstream_state_t;
+typedef struct { void *elts; ngx_uint_t nelts; } ngx_array_t;
 typedef struct { ngx_str_t host; } test_upstream_conf_t;
 typedef struct {
     ngx_http_upstream_state_t *state;
@@ -72,6 +73,7 @@ struct ngx_http_request_s {
     ngx_str_t uri;
     ngx_http_request_t *main;
     ngx_http_upstream_t *upstream;
+    ngx_array_t *upstream_states;
     unsigned cached:1;
     struct { ngx_uint_t status; } headers_out;
 };
@@ -688,6 +690,59 @@ static void origin(void)
     }
 }
 
+static void origin_retry(void)
+{
+    static u_char group_name[] = "backend";
+    static u_char peer_name[] = "127.0.0.1:8080";
+    static test_upstream_conf_t group = {{sizeof(group_name) - 1, group_name}};
+    static ngx_str_t endpoint = {sizeof(peer_name) - 1, peer_name};
+#define NO_HEADER ((ngx_msec_t) -1)
+#define FAILED_PEER {NO_HEADER, 502, &endpoint}
+#define NO_LIVE {NO_HEADER, 502, &group.host}
+    static const struct {
+        const char *name;
+        ngx_http_upstream_state_t states[3];
+        ngx_uint_t last, nelts, vote;
+    } cases[] = {
+        {"failed endpoint before no-live selection", {FAILED_PEER, NO_LIVE}, 1, 2, 1},
+        {"selection-only history", {NO_LIVE, NO_LIVE}, 1, 2, 0},
+        {"local setup error after previous failure", {FAILED_PEER, {NO_HEADER, 0, NULL}}, 1, 2, 0},
+        {"previous header is not a transport failure", {{0, 502, &endpoint}, NO_LIVE}, 1, 2, 0},
+        {"do not cross a group separator", {FAILED_PEER, {0, 0, NULL}, NO_LIVE}, 2, 3, 0},
+        {"final origin 5xx still proves reachability", {FAILED_PEER, {0, 500, &endpoint}}, 1, 2, 2},
+        {"unbound current state cannot use history", {FAILED_PEER, NO_LIVE, FAILED_PEER}, 1, 3, 0},
+        {"single no-live state cannot look behind", {NO_LIVE}, 0, 1, 0},
+    };
+#undef NO_LIVE
+#undef FAILED_PEER
+#undef NO_HEADER
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        ngx_http_upstream_state_t histories[3];
+        ngx_http_cache_turbo_vhost_slot_t slots[3] = {0};
+        ngx_http_cache_turbo_vhost_binding_t binding = {.slot = &slots[0]};
+        ngx_http_cache_turbo_loc_conf_t conf = {.vhost_binding = &binding};
+        ngx_http_cache_turbo_ctx_t ctx = {0};
+        ngx_array_t array = {histories, cases[i].nelts};
+        ngx_http_upstream_t u = {.state = &histories[cases[i].last], .upstream = &group};
+        ngx_http_request_t r = {.upstream = &u, .upstream_states = &array, .main = &r};
+        int site = (int) i;
+
+        memcpy(histories, cases[i].states, sizeof(histories));
+        r.headers_out.status = u.state->status == 0 ? 500 : u.state->status;
+        wrong_slot = &slots[2];
+        reach_calls = 0;
+        ngx_http_cache_turbo_header_filter_account_origin(&r, &ctx, &conf);
+        CHECK(reach_calls == (cases[i].vote != 0), cases[i].name);
+        if (cases[i].vote) {
+            CHECK(reach_slot == binding.slot && reach_backend == NGX_HTTP_CACHE_TURBO_REACH_ORIGIN
+                  && reach_proven == (cases[i].vote == 2), "origin-retry-vote");
+        }
+        CHECK(slots[0].origin_transport == (cases[i].vote != 2)
+              && slots[0].origin_http_5xx == (cases[i].vote == 2), "origin-retry-counters-unchanged");
+    }
+}
+
 /* CT-STATS-OUTCOMES-L2 (CR8-F1): the real handler counts a completed failed
  * L2 GET before ANY return of the pass, the prologue's own included. The
  * seam prologue hands back ctx/zone and then returns each verdict a resumed
@@ -744,7 +799,7 @@ static void l2_failed(void)
 
 int main(void)
 {
-    blocks(); vhost_only(); routing(); gates(); origin(); l2_failed();
+    blocks(); vhost_only(); routing(); gates(); origin(); origin_retry(); l2_failed();
     (void) printf("vhost cache accounting: %u checks passed; 20 sites, %d vhost-only sites, "
                   "5 complete bodies, origin classifier\n", checks,
                   (int) (sizeof(vsites) / sizeof(vsites[0])));

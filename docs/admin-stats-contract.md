@@ -538,8 +538,10 @@ An origin that answers `5xx` was reachable: it counts in `http_5xx` and in
 `backend_errors` as before and can log `recovered` for an open outage. It
 never logs `unreachable` or `still unreachable`. A transport failure opens
 or extends an origin outage only when nginx identifies a failed attempt at
-an upstream endpoint. Local setup errors and a group with no selectable peer
-do not vote on reachability. This does not change counters or stale serving.
+an upstream endpoint. A final no-live-peer result can carry forward the
+immediately preceding failure in the same upstream group. Local setup and
+selection-only errors do not vote. This does not change counters or stale
+serving.
 
 ### Passive-health limits
 

@@ -86,6 +86,7 @@ def origin_bodies(mutation):
     for path, source, name in (
         (module_path, module, "transport_failure"),
         (module_path, module, "breaker_from_origin"),
+        (filters_path, filters, "origin_failed_endpoint"),
         (filters_path, filters, "origin_attempt_failed"),
         (filters_path, filters, "header_filter_account_origin"),
     ):
