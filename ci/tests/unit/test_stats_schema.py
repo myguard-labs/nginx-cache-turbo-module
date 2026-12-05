@@ -25,7 +25,8 @@ def run(output: Path) -> None:
     constants = "\n".join(re.findall(
         r"^#define NGX_HTTP_CACHE_TURBO_BREAKER_(?:CLOSED|OPEN|HALF_OPEN)\s+\d+.*$",
         module, re.MULTILINE))
-    shim = '''#include <stdint.h>
+    shim = '''#include <pthread.h>
+#include <stdint.h>
 #include <stddef.h>
 #include <string.h>
 #include <time.h>
@@ -33,6 +34,7 @@ typedef unsigned char u_char;
 typedef uintptr_t ngx_atomic_uint_t;
 typedef volatile uintptr_t ngx_atomic_t;
 typedef uintptr_t ngx_uint_t;
+typedef uintptr_t ngx_msec_t;
 typedef intptr_t ngx_int_t;
 typedef intptr_t ngx_flag_t;
 typedef struct { size_t len; u_char *data; } ngx_str_t;
