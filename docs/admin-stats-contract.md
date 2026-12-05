@@ -175,6 +175,12 @@ L2 outcome counters (zone level, object GET and SET only):
   vhost `backend_errors` slot; it does not move `l2_misses`. A local
   allocation failure before the launch reaches no backend, so it counts in
   `l2_lookup_errors` only.
+- These once-per-request latches live in the module's request context, which
+  an internal redirect (`error_page`, `X-Accel-Redirect`, a rewrite into a new
+  location) clears, as it does for every other per-request latch here. A
+  redirected request that reaches another cache-enabled location starts a
+  fresh lookup there, so a failed or backoff-skipped GET on that pass counts
+  again; each count still matches an L2 GET that was attempted or skipped.
 - Admin purge, lock, tag and DEL operations never move these zone counters;
   the vhost `backend_errors` slots still count every slot-bearing op.
 
