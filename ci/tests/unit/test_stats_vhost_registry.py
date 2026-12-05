@@ -69,6 +69,7 @@ def production():
                 "vhost_validate",
                 "vhost_register_locked",
                 "vhost_bind",
+                "vhost_commit",
                 "shm_init_zone",
             ),
         ),

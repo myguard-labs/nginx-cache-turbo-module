@@ -113,9 +113,11 @@ ngx_http_cache_turbo_rbtree_insert_value(ngx_rbtree_node_t *temp,
  * protects the complete slot/count/drop publication, including old-worker
  * snapshots. All allocations precede publication; failure frees only staged
  * storage. In a reused mapping an identity whose slot the slab cannot hold is
- * a registry drop, so a full cache never blocks a reload. A later zone failure
- * may retain this zone's published reservations in a reused mapping. Old slots/counters and config-pool strings are never
- * repurposed. No request registration, reclamation or payload accounting. */
+ * a registry drop, so a full cache never blocks a reload. A reused mapping
+ * registers only at the cycle commit (init_module): an aborted reload leaves
+ * its slots, count and drops untouched and allocates nothing. Old
+ * slots/counters and config-pool strings are never repurposed. No request
+ * registration, reclamation or payload accounting. */
 static ngx_flag_t
 ngx_http_cache_turbo_vhost_same(ngx_str_t *a, ngx_str_t *b)
 {
@@ -285,10 +287,72 @@ ngx_http_cache_turbo_vhost_bind(ngx_shm_zone_t *shm_zone, ngx_uint_t reused)
     if (ctx->vhost_capacity == 0) {
         return NGX_OK;  /* R1 leaves every disabled location binding NULL. */
     }
+    if (reused) {
+        /* The running cycle's workers read this mapping, and ngx_init_cycle
+         * can still abort after init_zone (listening sockets) and keep that
+         * cycle. Allocate and publish nothing until the commit; bindings stay
+         * NULL until then. */
+        ctx->vhost_commit_pending = 1;
+        return NGX_OK;
+    }
     ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(ctx));
-    rc = ngx_http_cache_turbo_vhost_register_locked(ctx, reused);
+    rc = ngx_http_cache_turbo_vhost_register_locked(ctx, 0);
     ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(ctx));
     return rc;
+}
+
+
+/* Commit a reused mapping's deferred registry append. Reused registration is
+ * lenient (slab exhaustion is a drop), so it cannot fail once validated. */
+static ngx_int_t
+ngx_http_cache_turbo_vhost_commit(ngx_shm_zone_t *shm_zone)
+{
+    ngx_http_cache_turbo_zone_t *ctx = shm_zone->data;
+    ngx_int_t rc;
+
+    if (!ctx->vhost_commit_pending) {
+        return NGX_OK;
+    }
+    ctx->vhost_commit_pending = 0;
+    ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(ctx));
+    rc = ngx_http_cache_turbo_vhost_register_locked(ctx, 1);
+    ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(ctx));
+    return rc;
+}
+
+
+/* init_module runs in ngx_init_cycle after the last step that can abort the
+ * new cycle (a failure from here on is fatal, not a rollback), so it is the
+ * commit point for registry appends deferred by init_zone. */
+ngx_int_t
+ngx_http_cache_turbo_shm_init_module(ngx_cycle_t *cycle)
+{
+    ngx_uint_t       i;
+    ngx_list_part_t *part;
+    ngx_shm_zone_t  *shm_zone;
+
+    part = &cycle->shared_memory.part;
+    shm_zone = part->elts;
+    for (i = 0; /* void */ ; i++) {
+        if (i >= part->nelts) {
+            if (part->next == NULL) {
+                break;
+            }
+            part = part->next;
+            shm_zone = part->elts;
+            i = 0;
+        }
+        if (shm_zone[i].tag != &ngx_http_cache_turbo_module
+            || shm_zone[i].init != ngx_http_cache_turbo_shm_init_zone
+            || shm_zone[i].data == NULL)
+        {
+            continue;
+        }
+        if (ngx_http_cache_turbo_vhost_commit(&shm_zone[i]) != NGX_OK) {
+            return NGX_ERROR;
+        }
+    }
+    return NGX_OK;
 }
 
 

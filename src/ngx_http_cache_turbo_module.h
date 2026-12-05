@@ -1635,6 +1635,9 @@ typedef struct {
      * identities on slab exhaustion instead of failing startup. */
     ngx_uint_t               vhost_capacity_implicit;
     ngx_array_t             *vhost_pending;   /* binding pointers, cf->pool */
+    /* Config only: 1 after init_zone accepted a reused mapping whose registry
+     * append waits for the cycle commit (init_module). */
+    ngx_uint_t               vhost_commit_pending;
 } ngx_http_cache_turbo_zone_t;
 
 
@@ -3261,6 +3264,7 @@ extern ngx_module_t  ngx_http_cache_turbo_module
 
 /* ---- shm.c ---- */
 ngx_int_t ngx_http_cache_turbo_shm_init_zone(ngx_shm_zone_t *zone, void *data);
+ngx_int_t ngx_http_cache_turbo_shm_init_module(ngx_cycle_t *cycle);
 
 /* CT-STATS-OUTCOMES-L2: count one failed L2 object SET (an op the driver
  * flagged is_store at SET issue) in the zone that owns clcf. reason is the
