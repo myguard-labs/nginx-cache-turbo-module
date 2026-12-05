@@ -2704,6 +2704,7 @@ ngx_http_cache_turbo_reach_fail(ngx_http_cache_turbo_vhost_reach_t *b,
             opened = (old + NGX_HTTP_CACHE_TURBO_REACH_GEN) | 1;
             b->started = now;
             b->logged = now;
+            b->recovery_reserved = 0;
 
             if (interval != 0) {
                 ngx_http_cache_turbo_reach_enqueue(b,
@@ -2789,7 +2790,14 @@ ngx_http_cache_turbo_reach_ok(ngx_http_cache_turbo_vhost_reach_t *b,
         return NGX_OK;
     }
 
-    if (interval != 0 && ngx_http_cache_turbo_reach_queue_full(b)) {
+    if (interval == 0) {
+        if (b->recovery_reserved) {
+            /* The enabled observer won admission for this generation.
+             * Off must neither cancel the recovery nor take the sink. */
+            return NGX_OK;
+        }
+    } else if (ngx_http_cache_turbo_reach_queue_full(b)) {
+        b->recovery_reserved = 1;
         return NGX_AGAIN;
     }
 

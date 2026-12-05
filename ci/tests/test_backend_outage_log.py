@@ -22,8 +22,10 @@ import os
 import re
 import shutil
 import socket
+import socketserver
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -363,6 +365,83 @@ def scenario_l2(server, daemon, label, backend):
     return outage_cycle(server, label, backend, miss, recover_get, daemon.up)
 
 
+class BackendReplyListener(socketserver.TCPServer):
+    allow_reuse_address = True
+
+
+def check_transport_open(rows, backend, failures):
+    require(rows and rows[0]["kind"] == "unreachable" and rows[0]["reason"] == "transport",
+            f"{backend}-incomplete-transport", rows)
+    elapsed = suppressed = 0
+    for row in rows[1:]:
+        require(row["kind"] == "still unreachable" and row["reason"] == "transport",
+                f"{backend}-incomplete-summary", row)
+        duration, count = int(row["outage"]), int(row["suppressed"])
+        require(duration - elapsed >= INTERVAL and suppressed < count < failures,
+                f"{backend}-incomplete-rate-limit", row)
+        elapsed, suppressed = duration, count
+
+
+def scenario_l2_transport(server, daemon, label, backend):
+    """A complete server error and an EOF mid-reply both count as OTHER."""
+    framed, incomplete, healthy = (b"-ERR unavailable\r\n", b"$5\r\nab", b"$-1\r\n")
+    if backend == "memcached":
+        framed, incomplete, healthy = (b"SERVER_ERROR unavailable\r\n", b"EN", b"END\r\n")
+    initial = len(server.records(label, backend))
+    daemon.down()
+    reply = framed
+
+    class Peer(socketserver.StreamRequestHandler):
+        def handle(self):
+            self.connection.settimeout(2)
+            line = self.rfile.readline()
+            if backend == "redis":
+                require(line == b"*2\r\n" and self.rfile.readline() == b"$3\r\n"
+                        and self.rfile.readline() == b"GET\r\n", "redis-get-command")
+                size = int(self.rfile.readline().removeprefix(b"$"))
+                require(self.rfile.read(size + 2).endswith(b"\r\n"), "redis-get-key")
+            else:
+                require(line.startswith(b"get ") and line.endswith(b"\r\n"), "memcached-get")
+            self.wfile.write(reply)
+
+    def probe(name, payload, fails):
+        nonlocal reply
+        before = server.counters(label)[backend]
+        reply = payload
+        expect(server, label, f"/healthy/{backend}-{name}")
+        after = server.counters(label)[backend]
+        other = after["other"] - before["other"]
+        require((other > 0 if fails else other == 0)
+                and {k: v for k, v in before.items() if k != "other"}
+                == {k: v for k, v in after.items() if k != "other"},
+                f"{backend}-{name}-other-only", (before, after))
+        return other
+
+    with BackendReplyListener(("127.0.0.1", daemon.port), Peer) as listener:
+        runner = threading.Thread(target=listener.serve_forever, kwargs={"poll_interval": POLL})
+        runner.start()
+        try:
+            probe("framed-before", framed, True)
+            require(len(server.records(label, backend)) == initial, f"{backend}-framed-no-open")
+            failures = probe("incomplete", incomplete, True)
+            failures += probe("incomplete-again", incomplete, True)
+            before_error = server.records(label, backend)[initial:]
+            check_transport_open(before_error, backend, failures)
+            probe("framed-during", framed, True)
+            require(server.records(label, backend)[initial:] == before_error,
+                    f"{backend}-framed-no-recovery")
+            probe("complete", healthy, False)
+            probe("complete-again", healthy, False)
+            rows = server.records(label, backend)[initial:]
+            require(rows[:-1] == before_error and rows[-1]["kind"] == "recovered"
+                    and int(rows[-1]["suppressed"]) == failures - 1,
+                    f"{backend}-incomplete-one-recovery", rows)
+            return rows
+        finally:
+            listener.shutdown()
+            runner.join()
+
+
 def scenario_origin(server):
     def dead(index):
         expect(server, "originv", f"/dead/o-{index}", 502)
@@ -534,6 +613,8 @@ def main():
         cases["origin"] = scenario_origin(server)
         scenario_5xx(server)
         scenario_off(server, redis)
+        cases["redis_transport"] = scenario_l2_transport(server, redis, "redisv", "redis")
+        cases["memcached_transport"] = scenario_l2_transport(server, memcached, "mcv", "memcached")
         scan_records(server, [str(server.redis_port), str(server.memcached_port),
                               str(server.origin_port), str(server.dead_origin)])
         expected = sum(len(rows) for rows in cases.values())

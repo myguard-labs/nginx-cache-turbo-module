@@ -2481,6 +2481,7 @@ test_l2env_get_finish(void)
  */
 typedef struct {
     ngx_uint_t  connect, timeout, protocol, auth_tls, backoff, other;
+    ngx_uint_t  log_transport;
 } test_l2_want_t;
 
 static ngx_uint_t
@@ -2509,13 +2510,14 @@ check_l2_backend(const ngx_http_cache_turbo_vhost_backend_t *b,
     }
 }
 
-#define L2_NONE      ((test_l2_want_t) {0, 0, 0, 0, 0, 0})
-#define L2_CONNECT   ((test_l2_want_t) {1, 0, 0, 0, 0, 0})
-#define L2_TIMEOUT   ((test_l2_want_t) {0, 1, 0, 0, 0, 0})
-#define L2_PROTOCOL  ((test_l2_want_t) {0, 0, 1, 0, 0, 0})
-#define L2_AUTH_TLS  ((test_l2_want_t) {0, 0, 0, 1, 0, 0})
-#define L2_BACKOFF   ((test_l2_want_t) {0, 0, 0, 0, 1, 0})
-#define L2_OTHER     ((test_l2_want_t) {0, 0, 0, 0, 0, 1})
+#define L2_NONE      ((test_l2_want_t) {0})
+#define L2_CONNECT   ((test_l2_want_t) {.connect = 1})
+#define L2_TIMEOUT   ((test_l2_want_t) {.timeout = 1})
+#define L2_PROTOCOL  ((test_l2_want_t) {.protocol = 1})
+#define L2_AUTH_TLS  ((test_l2_want_t) {.auth_tls = 1})
+#define L2_BACKOFF   ((test_l2_want_t) {.backoff = 1})
+#define L2_OTHER     ((test_l2_want_t) {.other = 1})
+#define L2_INCOMPLETE ((test_l2_want_t) {.other = 1, .log_transport = 1})
 
 /* Both slots start zeroed; `mine` is the op's slot, `other` must never move. */
 typedef struct {
@@ -2525,8 +2527,8 @@ typedef struct {
 
 /* CT-STATS-REACHABILITY-LOG: l2_account hands every accounted op that has a
  * slot to vhost_reach exactly once, on the op's own slot and backend, with
- * the reason it counted; an op that counted no failure hands over NONE or
- * nothing (not yet terminal, no slot). */
+ * the reason it counted, except that an incomplete reply logs transport.
+ * An op that counted no failure hands over NONE or nothing. */
 static ngx_uint_t
 test_l2_reason_of(test_l2_want_t w)
 {
@@ -2543,7 +2545,8 @@ static void
 check_l2_reach(test_l2_slots_t *sl, ngx_uint_t backend, test_l2_want_t want,
     const char *where)
 {
-    ngx_uint_t  reason = test_l2_reason_of(want);
+    ngx_uint_t  reason = want.log_transport ? NGX_HTTP_CACHE_TURBO_REACH_TRANSPORT
+                                            : test_l2_reason_of(want);
 
     if (reason != NGX_HTTP_CACHE_TURBO_L2_REASON_NONE) {
         CHECK(ngx_test_reach_calls == 1 && ngx_test_reach_slot == &sl->mine
@@ -2761,8 +2764,24 @@ test_l2_backend_memcached(void)
     op.unconnected = 0;
     test_recv_result = 0;
     ngx_http_cache_turbo_mc_read_drain(&read);
-    check_mc_slots(&sl, L2_OTHER,
-                   "memcached peer close after the first byte -> other");
+    check_mc_slots(&sl, L2_OTHER, "memcached reused connection EOF before a reply");
+
+    MC_CASE_BEGIN(0);
+    op.unconnected = 0;
+    op.recv[0] = 'S';
+    op.recv_len = 1;
+    test_recv_result = 0;
+    ngx_http_cache_turbo_mc_read_drain(&read);
+    check_mc_slots(&sl, L2_INCOMPLETE, "memcached partial ack EOF -> log-only transport");
+
+    MC_CASE_BEGIN(0);
+    op.unconnected = 0;
+    op.recv[0] = 'S';
+    op.recv_len = 1;
+    test_recv_result = NGX_AGAIN;
+    ngx_test_handle_read_result = NGX_ERROR;
+    ngx_http_cache_turbo_mc_read_drain(&read);
+    check_mc_slots(&sl, L2_OTHER, "memcached partial ack but local rearm failure -> other");
 
     MC_CASE_BEGIN(0);
     test_recv_result = 0;
@@ -3035,8 +3054,24 @@ test_l2_backend_redis(void)
     op.unconnected = 0;
     test_recv_result = 0;
     ngx_http_cache_turbo_redis_read_drain(&read);
-    check_redis_slots(&sl, L2_OTHER,
-                      "Redis peer close after the first byte -> other");
+    check_redis_slots(&sl, L2_OTHER, "Redis reused connection EOF before a reply");
+
+    REDIS_CASE_BEGIN(0);
+    op.unconnected = 0;
+    op.recv[0] = '+';
+    op.recv_len = 1;
+    test_recv_result = NGX_ERROR;
+    ngx_http_cache_turbo_redis_read_drain(&read);
+    check_redis_slots(&sl, L2_INCOMPLETE, "Redis partial ack read error -> log-only transport");
+
+    REDIS_CASE_BEGIN(0);
+    op.unconnected = 0;
+    op.recv[0] = '+';
+    op.recv_len = 1;
+    test_recv_result = NGX_AGAIN;
+    ngx_test_handle_read_result = NGX_ERROR;
+    ngx_http_cache_turbo_redis_read_drain(&read);
+    check_redis_slots(&sl, L2_OTHER, "Redis partial ack but local rearm failure -> other");
 
     /* a good +OK counts nothing. */
     REDIS_CASE_BEGIN(0);

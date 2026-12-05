@@ -452,8 +452,11 @@ records. A level of `warn` or `error` still shows the outage errors but filters
 out recovery notices.
 
 `REASON` identifies the failure that produced the record. Redis and
-memcached can report `connect`, `timeout` or `protocol`. Only Redis can
-report `auth_tls`, and the origin reports `transport`.
+memcached can report `connect`, `timeout`, `protocol` or `transport`. Only
+Redis can report `auth_tls`, and the origin reports `transport`. For L2,
+`transport` means a terminal read error or EOF after some reply bytes
+arrived but before the exchange completed. Those failures still increment
+the existing `other` metric, not a new transport counter.
 `outage=Ns` is the whole seconds since the outage opened,
 measured in milliseconds before rounding down. The native monotonic clock
 distinguishes earlier observations across timer rollover within its signed
@@ -493,6 +496,10 @@ same backend for the same vhost closes it, with exactly one `recovered`
 record when enabled. An admitted summary remains ahead of that recovery.
 An observation that has not admitted a summary cannot produce one after its
 outage closes.
+If an enabled success reaches admission while the FIFO is full, it reserves
+that generation's recovery until an enabled success can queue it. An `off`
+success cannot cancel that reservation or write to the log. If `off` closes
+the generation first, it closes silently.
 
 A proven success is one of the following.
 

@@ -152,6 +152,7 @@ typedef struct {
     pthread_mutex_t          drain;
     ngx_atomic_t             head;
     ngx_atomic_t             tail;
+    ngx_uint_t               recovery_reserved;
     ngx_http_cache_turbo_reach_event_t queue[NGX_HTTP_CACHE_TURBO_REACH_QUEUE];
 } ngx_http_cache_turbo_vhost_reach_t;
 
@@ -159,6 +160,7 @@ typedef struct {
 #define NGX_HTTP_CACHE_TURBO_REACH_MEMCACHED  1
 #define NGX_HTTP_CACHE_TURBO_REACH_ORIGIN     2
 #define NGX_HTTP_CACHE_TURBO_REACH_BACKENDS   3
+#define NGX_HTTP_CACHE_TURBO_REACH_TRANSPORT  7
 
 typedef struct {
     ngx_str_t                identity;
@@ -283,6 +285,7 @@ typedef struct {
     unsigned                          unconnected:1;
     /* CT-STATS-VHOST-BACKEND: mirrors the shipped op's reason/accounted/vhost. */
     unsigned                          reason:3;
+    unsigned                          incomplete_reply:1;
     unsigned                          accounted:1;
     /* CT-STATS-OUTCOMES-L2: mirrors the shipped op's SET-issue flag. */
     unsigned                          is_store:1;
@@ -333,6 +336,7 @@ typedef struct {
     unsigned                               is_lock:1;
     /* CT-STATS-VHOST-BACKEND: mirrors the shipped op's reason/accounted/vhost. */
     unsigned                               reason:3;
+    unsigned                               incomplete_reply:1;
     unsigned                               accounted:1;
     /* CT-STATS-OUTCOMES-L2: mirrors the shipped op's SET-issue flag. */
     unsigned                               is_store:1;

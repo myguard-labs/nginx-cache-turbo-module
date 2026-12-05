@@ -63,7 +63,8 @@ def census():
         proof = ("op->is_scan ? op->scan_status == NGX_OK : op->clean"
                  if backend == "REDIS" else "op->clean")
         if args != ["op->clcf", "op->vhost", f"NGX_HTTP_CACHE_TURBO_REACH_{backend}",
-                    "op->reason", proof]:
+                    "op->incomplete_reply ? NGX_HTTP_CACHE_TURBO_REACH_TRANSPORT : op->reason",
+                    proof]:
             raise AssertionError((backend, args))
     calls = re.findall(r"ngx_http_cache_turbo_vhost_reach\(([^;]*)\);", filters)
     calls = [[arg.strip() for arg in call.split(",")] for call in calls]

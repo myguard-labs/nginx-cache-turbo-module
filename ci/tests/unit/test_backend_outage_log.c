@@ -749,6 +749,9 @@ recovery_worker(void *arg)
 static void
 test_record_order(void)
 {
+    ngx_http_cache_turbo_vhost_reach_t *b;
+    ngx_atomic_uint_t                  old, current, logged;
+    ngx_msec_t                         started;
     pthread_t  repeat, recover;
 
     if (sem_init(&summary_paused, 0, 0) != 0
@@ -812,6 +815,28 @@ test_record_order(void)
                     "zone=\"main\" vhost=\"alpha.test\" backend=redis "
                     "outage=60s suppressed=1"),
           "a counted failure cannot admit a summary after recovery owns the writer");
+
+    race_slot = slot("alpha.test");
+    b = &race_slot->reach[REDIS];
+    reset();
+    at(T0, &race_conf, race_slot, REDIS, CONNECT, 0);
+    old = b->outage;
+    CHECK(ngx_http_cache_turbo_reach_repeat(b, old), "old repeat already counted");
+    at(T0 + 1, &race_conf, race_slot, REDIS, NONE, 1);
+    at(T0 + 2, &race_conf, race_slot, REDIS, CONNECT, 0);
+    if (ngx_http_cache_turbo_reach_writer_lock(b) != NGX_OK) {
+        abort();
+    }
+    current = b->outage;
+    started = b->started;
+    logged = b->logged;
+    CHECK(ngx_http_cache_turbo_reach_due(b, T0 + 60002, 60000)
+          && ngx_http_cache_turbo_reach_fail(b, &old, T0 + 60002, 60000,
+                                             CONNECT) == NGX_OK
+          && b->head == b->tail && b->outage == current
+          && b->started == started && b->logged == logged && shim_nrecords == 3,
+          "a stale counted repeat cannot admit a due summary for the next outage");
+    ngx_http_cache_turbo_reach_unlock(&b->writer);
 }
 
 static struct {
@@ -851,6 +876,8 @@ queue_emitter(void *arg)
 static void
 queue_producer(void)
 {
+    size_t  logged = shim_nrecords;
+
     wait_for(&queue_test->start_free);
     /* Two lookalike opens and two lookalike recoveries are distinct
      * episodes. Repeated failures and successes in each are not. */
@@ -862,6 +889,9 @@ queue_producer(void)
     at(T0, &race_conf, race_slot, REDIS, NONE, 1);
     at(T0, &race_conf, race_slot, REDIS, NONE, 1);
     post(&queue_test->free_done);
+    if (shim_nrecords != logged) {
+        _exit(1);
+    }
 }
 
 
@@ -875,11 +905,16 @@ signal_backpressure(void)
 static void
 queue_full_producer(void)
 {
+    size_t  logged = shim_nrecords;
+
     wait_for(&queue_test->start_full);
     shim_before_backpressure = signal_backpressure;
     at(T0, &race_conf, race_slot, REDIS,
        NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT, 0);
     post(&queue_test->full_done);
+    if (shim_nrecords != logged) {
+        _exit(1);
+    }
 }
 
 
@@ -986,6 +1021,97 @@ test_queue_capacity(void)
                                       NGX_HTTP_CACHE_TURBO_REACH_BACKENDS);
     if (munmap(queue_test, sizeof(*queue_test)) != 0) {
         abort();
+    }
+}
+
+
+static void
+test_full_recovery_reservation(void)
+{
+    ngx_http_cache_turbo_loc_conf_t     on = conf(60000), disabled = conf(0);
+    ngx_http_cache_turbo_vhost_slot_t  *s;
+    ngx_http_cache_turbo_vhost_reach_t *b;
+    ngx_atomic_uint_t                  observed, tail;
+    ngx_uint_t                         enabled_first;
+    size_t                             logged;
+    pid_t                              child;
+    int                                status;
+
+    for (enabled_first = 0; enabled_first < 2; enabled_first++) {
+        s = mmap(NULL, sizeof(*s), PROT_READ | PROT_WRITE,
+                 MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (s == MAP_FAILED || ngx_http_cache_turbo_reach_writers_init(s) != 0) {
+            abort();
+        }
+        s->identity = (ngx_str_t) { 10, (u_char *) "alpha.test" };
+        b = &s->reach[REDIS];
+        reset();
+        /* Hold the sink to queue two complete outages, then open a third
+         * silently while all four slots are still occupied. */
+        if (pthread_mutex_lock(&b->drain) != 0) {
+            abort();
+        }
+        at(T0, &on, s, REDIS, CONNECT, 0);
+        at(T0 + 1, &on, s, REDIS, NONE, 1);
+        at(T0 + 2, &on, s, REDIS, CONNECT, 0);
+        at(T0 + 3, &on, s, REDIS, NONE, 1);
+        at(T0 + 4, &disabled, s, REDIS, CONNECT, 0);
+        observed = b->outage;
+        tail = b->tail;
+        CHECK(ngx_http_cache_turbo_reach_queue_full(b) && shim_nrecords == 0,
+              "full FIFO holds two distinct outages and has not written");
+
+        if (enabled_first) {
+            /* The reservation must survive the enabled worker dying with
+             * the writer lock before it can retry admission. */
+            child = fork();
+            if (child == 0) {
+                if (ngx_http_cache_turbo_reach_writer_lock(b) != NGX_OK) {
+                    _exit(2);
+                }
+                _exit(ngx_http_cache_turbo_reach_ok(b, observed, T0 + 5,
+                                    on.backend_log_interval) == NGX_AGAIN ? 0 : 1);
+            }
+            CHECK(child > 0 && waitpid(child, &status, 0) == child
+                  && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                  "enabled recovery waits at full FIFO admission before owner death");
+        }
+
+        at(T0 + 6, &disabled, s, REDIS, NONE, 1);
+        CHECK(shim_nrecords == 0 && b->tail == tail
+              && reach_count(s, REDIS) == enabled_first,
+              "off neither drains nor cancels an already reserved recovery");
+        ngx_http_cache_turbo_reach_unlock(&b->drain);
+        at(T0 + 6, &disabled, s, REDIS, NONE, 1);
+        CHECK(shim_nrecords == 0 && b->tail == tail
+              && reach_count(s, REDIS) == enabled_first,
+              "off neither takes an available sink nor cancels reservation");
+
+        at(T0 + 7, &on, s, REDIS, NONE, 1);
+        at(T0 + 8, &on, s, REDIS, NONE, 1);
+        CHECK(reach_count(s, REDIS) == 0 && b->head == b->tail
+              && shim_nrecords == 4 + enabled_first
+              && record(0, NGX_LOG_ERR, "cache_turbo: backend unreachable: "
+                        "zone=\"main\" vhost=\"alpha.test\" backend=redis reason=connect")
+              && record(1, NGX_LOG_NOTICE, "cache_turbo: backend recovered: "
+                        "zone=\"main\" vhost=\"alpha.test\" backend=redis outage=0s suppressed=0")
+              && shim_records[0].level == shim_records[2].level
+              && strcmp(shim_records[0].text, shim_records[2].text) == 0
+              && shim_records[1].level == shim_records[3].level
+              && strcmp(shim_records[1].text, shim_records[3].text) == 0
+              && (!enabled_first || strcmp(shim_records[1].text, shim_records[4].text) == 0),
+              "ordered distinct alerts drain before exactly one reserved recovery");
+
+        logged = shim_nrecords;
+        at(T0 + 9, &disabled, s, REDIS, CONNECT, 0);
+        at(T0 + 10, &disabled, s, REDIS, NONE, 1);
+        CHECK(reach_count(s, REDIS) == 0 && shim_nrecords == logged,
+              "next generation is not reserved and can close silently");
+        ngx_http_cache_turbo_reach_writers_destroy(s,
+                                      NGX_HTTP_CACHE_TURBO_REACH_BACKENDS);
+        if (munmap(s, sizeof(*s)) != 0) {
+            abort();
+        }
     }
 }
 
@@ -1433,6 +1559,7 @@ main(void)
     test_races();
     test_record_order();
     test_queue_capacity();
+    test_full_recovery_reservation();
     test_writer_isolation();
     test_writer_fast_paths();
     test_concurrent();

@@ -114,6 +114,7 @@ typedef struct {
      * request). l2_account() turns reason into one slot increment; accounted
      * latches it so op_done and a launch failure can never both count. */
     unsigned                     reason:3;
+    unsigned                     incomplete_reply:1; /* log-only transport */
     unsigned                     accounted:1;
     /* CT-STATS-OUTCOMES-L2: set at SET issue (redis_set) only, so l2_account
      * also moves the zone l2_store_errors / l2_backoff_skips for a failed
@@ -2979,6 +2980,7 @@ ngx_http_cache_turbo_redis_read_preamble(ngx_event_t *rev)
             return;
         }
         if (n == NGX_ERROR || n == 0) {
+            op->incomplete_reply = op->recv_len != 0;
             ngx_http_cache_turbo_redis_op_fail(op);
             return;
         }
@@ -3108,6 +3110,7 @@ ngx_http_cache_turbo_redis_read_drain(ngx_event_t *rev)
         }
         if (n == NGX_ERROR || n == 0) {
             /* Peer closed/errored before all replies framed: don't pool. */
+            op->incomplete_reply = op->recv_len != 0;
             ngx_http_cache_turbo_redis_backoff_fail(op);   /* CONNECT, or: */
             ngx_http_cache_turbo_l2_reason(op,
                 NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
@@ -3302,6 +3305,7 @@ ngx_http_cache_turbo_redis_fill(ngx_http_cache_turbo_redis_op_t *op,
     if (n == NGX_ERROR || n == 0) {
         /* Before any reply byte the caller's terminal backoff_fail() tags
          * CONNECT; after one, the peer dropped a live exchange. */
+        op->incomplete_reply = op->rlen != 0;
         if (!op->unconnected) {
             ngx_http_cache_turbo_l2_reason(op,
                 NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
@@ -5258,8 +5262,11 @@ ngx_http_cache_turbo_redis_l2_account(ngx_http_cache_turbo_redis_op_t *op)
      * set clean, which controls connection reuse for other framed replies. */
     ngx_http_cache_turbo_vhost_reach(op->clcf, op->vhost,
                                      NGX_HTTP_CACHE_TURBO_REACH_REDIS,
-                                     op->reason, op->is_scan
-                                         ? op->scan_status == NGX_OK : op->clean);
+                                     op->incomplete_reply
+                                         ? NGX_HTTP_CACHE_TURBO_REACH_TRANSPORT
+                                         : op->reason,
+                                     op->is_scan ? op->scan_status == NGX_OK
+                                                 : op->clean);
 
     b = &op->vhost->redis;
 
@@ -5554,6 +5561,7 @@ ngx_http_cache_turbo_redis_read_lock(ngx_event_t *rev)
             return;
         }
         if (n == NGX_ERROR || n == 0) {
+            op->incomplete_reply = op->recv_len != 0;
             ngx_http_cache_turbo_redis_lock_finish(op, NGX_ERROR);
             return;
         }

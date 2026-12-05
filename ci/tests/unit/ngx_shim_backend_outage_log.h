@@ -23,6 +23,7 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,7 +36,7 @@ typedef uint64_t            ngx_uint_t;
 typedef uint64_t            ngx_msec_t;
 typedef int64_t             ngx_msec_int_t;
 typedef uint64_t            ngx_atomic_uint_t;
-typedef volatile ngx_atomic_uint_t  ngx_atomic_t;
+typedef _Atomic ngx_atomic_uint_t  ngx_atomic_t;
 
 typedef struct {
     size_t      len;
@@ -175,8 +176,7 @@ ngx_atomic_cmp_set(ngx_atomic_t *lock, ngx_atomic_uint_t old,
         hook();
     }
 
-    changed = __atomic_compare_exchange_n(lock, &old, set, 0, __ATOMIC_SEQ_CST,
-                                          __ATOMIC_SEQ_CST);
+    changed = atomic_compare_exchange_strong(lock, &old, set);
     if (lock == shim_outage_word && changed && shim_after_cas != NULL) {
         hook = shim_after_cas;
         shim_after_cas = NULL;

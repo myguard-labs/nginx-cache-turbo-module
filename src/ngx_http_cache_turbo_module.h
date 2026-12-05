@@ -834,7 +834,8 @@ typedef struct {
  * mutex elects a single emitter without holding the writer during I/O.
  * The queue stores payload only; identity and backend belong to this bucket.
  * head and tail advance by two; the low bit of tail journals a prepared
- * open/recovery until its transition is published. */
+ * open/recovery until its transition is published. recovery_reserved is
+ * writer-protected and applies only to the current open generation. */
 typedef struct {
     ngx_atomic_t             outage;
     ngx_atomic_t             logged;
@@ -843,6 +844,7 @@ typedef struct {
     pthread_mutex_t          drain;
     ngx_atomic_t             head;
     ngx_atomic_t             tail;
+    ngx_uint_t               recovery_reserved;
     ngx_http_cache_turbo_reach_event_t queue[NGX_HTTP_CACHE_TURBO_REACH_QUEUE];
 } ngx_http_cache_turbo_vhost_reach_t;
 
@@ -3324,8 +3326,8 @@ void ngx_http_cache_turbo_shm_l2_store_failed(
  * at most one redacted record. A single emitter drains each bucket in
  * transition order to ngx_cycle->log.
  * reason is an NGX_HTTP_CACHE_TURBO_L2_REASON_* value or REACH_TRANSPORT
- * (origin); NONE counts as a success only when `proven` (a reply framed at
- * its boundary, or a usable origin response). */
+ * (origin or incomplete L2 reply); NONE counts as a success only when
+ * `proven` (a reply framed at its boundary, or a usable origin response). */
 #define NGX_HTTP_CACHE_TURBO_REACH_TRANSPORT  7
 
 #define NGX_HTTP_CACHE_TURBO_REACH_NONE       0

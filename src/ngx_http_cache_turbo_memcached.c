@@ -110,6 +110,7 @@ typedef struct {
      * fire-and-forget op outlives its request, so no reply path reads clcf/r
      * for the slot. */
     unsigned                          reason:3;
+    unsigned                          incomplete_reply:1; /* log-only transport */
     unsigned                          accounted:1;
     /* CT-STATS-OUTCOMES-L2: set at SET issue (memcached_set) only; see the
      * redis op's twin field. */
@@ -1120,6 +1121,7 @@ ngx_http_cache_turbo_mc_read_drain(ngx_event_t *rev)
         }
         if (n == NGX_ERROR || n == 0) {
             /* Peer closed/errored before the ack framed: don't pool. */
+            op->incomplete_reply = op->recv_len != 0;
             ngx_http_cache_turbo_mc_backoff_fail(op);   /* CONNECT, or: */
             ngx_http_cache_turbo_l2_reason(op,
                 NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
@@ -1274,6 +1276,7 @@ ngx_http_cache_turbo_mc_fill(ngx_http_cache_turbo_mc_op_t *op, ngx_event_t *rev)
     if (n == NGX_ERROR || n == 0) {
         /* Before any reply byte the caller's terminal backoff_fail() tags
          * CONNECT; after one, the peer dropped a live exchange. */
+        op->incomplete_reply = op->rlen != 0;
         if (!op->unconnected) {
             ngx_http_cache_turbo_l2_reason(op,
                 NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
@@ -1546,7 +1549,9 @@ ngx_http_cache_turbo_mc_l2_account(ngx_http_cache_turbo_mc_op_t *op)
     /* CT-STATS-REACHABILITY-LOG: see the redis twin. */
     ngx_http_cache_turbo_vhost_reach(op->clcf, op->vhost,
                                      NGX_HTTP_CACHE_TURBO_REACH_MEMCACHED,
-                                     op->reason, op->clean);
+                                     op->incomplete_reply
+                                         ? NGX_HTTP_CACHE_TURBO_REACH_TRANSPORT
+                                         : op->reason, op->clean);
 
     b = &op->vhost->memcached;
 

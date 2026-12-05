@@ -291,7 +291,7 @@ for struct_name in \
 		"$(extract_struct "$SHIM" "$struct_name" | tail -n +2)"
 done
 # CT-STATS-REACHABILITY-LOG: backend indices and the bucket queue's size.
-reach_defines='^#define NGX_HTTP_CACHE_TURBO_REACH_(REDIS|MEMCACHED|ORIGIN|BACKENDS|QUEUE) '
+reach_defines='^#define NGX_HTTP_CACHE_TURBO_REACH_(REDIS|MEMCACHED|ORIGIN|BACKENDS|QUEUE|TRANSPORT) '
 check_mirror 'reachability backend indices and queue capacity' \
 	"$(grep -E "$reach_defines" "$HDR_SRC")" \
 	"$(grep -E "$reach_defines" "$SHIM")"
