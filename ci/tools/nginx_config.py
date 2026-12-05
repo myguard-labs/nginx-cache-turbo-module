@@ -4866,7 +4866,8 @@ def nginx_config(root: pathlib.Path, port: int, module: pathlib.Path | None,
         # broadcast address 127.255.255.255, so every connect() fails
         # synchronously (ENETUNREACH at once, never EINPROGRESS)
         # and the GET cannot launch. connect_backoff=0 keeps it a launch
-        # failure, never a backoff skip. /avlaunchfail/ adds auto-Vary so a
+        # failure, never a backoff skip. auto-Vary is off there so only the
+        # object GET can fail to launch; /avlaunchfail/ turns it on so a
         # cold varied miss fails to launch both its marker GET and its
         # object GET in one request. Same cache_turbo_lock off reasoning as
         # /l2backoff/.
@@ -4875,6 +4876,7 @@ def nginx_config(root: pathlib.Path, port: int, module: pathlib.Path | None,
             cache_turbo_key   $uri;
             cache_turbo_valid 30s;
             cache_turbo_lock  off;
+            cache_turbo_auto_vary off;
             cache_turbo_redis 127.255.255.255:{port + PORT_OFFSETS["l2_launch_fail_peer"]} prefix=ctlf: timeout=250ms connect_backoff=0;
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
@@ -5102,6 +5104,7 @@ def nginx_config(root: pathlib.Path, port: int, module: pathlib.Path | None,
             cache_turbo_key        $uri;
             cache_turbo_valid      30s;
             cache_turbo_lock       off;
+            cache_turbo_auto_vary  off;
             cache_turbo_memcached  127.255.255.255:{port + PORT_OFFSETS["l2_launch_fail_peer"]} prefix=mclf: timeout=250ms connect_backoff=0;
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}

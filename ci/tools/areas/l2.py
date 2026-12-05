@@ -4217,12 +4217,13 @@ def _held_get_legs(ng: Nginx, peer: _PlantedRedis, stamp: int,
     )
     for uri, hdrs, modes, sets, what in legs:
         peer.release = threading.Event()
-        peer.modes[b"GET"] = modes
+        peer.modes[b"GET"] = list(modes)
         peer.modes[b"SET"] = "ok"
         gets, set_seen = peer.count(b"GET"), peer.count(b"SET")
         before = _l2_outcomes(ng)
         misses = _l2_misses(ng)
         garbage = peer.garbage_sent
+        mark = len(peer.get_log)
         join_a = background(uri, hdrs)
         assert wait_for(lambda gets=gets: peer.count(b"GET") >= gets + 1), \
             f"{what}: request A's GET never reached the peer"
@@ -4249,6 +4250,25 @@ def _held_get_legs(ng: Nginx, peer: _PlantedRedis, stamp: int,
         settle(before, (1, 0, 0), what)
         assert _l2_misses(ng) == misses + 1, \
             f"{what}: only filler B may move l2_misses"
+        # which key the held, failed GET hit: the object leg has no Vary
+        # marker (auto_vary off), so A's failed GET and B's miss are both
+        # on the object key; the marker leg's failed GET is on the marker
+        # key, which differs from the object key B's last GET asked for
+        log = peer.get_log[mark:]
+        assert [m for _, m in log] == modes, \
+            f"{what}: GET modes {log}: wanted {modes}"
+        failed_key = log[0][0]
+        assert failed_key, f"{what}: no recorded key for the failed GET"
+        keys = [k for k, _ in log]
+        if sets == 1:
+            assert keys == [failed_key] * 2, \
+                f"{what}: the failed GET must be on the object key like " \
+                f"B's miss: {keys}"
+        else:
+            assert keys[1] == failed_key and keys[2] != failed_key, \
+                f"{what}: the failed GET must be on the Vary marker key " \
+                f"{failed_key!r}, then B's object GET on another key: " \
+                f"{keys}"
 
     # PA7-F2: lock-ON cold miss. B wins the per-box claim and its NX lock
     # SET is held; A misses L2, cold-waits behind B and its re-poll GETs
@@ -4314,6 +4334,9 @@ def _held_get_legs(ng: Nginx, peer: _PlantedRedis, stamp: int,
         f"{what}: {delta_lookup(before)} lookup errors after two failed " \
         f"re-polls: the latch must count one"
     assert join_a.pending(), f"{what}: A completed before B's release"
+    assert time.monotonic() < deadline, \
+        f"{what}: pre-release budget {budget_s:.0f}s from the peer's " \
+        f"receipt of B's held SET has passed before B's release"
     peer.release.set()
     s, _, _ = join_b()
     assert s == 200, f"{what}: winner B {s}"

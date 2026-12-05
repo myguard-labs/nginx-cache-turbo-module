@@ -155,8 +155,9 @@ L2 outcome counters (zone level, object GET and SET only):
   that completes as a miss followed by a failed object GET counts once, and
   so does a request whose initial GET missed and whose cold-wait re-poll
   failed. A GET skipped by the connect backoff window is not a lookup error.
-- `l2_backoff_skips` counts L2 object GET or SET attempts skipped while the
-  connect backoff window was open: a GET once per request, a SET once per op.
+- `l2_backoff_skips` counts L2 object or Vary marker GET or SET attempts
+  skipped while the connect backoff window was open: a GET once per request,
+  a SET once per op.
   A skipped attempt never counts as a lookup error, but a later attempt of
   the same request that fails can, so one request can move both counters.
 - `l2_store_errors` counts L2 object and Vary marker SET ops that failed
