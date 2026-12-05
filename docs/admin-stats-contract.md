@@ -141,8 +141,10 @@ Store and refresh outcome counters:
 
 L2 outcome counters (zone level, object GET and SET only):
 
-- `l2_lookup_errors` counts L2 object GETs that failed (connect, timeout,
-  protocol or other error) and fell through to origin, once per request. The
+- `l2_lookup_errors` counts L2 object GETs (including the Vary marker GET)
+  that failed (connect, timeout, protocol or other error), once per request
+  whatever the request's final response: an origin fetch, an only-if-cached
+  504 or an open-breaker 503 all count. The
   outcome is decided by the request's first completed L2 object GET, under
   the same once-per-request latch as `l2_misses`; a later cold-wait re-poll
   does not change it. A GET skipped by the connect backoff window is not a

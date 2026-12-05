@@ -227,7 +227,7 @@ ngx_http_cache_turbo_stats_descriptors[] = {
       CT_STATS_COUNTER, offsetof(ngx_http_cache_turbo_stats_t, refresh_failures), 42 },
     { ngx_string("l2_lookup_errors"),
       ngx_string("cache_turbo_l2_lookup_errors_total"),
-      ngx_string("L2 object GETs that failed (connect, timeout, protocol or other error) and went to origin; counted once per request."),
+      ngx_string("L2 object GETs that failed (connect, timeout, protocol or other error); counted once per request, whatever the response."),
       CT_STATS_COUNTER, offsetof(ngx_http_cache_turbo_stats_t, l2_lookup_errors), 43 },
     { ngx_string("l2_store_errors"),
       ngx_string("cache_turbo_l2_store_errors_total"),

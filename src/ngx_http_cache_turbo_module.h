@@ -997,8 +997,9 @@ typedef struct ngx_http_cache_turbo_shctx_s {
     /* CT-STATS-OUTCOMES-L2: L2 object GET/SET outcomes (zone-wide; DEL, tag,
      * purge and lock ops never move them -- the vhost backend_errors slots
      * count those). l2_lookup_errors counts a request whose object GET failed
-     * (connect, timeout, protocol or other: ctx->l2_result == NGX_ERROR) and
-     * went to origin, once per request from access_l2_miss_account behind
+     * (connect, timeout, protocol or other: ctx->l2_result == NGX_ERROR),
+     * whatever the final response (origin, only-if-cached 504, breaker
+     * 503), once per request from access_l2_miss_account behind
      * l2_miss_counted. l2_store_errors counts an object SET (op->is_store)
      * that failed after the write-through was issued, once from the driver's
      * per-op l2_account (op->accounted latch). l2_backoff_skips counts a

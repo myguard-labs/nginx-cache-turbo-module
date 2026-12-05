@@ -266,7 +266,7 @@
     },
     {
       "name": "cache_turbo_l2_lookup_errors_total",
-      "help": "L2 object GETs that failed (connect, timeout, protocol or other error) and went to origin; counted once per request.",
+      "help": "L2 object GETs that failed (connect, timeout, protocol or other error); counted once per request, whatever the response.",
       "type": "counter"
     },
     {
