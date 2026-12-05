@@ -738,7 +738,7 @@ ngx_module_t  ngx_http_cache_turbo_module __attribute__((visibility("default")))
     ngx_http_cache_turbo_commands,         /* module directives */
     NGX_HTTP_MODULE,                       /* module type */
     NULL,                                  /* init master */
-    NULL,                                  /* init module */
+    ngx_http_cache_turbo_shm_init_module,  /* init module */
     NULL,                                  /* init process */
     NULL,                                  /* init thread */
     NULL,                                  /* exit thread */

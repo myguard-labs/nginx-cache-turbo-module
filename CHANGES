@@ -1,5 +1,12 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Bugfix: a reload that reuses a zone registered its new vhost
+       identities (slots, registry count and drops) while nginx could still
+       reject the new configuration, so a reload rejected by a later zone or
+       a listening socket left them in the running zone. The reused zone's
+       registry is now updated only when the new configuration commits; a
+       rejected reload leaves it unchanged and allocates nothing.
+
     *) Bugfix: a memcached SET answered NOT_FOUND or DELETED, or a DELETE
        answered STORED, was accepted as an acknowledgement. STORED now
        acknowledges a SET only and DELETED or NOT_FOUND a DELETE only; the

@@ -130,6 +130,13 @@ static void config_free(config_t *c) {
 static ngx_http_cache_turbo_shctx_t *shared(config_t *c) {
     return ngx_http_cache_turbo_zone_stripe(&c->ctx)->sh;
 }
+/* A reused mapping registers at the cycle commit (init_module), not in
+ * init_zone: model a reload that reaches the commit. */
+static ngx_int_t reload_commit(config_t *c,ngx_http_cache_turbo_zone_t *octx) {
+    ngx_int_t rc=ngx_http_cache_turbo_shm_init_zone(&c->zone,octx);
+    if(rc!=NGX_OK) return rc;
+    return ngx_http_cache_turbo_vhost_commit(&c->zone);
+}
 static void pool_free(ngx_slab_pool_t *pool) {
     unsigned i;
     for(i=0;i<4096;i++) if(allocations[i].ptr && allocations[i].pool==pool)
@@ -179,17 +186,22 @@ static void labels_and_reload(void) {
     config_init(&next,&pool,4,3); label(&next,0,second,sizeof(second));
     label(&next,1,first,sizeof(first));
     CHECK("reload-octx",ngx_http_cache_turbo_shm_init_zone(&next.zone,&old.ctx)==NGX_OK);
+    CHECK("reload-unbound-before-commit",binding(&next,0)->slot==NULL && binding(&next,1)->slot==NULL
+          && shared(&next)->vhost_registry_drops==0 && next.ctx.vhost_commit_pending==1);
+    CHECK("reload-commit",ngx_http_cache_turbo_vhost_commit(&next.zone)==NGX_OK && next.ctx.vhost_commit_pending==0);
+    CHECK("commit-idempotent",ngx_http_cache_turbo_vhost_commit(&next.zone)==NGX_OK
+          && shared(&next)->vhost_registry_drops==1);
     CHECK("full-existing-match",binding(&next,0)->slot==b && binding(&next,1)->slot==a);
     CHECK("reload-distinct-refusal",shared(&next)->vhost_registry_drops==1);
     CHECK("removed-slot-retained",shared(&next)->vhost_count==4 && shared(&next)->vhost_slots[2]==empty);
-    CHECK("repeat-refusal-attempt",ngx_http_cache_turbo_shm_init_zone(&next.zone,&old.ctx)==NGX_OK
+    CHECK("repeat-refusal-attempt",reload_commit(&next,&old.ctx)==NGX_OK
           && shared(&next)->vhost_registry_drops==2);
     CHECK("reload-counters-retained",a->hits==91 && b->redis.timeout==37
           && shared(&next)->used_bytes==123 && shared(&next)->hits==19);
     config_free(&old);
     CHECK("immutable-label-lifetime",memcmp(a->identity.data,first,sizeof(first))==0);
     config_init(&exists,&pool,4,1); label(&exists,0,first,sizeof(first)); exists.zone.shm.exists=1;
-    CHECK("reload-shm-exists",ngx_http_cache_turbo_shm_init_zone(&exists.zone,NULL)==NGX_OK);
+    CHECK("reload-shm-exists",reload_commit(&exists,NULL)==NGX_OK);
     CHECK("shm-exists-binding",binding(&exists,0)->slot==a && a->hits==91);
     CHECK("absent-identities-retained",shared(&exists)->vhost_count==4);
     config_free(&next); config_free(&exists); pool_free(&pool);
@@ -226,7 +238,7 @@ static void allocation_failures(void) {
         slot=binding(&old,0)->slot; slot->hits=71; before=live;
         config_init(&next,&pool,3,4); next.zone.shm.exists=path; attempts=0; fail_at=site;
         /* A full slab in a reused mapping drops the identity; the reload proceeds. */
-        CHECK("reload-slab-failure-succeeds",ngx_http_cache_turbo_shm_init_zone(&next.zone,path?NULL:&old.ctx)==NGX_OK);
+        CHECK("reload-slab-failure-succeeds",reload_commit(&next,path?NULL:&old.ctx)==NGX_OK);
         CHECK("reload-slab-failure-drop",shared(&old)->vhost_count==3 && shared(&old)->vhost_registry_drops==1);
         CHECK("reload-old-slot-valid",shared(&old)->vhost_slots[0]==slot && slot->hits==71
               && binding(&next,0)->slot==slot);
@@ -234,7 +246,7 @@ static void allocation_failures(void) {
         CHECK("reload-other-identities-bound",binding(&next,3-site)->slot!=NULL && binding(&next,3)->slot!=NULL);
         CHECK("reload-only-published-slots-live",live==before+2);
         fail_at=0;
-        CHECK("reload-retry",ngx_http_cache_turbo_shm_init_zone(&next.zone,path?NULL:&old.ctx)==NGX_OK);
+        CHECK("reload-retry",reload_commit(&next,path?NULL:&old.ctx)==NGX_OK);
         CHECK("reload-retry-full-drop",shared(&next)->vhost_count==3 && shared(&next)->vhost_registry_drops==2
               && binding(&next,site)->slot==NULL);
         config_free(&old); config_free(&next); pool_free(&pool);
@@ -244,11 +256,11 @@ static void allocation_failures(void) {
         ngx_slab_pool_t pool={0}; config_t old,next;
         config_init(&old,&pool,4,1); CHECK("retry-old-init",ngx_http_cache_turbo_shm_init_zone(&old.zone,NULL)==NGX_OK);
         config_init(&next,&pool,4,2); next.zone.shm.exists=path; attempts=0; fail_at=1;
-        CHECK("retry-slab-failure",ngx_http_cache_turbo_shm_init_zone(&next.zone,path?NULL:&old.ctx)==NGX_OK
+        CHECK("retry-slab-failure",reload_commit(&next,path?NULL:&old.ctx)==NGX_OK
               && binding(&next,1)->slot==NULL && shared(&old)->vhost_count==1
               && shared(&old)->vhost_registry_drops==1);
         fail_at=0;
-        CHECK("retry-binds",ngx_http_cache_turbo_shm_init_zone(&next.zone,path?NULL:&old.ctx)==NGX_OK
+        CHECK("retry-binds",reload_commit(&next,path?NULL:&old.ctx)==NGX_OK
               && binding(&next,1)->slot!=NULL && shared(&old)->vhost_count==2
               && shared(&old)->vhost_registry_drops==1);
         config_free(&old); config_free(&next); pool_free(&pool);
@@ -285,7 +297,7 @@ static void implicit_default(void) {
         }
         /* The next configuration load retries what the fresh mapping dropped. */
         config_init(&next,&pool,3,3); next.ctx.vhost_capacity_implicit=1;
-        CHECK("implicit-retry",ngx_http_cache_turbo_shm_init_zone(&next.zone,&c.ctx)==NGX_OK);
+        CHECK("implicit-retry",reload_commit(&next,&c.ctx)==NGX_OK);
         CHECK("implicit-retry-binds",shared(&next)->vhost_count==3 && shared(&next)->vhost_slots!=NULL
               && shared(&next)->vhost_registry_drops==(site==2?3:site<6?1:0));
         for(i=0;i<3;i++) {
@@ -328,20 +340,47 @@ static void disabled_reload(void) {
           && shared(&exists)->vhost_count==0 && shared(&exists)->vhost_registry_drops==0);
     config_free(&old); config_free(&next); config_free(&exists); pool_free(&pool);
 }
+/* ngx_init_cycle can abort after init_zone (e.g. a later zone or the
+ * listening sockets fail) and keep the running cycle. Abort = init_zone without
+ * the init_module commit, then the new configuration pool is destroyed. */
 static void later_zone_failure(void) {
-    ngx_slab_pool_t pa={0},pb={0}; config_t a,b,na,nb;
+    ngx_slab_pool_t pa={0},pb={0}; config_t a,b,na,nb,ra,rb;
+    ngx_http_cache_turbo_vhost_slot_t **table,*slot; unsigned before,i;
     config_init(&a,&pa,2,1); config_init(&b,&pb,2,1);
     CHECK("zone-a-init",ngx_http_cache_turbo_shm_init_zone(&a.zone,NULL)==NGX_OK);
     CHECK("zone-b-init",ngx_http_cache_turbo_shm_init_zone(&b.zone,NULL)==NGX_OK);
     CHECK("distinct-zones-independent",binding(&a,0)->slot!=binding(&b,0)->slot);
+    table=shared(&a)->vhost_slots; slot=table[0]; slot->hits=17; before=live;
     /* The later zone fails on its capacity change, before any allocation. */
-    config_init(&na,&pa,2,3); config_init(&nb,&pb,3,2);
-    CHECK("earlier-zone-publish",ngx_http_cache_turbo_shm_init_zone(&na.zone,&a.ctx)==NGX_OK);
+    config_init(&na,&pa,2,3); config_init(&nb,&pb,3,2); attempts=0;
+    CHECK("earlier-zone-staged",ngx_http_cache_turbo_shm_init_zone(&na.zone,&a.ctx)==NGX_OK);
     CHECK("later-zone-fails",ngx_http_cache_turbo_shm_init_zone(&nb.zone,&b.ctx)==NGX_ERROR);
-    CHECK("earlier-reused-zone-keeps-publication",shared(&a)->vhost_count==2 && shared(&a)->vhost_registry_drops==1);
+    CHECK("abort-earlier-zone-unpublished",shared(&a)->vhost_count==1 && shared(&a)->vhost_registry_drops==0
+          && shared(&a)->vhost_slots==table && table[0]==slot);
+    CHECK("abort-no-allocation",live==before && attempts==0);
+    for(i=0;i<3;i++) CHECK("abort-new-bindings-unbound",binding(&na,i)->slot==NULL);
     CHECK("later-zone-unchanged",shared(&b)->vhost_count==1 && shared(&b)->vhost_registry_drops==0);
-    CHECK("old-zone-binding-valid",binding(&a,0)->slot==shared(&a)->vhost_slots[0]);
-    config_free(&a); config_free(&b); config_free(&na); config_free(&nb); pool_free(&pa); pool_free(&pb);
+    CHECK("old-zone-binding-valid",binding(&a,0)->slot==slot && slot->hits==17
+          && slot->identity.len==7 && memcmp(slot->identity.data,"vhost-0",7)==0);
+    config_free(&na); config_free(&nb);  /* the aborted cycle's pool */
+    CHECK("abort-locks-balanced",pa.mutex.locks==pa.mutex.unlocks && pb.mutex.locks==pb.mutex.unlocks);
+    /* The next reload, with no commit in between, still starts from the
+     * running cycle's registry and publishes at its own commit. */
+    config_init(&ra,&pa,2,3); config_init(&rb,&pb,2,2);
+    CHECK("next-reload-a",ngx_http_cache_turbo_shm_init_zone(&ra.zone,&a.ctx)==NGX_OK);
+    CHECK("next-reload-b",ngx_http_cache_turbo_shm_init_zone(&rb.zone,&b.ctx)==NGX_OK);
+    CHECK("next-reload-unpublished-before-commit",shared(&a)->vhost_count==1 && shared(&b)->vhost_count==1
+          && shared(&a)->vhost_registry_drops==0 && live==before);
+    CHECK("next-reload-commit",ngx_http_cache_turbo_vhost_commit(&ra.zone)==NGX_OK
+          && ngx_http_cache_turbo_vhost_commit(&rb.zone)==NGX_OK);
+    CHECK("commit-publishes",shared(&a)->vhost_count==2 && shared(&a)->vhost_registry_drops==1
+          && shared(&a)->vhost_slots==table && table[0]==slot && live==before+2);
+    CHECK("commit-binds-old-and-new",binding(&ra,0)->slot==slot && binding(&ra,1)->slot==table[1]
+          && binding(&ra,1)->slot!=slot && binding(&ra,2)->slot==NULL);
+    CHECK("commit-other-zone",shared(&b)->vhost_count==2 && shared(&b)->vhost_registry_drops==0
+          && binding(&rb,0)->slot==binding(&b,0)->slot && binding(&rb,1)->slot!=NULL);
+    CHECK("commit-old-binding-valid",binding(&a,0)->slot==slot && slot->hits==17);
+    config_free(&a); config_free(&b); config_free(&ra); config_free(&rb); pool_free(&pa); pool_free(&pb);
 }
 int main(void) {
     capacities(); labels_and_reload(); capacity_changes(); allocation_failures(); implicit_default();

@@ -367,8 +367,11 @@ refuses identities the same way when its slab runs out. A fresh mapping with an
 explicit `vhosts=N` that cannot hold its slots still fails startup. Drops count
 per configuration load,
 not distinct identities over the zone lifetime: an identity that stays
-unregistered adds one drop on every later reload. A reload that a later zone
-rejects still keeps the slots and drops this zone already registered. Empty
+unregistered adds one drop on every later reload. A reload that reuses the
+mapping registers identities and counts drops only when nginx commits the new
+configuration (module init); a reload rejected after zone init (a later zone
+or a listening socket fails) leaves the slots, count, drops and running
+bindings unchanged and allocates no registry memory. Empty
 registries still emit HELP and TYPE for all three families. OpenMetrics uses
 the same samples followed by exactly one `# EOF` line, but its `# HELP` and
 `# TYPE` lines name each counter family without the `_total` suffix (for
