@@ -906,9 +906,11 @@ ngx_http_cache_turbo_memcached_get(ngx_http_request_t *r,
             ngx_http_cache_turbo_mc_read_get) != NGX_OK)
     {
         /* CT-STATS-OUTCOMES-L2: see redis_get -- counted once per request
-         * by the access phase from this ctx bit. */
+         * by the access phase from these ctx bits. */
         if (op->reason == NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF) {
             ctx->l2_backoff_skipped = 1;
+        } else {
+            ctx->l2_launch_failed = 1;
         }
         cln->handler = NULL;
         op->req_cln = NULL;

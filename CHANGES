@@ -10,8 +10,9 @@ Changes with the nginx-cache-turbo-module (unreleased)
        zone counters are now updated. A request whose L2 lookup fails
        counts once (a failed object GET, or a failed Vary marker GET,
        including a warm marker revalidation served from L1; a marker
-       miss followed by a failed object GET counts; a later cold-wait
-       re-poll does not change it), a
+       miss followed by a failed object GET counts, as does a GET that
+       could not be launched for a reason other than the connect backoff
+       window; a later cold-wait re-poll does not change it), a
        failed L2 SET (including the Vary marker write-through) once per
        op, and a GET or SET skipped by the connect backoff window counts
        as a backoff skip, never as a lookup or store error (a request

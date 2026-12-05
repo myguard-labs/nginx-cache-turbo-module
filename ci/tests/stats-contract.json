@@ -266,7 +266,7 @@
     },
     {
       "name": "cache_turbo_l2_lookup_errors_total",
-      "help": "L2 object GETs that failed (connect, timeout, protocol or other error); counted once per request, whatever the response.",
+      "help": "Requests whose L2 object or Vary marker GET failed or could not be launched (connect, timeout, protocol or other error); counted once per request, whatever the response.",
       "type": "counter"
     },
     {
@@ -276,7 +276,7 @@
     },
     {
       "name": "cache_turbo_l2_backoff_skips_total",
-      "help": "L2 object GET/SET attempts skipped while the connect backoff window was open (disjoint from l2_lookup_errors).",
+      "help": "L2 GETs (object or Vary marker, once per request) and SETs (once per op) skipped while the connect backoff window was open (disjoint from l2_lookup_errors).",
       "type": "counter"
     }
   ],

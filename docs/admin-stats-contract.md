@@ -102,7 +102,7 @@ completeness calculations are not writers.
 | alloc_failures | `shm:shm_alloc_evict` (terminal NULL after retries, including S24) |
 | stores | `filters:body_filter_store_tail` (once per stored object, guarded by the per-request `store_counted` latch) |
 | refresh_successes, refresh_failures | `module:warm_one` outcome cleanup, exactly one of the two per background refresh subrequest; success is set by `filters:body_filter_store_tail` and `header_filter_freshen_304` |
-| l2_lookup_errors, l2_backoff_skips | `access:access_l2_miss_account` (lookup errors, once per request) and `access:access_l2_backoff` (GET skips, once per request); SET skips are counted by the L2 op accounting |
+| l2_lookup_errors, l2_backoff_skips | `access:access_l2_miss_account`, `access:access_l2_marker_consume` (warm revalidation) and `access:access_l2_declined` (launch failures) for lookup errors, once per request; `access:access_l2_declined` for GET skips, once per request; SET skips are counted by the L2 op accounting |
 | l2_store_errors | `redis`/`memcached` `l2_account` for a SET op (`is_store`), once per op |
 | markers | `shm:shm_store_marker` (new marker), `shm_evict_one` (both LRU branches), `shm_drop_locked` |
 | lock_ttl | `conf:lock_ttl_conf` parses and clamps; `conf:merge_presets` sets the effective admin-location configuration |
@@ -148,8 +148,11 @@ L2 outcome counters (zone level, object GET and SET only):
   fails when the object GET failed, or when a Vary marker GET failed (cold:
   no object GET follows; warm marker revalidation: the request is served
   from L1). A marker GET that completes as a miss followed by a failed
-  object GET counts. A later cold-wait re-poll does not change the count. A
-  GET skipped by the connect backoff window is not a lookup error.
+  object GET counts. A marker or object GET that could not be launched for
+  a reason other than the connect backoff window (a connect error reported
+  at once, a preamble failure) counts as a failed lookup too. A later
+  cold-wait re-poll does not change the count. A GET skipped by the connect
+  backoff window is not a lookup error.
 - `l2_backoff_skips` counts L2 object GET or SET attempts skipped while the
   connect backoff window was open: a GET once per request, a SET once per op.
   It is disjoint from `l2_lookup_errors` per attempt: a skipped GET never
@@ -166,9 +169,9 @@ L2 outcome counters (zone level, object GET and SET only):
   window counts in `l2_backoff_skips`, under the same once-per-request
   latches as the object GET: a request whose marker GET and object GET are
   both skipped counts one backoff skip.
-- A GET whose launch fails synchronously for a non-backoff reason keeps its
-  existing semantics: only the vhost `backend_errors` slot moves, not
-  `l2_misses` or `l2_lookup_errors`.
+- A GET whose launch fails synchronously for a non-backoff reason counts in
+  `l2_lookup_errors` (once per request, under the same latch) and in its
+  vhost `backend_errors` slot; it does not move `l2_misses`.
 - Admin purge, lock, tag and DEL operations never move these zone counters;
   the vhost `backend_errors` slots still count every slot-bearing op.
 

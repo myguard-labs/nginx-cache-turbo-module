@@ -4066,6 +4066,41 @@ def _avdirty_marker_legs(ng: Nginx, pconn: http.client.HTTPConnection,
     peer.modes[b"GET"] = "nil"
 
 
+def _launch_fail_legs(ng: Nginx,
+                      settle: Callable[[tuple[int, int, int],
+                                        tuple[int, int, int], str], None],
+                      stamp: int) -> None:
+    """test_l2_outcome_counters legs for a GET that cannot launch for a
+    non-backoff reason (CR5-F2): the peer is a unix socket bound and closed
+    without listen(), so connect() is refused synchronously and the driver
+    returns NGX_DECLINED before any op is in flight. The lookup counts once
+    per request in l2_lookup_errors (never a backoff skip, connect_backoff=0)
+    and l2_misses does not move (l2_done stays 0). The write-through SETs
+    fail to launch the same way and count as store errors, once per op."""
+    sock_path = ng.root / "l2-refused.sock"
+    sock_path.unlink(missing_ok=True)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as us:
+        # never listen(): connect() -> ECONNREFUSED at once (a worker that
+        # may not enter the root dir gets EACCES at once: same outcome)
+        us.bind(str(sock_path))
+    for uri, label, want in (
+            (f"/l2launchfail/obj-{stamp}", "redis object GET", (1, 1, 0)),
+            (f"/mclaunchfail/obj-{stamp}", "memcached object GET", (1, 1, 0)),
+            # marker GET and object GET both fail to launch: one lookup
+            # error (shared latch), object + marker SETs fail: two stores
+            (f"/avlaunchfail/cold-{stamp}?v=al",
+             "redis Vary marker GET + object GET", (1, 2, 0))):
+        before = _l2_outcomes(ng)
+        misses = _l2_misses(ng)
+        s, _, _ = fetch(ng.port, uri, headers={"Accept-Language": "en"})
+        assert s == 200, f"{label} launch failure: {s}"
+        settle(before, want,
+               f"{label} that could not launch (synchronous connect refusal)")
+        assert _l2_misses(ng) == misses, \
+            f"{label} launch failure moved l2_misses"
+    sock_path.unlink(missing_ok=True)
+
+
 def test_l2_outcome_counters(ng: Nginx, origin: Origin, redis: RedisServer,
                              mc: MemcachedServer) -> None:
     """CT-STATS-OUTCOMES-L2: the zone l2_lookup_errors / l2_store_errors /
@@ -4083,10 +4118,12 @@ def test_l2_outcome_counters(ng: Nginx, origin: Origin, redis: RedisServer,
     drop the l2_lookup_errors bump in access_l2_miss_account; move it outside
     the l2_miss_counted guard; count a backoff-skipped GET as a lookup error;
     drop the is_store gate in l2_account so a DEL/tag op counts as a SET;
-    drop the access_l2_backoff call after the Vary marker GET; drop the
-    l2_backoff_counted latch in access_l2_backoff; drop the fail-open
+    drop the access_l2_declined call after the Vary marker GET; drop the
+    l2_backoff_counted latch in access_l2_declined; drop the fail-open
     l2_lookup_errors bump for a failed warm marker revalidation; drop the
-    l2_lookup_error_counted check in access_l2_miss_account."""
+    l2_lookup_error_counted check in access_l2_miss_account; drop the
+    launch-failure l2_lookup_errors bump in access_l2_declined; drop its
+    l2_lookup_error_counted check."""
     stamp = int(time.time() * 1000)
 
     def delta(before: tuple[int, int, int]) -> tuple[int, int, int]:
@@ -4196,6 +4233,8 @@ def test_l2_outcome_counters(ng: Nginx, origin: Origin, redis: RedisServer,
         redis.cli("ACL", "SETUSER", "default", "+get")
     settle(before, (1, 0, 0), "lock-ON cold miss with a refused L2 GET")
     redis.cli("DEL", l2_key(uri), lock_key(uri))
+
+    _launch_fail_legs(ng, settle, stamp)
 
     # --- planted Redis peer (one listener; modes switched per leg) ---------
     port = ng.port + PORT_OFFSETS["redis_dirty_reply"]

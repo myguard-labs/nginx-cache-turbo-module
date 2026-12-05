@@ -2276,10 +2276,14 @@ ngx_http_cache_turbo_redis_get(ngx_http_request_t *r,
             ngx_http_cache_turbo_redis_read_get) != NGX_OK)
     {
         /* CT-STATS-OUTCOMES-L2: the access phase counts a backoff-skipped
-         * GET once per request from this ctx bit (zone l2_backoff_skips);
-         * launch() already counted the op's vhost reason. */
+         * GET in zone l2_backoff_skips and any other launch failure (a
+         * synchronous connect error, preamble failure) in l2_lookup_errors,
+         * once per request, from these ctx bits; launch() already counted
+         * the op's vhost reason. */
         if (op->reason == NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF) {
             ctx->l2_backoff_skipped = 1;
+        } else {
+            ctx->l2_launch_failed = 1;
         }
         op->req_cln->handler = NULL;
         op->req_cln = NULL;

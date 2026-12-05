@@ -1897,23 +1897,40 @@ ngx_http_cache_turbo_access_l1(ngx_http_request_t *r,
 
 /* CT-STATS-OUTCOMES-L2 helper for the two backend->get() call sites (the
  * marker GET in access_l2_marker_get() and the object GET in
- * access_l2_get()). Called on their synchronous NGX_DECLINED branch only:
- * the driver sets ctx->l2_backoff_skipped there when its op was skipped by
- * the armed connect-backoff window (op reason BACKOFF), and this turns that
- * into one zone l2_backoff_skips bump per request. l2_backoff_counted is the
- * latch: a request whose marker GET and object GET were both skipped, or
- * whose cold-wait re-poll is skipped again after a resume, counts once. A
- * skipped GET never sets l2_done, so access_l2_miss_account() cannot also
- * count it as an l2_lookup_errors (A8: disjoint). Never on the L1-hit path:
- * both callers run only after an L1 miss (or a marker revalidation). */
+ * access_l2_get()). Called on their synchronous NGX_DECLINED branch only,
+ * where the driver reports why its op did not launch through two ctx bits:
+ *
+ *   - l2_backoff_skipped: the armed connect-backoff window skipped the op
+ *     (op reason BACKOFF). One zone l2_backoff_skips bump per request,
+ *     latched by l2_backoff_counted: a request whose marker GET and object
+ *     GET were both skipped, or whose cold-wait re-poll is skipped again
+ *     after a resume, counts once.
+ *   - l2_launch_failed: any other launch failure (a connect() error reported
+ *     at once, a preamble failure). The lookup could not be made, so it
+ *     counts in l2_lookup_errors, once per request behind
+ *     l2_lookup_error_counted, shared with the fail-open and miss-accounting
+ *     sites: a cold varied miss whose marker GET and object GET both fail to
+ *     launch counts once.
+ *
+ * Neither sets l2_done, so access_l2_miss_account() never sees these
+ * attempts (a backoff skip is never a lookup error, A8: disjoint per
+ * attempt). Pre-launch NGX_DECLINED returns (L2 disabled, alloc failure)
+ * set neither bit. Never on the L1-hit path: both callers run only after
+ * an L1 miss (or a marker revalidation). */
 static ngx_inline void
-ngx_http_cache_turbo_access_l2_backoff(ngx_http_cache_turbo_ctx_t *ctx,
+ngx_http_cache_turbo_access_l2_declined(ngx_http_cache_turbo_ctx_t *ctx,
     ngx_http_cache_turbo_zone_t *z)
 {
     if (ctx->l2_backoff_skipped && !ctx->l2_backoff_counted) {
         ctx->l2_backoff_counted = 1;
         (void) ngx_atomic_fetch_add(
                    &ngx_http_cache_turbo_zone_sh(z)->l2_backoff_skips, 1);
+    }
+
+    if (ctx->l2_launch_failed && !ctx->l2_lookup_error_counted) {
+        ctx->l2_lookup_error_counted = 1;
+        (void) ngx_atomic_fetch_add(
+                   &ngx_http_cache_turbo_zone_sh(z)->l2_lookup_errors, 1);
     }
 }
 
@@ -2089,7 +2106,7 @@ ngx_http_cache_turbo_access_l2_marker_get(ngx_http_request_t *r,
      * to consume -- key_hash/l2_done are untouched, fall through exactly as
      * an L1 marker miss with no L2 configured always has. */
     ngx_memcpy(ctx->key_hash, saved_key, 32);
-    ngx_http_cache_turbo_access_l2_backoff(ctx, z);
+    ngx_http_cache_turbo_access_l2_declined(ctx, z);
 
     /* CT-VARY-REVAL-L2-DECLINE-DEMOTE: a revalidation GET that could not
      * launch (connect backoff, refused connect, alloc failure) left
@@ -2565,7 +2582,7 @@ ngx_http_cache_turbo_access_l2_get(ngx_http_request_t *r,
            /* parked; redis read handler resumes */
         }
         /* NGX_DECLINED: L2 disabled or could not start; go to origin */
-        ngx_http_cache_turbo_access_l2_backoff(ctx, z);
+        ngx_http_cache_turbo_access_l2_declined(ctx, z);
     }
 
     return NGX_DECLINED;
@@ -2936,7 +2953,8 @@ ngx_http_cache_turbo_access_l2_miss_account(ngx_http_request_t *r,
          * failure of the GET as the driver's get_finish reported it (its first-wins
          * op->reason already counted the vhost slot) or the synthetic
          * vary_marker_l2_down result of this request's own failed marker
-         * GET; a backoff skip never gets here (l2_done stays 0). The
+         * GET; a backoff skip or a GET that could not launch never gets
+         * here (l2_done stays 0; access_l2_declined() counts the latter). The
          * request counts when its L2 lookup completes with a failure: the
          * object GET failed, or a cold marker GET failed (no object GET
          * follows). A marker GET that missed followed by a failed object

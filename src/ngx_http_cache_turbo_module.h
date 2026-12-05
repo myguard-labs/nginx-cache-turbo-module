@@ -1000,11 +1000,14 @@ typedef struct ngx_http_cache_turbo_shctx_s {
      * completed with a failure (connect, timeout, protocol or other): its
      * object GET failed, or its Vary marker GET failed (cold: no object GET
      * follows; warm revalidation: served from L1). A marker GET that missed
-     * followed by a failed object GET counts too. Whatever the final
-     * response (origin, L1, only-if-cached 504, breaker 503), once per
+     * followed by a failed object GET counts too, and so does a marker or
+     * object GET that could not be launched for a reason other than the
+     * connect backoff window (a synchronous connect error). Whatever the
+     * final response (origin, L1, only-if-cached 504, breaker 503), once per
      * request behind ctx->l2_lookup_error_counted, from
-     * access_l2_marker_consume (warm revalidation) or
-     * access_l2_miss_account (behind l2_miss_counted). l2_store_errors counts an object SET (op->is_store)
+     * access_l2_marker_consume (warm revalidation), access_l2_declined
+     * (launch failure) or access_l2_miss_account (behind l2_miss_counted).
+     * l2_store_errors counts an object SET (op->is_store)
      * that failed after the write-through was issued, once from the driver's
      * per-op l2_account (op->accounted latch). l2_backoff_skips counts a
      * GET/SET attempt the driver skipped synchronously because the connect
@@ -2761,7 +2764,7 @@ typedef struct {
      * from a synchronous backend->get() NGX_DECLINED: set by redis_get /
      * memcached_get when the op's first-wins reason is BACKOFF (the connect
      * backoff window skipped the attempt). l2_backoff_counted latches the
-     * zone l2_backoff_skips bump in access_l2_backoff() so a marker GET and
+     * zone l2_backoff_skips bump in access_l2_declined() so a marker GET and
      * the object GET skipped in one request, or a cold-wait re-poll skipped
      * again, count once per request. A skip never sets l2_done, so the
      * skipped attempt itself never reaches the l2_lookup_errors count in
@@ -2769,11 +2772,18 @@ typedef struct {
      * GET was skipped and later re-polled for real can move both counters. */
     unsigned                 l2_backoff_skipped:1;
     unsigned                 l2_backoff_counted:1;
+    /* CT-STATS-OUTCOMES-L2: the same out-channel for any other synchronous
+     * launch failure of a GET (op reason not BACKOFF: a connect() error
+     * reported at once, a preamble failure). It never sets l2_done, so
+     * access_l2_miss_account() cannot see it; access_l2_declined() counts it
+     * in l2_lookup_errors behind l2_lookup_error_counted instead. */
+    unsigned                 l2_launch_failed:1;
     /* CT-STATS-OUTCOMES-L2: latches the zone l2_lookup_errors bump, once per
-     * request, between its two sites: the fail-open point of a failed warm
+     * request, between its three sites: the fail-open point of a failed warm
      * marker revalidation (access_l2_marker_consume(), served from L1 before
-     * any miss accounting) and access_l2_miss_account() (a failed object GET
-     * or cold marker GET, or the revalidation's fall-through). */
+     * any miss accounting), access_l2_declined() (a marker or object GET
+     * that could not be launched) and access_l2_miss_account() (a failed
+     * object GET or cold marker GET, or the revalidation's fall-through). */
     unsigned                 l2_lookup_error_counted:1;
     unsigned                 l2_neg_force:1;   /* L13: consult L2 for real on
                                                 * this re-entry, ignoring any

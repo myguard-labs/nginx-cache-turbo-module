@@ -4790,6 +4790,34 @@ def nginx_config(root: pathlib.Path, port: int, module: pathlib.Path | None,
             cache_turbo_redis 127.0.0.1:{redis_port} db=1;
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
+
+        # CT-STATS-OUTCOMES-L2 (CR5-F2): the peer is a unix socket file the
+        # test binds and closes without listening, so every connect() is
+        # refused synchronously (ECONNREFUSED at once, never EINPROGRESS)
+        # and the GET cannot launch. connect_backoff=0 keeps it a launch
+        # failure, never a backoff skip. /avlaunchfail/ adds auto-Vary so a
+        # cold varied miss fails to launch both its marker GET and its
+        # object GET in one request. Same cache_turbo_lock off reasoning as
+        # /l2backoff/.
+        location /l2launchfail/ {{
+            cache_turbo       main;
+            cache_turbo_key   $uri;
+            cache_turbo_valid 30s;
+            cache_turbo_lock  off;
+            cache_turbo_redis unix:{root}/l2-refused.sock prefix=ctlf: timeout=250ms connect_backoff=0;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
+        location /avlaunchfail/ {{
+            cache_turbo                    main;
+            cache_turbo_key                $request_uri;
+            cache_turbo_valid               30s;
+            cache_turbo_lock               off;
+            cache_turbo_auto_vary          on;
+            cache_turbo_redis              unix:{root}/l2-refused.sock prefix=ctavlf: timeout=250ms connect_backoff=0;
+            add_header                     X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
 """
     if redis_tls_port is not None:
         dsn_loc += f"""
@@ -4992,6 +5020,18 @@ def nginx_config(root: pathlib.Path, port: int, module: pathlib.Path | None,
             cache_turbo_valid      1s;
             cache_turbo_lock       off;
             cache_turbo_memcached  127.0.0.1:{port + PORT_OFFSETS["redis_dead"]} prefix=mcbo: timeout=250ms connect_backoff=5000ms;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
+        # CT-STATS-OUTCOMES-L2 (CR5-F2), memcached side of /l2launchfail/:
+        # the same bound-but-not-listening unix socket, so the connect() of
+        # the GET is refused synchronously and the op never launches.
+        location /mclaunchfail/ {{
+            cache_turbo            main;
+            cache_turbo_key        $uri;
+            cache_turbo_valid      30s;
+            cache_turbo_lock       off;
+            cache_turbo_memcached  unix:{root}/l2-refused.sock prefix=mclf: timeout=250ms connect_backoff=0;
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
 
