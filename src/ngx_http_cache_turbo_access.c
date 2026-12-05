@@ -2226,9 +2226,25 @@ ngx_http_cache_turbo_access_l2_marker_consume(ngx_http_request_t *r,
         /* CT-VARY-REVAL-L2-DECLINE-DEMOTE: a revalidation whose GET failed
          * has no authoritative answer, so it fails open to the resident L1
          * node; access_l2() re-runs the L1 serve now that the latch is
-         * cleared above. */
+         * cleared above.
+         *
+         * CT-STATS-OUTCOMES-L2: that L1 serve returns before
+         * access_l2_miss_account(), so the failed revalidation GET (this
+         * request's L2 lookup) is counted here, once per request behind
+         * l2_lookup_error_counted. If the resident node is gone and the
+         * request falls through, the object phase reports the synthetic
+         * vary_marker_l2_down NGX_ERROR and access_l2_miss_account() finds
+         * the latch already set. A cold marker failure (no revalidation)
+         * is left to access_l2_miss_account(). */
         if (revalidate) {
             *reserve = 1;
+
+            if (!ctx->l2_lookup_error_counted) {
+                ctx->l2_lookup_error_counted = 1;
+                (void) ngx_atomic_fetch_add(
+                           &ngx_http_cache_turbo_zone_sh(z)->l2_lookup_errors,
+                           1);
+            }
         }
     }
 
@@ -2921,10 +2937,16 @@ ngx_http_cache_turbo_access_l2_miss_account(ngx_http_request_t *r,
          * op->reason already counted the vhost slot) or the synthetic
          * vary_marker_l2_down result of this request's own failed marker
          * GET; a backoff skip never gets here (l2_done stays 0). The
-         * outcome is decided by the request's first completed L2 GET: a
-         * later cold-wait re-poll finds l2_miss_counted set and changes
-         * nothing. */
-        if (ctx->l2_result == NGX_ERROR) {
+         * request counts when its L2 lookup completes with a failure: the
+         * object GET failed, or a cold marker GET failed (no object GET
+         * follows). A marker GET that missed followed by a failed object
+         * GET counts too. A failed warm marker revalidation was already
+         * counted at its fail-open point in access_l2_marker_consume();
+         * l2_lookup_error_counted keeps its fall-through from counting
+         * twice. A later cold-wait re-poll finds l2_miss_counted set and
+         * changes nothing. */
+        if (ctx->l2_result == NGX_ERROR && !ctx->l2_lookup_error_counted) {
+            ctx->l2_lookup_error_counted = 1;
             (void) ngx_atomic_fetch_add(
                        &ngx_http_cache_turbo_zone_sh(z)->l2_lookup_errors, 1);
         }

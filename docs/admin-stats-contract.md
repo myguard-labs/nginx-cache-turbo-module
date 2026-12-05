@@ -141,14 +141,15 @@ Store and refresh outcome counters:
 
 L2 outcome counters (zone level, object GET and SET only):
 
-- `l2_lookup_errors` counts L2 object GETs (including the Vary marker GET)
-  that failed (connect, timeout, protocol or other error), once per request
-  whatever the request's final response: an origin fetch, an only-if-cached
-  504 or an open-breaker 503 all count. The
-  outcome is decided by the request's first completed L2 object GET, under
-  the same once-per-request latch as `l2_misses`; a later cold-wait re-poll
-  does not change it. A GET skipped by the connect backoff window is not a
-  lookup error.
+- `l2_lookup_errors` counts requests whose L2 lookup completed with a
+  failure (connect, timeout, protocol or other error), at most once per
+  request whatever the request's final response: an origin fetch, an L1
+  serve, an only-if-cached 504 or an open-breaker 503 all count. The lookup
+  fails when the object GET failed, or when a Vary marker GET failed (cold:
+  no object GET follows; warm marker revalidation: the request is served
+  from L1). A marker GET that completes as a miss followed by a failed
+  object GET counts. A later cold-wait re-poll does not change the count. A
+  GET skipped by the connect backoff window is not a lookup error.
 - `l2_backoff_skips` counts L2 object GET or SET attempts skipped while the
   connect backoff window was open: a GET once per request, a SET once per op.
   It is disjoint from `l2_lookup_errors` per attempt: a skipped GET never
@@ -158,9 +159,10 @@ L2 outcome counters (zone level, object GET and SET only):
   issued, once per op, whatever the failure reason other than backoff. The
   Vary marker write-through SET counts as an L2 object SET.
 - The Vary marker GET counts as the request's L2 lookup, as the marker SET
-  counts as an object SET. A failed marker GET whose request falls through
-  to origin counts once in `l2_lookup_errors` (the request does not then
-  try the object GET), and a marker GET skipped by the connect backoff
+  counts as an object SET. A failed marker GET counts once in
+  `l2_lookup_errors` (the request does not then try the object GET), whether
+  the request falls through to origin or a warm marker revalidation is
+  served from L1, and a marker GET skipped by the connect backoff
   window counts in `l2_backoff_skips`, under the same once-per-request
   latches as the object GET: a request whose marker GET and object GET are
   both skipped counts one backoff skip.

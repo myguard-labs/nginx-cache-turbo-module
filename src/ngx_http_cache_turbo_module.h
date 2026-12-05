@@ -996,11 +996,15 @@ typedef struct ngx_http_cache_turbo_shctx_s {
 
     /* CT-STATS-OUTCOMES-L2: L2 object GET/SET outcomes (zone-wide; DEL, tag,
      * purge and lock ops never move them -- the vhost backend_errors slots
-     * count those). l2_lookup_errors counts a request whose object GET failed
-     * (connect, timeout, protocol or other: ctx->l2_result == NGX_ERROR),
-     * whatever the final response (origin, only-if-cached 504, breaker
-     * 503), once per request from access_l2_miss_account behind
-     * l2_miss_counted. l2_store_errors counts an object SET (op->is_store)
+     * count those). l2_lookup_errors counts a request whose L2 lookup
+     * completed with a failure (connect, timeout, protocol or other): its
+     * object GET failed, or its Vary marker GET failed (cold: no object GET
+     * follows; warm revalidation: served from L1). A marker GET that missed
+     * followed by a failed object GET counts too. Whatever the final
+     * response (origin, L1, only-if-cached 504, breaker 503), once per
+     * request behind ctx->l2_lookup_error_counted, from
+     * access_l2_marker_consume (warm revalidation) or
+     * access_l2_miss_account (behind l2_miss_counted). l2_store_errors counts an object SET (op->is_store)
      * that failed after the write-through was issued, once from the driver's
      * per-op l2_account (op->accounted latch). l2_backoff_skips counts a
      * GET/SET attempt the driver skipped synchronously because the connect
@@ -2765,6 +2769,12 @@ typedef struct {
      * GET was skipped and later re-polled for real can move both counters. */
     unsigned                 l2_backoff_skipped:1;
     unsigned                 l2_backoff_counted:1;
+    /* CT-STATS-OUTCOMES-L2: latches the zone l2_lookup_errors bump, once per
+     * request, between its two sites: the fail-open point of a failed warm
+     * marker revalidation (access_l2_marker_consume(), served from L1 before
+     * any miss accounting) and access_l2_miss_account() (a failed object GET
+     * or cold marker GET, or the revalidation's fall-through). */
+    unsigned                 l2_lookup_error_counted:1;
     unsigned                 l2_neg_force:1;   /* L13: consult L2 for real on
                                                 * this re-entry, ignoring any
                                                 * memo -- set by the cold-miss

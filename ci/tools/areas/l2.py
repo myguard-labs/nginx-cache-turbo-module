@@ -9,6 +9,8 @@ star-imports this module, so every test stays reachable as
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from abort_fixture import (
     COLD_WAIT_POLL,
     AbortRig,
@@ -3952,6 +3954,12 @@ def test_l2_set_fail_releases_cross_node_lock(ng: Nginx, origin: Origin,
 _L2_OUTCOME_KEYS = ("l2_lookup_errors", "l2_store_errors", "l2_backoff_skips")
 
 
+def _l2_misses(ng: Nginx) -> int:
+    """Zone main's l2_misses counter."""
+    _, b, _ = fetch(ng.port, "/_cache")
+    return int(json.loads(b)["l2_misses"])
+
+
 def _l2_outcomes(ng: Nginx) -> tuple[int, int, int]:
     """The three CT-STATS-OUTCOMES-L2 zone counters off zone main's endpoint."""
     _, b, _ = fetch(ng.port, "/_cache")
@@ -3963,11 +3971,14 @@ def _l2_outcomes(ng: Nginx) -> tuple[int, int, int]:
 class _PlantedRedis(DirtyRedis):
     """A fake Redis whose GET and SET replies are chosen per test: "nil" /
     "ok" (a well-formed reply), "garbage" (a frame no RESP parser accepts) or
-    "silent" (never answers, so the driver's own timeout fires)."""
+    "silent" (never answers, so the driver's own timeout fires). A list of
+    modes answers successive commands in order and then keeps its last
+    entry."""
 
     def __init__(self, port: int, get: str, set_: str) -> None:
         super().__init__(port)
-        self.modes = {b"GET": get, b"SET": set_}
+        self.modes: dict[bytes, str | list[str]] = {b"GET": get,
+                                                     b"SET": set_}
 
     def _serve(self, conn: socket.socket) -> None:
         buf = b""
@@ -3983,6 +3994,8 @@ class _PlantedRedis(DirtyRedis):
                     parsed = self._pop_command(buf)
                 command, buf = parsed
                 mode = self.modes.get(command, "ok")
+                if isinstance(mode, list):
+                    mode = mode.pop(0) if len(mode) > 1 else mode[0]
                 if mode == "silent":
                     continue
                 if mode == "garbage":
@@ -3998,6 +4011,59 @@ class _PlantedRedis(DirtyRedis):
                 conn.close()
             except OSError:
                 pass
+
+
+def _avdirty_marker_legs(ng: Nginx, pconn: http.client.HTTPConnection,
+                         peer: _PlantedRedis, stamp: int,
+                         settle: Callable[[tuple[int, int, int],
+                                           tuple[int, int, int], str], None]
+                         ) -> None:
+    """test_l2_outcome_counters legs for Vary marker GET failures without a
+    backoff skip (/avdirty/ on the planted peer, connect_backoff=0)."""
+    # A warm marker revalidation whose GET fails is served from the
+    # resident L1 node and still counts one lookup error; l2_misses does
+    # not move. The same failed revalidation for a
+    # variant not in L1 falls through to origin and counts once, not
+    # twice (fail-open count, then the object phase's synthetic
+    # NGX_ERROR behind the same latch). A cold marker GET that misses
+    # followed by a failed object GET counts once.
+    lang = {"Accept-Language": "en"}
+    warm = f"/avdirty/warm-{stamp}?v=al"
+    before = _l2_outcomes(ng)
+    filled = time.monotonic()
+    s, _, h = _fetch_keepalive(pconn, warm, lang)
+    assert s == 200 and h.get("x-ct-status") != "HIT", \
+        f"cold varied fill: {s} {h}"
+    settle(before, (0, 0, 0), "cold varied fill, healthy planted peer")
+    age = 1.2 - (time.monotonic() - filled)
+    if age > 0:
+        time.sleep(age)  # marker age >= cache_turbo_vary_marker_revalidate
+    peer.modes[b"GET"] = "garbage"
+    before = _l2_outcomes(ng)
+    misses = _l2_misses(ng)
+    s, _, h = _fetch_keepalive(pconn, warm, lang)
+    assert s == 200 and h.get("x-ct-status") == "HIT", \
+        f"warm marker revalidation with a failed GET: {s} {h}"
+    settle(before, (1, 0, 0),
+           "warm Vary marker revalidation GET failed, served from L1")
+    assert _l2_misses(ng) == misses, "a served-from-L1 request moved " \
+        "l2_misses"
+    before = _l2_outcomes(ng)
+    misses = _l2_misses(ng)
+    s, _, h = _fetch_keepalive(pconn, warm, {"Accept-Language": "de"})
+    assert s == 200 and h.get("x-ct-status") != "HIT", \
+        f"failed revalidation for a variant not in L1: {s} {h}"
+    settle(before, (1, 0, 0),
+           "failed warm marker revalidation falling through to origin")
+    assert _l2_misses(ng) == misses + 1, "fall-through l2_misses"
+    peer.modes[b"GET"] = ["nil", "garbage"]
+    before = _l2_outcomes(ng)
+    s, _, h = _fetch_keepalive(pconn, f"/avdirty/cold-{stamp}?v=al", lang)
+    assert s == 200 and h.get("x-ct-status") != "HIT", \
+        f"marker miss then failed object GET: {s} {h}"
+    settle(before, (1, 0, 0),
+           "cold Vary marker GET miss followed by a failed object GET")
+    peer.modes[b"GET"] = "nil"
 
 
 def test_l2_outcome_counters(ng: Nginx, origin: Origin, redis: RedisServer,
@@ -4018,7 +4084,9 @@ def test_l2_outcome_counters(ng: Nginx, origin: Origin, redis: RedisServer,
     the l2_miss_counted guard; count a backoff-skipped GET as a lookup error;
     drop the is_store gate in l2_account so a DEL/tag op counts as a SET;
     drop the access_l2_backoff call after the Vary marker GET; drop the
-    l2_backoff_counted latch in access_l2_backoff."""
+    l2_backoff_counted latch in access_l2_backoff; drop the fail-open
+    l2_lookup_errors bump for a failed warm marker revalidation; drop the
+    l2_lookup_error_counted check in access_l2_miss_account."""
     stamp = int(time.time() * 1000)
 
     def delta(before: tuple[int, int, int]) -> tuple[int, int, int]:
@@ -4169,6 +4237,8 @@ def test_l2_outcome_counters(ng: Nginx, origin: Origin, redis: RedisServer,
         s, _, _ = _fetch_keepalive(pconn, f"/redisdirty/clean-{stamp}")
         assert s == 200
         settle(before, (0, 0, 0), "Redis planted peer, well-formed replies")
+
+        _avdirty_marker_legs(ng, pconn, peer, stamp, settle)
     finally:
         pconn.close()
         peer.stop()
