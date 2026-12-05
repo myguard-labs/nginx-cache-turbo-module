@@ -69,6 +69,18 @@ struct ngx_http_request_s {
 #define ngx_http_cache_turbo_zone_mutex(z) (z)
 
 static ngx_http_cache_turbo_vhost_slot_t *wrong_slot;
+/* CT-STATS-REACHABILITY-LOG: the origin classifier's hand-off to the shm
+ * reachability state (unit-tested by test_backend_outage_log), recorded. */
+static ngx_uint_t reach_calls, reach_backend, reach_reason, reach_proven;
+static ngx_http_cache_turbo_vhost_slot_t *reach_slot;
+static ngx_http_cache_turbo_loc_conf_t *reach_clcf;
+static void ngx_http_cache_turbo_vhost_reach(ngx_http_cache_turbo_loc_conf_t *clcf,
+    ngx_http_cache_turbo_vhost_slot_t *slot, ngx_uint_t backend, ngx_uint_t reason,
+    ngx_uint_t proven)
+{
+    reach_calls++; reach_clcf = clcf; reach_slot = slot;
+    reach_backend = backend; reach_reason = reason; reach_proven = proven;
+}
 static ngx_uint_t acquires, touches, unlocks, reissues, serves, warms, winners, waits;
 static ngx_int_t count_result, phase_result, phase_rc, phase_id, phase_calls, miss_accounts;
 static ngx_http_cache_turbo_ctx_t context;
@@ -495,7 +507,25 @@ static void origin(void)
         ctx.origin_outcome_counted = (unsigned) c->pre_counted;
         memcpy(before, slots, sizeof(slots));
         wrong_slot = &slots[2];
+        reach_calls = 0; reach_slot = NULL; reach_clcf = NULL;
+        reach_backend = reach_reason = reach_proven = 99;
         ngx_http_cache_turbo_header_filter_account_origin(r, &ctx, &conf);
+        /* A classified response reaches vhost_reach once on its own slot: a
+         * transport failure as TRANSPORT (unproven), any origin response,
+         * 5xx included, as a proven success; nothing else reaches it. */
+        if (c->want_latch && !c->pre_counted) {
+            CHECK(reach_calls == 1 && reach_slot == &slots[0] && reach_clcf == &conf
+                      && reach_backend == NGX_HTTP_CACHE_TURBO_REACH_ORIGIN,
+                  "origin-reach-once-on-own-slot");
+            CHECK(c->want_transport
+                      ? reach_reason == NGX_HTTP_CACHE_TURBO_REACH_TRANSPORT
+                            && reach_proven == 0
+                      : reach_reason == NGX_HTTP_CACHE_TURBO_L2_REASON_NONE
+                            && reach_proven == 1,
+                  "origin-reach-outcome");
+        } else {
+            CHECK(reach_calls == 0, "origin-reach-none-when-unclassified");
+        }
         before[0].origin_transport += (unsigned long) c->want_transport;
         before[0].origin_http_5xx += (unsigned long) c->want_5xx;
         if (memcmp(slots, before, sizeof(slots)) != 0) {
@@ -511,6 +541,8 @@ static void origin(void)
             ngx_http_cache_turbo_header_filter_account_origin(r, &ctx, &conf);
             r->headers_out.status = (ngx_uint_t) (c->status == 503 ? 502 : 503);
             if (c->want_latch) {
+                CHECK(reach_calls == (c->pre_counted ? 0u : 1u),
+                      "origin-reach-once-per-request");
                 if (memcmp(slots, before, sizeof(slots)) != 0) {
                     (void) fprintf(stderr, "    case: %s\n", c->name);
                 }

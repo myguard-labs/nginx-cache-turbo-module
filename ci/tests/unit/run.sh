@@ -69,6 +69,7 @@ else
 fi
 python3 "$DIR/test_stats_vhost_registry.py"
 python3 "$DIR/test_stats_vhost_cache.py"
+python3 "$DIR/test_backend_outage_log.py"
 
 # --- capacity sampling: one bounded slab-locked snapshot -----------------
 if [ "${COVERAGE:-0}" = 1 ]; then

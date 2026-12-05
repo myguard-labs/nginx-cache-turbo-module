@@ -166,6 +166,13 @@ static ngx_command_t  ngx_http_cache_turbo_commands[] = {
       0,
       NULL },
 
+    { ngx_string("cache_turbo_backend_log_interval"),
+      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      ngx_http_cache_turbo_backend_log_interval,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      offsetof(ngx_http_cache_turbo_loc_conf_t, backend_log_interval),
+      NULL },
+
     { ngx_string("cache_turbo"),
       NGX_HTTP_LOC_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_TAKE12,
       ngx_http_cache_turbo,
@@ -5815,6 +5822,7 @@ ngx_http_cache_turbo_create_loc_conf(ngx_conf_t *cf)
     conf->surrogate_key = NGX_CONF_UNSET;
     conf->lock = NGX_CONF_UNSET;
     conf->lock_timeout = NGX_CONF_UNSET_MSEC;
+    conf->backend_log_interval = NGX_CONF_UNSET_MSEC;
     conf->min_uses_window = NGX_CONF_UNSET;  /* P3-6; merges to 0 = off */
     conf->min_uses_raw = NGX_CONF_UNSET;
     /* S8: NGX_CONF_UNSET (not 0) so merge can tell "never set here" from an

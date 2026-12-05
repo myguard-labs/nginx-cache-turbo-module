@@ -134,6 +134,16 @@ typedef struct {
 } ngx_http_cache_turbo_vhost_backend_t;
 
 typedef struct {
+    ngx_atomic_t             outage;
+    ngx_atomic_t             logged;
+} ngx_http_cache_turbo_vhost_reach_t;
+
+#define NGX_HTTP_CACHE_TURBO_REACH_REDIS      0
+#define NGX_HTTP_CACHE_TURBO_REACH_MEMCACHED  1
+#define NGX_HTTP_CACHE_TURBO_REACH_ORIGIN     2
+#define NGX_HTTP_CACHE_TURBO_REACH_BACKENDS   3
+
+typedef struct {
     ngx_str_t                identity;
     ngx_atomic_t             hits;
     ngx_atomic_t             misses;
@@ -141,6 +151,7 @@ typedef struct {
     ngx_atomic_t             origin_http_5xx;
     ngx_http_cache_turbo_vhost_backend_t redis;
     ngx_http_cache_turbo_vhost_backend_t memcached;
+    ngx_http_cache_turbo_vhost_reach_t reach[NGX_HTTP_CACHE_TURBO_REACH_BACKENDS];
 } ngx_http_cache_turbo_vhost_slot_t;
 
 enum {
@@ -195,6 +206,30 @@ ngx_http_cache_turbo_shm_l2_store_failed(
     (void) clcf;
     ngx_test_l2_store_failed_calls++;
     ngx_test_l2_store_failed_reason = reason;
+}
+
+/* CT-STATS-REACHABILITY-LOG: the reachability state machine and its records
+ * live in shm.c (unit-tested by test_backend_outage_log); l2_account only
+ * hands it the op's terminal outcome. This stand-in records each call so the
+ * l2 tests pin that hand-off: once per accounted op with a slot, on the op's
+ * own slot and backend, with the op's reason and its clean (proven) bit. */
+static ngx_uint_t                          ngx_test_reach_calls;
+static ngx_uint_t                          ngx_test_reach_backend;
+static ngx_uint_t                          ngx_test_reach_reason;
+static ngx_uint_t                          ngx_test_reach_proven;
+static ngx_http_cache_turbo_vhost_slot_t  *ngx_test_reach_slot;
+
+static void
+ngx_http_cache_turbo_vhost_reach(ngx_http_cache_turbo_loc_conf_t *clcf,
+    ngx_http_cache_turbo_vhost_slot_t *slot, ngx_uint_t backend,
+    ngx_uint_t reason, ngx_uint_t proven)
+{
+    (void) clcf;
+    ngx_test_reach_calls++;
+    ngx_test_reach_backend = backend;
+    ngx_test_reach_reason = reason;
+    ngx_test_reach_proven = proven;
+    ngx_test_reach_slot = slot;
 }
 
 /* CT-SSCAN-TERMINATE-LEAK: the tagpurge names its zone only as a pointer, and

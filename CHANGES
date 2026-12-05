@@ -1,5 +1,15 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Feature: the new cache_turbo_backend_log_interval directive (http,
+       server, location; default 60s, off or 1s..1h) writes a rate-limited
+       error-log record when Redis, memcached or the origin becomes
+       unreachable for a vhost, a summary with the outage age and suppressed
+       failure count at most once per interval, and one notice when a proven
+       success ends the outage. Records carry only the zone, vhost identity,
+       backend and reason, never an address, port, credential, URI, key or
+       Host. An origin 5xx is telemetry only, and an idle backend logs no
+       recovery until request traffic proves it.
+
     *) Bugfix: a reload that reuses a zone registered its new vhost
        identities (slots, registry count and drops) while nginx could still
        reject the new configuration, so a reload rejected by a later zone or

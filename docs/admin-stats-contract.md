@@ -398,3 +398,88 @@ The focused schema and admin writer tests exercise this source contract and
 its allocation/error paths. Zero counters do not establish request/backend
 attribution; native Host/SNI, reload and concurrent-worker export acceptance
 remain separate feature gates.
+
+## Backend reachability log
+
+The `backend_errors` counters say how often a backend failed; the reachability
+log says, once per outage, that a backend is unreachable for a vhost, repeats
+that at a bounded rate, and says when it came back. Records go to the cycle
+error log (`error_log`), never to a request log, so no client, request line,
+`Host` header or upstream address can be appended to them.
+
+Directive: `cache_turbo_backend_log_interval off|TIME` in `http`, `server` or
+`location` (default `60s`, accepted `1s`..`1h`, `0s` and anything above `1h`
+are rejected, `off` writes no records). The value in force for the request's
+location is used.
+
+### Record kinds
+
+The prefix is `cache_turbo: backend `. The `%V` fields are the configured zone
+name and the vhost identity of the slot (see [Configured vhost
+identities](#configured-vhost-identities)); `backend` is `redis`, `memcached`
+or `origin`.
+
+| Kind | Level | Exact format |
+|---|---|---|
+| unreachable | `error` | `cache_turbo: backend unreachable: zone="ZONE" vhost="VHOST" backend=BACKEND reason=REASON` |
+| still unreachable | `error` | `cache_turbo: backend still unreachable: zone="ZONE" vhost="VHOST" backend=BACKEND reason=REASON outage=Ns suppressed=K` |
+| recovered | `notice` | `cache_turbo: backend recovered: zone="ZONE" vhost="VHOST" backend=BACKEND outage=Ns suppressed=K` |
+
+`REASON` is the reason of the failure that produced the record: `connect`,
+`timeout`, `protocol` or `auth_tls` for Redis and memcached, `transport` for
+the origin. `outage=Ns` is the whole seconds since the outage opened.
+`suppressed=K` is the number of failures that did not get their own record:
+cumulative since the outage opened for a summary, and the exact total minus
+the one failure that opened it for a recovery.
+
+Never logged: the endpoint host or address, the port, any password or `AUTH`
+value, a DSN or URL, the request URI, the cache key, the `Host` header, the
+client address, or any text taken from the request or the reply. The record
+formatter has no access to the endpoint configuration or the request.
+
+### Rate-limit semantics
+
+- The first failure of a closed bucket opens the outage and writes exactly one
+  `unreachable` record (none when the interval is `off`).
+- Later failures only count. At most one `still unreachable` record is written
+  per interval per (vhost, backend); with several workers racing, a single
+  winner writes it and the others stay silent.
+- The interval is measured on the monotonic clock shared by all workers, so a
+  wall-clock step does not change record spacing.
+- `off` writes nothing but the outage state still moves, so an
+  open/recover pairing stays continuous across a reload that switches the
+  interval on or off.
+- A reload that reuses the zone keeps an open outage and its last-record
+  mark: new workers continue the summaries and the first proven success logs
+  one `recovered` with the original start.
+
+### Recovery semantics
+
+Each (vhost, backend) pair has its own outage. Only a proven success of the
+same backend for the same vhost closes it, with exactly one `recovered`
+record:
+
+- Redis and memcached: a reply that was framed cleanly at its boundary
+  (a hit, a miss or a stored acknowledgement).
+- Origin: a response header that is not a transport failure.
+
+L1 hits, connect-backoff skips, a framed error reply or a local failure
+(`other`), other backends and other vhosts neither open nor close an outage.
+The backoff skip is not a failure: the failure that started the backoff
+already owns the record.
+
+### Origin 5xx is telemetry only
+
+An origin that answers `5xx` was reachable: it counts in `http_5xx` and in
+`backend_errors` as before, proves the transport and can recover an open
+outage, but it never opens one and never writes a reachability record. Only a
+transport failure (no usable response) is an origin outage.
+
+### Passive-health limits
+
+The records reflect observed request traffic only. There is no active probing,
+health-check connection or timer. A backend that is down while no request
+needs it logs nothing new, and an idle backend never logs `recovered` until a
+request reaches it and succeeds; the `outage=` age of that eventual record
+then includes the idle time. A low-traffic vhost can therefore show
+`still unreachable` less often than the interval, never more often.

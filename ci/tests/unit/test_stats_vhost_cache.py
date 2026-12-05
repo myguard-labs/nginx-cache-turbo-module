@@ -124,10 +124,28 @@ def production():
         declaration(header, name)
         for name in (
             "ngx_http_cache_turbo_vhost_backend_t",
+            "ngx_http_cache_turbo_vhost_reach_t",
             "ngx_http_cache_turbo_vhost_slot_t",
             "ngx_http_cache_turbo_vhost_binding_t",
         )
     )
+    # CT-STATS-REACHABILITY-LOG: the backend indices and reason values the
+    # origin classifier hands to vhost_reach come from production too.
+    internal = (ROOT / "src/ngx_http_cache_turbo_internal.h").read_text()
+    reasons = re.search(
+        r"^enum \{\n    NGX_HTTP_CACHE_TURBO_L2_REASON_NONE = 0,.*?^\};",
+        internal,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert reasons, "L2 reason enum not found"
+    defines = re.findall(
+        r"^#define NGX_HTTP_CACHE_TURBO_REACH_"
+        r"(?:REDIS|MEMCACHED|ORIGIN|BACKENDS|TRANSPORT) +\d+$",
+        header,
+        re.MULTILINE,
+    )
+    assert len(defines) == 5, "reachability constants changed"
+    types = "\n".join(defines) + "\n" + reasons.group() + "\n\n" + types
     functions = list(re.finditer(r"\n(ngx_http_cache_turbo_\w+)\([^;]*?\n\{", source))
     pattern = re.compile(
         r"^ +\(void\) ngx_atomic_fetch_add\("
@@ -343,6 +361,7 @@ def run(output):
         ROOT / "src/ngx_http_cache_turbo_filters.c",
         ROOT / "src/ngx_http_cache_turbo_module.c",
         ROOT / "src/ngx_http_cache_turbo_module.h",
+        ROOT / "src/ngx_http_cache_turbo_internal.h",
         Path(__file__),
         ROOT / "ci/tests/unit/test_stats_vhost_cache.c",
     ]

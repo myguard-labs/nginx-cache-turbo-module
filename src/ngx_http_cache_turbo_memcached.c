@@ -1543,6 +1543,11 @@ ngx_http_cache_turbo_mc_l2_account(ngx_http_cache_turbo_mc_op_t *op)
         return;
     }
 
+    /* CT-STATS-REACHABILITY-LOG: see the redis twin. */
+    ngx_http_cache_turbo_vhost_reach(op->clcf, op->vhost,
+                                     NGX_HTTP_CACHE_TURBO_REACH_MEMCACHED,
+                                     op->reason, op->clean);
+
     b = &op->vhost->memcached;
 
     switch (op->reason) {

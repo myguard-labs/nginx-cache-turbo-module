@@ -2417,6 +2417,237 @@ ngx_http_cache_turbo_shm_l2_store_failed(
 }
 
 
+/* CT-STATS-REACHABILITY-LOG: the packed `outage` word, see
+ * ngx_http_cache_turbo_vhost_reach_t in module.h. */
+#define NGX_HTTP_CACHE_TURBO_REACH_COUNT  ((ngx_atomic_uint_t) 0xffffffff)
+
+static ngx_uint_t
+ngx_http_cache_turbo_reach_seconds(ngx_atomic_uint_t outage, ngx_msec_t now)
+{
+    /* u32 subtraction: exact across the start-second wrap. */
+    return (uint32_t) ((uint32_t) (now / 1000) - (uint32_t) (outage >> 32));
+}
+
+
+ngx_uint_t
+ngx_http_cache_turbo_reach_fail(ngx_http_cache_turbo_vhost_reach_t *b,
+    ngx_msec_t now, ngx_msec_t interval, ngx_http_cache_turbo_reach_event_t *ev)
+{
+    ngx_atomic_uint_t  old, set, last;
+
+    for ( ;; ) {
+        old = b->outage;
+
+        if (old == 0) {
+            /* Raise the record mark to now BEFORE the claim (CAS-max on the
+             * monotonic clock), so no repeater of the new outage can pair it
+             * with an older mark left by a previous one. A claim loser's raise
+             * is at most the same instant. 0 is a never-written mark. */
+            for ( ;; ) {
+                last = b->logged;
+                if ((last != 0 && (ngx_msec_int_t) (now - last) <= 0)
+                    || ngx_atomic_cmp_set(&b->logged, last, now))
+                {
+                    break;
+                }
+            }
+
+            set = ((ngx_atomic_uint_t) (uint32_t) (now / 1000) << 32) | 1;
+            if (ngx_atomic_cmp_set(&b->outage, 0, set)) {
+                ev->suppressed = 0;
+                ev->seconds = 0;
+                return NGX_HTTP_CACHE_TURBO_REACH_OPEN;
+            }
+
+            continue;
+        }
+
+        if ((old & NGX_HTTP_CACHE_TURBO_REACH_COUNT)
+            == NGX_HTTP_CACHE_TURBO_REACH_COUNT)
+        {
+            set = old;  /* saturated: the count stops, the outage stays */
+            break;
+        }
+
+        set = old + 1;
+        if (ngx_atomic_cmp_set(&b->outage, old, set)) {
+            break;
+        }
+    }
+
+    if (interval == 0) {
+        return NGX_HTTP_CACHE_TURBO_REACH_NONE;
+    }
+
+    /* One summary per interval: only the worker whose CAS advances the mark
+     * from the value it measured writes it. */
+    last = b->logged;
+    if ((ngx_msec_int_t) (now - last) < (ngx_msec_int_t) interval
+        || !ngx_atomic_cmp_set(&b->logged, last, now))
+    {
+        return NGX_HTTP_CACHE_TURBO_REACH_NONE;
+    }
+
+    ev->suppressed = (ngx_uint_t) ((set & NGX_HTTP_CACHE_TURBO_REACH_COUNT) - 1);
+    ev->seconds = ngx_http_cache_turbo_reach_seconds(set, now);
+    return NGX_HTTP_CACHE_TURBO_REACH_SUMMARY;
+}
+
+
+ngx_uint_t
+ngx_http_cache_turbo_reach_ok(ngx_http_cache_turbo_vhost_reach_t *b,
+    ngx_msec_t now, ngx_http_cache_turbo_reach_event_t *ev)
+{
+    ngx_atomic_uint_t  old, cur;
+
+    old = b->outage;
+
+    while (old != 0) {
+        if (ngx_atomic_cmp_set(&b->outage, old, 0)) {
+            ev->suppressed = (ngx_uint_t)
+                ((old & NGX_HTTP_CACHE_TURBO_REACH_COUNT) - 1);
+            ev->seconds = ngx_http_cache_turbo_reach_seconds(old, now);
+            return NGX_HTTP_CACHE_TURBO_REACH_RECOVER;
+        }
+
+        /* Retry only a concurrent repeat of the SAME outage (same start);
+         * a closed or re-opened outage is not this success's to close. */
+        cur = b->outage;
+        if ((cur >> 32) != (old >> 32)) {
+            break;
+        }
+        old = cur;
+    }
+
+    return NGX_HTTP_CACHE_TURBO_REACH_NONE;
+}
+
+
+/* Record names, indexed by NGX_HTTP_CACHE_TURBO_REACH_<backend> and by the
+ * reason vhost_reach receives (an L2_REASON_* value or REACH_TRANSPORT). The
+ * width checks below fail the build when either list and its index set drift
+ * apart: every reason value is pinned to its string's position, and
+ * REACH_TRANSPORT must stay the first value after the L2 reasons and the last
+ * entry of the table. */
+static const char  *ngx_http_cache_turbo_reach_backends[] = {
+    "redis", "memcached", "origin"
+};
+
+static const char  *ngx_http_cache_turbo_reach_reasons[] = {
+    "none", "connect", "timeout", "protocol", "auth_tls", "backoff", "other",
+    "transport"
+};
+
+typedef char ngx_http_cache_turbo_reach_backends_check
+    [(sizeof(ngx_http_cache_turbo_reach_backends)
+      / sizeof(ngx_http_cache_turbo_reach_backends[0])
+      == NGX_HTTP_CACHE_TURBO_REACH_BACKENDS
+      && NGX_HTTP_CACHE_TURBO_REACH_REDIS == 0
+      && NGX_HTTP_CACHE_TURBO_REACH_MEMCACHED == 1
+      && NGX_HTTP_CACHE_TURBO_REACH_ORIGIN == 2) ? 1 : -1];
+
+typedef char ngx_http_cache_turbo_reach_reasons_check
+    [(sizeof(ngx_http_cache_turbo_reach_reasons)
+      / sizeof(ngx_http_cache_turbo_reach_reasons[0])
+      == NGX_HTTP_CACHE_TURBO_REACH_TRANSPORT + 1
+      && NGX_HTTP_CACHE_TURBO_L2_REASON_NONE == 0
+      && NGX_HTTP_CACHE_TURBO_L2_REASON_CONNECT == 1
+      && NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT == 2
+      && NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL == 3
+      && NGX_HTTP_CACHE_TURBO_L2_REASON_AUTH_TLS == 4
+      && NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF == 5
+      && NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER == 6
+      && NGX_HTTP_CACHE_TURBO_REACH_TRANSPORT
+         == NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER + 1) ? 1 : -1];
+
+
+/* The record carries only the configured zone name, the slot's configured
+ * vhost identity, the fixed backend and reason names and two counts. It is
+ * written to the cycle log, never r->connection->log, whose handler would
+ * append the client, request line, Host and upstream address. */
+void
+ngx_http_cache_turbo_vhost_reach(ngx_http_cache_turbo_loc_conf_t *clcf,
+    ngx_http_cache_turbo_vhost_slot_t *slot, ngx_uint_t backend,
+    ngx_uint_t reason, ngx_uint_t proven)
+{
+    ngx_uint_t                          kind;
+    ngx_msec_t                          interval;
+    ngx_http_cache_turbo_reach_event_t  ev;
+
+    const char  **backends = ngx_http_cache_turbo_reach_backends;
+    const char  **reasons = ngx_http_cache_turbo_reach_reasons;
+
+    if (slot == NULL || clcf == NULL || clcf->shm_zone == NULL
+        || backend >= NGX_HTTP_CACHE_TURBO_REACH_BACKENDS)
+    {
+        return;
+    }
+
+    interval = clcf->backend_log_interval;
+
+    switch (reason) {
+    case NGX_HTTP_CACHE_TURBO_L2_REASON_NONE:
+        if (!proven) {
+            return;
+        }
+        kind = ngx_http_cache_turbo_reach_ok(&slot->reach[backend],
+                                             ngx_current_msec, &ev);
+        break;
+
+    case NGX_HTTP_CACHE_TURBO_L2_REASON_CONNECT:
+    case NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT:
+    case NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL:
+    case NGX_HTTP_CACHE_TURBO_L2_REASON_AUTH_TLS:
+    case NGX_HTTP_CACHE_TURBO_REACH_TRANSPORT:
+        kind = ngx_http_cache_turbo_reach_fail(&slot->reach[backend],
+                                               ngx_current_msec, interval,
+                                               &ev);
+        break;
+
+    default:
+        /* BACKOFF skipped the backend (the causal failure owns the record);
+         * OTHER is a framed error reply or a local failure: neither opens
+         * an outage nor proves the backend reachable. */
+        return;
+    }
+
+    if (interval == 0) {
+        return;
+    }
+
+    switch (kind) {
+    case NGX_HTTP_CACHE_TURBO_REACH_OPEN:
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                      "cache_turbo: backend unreachable: zone=\"%V\" "
+                      "vhost=\"%V\" backend=%s reason=%s",
+                      &clcf->shm_zone->shm.name, &slot->identity,
+                      backends[backend], reasons[reason]);
+        break;
+
+    case NGX_HTTP_CACHE_TURBO_REACH_SUMMARY:
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                      "cache_turbo: backend still unreachable: zone=\"%V\" "
+                      "vhost=\"%V\" backend=%s reason=%s outage=%uis "
+                      "suppressed=%ui",
+                      &clcf->shm_zone->shm.name, &slot->identity,
+                      backends[backend], reasons[reason], ev.seconds,
+                      ev.suppressed);
+        break;
+
+    case NGX_HTTP_CACHE_TURBO_REACH_RECOVER:
+        ngx_log_error(NGX_LOG_NOTICE, ngx_cycle->log, 0,
+                      "cache_turbo: backend recovered: zone=\"%V\" "
+                      "vhost=\"%V\" backend=%s outage=%uis suppressed=%ui",
+                      &clcf->shm_zone->shm.name, &slot->identity,
+                      backends[backend], ev.seconds, ev.suppressed);
+        break;
+
+    default:
+        break;
+    }
+}
+
+
 void
 ngx_http_cache_turbo_shm_stats(ngx_http_cache_turbo_zone_t *z,
     ngx_http_cache_turbo_stats_t *out)

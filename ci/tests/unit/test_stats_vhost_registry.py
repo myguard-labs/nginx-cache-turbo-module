@@ -30,6 +30,7 @@ def production():
     types = []
     for name in (
         "ngx_http_cache_turbo_vhost_backend_t",
+        "ngx_http_cache_turbo_vhost_reach_t",
         "ngx_http_cache_turbo_vhost_slot_t",
         "ngx_http_cache_turbo_shctx_t",
         "ngx_http_cache_turbo_stripe_t",
@@ -42,6 +43,7 @@ def production():
         "ngx_http_cache_turbo_zone_sh",
         "ngx_http_cache_turbo_zone_mutex",
         "NGX_HTTP_CACHE_TURBO_STRIPES",
+        "NGX_HTTP_CACHE_TURBO_REACH_BACKENDS",
         "NGX_HTTP_CACHE_TURBO_BREAKER_CLOSED",
         "NGX_HTTP_CACHE_TURBO_FAULT_DISARMED",
         "NGX_HTTP_CACHE_TURBO_SKETCH_ROWS",
