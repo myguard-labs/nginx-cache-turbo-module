@@ -78,6 +78,10 @@ PORT_OFFSETS: dict[str, int] = {
     # address, so a shared port would hand this stopped peer's pooled
     # connections to the later /redisdirty/ legs.
     "redis_held_reply": 40,
+    # _purge_del_error_leg() peer (/redisdirtypurge/). Its own port for the
+    # same keepalive-bucket reason: a stopped peer keeps accepted sockets, so
+    # sharing redis_dirty_reply would leak them into the /redisdirty/ legs.
+    "redis_purge_reply": 41,
     # abort_fixture.py: one-worker node (HTTP/1, HTTP/2) and its delay proxy.
     "abort_node": 31,
     "abort_node_h2": 32,
@@ -1186,7 +1190,7 @@ def _redis_loc_04(origin_port, port, redis_port) -> str:
             cache_turbo_lock               off;
             cache_turbo_auto_vary          off;
             cache_turbo_purge              on;
-            cache_turbo_redis              127.0.0.1:{port + PORT_OFFSETS["redis_dirty_reply"]} prefix=ctdirtypurge: timeout=250ms keepalive=4 keepalive_timeout=30s connect_backoff=0;
+            cache_turbo_redis              127.0.0.1:{port + PORT_OFFSETS["redis_purge_reply"]} prefix=ctdirtypurge: timeout=250ms keepalive=4 keepalive_timeout=30s connect_backoff=0;
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
 

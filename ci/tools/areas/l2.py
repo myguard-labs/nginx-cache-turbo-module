@@ -3978,7 +3978,8 @@ class _PlantedRedis(DirtyRedis):
     `garbage_sent` the garbage replies fully written. A held reply is sent
     only after an explicit `release`: a hold that expires first is a fixture
     failure, recorded in `expired` (the connection is dropped, nothing is
-    sent) for the test to assert empty."""
+    sent) for the test to assert empty. `get_log` records (key, mode) for
+    every GET so a test can tell which key a failed GET targeted."""
 
     def __init__(self, port: int, get: str, set_: str) -> None:
         super().__init__(port)
@@ -3989,6 +3990,13 @@ class _PlantedRedis(DirtyRedis):
         self.garbage_sent = 0
         self.expired: list[bytes] = []
         self.replies: list[tuple[bytes, str]] = []
+        self.get_log: list[tuple[bytes, str]] = []
+
+    @staticmethod
+    def _first_arg(raw: bytes) -> bytes:
+        """The first argument (the key) of one complete RESP array."""
+        parts = raw.split(b"\r\n")
+        return parts[4] if len(parts) > 4 else b""
 
     def count(self, command: bytes) -> int:
         """Commands of this name received so far."""
@@ -4007,13 +4015,17 @@ class _PlantedRedis(DirtyRedis):
                         return
                     buf += chunk
                     parsed = self._pop_command(buf)
+                raw = buf
                 command, buf = parsed
+                raw = raw[:len(raw) - len(buf)]
                 with self._lock:
                     self.seen[command] = self.seen.get(command, 0) + 1
                     mode = self.modes.get(command, "ok")
                     if isinstance(mode, list):
                         mode = mode.pop(0) if len(mode) > 1 else mode[0]
                     self.replies.append((command, mode))
+                    if command == b"GET":
+                        self.get_log.append((self._first_arg(raw), mode))
                 if mode.startswith("held"):
                     if not self.release.wait(10):
                         with self._lock:
@@ -4069,18 +4081,33 @@ def _avdirty_marker_legs(ng: Nginx, pconn: http.client.HTTPConnection,
     peer.modes[b"GET"] = "garbage"
     before = _l2_outcomes(ng)
     misses = _l2_misses(ng)
+    mark = len(peer.get_log)
     s, _, h = _fetch_keepalive(pconn, warm, lang)
     assert s == 200 and h.get("x-ct-status") == "HIT", \
         f"warm marker revalidation with a failed GET: {s} {h}"
+    # a served-from-L1 request can only have sent its Vary marker GET: that
+    # is the marker key of this base key, which the "de" request must hit too
+    failed = peer.get_log[mark:]
+    assert len(failed) == 1 and failed[0][1] == "garbage", \
+        f"warm revalidation GETs: {failed}"
+    marker_key = failed[0][0]
+    assert marker_key, "the planted peer did not record the marker GET key"
     settle(before, (1, 0, 0),
            "warm Vary marker revalidation GET failed, served from L1")
     assert _l2_misses(ng) == misses, "a served-from-L1 request moved " \
         "l2_misses"
     before = _l2_outcomes(ng)
     misses = _l2_misses(ng)
+    mark = len(peer.get_log)
     s, _, h = _fetch_keepalive(pconn, warm, {"Accept-Language": "de"})
     assert s == 200 and h.get("x-ct-status") != "HIT", \
         f"failed revalidation for a variant not in L1: {s} {h}"
+    # the failed GET of this request must be the Vary marker GET (the object
+    # phase never sends one behind the latch), not an object GET
+    failed = peer.get_log[mark:]
+    assert failed == [(marker_key, "garbage")], \
+        f"fall-through GETs {failed}: wanted only the failed marker GET " \
+        f"{marker_key!r}"
     settle(before, (1, 0, 0),
            "failed warm marker revalidation falling through to origin")
     assert _l2_misses(ng) == misses + 1, "fall-through l2_misses"
@@ -4115,6 +4142,7 @@ def _held_get_legs(ng: Nginx, peer: _PlantedRedis, stamp: int,
             t.join(timeout=HTTP_TIMEOUT)
             assert out, f"{uri}: held request never completed"
             return out[0]
+        join.pending = t.is_alive  # type: ignore[attr-defined]
         return join
 
     lang = {"Accept-Language": "en"}
@@ -4136,6 +4164,7 @@ def _held_get_legs(ng: Nginx, peer: _PlantedRedis, stamp: int,
         gets, set_seen = peer.count(b"GET"), peer.count(b"SET")
         before = _l2_outcomes(ng)
         misses = _l2_misses(ng)
+        garbage = peer.garbage_sent
         join_a = background(uri, hdrs)
         assert wait_for(lambda gets=gets: peer.count(b"GET") >= gets + 1), \
             f"{what}: request A's GET never reached the peer"
@@ -4144,7 +4173,18 @@ def _held_get_legs(ng: Nginx, peer: _PlantedRedis, stamp: int,
             f"{what}: filler B {s} {h}"
         assert wait_for(lambda set_seen=set_seen, sets=sets: peer.count(b"SET") >= set_seen + sets), \
             f"{what}: B's write-through never reached the peer"
+        # A is still parked on its held GET: its reply has not been sent, so
+        # nginx has not counted a lookup error and A has not completed
+        assert join_a.pending(), \
+            f"{what}: request A completed before the release"
+        assert _l2_outcomes(ng) == before, \
+            f"{what}: outcomes moved before the release: " \
+            f"{_l2_outcomes(ng)} vs {before}"
+        assert peer.garbage_sent == garbage, \
+            f"{what}: garbage was sent before the release"
         peer.release.set()
+        assert wait_for(lambda garbage=garbage: peer.garbage_sent > garbage), \
+            f"{what}: no garbage reply was sent after the release"
         s, _, h = join_a()
         assert s == 200 and h.get("x-ct-status") == "HIT", \
             f"{what}: request A {s} {h}"
@@ -4216,7 +4256,7 @@ def _purge_del_error_leg(ng: Nginx,
     by a PURGE of the same zoned location, whose L2 DEL (and lock-key DEL)
     go to the same planted peer; an admin purge location has no zone, so it
     could never move the counter."""
-    peer = _PlantedRedis(ng.port + PORT_OFFSETS["redis_dirty_reply"], "nil",
+    peer = _PlantedRedis(ng.port + PORT_OFFSETS["redis_purge_reply"], "nil",
                          "ok")
     peer.start()
     try:

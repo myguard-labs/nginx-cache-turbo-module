@@ -1627,13 +1627,21 @@ def test_stats_refresh_store_head(ng: Nginx, origin: Origin) -> None:
         base = _outcome_snap(ng)
         origin.fail = fail
         try:
-            fetch(ng.port, uri, method="HEAD")
+            hs, _, _ = fetch(ng.port, uri, method="HEAD")
             if fills:
                 assert wait_for(
                     lambda: origin.hits_for_method("GET", uri) > 0), \
                     f"{what}: the cold HEAD never fired the fill GET"
             else:
+                # the control only proves anything when the HEAD itself was
+                # served (200) and went to the origin exactly once
+                assert hs == 200, f"{what}: cold HEAD status {hs}"
+                assert wait_for(
+                    lambda: origin.hits_for_method("HEAD", uri) == 1), \
+                    f"{what}: expected exactly one origin HEAD for the URI"
                 time.sleep(0.3)
+                assert origin.hits_for_method("HEAD", uri) == 1, \
+                    f"{what}: more than one origin HEAD for the URI"
                 assert origin.hits_for_method("GET", uri) == 0, \
                     f"{what}: a fill GET was fired with store_head off"
             _outcome_delta(ng, base, want, what)
