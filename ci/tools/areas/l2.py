@@ -3975,7 +3975,10 @@ class _PlantedRedis(DirtyRedis):
     "held-garbage" park the reply until `release` is set, then answer
     normally or with garbage. A list of modes answers successive commands in
     order and then keeps its last entry. `seen` counts commands received and
-    `garbage_sent` the garbage replies written."""
+    `garbage_sent` the garbage replies fully written. A held reply is sent
+    only after an explicit `release`: a hold that expires first is a fixture
+    failure, recorded in `expired` (the connection is dropped, nothing is
+    sent) for the test to assert empty."""
 
     def __init__(self, port: int, get: str, set_: str) -> None:
         super().__init__(port)
@@ -3984,6 +3987,7 @@ class _PlantedRedis(DirtyRedis):
         self.release = threading.Event()
         self.seen: dict[bytes, int] = {}
         self.garbage_sent = 0
+        self.expired: list[bytes] = []
         self.replies: list[tuple[bytes, str]] = []
 
     def count(self, command: bytes) -> int:
@@ -4011,14 +4015,17 @@ class _PlantedRedis(DirtyRedis):
                         mode = mode.pop(0) if len(mode) > 1 else mode[0]
                     self.replies.append((command, mode))
                 if mode.startswith("held"):
-                    self.release.wait(10)
+                    if not self.release.wait(10):
+                        with self._lock:
+                            self.expired.append(command)
+                        return
                     mode = mode[len("held-"):] or "ok"
                 if mode == "silent":
                     continue
                 if mode == "garbage":
+                    conn.sendall(b"?garbage\r\n")
                     with self._lock:
                         self.garbage_sent += 1
-                    conn.sendall(b"?garbage\r\n")
                 elif command == b"EVAL":
                     conn.sendall(b":1\r\n")  # owner-checked lock release
                 elif command == b"GET":
@@ -4151,6 +4158,10 @@ def _held_get_legs(ng: Nginx, peer: _PlantedRedis, stamp: int,
     # fills; A is served from L1 and counts one lookup error however many
     # re-polls failed (the l2_lookup_error_counted latch).
     what = "cold-wait re-poll GET failed (lock ON)"
+
+    def delta_lookup(before: tuple[int, int, int]) -> int:
+        return _l2_outcomes(ng)[0] - before[0]
+
     uri = f"/coldhold/repoll-{stamp}"
     peer.release = threading.Event()
     peer.modes[b"GET"] = "nil"
@@ -4170,6 +4181,11 @@ def _held_get_legs(ng: Nginx, peer: _PlantedRedis, stamp: int,
                     timeout=10.0), \
         (f"{what}: A's re-poll GET never failed behind B's lock (peer saw "
          f"{peer.seen}, garbage replies {peer.garbage_sent - garbage})")
+    # the garbage is on the wire; release B's lock only once nginx has
+    # counted A's failed re-poll, so the order is fixed by the counter and
+    # not by how fast the two replies race
+    assert wait_for(lambda: delta_lookup(before) >= 1, timeout=10.0), \
+        f"{what}: nginx never counted A's failed re-poll before B's release"
     a_gets = [m for c, m in peer.replies[mark:] if c == b"GET"]
     peer.release.set()
     assert a_gets[:2] == ["nil", "garbage"], \
@@ -4184,6 +4200,44 @@ def _held_get_legs(ng: Nginx, peer: _PlantedRedis, stamp: int,
     assert _l2_misses(ng) == misses + 2, f"{what}: l2_misses"
     peer.modes[b"GET"] = "nil"
     peer.modes[b"SET"] = "ok"
+    assert not peer.expired, \
+        f"held replies expired before their release: {peer.expired}"
+
+
+def _purge_del_error_leg(ng: Nginx,
+                         settle: Callable[[tuple[int, int, int],
+                                           tuple[int, int, int], str], None],
+                         stamp: int) -> None:
+    """test_l2_outcome_counters leg: a PURGE DEL that gets a classified
+    backend error (a garbage reply, reason != NONE) never moves
+    l2_store_errors. A healthy DEL has reason NONE, so only a failing one
+    catches a dropped is_store gate in l2_account (the DEL would count as a
+    failed SET). The fill goes through /redisdirtypurge/ and is dropped from L1
+    by a PURGE of the same zoned location, whose L2 DEL (and lock-key DEL)
+    go to the same planted peer; an admin purge location has no zone, so it
+    could never move the counter."""
+    peer = _PlantedRedis(ng.port + PORT_OFFSETS["redis_dirty_reply"], "nil",
+                         "ok")
+    peer.start()
+    try:
+        uri = f"/redisdirtypurge/del-{stamp}"
+        s, _, _ = fetch(ng.port, uri)
+        assert s == 200, f"purge DEL fill: {s}"
+        assert wait_for(lambda: peer.count(b"SET") >= 1), \
+            "purge DEL leg: the write-through SET never reached the peer"
+        peer.modes[b"DEL"] = "garbage"
+        dels = peer.count(b"DEL")
+        garbage = peer.garbage_sent
+        before = _l2_outcomes(ng)
+        s, pb, _ = fetch_raw(ng.port, uri, method="PURGE")
+        assert s == 200, f"PURGE against a garbage-replying peer: {s} {pb}"
+        assert wait_for(lambda: peer.count(b"DEL") > dels
+                        and peer.garbage_sent > garbage), \
+            "purge DEL leg: the DEL never reached the peer or was not failed"
+        settle(before, (0, 0, 0), "PURGE DEL with a classified error")
+        assert not peer.expired, f"held replies expired: {peer.expired}"
+    finally:
+        peer.stop()
 
 
 def _launch_fail_legs(ng: Nginx,
@@ -4239,11 +4293,14 @@ def test_l2_outcome_counters(ng: Nginx, origin: Origin, redis: RedisServer,
     the L1 phase (the served-from-L1 legs go red); drop its
     l2_lookup_error_counted check (the lock-ON and re-poll legs count more
     than once); count a backoff-skipped GET as a lookup error;
-    drop the is_store gate in l2_account so a DEL/tag op counts as a SET;
+    drop the is_store gate in l2_account so a DEL/tag op counts as a SET
+    (the purge-DEL-with-a-garbage-reply leg, _purge_del_error_leg; a healthy
+    DEL has reason NONE and cannot catch it);
     drop the access_l2_declined call after the Vary marker GET; drop the
     l2_backoff_counted latch in access_l2_declined; drop the
     launch-failure l2_lookup_errors bump in access_l2_declined; drop its
-    l2_lookup_error_counted check."""
+    l2_lookup_error_counted check; stop the /mc/ location writing through
+    (the healthy memcached key check goes red)."""
     stamp = int(time.time() * 1000)
 
     def delta(before: tuple[int, int, int]) -> tuple[int, int, int]:
@@ -4271,6 +4328,9 @@ def test_l2_outcome_counters(ng: Nginx, origin: Origin, redis: RedisServer,
     assert wait_for(lambda: redis.cli(
         "EXISTS", l2_key(f"/l2/outcome-ok-{stamp}")) == "1"), \
         "healthy write-through never reached Redis"
+    assert wait_for(lambda: mc.exists(
+        l2_key(f"/mc/outcome-ok-{stamp}", prefix="mc:"))), \
+        "healthy write-through never reached memcached"
     settle(before, (0, 0, 0), "healthy redis + memcached cold fills")
     before = _l2_outcomes(ng)
     s, b, _ = fetch(ng.port, f"/_cache_l2?key=/l2/outcome-ok-{stamp}",
@@ -4279,6 +4339,7 @@ def test_l2_outcome_counters(ng: Nginx, origin: Origin, redis: RedisServer,
     assert wait_for(lambda: redis.cli(
         "EXISTS", l2_key(f"/l2/outcome-ok-{stamp}")) == "0")
     settle(before, (0, 0, 0), "admin purge (DEL) against healthy Redis")
+    _purge_del_error_leg(ng, settle, stamp)
 
     # --- a failed GET whose request is served from L1 after all -----------
     # Ahead of the legs below so each of its legs is the first to go red

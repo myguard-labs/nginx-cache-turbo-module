@@ -1174,6 +1174,22 @@ def _redis_loc_04(origin_port, port, redis_port) -> str:
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
 
+        # CT-STATS-OUTCOMES-L2 (CRA1-F4): a PURGE here DELs on the planted
+        # peer from a zoned location (an admin location has no zone, so its
+        # DEL could never move a zone counter), so test_l2_outcome_counters
+        # can fail that DEL with a classified error. auto_vary is off so the
+        # purge is the object DEL and its lock-key DEL only.
+        location /redisdirtypurge/ {{
+            cache_turbo                    main;
+            cache_turbo_key                $uri;
+            cache_turbo_valid               30s;
+            cache_turbo_lock               off;
+            cache_turbo_auto_vary          off;
+            cache_turbo_purge              on;
+            cache_turbo_redis              127.0.0.1:{port + PORT_OFFSETS["redis_dirty_reply"]} prefix=ctdirtypurge: timeout=250ms keepalive=4 keepalive_timeout=30s connect_backoff=0;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
         # CT-STATS-OUTCOMES-L2 (CR4-F1): auto-Vary with a 1s marker
         # revalidation on the same planted peer as /redisdirty/, with
         # connect_backoff=0 so a failed marker GET is a lookup error and
