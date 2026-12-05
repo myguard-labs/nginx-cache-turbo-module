@@ -996,22 +996,21 @@ typedef struct ngx_http_cache_turbo_shctx_s {
 
     /* CT-STATS-OUTCOMES-L2: L2 object GET/SET outcomes (zone-wide; DEL, tag,
      * purge and lock ops never move them -- the vhost backend_errors slots
-     * count those). l2_lookup_errors counts a request whose L2 lookup
-     * completed with a failure (connect, timeout, protocol or other): its
-     * object GET failed, or its Vary marker GET failed (cold: no object GET
-     * follows; warm revalidation: served from L1). A marker GET that missed
-     * followed by a failed object GET counts too, and so does a marker or
-     * object GET that could not be launched for a reason other than the
-     * connect backoff window (a synchronous connect error). Whatever the
-     * final response (origin, L1, only-if-cached 504, breaker 503), once per
-     * request behind ctx->l2_lookup_error_counted, from
-     * access_l2_marker_consume (warm revalidation), access_l2_declined
-     * (launch failure) or access_l2_miss_account (behind l2_miss_counted).
-     * l2_store_errors counts an object SET (op->is_store)
+     * count those). l2_lookup_errors counts a request once when ANY L2 GET
+     * it attempted (object or Vary marker, initial lookup or cold-wait
+     * re-poll) failed (connect, timeout, protocol or other) or could not be
+     * launched for a reason other than the connect backoff window (a
+     * synchronous connect error), whatever the final response (origin, L1
+     * after a concurrent fill or a failed revalidation, only-if-cached 504,
+     * breaker 503). Latched by ctx->l2_lookup_error_counted between
+     * access_l2_failed (a completed GET failing with NGX_ERROR, at the top of
+     * the pass that first sees it) and access_l2_declined (launch failure).
+     * l2_store_errors counts an object or Vary marker SET (op->is_store)
      * that failed after the write-through was issued, once from the driver's
      * per-op l2_account (op->accounted latch). l2_backoff_skips counts a
      * GET/SET attempt the driver skipped synchronously because the connect
-     * backoff window was open; disjoint from l2_lookup_errors (A8). */
+     * backoff window was open; a skipped attempt is never a lookup error,
+     * but a later failed attempt of the same request can be (A8). */
     ngx_atomic_t             l2_lookup_errors;
     ngx_atomic_t             l2_store_errors;
     ngx_atomic_t             l2_backoff_skips;
@@ -2768,22 +2767,22 @@ typedef struct {
      * the object GET skipped in one request, or a cold-wait re-poll skipped
      * again, count once per request. A skip never sets l2_done, so the
      * skipped attempt itself never reaches the l2_lookup_errors count in
-     * access_l2_miss_account() (disjoint per attempt, A8); a request whose
-     * GET was skipped and later re-polled for real can move both counters. */
+     * access_l2_failed() (A8: a skipped attempt is never a lookup error); a
+     * request whose GET was skipped and a later re-poll failed moves both. */
     unsigned                 l2_backoff_skipped:1;
     unsigned                 l2_backoff_counted:1;
     /* CT-STATS-OUTCOMES-L2: the same out-channel for any other synchronous
      * launch failure of a GET (op reason not BACKOFF: a connect() error
      * reported at once, a preamble failure). It never sets l2_done, so
-     * access_l2_miss_account() cannot see it; access_l2_declined() counts it
-     * in l2_lookup_errors behind l2_lookup_error_counted instead. */
+     * access_l2_failed() cannot see it; access_l2_declined() counts it in
+     * l2_lookup_errors behind l2_lookup_error_counted instead. */
     unsigned                 l2_launch_failed:1;
     /* CT-STATS-OUTCOMES-L2: latches the zone l2_lookup_errors bump, once per
-     * request, between its three sites: the fail-open point of a failed warm
-     * marker revalidation (access_l2_marker_consume(), served from L1 before
-     * any miss accounting), access_l2_declined() (a marker or object GET
-     * that could not be launched) and access_l2_miss_account() (a failed
-     * object GET or cold marker GET, or the revalidation's fall-through). */
+     * request, between its two sites: access_l2_failed() (any completed
+     * object or marker GET, initial or cold-wait re-poll, that failed; run
+     * before the L1 phase so an L1 serve cannot skip it) and
+     * access_l2_declined() (a marker or object GET that could not be
+     * launched). */
     unsigned                 l2_lookup_error_counted:1;
     unsigned                 l2_neg_force:1;   /* L13: consult L2 for real on
                                                 * this re-entry, ignoring any

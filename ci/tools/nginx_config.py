@@ -1186,6 +1186,43 @@ def _redis_loc_04(origin_port, port, redis_port) -> str:
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
 
+        # CT-STATS-OUTCOMES-L2 (fx-7): the same planted peer with a 5s timeout,
+        # so test_l2_outcome_counters can hold one request's GET (or the cold
+        # winner's NX lock SET) open while a second request fills L1, then
+        # release it as a failure. /l2hold/ is the object GET, /avhold/ the
+        # Vary marker GET, /coldhold/ a lock-ON cold-wait re-poll. auto_vary is
+        # off on the object-only two (on by default, it adds a marker GET).
+        location /l2hold/ {{
+            cache_turbo                    main;
+            cache_turbo_key                $uri;
+            cache_turbo_valid               30s;
+            cache_turbo_auto_vary          off;
+            cache_turbo_lock               off;
+            cache_turbo_redis              127.0.0.1:{port + PORT_OFFSETS["redis_dirty_reply"]} prefix=ctl2hold: timeout=5s keepalive=4 keepalive_timeout=30s connect_backoff=0;
+            add_header                     X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+        location /avhold/ {{
+            cache_turbo                    main;
+            cache_turbo_key                $request_uri;
+            cache_turbo_valid               30s;
+            cache_turbo_lock               off;
+            cache_turbo_auto_vary          on;
+            cache_turbo_redis              127.0.0.1:{port + PORT_OFFSETS["redis_dirty_reply"]} prefix=ctavhold: timeout=5s keepalive=4 keepalive_timeout=30s connect_backoff=0;
+            add_header                     X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+        location /coldhold/ {{
+            cache_turbo                    main;
+            cache_turbo_key                $uri;
+            cache_turbo_valid               30s;
+            cache_turbo_auto_vary          off;
+            cache_turbo_lock_timeout        5s;
+            cache_turbo_redis              127.0.0.1:{port + PORT_OFFSETS["redis_dirty_reply"]} prefix=ctcoldhold: timeout=5s keepalive=4 keepalive_timeout=30s connect_backoff=0;
+            add_header                     X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
         # S231-COLDWAIT-UAF repro: live redis (cache_turbo_lock default ON),
         # short lock_timeout so the 100ms cold_wait poll fires repeatedly
         # against LOSER requests parked behind a same-key cross-node NX

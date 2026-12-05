@@ -1908,15 +1908,14 @@ ngx_http_cache_turbo_access_l1(ngx_http_request_t *r,
  *   - l2_launch_failed: any other launch failure (a connect() error reported
  *     at once, a preamble failure). The lookup could not be made, so it
  *     counts in l2_lookup_errors, once per request behind
- *     l2_lookup_error_counted, shared with the fail-open and miss-accounting
- *     sites: a cold varied miss whose marker GET and object GET both fail to
- *     launch counts once.
+ *     l2_lookup_error_counted, shared with access_l2_failed(): a cold varied
+ *     miss whose marker GET and object GET both fail to launch counts once.
  *
- * Neither sets l2_done, so access_l2_miss_account() never sees these
- * attempts (a backoff skip is never a lookup error, A8: disjoint per
- * attempt). Pre-launch NGX_DECLINED returns (L2 disabled, alloc failure)
- * set neither bit. Never on the L1-hit path: both callers run only after
- * an L1 miss (or a marker revalidation). */
+ * Neither sets l2_done, so access_l2_failed() never sees these attempts (a
+ * skipped attempt is never a lookup error; a later attempt of the same
+ * request that fails can be). Pre-launch NGX_DECLINED returns (L2 disabled,
+ * alloc failure) set neither bit. Never on the L1-hit path: both callers run
+ * only after an L1 miss (or a marker revalidation). */
 static ngx_inline void
 ngx_http_cache_turbo_access_l2_declined(ngx_http_cache_turbo_ctx_t *ctx,
     ngx_http_cache_turbo_zone_t *z)
@@ -1928,6 +1927,36 @@ ngx_http_cache_turbo_access_l2_declined(ngx_http_cache_turbo_ctx_t *ctx,
     }
 
     if (ctx->l2_launch_failed && !ctx->l2_lookup_error_counted) {
+        ctx->l2_lookup_error_counted = 1;
+        (void) ngx_atomic_fetch_add(
+                   &ngx_http_cache_turbo_zone_sh(z)->l2_lookup_errors, 1);
+    }
+}
+
+
+/* CT-STATS-OUTCOMES-L2: the completed-GET half of the l2_lookup_errors rule
+ * (access_l2_declined() is the could-not-launch half). A request counts once
+ * when ANY L2 GET it attempted -- object or Vary marker, initial lookup or
+ * cold-wait re-poll -- failed, whatever finally serves it (an L1 serve after
+ * a concurrent fill, a fail-open L1 serve, the origin, a 504 or 503).
+ *
+ * Called once per handler pass, right after the prologue and BEFORE the L1
+ * phase. Both drivers land every GET result (object or marker) in
+ * ctx->l2_done/l2_result and resume the request by re-running the phases,
+ * so the first pass after a failed GET sees l2_done with NGX_ERROR here,
+ * before any L1 serve can return. The synthetic vary_marker_l2_down result
+ * set later in a pass follows a failed marker GET this site already
+ * counted; a backoff skip or launch failure never sets l2_done. A cold-wait
+ * re-poll reseeds l2_done = 0, so each re-poll's own result is seen on its
+ * resume. l2_lookup_error_counted keeps later passes (NX lock and cold-wait
+ * re-entries) and later failed re-polls from counting again. */
+static ngx_inline void
+ngx_http_cache_turbo_access_l2_failed(ngx_http_cache_turbo_ctx_t *ctx,
+    ngx_http_cache_turbo_zone_t *z)
+{
+    if (ctx->l2_done && ctx->l2_result == NGX_ERROR
+        && !ctx->l2_lookup_error_counted)
+    {
         ctx->l2_lookup_error_counted = 1;
         (void) ngx_atomic_fetch_add(
                    &ngx_http_cache_turbo_zone_sh(z)->l2_lookup_errors, 1);
@@ -2245,23 +2274,11 @@ ngx_http_cache_turbo_access_l2_marker_consume(ngx_http_request_t *r,
          * node; access_l2() re-runs the L1 serve now that the latch is
          * cleared above.
          *
-         * CT-STATS-OUTCOMES-L2: that L1 serve returns before
-         * access_l2_miss_account(), so the failed revalidation GET (this
-         * request's L2 lookup) is counted here, once per request behind
-         * l2_lookup_error_counted. If the resident node is gone and the
-         * request falls through, the object phase reports the synthetic
-         * vary_marker_l2_down NGX_ERROR and access_l2_miss_account() finds
-         * the latch already set. A cold marker failure (no revalidation)
-         * is left to access_l2_miss_account(). */
+         * CT-STATS-OUTCOMES-L2: this failed marker GET (revalidation or
+         * cold) was already counted in l2_lookup_errors by
+         * access_l2_failed() at the top of this pass, before any L1 serve. */
         if (revalidate) {
             *reserve = 1;
-
-            if (!ctx->l2_lookup_error_counted) {
-                ctx->l2_lookup_error_counted = 1;
-                (void) ngx_atomic_fetch_add(
-                           &ngx_http_cache_turbo_zone_sh(z)->l2_lookup_errors,
-                           1);
-            }
         }
     }
 
@@ -2948,26 +2965,12 @@ ngx_http_cache_turbo_access_l2_miss_account(ngx_http_request_t *r,
         ctx->l2_miss_counted = 1;
         (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->l2_misses, 1);
 
-        /* CT-STATS-OUTCOMES-L2: the same once-per-request latch covers the
-         * lookup error. NGX_ERROR is the terminal transport/protocol
-         * failure of the GET as the driver's get_finish reported it (its first-wins
-         * op->reason already counted the vhost slot) or the synthetic
-         * vary_marker_l2_down result of this request's own failed marker
-         * GET; a backoff skip or a GET that could not launch never gets
-         * here (l2_done stays 0; access_l2_declined() counts the latter). The
-         * request counts when its L2 lookup completes with a failure: the
-         * object GET failed, or a cold marker GET failed (no object GET
-         * follows). A marker GET that missed followed by a failed object
-         * GET counts too. A failed warm marker revalidation was already
-         * counted at its fail-open point in access_l2_marker_consume();
-         * l2_lookup_error_counted keeps its fall-through from counting
-         * twice. A later cold-wait re-poll finds l2_miss_counted set and
-         * changes nothing. */
-        if (ctx->l2_result == NGX_ERROR && !ctx->l2_lookup_error_counted) {
-            ctx->l2_lookup_error_counted = 1;
-            (void) ngx_atomic_fetch_add(
-                       &ngx_http_cache_turbo_zone_sh(z)->l2_lookup_errors, 1);
-        }
+        /* CT-STATS-OUTCOMES-L2: l2_lookup_errors is not counted here. An
+         * NGX_ERROR result (a failed GET, or the synthetic
+         * vary_marker_l2_down result of a failed marker GET) was already
+         * counted by access_l2_failed() at the top of the pass that first
+         * saw it, whatever serves the request; a served-from-L1 request
+         * never reaches this block. */
 
         /* L13: remember this miss so the next cold request skips the GET.
          *
@@ -3771,6 +3774,10 @@ ngx_http_cache_turbo_access_handler(ngx_http_request_t *r)
     if (prc != NGX_OK) {
         return prc;
     }
+
+    /* CT-STATS-OUTCOMES-L2: count a failed L2 GET whose result this pass is
+     * the first to see, before any phase below can serve and return. */
+    ngx_http_cache_turbo_access_l2_failed(ctx, z);
 
     if (ngx_http_cache_turbo_access_l1(r, clcf, ctx, z, &hash, &rc)
         == NGX_DONE)

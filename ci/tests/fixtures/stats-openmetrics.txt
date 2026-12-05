@@ -127,13 +127,13 @@ cache_turbo_refresh_successes_total{zone="zone"} 0
 # HELP cache_turbo_refresh_failures Background refresh subrequests that ended with a 5xx or without storing or freshening the entry (admin warm excluded).
 # TYPE cache_turbo_refresh_failures counter
 cache_turbo_refresh_failures_total{zone="zone"} 0
-# HELP cache_turbo_l2_lookup_errors Requests whose L2 object or Vary marker GET failed or could not be launched (connect, timeout, protocol or other error); counted once per request, whatever the response.
+# HELP cache_turbo_l2_lookup_errors Requests where any L2 object or Vary marker GET (lookup or cold-wait re-poll) failed or could not be launched (connect, timeout, protocol or other error); counted once per request, whatever serves the response.
 # TYPE cache_turbo_l2_lookup_errors counter
 cache_turbo_l2_lookup_errors_total{zone="zone"} 0
-# HELP cache_turbo_l2_store_errors L2 object SETs that failed after the write-through was issued.
+# HELP cache_turbo_l2_store_errors L2 object and Vary marker SETs that failed after the write-through was issued.
 # TYPE cache_turbo_l2_store_errors counter
 cache_turbo_l2_store_errors_total{zone="zone"} 0
-# HELP cache_turbo_l2_backoff_skips L2 GETs (object or Vary marker, once per request) and SETs (once per op) skipped while the connect backoff window was open (disjoint from l2_lookup_errors).
+# HELP cache_turbo_l2_backoff_skips L2 GETs (object or Vary marker, once per request) and SETs (once per op) skipped while the connect backoff window was open; a skipped attempt is never a lookup error, a later failed one can be.
 # TYPE cache_turbo_l2_backoff_skips counter
 cache_turbo_l2_backoff_skips_total{zone="zone"} 0
 # HELP cache_turbo_vhost_registry_drops Canonical vhost identities refused by the bounded registry.

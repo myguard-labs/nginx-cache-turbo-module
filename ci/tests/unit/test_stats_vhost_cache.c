@@ -30,13 +30,13 @@ typedef unsigned long ngx_msec_t;
     ((void) (a), (void) (b), (void) (c))
 #include "cache_types.h"
 
-typedef struct { ngx_atomic_t hits, misses, min_uses_skips; } ngx_http_cache_turbo_zone_t;
+typedef struct { ngx_atomic_t hits, misses, min_uses_skips, l2_lookup_errors; } ngx_http_cache_turbo_zone_t;
 typedef struct {
     ngx_uint_t min_uses_passed, min_uses_skip, lock_done;
-    ngx_int_t lock_result;
+    ngx_int_t lock_result, l2_result;
     uint64_t pending_l1_owner;
     u_char key_hash[32];
-    unsigned origin_outcome_counted:1, warm:1;
+    unsigned origin_outcome_counted:1, warm:1, l2_done:1, l2_lookup_error_counted:1;
 } ngx_http_cache_turbo_ctx_t;
 typedef struct { u_char *data; size_t len; } ngx_http_cache_turbo_node_t;
 typedef struct {
@@ -63,6 +63,7 @@ struct ngx_http_request_s {
     unsigned cached:1;
     struct { ngx_uint_t status; } headers_out;
 };
+#define ngx_inline inline
 #define ngx_http_cache_turbo_zone_sh(z) (z)
 #define ngx_http_get_module_loc_conf(r, module) ((r)->conf)
 #define ngx_http_cache_turbo_zone_mutex(z) (z)

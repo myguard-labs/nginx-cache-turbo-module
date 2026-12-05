@@ -227,17 +227,19 @@ ngx_http_cache_turbo_stats_descriptors[] = {
       CT_STATS_COUNTER, offsetof(ngx_http_cache_turbo_stats_t, refresh_failures), 42 },
     { ngx_string("l2_lookup_errors"),
       ngx_string("cache_turbo_l2_lookup_errors_total"),
-      ngx_string("Requests whose L2 object or Vary marker GET failed or could not be launched (connect, timeout,"
-                 " protocol or other error); counted once per request, whatever the response."),
+      ngx_string("Requests where any L2 object or Vary marker GET (lookup or cold-wait re-poll) failed or could"
+                 " not be launched (connect, timeout, protocol or other error); counted once per request, whatever"
+                 " serves the response."),
       CT_STATS_COUNTER, offsetof(ngx_http_cache_turbo_stats_t, l2_lookup_errors), 43 },
     { ngx_string("l2_store_errors"),
       ngx_string("cache_turbo_l2_store_errors_total"),
-      ngx_string("L2 object SETs that failed after the write-through was issued."),
+      ngx_string("L2 object and Vary marker SETs that failed after the write-through was issued."),
       CT_STATS_COUNTER, offsetof(ngx_http_cache_turbo_stats_t, l2_store_errors), 44 },
     { ngx_string("l2_backoff_skips"),
       ngx_string("cache_turbo_l2_backoff_skips_total"),
       ngx_string("L2 GETs (object or Vary marker, once per request) and SETs (once per op) skipped while the"
-                 " connect backoff window was open (disjoint from l2_lookup_errors)."),
+                 " connect backoff window was open; a skipped attempt is never a lookup error, a later failed"
+                 " one can be."),
       CT_STATS_COUNTER, offsetof(ngx_http_cache_turbo_stats_t, l2_backoff_skips), 45 },
     { ngx_string("lock_ttl"), ngx_null_string, ngx_null_string,
       CT_STATS_TIME, 0, 0 }
