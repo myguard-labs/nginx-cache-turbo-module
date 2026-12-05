@@ -1123,6 +1123,38 @@ ngx_http_cache_turbo_header_filter_capture(ngx_http_request_t *r,
 }
 
 
+/* Called only on a headerless transport outcome. nginx marks local setup
+ * errors before assigning a peer or a peer-failure status. Its no-live-peer
+ * path also yields 502, but records the group name instead of an endpoint.
+ * A named endpoint plus nginx's 502/504 attempt status is log evidence even
+ * when a refused connect never set connect_time. This is not a stats gate. */
+static ngx_uint_t
+ngx_http_cache_turbo_origin_attempt_failed(ngx_http_upstream_t *u)
+{
+    ngx_str_t  *peer, *group;
+
+    peer = u->state->peer;
+    if (peer == NULL || peer->len == 0
+        || (u->state->status != NGX_HTTP_BAD_GATEWAY
+            && u->state->status != NGX_HTTP_GATEWAY_TIME_OUT))
+    {
+        return 0;
+    }
+
+    if (u->upstream != NULL) {
+        group = &u->upstream->host;
+    } else if (u->resolved != NULL) {
+        group = &u->resolved->host;
+    } else {
+        return 0;
+    }
+
+    /* A zone-backed nginx upstream can copy the name, so compare bytes. */
+    return peer->len != group->len
+           || ngx_memcmp(peer->data, group->data, peer->len) != 0;
+}
+
+
 /* CT-STATS-VHOST-BACKEND: classify this origin response into the vhost
  * slot's origin_transport / origin_http_5xx counters, at most once per ctx.
  *
@@ -1168,10 +1200,12 @@ ngx_http_cache_turbo_header_filter_account_origin(ngx_http_request_t *r,
 
     if (ngx_http_cache_turbo_transport_failure(r)) {
         (void) ngx_atomic_fetch_add(&slot->origin_transport, 1);
-        ngx_http_cache_turbo_vhost_reach(clcf, slot,
-                                         NGX_HTTP_CACHE_TURBO_REACH_ORIGIN,
-                                         NGX_HTTP_CACHE_TURBO_REACH_TRANSPORT,
-                                         0);
+        if (ngx_http_cache_turbo_origin_attempt_failed(r->upstream)) {
+            ngx_http_cache_turbo_vhost_reach(clcf, slot,
+                                             NGX_HTTP_CACHE_TURBO_REACH_ORIGIN,
+                                             NGX_HTTP_CACHE_TURBO_REACH_TRANSPORT,
+                                             0);
+        }
         return;
     }
 

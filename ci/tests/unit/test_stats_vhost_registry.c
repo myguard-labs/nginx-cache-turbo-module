@@ -329,6 +329,39 @@ static void implicit_cache_headroom(void) {
     config_free(&fresh); config_free(&rejected); config_free(&reused); config_free(&explicit);
     pool_free(&pool);
 }
+static void sketch_cache_headroom(void) {
+    const unsigned reserve = NGX_HTTP_CACHE_TURBO_VHOST_CACHE_PAGES;
+    const u_char zeros[NGX_HTTP_CACHE_TURBO_SKETCH_MIN_WIDTH
+                       * NGX_HTTP_CACHE_TURBO_SKETCH_ROWS / 2] = {0};
+    unsigned i;
+
+    for (i = 0; i < 4; i++) {
+        ngx_slab_pool_t pool = {0};
+        ngx_http_cache_turbo_shctx_t *sh;
+        config_t c;
+        pool.pfree = reserve + (i == 1);
+        /* A new sketch chunk group costs a page. An existing one does not. */
+        if (i != 2) {
+            pool.page_charge_size = NGX_HTTP_CACHE_TURBO_SKETCH_MIN_WIDTH
+                                    * NGX_HTTP_CACHE_TURBO_SKETCH_ROWS / 2;
+        }
+        config_init(&c, &pool, 4, 1);
+        c.ctx.vhost_capacity_implicit = i != 3;
+        CHECK("sketch-zone-init", ngx_http_cache_turbo_shm_init_zone(&c.zone, NULL) == NGX_OK);
+        CHECK("sketch-keeps-registry", binding(&c, 0)->slot != NULL);
+        sh = shared(&c);
+        if (i == 0) {
+            CHECK("sketch-cannot-spend-implicit-reserve",
+                  !sh->sketch && !sh->sketch_width && !sh->sketch_reset_at && pool.pfree == reserve);
+        } else {
+            CHECK("sketch-admission-and-headroom",
+                  sh->sketch && sh->sketch_width == NGX_HTTP_CACHE_TURBO_SKETCH_MIN_WIDTH
+                  && pool.pfree == reserve - (i == 3));
+            CHECK("admitted-sketch-is-zeroed", memcmp(sh->sketch, zeros, sizeof(zeros)) == 0);
+        }
+        config_free(&c); pool_free(&pool);
+    }
+}
 static void capacity_changes(void) {
     const unsigned pairs[][2]={{0,1},{1,0},{1,2},{64,1}}; unsigned t,path;
     for(t=0;t<4;t++) for(path=0;path<2;path++) {
@@ -508,7 +541,7 @@ static void later_zone_failure(void) {
 }
 int main(void) {
     capacities(); labels_and_reload(); reach_writer_init_failure(); capacity_changes();
-    implicit_cache_headroom();
+    implicit_cache_headroom(); sketch_cache_headroom();
     allocation_failures(); implicit_default();
     validation_failures(); disabled_reload(); later_zone_failure();
     CHECK("all-allocations-owned-and-freed",live==0);

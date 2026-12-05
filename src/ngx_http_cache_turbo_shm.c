@@ -219,9 +219,9 @@ ngx_http_cache_turbo_reach_writers_init(ngx_http_cache_turbo_vhost_slot_t *slot)
 
 
 /* A small cache entry can need separate slab pages for its node and body.
- * The implicit registry leaves room for both without denying allocations
- * that fit already assigned pages. The zone mutex makes the page delta and
- * any rollback private, so no cache allocation or eviction is needed here. */
+ * The implicit registry and optional sketch leave room for both without
+ * denying allocations that fit already assigned pages. The zone mutex makes
+ * the page delta and any rollback private. */
 #define NGX_HTTP_CACHE_TURBO_VHOST_CACHE_PAGES  2
 
 static void *
@@ -722,7 +722,17 @@ ngx_http_cache_turbo_shm_init_zone(ngx_shm_zone_t *shm_zone, void *data)
 
         bytes = width * NGX_HTTP_CACHE_TURBO_SKETCH_ROWS / 2;
 
-        st->sh->sketch = ngx_slab_calloc(st->shpool, bytes);
+        if (ctx->vhost_capacity_implicit) {
+            ngx_shmtx_lock(&st->shpool->mutex);
+            st->sh->sketch = ngx_http_cache_turbo_vhost_alloc_locked(
+                                 st->shpool, bytes, 1);
+            if (st->sh->sketch != NULL) {
+                ngx_memzero(st->sh->sketch, bytes);
+            }
+            ngx_shmtx_unlock(&st->shpool->mutex);
+        } else {
+            st->sh->sketch = ngx_slab_calloc(st->shpool, bytes);
+        }
 
         if (st->sh->sketch != NULL) {
             st->sh->sketch_width = width;

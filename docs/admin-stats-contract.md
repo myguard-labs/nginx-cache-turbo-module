@@ -536,8 +536,10 @@ or write-error handling.
 
 An origin that answers `5xx` was reachable: it counts in `http_5xx` and in
 `backend_errors` as before and can log `recovered` for an open outage. It
-never logs `unreachable` or `still unreachable`. Only a transport failure
-(no usable response) opens or extends an origin outage.
+never logs `unreachable` or `still unreachable`. A transport failure opens
+or extends an origin outage only when nginx identifies a failed attempt at
+an upstream endpoint. Local setup errors and a group with no selectable peer
+do not vote on reachability. This does not change counters or stale serving.
 
 ### Passive-health limits
 

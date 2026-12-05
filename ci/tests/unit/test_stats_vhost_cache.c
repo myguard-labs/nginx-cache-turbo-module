@@ -19,6 +19,9 @@ typedef struct { size_t len; u_char *data; } ngx_str_t;
 typedef unsigned long ngx_msec_t;
 #define NGX_HTTP_CACHE 1
 #define NGX_HTTP_INTERNAL_SERVER_ERROR 500
+#define NGX_HTTP_BAD_GATEWAY 502
+#define NGX_HTTP_GATEWAY_TIME_OUT 504
+#define ngx_memcmp memcmp
 #define NGX_OK 0
 #define NGX_ERROR -1
 #define NGX_AGAIN -2
@@ -53,8 +56,16 @@ typedef struct {
 /* Origin classifier surface: only what the sliced transport_failure /
  * breaker_from_origin / account_origin bodies read. The positional
  * initialisers below stop at `uri`; the rest zero-initialises. */
-typedef struct { ngx_msec_t header_time; ngx_uint_t status; } ngx_http_upstream_state_t;
-typedef struct { ngx_http_upstream_state_t *state; } ngx_http_upstream_t;
+typedef struct {
+    ngx_msec_t header_time;
+    ngx_uint_t status;
+    ngx_str_t *peer;
+} ngx_http_upstream_state_t;
+typedef struct { ngx_str_t host; } test_upstream_conf_t;
+typedef struct {
+    ngx_http_upstream_state_t *state;
+    test_upstream_conf_t *upstream, *resolved;
+} ngx_http_upstream_t;
 typedef struct ngx_http_request_s ngx_http_request_t;
 struct ngx_http_request_s {
     ngx_http_cache_turbo_loc_conf_t *conf;
@@ -527,11 +538,49 @@ static void gates(void)
 typedef struct {
     const char *name;
     int         status;
-    enum { HEADER_SEEN, HEADER_ZERO, HEADER_MISSING, EMPTY_STATE, NO_ATTEMPT } header;
+    enum {
+        HEADER_SEEN, HEADER_ZERO, EMPTY_STATE, NO_ATTEMPT,
+        HEADER_MISSING, RESOLVED_PEER, LOCAL_NO_PEER, LOCAL_AFTER_SELECT,
+        NO_LIVE_GROUP, NO_LIVE_RESOLVED, EMPTY_PEER, NO_GROUP
+    } header;
     int         has_upstream, native_cached, is_subrequest, warm, has_slot;
     int         pre_counted;
     int         want_transport, want_5xx, want_latch;
 } origin_case_t;
+
+static void origin_state(const origin_case_t *c, ngx_http_upstream_t *u,
+    ngx_http_upstream_state_t *state)
+{
+    static u_char group_name[] = "backend-origin";
+    static u_char copied_group_name[] = "backend-origin";
+    static u_char resolved_name[] = "backend";
+    static u_char peer_name[] = "127.0.0.1:8080";
+    static test_upstream_conf_t group = {{sizeof(group_name) - 1, group_name}};
+    static test_upstream_conf_t resolved = {{sizeof(resolved_name) - 1, resolved_name}};
+    static ngx_str_t endpoint = {sizeof(peer_name) - 1, peer_name};
+    static ngx_str_t group_copy = {sizeof(copied_group_name) - 1, copied_group_name};
+    static ngx_str_t empty_peer;
+
+    state->header_time = c->header == HEADER_SEEN ? 5 : 0;
+    state->status = c->header == EMPTY_STATE ? 0 : (ngx_uint_t) c->status;
+    state->peer = &endpoint;
+    u->state = c->header == NO_ATTEMPT ? NULL : state;
+    u->upstream = &group;
+    if (c->header >= HEADER_MISSING) {
+        state->header_time = (ngx_msec_t) -1;
+    }
+    switch (c->header) {
+    case LOCAL_NO_PEER: state->peer = NULL; state->status = 0; break;
+    case LOCAL_AFTER_SELECT: state->status = 0; break;
+    case EMPTY_PEER: state->peer = &empty_peer; break;
+    case NO_GROUP: u->upstream = NULL; break;
+    case NO_LIVE_GROUP: state->peer = &group_copy; break;
+    case NO_LIVE_RESOLVED: state->peer = &resolved.host;
+        /* fall through */
+    case RESOLVED_PEER: u->upstream = NULL; u->resolved = &resolved; break;
+    default: break;
+    }
+}
 
 static void origin(void)
 {
@@ -539,6 +588,13 @@ static void origin(void)
         /* name, status, header, upstream, cached, sub, warm, slot, pre, T, 5, latch */
         {"transport failure (502 synthesised)", 502, HEADER_MISSING, 1, 0, 0, 0, 1, 0, 1, 0, 1},
         {"transport failure keeps transport even for a 5xx", 504, HEADER_MISSING, 1, 0, 0, 0, 1, 0, 1, 0, 1},
+        {"resolved peer transport failure", 502, RESOLVED_PEER, 1, 0, 0, 0, 1, 0, 1, 0, 1},
+        {"local setup failure must not log an origin outage", 500, LOCAL_NO_PEER, 1, 0, 0, 0, 1, 0, 1, 0, 1},
+        {"local failure after peer selection must not log an origin outage", 500, LOCAL_AFTER_SELECT, 1, 0, 0, 0, 1, 0, 1, 0, 1},
+        {"configured group without a live peer must not vote", 502, NO_LIVE_GROUP, 1, 0, 0, 0, 1, 0, 1, 0, 1},
+        {"resolved group without a live peer must not vote", 502, NO_LIVE_RESOLVED, 1, 0, 0, 0, 1, 0, 1, 0, 1},
+        {"empty peer name must not vote", 502, EMPTY_PEER, 1, 0, 0, 0, 1, 0, 1, 0, 1},
+        {"unknown selection context must not vote", 502, NO_GROUP, 1, 0, 0, 0, 1, 0, 1, 0, 1},
         {"local 502 with upstream but no attempt", 502, NO_ATTEMPT, 1, 0, 0, 0, 1, 0, 0, 1, 1},
         {"local 502 with allocated pre-resolution state", 502, EMPTY_STATE, 1, 0, 0, 0, 1, 0, 0, 1, 1},
         {"origin 500 is http_5xx", 500, HEADER_SEEN, 1, 0, 0, 0, 1, 0, 0, 1, 1},
@@ -565,22 +621,18 @@ static void origin(void)
         ngx_http_cache_turbo_loc_conf_t conf = {0};
         ngx_http_cache_turbo_ctx_t ctx;
         ngx_http_upstream_state_t state;
-        ngx_http_upstream_t upstream;
+        ngx_http_upstream_t upstream = {0};
         ngx_http_request_t main_r = {0}, sub = {0}, *r;
         int site = (int) i;
         unsigned want_reach = c->want_latch && !c->pre_counted
-                              && c->header != NO_ATTEMPT && c->header != EMPTY_STATE;
+                              && c->header != NO_ATTEMPT && c->header != EMPTY_STATE
+                              && c->header < LOCAL_NO_PEER;
         memset(slots, 0, sizeof(slots)); memset(&ctx, 0, sizeof(ctx));
         slots[0].origin_transport = 5; slots[0].origin_http_5xx = 7;
         slots[1].origin_transport = 11; slots[1].origin_http_5xx = 13;
         binding.slot = c->has_slot ? &slots[0] : NULL;
         conf.vhost_binding = &binding;
-        state.header_time = c->header == HEADER_SEEN ? 5 : 0;
-        state.status = c->header == EMPTY_STATE ? 0 : (ngx_uint_t) c->status;
-        if (c->header == HEADER_MISSING) {
-            state.header_time = (ngx_msec_t) -1;
-        }
-        upstream.state = c->header == NO_ATTEMPT ? NULL : &state;
+        origin_state(c, &upstream, &state);
         main_r.main = &main_r;
         r = c->is_subrequest ? &sub : &main_r;
         r->main = &main_r;
@@ -594,9 +646,8 @@ static void origin(void)
         reach_calls = 0; reach_slot = NULL; reach_clcf = NULL;
         reach_backend = reach_reason = reach_proven = 99;
         ngx_http_cache_turbo_header_filter_account_origin(r, &ctx, &conf);
-        /* An origin attempt votes once on its own slot: a transport failure
-         * as TRANSPORT (unproven), any origin header as a proven success.
-         * A local 502 without response evidence retains its counter and latch. */
+        /* Only an attributed transport failure or an origin header votes.
+         * Local finalizations and non-dial 502s retain the counter and latch. */
         if (want_reach) {
             CHECK(reach_calls == 1 && reach_slot == &slots[0] && reach_clcf == &conf
                       && reach_backend == NGX_HTTP_CACHE_TURBO_REACH_ORIGIN,

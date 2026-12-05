@@ -77,7 +77,7 @@ def function(source, name):
 
 
 def origin_bodies(mutation):
-    """Slice the origin classifier and the two real predicates it calls."""
+    """Slice the origin classifier and the real predicates it calls."""
     filters_path = ROOT / "src/ngx_http_cache_turbo_filters.c"
     module_path = ROOT / "src/ngx_http_cache_turbo_module.c"
     filters = filters_path.read_text()
@@ -86,6 +86,7 @@ def origin_bodies(mutation):
     for path, source, name in (
         (module_path, module, "transport_failure"),
         (module_path, module, "breaker_from_origin"),
+        (filters_path, filters, "origin_attempt_failed"),
         (filters_path, filters, "header_filter_account_origin"),
     ):
         start, body = function(source, name)
