@@ -4282,14 +4282,24 @@ def test_l2_outcome_counters(ng: Nginx, origin: Origin, redis: RedisServer,
 
     # --- a failed GET whose request is served from L1 after all -----------
     # Ahead of the legs below so each of its legs is the first to go red
-    # for the mutation that targets it.
-    hold = _PlantedRedis(ng.port + PORT_OFFSETS["redis_dirty_reply"], "nil",
+    # for the mutation that targets it. Its own port: stop() closes only the
+    # listener, so its accepted connections stay in nginx's keepalive pool
+    # (keyed by peer address) and each answers one more command with this
+    # peer's modes. On the /redisdirty/ port they served the later planted
+    # peer's legs (a nil or an EOF instead of the planted reply).
+    hold = _PlantedRedis(ng.port + PORT_OFFSETS["redis_held_reply"], "nil",
                          "ok")
     hold.start()
     try:
         _held_get_legs(ng, hold, stamp, settle)
     finally:
         hold.stop()
+    held_replies = len(hold.replies)
+
+    def held_quiet(what: str) -> None:
+        """The stopped held-reply peer answered nothing after its legs."""
+        late = hold.replies[held_replies:]
+        assert not late, f"{what}: the stopped held-reply peer answered {late}"
 
     # --- connect backoff window: GET and SET skips, never a lookup error ---
     for loc, label, _drv in (("/l2backoff/", "redis", "redis"),
@@ -4388,6 +4398,7 @@ def test_l2_outcome_counters(ng: Nginx, origin: Origin, redis: RedisServer,
             s, _, _ = _fetch_keepalive(
                 pconn, f"/redisdirty/get-{get_mode}-{stamp}")
             assert s == 200
+            held_quiet(f"Redis {what}")
             settle(before, (1, 0, 0), f"Redis {what}")
 
         # a failed write-through SET is a store error; the GET stays healthy
@@ -4409,6 +4420,7 @@ def test_l2_outcome_counters(ng: Nginx, origin: Origin, redis: RedisServer,
         settle(before, (0, 0, 0), "Redis planted peer, well-formed replies")
 
         _avdirty_marker_legs(ng, pconn, peer, stamp, settle)
+        held_quiet("planted-peer legs")
     finally:
         pconn.close()
         peer.stop()

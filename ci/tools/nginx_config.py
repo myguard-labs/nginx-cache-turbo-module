@@ -73,6 +73,11 @@ PORT_OFFSETS: dict[str, int] = {
     # somebody eventually binds.
     "redis_dead": 29,
     "redis_dirty_reply": 30,  # test_redis_dirty_reply_not_pooled()
+    # test_l2_outcome_counters() held-reply peer (/l2hold/, /avhold/,
+    # /coldhold/). Not redis_dirty_reply: the keepalive pool is keyed by peer
+    # address, so a shared port would hand this stopped peer's pooled
+    # connections to the later /redisdirty/ legs.
+    "redis_held_reply": 40,
     # abort_fixture.py: one-worker node (HTTP/1, HTTP/2) and its delay proxy.
     "abort_node": 31,
     "abort_node_h2": 32,
@@ -1186,19 +1191,21 @@ def _redis_loc_04(origin_port, port, redis_port) -> str:
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
 
-        # CT-STATS-OUTCOMES-L2 (fx-7): the same planted peer with a 5s timeout,
-        # so test_l2_outcome_counters can hold one request's GET (or the cold
+        # CT-STATS-OUTCOMES-L2 (fx-7): a planted peer with a 5s timeout, so
+        # test_l2_outcome_counters can hold one request's GET (or the cold
         # winner's NX lock SET) open while a second request fills L1, then
-        # release it as a failure. /l2hold/ is the object GET, /avhold/ the
-        # Vary marker GET, /coldhold/ a lock-ON cold-wait re-poll. auto_vary is
-        # off on the object-only two (on by default, it adds a marker GET).
+        # release it as a failure. Its own port (redis_held_reply), never the
+        # /redisdirty/ one: Redis keepalive pools are keyed by peer address.
+        # /l2hold/ is the object GET, /avhold/ the Vary marker GET, /coldhold/
+        # a lock-ON cold-wait re-poll. auto_vary is off on the object-only two
+        # (on by default, it adds a marker GET).
         location /l2hold/ {{
             cache_turbo                    main;
             cache_turbo_key                $uri;
             cache_turbo_valid               30s;
             cache_turbo_auto_vary          off;
             cache_turbo_lock               off;
-            cache_turbo_redis              127.0.0.1:{port + PORT_OFFSETS["redis_dirty_reply"]} prefix=ctl2hold: timeout=5s keepalive=4 keepalive_timeout=30s connect_backoff=0;
+            cache_turbo_redis              127.0.0.1:{port + PORT_OFFSETS["redis_held_reply"]} prefix=ctl2hold: timeout=5s keepalive=4 keepalive_timeout=30s connect_backoff=0;
             add_header                     X-CT-Status $cache_turbo_status always;
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
@@ -1208,7 +1215,7 @@ def _redis_loc_04(origin_port, port, redis_port) -> str:
             cache_turbo_valid               30s;
             cache_turbo_lock               off;
             cache_turbo_auto_vary          on;
-            cache_turbo_redis              127.0.0.1:{port + PORT_OFFSETS["redis_dirty_reply"]} prefix=ctavhold: timeout=5s keepalive=4 keepalive_timeout=30s connect_backoff=0;
+            cache_turbo_redis              127.0.0.1:{port + PORT_OFFSETS["redis_held_reply"]} prefix=ctavhold: timeout=5s keepalive=4 keepalive_timeout=30s connect_backoff=0;
             add_header                     X-CT-Status $cache_turbo_status always;
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
@@ -1218,7 +1225,7 @@ def _redis_loc_04(origin_port, port, redis_port) -> str:
             cache_turbo_valid               30s;
             cache_turbo_auto_vary          off;
             cache_turbo_lock_timeout        5s;
-            cache_turbo_redis              127.0.0.1:{port + PORT_OFFSETS["redis_dirty_reply"]} prefix=ctcoldhold: timeout=5s keepalive=4 keepalive_timeout=30s connect_backoff=0;
+            cache_turbo_redis              127.0.0.1:{port + PORT_OFFSETS["redis_held_reply"]} prefix=ctcoldhold: timeout=5s keepalive=4 keepalive_timeout=30s connect_backoff=0;
             add_header                     X-CT-Status $cache_turbo_status always;
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
