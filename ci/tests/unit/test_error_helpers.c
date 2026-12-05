@@ -2622,6 +2622,7 @@ test_l2_backend_memcached(void)
 
     /* other: CLIENT_ERROR to a SET is a framed error reply. */
     MC_CASE_BEGIN(0);
+    op.is_store = 1;
     test_recv_data = client_error;
     test_recv_len = sizeof(client_error) - 1;
     test_recv_result = (ssize_t) test_recv_len;
@@ -2632,6 +2633,7 @@ test_l2_backend_memcached(void)
 
     /* other: a framed failure status is an error reply, as on a GET. */
     MC_CASE_BEGIN(0);
+    op.is_store = 1;
     test_recv_data = not_stored;
     test_recv_len = sizeof(not_stored) - 1;
     test_recv_result = (ssize_t) test_recv_len;
