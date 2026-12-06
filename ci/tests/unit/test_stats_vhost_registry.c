@@ -35,7 +35,18 @@ typedef struct { int unused; } ngx_rbtree_node_t;
 typedef struct ngx_queue_s ngx_queue_t;
 struct ngx_queue_s { ngx_queue_t *prev, *next; };
 typedef struct { u_char *addr; size_t size; int exists; void *log; } ngx_shm_t;
-typedef struct { void *data; ngx_shm_t shm; } ngx_shm_zone_t;
+typedef struct ngx_shm_zone_s ngx_shm_zone_t;
+struct ngx_shm_zone_s {
+    void *data;
+    ngx_shm_t shm;
+    void *tag;
+    ngx_int_t (*init)(ngx_shm_zone_t *, void *);
+};
+typedef struct ngx_list_part_s ngx_list_part_t;
+struct ngx_list_part_s { void *elts; ngx_uint_t nelts; ngx_list_part_t *next; };
+typedef struct { ngx_list_part_t part; } ngx_list_t;
+typedef struct { ngx_list_t shared_memory; } ngx_cycle_t;
+static int ngx_http_cache_turbo_module;
 #define ngx_inline inline
 #define NGX_OK 0
 #define NGX_ERROR -1
@@ -168,9 +179,14 @@ static ngx_http_cache_turbo_shctx_t *shared(config_t *c) {
 /* A reused mapping registers at the cycle commit (init_module), not in
  * init_zone: model a reload that reaches the commit. */
 static ngx_int_t reload_commit(config_t *c,ngx_http_cache_turbo_zone_t *octx) {
+    ngx_cycle_t cycle={0};
     ngx_int_t rc=ngx_http_cache_turbo_shm_init_zone(&c->zone,octx);
     if(rc!=NGX_OK) return rc;
-    return ngx_http_cache_turbo_vhost_commit(&c->zone);
+    c->zone.tag=&ngx_http_cache_turbo_module;
+    c->zone.init=ngx_http_cache_turbo_shm_init_zone;
+    cycle.shared_memory.part.elts=&c->zone;
+    cycle.shared_memory.part.nelts=1;
+    return ngx_http_cache_turbo_shm_init_module(&cycle);
 }
 static void pool_free(ngx_slab_pool_t *pool) {
     unsigned i;
@@ -497,6 +513,46 @@ static void disabled_reload(void) {
           && shared(&exists)->vhost_count==0 && shared(&exists)->vhost_registry_drops==0);
     config_free(&old); config_free(&next); config_free(&exists); pool_free(&pool);
 }
+static ngx_int_t other_zone_init(ngx_shm_zone_t *zone, void *data) {
+    (void) zone; (void) data;
+    return NGX_OK;
+}
+static void cycle_commit_walker(void) {
+    ngx_slab_pool_t pools[4]={{0}};
+    config_t old[4], next[4];
+    ngx_shm_zone_t first[2], second[3];
+    ngx_list_part_t tail={second,3,NULL};
+    ngx_cycle_t cycle={0};
+    int wrong_tag;
+    unsigned i;
+
+    for(i=0;i<4;i++) {
+        config_init(&old[i],&pools[i],2,1);
+        CHECK("walker-old-init",ngx_http_cache_turbo_shm_init_zone(&old[i].zone,NULL)==NGX_OK);
+        config_init(&next[i],&pools[i],2,2);
+        CHECK("walker-stage",ngx_http_cache_turbo_shm_init_zone(&next[i].zone,&old[i].ctx)==NGX_OK
+              && next[i].ctx.vhost_commit_pending && shared(&old[i])->vhost_count==1);
+        next[i].zone.tag=&ngx_http_cache_turbo_module;
+        next[i].zone.init=ngx_http_cache_turbo_shm_init_zone;
+    }
+    first[0]=next[0].zone; first[1]=next[1].zone; first[1].tag=&wrong_tag;
+    second[0]=next[2].zone; second[0].init=other_zone_init;
+    second[1]=next[3].zone; second[1].data=NULL;
+    second[2]=next[3].zone;
+    cycle.shared_memory.part.elts=first;
+    cycle.shared_memory.part.nelts=2;
+    cycle.shared_memory.part.next=&tail;
+    CHECK("walker-cycle-commit",ngx_http_cache_turbo_shm_init_module(&cycle)==NGX_OK);
+    CHECK("walker-first-part-committed",!next[0].ctx.vhost_commit_pending
+          && shared(&old[0])->vhost_count==2 && binding(&next[0],1)->slot!=NULL);
+    CHECK("walker-later-part-committed",!next[3].ctx.vhost_commit_pending
+          && shared(&old[3])->vhost_count==2 && binding(&next[3],1)->slot!=NULL);
+    CHECK("walker-wrong-tag-excluded",next[1].ctx.vhost_commit_pending
+          && shared(&old[1])->vhost_count==1 && binding(&next[1],1)->slot==NULL);
+    CHECK("walker-wrong-init-excluded",next[2].ctx.vhost_commit_pending
+          && shared(&old[2])->vhost_count==1 && binding(&next[2],1)->slot==NULL);
+    for(i=0;i<4;i++) { config_free(&old[i]); config_free(&next[i]); pool_free(&pools[i]); }
+}
 /* ngx_init_cycle can abort after init_zone (e.g. a later zone or the
  * listening sockets fail) and keep the running cycle. Abort = init_zone without
  * the init_module commit, then the new configuration pool is destroyed. */
@@ -543,7 +599,7 @@ int main(void) {
     capacities(); labels_and_reload(); reach_writer_init_failure(); capacity_changes();
     implicit_cache_headroom(); sketch_cache_headroom();
     allocation_failures(); implicit_default();
-    validation_failures(); disabled_reload(); later_zone_failure();
+    validation_failures(); disabled_reload(); cycle_commit_walker(); later_zone_failure();
     CHECK("all-allocations-owned-and-freed",live==0);
     CHECK("all-reach-writers-destroyed",live_writers==0);
     (void) printf("registry: %u checks PASS; %u injected allocation failures; all three init paths\n",checks,failures);
