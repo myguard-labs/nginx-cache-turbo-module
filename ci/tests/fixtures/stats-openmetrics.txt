@@ -16,7 +16,7 @@ cache_turbo_evictions_total{zone="zone"} 0
 # HELP cache_turbo_l2_hits L1 misses satisfied by the L2 tier (Redis or memcached).
 # TYPE cache_turbo_l2_hits counter
 cache_turbo_l2_hits_total{zone="zone"} 0
-# HELP cache_turbo_l2_misses L1 misses that L2 could not satisfy (went to origin).
+# HELP cache_turbo_l2_misses L1 misses not satisfied by L2.
 # TYPE cache_turbo_l2_misses counter
 cache_turbo_l2_misses_total{zone="zone"} 0
 # HELP cache_turbo_lock_waits Cold-miss requests that waited for a single-flight fill (v10).

@@ -76,7 +76,7 @@ ngx_http_cache_turbo_stats_descriptors[] = {
       CT_STATS_COUNTER, offsetof(ngx_http_cache_turbo_stats_t, l2_hits), 5 },
     { ngx_string("l2_misses"),
       ngx_string("cache_turbo_l2_misses_total"),
-      ngx_string("L1 misses that L2 could not satisfy (went to origin)."),
+      ngx_string("L1 misses not satisfied by L2."),
       CT_STATS_COUNTER, offsetof(ngx_http_cache_turbo_stats_t, l2_misses), 6 },
     { ngx_string("lock_waits"),
       ngx_string("cache_turbo_lock_waits_total"),

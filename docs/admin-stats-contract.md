@@ -109,6 +109,10 @@ completeness calculations are not writers.
 
 <!-- markdownlint-enable MD013 -->
 
+`l2_misses` records that L2 did not satisfy an L1 miss. It does not assert that
+the request reached origin: accounting happens before the only-if-cached 504
+response and before the circuit-breaker gate can reject the request.
+
 `shm:shm_init_zone` reuses the old shared zone on reload, retaining all of the
 shared values above, including an OPEN breaker, while a fresh zone is initialized
 anew. A full stop and start creates fresh shared memory: the fields initialize to

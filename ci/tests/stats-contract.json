@@ -81,7 +81,7 @@
     },
     {
       "name": "cache_turbo_l2_misses_total",
-      "help": "L1 misses that L2 could not satisfy (went to origin).",
+      "help": "L1 misses not satisfied by L2.",
       "type": "counter"
     },
     {
