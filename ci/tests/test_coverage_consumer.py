@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 VENDORED = ROOT / 'ci/coverage/gate/vendor/changed-coverage'
 HOST_CONSUMER = Path('/opt/myguard/tools/changed-coverage')
 CONSUMER = Path(os.environ.get('CHANGED_COVERAGE', str(VENDORED)))
-CONSUMER_SHA256 = '6210362f0aa6bb0d143d0c163f25509e58962086d5cd875c2c8877ffc1b61466'
+CONSUMER_SHA256 = 'f4f6b61ffac548f91cea92cbe96b623d5ddc1f86a19fa5bead97264011e546be'
 # Only tests that run the pinned consumer request this fixture.
 host_consumer = pytest.mark.usefixtures('pinned_consumer')
 
