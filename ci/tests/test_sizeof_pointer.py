@@ -147,6 +147,29 @@ class SizeofPointerTests(unittest.TestCase):
         )
         self.run_check('#include "private.h"', 1, files=["src/private.h"])
 
+    def test_header_offsets_ignore_cursor_from_unrelated_translation_unit(self):
+        header = self.root / "src/private.h"
+        # Five spaces align an unrelated pointer cursor with the header offset.
+        (self.root / "src/unrelated.c").write_text(
+            '#include <string.h>\n     void g(void *d, void *s, char *clcf) '
+            '{ memcpy(d,s,sizeof(*clcf)); }\n'
+        )
+        for prefix in ("", " "):
+            for declaration, expected in (("unsigned long value=0", 0),
+                                          ("char *value=0", 1)):
+                with self.subTest(prefix=len(prefix), declaration=declaration):
+                    header.write_text(
+                        '#include <string.h>\n' + prefix +
+                        f'void f(void *d, void *s) {{ {declaration}; '
+                        'memcpy(d,s,sizeof(value)); }\n'
+                    )
+                    self.run_check('#include "private.h"', expected, files=["src/private.h"])
+        header.write_text(
+            '#include <string.h>\nvoid f(void *d, void *s) { unsigned long value=0; '
+            'memcpy(d,s,sizeof(value)); }\n'
+        )
+        self.run_check('int unrelated;', 2, files=["src/private.h"])
+
     def test_header_without_includer_is_uncertainty(self):
         (self.root / "src/private.h").write_text(
             "static void copy(void *d, void *s) { int value=0; memcpy(d,s,sizeof(value)); }"
