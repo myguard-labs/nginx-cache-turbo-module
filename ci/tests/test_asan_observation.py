@@ -1,0 +1,828 @@
+"""Exercise the actual ASan shell, live channel and waits with benign test bodies."""
+
+import hashlib
+import importlib
+import io
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import contextmanager, redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+TOOLS = ROOT / "ci/tools"
+WORKFLOW = ROOT / ".github/workflows/asan.yml"
+sys.path.insert(0, str(TOOLS))
+import test_runtime_base as base
+
+# Independent pin from the unchanged, both-mode c1112 manifest. Tests replay
+# those calls through real _instrument and live journal consumption. To avoid
+# running a native suite locally, only the fixtures and test bodies are inert.
+ROSTER = {
+    "count": 603,
+    "sha256": "e60ab70d6a97e97e35103fbfdae794ca2bd33228e43a0687a74e17b3cbdf40a8",
+}
+
+PROBE = r"""
+import os, pathlib, sys
+sys.path.insert(0, os.environ["OBS_TEST_TOOLS"])
+control = os.environ["OBS_TEST_CONTROL"]
+if pathlib.Path(sys.argv[1]).name == "ci_child_observer.py":
+    import ci_child_observer as guard
+    sys.argv.pop(0)
+    if control == "missing observer":
+        guard.publish = lambda *a: None
+    if control == "guard cleanup fails":
+        run_owned = guard.run_owned
+        def cleanup_failure(*args, **kw):
+            result = run_owned(*args, **kw)
+            assert result["code"] == 0
+            return {**result, "status": 125}
+        guard.run_owned = cleanup_failure
+    sys.exit(guard.main())
+if sys.argv[1] != "ci/tools/test_runtime.py":
+    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+if control == "empty pipeline":
+    sys.exit(0)
+import test_runtime as rt
+from test_runtime_base import _OutcomeJournal
+sys.argv.pop(0)
+if control == "status only":
+    publish = _OutcomeJournal.publish
+    def serialized(self, path):
+        publish(self, path)
+        return pathlib.Path(path).read_bytes()
+    _OutcomeJournal.publish = serialized
+if control == "gate rejects skip":
+    print("FIXTURE SKIPPED: benign test control", flush=True)
+if control == "stale run ID":
+    os.environ["CT_OUTCOME_RUN_ID"] = "0" * 32
+
+class Fixture:
+    hits = 0
+    next_pid = 2 ** 20
+    def __init__(self, *args, **kwargs):
+        self.started = False
+        self.fault_injection = kwargs.get("fault_injection", False)
+        Fixture.next_pid += 1
+        self.pid = Fixture.next_pid
+    def start(self):
+        self.started = True
+    def observe_ready(self):
+        assert self.started
+        return self.pid
+    def stop(self):
+        self.started = False
+    def write_config(self):
+        pass
+    def config_test(self):
+        pass
+    def assert_clean_logs(self):
+        if control == "runtime teardown fails":
+            raise RuntimeError("benign teardown failure")
+
+class MemcachedFixture(Fixture):
+    def start(self, *, observe_startup=False):
+        assert observe_startup is True, "ASan runtime did not opt into the startup binding"
+        super().start()
+
+rt.RedisServer = rt.Nginx = Fixture
+rt.MemcachedServer = MemcachedFixture
+rt.gen_tls_certs = lambda *a: {"ca": "", "ca_key": ""}
+rt.gen_tls_expired_cert = lambda *a: {}
+if control == "requested fixture absent":
+    rt._start_tls_fixtures = lambda *a: (None, None, None)
+elif control == "readiness unobserved":
+    def readiness_failure(self):
+        raise RuntimeError("fixture cannot prove readiness")
+    Fixture.observe_ready = readiness_failure
+
+roots = rt._expected_roots(pathlib.Path(rt.__file__).read_bytes(), rt.REQUESTED)
+def noop(*args):
+    pass
+for module in tuple(sys.modules.values()):
+    if module and (module is rt or module.__name__.startswith("areas.")):
+        for name in sorted(set(roots).intersection(vars(module))):
+            setattr(module, name, noop)
+if control == "root fails":
+    def failed(*args):
+        raise RuntimeError("benign root failure")
+    for module in tuple(sys.modules.values()):
+        if module and (module is rt or module.__name__.startswith("areas.")):
+            if roots[0] in vars(module):
+                setattr(module, roots[0], failed)
+if control == "suite did not return":
+    run_all = rt.run_all
+    def no_return(*args):
+        run_all(*args)
+        raise RuntimeError("all roots returned, but not the suite")
+    rt.run_all = no_return
+sys.exit(rt.main())
+"""
+
+
+def _free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _require_redis_tls():
+    # Probe configuration without opening a listener or needing certificates.
+    # A capable server gets as far as requiring the deliberately absent cert.
+    server = subprocess.run(
+        ["redis-server", "-"], input='port 0\nsave ""\nappendonly no\ntls-replication yes\n',
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5, check=False,
+    )
+    lines = server.stdout.splitlines()
+    if server.returncode == 1 and (
+        any(line.endswith("# Failed finding TLS support.") for line in lines)
+        or ">>> 'tls-replication yes'\nBad directive or wrong number of arguments" in server.stdout
+    ):
+        raise unittest.SkipTest("redis-server has no built-in TLS support")
+    if server.returncode != 1 or not any(
+        line.endswith("# No tls-cert-file configured!") for line in lines
+    ):
+        raise RuntimeError(
+            f"unexpected redis-server TLS probe exit {server.returncode}: {server.stdout}"
+        )
+
+    client = subprocess.run(
+        ["redis-cli", "--tls", "--help"], capture_output=True, text=True, timeout=5, check=False,
+    )
+    unsupported = "Unrecognized option or bad number of args for: '--tls'"
+    if client.returncode == 1 and client.stderr.strip() == unsupported:
+        raise unittest.SkipTest("redis-cli has no TLS support")
+    if client.returncode != 0:
+        raise RuntimeError(
+            f"unexpected redis-cli TLS probe exit {client.returncode}: {client.stderr}"
+        )
+
+
+def _memcached_command_for_user(command):
+    command = list(command)
+    if os.geteuid() == 0:
+        command.extend(("-u", "nobody"))
+    return command
+
+
+class GuardSignalForwarding(unittest.TestCase):
+    def setUp(self):
+        self.observation = importlib.import_module("ci_asan_observation")
+        self.enterContext(mock.patch.object(self.observation, "identity"))
+        self.enterContext(mock.patch.object(socket, "socket"))
+        self.stdout = self.enterContext(redirect_stdout(io.StringIO()))
+
+        # Model only callback ordering. No OS handlers or child are changed.
+        self.previous = {signal.SIGINT: mock.Mock(), signal.SIGTERM: mock.Mock()}
+        self.handlers = self.previous.copy()
+
+        self.register = self.enterContext(
+            mock.patch.object(signal, "signal", side_effect=self._set_handler),
+        )
+        self.spawn = self.enterContext(mock.patch.object(subprocess, "Popen"))
+        self.child = self.spawn.return_value
+        self.child.pid = 314
+
+    def _run_guard(self):
+        return self.observation.run("single", "unused binary", "unused log", ["guard"])
+
+    def _set_handler(self, signum, handler):
+        previous = self.handlers[signum]
+        self.handlers[signum] = handler
+        return previous
+
+    def _deliver(self, signum):
+        self.handlers[signum](signum, None)
+
+    def _assert_restored(self):
+        self.assertEqual(self.handlers, self.previous)
+        for handler in self.previous.values():
+            handler.assert_not_called()
+
+    def test_early_signals_reach_owned_guard_in_order_before_wait(self):
+        sigint, sigterm = signal.SIGINT, signal.SIGTERM
+
+        def spawn(*_args, **_kwargs):
+            self._deliver(sigint)
+            self._deliver(sigterm)
+            self.child.send_signal.assert_not_called()
+            return self.child
+
+        def send_signal(signum):
+            if signum == sigint and self.child.send_signal.call_count == 1:
+                self._deliver(sigint)  # Arrives while the startup backlog is being drained.
+
+        def wait():
+            self.assertEqual(
+                self.child.send_signal.call_args_list,
+                [mock.call(sigint), mock.call(sigterm), mock.call(sigint)],
+                "queued callbacks must reach the owned guard in order before wait",
+            )
+            self._deliver(sigterm)
+            return -sigterm
+
+        self.spawn.side_effect = spawn
+        self.child.send_signal.side_effect = send_signal
+        self.child.wait.side_effect = wait
+        with mock.patch.dict(os.environ, {"TEST_GUARD": "yes"}):
+            self.assertEqual(self._run_guard(), 128 + sigterm)
+        self.assertEqual(self.spawn.call_count, 1)
+        self.assertEqual(self.spawn.call_args.args, (["guard"],))
+        self.assertEqual(self.spawn.call_args.kwargs["env"]["TEST_GUARD"], "yes")
+        self.assertEqual(self.child.mock_calls, [
+            mock.call.send_signal(sigint), mock.call.send_signal(sigterm),
+            mock.call.send_signal(sigint), mock.call.wait(), mock.call.send_signal(sigterm),
+        ])
+        self.assertEqual(self.stdout.getvalue(), f"ASAN GUARD wait={-sigterm}\n")
+        self._assert_restored()
+
+    def test_wait_failure_restores_both_handlers(self):
+        self.child.wait.side_effect = OSError("guard wait failed")
+        with self.assertRaisesRegex(OSError, "guard wait failed"):
+            self._run_guard()
+        self.child.wait.assert_called_once_with()
+        self.child.send_signal.assert_not_called()
+        self._assert_restored()
+
+    def test_spawn_failure_restores_both_handlers(self):
+        def spawn(*_args, **_kwargs):
+            self._deliver(signal.SIGINT)
+            self._deliver(signal.SIGTERM)
+            raise OSError("guard spawn failed")
+
+        self.spawn.side_effect = spawn
+        with self.assertRaisesRegex(OSError, "guard spawn failed"):
+            self._run_guard()
+        self.child.wait.assert_not_called()
+        self.child.send_signal.assert_not_called()
+        self._assert_restored()
+
+    def test_registration_failure_restores_first_handler_without_spawn(self):
+        def register(signum, handler):
+            if signum == signal.SIGTERM:
+                raise ValueError("handler registration failed")
+            return self._set_handler(signum, handler)
+
+        self.register.side_effect = register
+        with self.assertRaisesRegex(ValueError, "handler registration failed"):
+            self._run_guard()
+        self.spawn.assert_not_called()
+        self._assert_restored()
+
+    def test_startup_forward_failure_still_waits_and_restores_handlers(self):
+        def spawn(*_args, **_kwargs):
+            self._deliver(signal.SIGTERM)
+            return self.child
+
+        self.spawn.side_effect = spawn
+        self.child.send_signal.side_effect = OSError("guard forward failed")
+        with self.assertRaisesRegex(OSError, "guard forward failed"):
+            self._run_guard()
+        self.assertEqual(self.child.mock_calls, [
+            mock.call.send_signal(signal.SIGTERM), mock.call.wait(),
+        ])
+        self._assert_restored()
+
+
+class AsanWorkflowObservation(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+        cls.head, cls.git_dir = subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD", "--absolute-git-dir"], text=True
+        ).splitlines()
+
+    def _workspace(self, directory, mode, control):
+        workspace = Path(directory)
+        (workspace / ".git").symlink_to(self.git_dir)
+        (workspace / "ci").mkdir()
+        (workspace / "ci/tools").symlink_to(TOOLS)
+        (workspace / ".github").symlink_to(ROOT / ".github")
+        binary = workspace / ".build/nginx-test/objs/nginx"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"benign binary identity, never executed")
+        shim = workspace / "python3"
+        shim.write_text(f"#!{sys.executable}\n" + PROBE)
+        shim.chmod(0o700)
+        env = dict(os.environ, GITHUB_WORKSPACE=directory, GITHUB_SHA=self.head,
+                   GITHUB_JOB=f"asan-{mode}", GITHUB_RUN_ID="1114", GITHUB_RUN_ATTEMPT="2",
+                   RUNNER_NAME="local-control", NGINX_VERSION="test",
+                   TEST_BASE_PORT=str(_free_port() - base.PORT_OFFSETS["origin"]),
+                   GITHUB_OUTPUT=str(workspace / "output"),
+                   OBS_TEST_TOOLS=str(TOOLS), OBS_TEST_CONTROL=control,
+                   PATH=f"{directory}:{os.environ['PATH']}", PYTHONDONTWRITEBYTECODE="1")
+        env.pop("CT_ASAN_RUNTIME", None)
+        log = workspace / ("runtime-suite-single.log" if mode == "single"
+                           else "runtime-suite-multiworker.log")
+        if control == "tee fails":
+            log.mkdir()
+        return env, workspace, log
+
+    def _execute(self, command, env, workspace):
+        return subprocess.run(
+            ["bash", "-e", "-o", "pipefail", "-c", command],
+            cwd=workspace, env=env, text=True, capture_output=True, timeout=30, check=False)
+
+    def _commands(self, mode):
+        steps = self.jobs[f"asan-{mode}"]["steps"]
+        guard, = [step["run"] for step in steps if step.get("id") == "runtime"]
+        gate, = [step for step in steps if step["name"].startswith("Assert the requested")]
+        self.assertNotIn("if", gate)  # GitHub's default successful-step dependency.
+        self.assertEqual(gate["env"]["CT_ASAN_RUNTIME"], "${{ steps.runtime.outputs.observation }}")
+        return guard, gate["run"]
+
+    def _runtime(self, command, env, workspace, code):
+        result = self._execute(command, env, workspace)
+        self.assertEqual(result.returncode, code, result.stdout[-3000:] + result.stderr[-3000:])
+        self.assertIn(f"ASAN GUARD wait={code}", result.stdout)
+        self.assertNotIn("ASAN OBSERVED", result.stdout)
+        output = workspace / "output"
+        if output.exists():
+            env["CT_ASAN_RUNTIME"] = output.read_text().removeprefix("observation=").strip()
+        return result
+
+    def test_both_modes_complete_only_after_separate_actual_gate(self):
+        for mode in ("single", "multi"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                env, workspace, _ = self._workspace(directory, mode, "success")
+                runtime, gate = self._commands(mode)
+                self._runtime(runtime, env, workspace, 0)
+                first = json.loads(env["CT_ASAN_RUNTIME"])
+                self.assertNotIn("fixture_gate_wait", first)
+                self.assertEqual(first["guard_wait"], 0)
+                self.assertEqual(first["observer"]["returncode"], 0)
+                self.assertEqual(first["runtime"]["roster"], ROSTER)
+                self.assertEqual(first["runtime"]["identity"]["mode"], mode)
+                self.assertEqual(first["runtime"]["identity"]["commit"], self.head)
+                journals = list((workspace / "ci-hang-artifacts").glob("outcome-*/journal"))
+                self.assertEqual(len(journals), 1)
+                self.assertEqual(first["runtime"]["journal"],
+                                 hashlib.sha256(journals[0].read_bytes()).hexdigest())
+                result = self._execute(gate, env, workspace)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("ASAN FIXTURE GATE wait=0", result.stdout)
+                complete = json.loads(result.stdout.split("ASAN OBSERVED ")[1])
+                self.assertEqual(complete, {**first, "fixture_gate_wait": 0})
+
+    def test_both_modes_fail_closed_at_the_actual_boundaries(self):
+        for mode in ("single", "multi"):
+            runtime, gate = self._commands(mode)
+            for control, code, marker in (
+                ("empty pipeline", 0, "missing, duplicate or out-of-order"),
+                ("missing observer", 0, "missing, duplicate or out-of-order"),
+                ("stale run ID", 0, "fixture, roster, runtime or child observation mismatch"),
+                ("readiness unobserved", 0, "ASAN FIXTURES unobserved"),
+                ("requested fixture absent", 1, "OUTCOME UNKNOWN"),
+                ("status only", 1, "OUTCOME UNKNOWN"),
+                ("root fails", 1, "OUTCOME UNKNOWN"),
+                ("suite did not return", 1, "OUTCOME UNKNOWN"),
+                ("runtime teardown fails", 1, "OUTCOME UNKNOWN"),
+                ("tee fails", 1, "Is a directory"),
+                ("guard cleanup fails", 125, "TERMINATION EXITED"),
+                ("gate rejects skip", 0, "FIXTURE SKIPPED"),
+            ):
+                with self.subTest(mode=mode, control=control), tempfile.TemporaryDirectory() as directory:
+                    env, workspace, _ = self._workspace(directory, mode, control)
+                    result = self._runtime(runtime, env, workspace, code)
+                    self.assertIn(marker, result.stdout + result.stderr)
+                    if code:
+                        self.assertNotIn("CT_ASAN_RUNTIME", env)
+                        continue  # This is GitHub's skipped gate; never a zero wait.
+                    result = self._execute(gate, env, workspace)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    gate_code = int(control == "gate rejects skip")
+                    self.assertIn(f"ASAN FIXTURE GATE wait={gate_code}", result.stdout)
+                    self.assertNotIn("ASAN OBSERVED", result.stdout)
+
+    def test_both_modes_reject_unbound_fixture_gate_invocations(self):
+        for mode in ("single", "multi"):
+            runtime, gate = self._commands(mode)
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                env, workspace, log = self._workspace(directory, mode, "success")
+                self._runtime(runtime, env, workspace, 0)
+                for change in (
+                    {"GITHUB_RUN_ATTEMPT": "3"}, {"GITHUB_RUN_ID": "1115"},
+                    {"RUNNER_NAME": "different"}, {"CT_ASAN_RUNTIME": "{}"},
+                    {"CT_ASAN_RUNTIME": ""}, {"GITHUB_SHA": "0" * 40},
+                ):
+                    with self.subTest(change=change):
+                        result = self._execute(gate, dict(env, **change), workspace)
+                        self.assertEqual(result.returncode, 1, result.stdout)
+                        self.assertNotIn("ASAN OBSERVED", result.stdout)
+                binary = workspace / ".build/nginx-test/objs/nginx"
+                binary.write_bytes(b"different binary identity")
+                result = self._execute(gate, env, workspace)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertNotIn("ASAN OBSERVED", result.stdout)
+                binary.write_bytes(b"benign binary identity, never executed")
+                log.write_text("")
+                result = self._execute(gate, env, workspace)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("ASAN FIXTURE GATE wait=0", result.stdout)
+                self.assertNotIn("ASAN OBSERVED", result.stdout)
+                log.unlink()
+                result = self._execute(gate, env, workspace)
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn("ASAN FIXTURE GATE wait=2", result.stdout)
+                self.assertNotIn("ASAN OBSERVED", result.stdout)
+
+
+class FixtureOwners(unittest.TestCase):
+    def test_origin_requires_live_owned_listener(self):
+        origin = base.Origin(_free_port())
+        self.addCleanup(origin.stop)
+        with self.assertRaises(RuntimeError):
+            origin.observe_ready()
+        origin.start()
+        self.assertEqual(origin.observe_ready(), os.getpid())
+        origin.stop()
+        with self.assertRaises(RuntimeError):
+            origin.observe_ready()
+
+    @unittest.skipUnless(all(shutil.which(x) for x in ("redis-server", "redis-cli")),
+                         "requires redis-server and redis-cli")
+    def test_plain_and_auth_redis_prove_the_endpoint_is_owned(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self._assert_redis_profiles(Path(directory), ({}, {"password": "test-not-a-secret"}))
+
+    @unittest.skipUnless(all(shutil.which(x) for x in ("redis-server", "redis-cli", "openssl")),
+                         "requires redis-server, redis-cli and openssl")
+    def test_tls_redis_prove_the_endpoint_is_owned(self):
+        _require_redis_tls()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trusted = base.gen_tls_certs(root / "trusted")
+            untrusted = base.gen_tls_certs(root / "untrusted")
+            expired = base.gen_tls_expired_cert(root / "expired", trusted["ca_key"], trusted["ca"])
+            self._assert_redis_profiles(
+                root, ({"tls_certs": c} for c in (trusted, untrusted, expired))
+            )
+
+    def _assert_redis_profiles(self, root, profiles):
+        for i, options in enumerate(profiles):
+            with self.subTest(profile=i):
+                server = base.RedisServer(
+                    Path("redis-server"), root / str(i), _free_port(), **options,
+                )
+                try:
+                    server.start()
+                    self.assertEqual(server.observe_ready(), server.process.pid)
+                    with (
+                        mock.patch.object(server, "cli", return_value="process_id:0"),
+                        self.assertRaisesRegex(RuntimeError, "owned process"),
+                    ):
+                        server.observe_ready()
+                finally:
+                    process = server.process
+                    try:
+                        server.stop()
+                    finally:
+                        if process is not None:
+                            process.stdout.close()
+                with self.assertRaises(RuntimeError):
+                    server.observe_ready()
+
+    def test_redis_tls_capability_only_skips_evidenced_absence(self):
+        capable = "123:M 01 Jan 2000 00:00:00.000 # No tls-cert-file configured!\n"
+        for absent in ("123:M 01 Jan 2000 00:00:00.000 # Failed finding TLS support.\n",
+                       ">>> 'tls-replication yes'\nBad directive or wrong number of arguments\n"):
+            with (self.subTest(absent=absent), mock.patch.object(
+                subprocess, "run", return_value=SimpleNamespace(returncode=1, stdout=absent),
+            ) as run):
+                with self.assertRaisesRegex(
+                    unittest.SkipTest, "redis-server has no built-in TLS support",
+                ):
+                    _require_redis_tls()
+                run.assert_called_once()
+        for unexpected in ("Failed to configure TLS. Check logs for more info.\n",
+                           ">>> 'port 0'\nBad directive or wrong number of arguments\n"):
+            with (
+                self.subTest(unexpected=unexpected),
+                mock.patch.object(
+                    subprocess, "run",
+                    return_value=SimpleNamespace(returncode=1, stdout=unexpected),
+                ),
+                self.assertRaisesRegex(RuntimeError, "unexpected redis-server TLS probe"),
+            ):
+                _require_redis_tls()
+        for code, stderr, error in (
+            (0, "", None),
+            (1, "Unrecognized option or bad number of args for: '--tls'\n", unittest.SkipTest),
+            (1, "Unable to initialize OpenSSL\n", RuntimeError),
+        ):
+            with (self.subTest(stderr=stderr), mock.patch.object(subprocess, "run", side_effect=[
+                SimpleNamespace(returncode=1, stdout=capable),
+                SimpleNamespace(returncode=code, stderr=stderr),
+            ])):
+                if error is None:
+                    _require_redis_tls()
+                else:
+                    with self.assertRaises(error):
+                        _require_redis_tls()
+
+    def test_memcached_rejects_flush_ack_from_different_session(self):
+        process = SimpleNamespace(pid=1234, poll=lambda: None)
+        flush = mock.MagicMock()
+        flush.__enter__.return_value = flush
+        flush.makefile.return_value = io.BytesIO(b"OK\r\nSTAT pid 5678\r\nEND\r\n")
+        later = mock.MagicMock()
+        later.__enter__.return_value = later
+        later.makefile.return_value = io.BytesIO(b"STAT pid 1234\r\nEND\r\n")
+        server = base.MemcachedServer(Path("memcached"), 12345)
+        with (mock.patch.object(base.subprocess, "Popen", return_value=process),
+              mock.patch.object(base, "_track", side_effect=lambda child: child),
+              mock.patch.object(base, "wait_port"),
+              mock.patch.object(base.socket, "create_connection",
+                                side_effect=[flush, later]) as connect):
+            server.start(observe_startup=True)
+            with self.assertRaisesRegex(RuntimeError, "owned process"):
+                server.observe_ready()
+        connect.assert_called_once_with(("127.0.0.1", 12345), 5)
+        self.assertEqual(flush.sendall.call_args_list,
+                         [mock.call(b"flush_all\r\n"), mock.call(b"stats\r\n")])
+
+    def test_memcached_start_reads_complete_flush_line(self):
+        class FragmentedStream(io.RawIOBase):
+            def __init__(self, reply):
+                self.fragments = [reply[:1], reply[1:]]
+
+            def readable(self):
+                return True
+
+            def readinto(self, buffer):
+                fragment = self.fragments.pop(0) if self.fragments else b""
+                buffer[:len(fragment)] = fragment
+                return len(fragment)
+
+        process = SimpleNamespace(pid=1234, poll=lambda: None)
+        for reply, stats, error in (
+            (b"OK\r\n", b"STAT pid 1234\r\nEND\r\n", None),
+            (b"ERROR\r\n", b"", "acknowledge"),
+            (b"OK\r", b"", "acknowledge"),
+            (b"O" * 128 + b"\r\n", b"", "acknowledge"),
+        ):
+            with self.subTest(reply=reply, stats=stats):
+                conn = mock.MagicMock()
+                conn.__enter__.return_value = conn
+                stream = io.BufferedReader(FragmentedStream(reply + stats))
+                conn.makefile.return_value = stream
+                server = base.MemcachedServer(Path("memcached"), 12345)
+                with (mock.patch.object(base.subprocess, "Popen", return_value=process),
+                      mock.patch.object(base, "_track", side_effect=lambda child: child),
+                      mock.patch.object(base, "wait_port"),
+                      mock.patch.object(base.socket, "create_connection", return_value=conn),
+                      mock.patch.object(stream, "readline", wraps=stream.readline) as readline):
+                    server.start(observe_startup=True)
+                    if error is None:
+                        self.assertEqual(server.observe_ready(), 1234)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, error):
+                            server.observe_ready()
+                sent = [mock.call(b"flush_all\r\n")]
+                if stats:
+                    sent.append(mock.call(b"stats\r\n"))
+                self.assertEqual(conn.sendall.call_args_list, sent)
+                self.assertEqual(readline.call_args_list[0], mock.call(128))
+
+    def test_memcached_observation_requires_complete_stats_with_one_exact_owned_pid(self):
+        process = SimpleNamespace(pid=1234, poll=lambda: None)
+        pid = b"STAT pid 1234\r\n"
+        other = b"STAT uptime 7\r\n"
+        end = b"END\r\n"
+        for case, stats, accepted in (
+            ("reordered", other + pid + other + end, True),
+            ("last allowed line", other * 254 + pid + end, True),
+            ("missing PID", other + end, False),
+            ("wrong PID", b"STAT pid 5678\r\n" + end, False),
+            ("noncanonical PID", b"STAT pid 01234\r\n" + end, False),
+            ("malformed PID", b"STAT pid nope\r\n" + end, False),
+            ("truncated PID", pid[:-1], False),
+            ("duplicate PID", pid + pid + end, False),
+            ("duplicate malformed PID", pid + b"STAT pid\r\n" + end, False),
+            ("missing terminator", pid, False),
+            ("invalid stats line", pid + b"ERROR\r\n" + end, False),
+            ("overlong stats line", pid + b"STAT uptime " + b"1" * 1024 + b"\r\n" + end, False),
+            ("exhausted line budget", pid + other * 255 + end, False),
+        ):
+            with self.subTest(case=case):
+                conn = mock.MagicMock()
+                conn.__enter__.return_value = conn
+                conn.makefile.return_value = io.BytesIO(b"OK\r\n" + stats)
+                server = base.MemcachedServer(Path("memcached"), 12345)
+                with (mock.patch.object(base.subprocess, "Popen", return_value=process),
+                      mock.patch.object(base, "_track", side_effect=lambda child: child),
+                      mock.patch.object(base, "wait_port"),
+                      mock.patch.object(base.socket, "create_connection", return_value=conn)):
+                    server.start(observe_startup=True)
+                    if accepted:
+                        self.assertEqual(server.observe_ready(), 1234)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "owned process"):
+                            server.observe_ready()
+
+    def test_memcached_ordinary_start_propagates_raw_flush_error(self):
+        server = base.MemcachedServer(Path("memcached"), 12345)
+        conn = mock.MagicMock()
+        conn.__enter__.return_value = conn
+        conn.recv.side_effect = TimeoutError("raw flush timed out")
+        with (mock.patch.object(base.subprocess, "Popen"),
+              mock.patch.object(base, "_track"), mock.patch.object(base, "wait_port"),
+              mock.patch.object(base.socket, "create_connection", return_value=conn),
+              self.assertRaisesRegex(TimeoutError, "raw flush timed out")):
+            server.start()
+        conn.recv.assert_called_once_with(65536)
+        conn.makefile.assert_not_called()
+
+    def test_memcached_observed_start_propagates_flush_read_error(self):
+        server = base.MemcachedServer(Path("memcached"), 12345)
+        conn = mock.MagicMock()
+        conn.__enter__.return_value = conn
+        conn.makefile.return_value.__enter__.return_value.readline.side_effect = (
+            TimeoutError("observed flush timed out")
+        )
+        with (mock.patch.object(base.subprocess, "Popen"),
+              mock.patch.object(base, "_track"), mock.patch.object(base, "wait_port"),
+              mock.patch.object(base.socket, "create_connection", return_value=conn),
+              self.assertRaisesRegex(TimeoutError, "observed flush timed out")):
+            server.start(observe_startup=True)
+        conn.sendall.assert_called_once_with(b"flush_all\r\n")
+        conn.recv.assert_not_called()
+
+    def test_memcached_stats_timeout_only_fails_observation(self):
+        process = SimpleNamespace(pid=1234, poll=lambda: None)
+        conn = mock.MagicMock()
+        conn.__enter__.return_value = conn
+        readline = conn.makefile.return_value.__enter__.return_value.readline
+        readline.side_effect = [b"OK\r\n", TimeoutError("stats timed out")]
+        server = base.MemcachedServer(Path("memcached"), 12345)
+        with (mock.patch.object(base.subprocess, "Popen", return_value=process),
+              mock.patch.object(base, "_track", side_effect=lambda child: child),
+              mock.patch.object(base, "wait_port"),
+              mock.patch.object(base.socket, "create_connection", return_value=conn) as connect):
+            server.start(observe_startup=True)
+            with self.assertRaisesRegex(TimeoutError, "stats timed out"):
+                server.observe_ready()
+        connect.assert_called_once_with(("127.0.0.1", 12345), 5)
+
+    def test_memcached_normal_restart_only_flushes_and_discards_prior_binding(self):
+        first = mock.Mock(pid=1234)
+        first.poll.return_value = None
+        restarted = SimpleNamespace(pid=1234, poll=lambda: None)
+        observed = mock.MagicMock()
+        observed.__enter__.return_value = observed
+        observed.makefile.return_value = io.BytesIO(b"OK\r\nSTAT pid 1234\r\nEND\r\n")
+        unobserved = mock.MagicMock()
+        unobserved.__enter__.return_value = unobserved
+        unobserved.recv.return_value = b"O"
+        unobserved.makefile.side_effect = AssertionError("ordinary startup must use raw recv")
+        server = base.MemcachedServer(Path("memcached"), 12345)
+        with (mock.patch.object(base.subprocess, "Popen", side_effect=[first, restarted]),
+              mock.patch.object(base, "_track", side_effect=lambda child: child),
+              mock.patch.object(base, "wait_port"),
+              mock.patch.object(base.socket, "create_connection",
+                                side_effect=[observed, unobserved]) as connect):
+            server.start(observe_startup=True)
+            self.assertEqual(server.observe_ready(), 1234)
+            first.poll.return_value = 1
+            with self.assertRaisesRegex(RuntimeError, "owned process"):
+                server.observe_ready()
+            server.stop()
+            with self.assertRaisesRegex(RuntimeError, "acknowledge"):
+                server.observe_ready()
+            server.start()
+            with self.assertRaisesRegex(RuntimeError, "acknowledge"):
+                server.observe_ready()
+        unobserved.sendall.assert_called_once_with(b"flush_all\r\n")
+        unobserved.settimeout.assert_called_once_with(5)
+        unobserved.recv.assert_called_once_with(65536)
+        unobserved.makefile.assert_not_called()
+        self.assertEqual(connect.call_count, 2)
+
+    def test_memcached_launch_arguments_follow_effective_user(self):
+        command = ["memcached", "-p", "12345"]
+        for uid, expected in ((0, [*command, "-u", "nobody"]), (1000, command)):
+            with self.subTest(uid=uid), mock.patch.object(os, "geteuid", return_value=uid):
+                self.assertEqual(_memcached_command_for_user(command), expected)
+                self.assertEqual(command, ["memcached", "-p", "12345"])
+
+    @unittest.skipUnless(shutil.which("memcached"), "requires memcached")
+    def test_memcached_requires_acknowledgment_and_owned_responder(self):
+        server = base.MemcachedServer(Path("memcached"), _free_port())
+        self.addCleanup(server.stop)
+        popen = subprocess.Popen
+        def launch(command, **kwargs):
+            return popen(_memcached_command_for_user(command), **kwargs)
+        with mock.patch.object(base.subprocess, "Popen", side_effect=launch):
+            server.start(observe_startup=True)
+        self.addCleanup(server.process.stdout.close)
+        self.assertEqual(server.observe_ready(), server.process.pid)
+        wrong_process = SimpleNamespace(pid=server.process.pid, poll=lambda: None)
+        with (mock.patch.object(server, "process", wrong_process),
+              self.assertRaisesRegex(RuntimeError, "owned process")):
+            server.observe_ready()
+
+    @contextmanager
+    def _nginx_process(self, single, roles=()):
+        # A harmless process substitutes for nginx so the fixture observer
+        # still exercises real pid files, executable and /proc child ownership.
+        hold = """
+import subprocess, sys
+children = []
+try:
+    for role in sys.argv[1:]:
+        children.append(subprocess.Popen([f"nginx: {role}", "20"], executable="/bin/sleep"))
+    print("ready", flush=True)
+    sys.stdin.readline()
+finally:
+    for child in children:
+        child.terminate()
+        child.wait()
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "conf/nginx.conf"
+            config.parent.mkdir()
+            config.write_text("cache_turbo_test_restore_alloc_fail on;\n")
+            ng = base.Nginx(Path(sys.executable), None, root, 0, 0, "", single)
+            with subprocess.Popen(
+                [sys.executable, "-c", hold, *roles],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            ) as process:
+                try:
+                    self.assertEqual(process.stdout.readline().strip(), "ready")
+                    ng.process = process
+                    yield ng, root / "nginx.pid", config
+                finally:
+                    process.communicate("\n", timeout=5)
+
+    def test_nginx_four_owned_workers_are_ready_with_cache_helpers(self):
+        roles = ["worker process"] * 4 + ["cache manager process", "cache loader process"]
+        with self._nginx_process(False, roles) as (ng, pid_file, _config):
+            pid_file.write_text(str(ng.process.pid))
+            self.assertEqual(len(ng.worker_pids()), 6)  # Legacy reload sees all direct children.
+            with mock.patch.object(base.time, "monotonic", side_effect=[0, 5]):
+                self.assertEqual(ng.observe_ready(), ng.process.pid)
+
+    def test_nginx_cache_helper_cannot_fill_missing_worker_slot(self):
+        roles = ["worker process"] * 3 + ["cache manager process"]
+        with self._nginx_process(False, roles) as (ng, pid_file, _config):
+            pid_file.write_text(str(ng.process.pid))
+            self.assertEqual(len(ng.worker_pids()), 4)
+            with (
+                mock.patch.object(base.time, "monotonic", side_effect=[0, 5]),
+                self.assertRaisesRegex(RuntimeError, "topology"),
+            ):
+                ng.observe_ready()
+
+    def test_nginx_single_process_waits_for_matching_pid(self):
+        with self._nginx_process(True) as (ng, pid_file, _config):
+            self.assertFalse(pid_file.exists())
+            def write_pid(_interval):
+                pid_file.write_text(str(ng.process.pid))
+            with (mock.patch.object(base.time, "monotonic", side_effect=[0, 0.1]),
+                  mock.patch.object(base.time, "sleep", side_effect=write_pid) as pause):
+                self.assertEqual(ng.observe_ready(), ng.process.pid)
+            pause.assert_called_once_with(0.05)
+
+    def test_nginx_rejects_persistent_pid_file_mismatch(self):
+        with self._nginx_process(True) as (ng, pid_file, _config):
+            for value in (None, "not-a-pid", "1"):
+                with self.subTest(value=value):
+                    if value is not None:
+                        pid_file.write_text(value)
+                    with (
+                        mock.patch.object(base.time, "monotonic", side_effect=[0, 0.1, 5]),
+                        mock.patch.object(base.time, "sleep") as pause,
+                        self.assertRaisesRegex(RuntimeError, "pid file"),
+                    ):
+                        ng.observe_ready()
+                    pause.assert_called_once_with(0.05)
+
+    def test_nginx_readiness_checks_owned_executable_and_fault_config(self):
+        with self._nginx_process(True) as (ng, pid_file, config):
+            pid_file.write_text(str(ng.process.pid))
+            self.assertEqual(ng.observe_ready(), ng.process.pid)
+            with (
+                mock.patch.object(ng, "binary", Path("/bin/true")),
+                mock.patch.object(base.time, "monotonic", side_effect=[0, 5]),
+                self.assertRaisesRegex(RuntimeError, "executable"),
+            ):
+                ng.observe_ready()
+            config.write_text("")
+            with self.assertRaisesRegex(RuntimeError, "fault config"):
+                ng.observe_ready()
+
+
+if __name__ == "__main__":
+    unittest.main()

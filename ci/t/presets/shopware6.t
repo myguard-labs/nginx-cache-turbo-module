@@ -63,7 +63,7 @@
 
 use lib 'ci/t/lib';
 use Test::Nginx::Socket 'no_plan';
-use CacheTurbo qw( ct_http_config ct_config ct_origin_port );
+use CacheTurbo qw( ct_http_config ct_config ct_aux_origin_port );
 
 repeat_each(1);
 no_long_string();
@@ -77,7 +77,7 @@ our $HttpConfig = ct_http_config();
 # a Set-Cookie added there is invisible to the storage floor and the test would
 # be vacuous. A second, dedicated origin server on its own port supplies a real
 # upstream Set-Cookie instead.
-our $SwHashOriginPort = ct_origin_port() + 4;
+our $SwHashOriginPort = ct_aux_origin_port();
 our $HttpConfigExtra = $HttpConfig . <<"EOC";
     server {
         listen       127.0.0.1:$SwHashOriginPort;

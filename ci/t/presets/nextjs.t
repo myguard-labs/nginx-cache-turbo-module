@@ -21,7 +21,7 @@
 # ngx_http_cache_turbo_vary_preset_satisfied() in src/ngx_http_cache_turbo_vary.c.
 #
 # The shared ct_http_config() origin sends no Vary at all, so it cannot
-# exercise any of that. A dedicated origin on ct_origin_port() + 4 (the same
+# exercise any of that. A dedicated origin on ct_aux_origin_port() (the same
 # slot magento.t and shopware6.t use; each .t owns its own nginx) sends the
 # exact Next.js Vary and ECHOES $http_rsc into the body, so "the RSC client got
 # the HTML entry" and "the HTML entry holds the RSC payload" are both visible by
@@ -55,12 +55,12 @@
 
 use lib 'ci/t/lib';
 use Test::Nginx::Socket 'no_plan';
-use CacheTurbo qw( ct_http_config ct_origin_port );
+use CacheTurbo qw( ct_http_config ct_aux_origin_port );
 
 repeat_each(1);
 no_long_string();
 
-our $NxOriginPort = ct_origin_port() + 4;
+our $NxOriginPort = ct_aux_origin_port();
 our $NxVary = 'rsc, next-router-state-tree, next-router-prefetch, '
     . 'next-router-segment-prefetch';
 

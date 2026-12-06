@@ -6,6 +6,7 @@ import collections
 import email.utils
 import hashlib
 import http.server
+import os
 import socket
 import threading
 import time
@@ -1427,6 +1428,13 @@ class Origin:
                                         daemon=True)
         self._thread.start()
         wait_port(self.port)
+
+    def observe_ready(self) -> int:
+        """Confirm the successful port probe belongs to our bound serving thread."""
+        if (self._thread is None or not self._thread.is_alive() or self._server is None
+                or self._server.socket.getsockname() != ("127.0.0.1", self.port)):
+            raise RuntimeError("Origin is not serving on its owned socket")
+        return os.getpid()
 
     def stop(self) -> None:
         errors = []

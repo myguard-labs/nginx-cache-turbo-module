@@ -37,8 +37,11 @@ use IO::Socket::INET;
 
 use Test::Nginx::Util qw( server_port );
 
-use Exporter 'import';
-our @EXPORT_OK = qw( ct_http_config ct_location ct_config ct_origin_port );
+use parent 'Exporter';
+our @EXPORT_OK = qw( ct_http_config ct_location ct_config ct_origin_port ct_aux_origin_port );
+
+my $origin_offset = 1;
+my $aux_origin_offset = 5;
 
 # THE PORT THE SCAFFOLD PROVED FREE IS NOT THE PORT NGINX BINDS
 # -------------------------------------------------------------
@@ -71,37 +74,23 @@ our @EXPORT_OK = qw( ct_http_config ct_location ct_config ct_origin_port );
 # ci/tools/lint-ci-ports.sh rest on the same loopback-only premise; both are
 # annotated to point here.
 
-# A port is usable only if BOTH the nginx listener (wildcard) and the origin
-# beside it (loopback, +1) can bind. Probing wildcard alone would still leave
-# the origin's port unchecked -- the old code never probed +1 at all, on the
-# false premise that Util.pm "reserves" $ServerPort+1..+3. It does not: that
-# comment in gen_rand_port only explains why the random RANGE starts at 1988.
-# Nothing binds, tracks or excludes +1.
-sub _pair_is_free {
-    my ($port) = @_;
+# Check the wildcard nginx listener and every declared loopback origin. The
+# sibling-band fence can hold an origin even when the main port is outside
+# the band. Keep the whole footprint bound during each probe, with no
+# SO_REUSEADDR. Lexical sockets close on return, including a failed probe.
+sub _listeners_are_free {
+    my ($port, @offsets) = @_;
 
-    return 0 if $port + 1 > 65535;
-
-    # Same scope nginx uses. No SO_REUSEADDR: a successful bind here must mean
-    # the port is genuinely unheld, not that we were allowed to share it.
-    my $wildcard = IO::Socket::INET->new(
-        LocalAddr => '0.0.0.0',
-        LocalPort => $port,
-        Proto     => 'tcp',
-        Listen    => 5,
-    ) or return 0;
-
-    my $origin = IO::Socket::INET->new(
-        LocalAddr => '127.0.0.1',
-        LocalPort => $port + 1,
-        Proto     => 'tcp',
-        Listen    => 5,
-    );
-
-    # Close in the same order they were opened; the caller re-binds immediately.
-    $wildcard->close();
-    return 0 unless defined $origin;
-    $origin->close();
+    my @listeners;
+    for my $offset (@offsets) {
+        my $socket = IO::Socket::INET->new(
+            LocalAddr => $offset ? '127.0.0.1' : '0.0.0.0',
+            LocalPort => $port + $offset,
+            Proto     => 'tcp',
+            Listen    => 5,
+        ) or return 0;
+        push @listeners, $socket;
+    }
 
     return 1;
 }
@@ -144,23 +133,27 @@ sub _repoint_servroot {
     return;
 }
 
-# Re-draw from the same range Util.pm uses (1988 .. 65534, see gen_rand_port)
-# until a pair binds. Leaves $ServerPort untouched when it is already good, so
-# the common case keeps the scaffold's own choice and its servroot_<port> name.
+# Re-draw from Util.pm's lower bound (see gen_rand_port) with enough room for
+# the highest listener. Keep the original port and servroot if all can bind.
 #
 # This closes the TOCTOU window no further than gen_rand_port does -- the
 # sockets are closed before nginx starts either way. It removes the systematic
-# blind spot (wrong address family, unprobed origin port), not the last
+# blind spot (wrong address scope, unprobed origin ports), not the last
 # microsecond of race, which is why the value is in the re-draw: a collision
 # now costs one more draw instead of bailing 41 files.
 sub _ensure_bindable_port {
+    my ($with_aux_origin) = @_;
+    my @offsets = (0, $origin_offset);
+    push @offsets, $aux_origin_offset if $with_aux_origin;
+    my $max_port = 65535 - $offsets[-1];
+    my $min_draw_port = 1988;
     my $port = server_port();
 
-    return if _pair_is_free($port);
+    return if $port <= $max_port && _listeners_are_free($port, @offsets);
 
     for (1 .. 1000) {
-        my $candidate = int(rand 63546) + 1988;    # leaves room for +1
-        next unless _pair_is_free($candidate);
+        my $candidate = int(rand($max_port - $min_draw_port + 1)) + $min_draw_port;
+        next unless _listeners_are_free($candidate, @offsets);
 
         Test::Nginx::Util::server_port($candidate);
         Test::Nginx::Util::server_port_for_client($candidate);
@@ -168,10 +161,18 @@ sub _ensure_bindable_port {
         return;
     }
 
-    die "CacheTurbo: no bindable (port, port+1) pair after 1000 draws\n";
+    die "CacheTurbo: no bindable preset listener footprint after 1000 draws\n";
 }
 
-_ensure_bindable_port();
+# Importing the auxiliary port accessor declares that the preset binds it.
+# Select the base once, before the preset reads any of its config ports.
+sub import {
+    my ($class, @symbols) = @_;
+    my $with_aux_origin = grep { $_ eq 'ct_aux_origin_port' } @symbols;
+    _ensure_bindable_port($with_aux_origin);
+    $class->export_to_level(1, $class, @symbols);
+    return;
+}
 
 # The origin listens BESIDE nginx, on $ServerPort + 1.
 #
@@ -181,11 +182,10 @@ _ensure_bindable_port();
 # ONE thing still shared between jobs, and two jobs racing it fail with
 # "bind() to 127.0.0.1:<port> failed (98: Address already in use)".
 #
-# +1 is checked, not assumed: _pair_is_free() above proves this exact port
-# bindable before any nginx starts. Test::Nginx reserves $ServerPort+1..+3 for
-# stream_server_config blocks and this suite declares none, so the window is
-# free for the origin to claim.
-sub ct_origin_port { return server_port() + 1 }
+# Test::Nginx uses $ServerPort+1..+3 for stream_server_config blocks, which
+# these presets do not declare. Both origin accessors match the probe offsets.
+sub ct_origin_port     { return server_port() + $origin_offset }
+sub ct_aux_origin_port { return server_port() + $aux_origin_offset }
 
 # The origin every preset file proxies to. Lives in the same nginx as the code
 # under test -- a separate origin process would be a second fixture to start,
