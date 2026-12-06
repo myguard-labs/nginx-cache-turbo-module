@@ -21,6 +21,7 @@ src/ngx_http_cache_turbo_match.c	build	@area policy
 src/ngx_http_cache_turbo_memcached.c	none	ut error_helpers error_helpers
 src/ngx_http_cache_turbo_module.c	none	ut breaker_retry breaker_retry && ut cc_delta cc_delta && ut key_fold key_fold -lssl -lcrypto && ut tok_sort tok_sort
 src/ngx_http_cache_turbo_module.c	build	@area core
+src/ngx_http_cache_turbo_module.c	none	python3 ci/tests/unit/test_stats_vhost_cache.py
 src/ngx_http_cache_turbo_presets.c	none	bash ci/tests/unit/check_constants.sh
 src/ngx_http_cache_turbo_probe.c	build	@area http
 src/ngx_http_cache_turbo_purge.c	none	ut purge_digest_order purge_digest_order && ut error_helpers error_helpers
@@ -35,6 +36,7 @@ src/ngx_http_cache_turbo_vary.c	none	ut marker_store_key marker_store_key && ut 
 src/ngx_http_cache_turbo_vary.c	build	@area policy
 # Shared headers: no single owner; the unit make check is the cheapest broad net.
 src/*.h	build	@make-check
+src/ngx_http_cache_turbo_module.h	none	ut error_helpers error_helpers
 # Parser-file warning baseline: any C or header edit (SKIP line when no compile db).
 src/*.c|src/*.h	none	@warning-baseline
 
