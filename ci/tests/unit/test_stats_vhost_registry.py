@@ -80,6 +80,7 @@ def production():
                 "vhost_bind",
                 "vhost_commit",
                 "shm_init_zone",
+                "shm_init_module",
             ),
         ),
     ):
