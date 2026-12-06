@@ -16,7 +16,7 @@ rules=(
     "https://raw.githubusercontent.com/semgrep/semgrep-rules/$commit/c/lang/security/use-after-free.yaml"
 )
 
-actual="$(semgrep --version)"
+actual="$(semgrep --version --disable-version-check)"
 if [ "$actual" != "$expected" ]; then
     echo "run-semgrep: expected semgrep $expected, got $actual" >&2
     exit 2

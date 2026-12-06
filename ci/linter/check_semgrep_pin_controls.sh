@@ -14,6 +14,25 @@ for file in "${files[@]}"; do
     cp "$REPO/$file" "$TMP/$file"
 done
 
+# A version probe must reach the scanner without the online update check.
+mkdir "$TMP/bin"
+cat > "$TMP/bin/semgrep" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    '--version --disable-version-check'|'--disable-version-check --version')
+        echo '1.169.0' ;;
+    scan\ *) echo 'scan reached' ;;
+    *) echo 'Semgrep version probe did not disable update checks' >&2; exit 1 ;;
+esac
+EOF
+chmod +x "$TMP/bin/semgrep"
+if ! output=$(PATH="$TMP/bin:$PATH" "$TMP/ci/linter/run-semgrep.sh") ||
+    [ "$output" != 'scan reached' ]; then
+    echo 'Semgrep offline version probe did not reach the scanner' >&2
+    exit 1
+fi
+echo 'Semgrep offline version probe reaches the scanner'
+
 expect_red() {
     local label="$1"
     if SEMGREP_PIN_ROOT="$TMP" bash "$TMP/ci/linter/lint-semgrep-pin.sh" >/dev/null 2>&1; then
