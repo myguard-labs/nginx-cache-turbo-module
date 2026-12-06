@@ -152,12 +152,9 @@ The gates it calls, and the classes of bug they exist to catch:
 - **Fuzzing** (`static.yml` and `ci-deep.yml`) — affected PRs build the
   sanitizer-backed targets, check absent and empty Cookie headers, and replay
   recorded regressions for every target in `ci/fuzz/targets.tsv`. Scheduled and
-  manual CI Deep runs also explore freshly mutated inputs for longer.
+  manual CI Deep runs explore freshly mutated inputs.
 
-Two checks are deliberately **not** on the PR lane, because the runner pool is
-sized at 4 concurrent slots and at that width the gate is limited by total work
-rather than by its longest chain — so every job removed is wall-clock saved on
-every PR. Both were strict subsets of coverage that still runs:
+Two other checks run outside the required PR workflow:
 
 - **Valgrind** (`valgrind.yml`) — a short Memcheck soak, now
   `workflow_dispatch` only. ASan/UBSan already covers memory errors on the PR
@@ -184,7 +181,7 @@ believe the gate is wrong, say so in the PR — with evidence, not vibes.
 |---|---|---|
 | ASan + UBSan | nginx request/runtime suites plus extracted production units; regression fixtures and mutation controls prove the targeted paths execute | does not model cross-process shared-memory races |
 | 32-bit unit run | the width-sensitive production TTL/SWR math, Cache-Control parser, Vary generation/encoding, and exact shipped TTL macro with 32-bit pointers, `size_t`, `long`, and `time_t`; catches width-only truncation and overflow | no 32-bit live nginx or crypto-linked integration leg |
-| libFuzzer | RESP, memcached, blob, auto-classification, and query-normalization parsers; recorded corpora replay before exploration | PR exploration is time-boxed; monthly CI carries the long campaign |
+| libFuzzer | affected PRs run sanitizer smoke and recorded regression replay for the registered targets | timed exploration runs only in scheduled or manually dispatched CI Deep |
 | Memcheck | on-demand short soak and monthly 600-second deep soak | slower than sanitizers, so not duplicated on every PR |
 | clang-tidy | every `src/*.c` through the real captured compile database; checks are pinned in `.clang-tidy` | module translation units only, not upstream nginx |
 | GCC `-fanalyzer` | every `src/*.c` through the same captured compile database; diagnostics are retained as an advisory artifact | advisory because nginx pool idioms still produce compiler-version-dependent noise |
@@ -197,7 +194,7 @@ tests or document why the tool cannot model it; a green tool with zero covered
 translation units is a CI failure.
 
 Before pushing a parser or fuzz-harness change, fuzz locally first:
-`fuzz/build.sh` compiles every `fuzz/fuzz_*.c` with `-Werror`, so a stale
+`ci/fuzz/build.sh` builds every target registered in `ci/fuzz/targets.tsv`, so a stale
 harness signature fails right there instead of in CI.
 
 ## Coding conventions
