@@ -53,6 +53,7 @@ static void check_split_delivery(u_char *buf, size_t size, ngx_pool_t *pool);
 static void check_stream_get(const ngx_fuzz_stream_t *s);
 static void check_readers_whole(const u_char *buf, size_t size);
 static void check_stream_readers(const ngx_fuzz_stream_t *s);
+static void check_stream_drain(const ngx_fuzz_stream_t *s);
 
 /* Validate that an ngx_str_t the parser handed back references INTO the input
  * buffer (or is the empty/NULL nil sentinel), never outside it. A parser that
@@ -299,6 +300,7 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         if (ngx_fuzz_stream_decode(data, size, &s)) {
             check_stream_get(&s);
             check_stream_readers(&s);
+            check_stream_drain(&s);
         }
     }
 
@@ -918,6 +920,47 @@ check_stream_readers(const ngx_fuzz_stream_t *s)
                 || split.delivered != s->len))
         {
             __builtin_trap();              /* (c) segmentation changed verdict */
+        }
+    }
+}
+
+/* Fixed ordinary replies: input controls segmentation only, never drain bytes. */
+static void
+check_stream_drain(const ngx_fuzz_stream_t *s)
+{
+    static const u_char ok[] = "+OK\r\n";
+    static const u_char integer[] = ":1\r\n";
+    static const u_char two_ok[] = "+OK\r\n+OK\r\n";
+    static const struct {
+        const u_char  *reply;
+        size_t         len;
+        ngx_uint_t     count;
+    } cases[] = {
+        { ok, sizeof(ok) - 1, 1 },
+        { integer, sizeof(integer) - 1, 1 },
+        { two_ok, sizeof(two_ok) - 1, 2 }
+    };
+    ngx_fuzz_stream_t  segments;
+    resp_reader_out_t  whole, split;
+    size_t             i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        segments = *s;
+        segments.reply = cases[i].reply;
+        segments.len = cases[i].len;
+        drive_reader(2, segments.reply, segments.len, NULL, cases[i].count,
+                     0, 0, &whole);
+        drive_reader(2, segments.reply, segments.len, &segments, cases[i].count,
+                     0, 0, &split);
+        if (whole.verdict == RESP_FUZZ_OOM || split.verdict == RESP_FUZZ_OOM) {
+            return;
+        }
+        if (whole.verdict != NGX_OK || !whole.clean
+            || whole.delivered != segments.len
+            || split.verdict != whole.verdict || split.clean != whole.clean
+            || split.delivered != whole.delivered)
+        {
+            __builtin_trap();              /* drain segmentation parity */
         }
     }
 }

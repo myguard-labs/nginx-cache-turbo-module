@@ -181,9 +181,15 @@ never part of the reply (`fuzz_stream.h`):
 | `data[1 .. 1+K)` | segment lengths: byte `b` is a segment of `b + 1` bytes |
 | `data[1+K ..]` | the reply `R`; whatever the `K` segments do not cover arrives as one final segment |
 
-The prefix decides only where the cuts fall, never what the reply is: every
-oracle compares `R` fed in segments with `R` (or a prefix of it) fed whole. The
-whole-input blocks still parse `data[0..size)` as a reply, so the corpus of
+The drain parity check uses only fixed ordinary success replies (`+OK`, `:1`,
+and two `+OK` replies). It compares whole and segmented completion, clean
+state, and delivered bytes. The regression replay
+`regressions/fuzz_resp_parser/drain_stream_dribble` selects one-byte segments
+and directly exercises that comparison.
+
+For the GET, preamble, and lock oracles, the prefix decides only where the cuts
+fall: each compares `R` fed in segments with `R` (or a prefix of it) fed whole.
+The whole-input blocks still parse `data[0..size)` as a reply, so the corpus of
 complete replies keeps its value; entries named `NN_stream_*` carry a prefix.
 
 - **Block 5** (`check_stream_get`): GET parser re-entered per segment on a
