@@ -2474,7 +2474,7 @@ Every sample is labelled by `zone`, so one job can scrape many zones. Metrics:
 | `cache_turbo_refreshes_total` | counter | Background refreshes started. |
 | `cache_turbo_evictions_total` | counter | Entries dropped under memory pressure (LRU). |
 | `cache_turbo_l2_hits_total` | counter | L1 misses the L2 (Redis or memcached) tier satisfied. |
-| `cache_turbo_l2_misses_total` | counter | L1 misses L2 couldn't satisfy (went to origin). |
+| `cache_turbo_l2_misses_total` | counter | L1 misses not satisfied by L2. |
 | `cache_turbo_lock_waits_total` | counter | Cold-miss requests that waited on a single-flight winner's fill. |
 | `cache_turbo_min_uses_skips_total` | counter | Requests sent to origin (not stored) for being below `cache_turbo_min_uses`. |
 | `cache_turbo_l2_neg_skips_total` | counter | L2 `GET`s skipped because a `cache_turbo_l2_negative_ttl` memo already recorded a miss for the key. Each unit is one L2 round-trip not taken. |

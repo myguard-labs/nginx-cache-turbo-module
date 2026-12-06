@@ -99,6 +99,10 @@ class Clang:
             "getFile": (ct.c_void_p, [ct.c_void_p, ct.c_char_p]),
             "getLocationForOffset": (CXLocation, [ct.c_void_p, ct.c_void_p, ct.c_uint]),
             "getCursor": (CXCursor, [ct.c_void_p, CXLocation]),
+            "getCursorLocation": (CXLocation, [CXCursor]),
+            "getSpellingLocation": (None, [CXLocation, ct.POINTER(ct.c_void_p),
+                ct.POINTER(ct.c_uint), ct.POINTER(ct.c_uint), ct.POINTER(ct.c_uint)]),
+            "File_isEqual": (ct.c_int, [ct.c_void_p, ct.c_void_p]),
             "getCursorType": (CXType, [CXCursor]),
             "getCanonicalType": (CXType, [CXType]),
             "getCursorReferenced": (CXCursor, [CXCursor]),
@@ -117,6 +121,25 @@ class Clang:
 
     def close(self):
         self.lib.clang_disposeIndex(self.index)
+
+    def _operand_cursor_at(self, tu, file, offset):
+        """Return the operand cursor only when its spelling matches the location."""
+        location = self.lib.clang_getLocationForOffset(tu, file, offset)
+        cursor = self.lib.clang_getCursor(tu, location)
+        # DeclRefExpr and TypeRef cover identifiers and typedef names.
+        if cursor.kind not in (101, 43):
+            return None
+        # A file absent from this TU can yield an unrelated cursor at the same
+        # offset; spelling locations also preserve operands inside macros.
+        cursor_file, cursor_offset = ct.c_void_p(), ct.c_uint()
+        self.lib.clang_getSpellingLocation(
+            self.lib.clang_getCursorLocation(cursor), ct.byref(cursor_file),
+            None, None, ct.byref(cursor_offset),
+        )
+        if (not cursor_file.value or not self.lib.clang_File_isEqual(cursor_file, file)
+                or cursor_offset.value != offset):
+            return None
+        return cursor
 
     def inspect(self, source, args, candidates):
         """Return candidate-index/type-kind pairs and relevant parse errors."""
@@ -151,13 +174,8 @@ class Clang:
                 return {}, [f"{source}: {e}" for e in errors]
             kinds = {}
             for i, candidate, file in relevant:
-                location = self.lib.clang_getLocationForOffset(tu, file, candidate["offset"])
-                cursor = self.lib.clang_getCursor(tu, location)
-                # CXCursor_DeclRefExpr: a sizeof identifier must resolve to the
-                # expression itself, not a containing call or macro expansion.
-                # CXCursor_TypeRef (43) is sizeof(type-name); its canonical
-                # type decides, so a pointer typedef is still flagged.
-                if cursor.kind not in (101, 43):
+                cursor = self._operand_cursor_at(tu, file, candidate["offset"])
+                if cursor is None:
                     continue
                 type_ = self.lib.clang_getCursorType(cursor)
                 declaration = self.lib.clang_getCursorReferenced(cursor)
