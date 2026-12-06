@@ -109,9 +109,11 @@ completeness calculations are not writers.
 
 <!-- markdownlint-enable MD013 -->
 
-`l2_misses` records that L2 did not satisfy an L1 miss. It does not assert that
-the request reached origin: accounting happens before the only-if-cached 504
-response and before the circuit-breaker gate can reject the request.
+`l2_misses` records that L2 did not satisfy an L1 miss on that lookup. A later
+lookup can still serve the request, so the counter does not say whether the
+request reached origin. Accounting precedes the post-lookup only-if-cached
+504 or circuit-breaker rejection. Requests rejected before cache lookup do
+not reach this accounting.
 
 `shm:shm_init_zone` reuses the old shared zone on reload, retaining all of the
 shared values above, including an OPEN breaker, while a fresh zone is initialized
