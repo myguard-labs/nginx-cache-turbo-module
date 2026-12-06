@@ -1,12 +1,13 @@
 # contrib/
 
-Ready-to-use integration artifacts for running cache-turbo in production. These
-are **not** built, installed or tested by the module — import them into your own
-monitoring stack and adapt as needed.
+Integration examples for running cache-turbo in production. The module does not
+install them. Import them into your monitoring stack and tune the alert
+thresholds to your workload.
 
 | File | What it is |
-|---|---|
+| --- | --- |
 | [`grafana-dashboard.json`](grafana-dashboard.json) | Grafana dashboard for the module's Prometheus surface. |
+| [`cache-turbo-alerts.yml`](cache-turbo-alerts.yml) | Prometheus alert rules for the same scrape. |
 
 ## Grafana dashboard
 
@@ -22,13 +23,25 @@ Panels:
 - **L1 hit ratio**, **L2 hit ratio**, **Avg origin regen cost**, **Autotuned
   beta (x1000)** — headline stat tiles.
 - **L1 requests/s** — hit / miss / stale.
-- **L2 + origin** — l2 hit / l2 miss / refresh per second.
+- **L2 + origin** — L2 hit, L2 miss, refresh and eviction per second.
 - **SIE serves/s** — responses served from a stale-if-error snapshot.
 - **Breaker serves/s** — responses served from the circuit breaker's armed
   fallback while OPEN.
 - **Origin failures/s** — origin responses the breaker recorded as failures.
 - **Breaker opens/s** — CLOSED→OPEN trips.
-- **Breaker state** — 0=closed, 1=open, 2=half-open.
+- **Breaker state** per instance and zone — 0=closed, 1=open, 2=half-open.
+- **Vhost request ratio by result** — hit and miss shares per configured vhost.
+  The zone and vhost counters classify some requests differently.
+- **L2 errors and backoff skips** — Redis and memcached, split by reason.
+- **Origin errors** — transport failures and returned HTTP 5xx are separate.
+- **Zone usage** — resident entries and slab bytes charged, reserved and configured.
+  Reserved bytes include allocator overhead and slack.
+- **Allocation failures, refresh failures and drops** — terminal allocation
+  failures, unsuccessful background refreshes, and Vary index, tag index, tag cap
+  and vhost registry drops.
+- **Background refreshes in flight** — compare with the configured nonzero
+  `cache_turbo_background_update_max`. A zero cap is unlimited and does not
+  track in-flight refreshes.
 
 ### Prerequisites
 
@@ -48,9 +61,39 @@ scrape_configs:
 The endpoint's `allow`/`deny` gate applies — let your Prometheus box reach it,
 keep the public out.
 
+## Prometheus alerts
+
+Add `contrib/cache-turbo-alerts.yml` to Prometheus's `rule_files`. The
+vhost alerts retain the configured identity, instance and zone. Capacity
+and breaker metrics have no vhost label, so their alerts stay per zone and
+instance. Backend alerts separate transport errors from HTTP 5xx and exclude
+backoff skips, which are not failed requests or failed backend operations.
+
+The vhost hit-ratio alert requires at least one request per second before a
+low ratio can fire. Dashboard ratios show no usable percentage with no
+traffic. Counter queries apply `rate()` or `increase()` before aggregation
+to account for resets. Set the example background refresh alert's threshold
+of 8 to the nonzero limit of each applicable zone, or omit it if unlimited.
+The [stats contract](../docs/admin-stats-contract.md) describes the static
+vhost identity, registry capacity and limits of passive reachability signals.
+
+From the repository root, test the rules and dashboard PromQL offline with
+Prometheus 3.5.1's `promtool`:
+
+```sh
+rules="$PWD/contrib/cache-turbo-alerts.yml"
+proof=$(mktemp)
+trap 'rm -f "$proof"' EXIT
+promtool check rules "$rules" &&
+  python3 ci/tests/stats_ops_cases.py "$rules" > "$proof" &&
+  promtool test rules "$proof"
+```
+
 ## See also
 
-- [Monitoring (Prometheus + Grafana)](../README.md#monitoring-prometheus--grafana)
+- [Monitoring guide][monitoring]
   — the full metric table, every counter and gauge the module exports, and
   useful PromQL.
 - [Root README](../README.md) — directives, configuration and behaviour.
+
+[monitoring]: ../README.md#monitoring-prometheus--grafana

@@ -40,7 +40,7 @@
       "fieldConfig": { "defaults": { "unit": "percentunit", "min": 0, "max": 1 } },
       "targets": [
         {
-          "expr": "sum(rate(cache_turbo_hits_total{zone=~\"$zone\"}[5m])) / clamp_min(sum(rate(cache_turbo_hits_total{zone=~\"$zone\"}[5m])) + sum(rate(cache_turbo_misses_total{zone=~\"$zone\"}[5m])), 1)",
+          "expr": "sum(rate(cache_turbo_hits_total{zone=~\"$zone\"}[5m])) / (sum(rate(cache_turbo_hits_total{zone=~\"$zone\"}[5m])) + sum(rate(cache_turbo_misses_total{zone=~\"$zone\"}[5m])))",
           "legendFormat": "hit ratio"
         }
       ]
@@ -53,7 +53,7 @@
       "fieldConfig": { "defaults": { "unit": "percentunit", "min": 0, "max": 1 } },
       "targets": [
         {
-          "expr": "sum(rate(cache_turbo_l2_hits_total{zone=~\"$zone\"}[5m])) / clamp_min(sum(rate(cache_turbo_l2_hits_total{zone=~\"$zone\"}[5m])) + sum(rate(cache_turbo_l2_misses_total{zone=~\"$zone\"}[5m])), 1)",
+          "expr": "sum(rate(cache_turbo_l2_hits_total{zone=~\"$zone\"}[5m])) / (sum(rate(cache_turbo_l2_hits_total{zone=~\"$zone\"}[5m])) + sum(rate(cache_turbo_l2_misses_total{zone=~\"$zone\"}[5m])))",
           "legendFormat": "L2 hit ratio"
         }
       ]
@@ -149,7 +149,93 @@
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
       "fieldConfig": { "defaults": { "mappings": [ { "type": "value", "options": { "0": { "text": "closed", "color": "green" }, "1": { "text": "open", "color": "red" }, "2": { "text": "half-open", "color": "yellow" } } } ] } },
       "targets": [
-        { "expr": "max(cache_turbo_breaker_state{zone=~\"$zone\"})", "legendFormat": "state" }
+        { "expr": "cache_turbo_breaker_state{zone=~\"$zone\"}", "legendFormat": "{{instance}} {{zone}}" }
+      ]
+    },
+    {
+      "title": "Vhost request ratio by result",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 30 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "percentunit" } },
+      "targets": [
+        { "expr": "sum by (job, instance, zone, vhost, result) (rate(cache_turbo_vhost_requests_total{zone=~\"$zone\"}[5m])) / ignoring(result) group_left sum by (job, instance, zone, vhost) (rate(cache_turbo_vhost_requests_total{zone=~\"$zone\"}[5m]))", "legendFormat": "{{job}} {{instance}} {{zone}} {{vhost}} {{result}}" }
+      ]
+    },
+    {
+      "title": "L2 errors and backoff skips/s",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 30 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "reqps" } },
+      "targets": [
+        { "expr": "sum by (job, instance, zone, vhost, backend, reason) (rate(cache_turbo_vhost_backend_errors_total{zone=~\"$zone\",backend=~\"redis|memcached\"}[5m]))", "legendFormat": "{{job}} {{instance}} {{zone}} {{vhost}} {{backend}} {{reason}}" }
+      ]
+    },
+    {
+      "title": "Origin transport errors and HTTP 5xx/s",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 38 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "reqps" } },
+      "targets": [
+        { "expr": "sum by (job, instance, zone, vhost, reason) (rate(cache_turbo_vhost_backend_errors_total{zone=~\"$zone\",backend=\"origin\"}[5m]))", "legendFormat": "{{job}} {{instance}} {{zone}} {{vhost}} {{reason}}" }
+      ]
+    },
+    {
+      "title": "Zone slab bytes",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 38 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "bytes" } },
+      "targets": [
+        { "expr": "cache_turbo_used_bytes{zone=~\"$zone\"}", "legendFormat": "{{instance}} {{zone}} charged" },
+        { "expr": "cache_turbo_zone_reserved_bytes{zone=~\"$zone\"}", "legendFormat": "{{instance}} {{zone}} reserved" },
+        { "expr": "cache_turbo_zone_size_bytes{zone=~\"$zone\"}", "legendFormat": "{{instance}} {{zone}} size" }
+      ]
+    },
+    {
+      "title": "Zone resident entries",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 46 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [
+        { "expr": "cache_turbo_entries{zone=~\"$zone\"}", "legendFormat": "{{instance}} {{zone}}" }
+      ]
+    },
+    {
+      "title": "Terminal allocation and refresh failures/s",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 46 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "reqps" } },
+      "targets": [
+        { "expr": "rate(cache_turbo_zone_alloc_failures_total{zone=~\"$zone\"}[5m])", "legendFormat": "{{instance}} {{zone}} allocation" },
+        { "expr": "rate(cache_turbo_refresh_failures_total{zone=~\"$zone\"}[5m])", "legendFormat": "{{instance}} {{zone}} refresh" }
+      ]
+    },
+    {
+      "title": "Index, tag and registry drops/s",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 54 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "reqps" } },
+      "targets": [
+        { "expr": "rate(cache_turbo_varidx_drops_total{zone=~\"$zone\"}[5m])", "legendFormat": "{{instance}} {{zone}} Vary index" },
+        { "expr": "rate(cache_turbo_tag_index_drops_total{zone=~\"$zone\"}[5m])", "legendFormat": "{{instance}} {{zone}} tag index" },
+        { "expr": "rate(cache_turbo_tag_cap_drops_total{zone=~\"$zone\"}[5m])", "legendFormat": "{{instance}} {{zone}} tag cap" },
+        { "expr": "rate(cache_turbo_vhost_registry_drops_total{zone=~\"$zone\"}[5m])", "legendFormat": "{{instance}} {{zone}} vhost registry" }
+      ]
+    },
+    {
+      "title": "Background refreshes in flight",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 54 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [
+        { "expr": "cache_turbo_bg_inflight{zone=~\"$zone\"}", "legendFormat": "{{instance}} {{zone}}" }
       ]
     }
   ]

@@ -2514,8 +2514,8 @@ scrape_configs:
 
 A ready-made **Grafana dashboard** is in
 [`contrib/grafana-dashboard.json`](contrib/grafana-dashboard.json) — import it and
-pick your Prometheus datasource (hit ratios, L1/L2 request rates, regen cost,
-autotuned beta, per-`zone` template variable).
+pick your Prometheus datasource. See [the dashboard and alert guide](contrib/README.md)
+for the per-zone and per-vhost panels and how to test the examples.
 
 Useful PromQL: **hit ratio**
 `rate(cache_turbo_hits_total[5m]) / (rate(cache_turbo_hits_total[5m]) +
@@ -2525,29 +2525,25 @@ rate(cache_turbo_misses_total[5m]))`, **backend regen rate**
 
 ### Eviction pressure alert
 
-The `cache_turbo_evictions_total` counter rises when entries are dropped to stay under the zone's memory ceiling — a sign of LRU pressure under load. A zone that is too small for the working set will evict entries faster than they are used, thrashing the cache and defeating compression gains.
+The `cache_turbo_evictions_total` counter rises when entries are dropped to
+stay under the zone's memory ceiling. A zone that is too small for its working
+set can evict entries before they are reused.
 
-**Prometheus alert rule** (adapt thresholds to your workload):
-
-```yaml
-- alert: CacheTurboEvictionThrashing
-  expr: rate(cache_turbo_evictions_total[5m]) > 100
-  for: 5m
-  annotations:
-    summary: "Zone {{ $labels.zone }} evicting {{ $value | humanize }} entries/sec"
-    description: |
-      High eviction rate indicates the zone is sized too small for the working
-      set. Increase cache_turbo_zone size, enable Redis L2 to warm cold hits,
-      or reduce the requested TTLs to lower the retention burden.
-```
+The [Prometheus alert rules](contrib/cache-turbo-alerts.yml) include
+`CacheTurboEvictionThrashing`. The example fires after five minutes above
+100 evictions per second with an L1 hit ratio below 75%. Adapt these
+thresholds to your workload.
 
 **Interpretation:**
 
-- **Eviction rate near 0** — healthy; entries live their full TTL and age out naturally.
-- **Eviction rate creeping up** — the working set is growing relative to zone capacity. Monitor and plan for expansion.
-- **Eviction rate sustained and high** — zone is under severe pressure. LRU eviction is too aggressive; legitimate hot entries are being dropped.
+- **Eviction rate near 0** — little eviction pressure.
+- **Eviction rate creeping up** — compare the working set with zone capacity.
+- **Eviction rate sustained and high** — check whether frequently used entries
+  are being evicted.
 
-The eviction counter is cumulative; in Prometheus use `rate()` over a 5-minute window to surface the per-second eviction rate. Pair this with hit ratio (`rate(cache_turbo_hits_total[5m]) / (rate(cache_turbo_hits_total[5m]) + rate(cache_turbo_misses_total[5m]))`) — a coinciding hit-ratio drop + eviction spike confirms the zone needs more memory.
+The eviction counter is cumulative. In Prometheus, use `rate()` over a
+5-minute window to get evictions per second. A falling hit ratio and rising
+eviction rate together suggest the zone may need more memory.
 
 ## Redis L2 (shared cache)
 

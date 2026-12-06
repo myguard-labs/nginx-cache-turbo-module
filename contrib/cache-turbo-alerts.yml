@@ -1,0 +1,73 @@
+groups:
+  - name: cache-turbo
+    rules:
+      - alert: CacheTurboVhostLowHitRatio
+        expr: |
+          (
+            sum by (job, instance, zone, vhost) (rate(cache_turbo_vhost_requests_total{result="hit"}[5m]))
+            / sum by (job, instance, zone, vhost) (rate(cache_turbo_vhost_requests_total[5m]))
+            < 0.75
+          )
+          and sum by (job, instance, zone, vhost) (rate(cache_turbo_vhost_requests_total[5m])) >= 1
+        for: 5m
+        annotations:
+          summary: "Low cache hit ratio for {{ $labels.vhost }} in {{ $labels.zone }}"
+
+      - alert: CacheTurboVhostBackendErrors
+        expr: |
+          sum by (job, instance, zone, vhost, backend, reason) (
+            increase(cache_turbo_vhost_backend_errors_total{reason!="backoff"}[5m])
+          ) > 0
+        annotations:
+          summary: "{{ $labels.backend }} {{ $labels.reason }} for {{ $labels.vhost }} in {{ $labels.zone }}"
+
+      - alert: CacheTurboZoneHighReservation
+        expr: cache_turbo_zone_reserved_bytes / cache_turbo_zone_size_bytes > 0.90
+        for: 5m
+        annotations:
+          summary: "High slab reservation in {{ $labels.zone }}"
+
+      - alert: CacheTurboZoneAllocationFailures
+        expr: increase(cache_turbo_zone_alloc_failures_total[5m]) > 0
+        annotations:
+          summary: "Terminal slab allocations failed in {{ $labels.zone }}"
+
+      - alert: CacheTurboEvictionThrashing
+        expr: |
+          rate(cache_turbo_evictions_total[5m]) > 100
+          and (
+            rate(cache_turbo_hits_total[5m])
+            / (rate(cache_turbo_hits_total[5m]) + rate(cache_turbo_misses_total[5m]))
+            < 0.75
+          )
+        for: 5m
+        annotations:
+          summary: "High evictions and low L1 hit ratio in {{ $labels.zone }}"
+
+      - alert: CacheTurboRefreshFailures
+        expr: increase(cache_turbo_refresh_failures_total[5m]) > 0
+        annotations:
+          summary: "Background refreshes failed in {{ $labels.zone }}"
+
+      - alert: CacheTurboBreakerOpen
+        expr: cache_turbo_breaker_state == 1
+        for: 5m
+        annotations:
+          summary: "Circuit breaker remains open in {{ $labels.zone }}"
+
+      - alert: CacheTurboDroppedIndexes
+        expr: |
+          (
+            increase(cache_turbo_varidx_drops_total[5m])
+            + increase(cache_turbo_tag_index_drops_total[5m])
+            + increase(cache_turbo_tag_cap_drops_total[5m])
+          ) > 0
+        annotations:
+          summary: "Cache index or tag drops in {{ $labels.zone }}"
+
+      # Example cap only. Set to the configured per-zone limit or omit this rule.
+      - alert: CacheTurboBackgroundRefreshSaturated
+        expr: cache_turbo_bg_inflight >= 8
+        for: 5m
+        annotations:
+          summary: "Background refresh cap reached in {{ $labels.zone }}"
