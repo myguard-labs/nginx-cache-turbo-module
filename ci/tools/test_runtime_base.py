@@ -49,6 +49,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from typing import BinaryIO
 
 import origin as _origin_module
 
@@ -1582,21 +1583,43 @@ class MemcachedServer:
              "-U", "0", "-m", "64"],
             text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
         wait_port(self.port)
+        if not observe_startup:
+            self.command(b"flush_all\r\n")
+            return
+
         with socket.create_connection(("127.0.0.1", self.port), 5) as conn:
             conn.sendall(b"flush_all\r\n")
             with conn.makefile("rb") as stream:
-                reply = stream.readline(128)
-                if observe_startup and reply == b"OK\r\n":
-                    # The same session must acknowledge the real startup flush
-                    # and identify its responder. Ordinary runs only flush.
-                    try:
-                        conn.sendall(b"stats\r\n")
-                        responder = stream.readline(128)  # First stats line is the PID.
-                    except OSError as error:
-                        # Keep an observation failure separate from flush/startup errors.
-                        self._startup_binding = (process, error.with_traceback(None))
-                    else:
-                        self._startup_binding = (process, responder)
+                if stream.readline(128) != b"OK\r\n":
+                    return
+                # The same session must acknowledge the real startup flush
+                # and identify its responder.
+                try:
+                    conn.sendall(b"stats\r\n")
+                    responder = self._read_startup_pid(stream)
+                except OSError as error:
+                    # Keep an observation failure separate from flush/startup errors.
+                    self._startup_binding = (process, error.with_traceback(None))
+                else:
+                    self._startup_binding = (process, responder)
+
+    @staticmethod
+    def _read_startup_pid(stream: BinaryIO) -> bytes:
+        # The text protocol specifies an END delimiter, not a field order.
+        # Cap both the line size and the number of lines before that delimiter.
+        pid_line = b""
+        for _ in range(256):
+            line = stream.readline(1024)
+            if line == b"END\r\n":
+                return pid_line
+            match = re.fullmatch(rb"STAT (\S+) [^\r\n]*\r\n", line)
+            if match is None:
+                break
+            if match[1] == b"pid":
+                if pid_line:
+                    break
+                pid_line = line
+        return b""
 
     def observe_ready(self) -> int:
         """Confirm startup flush acknowledgement and the serving process identity."""

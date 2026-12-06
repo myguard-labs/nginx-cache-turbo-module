@@ -535,10 +535,10 @@ class FixtureOwners(unittest.TestCase):
         process = SimpleNamespace(pid=1234, poll=lambda: None)
         flush = mock.MagicMock()
         flush.__enter__.return_value = flush
-        flush.makefile.return_value = io.BytesIO(b"OK\r\nSTAT pid 5678\r\n")
+        flush.makefile.return_value = io.BytesIO(b"OK\r\nSTAT pid 5678\r\nEND\r\n")
         later = mock.MagicMock()
         later.__enter__.return_value = later
-        later.makefile.return_value = io.BytesIO(b"STAT pid 1234\r\n")
+        later.makefile.return_value = io.BytesIO(b"STAT pid 1234\r\nEND\r\n")
         server = base.MemcachedServer(Path("memcached"), 12345)
         with (mock.patch.object(base.subprocess, "Popen", return_value=process),
               mock.patch.object(base, "_track", side_effect=lambda child: child),
@@ -567,12 +567,10 @@ class FixtureOwners(unittest.TestCase):
 
         process = SimpleNamespace(pid=1234, poll=lambda: None)
         for reply, stats, error in (
-            (b"OK\r\n", b"STAT pid 1234\r\n", None),
+            (b"OK\r\n", b"STAT pid 1234\r\nEND\r\n", None),
             (b"ERROR\r\n", b"", "acknowledge"),
             (b"OK\r", b"", "acknowledge"),
             (b"O" * 128 + b"\r\n", b"", "acknowledge"),
-            (b"OK\r\n", b"STAT pid 1234\r", "owned process"),
-            (b"OK\r\n", b"STAT pid " + b"1" * 128 + b"\r\n", "owned process"),
         ):
             with self.subTest(reply=reply, stats=stats):
                 conn = mock.MagicMock()
@@ -592,23 +590,74 @@ class FixtureOwners(unittest.TestCase):
                         with self.assertRaisesRegex(RuntimeError, error):
                             server.observe_ready()
                 sent = [mock.call(b"flush_all\r\n")]
-                reads = [mock.call(128)]
                 if stats:
                     sent.append(mock.call(b"stats\r\n"))
-                    reads.append(mock.call(128))
                 self.assertEqual(conn.sendall.call_args_list, sent)
-                self.assertEqual(readline.call_args_list, reads)
+                self.assertEqual(readline.call_args_list[0], mock.call(128))
 
-    def test_memcached_start_propagates_flush_read_error(self):
+    def test_memcached_observation_requires_complete_stats_with_one_exact_owned_pid(self):
+        process = SimpleNamespace(pid=1234, poll=lambda: None)
+        pid = b"STAT pid 1234\r\n"
+        other = b"STAT uptime 7\r\n"
+        end = b"END\r\n"
+        for case, stats, accepted in (
+            ("reordered", other + pid + other + end, True),
+            ("last allowed line", other * 254 + pid + end, True),
+            ("missing PID", other + end, False),
+            ("wrong PID", b"STAT pid 5678\r\n" + end, False),
+            ("noncanonical PID", b"STAT pid 01234\r\n" + end, False),
+            ("malformed PID", b"STAT pid nope\r\n" + end, False),
+            ("truncated PID", pid[:-1], False),
+            ("duplicate PID", pid + pid + end, False),
+            ("duplicate malformed PID", pid + b"STAT pid\r\n" + end, False),
+            ("missing terminator", pid, False),
+            ("invalid stats line", pid + b"ERROR\r\n" + end, False),
+            ("overlong stats line", pid + b"STAT uptime " + b"1" * 1024 + b"\r\n" + end, False),
+            ("exhausted line budget", pid + other * 255 + end, False),
+        ):
+            with self.subTest(case=case):
+                conn = mock.MagicMock()
+                conn.__enter__.return_value = conn
+                conn.makefile.return_value = io.BytesIO(b"OK\r\n" + stats)
+                server = base.MemcachedServer(Path("memcached"), 12345)
+                with (mock.patch.object(base.subprocess, "Popen", return_value=process),
+                      mock.patch.object(base, "_track", side_effect=lambda child: child),
+                      mock.patch.object(base, "wait_port"),
+                      mock.patch.object(base.socket, "create_connection", return_value=conn)):
+                    server.start(observe_startup=True)
+                    if accepted:
+                        self.assertEqual(server.observe_ready(), 1234)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "owned process"):
+                            server.observe_ready()
+
+    def test_memcached_ordinary_start_propagates_raw_flush_error(self):
         server = base.MemcachedServer(Path("memcached"), 12345)
         conn = mock.MagicMock()
         conn.__enter__.return_value = conn
-        conn.makefile.return_value.__enter__.return_value.readline.side_effect = TimeoutError
+        conn.recv.side_effect = TimeoutError("raw flush timed out")
         with (mock.patch.object(base.subprocess, "Popen"),
               mock.patch.object(base, "_track"), mock.patch.object(base, "wait_port"),
               mock.patch.object(base.socket, "create_connection", return_value=conn),
-              self.assertRaises(TimeoutError)):
+              self.assertRaisesRegex(TimeoutError, "raw flush timed out")):
             server.start()
+        conn.recv.assert_called_once_with(65536)
+        conn.makefile.assert_not_called()
+
+    def test_memcached_observed_start_propagates_flush_read_error(self):
+        server = base.MemcachedServer(Path("memcached"), 12345)
+        conn = mock.MagicMock()
+        conn.__enter__.return_value = conn
+        conn.makefile.return_value.__enter__.return_value.readline.side_effect = (
+            TimeoutError("observed flush timed out")
+        )
+        with (mock.patch.object(base.subprocess, "Popen"),
+              mock.patch.object(base, "_track"), mock.patch.object(base, "wait_port"),
+              mock.patch.object(base.socket, "create_connection", return_value=conn),
+              self.assertRaisesRegex(TimeoutError, "observed flush timed out")):
+            server.start(observe_startup=True)
+        conn.sendall.assert_called_once_with(b"flush_all\r\n")
+        conn.recv.assert_not_called()
 
     def test_memcached_stats_timeout_only_fails_observation(self):
         process = SimpleNamespace(pid=1234, poll=lambda: None)
@@ -632,10 +681,11 @@ class FixtureOwners(unittest.TestCase):
         restarted = SimpleNamespace(pid=1234, poll=lambda: None)
         observed = mock.MagicMock()
         observed.__enter__.return_value = observed
-        observed.makefile.return_value = io.BytesIO(b"OK\r\nSTAT pid 1234\r\n")
+        observed.makefile.return_value = io.BytesIO(b"OK\r\nSTAT pid 1234\r\nEND\r\n")
         unobserved = mock.MagicMock()
         unobserved.__enter__.return_value = unobserved
-        unobserved.makefile.return_value = io.BytesIO(b"OK\r\n")
+        unobserved.recv.return_value = b"O"
+        unobserved.makefile.side_effect = AssertionError("ordinary startup must use raw recv")
         server = base.MemcachedServer(Path("memcached"), 12345)
         with (mock.patch.object(base.subprocess, "Popen", side_effect=[first, restarted]),
               mock.patch.object(base, "_track", side_effect=lambda child: child),
@@ -654,6 +704,9 @@ class FixtureOwners(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "acknowledge"):
                 server.observe_ready()
         unobserved.sendall.assert_called_once_with(b"flush_all\r\n")
+        unobserved.settimeout.assert_called_once_with(5)
+        unobserved.recv.assert_called_once_with(65536)
+        unobserved.makefile.assert_not_called()
         self.assertEqual(connect.call_count, 2)
 
     def test_memcached_launch_arguments_follow_effective_user(self):
