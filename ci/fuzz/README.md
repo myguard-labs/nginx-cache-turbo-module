@@ -127,7 +127,7 @@ unasserted feeder.
 `targets.tsv` is the single list of fuzz targets (tab-separated, header row,
 columns `name source corpus dict extract`; `dict` is `-` when none). `build.sh`,
 `run-concurrent.sh` (no-arg default), `ci/tools/precommit-tests.sh`, the PR
-regression/60s steps in `static.yml` and both Deep fuzz lanes read it through
+regression step in `static.yml` and the three Deep fuzz partitions read it through
 `targets.sh`, so a new target needs one registry row (plus its harness, slicer
 and corpus) and is built, replayed on every PR and long-fuzzed in Deep. Deep
 lanes split the rows into thirds `a|b|c`, each `ceil(n/3)` rows except the
@@ -242,10 +242,12 @@ A crash drops a `crash-*` reproducer; re-run it with
 
 ## CI
 
-`.github/workflows/static.yml` is a **fast regression gate on every PR/push**
-(60s/target on all nine targets in `targets.tsv`; `FUZZ_SECONDS` in `static.yml`) plus manual dispatch. Long discovery fuzzing
-(hours/target) lives in `ci-deep.yml` (monthly cron + dispatch). The build-time
-ASan+UBSan suite in `build-test.yml` is the other per-change gate.
+On affected PRs, `.github/workflows/static.yml` builds the sanitizer-backed
+fuzz targets, checks absent and empty Cookie headers, and replays the pinned
+regressions for every registered target. Timed exploration runs in
+`ci-deep.yml` on its schedule or by manual dispatch. The `D-fuzz-a`, `D-fuzz-b`,
+and `D-compat` jobs partition the same registry, with a default of 3600 seconds
+per target. Build & Test and the two ASan/UBSan runtime jobs remain PR checks.
 
 ## Findings
 

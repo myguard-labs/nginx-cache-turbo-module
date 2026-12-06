@@ -20,9 +20,8 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 
 total=0
 failed=0
-# Target list from the registry ci/fuzz/targets.tsv (shared with the "Run each
-# target 60s" step and Deep). Iterating regressions/*/ instead would silently
-# skip a deleted target directory.
+# Target list from the registry ci/fuzz/targets.tsv (shared with CI Deep).
+# Iterating regressions/*/ instead would skip a deleted target directory.
 bash targets.sh validate
 # Own assignment so a failing or empty `names` stops the gate rather than
 # leaving the loop with nothing to replay.

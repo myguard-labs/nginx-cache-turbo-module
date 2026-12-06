@@ -3,12 +3,14 @@
 import hashlib
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 GATE = ROOT / "ci/tools/codeql-lifetime-gate.py"
@@ -308,24 +310,20 @@ class FixtureStep(unittest.TestCase):
 
 class ImpactFilter(unittest.TestCase):
     def test_version_inputs_trigger_and_docs_skip(self):
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        start = workflow.index("          lifetime_paths='")
-        end = workflow.index("          # code: detect changes", start)
-        with tempfile.TemporaryDirectory() as temp:
-            output = Path(temp) / "output"
-            for name, expected in ((".github/versions.env", "true"),
-                                   (".github/scripts/load-versions.sh", "true"),
-                                   ("src/a.c", "true"), ("README.md", "false"),
-                                   ("src/a.c\n" + "docs/long-name.md\n" * 20000, "true")):
-                with self.subTest(path=name[:40]):
-                    output.write_text("")
-                    changed = Path(temp) / "changed"
-                    changed.write_text(name)
-                    env = dict(os.environ, CHANGED_FILE=str(changed), GITHUB_OUTPUT=str(output))
-                    script = 'changed=$(cat "$CHANGED_FILE")\n' + workflow[start:end]
-                    subprocess.run(["bash", "-euo", "pipefail", "-c", script],
-                                   env=env, check=True)
-                    self.assertEqual(output.read_text().strip(), "lifetime=" + expected)
+        impact_for_path = runpy.run_path(str(ROOT / "ci/tools/ci_impact.py"))["impact_for_path"]
+        for path, required in ((b".github/versions.env", True),
+                               (b".github/scripts/load-versions.sh", True),
+                               (b"src/a.c", True), (b"README.md", False)):
+            with self.subTest(path=path):
+                self.assertEqual("lifetime" in impact_for_path(path), required)
+
+    def test_runtime_path_still_selects_lifetime_with_many_docs(self):
+        select = runpy.run_path(str(ROOT / "ci/tools/ci_impact.py"))["select"]
+        base, head, merge = "0" * 40, "1" * 40, "2" * 40
+        paths = b"src/a.c\0" + b"".join(f"docs/guide-{n}.md\0".encode() for n in range(20000))
+        with mock.patch.object(subprocess, "check_output",
+                               side_effect=[f"{merge} {base} {head}\n", paths]):
+            self.assertIn("lifetime", select("pull_request", base, head, merge))
 
 
 class FixtureOracle(unittest.TestCase):

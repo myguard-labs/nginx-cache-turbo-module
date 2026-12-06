@@ -107,24 +107,7 @@ fi
 [ "$guard_rc" -eq 2 ] || fail "unreadable process data did not fail closed"
 chmod 600 "$tmp/unreadable/7/cmdline"
 
-for path in \
-    src/ngx_http_cache_turbo_module.c \
-    ci/prober-scenarios/reload-cycle/driver.sh \
-    ci/tools/testkit-scenarios.sh \
-    .github/workflows/ci-deep.yml; do
-    printf '%s\n' "$path" | "$ROOT/ci/tools/testkit-impact-filter.sh" || \
-        fail "testkit impact filter missed: $path"
-done
-for path in \
-    README.md \
-    ci/tools/test_runtime.py \
-    ci/tools/testkit-run.sh.backup \
-    .github/workflows/ci.yml.backup \
-    docs/design.md; do
-    if printf '%s\n' "$path" | "$ROOT/ci/tools/testkit-impact-filter.sh"; then
-        fail "testkit impact filter overmatched: $path"
-    fi
-done
+# Selection coverage lives in ci/tests/test_ci_gate_verdict.py.
 
 printf 'testkit contract: %d scenarios and host guard verified\n' \
     "${#TESTKIT_SCENARIOS_ALL[@]}"
