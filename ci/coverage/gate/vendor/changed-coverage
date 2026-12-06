@@ -17,8 +17,10 @@ import importlib.util
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
+
 import tomllib
 
 GATE = os.path.join("ci", "coverage", "gate", "gate.py")
@@ -35,31 +37,96 @@ def git(root, *args):
     done = subprocess.run(
         ["git", "-C", root, "-c", "core.quotepath=off", *args],
         capture_output=True,
-        text=True,
+        check=False,
     )
     if done.returncode:
-        raise Unavailable(f"git {args[0]} failed: {done.stderr.strip()}")
-    return done.stdout
+        raise Unavailable(f"git {args[0]} failed: {done.stderr.decode(errors='replace').strip()}")
+    # Decode here, not with text=True: universal newlines would turn a lone \r
+    # inside an added line into a line break that could read as a diff header.
+    # Path names are bytes; keep any that are not UTF-8 round-trippable.
+    return done.stdout.decode("utf-8", "surrogateescape")
+
+
+# Every option that changes the `+++ ` headers or hunk line numbers is pinned,
+# so user or repository config (diff.noprefix, diff.mnemonicPrefix,
+# diff.relative, external drivers, textconv) cannot reshape what is parsed.
+DIFF_FORMAT = ("-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative",
+               "--src-prefix=a/", "--dst-prefix=b/")
+C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13,
+             '"': 34, "\\": 92}
+
+
+def header_path(name):
+    """Repo path named by a `+++ ` header; Unavailable when it cannot be read.
+
+    An unread header must never drop the file: before this, any header not
+    starting with `b/` (diff.noprefix, mnemonic `w/`) mapped to None and a
+    changed owned file came out not_applicable.
+    """
+    if name.startswith('"'):
+        # git quote_c_style(): the escapes above and \ooo octal bytes.
+        out, i = bytearray(), 1
+        while i < len(name) and name[i] != '"':
+            if name[i] != "\\":
+                out += name[i].encode("utf-8", "surrogateescape")
+                i += 1
+            elif name[i + 1:i + 2] in C_ESCAPES:
+                out.append(C_ESCAPES[name[i + 1]])
+                i += 2
+            elif re.fullmatch(r"[0-3][0-7]{2}", name[i + 1:i + 4]):
+                out.append(int(name[i + 1:i + 4], 8))
+                i += 4
+            else:
+                raise Unavailable(f"unreadable diff header: +++ {name!r}")
+        if i >= len(name) or name[i + 1:] not in ("", "\t"):
+            raise Unavailable(f"unreadable diff header: +++ {name!r}")
+        name = out.decode("utf-8", "surrogateescape")
+    elif name.endswith("\t"):
+        name = name[:-1]  # git appends a TAB to a name containing a space
+    if not name.startswith("b/") or name == "b/":
+        raise Unavailable(f"unreadable diff header: +++ {name!r}")
+    return name[2:]
 
 
 def changed_lines(root, base):
     """{repo path: changed line numbers} for merge-base..worktree, untracked included."""
     fork = git(root, "merge-base", base, "HEAD").strip()
-    changed, current = {}, None
-    diff = git(root, "diff", "-U0", "--no-color", "--no-ext-diff", fork, "--")
-    for line in diff.splitlines():
-        if line.startswith("+++ "):
-            name = line[4:].rstrip("\t")
-            current = name[2:] if name.startswith("b/") else None
+    changed, current, in_header, named = {}, None, False, False
+    diff = git(root, "diff", *DIFF_FORMAT, fork, "--")
+    # split("\n"), not splitlines(): a form feed or \x1c inside an added line
+    # must not start a new "line" that could read as a header.
+    for line in diff.split("\n"):
+        if line.startswith("diff --git "):
+            in_header, current, named = True, None, False
+        elif line.startswith("+++ ") and in_header:
+            # Only in a file header: inside a hunk this is an added "++ " line.
+            current = None if line == "+++ /dev/null" else header_path(line[4:])
+            named = True
             if current:
                 changed.setdefault(current, set())
-        elif line.startswith("@@") and current:
+        elif line.startswith("@@"):
+            if in_header and not named:
+                raise Unavailable("diff hunk without a +++ file header")
+            in_header = False
+            if current is None:
+                continue
             match = re.search(r"\+(\d+)(?:,(\d+))? @@", line)
+            if not match:
+                raise Unavailable(f"unreadable hunk header in {current}")
             start, count = int(match[1]), int(match[2] or 1)
             # A pure deletion marks the line after the removed text.
             changed[current].update(range(start, start + count) if count else {start + 1})
-    for name in git(root, "ls-files", "-o", "--exclude-standard").splitlines():
-        with open(os.path.join(root, name), errors="replace") as fh:
+    for name in git(root, "ls-files", "-z", "-o", "--exclude-standard").split("\0"):
+        path = os.path.join(root, name)
+        # A dangling symlink, a symlink, a FIFO or a nested repository is not a
+        # source file this gate measures; opening it raised or blocked.
+        try:
+            regular = bool(name) and stat.S_ISREG(os.lstat(path).st_mode)
+        except FileNotFoundError:
+            regular = False  # removed since ls-files: nothing left to measure
+        if not regular:
+            continue
+        with open(path, errors="replace") as fh:
             changed[name] = set(range(1, sum(1 for _ in fh) + 2))
     return changed
 
@@ -92,7 +159,9 @@ def split_problems(problems, changed):
         if match:
             named.add(match[1])
     for problem, match in parsed:
-        if match and "exclusion" not in problem:
+        # The exclusion test reads the message after `path:line: ` only: a path
+        # such as src/exclusion.rs must not turn an advisory line into a gap.
+        if match and "exclusion" not in problem[match.end():]:
             in_diff = int(match[2]) in changed.get(match[1], ())
             (gaps if in_diff else outside).append(problem)
         elif "line(s) never executed" in problem and problem.split(":")[0] in named:
