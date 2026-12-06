@@ -1878,6 +1878,11 @@ class DropReplyMemcached:
     def stop(self) -> None:
         self._running = False
         if self._sock is not None:
+            # Wake a blocked accept() before close() so the port can be reused.
+            try:
+                self._sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             try:
                 self._sock.close()
             except OSError:
