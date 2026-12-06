@@ -23,6 +23,7 @@ import secrets
 import sys
 import tempfile
 
+from ci_asan_observation import publish
 from ci_guard_lifecycle import run_owned, validate_deadlines
 
 
@@ -100,6 +101,8 @@ def observe(directory, command, *, enabled=True, soft=None, hard=600., capture=N
                   "returncode": result["code"]}
         if result["code"] is not None and ready and _publish(run_dir / "termination.json", record):
             decision = consume_termination(json.dumps(record), identity)
+            if decision == "EXITED":
+                publish("observer", {**identity, "returncode": result["code"]})
         _report(f"TERMINATION {decision} run={run_id} receipt={run_dir} reason={result['reason']}")
     return result["status"]
 

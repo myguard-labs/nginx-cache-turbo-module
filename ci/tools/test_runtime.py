@@ -36,6 +36,7 @@ from areas.http import *
 from areas.l2 import *
 from areas.policy import *
 from areas.tune import *
+from ci_asan_observation import REQUESTED, SESSION, RuntimeObservation
 
 # Underscore-prefixed names are NOT re-exported by `import *`, so the
 # private helpers this module actually calls are imported explicitly.
@@ -793,7 +794,7 @@ def _expected_roots(source: bytes, config: dict[str, bool]) -> list[str]:
     return roots
 
 
-def _run_with_outcome(directory, ng, origin, refs, timings, report=None):
+def _run_with_outcome(directory, ng, origin, refs, timings, report=None, *, observation=None):
     """Record and consume one optional process-local outcome without masking errors."""
     journal = None
     path = status = None
@@ -803,11 +804,16 @@ def _run_with_outcome(directory, ng, origin, refs, timings, report=None):
     try:
         source = pathlib.Path(__file__).read_bytes()
         source_id = hashlib.sha256(source).hexdigest()
-        config = dict(zip(("redis", "redis_auth", "redis_tls", "mc",
-                           "redis_tls_untrusted", "redis_tls_expired"),
-                          [ref is not None for ref in refs], strict=True))
-        config["fault_injection"] = ng.fault_injection
-        roots = _expected_roots(source, config)
+        if observation is not None:
+            if source_id != observation.identity["caller"] or run_id != observation.run_id:
+                raise ValueError("ASan source or guard identity changed")
+            roots = observation.roots
+        else:
+            config = dict(zip(("redis", "redis_auth", "redis_tls", "mc",
+                               "redis_tls_untrusted", "redis_tls_expired"),
+                              [ref is not None for ref in refs], strict=True))
+            config["fault_injection"] = ng.fault_injection
+            roots = _expected_roots(source, config)
         run_dir = pathlib.Path(tempfile.mkdtemp(prefix="outcome-", dir=directory))
         path, status = run_dir / "journal", run_dir / "status"
         journal = _OutcomeJournal(str(path), run_id, source_id)
@@ -836,6 +842,8 @@ def _run_with_outcome(directory, ng, origin, refs, timings, report=None):
                 _print_outcome(decision, path, status)
             else:
                 report(decision, path, status)
+    if observation is not None and decision == "SUCCESS":
+        observation.journal = hashlib.sha256(data).hexdigest()
     return decision, path, status
 
 
@@ -860,6 +868,13 @@ def main() -> int:
             _print_outcome(decision, path, status)
 
     try:
+        if os.environ.get(SESSION):
+            roots = _expected_roots(pathlib.Path(__file__).read_bytes(), REQUESTED)
+            observation = RuntimeObservation(args, roots)
+            code = _main(args, report, observation=observation)
+            if code == 0:
+                observation.finished()
+            return code
         return _main(args, report)
     except BaseException:
         if args.outcome_dir:
@@ -867,7 +882,19 @@ def main() -> int:
         raise
 
 
-def _main(args, report) -> int:
+def _observe_fixtures(fixtures):
+    observed = {}
+    for name, fixture in fixtures.items():
+        if fixture is None:
+            raise RuntimeError(f"requested fixture {name} is absent")
+        observed[name] = fixture.observe_ready()
+    # Startup is config-tested; Nginx.observe_ready checks the fault directive
+    # in the config used by the proven live nginx process.
+    observed["fault_injection"] = observed["nginx"]
+    return observed
+
+
+def _main(args, report, *, observation=None) -> int:
     binary = pathlib.Path(args.nginx_binary).resolve()
     module = pathlib.Path(args.module).resolve() if args.module else None
     if not binary.exists():
@@ -975,17 +1002,27 @@ def _main(args, report) -> int:
                         redis_tls, redis_tls_untrusted, redis_tls_expired,
                         _skip))
             if mc is not None:
-                mc.start()
+                mc.start(observe_startup=observation is not None)
             ng.write_config()
             ng.config_test()
             ng.start()
+            if observation is not None:
+                try:
+                    observation.fixtures = _observe_fixtures({
+                        "origin": origin, "redis": redis, "redis_auth": redis_auth,
+                        "redis_tls": redis_tls, "redis_tls_untrusted": redis_tls_untrusted,
+                        "redis_tls_expired": redis_tls_expired, "mc": mc, "nginx": ng,
+                    })
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                    print(f"ASAN FIXTURES unobserved: {error}", flush=True)
             timings: list[tuple[str, float]] | None = [] if args.timings else None
             try:
                 if args.outcome_dir:
                     decision, outcome_path, outcome_status = _run_with_outcome(
                         args.outcome_dir, ng, origin,
                         (redis, redis_auth, redis_tls, mc,
-                         redis_tls_untrusted, redis_tls_expired), timings, report)
+                         redis_tls_untrusted, redis_tls_expired), timings, report,
+                        observation=observation)
                 else:
                     _instrument(origin, timings, globals() if args.timings else None)
                     run_all(ng, origin, redis, redis_auth, redis_tls, mc,

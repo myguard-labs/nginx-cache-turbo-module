@@ -864,6 +864,54 @@ class Nginx:
         except (OSError, ValueError):
             return set()
 
+    def observe_ready(self) -> int:
+        """Check the live executable and topology after config test and startup."""
+        process = self.process
+        if process is None or process.poll() is not None:
+            raise RuntimeError("owned nginx process is not running")
+        pid = process.pid
+        workers = 0 if self.single_process else 4
+        pid_file = self.root / "nginx.pid"
+        deadline = time.monotonic() + 5
+        while process.poll() is None:
+            try:
+                ready = (int(pid_file.read_text()) == pid
+                         and os.path.samefile(f"/proc/{pid}/exe", self.binary)
+                         and self._observation_worker_count(pid) == workers)
+            except (OSError, ValueError):
+                ready = False  # The PID file or proc entry may not be ready yet.
+            if ready and process.poll() is None:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("owned nginx executable, pid file or worker topology mismatch")
+            time.sleep(min(0.05, remaining))
+        else:
+            raise RuntimeError("owned nginx process stopped before readiness")
+        config = (self.root / "conf" / "nginx.conf").read_text()
+        if "cache_turbo_test_restore_alloc_fail on;" not in config:
+            raise RuntimeError("owned nginx did not start with the requested fault config")
+        return pid
+
+    def _observation_worker_count(self, master_pid: int) -> int:
+        # Unlike reload's child set, the observation ignores cache helpers
+        # and workers that have not entered (or have left) the worker role.
+        title = b"nginx: worker process\0"
+        count = 0
+        for pid in self.worker_pids():
+            proc = pathlib.Path("/proc") / str(pid)
+            try:
+                with (proc / "cmdline").open("rb") as cmdline:
+                    if cmdline.read(len(title)) != title:
+                        continue
+                # stat's comm field may contain spaces and parentheses.
+                state, ppid, *_ = (proc / "stat").read_text().rsplit(")", 1)[-1].split()
+                if state not in {"Z", "X"} and ppid == str(master_pid):
+                    count += 1
+            except (OSError, ValueError):
+                continue  # Exited or reaped while sampling /proc.
+        return count
+
     def reload(self, sr_off: bool = False, timeout: float = 20.0) -> None:
         """Rewrite the config and drive a REAL `nginx -s reload`, then block
         until the new worker generation has actually taken over.
@@ -1188,6 +1236,16 @@ class RedisServer:
             stderr=subprocess.STDOUT))
         wait_port(self.port)
         self.cli("FLUSHALL")
+
+    def observe_ready(self) -> int:
+        """The responding authenticated/TLS endpoint must be the owned Redis."""
+        process = self.process
+        if process is None or process.poll() is not None:
+            raise RuntimeError("owned Redis process is not running")
+        reply = self.cli("INFO", "server").splitlines()
+        if process.poll() is not None or f"process_id:{process.pid}" not in reply:
+            raise RuntimeError("Redis protocol response is not from its owned process")
+        return process.pid
 
     def cli(self, *args: str) -> str:
         """Run a redis-cli command against this server; return stdout."""
@@ -1515,14 +1573,44 @@ class MemcachedServer:
         self.binary = binary
         self.port = port
         self.process: subprocess.Popen[str] | None = None
+        self._startup_binding: tuple[subprocess.Popen[str], bytes | OSError] | None = None
 
-    def start(self) -> None:
-        self.process = _track(subprocess.Popen(
+    def start(self, *, observe_startup: bool = False) -> None:
+        self._startup_binding = None
+        process = self.process = _track(subprocess.Popen(
             [str(self.binary), "-l", "127.0.0.1", "-p", str(self.port),
              "-U", "0", "-m", "64"],
             text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
         wait_port(self.port)
-        self.command(b"flush_all\r\n")
+        with socket.create_connection(("127.0.0.1", self.port), 5) as conn:
+            conn.sendall(b"flush_all\r\n")
+            with conn.makefile("rb") as stream:
+                reply = stream.readline(128)
+                if observe_startup and reply == b"OK\r\n":
+                    # The same session must acknowledge the real startup flush
+                    # and identify its responder. Ordinary runs only flush.
+                    try:
+                        conn.sendall(b"stats\r\n")
+                        responder = stream.readline(128)  # First stats line is the PID.
+                    except OSError as error:
+                        # Keep an observation failure separate from flush/startup errors.
+                        self._startup_binding = (process, error.with_traceback(None))
+                    else:
+                        self._startup_binding = (process, responder)
+
+    def observe_ready(self) -> int:
+        """Confirm startup flush acknowledgement and the serving process identity."""
+        binding = self._startup_binding
+        if binding is None:
+            raise RuntimeError("memcached did not acknowledge startup flush")
+        process, reply = binding
+        if self.process is not process or process.poll() is not None:
+            raise RuntimeError("memcached protocol response is not from its owned process")
+        if isinstance(reply, OSError):
+            raise reply.with_traceback(None)
+        if reply != f"STAT pid {process.pid}\r\n".encode():
+            raise RuntimeError("memcached protocol response is not from its owned process")
+        return process.pid
 
     def command(self, payload: bytes, recv: int = 65536) -> bytes:
         """Send a raw text-protocol command, return the (single recv) reply."""
@@ -1570,6 +1658,7 @@ class MemcachedServer:
         raise RuntimeError("total_connections absent from memcached stats")
 
     def stop(self) -> None:
+        self._startup_binding = None
         if self.process is None:
             return
         if self.process.poll() is None:

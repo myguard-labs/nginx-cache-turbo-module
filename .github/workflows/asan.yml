@@ -1,4 +1,4 @@
-# sync-sha: f6c09adf06162f3b62aa5af01b6adb5d039863d1b43b088afcb7d8fcac7dbc7c
+# sync-sha: a40755c3d89a1daa43b7c7c683a5d448948efb67d057b29e979500b9813bae87
 name: ASan and UBSan
 
 # Dedicated ASan+UBSan workflow, PATH-GATED: only runs when a PR/push touches
@@ -167,12 +167,16 @@ jobs:
         # python3 and tee, so nginx (python3's descendant) stays inside the tracked
         # tree. `set -o pipefail` inside that inner bash makes the wrapper's exit
         # status the suite's, not tee's, so a failing suite still fails this step.
+        id: runtime
         run: |
           # Bounded setup/checks and overhead leave the full 3000s guard window.
-          CT_HANG_HARD_SECONDS=3000 bash ci/tools/ci-hang-guard.sh 2700 "$GITHUB_WORKSPACE/ci-hang-artifacts" -- \
+          CT_HANG_HARD_SECONDS=3000 exec python3 ci/tools/ci_asan_observation.py run single \
+            "$GITHUB_WORKSPACE/.build/nginx-${NGINX_VERSION}/objs/nginx" runtime-suite-single.log \
+            bash ci/tools/ci-hang-guard.sh 2700 "$GITHUB_WORKSPACE/ci-hang-artifacts" -- \
             bash -c '
               set -o pipefail
               python3 ci/tools/test_runtime.py \
+                --outcome-dir "$GITHUB_WORKSPACE/ci-hang-artifacts" \
                 --fault-injection \
                 --timings \
                 --single-process \
@@ -185,7 +189,11 @@ jobs:
 
       - name: Assert the requested fixture set actually came up (AUD-TESTFIX1)
         timeout-minutes: 2
-        run: bash ci/tools/assert-fixtures.sh runtime-suite-single.log
+        env:
+          CT_ASAN_RUNTIME: ${{ steps.runtime.outputs.observation }}
+        run: >-
+          python3 ci/tools/ci_asan_observation.py gate single
+          "$GITHUB_WORKSPACE/.build/nginx-${NGINX_VERSION}/objs/nginx" runtime-suite-single.log
 
       - name: Upload hang-capture artifacts
         timeout-minutes: 3
@@ -333,12 +341,16 @@ jobs:
           # test_runtime.py _write_breadcrumb). On an R6b hang the guard copies
           # it to hanging-test.txt so the backtrace is labelled with the culprit.
           CT_TEST_BREADCRUMB: ${{ github.workspace }}/ci-hang-artifacts/current-test.txt
+        id: runtime
         run: |
           # The job budget also covers bounded setup, upload and runner overhead.
-          CT_HANG_HARD_SECONDS=3000 bash ci/tools/ci-hang-guard.sh 2700 "$GITHUB_WORKSPACE/ci-hang-artifacts" -- \
+          CT_HANG_HARD_SECONDS=3000 exec python3 ci/tools/ci_asan_observation.py run multi \
+            "$GITHUB_WORKSPACE/.build/nginx-${NGINX_VERSION}/objs/nginx" runtime-suite-multiworker.log \
+            bash ci/tools/ci-hang-guard.sh 2700 "$GITHUB_WORKSPACE/ci-hang-artifacts" -- \
             bash -c '
               set -o pipefail
               python3 ci/tools/test_runtime.py \
+                --outcome-dir "$GITHUB_WORKSPACE/ci-hang-artifacts" \
                 --fault-injection \
                 --timings \
                 --sanitizer \
@@ -351,7 +363,11 @@ jobs:
 
       - name: Assert the requested fixture set actually came up (AUD-TESTFIX1)
         timeout-minutes: 2
-        run: bash ci/tools/assert-fixtures.sh runtime-suite-multiworker.log
+        env:
+          CT_ASAN_RUNTIME: ${{ steps.runtime.outputs.observation }}
+        run: >-
+          python3 ci/tools/ci_asan_observation.py gate multi
+          "$GITHUB_WORKSPACE/.build/nginx-${NGINX_VERSION}/objs/nginx" runtime-suite-multiworker.log
 
       - name: Upload hang-capture artifacts (multi-worker)
         timeout-minutes: 3

@@ -23,9 +23,10 @@ class WorkflowOutcomeTest(unittest.TestCase):
                 command = step.get('run', '')
                 if 'ci-hang-guard.sh 2700' in command:
                     checked += 1
-                    args = shlex.split(command, comments=True)
-                    self.assertEqual(args[:4], ['CT_HANG_HARD_SECONDS=3000', 'bash',
-                                                'ci/tools/ci-hang-guard.sh', '2700'])
+                    args = [arg for arg in shlex.split(command, comments=True) if arg != '\n']
+                    self.assertEqual(args[:5], ['CT_HANG_HARD_SECONDS=3000', 'exec', 'python3',
+                                                'ci/tools/ci_asan_observation.py', 'run'])
+                    self.assertEqual(args[8:11], ['bash', 'ci/tools/ci-hang-guard.sh', '2700'])
         self.assertEqual(checked, 2)
 
     def test_asan_budgets_cover_all_steps(self):
