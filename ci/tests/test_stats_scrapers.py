@@ -324,6 +324,97 @@ def test_telegraf_points_are_split_by_url_and_errors_name_the_target(text):
     assert ss.observe_telegraf(stray, {key: 2.0}, "openmetrics").errors
 
 
+BAD_URL, GOOD_URL = f"http://{ss.INSTANCE}/bad", f"http://{ss.INSTANCE}/good"
+
+
+@pytest.mark.parametrize("line", [
+    f"2026-01-01T00:00:00Z E! [inputs.prometheus] error reading {BAD_URL}: EOF",
+    f"2026-01-01T00:00:00Z E! [outputs.file] write {BAD_URL} failed",
+])
+def test_telegraf_e_level_line_naming_the_bad_url_counts(line):
+    obs = ss.observe_telegraf(line, {}, "openmetrics")
+    assert obs.log_errors == {ss.BAD}
+
+
+@pytest.mark.parametrize("line", [
+    f"2026-01-01T00:00:00Z I! [agent] error cache check {BAD_URL} ok",   # info, word "error"
+    f"2026-01-01T00:00:00Z W! [inputs.prometheus] error hint for {BAD_URL}",  # warning
+    f"2026-01-01T00:00:00Z E! [inputs.prometheus] error reading {GOOD_URL}: EOF",  # good target
+    json.dumps({"name": "openmetric", "fields": {"cache_turbo_hits": 2}, "timestamp": 1,
+                "tags": {"url": BAD_URL, "note": "error"}}),  # JSON output point, not a log line
+    f"  2026-01-01T00:00:00Z E! [x] {BAD_URL}",  # leading space: not in the timestamp position
+])
+def test_telegraf_non_error_or_other_target_lines_do_not_count(line):
+    obs = ss.observe_telegraf(line, {}, "openmetrics")
+    assert obs.log_errors == set()
+
+
+# --- harness exit contract: KeyError/TypeError from parsing is exit 5 ---------
+
+class _FakeRun:
+    def __init__(self, tmp):
+        self.tmp, self.images, self.log_dir = tmp, [], None
+
+    def create(self, *_a, **_k):
+        return "cid"
+
+    def close(self):
+        pass
+
+
+def _main_run(monkeypatch, tmp_path, leg_fn=None, leg="prometheus-text"):
+    monkeypatch.setattr(ss, "Run", lambda *_a, **_k: _FakeRun(tmp_path))
+    monkeypatch.setattr(ss, "pull", lambda _ref: "ok")
+    monkeypatch.setattr(ss.subprocess, "run", lambda a, **_k: subprocess.CompletedProcess(a, 0))
+    if leg_fn is not None:
+        monkeypatch.setattr(ss, "run_leg", leg_fn)
+    saved = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        return ss.main(["run", "--leg", leg])
+    finally:
+        for sig, handler in saved.items():
+            signal.signal(sig, handler)
+
+
+def _otlp_file(tmp_path, metric_body):
+    envelope = {"resourceMetrics": [{
+        "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": ss.GOOD}}]},
+        "scopeMetrics": [{"metrics": [{"name": "cache_turbo_hits_total", **metric_body}]}]}]}
+    path = tmp_path / "otel.jsonl"
+    path.write_text(json.dumps(envelope) + "\n")
+    return path
+
+
+@pytest.mark.parametrize("metric_body", [
+    {"histogram": {"dataPoints": [{"count": "1"}]}},          # OTLP histogram: no gauge/sum body
+    {"gauge": {"dataPoints": [{"attributes": []}]}},          # gauge point without a value
+    {"sum": {"dataPoints": [{"timeUnixNano": "1"}]}},         # sum point without a value
+])
+def test_otlp_parse_shape_error_is_harness_exit_5(monkeypatch, tmp_path, capsys, metric_body):
+    path = _otlp_file(tmp_path, metric_body)
+    code = _main_run(monkeypatch, tmp_path,
+                     lambda *_a: ss.observe_otel(str(path), {}), leg="prometheus-text")
+    err = capsys.readouterr().err
+    assert code == ss.EXIT_HARNESS == 5
+    assert err.startswith("HARNESS: ") and "Traceback" not in err
+
+
+@pytest.mark.parametrize("inspect_doc", [
+    "[{}]",                                   # missing HostConfig key -> KeyError
+    "[1]",                                    # not an object -> TypeError
+    '[{"HostConfig": "x", "State": {}}]',     # wrong type -> TypeError
+])
+def test_malformed_docker_inspect_is_harness_exit_5(monkeypatch, tmp_path, capsys, inspect_doc):
+    def fake_docker(*args, **_kwargs):
+        return inspect_doc if "inspect" in args else ""
+
+    monkeypatch.setattr(ss, "docker", fake_docker)
+    code = _main_run(monkeypatch, tmp_path)
+    err = capsys.readouterr().err
+    assert code == ss.EXIT_HARNESS == 5
+    assert err.startswith("HARNESS: ") and "Traceback" not in err
+
+
 # --- Remote Write decoder -----------------------------------------------------
 
 def varint(n):
