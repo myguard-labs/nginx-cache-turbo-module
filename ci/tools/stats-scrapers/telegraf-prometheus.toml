@@ -1,0 +1,14 @@
+# Telegraf Prometheus input, one URL per target; points leave as JSON on stdout.
+[agent]
+  interval = "2s"
+  flush_interval = "1s"
+  omit_hostname = true
+
+[[inputs.prometheus]]
+  urls = ["http://127.0.0.1:18080/good", "http://127.0.0.1:18080/bad"]
+  metric_version = 2
+  response_timeout = "1s"
+
+[[outputs.file]]
+  files = ["stdout"]
+  data_format = "json"

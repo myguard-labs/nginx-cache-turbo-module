@@ -12,7 +12,8 @@ import sys
 from ci_impact import FLAGS
 
 REQUIRED = {"changes", "static"}
-CONDITIONAL = {"asan": "asan", "build-test": "build", "lifetime": "lifetime"}
+CONDITIONAL = {"asan": "asan", "build-test": "build", "lifetime": "lifetime",
+               "stats-scrapers": "stats"}
 
 
 def verdict(blob):

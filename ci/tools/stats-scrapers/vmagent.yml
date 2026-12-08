@@ -1,0 +1,13 @@
+# vmagent chooses its own Accept header; it never negotiates OpenMetrics here.
+global:
+  scrape_interval: 2s
+  scrape_timeout: 1s
+scrape_configs:
+  - job_name: ct_good
+    metrics_path: /good
+    static_configs:
+      - targets: ['127.0.0.1:18080']
+  - job_name: ct_bad
+    metrics_path: /bad
+    static_configs:
+      - targets: ['127.0.0.1:18080']

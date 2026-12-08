@@ -1,0 +1,25 @@
+# Offline scrape of the loopback fixture server; OTLP JSON goes to a file.
+receivers:
+  prometheus:
+    config:
+      global:
+        scrape_interval: 2s
+        scrape_timeout: 1s
+      scrape_configs:
+        - job_name: ct_good
+          metrics_path: /good
+          static_configs:
+            - targets: ['127.0.0.1:18080']
+        - job_name: ct_bad
+          metrics_path: /bad
+          static_configs:
+            - targets: ['127.0.0.1:18080']
+exporters:
+  file:
+    path: /scratch/otel.jsonl
+    flush_interval: 1s
+service:
+  pipelines:
+    metrics:
+      receivers: [prometheus]
+      exporters: [file]

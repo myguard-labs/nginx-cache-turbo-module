@@ -1,0 +1,51 @@
+# sync-sha: 7a8a589cef666fe1189b9150035b7e68ba8d98f8e5175df7f6ae25fc63464d93
+name: Stats scrapers
+
+# Ingests the captured stats fixtures through digest-pinned Prometheus, vmagent,
+# Alloy, OTel Collector Contrib and Telegraf images. The harness runs a loopback
+# fixture server inside a --network none holder container's network namespace
+# via `sudo -n nsenter`, which GitHub-hosted ubuntu-latest runners allow; the
+# collectors join that namespace and reach nothing else. Only the pinned images
+# are pulled.
+
+on:
+  workflow_call: {}
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+permissions:
+  contents: read
+
+jobs:
+  stats-scrapers:
+    name: Pinned collectors
+    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+      - name: Run collectors against captured fixtures
+        env:
+          STATS_CI_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: >-
+          python3 ci/tools/stats_scrapers.py run --ci-run-id "$STATS_CI_RUN_ID"
+          --log-dir "$RUNNER_TEMP/stats-scrapers"
+      # A cancelled run may kill the harness before its own cleanup finishes
+      # (cancellation is SIGINT, SIGTERM, then a tree kill) and the self-hosted
+      # runner persists. Remove only the containers labelled with this run's id.
+      - name: Remove this run's containers
+        if: ${{ always() }}
+        env:
+          STATS_CI_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          docker ps -aq --filter "label=myguard.ci-run=${STATS_CI_RUN_ID}" | xargs -r docker rm -fv
+      - name: Upload collector logs
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stats-scrapers-logs
+          path: ${{ runner.temp }}/stats-scrapers
+          if-no-files-found: ignore
+          retention-days: 14

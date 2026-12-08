@@ -1,0 +1,21 @@
+// Offline scrape of the loopback fixture server, forwarded by remote write.
+prometheus.scrape "offline" {
+  targets = [
+    {"__address__" = "127.0.0.1:18080", "__metrics_path__" = "/good", "job" = "ct_good"},
+    {"__address__" = "127.0.0.1:18080", "__metrics_path__" = "/bad", "job" = "ct_bad"},
+  ]
+  forward_to = [prometheus.remote_write.offline.receiver]
+  scrape_interval = "2s"
+  scrape_timeout = "1s"
+  job_name = "offline"
+}
+prometheus.remote_write "offline" {
+  endpoint {
+    url = "http://127.0.0.1:18080/write"
+    queue_config {
+      min_shards = 1
+      max_shards = 1
+      batch_send_deadline = "1s"
+    }
+  }
+}

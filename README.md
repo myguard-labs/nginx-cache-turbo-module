@@ -30,6 +30,7 @@ them live in `ci.yml`'s header comment.
 | [Build&Test](.github/workflows/build-test.yml) | one job: build variants, unit ASan/TSan, strict compile, the runtime driver, then the Test::Nginx preset suite |
 | [CodeQL](.github/workflows/codeql.yml) | CodeQL over the module TU; keeps its own monthly `schedule:` |
 | [CodeQL lifetime](.github/workflows/codeql-lifetime.yml) | Per-PR request-lifetime query gate |
+| [Stats scrapers](.github/workflows/stats-scrapers.yml) | Runs the captured stats fixtures through digest-pinned Prometheus, vmagent, Alloy, OTel Collector Contrib and Telegraf; selected only when stats inputs change |
 | [A/UBSan](.github/workflows/asan.yml) | ASan+UBSan single-process and multi-worker soaks, static `--add-module` build |
 | [CI Deep](.github/workflows/ci-deep.yml) | monthly: long fuzz campaigns, memcheck soak, the nginx/angie compatibility matrix |
 | [Valgrind](.github/workflows/valgrind.yml) | on-demand 60s memcheck soak; the monthly deep workflow carries the scheduled 600s soak |
