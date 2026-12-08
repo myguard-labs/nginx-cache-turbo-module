@@ -23,7 +23,7 @@ body" is asserted).  /ra/ runs without keepalive so every L2 op sends the
 preamble and the armed AUTH/SELECT always fires; there is no pool to desync,
 so its P4 reduces to "the faulted connection is closed".
 
-Every case is judged on the same seven properties (PROPS):
+Every case is judged on the same eight properties (PROPS):
 
   P1-origin   the client gets the origin's latest body for the path, no
               X-Cache header (a planted L2 body is caught by its hash).
@@ -52,6 +52,14 @@ Every case is judged on the same seven properties (PROPS):
               lock channel and degrades to per-box single-flight, never to
               waiting out lock_timeout for a fill nobody owns
               (HARD-L-READLOCK-BULK).
+  P8-reason   cases with Case.reason (preamble families): the refused op is
+              counted exactly once as that `redis` backend_errors reason over
+              the case, and its connection carries no command past AUTH and
+              SELECT (the real command never goes out after a refused
+              preamble).  AUTH and SELECT answer only a CRLF-framed "+..."
+              or "-..." line: another reply type, or a success line ending
+              in a bare LF or carrying a stray CR, is `protocol`
+              (CT-REDIS-PREAMBLE-OK-BARE-LF).
 
 A case whose armed command never reaches the peer did not exercise its fault:
 it fails H-fired (outside PROPS), which no KNOWN_RED row can waive.
@@ -107,7 +115,7 @@ from test_runtime_base import *
 from test_runtime_base import _admin_stat, _errlog_window_start
 
 PROPS = ("P1-origin", "P2-no-l1", "P3-sanitizer", "P4-closed", "P5-latency",
-         "P6-errlog", "P7-lock")
+         "P6-errlog", "P7-lock", "P8-reason")
 
 TIMEOUT_MS = 300          # cache_turbo_redis timeout= on every location
 #                           but the re-arm probes' /rs/ and /ms/
@@ -180,6 +188,9 @@ class Case:
     # Lock family only (P7-lock): the reply means "a peer holds the lock", so
     # the request must wait for that peer's fill; False: it must not wait.
     lock_held: bool = False
+    # Preamble families only (P8-reason): the `redis` backend_errors reason
+    # the refused AUTH/SELECT op must be counted under; "" = not asserted.
+    reason: str = ""
 
 
 @dataclass
@@ -302,7 +313,9 @@ def _common(fam: str, ok: bytes) -> list[Case]:
         Case(f"{up}-TYPE-SIMPLE", fam, _s(b"+OK\r\n"), expect_close=False)
         if fam == "del" else
         Case(f"{up}-TYPE-INT", fam, _s(b":1\r\n"), expect_close=strict_type,
-             admin=fail),
+             admin=fail,
+             # AUTH/SELECT never answer an integer (P8-reason).
+             reason="protocol" if fam in PREAMBLE_FAMILIES else ""),
         Case(f"{up}-TYPE-NULLARR", fam, _s(b"*-1\r\n"),
              expect_close=strict_type, admin=fail),
         Case(f"{up}-TYPE-RESP3-NULL", fam, _s(b"_\r\n"), admin=fail),
@@ -387,6 +400,23 @@ def _common(fam: str, ok: bytes) -> list[Case]:
             lambda p: hp.Step(reply=b"+OK\r\n+OK\r\n" + p.same),
             needs_planted=True,
             note="pre-answered SELECT + GET in the AUTH reply"))
+    return cases
+
+
+def _preamble_cases() -> list[Case]:
+    """CT-REDIS-PREAMBLE-OK-BARE-LF: AUTH and SELECT answer a CRLF-framed
+    simple string or an error.  A success line ending in a bare LF or one
+    with a stray CR fails the op as `protocol` before the real command goes
+    out (P8-reason; the wrong reply type is the *-TYPE-INT case)."""
+    cases = []
+    for fam in ("auth", "select"):
+        up = fam.upper()
+        cases += [
+            Case(f"{up}-OK-BARE-LF", fam, _s(b"+OK\n"), reason="protocol",
+                 note="success line without its CR"),
+            Case(f"{up}-OK-STRAY-CR", fam, _s(b"+O\rK\r\n"),
+                 reason="protocol", note="CR inside the success line"),
+        ]
     return cases
 
 
@@ -532,6 +562,7 @@ def build_cases() -> list[Case]:
     cases += _common("lock", b"+OK\r\n")
     cases += _common("auth", b"+OK\r\n")
     cases += _common("select", b"+OK\r\n")
+    cases += _preamble_cases()
     cases += _common("del", b":1\r\n")
     cases += _common("scan", SCAN_OK)
     cases += _common("sscan", SCAN_OK)
@@ -1028,6 +1059,34 @@ def lock_verdict_problem(case: Case, waits_delta: int) -> str | None:
             f"{waits_delta} (parked for a fill nobody owns)")
 
 
+_PREAMBLE_VERBS = frozenset({b"AUTH", b"SELECT"})
+
+
+def _redis_reason_count(rig: _Rig, reason: str) -> int:
+    """Sum of the vhost `redis` backend_errors[reason] counters of zone hl."""
+    _, b, _ = fetch(rig.node.port, "/_hl")
+    return sum(int(s["backend_errors"]["redis"][reason])
+               for s in json.loads(b).get("vhosts", []))
+
+
+def reason_problem(case: Case, delta: int,
+                   later: list[hp.Command]) -> str | None:
+    """P8-reason: the refused preamble op counts once under case.reason and
+    its connection carries nothing past AUTH/SELECT (`later`: the commands
+    after the faulted one on its connection)."""
+    if not case.reason:
+        return None
+    past = [c for c in later
+            if not c.args or c.args[0].upper() not in _PREAMBLE_VERBS]
+    if past:
+        sent = [c.line[:40] for c in past]
+        return f"preamble refusal not enforced: the op went on to {sent}"
+    if delta != 1:
+        return (f"redis.{case.reason} delta {delta} over the case (want "
+                "exactly 1: the refused preamble op)")
+    return None
+
+
 def validate_only(only: set[str] | None, ids: list[str]) -> None:
     unknown = sorted((only or set()) - set(ids))
     if unknown:
@@ -1054,6 +1113,7 @@ def _run_case(rig: _Rig, case: Case, planted: Planted | None,
         assert st == 200, f"{case.id}: seed {path}: {st}"
     hits0 = _admin_stat(rig.node, "l2_hits", "/_hl")
     waits0 = _admin_stat(rig.node, "lock_waits", "/_hl")
+    reason0 = _redis_reason_count(rig, case.reason) if case.reason else 0
     log0 = _errlog_window_start(rig.node)
     san0 = _sanitizer_count(rig)
     workers0 = rig.worker_pids()
@@ -1161,6 +1221,12 @@ def _run_case(rig: _Rig, case: Case, planted: Planted | None,
         if case.expect_reuse and not cmds[idx + 1:]:
             fail["P4-closed"] = (f"conn {fire.cmd.conn}: reply was not "
                                  "accepted (no later command on it)")
+        if case.reason:
+            problem = reason_problem(
+                case, _redis_reason_count(rig, case.reason) - reason0,
+                cmds[idx + 1:])
+            if problem:
+                fail["P8-reason"] = problem
 
     hits1 = _admin_stat(rig.node, "l2_hits", "/_hl")
     if hits1 != hits0:

@@ -2934,7 +2934,8 @@ ngx_http_cache_turbo_redis_write(ngx_event_t *wev)
 
 /*
  * Consume the AUTH/SELECT preamble replies (each a one-line +OK / -ERR), then
- * send the real command. A '-' reply (auth failed, wrong db) fails the op. The
+ * send the real command. A '-' reply (auth failed, wrong db) fails the op, and
+ * so does any line that is not a CRLF-framed '+' simple string (PROTOCOL). The
  * replies are tiny and arrive together, so the fixed recv[] scratch suffices;
  * we only ever need to count CRLF-terminated lines.
  */
@@ -3020,6 +3021,21 @@ ngx_http_cache_turbo_redis_read_preamble(ngx_event_t *rev)
                      == NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER)
                     ? NGX_HTTP_CACHE_TURBO_L2_REASON_AUTH_TLS
                     : NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+                ngx_http_cache_turbo_redis_op_fail(op);
+                return;
+            }
+            /* AUTH and SELECT answer a simple string or an error, nothing
+             * else (no HELLO, so RESP2). A success line is "+...\r\n": any
+             * other reply type, a bare LF or a stray CR in the line is a
+             * framing violation, refused before the command goes out. *p is
+             * '+' here, so crlf > p and crlf[-1] is inside the line. */
+            if (*p != '+' || crlf[-1] != CR
+                || ngx_strlchr(p + 1, crlf - 1, CR) != NULL)
+            {
+                ngx_log_error(NGX_LOG_ERR, c->log, 0,
+                    "cache_turbo: redis AUTH/SELECT reply malformed");
+                ngx_http_cache_turbo_l2_reason(op,
+                    NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
                 ngx_http_cache_turbo_redis_op_fail(op);
                 return;
             }

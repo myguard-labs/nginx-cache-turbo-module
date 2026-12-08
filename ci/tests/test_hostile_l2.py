@@ -379,6 +379,39 @@ def test_mcget_crlf_split_must_be_accepted() -> None:
         "CTRL-REARM-DRIP-INSIDE", "CTRL-MC-REARM-DRIP-INSIDE"}
 
 
+def test_preamble_framing_cases_assert_protocol() -> None:
+    """CT-REDIS-PREAMBLE-OK-BARE-LF: a bare-LF or stray-CR success line and
+    a wrong reply type in the AUTH/SELECT preamble are `protocol`."""
+    planted = hl.Planted(b"", b"", b"", key=b"hl:k")
+    want = {"OK-BARE-LF": b"+OK\n", "OK-STRAY-CR": b"+O\rK\r\n",
+            "TYPE-INT": b":1\r\n"}
+    for fam in ("AUTH", "SELECT"):
+        for tail, reply in want.items():
+            c = next(c for c in CASES if c.id == f"{fam}-{tail}")
+            assert c.family == fam.lower() and c.expect_close, c.id
+            assert c.reason == "protocol", c.id
+            assert c.step(planted).reply == reply, c.id
+    reasoned = {c.id for c in CASES if c.reason}
+    assert reasoned == {f"{f}-{t}" for f in ("AUTH", "SELECT") for t in want}
+    assert all(c.family in hl.PREAMBLE_FAMILIES for c in CASES if c.reason)
+    assert "P8-reason" in hl.PROPS
+
+
+def test_reason_problem() -> None:
+    c = next(c for c in CASES if c.id == "AUTH-OK-BARE-LF")
+    select = _cmd(b"SELECT", b"2")
+    get = _cmd(b"GET", b"hl:k")
+    assert hl.reason_problem(c, 1, []) is None
+    assert hl.reason_problem(c, 1, [select]) is None     # same pipeline
+    assert "delta 0" in hl.reason_problem(c, 0, [select])  # not counted
+    assert "delta 2" in hl.reason_problem(c, 2, [])
+    assert "went on to" in hl.reason_problem(c, 1, [select, get])
+    assert "went on to" in hl.reason_problem(c, 0, [get])
+    assert "went on to" in hl.reason_problem(c, 1, [_cmd()])
+    plain = next(c for c in CASES if c.id == "AUTH-CRLF-SPLIT")
+    assert hl.reason_problem(plain, 0, [select, get]) is None
+
+
 def test_fire_publishes_command_and_time_together() -> None:
     """The armed record carries command and timestamp as one value; there is
     no separate field a reader could see unset."""
