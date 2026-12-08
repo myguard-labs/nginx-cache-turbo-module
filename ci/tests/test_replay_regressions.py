@@ -218,6 +218,28 @@ class ReplayRegressionsTest(unittest.TestCase):
         r = self.run_script(d, FUZZ_BIN_DIR=str(bins))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
+    def test_relative_bin_dir_is_relative_to_the_caller(self):
+        # A relative TMPDIR makes the hook's FUZZ_BIN_DIR relative to the
+        # caller's directory, not to ci/fuzz (the script cds there).
+        d = self.make({"fuzz_a": {"u1": "ok"}})
+        bins = d / "elsewhere"
+        bins.mkdir()
+        shutil.move(str(d / "fuzz_a"), str(bins / "fuzz_a"))
+        r = self.run_script(d, cwd=d.parent, FUZZ_BIN_DIR=f"{d.name}/elsewhere")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("all 1 corpus seed(s) replayed clean", r.stdout)
+
+    def test_dot_slash_and_trailing_slash_corpus_columns_find_tracked_seeds(self):
+        for spelling in ("./corp_fuzz_a", "corp_fuzz_a/", ".//corp_fuzz_a//", "././corp_fuzz_a"):
+            with self.subTest(spelling=spelling):
+                d = self.make({"fuzz_a": {"u1": "ok"}}, {"fuzz_a": {"01_x": "ok", "02_y": "ok"}})
+                self.git_track(d, "corp_fuzz_a/01_x", "corp_fuzz_a/02_y")
+                tsv = d / "targets.tsv"
+                tsv.write_text(tsv.read_text().replace("\tcorp_fuzz_a\t", f"\t{spelling}\t"))
+                r = self.run_script(d)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("all 2 corpus seed(s) replayed clean", r.stdout)
+
     def test_real_corpus_has_seeds_for_every_target(self):
         for row in (FUZZ / "targets.tsv").read_text().splitlines()[1:]:
             if not row or row.startswith("#"):

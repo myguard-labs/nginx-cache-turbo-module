@@ -36,6 +36,15 @@ done
 if [ -n "${GIT_DIR:-}" ] && [ -z "${GIT_WORK_TREE:-}" ]; then
   export GIT_WORK_TREE="$PWD"
 fi
+# An explicit relative FUZZ_BIN_DIR is relative to the caller (the commit hook
+# builds into a mktemp dir under a possibly relative TMPDIR): resolve it
+# before the cd below. Unset keeps the script directory.
+if [ -n "${FUZZ_BIN_DIR:-}" ]; then
+  case "$FUZZ_BIN_DIR" in
+    /*) ;;
+    *) FUZZ_BIN_DIR="$PWD/$FUZZ_BIN_DIR" ;;
+  esac
+fi
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
 bindir="${FUZZ_BIN_DIR:-.}"
@@ -108,14 +117,20 @@ if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/n
   use_git=1
 fi
 list_seeds() {
+  # The registry may spell the corpus `./corpus` or `corpus/`; git prints
+  # `corpus/NN_x`, so normalize (collapse //, drop leading ./ and trailing /)
+  # for both the pathspec and the prefix compare.
+  local c
+  c="$(printf '%s\n' "$1" | sed -e 's#//*#/#g' -e ':a' -e 's#^\./\(.\)#\1#' -e 'ta' -e 's#/*$##')"
+  [ -n "$c" ] || c=.
   if [ "$use_git" -eq 1 ]; then
     # Plain directory pathspec filtered by awk, not `:(glob)` magic: a caller
     # exporting GIT_LITERAL_PATHSPECS would turn the magic into a literal name.
-    git ls-files -z -- "${1%/}/" | tr '\0' '\n' \
-      | awk -v d="${1%/}/" 'index($0, d) == 1 && substr($0, length(d) + 1) ~ /^[0-9][0-9]_[^\/]*$/' \
+    git ls-files -z -- "$c/" | tr '\0' '\n' \
+      | awk -v d="$c/" 'index($0, d) == 1 && substr($0, length(d) + 1) ~ /^[0-9][0-9]_[^\/]*$/' \
       | sort
   else
-    find "$1" -maxdepth 1 -type f -name '[0-9][0-9]_*' | sort
+    find "$c" -maxdepth 1 -type f -name '[0-9][0-9]_*' | sort
   fi
 }
 seeds=0
