@@ -1525,6 +1525,35 @@ main(void)
     failures += check_reader_open_fixture(
         "drain +OK then bad-ending -ERR, peer open -> protocol at once", 2,
         "+OK\r\n-ERR x\n", 2, 1, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+
+    /* CT-REDIS-LOCK-DRAIN-FRAMING: the same holds for every reply line the
+     * lock and drain frame: a bare LF, or a CR not followed by LF, in a "+",
+     * ":" or length line is refused at once, never waited on. */
+    {
+        static const char *const bad_line[] = {
+            "+OK\n", "+O\nK\r\n", "+O\rK\r\n", "+OK\rX",
+            ":1\n", ":1\n2\r\n", ":1\r2\r\n", "$-1\rX", "*1\r\n+O\rK\r\n"
+        };
+        size_t  i;
+
+        for (i = 0; i < sizeof(bad_line) / sizeof(bad_line[0]); i++) {
+            failures += check_reader_open_fixture(
+                "lock bad line ending, peer open -> protocol at once", 1,
+                bad_line[i], 0, 1, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+            failures += check_reader_open_fixture(
+                "drain bad line ending, peer open -> protocol at once", 2,
+                bad_line[i], 1, 1, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+        }
+    }
+    failures += check_reader_open_fixture(
+        "drain +OK then stray CR, peer open -> protocol at once", 2,
+        "+OK\r\n+O\rK\r\n", 2, 1, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+    failures += check_reader_open_fixture("lock +OK ending on CR waits", 1,
+        "+OK\r", 0, 0, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+    failures += check_reader_open_fixture("drain :1 ending on CR waits", 2,
+        ":1\r", 1, 0, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+    failures += check_reader_open_fixture("drain :1 -> pooled", 2,
+        ":1\r\n", 1, 1, 1, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
     failures += check_reader_open_fixture("lock -ERR ending on CR waits", 1,
         "-ERR bad\r", 0, 0, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
     failures += check_reader_open_fixture("drain -ERR ending on CR waits", 2,

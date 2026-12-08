@@ -391,10 +391,31 @@ def test_preamble_framing_cases_assert_protocol() -> None:
             assert c.family == fam.lower() and c.expect_close, c.id
             assert c.reason == "protocol", c.id
             assert c.step(planted).reply == reply, c.id
-    reasoned = {c.id for c in CASES if c.reason}
+    reasoned = {c.id for c in CASES
+                if c.reason and c.family in hl.PREAMBLE_FAMILIES}
     assert reasoned == {f"{f}-{t}" for f in ("AUTH", "SELECT") for t in want}
-    assert all(c.family in hl.PREAMBLE_FAMILIES for c in CASES if c.reason)
     assert "P8-reason" in hl.PROPS
+
+
+LINE_END = {"PLUS-LF-INSIDE": b"+O\nK\r\n", "PLUS-LF-END": b"+OK\n",
+            "PLUS-STRAY-CR": b"+O\rK\r\n"}
+
+
+def test_lock_drain_line_end_cases_assert_protocol() -> None:
+    """CT-REDIS-LOCK-DRAIN-FRAMING: a bare LF or a stray CR in the reply
+    line read by the SET drain or the lock reader is `protocol` (never a
+    timeout), and the connection is closed."""
+    planted = hl.Planted(b"", b"", b"", key=b"hl:k")
+    for fam in ("SET", "LOCK"):
+        for tail, reply in LINE_END.items():
+            c = next(c for c in CASES if c.id == f"{fam}-{tail}")
+            assert c.family == fam.lower() and c.expect_close, c.id
+            assert c.reason == "protocol" and not c.lock_held, c.id
+            assert not c.expect_reuse, c.id
+            assert c.step(planted).reply == reply, c.id
+    reasoned = {c.id for c in CASES
+                if c.reason and c.family not in hl.PREAMBLE_FAMILIES}
+    assert reasoned == {f"{f}-{t}" for f in ("SET", "LOCK") for t in LINE_END}
 
 
 def test_reason_problem() -> None:
@@ -410,6 +431,12 @@ def test_reason_problem() -> None:
     assert "went on to" in hl.reason_problem(c, 1, [_cmd()])
     plain = next(c for c in CASES if c.id == "AUTH-CRLF-SPLIT")
     assert hl.reason_problem(plain, 0, [select, get]) is None
+    # Outside the preamble only the count is judged: a later command on
+    # the connection is P4's business, not a preamble bypass.
+    lock = next(c for c in CASES if c.id == "LOCK-PLUS-STRAY-CR")
+    assert hl.reason_problem(lock, 1, [get]) is None
+    assert "delta 0" in hl.reason_problem(lock, 0, [])
+    assert "delta 2" in hl.reason_problem(lock, 2, [])
 
 
 def test_fire_publishes_command_and_time_together() -> None:
