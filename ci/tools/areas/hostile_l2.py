@@ -151,8 +151,11 @@ MARK = b"HL2JUNK"         # payload marker: must never be echoed into the log
 PREFIX = "hl:"
 # The INFO line every redis read path logs when its read deadline fires
 # (src/ngx_http_cache_turbo_redis.c: "redis read/SCAN/SSCAN/... timed out",
-# and the SSCAN "read timer fired on a SUSPENDED walk" variant).
-TIMEOUT_LOG = re.compile(r"cache_turbo: redis .*(?:timed out|read timer fired)")
+# and the SSCAN "read timer fired on a SUSPENDED walk" variant). The write
+# deadline ("redis write timed out") and the TLS handshake deadline are not
+# read deadlines and must not match.
+TIMEOUT_LOG = re.compile(r"cache_turbo: redis (?:read|GET|SCAN|SSCAN|lock|"
+                         r"AUTH/SELECT) .*?(?:timed out|read timer fired)")
 # Admin cases the read deadline must cut: a drip slower than the deadline,
 # no reply at all, and a length header announcing more bytes than the peer
 # ever sends (the reader waits for the rest until the deadline).

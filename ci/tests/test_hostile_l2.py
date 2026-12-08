@@ -545,6 +545,16 @@ _INFO = "2026/12/09 00:00:00 [info] 7#7: *3 "
     ("DEL-NEVER", [_INFO + "cache_turbo: redis read timed out"], None),
     ("SCAN-LEN-OVER-MAX", [_INFO + "cache_turbo: redis SCAN timed out"],
      None),
+    # Write and TLS handshake deadlines are not read deadlines: no match.
+    ("DEL-NEVER", [_INFO + "cache_turbo: redis write timed out "
+                   "(110: Connection timed out)"], "never cut"),
+    ("DEL-NEVER", [_INFO + "cache_turbo: redis TLS handshake timed out"],
+     "never cut"),
+    ("SCAN-LEN-NEG2", [_INFO + "cache_turbo: redis write timed out"], None),
+    ("SCAN-LEN-NEG2", [_INFO + "cache_turbo: redis TLS handshake timed out"],
+     None),
+    ("DEL-NEVER", [_INFO + "cache_turbo: redis AUTH/SELECT timed out"], None),
+    ("DEL-NEVER", [_INFO + "cache_turbo: redis lock timed out"], None),
     # Not an admin case: nothing asserted either way.
     ("GET-NEVER", [], None),
     ("GET-NEVER", [_INFO + "cache_turbo: redis GET timed out"], None),
@@ -566,8 +576,14 @@ def test_timeout_log_matches_every_redis_timeout_line() -> None:
              for err, lit in calls]
     hits = [t for err, t in timed if err == "NGX_ETIMEDOUT"]
     assert len(hits) >= 5           # read, write, AUTH/SELECT, SCAN, SSCAN
+    # The write and TLS handshake deadlines are not read deadlines.
+    not_read = [t for t in hits if "write timed out" in t or "TLS" in t]
+    assert len(not_read) >= 2       # redis_write + both TLS handshake sites
     for text in hits:
-        assert hl.TIMEOUT_LOG.search(text), text
+        if text in not_read:
+            assert not hl.TIMEOUT_LOG.search(text), text
+        else:
+            assert hl.TIMEOUT_LOG.search(text), text
     for err, text in timed:
         if err != "NGX_ETIMEDOUT":
             assert not hl.TIMEOUT_LOG.search(text), text
