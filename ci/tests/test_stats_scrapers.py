@@ -10,7 +10,9 @@ control), the Remote Write decoder and the CLI refusal paths.
 
 import importlib.util
 import json
+import os
 import re
+import signal
 import struct
 import subprocess
 import sys
@@ -275,7 +277,10 @@ def test_negotiation_requires_openmetrics_to_be_preferred():
     assert ss.negotiation_failures(
         leg, [request(p, flipped, om) for p in ("/good", "/bad") for _ in range(3)])
     assert ss.negotiation_failures(leg, seen[:5])  # too few scrapes
-    assert ss.negotiation_failures(leg, [request("/good", good, "text/plain", 200)] * 3)
+    # One wrong content type on an otherwise passing set: only the format check can fail.
+    wrong = [dict(r) for r in seen]
+    wrong[0]["content_type"] = "text/plain"
+    assert ss.negotiation_failures(leg, wrong) == ["/good answered 200 text/plain"]
 
 
 def test_negotiate_picks_the_highest_weighted_offer():
@@ -291,13 +296,13 @@ def test_negotiate_picks_the_highest_weighted_offer():
 def test_sink_observation_filters_names_and_checks_instance(text):
     key = next(iter(text["expected"]))
     row = {"labels": {"__name__": key[0], "job": ss.GOOD, "instance": ss.INSTANCE, **dict(key[1])},
-           "values": [text["expected"][key], "NaN"]}
+           "values": [text["expected"][key], "NaN"], "timestamps": [1000, 2000]}
     other = {"labels": {"__name__": "scrape_duration_seconds", "job": ss.GOOD,
-                        "instance": ss.INSTANCE}, "values": [0.1]}
+                        "instance": ss.INSTANCE}, "values": [0.1], "timestamps": [1000]}
     wrong = {"labels": {"__name__": key[0], "job": ss.GOOD, "instance": "elsewhere:1"},
-             "values": [1.0]}
+             "values": [1.0], "timestamps": [1000]}
     obs = ss.observe_sink([{"path": "/write", "series": [row, other]}])
-    assert obs.series[ss.GOOD] == {key: {text["expected"][key]}} and not obs.errors
+    assert obs.series[ss.GOOD] == {key: {1000: [text["expected"][key]]}} and not obs.errors
     assert ss.observe_sink([{"path": "/write", "series": [wrong]}]).errors
     assert ss.observe_sink([{"path": "/write", "error": "bad frame"}]).errors == ["bad frame"]
 
@@ -314,7 +319,7 @@ def test_telegraf_points_are_split_by_url_and_errors_name_the_target(text):
              "tags": {"url": f"http://{ss.INSTANCE}/good", "zone": "zone"}}
     log = json.dumps(point) + f"\n2026-01-01T00:00:00Z E! error reading http://{ss.INSTANCE}/bad: EOF\n"
     obs = ss.observe_telegraf(log, {key: 2.0}, "openmetrics")
-    assert obs.series[ss.GOOD] == {key: {2.0}} and obs.log_errors == {ss.BAD}
+    assert obs.series[ss.GOOD] == {key: {1: [2.0]}} and obs.log_errors == {ss.BAD}
     stray = json.dumps(dict(point, tags={"url": "http://elsewhere/good"}))
     assert ss.observe_telegraf(stray, {key: 2.0}, "openmetrics").errors
 
@@ -335,9 +340,10 @@ def field(number, payload):
     return varint(number << 3 | 2) + varint(len(payload)) + payload
 
 
-def write_payload(name, value):
+def write_payload(name, value, stamp=None):
     label = field(1, field(1, b"__name__") + field(2, name.encode()))
-    sample = field(2, varint(1 << 3 | 1) + struct.pack("<d", value))
+    stamp_field = b"" if stamp is None else varint(2 << 3) + varint(stamp)
+    sample = field(2, varint(1 << 3 | 1) + struct.pack("<d", value) + stamp_field)
     block = field(1, label + sample)
     assert len(block) <= 60  # short literal form: the tag carries length - 1
     return varint(len(block)) + bytes([(len(block) - 1) << 2]) + block
@@ -345,7 +351,10 @@ def write_payload(name, value):
 
 def test_remote_write_decoder_round_trip_and_truncation():
     series = list(ss.write_request(write_payload("cache_turbo_hits_total", 2.0)))
-    assert series == [{"labels": {"__name__": "cache_turbo_hits_total"}, "values": [2.0]}]
+    assert series == [{"labels": {"__name__": "cache_turbo_hits_total"}, "values": [2.0],
+                       "timestamps": [0]}]
+    stamped = list(ss.write_request(write_payload("cache_turbo_hits_total", 2.0, 1700000000123)))
+    assert stamped[0]["timestamps"] == [1700000000123]
     nan = list(ss.write_request(write_payload("up", float("nan"))))
     assert nan[0]["values"] == ["NaN"]
     with pytest.raises(ValueError):
@@ -355,3 +364,190 @@ def test_remote_write_decoder_round_trip_and_truncation():
 def test_names_in_repo_match_the_documented_exit_codes():
     assert re.search(r"Exit codes: 0 green, 2 .*3 accept .*4 reject .*5 harness",
                      " ".join(ss.__doc__.split()))
+
+
+# --- one scrape never carries a sample twice (CodeRabbit 4835851200) ---------
+
+def test_duplicate_sample_within_one_scrape_is_red_but_one_per_scrape_is_green(text):
+    expected = text["expected"]
+    key = next(iter(expected))
+    # one sample at each of several timestamps: green
+    scrapes = ss.Observation()
+    for key_, value in expected.items():
+        for stamp in (1000, 3000, 5000):
+            scrapes.add(ss.GOOD, key_[0], key_[1], value, stamp)
+    scrapes.add(ss.GOOD, "up", (), 1.0)
+    assert ss.accept_failures(scrapes, expected, True) == []
+    # the same sample twice at one timestamp: red (control: duplicate-sample)
+    scrapes.add(ss.GOOD, key[0], key[1], expected[key], 3000)
+    failures = ss.accept_failures(scrapes, expected, True)
+    assert failures == [f"duplicate sample {ss.key_text(key)} x2 at timestamp 3000"]
+
+
+def test_duplicate_on_the_bad_target_is_red_for_omit_and_accept_all(text):
+    expected, corrupted = text["expected"], text["corrupted"]
+    kept = {k: v for k, v in expected.items() if k != corrupted}
+    for mode, delivered, bad_key in (("omit", kept, corrupted), ("accept-all", expected, None)):
+        obs = observation(expected, bad=delivered, bad_up=1.0)
+        assert ss.reject_failures(obs, expected, mode, bad_key, True) == []
+        key = next(iter(delivered))
+        obs.add(ss.BAD, key[0], key[1], delivered[key])
+        assert ss.reject_failures(obs, expected, mode, bad_key, True) == [
+            f"duplicate sample {ss.key_text(key)} x2 at timestamp None"]
+
+
+def test_otel_and_telegraf_points_keep_their_timestamps(text):
+    key = ss.sample_key("cache_turbo_hits_total", [("zone", "zone")])
+    point = {"name": "openmetric", "fields": {"cache_turbo_hits": 2}, "timestamp": 7,
+             "tags": {"url": f"http://{ss.INSTANCE}/good", "zone": "zone"}}
+    obs = ss.observe_telegraf("\n".join([json.dumps(point)] * 2), {key: 2.0}, "openmetrics")
+    assert obs.series[ss.GOOD] == {key: {7: [2.0, 2.0]}}
+    assert ss.duplicate_failures(obs.series[ss.GOOD])
+
+
+# --- label escapes are decoded before comparing (CodeRabbit 4835851195) ------
+
+def test_label_escapes_are_decoded_and_plain_labels_untouched():
+    raw = b'cache_turbo_a{zone="a\\\\b",vhost="q\\"r",backend="x\\ny",reason="plain"} 1\n'
+    (name, labels), = ss.parse_samples(raw)
+    assert name == "cache_turbo_a"
+    assert dict(labels) == {"zone": "a\\b", "vhost": 'q"r', "backend": "x\ny", "reason": "plain"}
+    assert ss.unescape_label(b"a\\\\nb") == "a\\nb"  # an escaped backslash then a literal n
+    assert ss.unescape_label(b"plain") == "plain"
+
+
+# --- cleanup sweeps every resource (CodeRabbit 4835851206) -------------------
+
+def test_close_sweeps_everything_when_one_removal_times_out(monkeypatch, tmp_path):
+    calls = []
+
+    def fake_docker(*args, check=True, timeout=120):
+        calls.append(args)
+        if args[:2] == ("rm", "-fv") and args[2] == "second":
+            raise subprocess.TimeoutExpired(["docker", *args], timeout)
+        return ""
+
+    monkeypatch.setattr(ss, "docker", fake_docker)
+    monkeypatch.chdir(tmp_path)
+    run = ss.Run(None, True)
+    run.containers, run.images = ["first", "second", "third"], ["img-a", "img-b"]
+    scratch = run.tmp
+    with pytest.raises(RuntimeError, match="cleanup incomplete: remove container second"):
+        run.close()
+    removed = [c[2] for c in calls if c[:2] == ("rm", "-fv")]
+    assert removed == ["third", "second", "first"]  # the timeout did not stop the sweep
+    assert [c[2] for c in calls if c[:2] == ("image", "rm")] == ["img-a", "img-b"]
+    assert not scratch.exists()
+
+
+def test_close_is_quiet_when_every_removal_works(monkeypatch):
+    monkeypatch.setattr(ss, "docker", lambda *a, **k: "")
+    run = ss.Run(None, False)
+    run.containers = ["only"]
+    run.close()
+    assert not run.tmp.exists()
+
+
+# --- the early collector log is kept (CodeRabbit 4835851212) -----------------
+
+def test_collector_log_is_saved_before_the_early_exit_error(tmp_path):
+    leg = ss.LEGS[0]
+    run = ss.Run(tmp_path / "logs", False)
+    try:
+        with pytest.raises(RuntimeError, match="stopped or never scraped"):
+            ss.check_collector(run, leg, True, "false", "line one\n" * 400 + "last line\n")
+        saved = (tmp_path / "logs" / f"{leg.name}.collector.log").read_text()
+        assert saved.count("line one") == 400 and saved.endswith("last line\n")  # not truncated
+        ss.check_collector(run, leg, True, "true", "ok\n")  # running and scraped: no error
+    finally:
+        run.close()
+
+
+# --- --image must be the pin of its own collector (CodeRabbit 4835851221/26) -
+
+def cli(*args):
+    return subprocess.run([sys.executable, str(TOOL), "run", *args],
+                          capture_output=True, text=True, check=False)
+
+
+def test_image_option_must_equal_its_own_pin():
+    other = ss.PINS["vmagent"]
+    result = cli("--image", f"prometheus={other}")
+    assert result.returncode == ss.EXIT_USAGE and "not the pin of prometheus" in result.stderr
+    assert ss.validate_image("prometheus", ss.PINS["prometheus"]) == ss.PINS["prometheus"]
+    with pytest.raises(ss.PinError):
+        ss.validate_image("prometheus", other)
+
+
+def test_every_repeated_image_option_is_validated():
+    good = f"prometheus={ss.PINS['prometheus']}"
+    for bad in (f"vmagent={ss.PINS['alloy']}", "alloy=docker.io/grafana/alloy:latest"):
+        for order in ((good, bad), (bad, good)):
+            args = [x for item in order for x in ("--image", item)]
+            result = cli(*args)
+            assert result.returncode == ss.EXIT_USAGE, (order, result.stderr)
+    with pytest.raises(SystemExit) as exc:
+        ss.main(["run", "--image", good, "--image", f"telegraf={ss.PINS['alloy']}"])
+    assert exc.value.code == 2
+
+
+# --- cancellation: signals unwind through the cleanup (CodeRabbit 4835851180) -
+
+def test_ci_run_id_labels_every_container(monkeypatch):
+    seen = []
+    monkeypatch.setattr(ss, "docker", lambda *a, **k: seen.append(a) or "")
+    run, plain = ss.Run(None, False, "77-1"), ss.Run(None, False)
+    run.create("holder", "img", ())
+    plain.create("holder", "img", ())
+    args = seen[0]
+    at = args.index("myguard.ci-run=77-1")
+    assert args[at - 1] == "--label" and f"myguard.run={run.tag}" in args
+    assert not any("myguard.ci-run" in str(x) for x in seen[1])
+    run.close()
+    plain.close()
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT])
+def test_a_signal_mid_run_still_runs_the_cleanup(monkeypatch, signum):
+    closed = []
+
+    class FakeRun:
+        def __init__(self, *_a):
+            self.images = []
+
+        def close(self):
+            os.kill(os.getpid(), signum)  # a second signal must not abort the sweep
+            closed.append(True)
+
+    def fake_pull(_ref):
+        os.kill(os.getpid(), signum)
+        return "never"
+
+    monkeypatch.setattr(ss, "Run", FakeRun)
+    monkeypatch.setattr(ss, "pull", fake_pull)
+    monkeypatch.setattr(ss.subprocess, "run",
+                        lambda *a, **k: subprocess.CompletedProcess(a, 1))
+    saved = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        code = ss.main(["run", "--leg", "prometheus-text"])
+    finally:
+        for sig, handler in saved.items():
+            signal.signal(sig, handler)
+    assert closed == [True] and code == 128 + signum
+
+
+def test_ci_run_id_option_is_validated():
+    assert cli("--ci-run-id", "bad id").returncode == ss.EXIT_USAGE
+    assert cli("--ci-run-id", "$(x)").returncode == ss.EXIT_USAGE
+    assert ss.ci_run_id("12345-2") == "12345-2"
+
+
+def test_workflow_removes_only_this_runs_labelled_containers_even_on_cancel():
+    text = (ROOT / ".github/workflows/stats-scrapers.yml").read_text()
+    assert text.count("${{ github.run_id }}-${{ github.run_attempt }}") == 2
+    assert '--ci-run-id "$STATS_CI_RUN_ID"' in text
+    step = text.split("Remove this run's containers", 1)[1]
+    assert "if: ${{ always() }}" in step.split("run:", 1)[0]
+    assert '--filter "label=myguard.ci-run=${STATS_CI_RUN_ID}"' in step
+    assert "xargs -r docker rm -fv" in step
+    assert "docker ps -aq --filter" in step and "docker ps -a |" not in step

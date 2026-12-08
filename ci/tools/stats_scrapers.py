@@ -28,7 +28,10 @@ Reject oracle: the collector's documented reaction to the malformed copy:
 
 Images are referenced only as `repo@sha256:<digest>` (PINS); any other reference
 is refused before Docker is touched. Exit codes: 0 green, 2 unpinned image or
-usage, 3 accept oracle red, 4 reject oracle red, 5 harness or Docker failure.
+usage, 3 accept oracle red, 4 reject oracle red, 5 harness or Docker failure,
+128+N when signal N (SIGINT or SIGTERM) stopped the run after its cleanup. Every
+container carries `myguard.run=<tag>`; `--ci-run-id <id>` adds `myguard.ci-run=<id>`
+so a workflow step can remove this run's containers even when the harness is killed.
 `--control valid-as-bad` serves the valid body where the malformed one belongs
 (the reject oracle must go red, exit 4; not on the `accept-all` leg, which accepts
 the valid body too, so use `corrupt-value` there); `--control drop-sample` withholds one
@@ -44,6 +47,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -70,6 +74,8 @@ CONTENT_TYPES = {
 }
 CONTROLS = ("valid-as-bad", "drop-sample", "corrupt-value")
 EXIT_OK, EXIT_USAGE, EXIT_ACCEPT, EXIT_REJECT, EXIT_HARNESS = 0, 2, 3, 4, 5
+CI_RUN_LABEL = "myguard.ci-run"
+CI_RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 # Linux amd64 platform manifests resolved in the c1157 prerequisites record.
 PINS = {
@@ -167,6 +173,15 @@ MAX_BODY = 4 * 1024 * 1024
 # Fixture bodies and the expected sample set, derived from the captured files.
 # ---------------------------------------------------------------------------
 
+LABEL_ESCAPE = re.compile(rb"\\(.)", re.DOTALL)
+LABEL_UNESCAPED = {b"\\": "\\", b'"': '"', b"n": "\n"}
+
+
+def unescape_label(raw):
+    """Decode the exposition label escapes `\\\\`, `\\"` and `\\n` (single pass)."""
+    return LABEL_ESCAPE.sub(lambda m: LABEL_UNESCAPED.get(m[1], m[0].decode()).encode(), raw).decode()
+
+
 def sample_key(name, labels):
     return name, tuple(sorted(labels))
 
@@ -180,7 +195,7 @@ def parse_samples(raw):
         match = SAMPLE.match(line)
         if not match:
             raise ValueError(f"unparsed sample line {line!r}")
-        labels = [(k.decode(), v.decode()) for k, v in LABEL.findall(match["labels"] or b"")]
+        labels = [(k.decode(), unescape_label(v)) for k, v in LABEL.findall(match["labels"] or b"")]
         if len(labels) != (match["labels"] or b"").count(b'="'):
             raise ValueError(f"unparsed labels in {line!r}")
         key = sample_key(match["name"].decode(), labels)
@@ -289,7 +304,11 @@ def build_bodies(fmt, control=None, fixtures=FIXTURES):
 # ---------------------------------------------------------------------------
 
 class Observation:
-    """What the collector delivered: samples per target and `up` in arrival order."""
+    """What the collector delivered: samples per target and `up` in arrival order.
+
+    series[target][key] maps a sample timestamp to every value delivered at it, so
+    a duplicate within one scrape stays visible while one sample per scrape is fine.
+    """
 
     def __init__(self):
         self.series = {GOOD: {}, BAD: {}}
@@ -297,7 +316,7 @@ class Observation:
         self.errors = []
         self.log_errors = set()
 
-    def add(self, job, name, labels, value):
+    def add(self, job, name, labels, value, timestamp=None):
         if job not in self.series:
             self.errors.append(f"unknown job {job!r}")
             return
@@ -306,7 +325,21 @@ class Observation:
         if name == "up":
             self.up[job].append(value)
         else:
-            self.series[job].setdefault(sample_key(name, labels), set()).add(value)
+            by_time = self.series[job].setdefault(sample_key(name, labels), {})
+            by_time.setdefault(timestamp, []).append(value)
+
+
+def delivered(by_time):
+    """Distinct values a series arrived with, across every scrape."""
+    return {value for values in by_time.values() for value in values}
+
+
+def duplicate_failures(series):
+    """Name every sample delivered more than once at one timestamp of a target."""
+    return [f"duplicate sample {key_text(key)} x{len(values)} at timestamp {stamp}"
+            for key, by_time in sorted(series.items())
+            for stamp, values in sorted(by_time.items(), key=lambda item: str(item[0]))
+            if len(values) > 1]
 
 
 def last_up(obs, job):
@@ -324,9 +357,10 @@ def accept_failures(obs, expected, has_up):
     for key, want in sorted(expected.items()):
         if key not in got:
             failures.append(f"missing sample {key_text(key)}")
-        elif got[key] != {want}:
-            failures.append(f"sample {key_text(key)} = {sorted(got[key])}, want {want}")
+        elif delivered(got[key]) != {want}:
+            failures.append(f"sample {key_text(key)} = {sorted(delivered(got[key]))}, want {want}")
     failures += [f"unexpected sample {key_text(key)}" for key in sorted(got.keys() - expected.keys())]
+    failures += duplicate_failures(got)
     if has_up and last_up(obs, GOOD) != 1.0:
         failures.append(f"valid target not up: {obs.up[GOOD]}")
     return failures
@@ -350,9 +384,10 @@ def reject_failures(obs, expected, bad, corrupted, has_up):
         for key, value in sorted(want.items()):
             if key not in got:
                 failures.append(f"sample {key_text(key)} was not forwarded")
-            elif got[key] != {value}:
-                failures.append(f"sample {key_text(key)} = {sorted(got[key])}, want {value}")
+            elif delivered(got[key]) != {value}:
+                failures.append(f"sample {key_text(key)} = {sorted(delivered(got[key]))}, want {value}")
         failures += [f"unexpected sample {key_text(key)}" for key in sorted(got.keys() - want.keys())]
+        failures += duplicate_failures(got)
         if last_up(obs, BAD) != 1.0:
             failures.append(f"bad target not up: {obs.up[BAD]}")
     else:
@@ -428,9 +463,10 @@ def observe_sink(records):
             if labels.pop("instance", None) != INSTANCE:
                 obs.errors.append(f"unexpected instance on {name}")
                 continue
-            for value in row["values"]:
+            stamps = row.get("timestamps") or [None] * len(row["values"])
+            for value, stamp in zip(row["values"], stamps, strict=True):
                 # The fixture server writes NaN (staleness markers) as the string "NaN".
-                obs.add(job, name, labels.items(), float("nan") if value == "NaN" else value)
+                obs.add(job, name, labels.items(), float("nan") if value == "NaN" else value, stamp)
     return obs
 
 
@@ -459,7 +495,8 @@ def observe_otel(path, expected):
                     for point in body["dataPoints"]:
                         tags = {a["key"]: a["value"]["stringValue"] for a in point.get("attributes", [])}
                         value = float(point["asDouble"] if "asDouble" in point else point["asInt"])
-                        obs.add(job, aliases.get(name, name), tags.items(), value)
+                        obs.add(job, aliases.get(name, name), tags.items(), value,
+                                point.get("timeUnixNano"))
     return obs
 
 
@@ -478,7 +515,8 @@ def observe_telegraf(logs, expected, fmt):
         for name, value in point["fields"].items():
             if fmt == "json" or keep_name(name):
                 obs.add(job, name if fmt == "json" else aliases.get(name, name),
-                        () if fmt == "json" else tags.items(), float(value))
+                        () if fmt == "json" else tags.items(), float(value),
+                        point.get("timestamp"))
     for line in logs.splitlines():
         if (" E!" in line or "error" in line.lower()) and f"{INSTANCE}/bad" in line:
             obs.log_errors.add(BAD)
@@ -562,7 +600,7 @@ def write_request(raw):
     for key, series in proto_fields(snappy(raw)):
         if key != 1:
             continue
-        labels, values = {}, []
+        labels, values, stamps = {}, [], []
         for field, part in proto_fields(series):
             if field == 1:
                 label = dict(proto_fields(part))
@@ -571,7 +609,8 @@ def write_request(raw):
                 sample = dict(proto_fields(part))
                 number, = struct.unpack("<d", sample.get(1, b"\0" * 8))
                 values.append(number if number == number else "NaN")
-        yield {"labels": labels, "values": values}
+                stamps.append(sample.get(2, 0))
+        yield {"labels": labels, "values": values, "timestamps": stamps}
 
 
 def negotiate(accept, offered):
@@ -674,7 +713,8 @@ COMMON = ("--pull=never", "--read-only", "--cap-drop=ALL", "--security-opt=no-ne
 class Run:
     """Owns every container, temporary directory and image one invocation creates."""
 
-    def __init__(self, log_dir, remove_images):
+    def __init__(self, log_dir, remove_images, ci_run_id=None):
+        self.ci_run_id = ci_run_id
         self.tag = "ct-stats-" + uuid.uuid4().hex[:10]
         self.containers, self.images = [], []
         self.remove_images = remove_images
@@ -686,20 +726,37 @@ class Run:
 
     def create(self, role, image, options, command=()):
         label = ("--label", f"myguard.run={self.tag}", "--name", f"{self.tag}-{role}")
+        if self.ci_run_id:
+            label += ("--label", f"{CI_RUN_LABEL}={self.ci_run_id}")
         cid = docker("create", *COMMON, *label, *options, image, *command)
         self.containers.append(cid)
         return cid
 
     def close(self):
+        """Sweep every resource even when one removal fails; raise once at the end."""
+        problems = []
+
+        def attempt(what, call):
+            try:
+                return call()
+            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                problems.append(f"{what}: {exc}")
+                return ""
+
         for cid in reversed(self.containers):
-            docker("rm", "-fv", cid, check=False, timeout=60)
-        leftovers = docker("ps", "-aq", "--filter", f"label=myguard.run={self.tag}", check=False)
+            attempt(f"remove container {cid[:12]}",
+                    lambda cid=cid: docker("rm", "-fv", cid, check=False, timeout=60))
+        leftovers = attempt("list leftovers", lambda: docker(
+            "ps", "-aq", "--filter", f"label=myguard.run={self.tag}", check=False))
         if self.remove_images:
             for ref in self.images:
-                docker("image", "rm", ref, check=False, timeout=120)
-        shutil.rmtree(self.tmp, ignore_errors=True)
+                attempt(f"remove image {ref[-12:]}",
+                        lambda ref=ref: docker("image", "rm", ref, check=False, timeout=120))
+        attempt("remove temporary directory", lambda: shutil.rmtree(self.tmp, ignore_errors=True))
         if leftovers or self.tmp.exists():
-            raise RuntimeError(f"cleanup left resources behind: {leftovers!r} {self.tmp}")
+            problems.append(f"left behind: {leftovers!r} {self.tmp}")
+        if problems:
+            raise RuntimeError("cleanup incomplete: " + "; ".join(problems))
 
 
 class Fixture:
@@ -756,6 +813,18 @@ def wait_for(predicate, seconds, step=0.5):
     return False
 
 
+def save_collector_log(run, leg, logs):
+    if run.log_dir:
+        (run.log_dir / f"{leg.name}.collector.log").write_text(logs)
+
+
+def check_collector(run, leg, scraped, running, logs):
+    """Keep the full collector log, then fail when it stopped or never scraped."""
+    save_collector_log(run, leg, logs)
+    if not scraped or running != "true":
+        raise RuntimeError(f"collector stopped or never scraped both targets:\n{logs[-1500:]}")
+
+
 def run_leg(leg, control, run, images):
     """Run one collector leg and return (accept, reject, request, notes) failures."""
     image = images[leg.collector]
@@ -801,8 +870,7 @@ def run_leg(leg, control, run, images):
         both = subprocess.run(["docker", "logs", collector], capture_output=True, text=True,
                               timeout=60, check=False)
         logs = both.stdout + both.stderr
-        if not scraped or running != "true":
-            raise RuntimeError(f"collector stopped or never scraped both targets:\n{logs[-1500:]}")
+        check_collector(run, leg, scraped, running, logs)
         docker("stop", "--time", "3", collector, check=False)
         if leg.source == "otel":
             output = out.read_text()
@@ -824,7 +892,7 @@ def run_leg(leg, control, run, images):
         failures["request"].append("fixture server stderr: " + stderr.strip()[-300:])
     if run.log_dir:
         out_dir = run.log_dir
-        (out_dir / f"{leg.name}.collector.log").write_text(logs)
+        save_collector_log(run, leg, logs)
         (out_dir / f"{leg.name}.http.jsonl").write_text(
             "".join(json.dumps(r, allow_nan=False) + "\n" for r in records if r.get("path") != "/write"))
         (out_dir / f"{leg.name}.observed.json").write_text(json.dumps({
@@ -844,9 +912,25 @@ def observe_otel_text(text, expected):
         os.unlink(name)
 
 
+class Interrupted(BaseException):  # pylint: disable=invalid-name
+    """SIGINT or SIGTERM arrived; unwinds through the cleanup in `cmd_run`."""
+
+    def __init__(self, signum):
+        super().__init__(signum)
+        self.signum = signum
+
+
+def _raise_interrupted(signum, _frame):
+    raise Interrupted(signum)
+
+
+def _ignore_signal(_signum, _frame):
+    """During cleanup a second signal must not abort the sweep."""
+
+
 def cmd_run(args):
     try:
-        images = {name: require_pin(args.image.get(name, ref)) for name, ref in PINS.items()}
+        images = {name: validate_image(name, args.image.get(name, ref)) for name, ref in PINS.items()}
     except PinError as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -855,9 +939,11 @@ def cmd_run(args):
     if not legs:
         print("FAIL: no leg selected", file=sys.stderr)
         return EXIT_USAGE
-    run, code, report = None, EXIT_OK, []
+    run, code, report, signum = None, EXIT_OK, [], 0
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, _raise_interrupted)
     try:
-        run = Run(args.log_dir, args.remove_images)
+        run = Run(args.log_dir, args.remove_images, args.ci_run_id)
         needed = {leg.collector for leg in legs} | {"prometheus"}
         for name in sorted(needed):
             # Only an image this run pulls is this run's to remove.
@@ -877,13 +963,20 @@ def cmd_run(args):
     except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
         print(f"HARNESS: {exc}", file=sys.stderr)
         code = EXIT_HARNESS
+    except Interrupted as exc:
+        signum = exc.signum
+        print(f"HARNESS: stopped by signal {signum}", file=sys.stderr)
     finally:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, _ignore_signal)
         if run is not None:
             try:
                 run.close()
             except RuntimeError as exc:
                 print(f"HARNESS: {exc}", file=sys.stderr)
                 code = EXIT_HARNESS
+    if signum:
+        return 128 + signum
     if code != EXIT_OK:
         return code
     if any(f["request"] for _, _, f in report) or any(f["accept"] for _, _, f in report):
@@ -899,11 +992,29 @@ def cmd_list(_args):
     return EXIT_OK
 
 
+def validate_image(name, ref):
+    """A pin restated for `name` must be exactly PINS[name]."""
+    require_pin(ref)
+    if ref != PINS[name]:
+        raise PinError(f"refusing {ref!r} for {name}: it is not the pin of {name}")
+    return ref
+
+
 def image_option(text):
     name, _, ref = text.partition("=")
     if name not in PINS or not ref:
         raise argparse.ArgumentTypeError("expected NAME=REF with a known collector name")
+    try:
+        validate_image(name, ref)
+    except PinError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
     return name, ref
+
+
+def ci_run_id(text):
+    if not CI_RUN_ID.fullmatch(text):
+        raise argparse.ArgumentTypeError("expected an id of letters, digits, '.', '_' or '-'")
+    return text
 
 
 def main(argv=None):
@@ -915,6 +1026,8 @@ def main(argv=None):
     runner.add_argument("--image", action="append", type=image_option, default=[],
                         metavar="NAME=REF", help="restate a pin; any other reference is refused")
     runner.add_argument("--control", choices=CONTROLS)
+    runner.add_argument("--ci-run-id", type=ci_run_id,
+                        help=f"also label every container {CI_RUN_LABEL}=ID for an external cleanup step")
     runner.add_argument("--log-dir")
     runner.add_argument("--remove-images", action="store_true",
                         help="remove the images this run pulled afterwards (never a pre-existing one)")

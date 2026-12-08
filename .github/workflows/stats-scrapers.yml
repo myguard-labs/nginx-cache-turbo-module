@@ -1,4 +1,4 @@
-# sync-sha: c15c2c96d161624853f4336df2e63152c8a8f5d3af1b85c7e5d867472a063cdb
+# sync-sha: 7a8a589cef666fe1189b9150035b7e68ba8d98f8e5175df7f6ae25fc63464d93
 name: Stats scrapers
 
 # Ingests the captured stats fixtures through digest-pinned Prometheus, vmagent,
@@ -27,7 +27,20 @@ jobs:
         with:
           persist-credentials: false
       - name: Run collectors against captured fixtures
-        run: python3 ci/tools/stats_scrapers.py run --log-dir "$RUNNER_TEMP/stats-scrapers"
+        env:
+          STATS_CI_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: >-
+          python3 ci/tools/stats_scrapers.py run --ci-run-id "$STATS_CI_RUN_ID"
+          --log-dir "$RUNNER_TEMP/stats-scrapers"
+      # A cancelled run may kill the harness before its own cleanup finishes
+      # (cancellation is SIGINT, SIGTERM, then a tree kill) and the self-hosted
+      # runner persists. Remove only the containers labelled with this run's id.
+      - name: Remove this run's containers
+        if: ${{ always() }}
+        env:
+          STATS_CI_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          docker ps -aq --filter "label=myguard.ci-run=${STATS_CI_RUN_ID}" | xargs -r docker rm -fv
       - name: Upload collector logs
         if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
