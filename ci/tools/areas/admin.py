@@ -1517,6 +1517,24 @@ def _outcome_delta(ng: Nginx, base: dict, want: dict, what: str,
     return state["d"]
 
 
+def _settle_refresh(ng: Nginx, base: dict, what: str,
+                    timeout: float = 5.0, settle: float = 0.4) -> None:
+    """Wait (bounded) until a refresh started after `base` has fully landed:
+    refresh_successes + refresh_failures moved by >= 1 against `base`, then
+    stayed unchanged for `settle`. Fails loudly on timeout, never continues."""
+    def _done() -> bool:
+        cur = _outcome_snap(ng)
+        return (cur["refresh_successes"] + cur["refresh_failures"]
+                - base["refresh_successes"] - base["refresh_failures"]) >= 1
+
+    assert wait_for(_done, timeout=timeout, interval=0.05), \
+        f"{what}: background refresh did not complete within {timeout}s"
+    landed = _outcome_snap(ng)
+    assert not wait_for(lambda: _outcome_snap(ng) != landed, timeout=settle,
+                        interval=0.05), \
+        f"{what}: refresh counters still moving after landing"
+
+
 def test_stats_outcomes_store_refresh(ng: Nginx, origin: Origin) -> None:
     """CT-STATS-OUTCOMES-STORE-REFRESH: `stores`, `refresh_successes` and
     `refresh_failures` move by EXACT deltas on the real request paths.
@@ -1564,7 +1582,14 @@ def test_stats_outcomes_store_refresh(ng: Nginx, origin: Origin) -> None:
             s2, b2, h2 = fetch(ng.port, u)
             t1 = time.time()
             if int(t0) != int(t1) and h2.get("x-cache") == "STALE":
-                continue          # a whole-second boundary was crossed
+                # A whole-second boundary was crossed. If that STALE serve
+                # started a background refresh (stale age >= 1s), let it land
+                # before the next attempt's baseline, or its stores/refresh
+                # counters would leak into that attempt's exact delta.
+                cur = _outcome_snap(ng)
+                if cur["refreshes"] != base["refreshes"]:
+                    _settle_refresh(ng, base, f"discarded prime {u}")
+                continue
             assert s2 == 200 and h2.get("x-cache") == "HIT" and b2 == b, \
                 f"{u}: expected HIT, got {s2} {h2.get('x-cache')}"
             # one combined exact delta covers both: the cold miss stores +1
