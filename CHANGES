@@ -1,5 +1,11 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Bugfix: the Redis AUTH/SELECT preamble accepted any non-error line as
+       a success reply, including one ending in a bare LF, one holding a
+       stray CR, or another reply type such as an integer, and then sent
+       the real command. Only a CRLF-framed "+" line is a success now; the
+       others fail the operation and count as protocol.
+
     *) Feature: the new cache_turbo_backend_log_interval directive (http,
        server, location; default 60s, off or 1s..1h) writes a rate-limited
        error-log record when Redis, memcached or the origin becomes

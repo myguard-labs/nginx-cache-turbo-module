@@ -327,6 +327,9 @@ failing operation, in the slot of the vhost that issued it:
   by more bytes, is `protocol`. This holds in the Redis connection preamble (a framed
   `AUTH` or `SELECT` error stays `auth_tls`; a bare LF is `protocol`) and
   in the write and lock drains, whose connection is then not pooled. A
+  preamble success reply must be one CRLF-framed `+` line: a success line
+  ending in a bare LF or holding a stray CR, and any reply type other than
+  `+` or `-`, is `protocol` and the real command is not sent. A
   memcached GET answered `END\r\n` followed by more bytes is `protocol`,
   and a bare LF on the GET first line is `protocol` at once, without
   waiting for more bytes. A local failure, such as an allocation
