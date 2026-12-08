@@ -11,6 +11,8 @@ formats disagree on a value, or when the provenance sidecar is incomplete.
 import json
 import re
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -22,6 +24,9 @@ CONTRACT = json.loads((HERE / "stats-contract.json").read_text())
 RENAMED = {"regen_cost_ms": "cost_ms", "zone_alloc_failures": "alloc_failures"}
 VHOST_FAMILIES = {f["name"] for f in CONTRACT["vhost_registry"]["families"]
                   if f["labels"] != ["zone"]}
+# Zone-only registry families (labels == ["zone"]) are scalars in the JSON too.
+SCALAR_FAMILIES = CONTRACT["prometheus_families"] + [
+    f for f in CONTRACT["vhost_registry"]["families"] if f["labels"] == ["zone"]]
 BREAKER = {"closed": 0, "open": 1, "half-open": 2}
 SAMPLE = re.compile(r'^(?P<name>cache_turbo_\w+)\{(?P<labels>[^}]*)\} (?P<value>\d+)$')
 NAMES = ("prometheus.txt", "openmetrics.txt", "stats.json", "capture.json")
@@ -130,7 +135,7 @@ def structure_problems(fixture: str, text: str) -> list[str]:
 def agreement_problems(fixture: str, found: dict, values: dict) -> list[str]:
     """Values must equal the JSON capture of the same moment."""
     problems: list[str] = []
-    for family in CONTRACT["prometheus_families"]:
+    for family in SCALAR_FAMILIES:
         name, key = family["name"], json_key(family["name"])
         if key not in values:
             continue
@@ -223,6 +228,83 @@ def test_format_disagreement_fails(copy):
     text = text.replace('cache_turbo_hits_total{zone="zone"} 2', 'cache_turbo_hits_total{zone="zone"} 9')
     (copy / "prometheus.txt").write_text(text)
     assert any("cache_turbo_hits_total" in p for p in check(copy))
+
+
+def test_zone_only_registry_family_disagreement_fails(copy):
+    path = copy / "prometheus.txt"
+    line = 'cache_turbo_vhost_registry_drops_total{zone="zone"} 0'
+    text = path.read_text()
+    assert line in text
+    path.write_text(text.replace(line, line[:-1] + "9"))
+    problems = check(copy)
+    assert any("cache_turbo_vhost_registry_drops_total" in p and "prometheus" in p
+               for p in problems)
+
+
+def test_every_zone_only_registry_family_is_compared():
+    zone_only = {f["name"] for f in CONTRACT["vhost_registry"]["families"]
+                 if f["labels"] == ["zone"]}
+    assert zone_only
+    assert zone_only <= {f["name"] for f in SCALAR_FAMILIES}
+    values = json.loads((FIXTURES / "stats.json").read_text())
+    assert all(json_key(name) in values for name in zone_only)
+
+
+class FakeNginx:
+    def __init__(self, stubborn):
+        self.stubborn, self.calls = stubborn, []
+
+    def terminate(self):
+        self.calls.append("terminate")
+
+    def kill(self):
+        self.calls.append("kill")
+
+    def wait(self, timeout):
+        self.calls.append("wait")
+        if self.stubborn and "kill" not in self.calls:
+            raise subprocess.TimeoutExpired("nginx", timeout)
+
+
+class FakeOrigin:
+    stopped = False
+
+    def stop(self):
+        self.stopped = True
+
+
+def load_capture():
+    sys.path.insert(0, str(HERE))
+    try:
+        import capture_stats_fixtures
+    finally:
+        sys.path.remove(str(HERE))
+    return capture_stats_fixtures
+
+
+def test_stubborn_nginx_is_killed_and_origin_stopped():
+    process, origin = FakeNginx(stubborn=True), FakeOrigin()
+    load_capture().stop_nginx(process, origin)
+    assert process.calls == ["terminate", "wait", "kill", "wait"]
+    assert origin.stopped
+
+
+def test_polite_nginx_is_not_killed():
+    process, origin = FakeNginx(stubborn=False), FakeOrigin()
+    load_capture().stop_nginx(process, origin)
+    assert process.calls == ["terminate", "wait"]
+    assert origin.stopped
+
+
+def test_origin_stops_even_if_kill_reap_fails():
+    class Hopeless(FakeNginx):
+        def wait(self, timeout):
+            raise subprocess.TimeoutExpired("nginx", timeout)
+
+    origin = FakeOrigin()
+    with pytest.raises(subprocess.TimeoutExpired):
+        load_capture().stop_nginx(Hopeless(stubborn=True), origin)
+    assert origin.stopped
 
 
 def test_duplicate_sample_is_rejected(copy):

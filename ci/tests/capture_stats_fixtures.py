@@ -147,10 +147,7 @@ http {{ access_log off;
             version = subprocess.run([command[0], "-v"], capture_output=True,
                                      text=True, check=True).stderr.strip()
     finally:
-        if process is not None:
-            process.terminate()
-            process.wait(timeout=10)
-        origin.stop()
+        stop_nginx(process, origin)
     errors = (out / "error.log").read_text() + (out / "stderr.log").read_text()
     for marker in ("[alert]", "[emerg]", "AddressSanitizer", "runtime error:"):
         require(marker not in errors, "clean-native-log", marker)
@@ -168,6 +165,20 @@ http {{ access_log off;
                               "stats.json": "GET /stats?format=json"}}
     return {"stats.json": j, "prometheus.txt": p, "openmetrics.txt": o,
             "capture.json": json.dumps(provenance, indent=2) + "\n"}
+
+
+def stop_nginx(process, origin) -> None:
+    """Stop nginx, killing it if it ignores SIGTERM, then always stop the origin."""
+    try:
+        if process is not None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=10)
+    finally:
+        origin.stop()
 
 
 def main() -> int:
