@@ -53,8 +53,8 @@ OM = "application/openmetrics-text;version=1.0.0"
 # JSON key -> constant. Wall-clock regeneration cost and byte sizes that vary
 # with nginx version, platform and allocator.
 VOLATILE = {"cost_ms": 40, "used_bytes": 1024, "zone_reserved_bytes": 45056}
-# Prometheus family -> JSON key, for the two names that differ.
-RENAMED = {"regen_cost_ms": "cost_ms", "zone_alloc_failures": "alloc_failures"}
+# Byte gauges whose raw value must agree across Prometheus, OpenMetrics and JSON.
+CROSS_CHECKED = ("used_bytes", "zone_reserved_bytes")
 TRAFFIC = ("GET /cache/a x3 (1 miss, 2 hits), GET /cache/b (miss), "
            "GET /cache/c with origin 503 (miss, origin http_5xx), "
            "GET /cache/d with origin connection drop (miss, origin transport)")
@@ -74,8 +74,24 @@ def nginx_quote(path: Path) -> str:
     return '"' + str(path.resolve()).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def raw_value(text: str, family: str) -> int:
+    pattern = re.compile(rf'^cache_turbo_{re.escape(family)}\{{zone="{re.escape(ZONE)}"\}} (\d+)$',
+                         re.MULTILINE)
+    found = pattern.findall(text)
+    require(len(found) == 1, "raw-family-count", family, len(found))
+    return int(found[0])
+
+
 def normalize(json_text: str, prom: str, om: str) -> tuple[str, str, str]:
     values = json.loads(json_text)
+    # Compare the raw measurements before any constant replaces them, so the
+    # normalization cannot hide a cross-format disagreement.
+    for family in CROSS_CHECKED:
+        require(family in values, "normalize-missing-json-key", family)
+        # int() would truncate a JSON float and hide the disagreement.
+        require(type(values[family]) is int, "raw-json-not-integer", family, values[family])
+        raw = {values[family], raw_value(prom, family), raw_value(om, family)}
+        require(len(raw) == 1, "raw-format-disagreement", family, sorted(raw))
     for key, constant in VOLATILE.items():
         # Never invent a metric the live endpoint did not emit.
         require(key in values, "normalize-missing-json-key", key)
@@ -93,6 +109,10 @@ def capture(args: argparse.Namespace) -> dict[str, str]:
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
     (out / "logs").mkdir(exist_ok=True)
+    # nginx appends to error.log, so a reused directory would keep the failed
+    # run's errors and make a clean retry fail. Clear both logs before this run.
+    for name in ("error.log", "stderr.log"):
+        (out / name).unlink(missing_ok=True)
     port = args.port
     load = f"load_module {nginx_quote(args.module)};\n" if args.module else ""
     config = out / "nginx.conf"

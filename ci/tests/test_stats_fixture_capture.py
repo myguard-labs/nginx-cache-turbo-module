@@ -8,6 +8,7 @@ contract family is missing from the Prometheus, OpenMetrics or JSON fixture,
 when a fixture has no zone, vhost or backend labelled samples, when the three
 formats disagree on a value, or when the provenance sidecar is incomplete.
 """
+import argparse
 import json
 import re
 import shutil
@@ -160,18 +161,36 @@ def agreement_problems(fixture: str, found: dict, values: dict) -> list[str]:
     return problems
 
 
+def exercised_vhost() -> str:
+    """The vhost the capture script configures and drives traffic through."""
+    return load_capture().VHOST
+
+
 def check(directory: Path) -> list[str]:
     """Return one problem string per violated expectation (empty when sound)."""
     values = json.loads((directory / "stats.json").read_text())
     problems = json_problems(values)
+    # Consistent renaming across formats still agrees with itself; only the
+    # exercised vhost is the correct label.
+    for slot in values.get("vhosts", []):
+        if slot.get("vhost") != exercised_vhost():
+            problems.append(f"stats.json: vhost label {slot.get('vhost')!r} is not "
+                            f"the exercised vhost {exercised_vhost()!r}")
     for fixture in ("prometheus.txt", "openmetrics.txt"):
         text = (directory / fixture).read_text()
         problems += structure_problems(fixture, text)
         problems += agreement_problems(fixture, samples(text), values)
     prov = json.loads((directory / "capture.json").read_text())
-    for field in ("command", "module_commit", "nginx", "traffic", "normalized"):
+    for field in ("command", "module_commit", "nginx", "traffic", "normalized",
+                  "zone", "vhost", "formats"):
         if not prov.get(field):
             problems.append(f"capture.json: missing {field}")
+    fixtures = {"prometheus.txt", "openmetrics.txt", "stats.json"}
+    formats = prov.get("formats")
+    if formats and (not isinstance(formats, dict) or set(formats) != fixtures):
+        shown = sorted(formats) if isinstance(formats, dict) else formats
+        problems.append(f"capture.json: formats maps {shown!r}, "
+                        f"expected a map over {sorted(fixtures)}")
     if not re.fullmatch(r"[0-9a-f]{40}", prov.get("module_commit", "")):
         problems.append("capture.json: module_commit is not a full commit id")
     return problems
@@ -383,3 +402,104 @@ def test_duplicate_vhost_slot_fails(copy):
     values["vhosts"].append(json.loads(json.dumps(values["vhosts"][0])))
     (copy / "stats.json").write_text(json.dumps(values))
     assert any("duplicate vhost" in p for p in check(copy))
+
+
+def test_renamed_vhost_is_rejected(copy):
+    for name in ("prometheus.txt", "openmetrics.txt", "stats.json"):
+        path = copy / name
+        path.write_text(path.read_text().replace("example.test", "renamed.test"))
+    assert any("renamed.test" in p and "exercised vhost" in p for p in check(copy))
+
+
+def test_exercised_vhost_is_the_capture_script_vhost():
+    assert exercised_vhost() == "example.test"
+    assert {s["vhost"] for s in json.loads((FIXTURES / "stats.json").read_text())["vhosts"]} \
+        == {exercised_vhost()}
+
+
+@pytest.mark.parametrize("field", ("zone", "vhost", "formats"))
+def test_missing_provenance_field_is_named(copy, field):
+    prov = json.loads((copy / "capture.json").read_text())
+    del prov[field]
+    (copy / "capture.json").write_text(json.dumps(prov))
+    assert f"capture.json: missing {field}" in check(copy)
+
+
+def test_provenance_format_map_must_cover_every_fixture(copy):
+    prov = json.loads((copy / "capture.json").read_text())
+    del prov["formats"]["stats.json"]
+    (copy / "capture.json").write_text(json.dumps(prov))
+    assert any("capture.json: formats maps" in p for p in check(copy))
+
+
+def test_stale_logs_are_cleared_before_a_reused_run(tmp_path, monkeypatch):
+    capture = load_capture()
+
+    class Stop(Exception):
+        pass
+
+    class StopAtOrigin:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise Stop()
+
+    (tmp_path / "error.log").write_text("2026/01/01 [alert] earlier failed run\n")
+    (tmp_path / "stderr.log").write_text("[emerg] earlier failed run\n")
+    monkeypatch.setattr(capture, "Origin", StopAtOrigin)
+    args = argparse.Namespace(output=tmp_path, module=None, nginx_binary=Path("/nonexistent"),
+                              port=1)
+    with pytest.raises(Stop):
+        capture.capture(args)
+    assert not (tmp_path / "error.log").exists()
+    assert not (tmp_path / "stderr.log").exists()
+
+
+def raw_texts(used=1024, reserved=45056, cost=7):
+    zone = load_capture().ZONE
+    values = json.dumps({"cost_ms": cost, "used_bytes": used, "zone_reserved_bytes": reserved})
+    lines = (f'cache_turbo_regen_cost_ms{{zone="{zone}"}} {cost}\n'
+             f'cache_turbo_used_bytes{{zone="{zone}"}} {used}\n'
+             f'cache_turbo_zone_reserved_bytes{{zone="{zone}"}} {reserved}\n')
+    return values, lines, lines
+
+
+def test_raw_volatile_values_that_agree_normalize():
+    capture = load_capture()
+    values, prom, om = raw_texts(used=2048, reserved=50000, cost=7)
+    json_out, prom_out, om_out = capture.normalize(values, prom, om)
+    assert "2048" not in prom_out and "50000" not in om_out and " 7\n" not in prom_out
+    assert "cache_turbo_used_bytes{zone=\"zone\"} 1024\n" in prom_out
+    assert "cache_turbo_regen_cost_ms{zone=\"zone\"} 40\n" in om_out
+    assert json.loads(json_out)["zone_reserved_bytes"] == 45056
+
+
+@pytest.mark.parametrize("which", ("prom", "om"))
+def test_raw_disagreement_is_caught_before_normalization(which):
+    capture = load_capture()
+    values, prom, om = raw_texts()
+    if which == "prom":
+        prom = prom.replace('cache_turbo_used_bytes{zone="zone"} 1024',
+                            'cache_turbo_used_bytes{zone="zone"} 1025')
+    else:
+        om = om.replace('cache_turbo_zone_reserved_bytes{zone="zone"} 45056',
+                        'cache_turbo_zone_reserved_bytes{zone="zone"} 45057')
+    with pytest.raises(RuntimeError, match="raw-format-disagreement"):
+        capture.normalize(values, prom, om)
+
+
+def test_provenance_formats_as_a_list_is_rejected(copy):
+    prov = json.loads((copy / "capture.json").read_text())
+    prov["formats"] = sorted(prov["formats"])
+    (copy / "capture.json").write_text(json.dumps(prov))
+    assert any("capture.json: formats maps" in p for p in check(copy))
+
+
+def test_non_integer_raw_json_is_rejected_before_truncation():
+    capture = load_capture()
+    values, prom, om = raw_texts()
+    doc = json.loads(values)
+    doc["used_bytes"] = 1024.5
+    with pytest.raises(RuntimeError, match="raw-json-not-integer"):
+        capture.normalize(json.dumps(doc), prom, om)
