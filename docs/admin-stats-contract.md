@@ -329,7 +329,10 @@ failing operation, in the slot of the vhost that issued it:
   in the write and lock drains, whose connection is then not pooled. A
   preamble success reply must be one CRLF-framed `+` line: a success line
   ending in a bare LF or holding a stray CR, and any reply type other than
-  `+` or `-`, is `protocol` and the real command is not sent. In the
+  `+` or `-`, is `protocol` and the real command is not sent. The real
+  command is sent only after the last preamble reply, so a byte read
+  together with that reply answers nothing yet sent: it is `protocol` and
+  the command is not sent. In the
   Redis write and lock drains, any reply line that ends in a bare LF,
   holds a bare LF before its CRLF, or holds a CR not followed by LF is
   `protocol` at once, not a `timeout`, and the connection is not pooled. A
