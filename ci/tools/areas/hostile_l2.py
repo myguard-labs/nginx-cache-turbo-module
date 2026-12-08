@@ -286,6 +286,9 @@ def _common(fam: str, ok: bytes) -> list[Case]:
     strict_type = fam not in ("set", "del")
     scan = fam in ("scan", "sscan")
     bulky = fam == "get"
+    # AUTH/SELECT refuse any non-"+...\r\n" reply line as `protocol`
+    # (read_preamble "reply malformed"); only a framed "-ERR" is `auth_tls`.
+    pre = "protocol" if fam in PREAMBLE_FAMILIES else ""
     # A bad length header is sent where the command's reply has one: the
     # bulk itself for GET, the cursor for SCAN/SSCAN, top level elsewhere.
     wrap = (lambda b: b"*2\r\n" + b) if scan else (lambda b: b)
@@ -300,32 +303,38 @@ def _common(fam: str, ok: bytes) -> list[Case]:
         drip = b"+" + _JUNK40 + b"\r\n"
         mid = b"+O"
     cases = [
-        Case(f"{up}-LEN-NEG2", fam, _s(wrap(b"$-2\r\n")), admin=fail),
-        Case(f"{up}-LEN-NONDIGIT", fam, _s(wrap(b"$1a\r\n")), admin=fail),
-        Case(f"{up}-LEN-EMPTY", fam, _s(wrap(b"$\r\n")), admin=fail),
+        Case(f"{up}-LEN-NEG2", fam, _s(wrap(b"$-2\r\n")), admin=fail,
+             reason=pre),
+        Case(f"{up}-LEN-NONDIGIT", fam, _s(wrap(b"$1a\r\n")), admin=fail,
+             reason=pre),
+        Case(f"{up}-LEN-EMPTY", fam, _s(wrap(b"$\r\n")), admin=fail,
+             reason=pre),
         Case(f"{up}-LEN-OVER-INT64", fam,
-             _s(wrap(b"$9223372036854775808\r\n")), admin=fail),
+             _s(wrap(b"$9223372036854775808\r\n")), admin=fail,
+             reason=pre),
         Case(f"{up}-LEN-HUGE", fam, _s(wrap(b"$" + b"9" * 40 + b"\r\n")),
-             admin=fail),
+             admin=fail, reason=pre),
         # The module logs a server error's text, capped at 64 bytes (read_drain
         # "redis command error"): no marker in it, so P6's echo check holds.
         Case(f"{up}-TYPE-ERR", fam, _s(b"-ERR hostile\r\n"),
-             expect_close=strict, admin=fail),
+             expect_close=strict, admin=fail,
+             reason="auth_tls" if fam in PREAMBLE_FAMILIES else ""),
         # DEL's own reply is an integer: it gets a simple string instead.
         Case(f"{up}-TYPE-SIMPLE", fam, _s(b"+OK\r\n"), expect_close=False)
         if fam == "del" else
         Case(f"{up}-TYPE-INT", fam, _s(b":1\r\n"), expect_close=strict_type,
              admin=fail,
              # AUTH/SELECT never answer an integer (P8-reason).
-             reason="protocol" if fam in PREAMBLE_FAMILIES else ""),
+             reason=pre),
         Case(f"{up}-TYPE-NULLARR", fam, _s(b"*-1\r\n"),
-             expect_close=strict_type, admin=fail),
-        Case(f"{up}-TYPE-RESP3-NULL", fam, _s(b"_\r\n"), admin=fail),
+             expect_close=strict_type, admin=fail, reason=pre),
+        Case(f"{up}-TYPE-RESP3-NULL", fam, _s(b"_\r\n"), admin=fail,
+             reason=pre),
         Case(f"{up}-TYPE-PUSH", fam,
              _s(b">2\r\n$7\r\nmessage\r\n$7\r\n" + MARK + b"\r\n"),
-             admin=fail),
+             admin=fail, reason=pre),
         Case(f"{up}-TYPE-MAP", fam, _s(b"%1\r\n$1\r\na\r\n$1\r\nb\r\n"),
-             admin=fail),
+             admin=fail, reason=pre),
         Case(f"{up}-CRLF-SPLIT", fam,
              _s(ok, chunk=len(ok) - 1, delay=0.05), expect_close=False,
              note="valid reply, LF in a second read: pooling allowed"),
@@ -340,10 +349,11 @@ def _common(fam: str, ok: bytes) -> list[Case]:
         # (possibly pooled) connection.
         # SELECT-TRAIL: the probe body trails the last preamble reply in the
         # same write, unsolicited (P8-reason).  AUTH-TRAIL's body is the
-        # second preamble line instead, refused as a malformed reply.
+        # second preamble line instead, refused as a malformed reply
+        # (`protocol` too).
         Case(f"{up}-TRAIL", fam, lambda p, ok=ok: hp.Step(reply=ok + p.probe),
              needs_planted=True, admin="any",
-             reason="protocol" if fam == "select" else ""),
+             reason=pre),
         Case(f"{up}-TRAIL-LATE", fam,
              lambda p, ok=ok: hp.Step(reply=ok, late=p.probe, late_delay=0.1),
              needs_planted=True, own_flow_ok=True,

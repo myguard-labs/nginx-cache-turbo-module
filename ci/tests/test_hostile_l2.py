@@ -389,6 +389,11 @@ PREAMBLE_TRAILING = {"AUTH-OK-UNSOLICITED": b"+OK\r\n+OK\r\n:1\r\n",
                      "SELECT-TRAIL": b"+OK\r\n$1\r\ny\r\n"}
 
 
+PREAMBLE_COMMON = {f"{f}-{t}" for f in ("AUTH", "SELECT") for t in (
+    "LEN-NEG2", "LEN-NONDIGIT", "LEN-EMPTY", "LEN-OVER-INT64", "LEN-HUGE",
+    "TYPE-NULLARR", "TYPE-RESP3-NULL", "TYPE-PUSH", "TYPE-MAP")}
+
+
 def test_preamble_framing_cases_assert_protocol() -> None:
     """CT-REDIS-PREAMBLE-OK-BARE-LF: a bare-LF or stray-CR success line and
     a wrong reply type in the AUTH/SELECT preamble are `protocol`."""
@@ -403,7 +408,16 @@ def test_preamble_framing_cases_assert_protocol() -> None:
     reasoned = {c.id for c in CASES
                 if c.reason and c.family in hl.PREAMBLE_FAMILIES}
     assert reasoned == ({f"{f}-{t}" for f in ("AUTH", "SELECT") for t in want}
-                        | set(PREAMBLE_TRAILING))
+                        | set(PREAMBLE_TRAILING) | set(PREAMBLE_COMMON)
+                        | {f"{f}-TYPE-ERR" for f in ("AUTH", "SELECT")}
+                        | {"AUTH-TRAIL"})
+    # CT-HL2-PREAMBLE-REASON-SWEEP: a refused non-"+" reply line is
+    # `protocol`; a framed -ERR is the one `auth_tls` refusal.
+    for f in ("AUTH", "SELECT"):
+        assert next(c for c in CASES if c.id == f"{f}-TYPE-ERR"
+                    ).reason == "auth_tls"
+    for cid in PREAMBLE_COMMON | {"AUTH-TRAIL"}:
+        assert next(c for c in CASES if c.id == cid).reason == "protocol", cid
     assert "P8-reason" in hl.PROPS
 
 
