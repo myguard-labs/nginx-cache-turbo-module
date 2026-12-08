@@ -3155,9 +3155,9 @@ ngx_http_cache_turbo_redis_read_drain(ngx_event_t *rev)
         last = op->recv + op->recv_len;
         while (seen < expected) {
             rc = ngx_http_cache_turbo_redis_frame(p, last, 0, &next);
-            /* frame() waits for the first CRLF, so an error line already
-             * ended badly ("-ERR x\n", "-ERR a\rb") would wait out the read
-             * timeout: refuse it now, as the GET reader does. */
+            /* frame() itself refuses a line that already ended badly
+             * ("+OK\n", "-ERR a\rb"); an error line is also checked with the
+             * GET reader's rule, so it never waits out the read timeout. */
             if (rc == NGX_AGAIN
                 && (p == last || *p != '-'
                     || ngx_http_cache_turbo_redis_error_line_ready(p, last)
@@ -3171,9 +3171,8 @@ ngx_http_cache_turbo_redis_read_drain(ngx_event_t *rev)
                            (size_t) (next - p))
                        != NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER))
             {
-                /* Malformed reply, an error line with a bad ending, or one
-                 * with a bare LF before its CRLF (frame() only looks for the
-                 * CRLF): drain is best-effort, don't pool. */
+                /* Malformed reply, including a line that ends in a bare LF
+                 * or holds a stray CR: drain is best-effort, don't pool. */
                 ngx_http_cache_turbo_l2_reason(op,
                     NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
                 ngx_http_cache_turbo_redis_backoff_fail(op);
@@ -3384,8 +3383,8 @@ ngx_http_cache_turbo_redis_resp_len(u_char *p, size_t n, ngx_int_t *len)
 
 /*
  * resp_len() over one RESP length line: the digits from just past the type
- * byte at p up to crlf. Every caller finds crlf with ngx_strlchr(p + 1, end,
- * CR), so crlf >= p + 1 and the span is non-negative; the conversion to size_t
+ * byte at p up to crlf. Every caller looks for crlf from p + 1 onwards, so
+ * crlf >= p + 1 and the span is non-negative; the conversion to size_t
  * happens here once. Should that invariant ever break, the line is reported
  * malformed (NGX_ERROR) rather than handing resp_len() a wrapped length.
  */
@@ -3630,6 +3629,10 @@ ngx_http_cache_turbo_redis_read_get(ngx_event_t *rev)
  *     parse+alloc pass (STAB-3: no per-recv re-alloc/re-walk of the members
  *     array).
  * Returns NGX_AGAIN (need more bytes) or NGX_DECLINED (malformed/too deep).
+ * Every reply opens with one line, and the first CR or LF in it must be its
+ * CRLF: a bare LF, or a CR followed by any byte but LF, is NGX_DECLINED at
+ * once. More bytes cannot repair that line, so waiting for a later CRLF
+ * would only run out the read timeout (CT-REDIS-LOCK-DRAIN-FRAMING).
  */
 static ngx_int_t
 ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end, ngx_uint_t depth,
@@ -3647,22 +3650,41 @@ ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end, ngx_uint_t depth,
     }
 
     switch (*p) {
+    case '+':
+    case '-':
+    case ':':
+    case '$':
+    case '*':
+        break;
+    default:
+        return NGX_DECLINED;
+    }
+
+    for (crlf = p + 1; crlf < end && *crlf != CR && *crlf != LF; crlf++) {
+        /* void */
+    }
+    if (crlf == end) {
+        return NGX_AGAIN;                  /* line not complete yet */
+    }
+    if (*crlf == LF) {
+        return NGX_DECLINED;               /* bare LF */
+    }
+    if (crlf + 1 == end) {
+        return NGX_AGAIN;                  /* line ends on its CR so far */
+    }
+    if (crlf[1] != LF) {
+        return NGX_DECLINED;               /* stray CR */
+    }
+
+    switch (*p) {
 
     case '+':                              /* simple string */
     case '-':                              /* error */
     case ':':                              /* integer */
-        crlf = ngx_strlchr(p + 1, end, CR);
-        if (crlf == NULL || crlf + 1 >= end || crlf[1] != LF) {
-            return NGX_AGAIN;
-        }
         *next = crlf + 2;
         return NGX_OK;
 
     case '$':                              /* bulk string */
-        crlf = ngx_strlchr(p + 1, end, CR);
-        if (crlf == NULL || crlf + 1 >= end || crlf[1] != LF) {
-            return NGX_AGAIN;
-        }
         rc = ngx_http_cache_turbo_redis_resp_len_line(p, crlf, &v);
         if (rc == NGX_ERROR) {
             return NGX_DECLINED;
@@ -3686,11 +3708,7 @@ ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end, ngx_uint_t depth,
         *next = p + v + 2;
         return NGX_OK;
 
-    case '*':                              /* array */
-        crlf = ngx_strlchr(p + 1, end, CR);
-        if (crlf == NULL || crlf + 1 >= end || crlf[1] != LF) {
-            return NGX_AGAIN;
-        }
+    default:                               /* '*' array */
         rc = ngx_http_cache_turbo_redis_resp_len_line(p, crlf, &v);
         if (rc == NGX_ERROR) {
             return NGX_DECLINED;
@@ -3711,9 +3729,6 @@ ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end, ngx_uint_t depth,
         }
         *next = p;
         return NGX_OK;
-
-    default:
-        return NGX_DECLINED;
     }
 }
 
@@ -3726,9 +3741,12 @@ ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end, ngx_uint_t depth,
  * re-walked from op->rbuf on every partial fill (S231-L2-FRAMEQUAD).
  *
  * Contract (part 1 of the required proof -- NOT stricter than frame()):
- *   - accepts exactly the byte sequences frame() accepts: same RESP grammar,
+ *   - accepts the byte sequences frame() accepts: same RESP grammar,
  *     same MAX_REPLY / MAX_MEMBERS / MAX_DEPTH ceilings, same '*'-only
  *     entrypoint (the GET reply path keeps using plain frame(), unchanged).
+ *     One difference: frame() refuses a line ending in a bare LF or holding
+ *     a stray CR at once, while this walk still looks only for the first CR
+ *     (a stray CR waits; a bare LF in a length line fails its digit check).
  *   - same return values: NGX_OK with *next one byte past the reply,
  *     NGX_AGAIN on a short buffer, NGX_DECLINED on malformed/too-deep/oversize.
  *     A top-level error reply is NGX_AGAIN until its line is complete (or
@@ -5596,7 +5614,7 @@ ngx_http_cache_turbo_redis_read_lock(ngx_event_t *rev)
         rc = ngx_http_cache_turbo_redis_frame(op->recv,
                                               op->recv + op->recv_len,
                                               0, &next);
-        /* Like the drain: a partial reply waits, but an error line whose bad
+        /* Like the drain: a partial reply waits, but a line whose bad
          * ending is already buffered is refused now, not at the timeout. */
         if (rc == NGX_AGAIN
             && (op->recv[0] != '-'

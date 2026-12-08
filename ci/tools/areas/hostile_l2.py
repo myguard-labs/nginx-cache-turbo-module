@@ -52,14 +52,16 @@ Every case is judged on the same eight properties (PROPS):
               lock channel and degrades to per-box single-flight, never to
               waiting out lock_timeout for a fill nobody owns
               (HARD-L-READLOCK-BULK).
-  P8-reason   cases with Case.reason (preamble families): the refused op is
-              counted exactly once as that `redis` backend_errors reason over
-              the case, and its connection carries no command past AUTH and
-              SELECT (the real command never goes out after a refused
-              preamble).  AUTH and SELECT answer only a CRLF-framed "+..."
-              or "-..." line: another reply type, or a success line ending
-              in a bare LF or carrying a stray CR, is `protocol`
-              (CT-REDIS-PREAMBLE-OK-BARE-LF).
+  P8-reason   cases with Case.reason: the refused op is counted exactly
+              once as that `redis` backend_errors reason over the case.
+              Preamble families: its connection also carries no command past
+              AUTH and SELECT (the real command never goes out after a
+              refused preamble).  AUTH and SELECT answer only a CRLF-framed
+              "+..." or "-..." line: another reply type, or a success line
+              ending in a bare LF or carrying a stray CR, is `protocol`
+              (CT-REDIS-PREAMBLE-OK-BARE-LF).  The SET drain and the lock
+              reader refuse the same bad line endings as `protocol` at once,
+              not at the read timeout (CT-REDIS-LOCK-DRAIN-FRAMING).
 
 A case whose armed command never reaches the peer did not exercise its fault:
 it fails H-fired (outside PROPS), which no KNOWN_RED row can waive.
@@ -188,8 +190,8 @@ class Case:
     # Lock family only (P7-lock): the reply means "a peer holds the lock", so
     # the request must wait for that peer's fill; False: it must not wait.
     lock_held: bool = False
-    # Preamble families only (P8-reason): the `redis` backend_errors reason
-    # the refused AUTH/SELECT op must be counted under; "" = not asserted.
+    # P8-reason: the `redis` backend_errors reason the refused op must be
+    # counted under; "" = not asserted.
     reason: str = ""
 
 
@@ -420,6 +422,27 @@ def _preamble_cases() -> list[Case]:
     return cases
 
 
+def _line_end_cases() -> list[Case]:
+    """CT-REDIS-LOCK-DRAIN-FRAMING: the SET drain and the lock reader frame
+    each reply line up to its first CR or LF, which must be its CRLF.  A
+    bare LF inside or at the end of the line, or a CR followed by another
+    byte, is `protocol` at once (P8-reason: never `timeout`), and the
+    connection is not pooled.  LOCK-PLUS-LF-INSIDE was already refused as
+    a foreign reply; it guards the same outcome."""
+    cases = []
+    for fam in ("set", "lock"):
+        up = fam.upper()
+        cases += [
+            Case(f"{up}-PLUS-LF-INSIDE", fam, _s(b"+O\nK\r\n"),
+                 reason="protocol", note="bare LF before the CRLF"),
+            Case(f"{up}-PLUS-LF-END", fam, _s(b"+OK\n"),
+                 reason="protocol", note="line ends in a bare LF"),
+            Case(f"{up}-PLUS-STRAY-CR", fam, _s(b"+O\rK\r\n"),
+                 reason="protocol", note="CR inside the line"),
+        ]
+    return cases
+
+
 def _mc_get_cases() -> list[Case]:
     """memcached `get`: the reply is parsed by mc_parse (memcached.c), which
     closes on anything but a framed END or VALUE..END."""
@@ -563,6 +586,7 @@ def build_cases() -> list[Case]:
     cases += _common("auth", b"+OK\r\n")
     cases += _common("select", b"+OK\r\n")
     cases += _preamble_cases()
+    cases += _line_end_cases()
     cases += _common("del", b":1\r\n")
     cases += _common("scan", SCAN_OK)
     cases += _common("sscan", SCAN_OK)
@@ -1071,19 +1095,20 @@ def _redis_reason_count(rig: _Rig, reason: str) -> int:
 
 def reason_problem(case: Case, delta: int,
                    later: list[hp.Command]) -> str | None:
-    """P8-reason: the refused preamble op counts once under case.reason and
-    its connection carries nothing past AUTH/SELECT (`later`: the commands
-    after the faulted one on its connection)."""
+    """P8-reason: the refused op counts once under case.reason; a refused
+    preamble op's connection also carries nothing past AUTH/SELECT
+    (`later`: the commands after the faulted one on its connection)."""
     if not case.reason:
         return None
-    past = [c for c in later
-            if not c.args or c.args[0].upper() not in _PREAMBLE_VERBS]
-    if past:
-        sent = [c.line[:40] for c in past]
-        return f"preamble refusal not enforced: the op went on to {sent}"
+    if case.family in PREAMBLE_FAMILIES:
+        past = [c for c in later
+                if not c.args or c.args[0].upper() not in _PREAMBLE_VERBS]
+        if past:
+            sent = [c.line[:40] for c in past]
+            return f"preamble refusal not enforced: the op went on to {sent}"
     if delta != 1:
         return (f"redis.{case.reason} delta {delta} over the case (want "
-                "exactly 1: the refused preamble op)")
+                "exactly 1: the refused op)")
     return None
 
 

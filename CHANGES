@@ -1,5 +1,11 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Bugfix: the Redis write and lock drains accepted a reply line with a
+       bare LF before its CRLF as a complete reply, so a SET could pool its
+       connection after such a reply, and waited out the read timeout on a
+       line ending in a bare LF or holding a stray CR. These lines now fail
+       the operation at once, count as protocol and close the connection.
+
     *) Bugfix: the Redis AUTH/SELECT preamble accepted any non-error line as
        a success reply, including one ending in a bare LF, one holding a
        stray CR, or another reply type such as an integer, and then sent
