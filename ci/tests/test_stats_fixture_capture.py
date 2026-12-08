@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 HERE = Path(__file__).resolve().parent
-FIXTURES = HERE / "fixtures"
+FIXTURES = HERE / "fixtures" / "stats-capture"
 CONTRACT = json.loads((HERE / "stats-contract.json").read_text())
 # Prometheus family name suffix -> JSON key where the two differ.
 RENAMED = {"regen_cost_ms": "cost_ms", "zone_alloc_failures": "alloc_failures"}
@@ -24,7 +24,7 @@ VHOST_FAMILIES = {f["name"] for f in CONTRACT["vhost_registry"]["families"]
                   if f["labels"] != ["zone"]}
 BREAKER = {"closed": 0, "open": 1, "half-open": 2}
 SAMPLE = re.compile(r'^(?P<name>cache_turbo_\w+)\{(?P<labels>[^}]*)\} (?P<value>\d+)$')
-NAMES = ("stats-prometheus.txt", "stats-openmetrics.txt", "stats.json", "stats-capture.json")
+NAMES = ("prometheus.txt", "openmetrics.txt", "stats.json", "capture.json")
 
 
 def json_key(name: str) -> str:
@@ -47,8 +47,19 @@ def samples(text: str) -> dict:
     return found
 
 
+def bool_paths(node: object, path: str = "") -> list[str]:
+    """Paths of JSON booleans: True == 1 would pass every numeric comparison."""
+    if isinstance(node, bool):
+        return [path or "<root>"]
+    if isinstance(node, dict):
+        return [p for k, v in node.items() for p in bool_paths(v, f"{path}.{k}" if path else k)]
+    if isinstance(node, list):
+        return [p for i, v in enumerate(node) for p in bool_paths(v, f"{path}[{i}]")]
+    return []
+
+
 def json_problems(values: dict) -> list[str]:
-    problems: list[str] = []
+    problems: list[str] = [f"stats.json: boolean value at {p}" for p in bool_paths(values)]
     registry = CONTRACT["vhost_registry"]
     for key in CONTRACT["json_keys"] + registry["json_keys"]:
         if key not in values:
@@ -79,6 +90,13 @@ def json_problems(values: dict) -> list[str]:
                                 f"is {origin.get(reason)}, capture drives exactly one")
     if slots and not any(v for s in slots for v in s.get("requests", {}).values()):
         problems.append("stats.json: vhost requests all zero")
+    names = [s.get("vhost") for s in slots]
+    if len(names) != len(set(names)):
+        problems.append(f"stats.json: duplicate vhost slots {names}")
+    for slot in slots:
+        if slot.get("requests") != {"hit": 2, "miss": 4}:
+            problems.append(f"stats.json: vhost {slot.get('vhost')} requests "
+                            f"{slot.get('requests')}, capture drives hit 2 and miss 4")
     return problems
 
 
@@ -86,14 +104,17 @@ def structure_problems(fixture: str, text: str) -> list[str]:
     problems: list[str] = []
     openmetrics = fixture.endswith("openmetrics.txt")
     found = samples(text)
-    families = [f["name"] for f in CONTRACT["prometheus_families"]]
-    families += [f["name"] for f in CONTRACT["vhost_registry"]["families"]]
-    for name in families:
+    families = [(f["name"], f["type"]) for f in CONTRACT["prometheus_families"]]
+    families += [(f["name"], f["type"]) for f in CONTRACT["vhost_registry"]["families"]]
+    lines = text.splitlines()
+    for name, kind in families:
         if not any(key[0] == name for key in found):
             problems.append(f"{fixture}: missing family {name}")
         family = name.removesuffix("_total") if openmetrics else name
         if f"# TYPE {family} " not in text or f"# HELP {family} " not in text:
             problems.append(f"{fixture}: missing HELP/TYPE for {name}")
+        elif f"# TYPE {family} {kind}" not in lines:
+            problems.append(f"{fixture}: {name} not declared as {kind}")
     for key in found:
         if 'zone="' not in key[1]:
             problems.append(f"{fixture}: sample without zone label: {key[0]}")
@@ -138,16 +159,16 @@ def check(directory: Path) -> list[str]:
     """Return one problem string per violated expectation (empty when sound)."""
     values = json.loads((directory / "stats.json").read_text())
     problems = json_problems(values)
-    for fixture in ("stats-prometheus.txt", "stats-openmetrics.txt"):
+    for fixture in ("prometheus.txt", "openmetrics.txt"):
         text = (directory / fixture).read_text()
         problems += structure_problems(fixture, text)
         problems += agreement_problems(fixture, samples(text), values)
-    prov = json.loads((directory / "stats-capture.json").read_text())
+    prov = json.loads((directory / "capture.json").read_text())
     for field in ("command", "module_commit", "nginx", "traffic", "normalized"):
         if not prov.get(field):
-            problems.append(f"stats-capture.json: missing {field}")
+            problems.append(f"capture.json: missing {field}")
     if not re.fullmatch(r"[0-9a-f]{40}", prov.get("module_commit", "")):
-        problems.append("stats-capture.json: module_commit is not a full commit id")
+        problems.append("capture.json: module_commit is not a full commit id")
     return problems
 
 
@@ -162,7 +183,7 @@ def copy(tmp_path):
     return tmp_path
 
 
-@pytest.mark.parametrize("fixture", ("stats-prometheus.txt", "stats-openmetrics.txt"))
+@pytest.mark.parametrize("fixture", ("prometheus.txt", "openmetrics.txt"))
 @pytest.mark.parametrize("family", ("cache_turbo_hits_total", "cache_turbo_regen_cost_ms",
                                     "cache_turbo_vhost_backend_errors_total"))
 def test_missing_text_family_is_named(copy, fixture, family):
@@ -183,7 +204,7 @@ def test_missing_json_key_is_named(copy):
 
 @pytest.mark.parametrize("label", ('vhost="', 'backend="'))
 def test_missing_label_class_fails(copy, label):
-    for fixture in ("stats-prometheus.txt", "stats-openmetrics.txt"):
+    for fixture in ("prometheus.txt", "openmetrics.txt"):
         text = (copy / fixture).read_text()
         kept = [ln for ln in text.splitlines(keepends=True) if ln.startswith("#") or label not in ln]
         (copy / fixture).write_text("".join(kept))
@@ -198,14 +219,14 @@ def test_empty_vhosts_json_fails(copy):
 
 
 def test_format_disagreement_fails(copy):
-    text = (copy / "stats-prometheus.txt").read_text()
+    text = (copy / "prometheus.txt").read_text()
     text = text.replace('cache_turbo_hits_total{zone="zone"} 2', 'cache_turbo_hits_total{zone="zone"} 9')
-    (copy / "stats-prometheus.txt").write_text(text)
+    (copy / "prometheus.txt").write_text(text)
     assert any("cache_turbo_hits_total" in p for p in check(copy))
 
 
 def test_duplicate_sample_is_rejected(copy):
-    path = copy / "stats-prometheus.txt"
+    path = copy / "prometheus.txt"
     text = path.read_text()
     line = 'cache_turbo_hits_total{zone="zone"} 2\n'
     assert line in text
@@ -215,14 +236,14 @@ def test_duplicate_sample_is_rejected(copy):
 
 
 def test_extra_vhost_sample_is_rejected(copy):
-    path = copy / "stats-prometheus.txt"
+    path = copy / "prometheus.txt"
     path.write_text(path.read_text() +
                     'cache_turbo_vhost_requests_total{zone="zone",vhost="ghost.test",result="hit"} 1\n')
     assert any("ghost.test" in p for p in check(copy))
 
 
 def test_wrong_zone_label_is_rejected(copy):
-    path = copy / "stats-openmetrics.txt"
+    path = copy / "openmetrics.txt"
     text = path.read_text()
     line = 'cache_turbo_hits_total{zone="zone"} 2'
     assert line in text
@@ -231,7 +252,7 @@ def test_wrong_zone_label_is_rejected(copy):
 
 
 def test_decimal_duplicate_is_rejected(copy):
-    path = copy / "stats-prometheus.txt"
+    path = copy / "prometheus.txt"
     path.write_text(path.read_text() + 'cache_turbo_hits_total{zone="zone"} 9.0\n')
     with pytest.raises(ValueError, match="unparsed sample line"):
         check(copy)
@@ -245,7 +266,38 @@ def test_zero_origin_error_is_rejected(copy):
 
 
 def test_incomplete_provenance_fails(copy):
-    prov = json.loads((copy / "stats-capture.json").read_text())
+    prov = json.loads((copy / "capture.json").read_text())
     prov["module_commit"] = "abc"
-    (copy / "stats-capture.json").write_text(json.dumps(prov))
+    (copy / "capture.json").write_text(json.dumps(prov))
     assert any("module_commit" in p for p in check(copy))
+
+
+@pytest.mark.parametrize("fixture", ("prometheus.txt", "openmetrics.txt"))
+def test_wrong_metric_type_is_named(copy, fixture):
+    name = "cache_turbo_hits" if fixture == "openmetrics.txt" else "cache_turbo_hits_total"
+    text = (copy / fixture).read_text()
+    old = f"# TYPE {name} counter\n"
+    assert old in text
+    (copy / fixture).write_text(text.replace(old, f"# TYPE {name} gauge\n"))
+    assert any("cache_turbo_hits_total" in p and "counter" in p for p in check(copy))
+
+
+def test_json_boolean_counter_fails(copy):
+    values = json.loads((copy / "stats.json").read_text())
+    values["vhosts"][0]["backend_errors"]["origin"]["transport"] = True
+    (copy / "stats.json").write_text(json.dumps(values))
+    assert any("boolean" in p and "transport" in p for p in check(copy))
+
+
+def test_missing_vhost_hit_fails(copy):
+    values = json.loads((copy / "stats.json").read_text())
+    del values["vhosts"][0]["requests"]["hit"]
+    (copy / "stats.json").write_text(json.dumps(values))
+    assert any("hit 2" in p for p in check(copy))
+
+
+def test_duplicate_vhost_slot_fails(copy):
+    values = json.loads((copy / "stats.json").read_text())
+    values["vhosts"].append(json.loads(json.dumps(values["vhosts"][0])))
+    (copy / "stats.json").write_text(json.dumps(values))
+    assert any("duplicate vhost" in p for p in check(copy))

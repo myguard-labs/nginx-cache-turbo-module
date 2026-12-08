@@ -1,6 +1,6 @@
 {
   "command": "python3 ci/tests/capture_stats_fixtures.py --nginx-binary <objs>/nginx --module <objs>/ngx_http_cache_turbo_module.so --output <dir>",
-  "module_commit": "e88fc12cbaf3b41888b9318169a0aae56e5bcd87",
+  "module_commit": "2bfe9035e70adfb9d368443a7ef01dd038abdd32",
   "nginx": "nginx version: nginx/1.31.3",
   "zone": "zone",
   "vhost": "example.test",
@@ -11,8 +11,8 @@
     "zone_reserved_bytes": 45056
   },
   "formats": {
-    "stats-prometheus.txt": "GET /stats?format=prometheus",
-    "stats-openmetrics.txt": "GET /stats, Accept: application/openmetrics-text;version=1.0.0",
+    "prometheus.txt": "GET /stats?format=prometheus",
+    "openmetrics.txt": "GET /stats, Accept: application/openmetrics-text;version=1.0.0",
     "stats.json": "GET /stats?format=json"
   }
 }

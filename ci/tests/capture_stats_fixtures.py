@@ -5,12 +5,13 @@
 
 Starts a real nginx with the module on loopback, drives a zone, one vhost and
 the origin backend through hit, miss, 5xx and transport-failure traffic, then
-writes the three /stats formats to ci/tests/fixtures/:
+writes the three /stats formats to ci/tests/fixtures/stats-capture/ (the
+sibling stats-*.txt files are the unit adapter output, a different source):
 
-    stats-prometheus.txt   ?format=prometheus
-    stats-openmetrics.txt  Accept: application/openmetrics-text;version=1.0.0
+    prometheus.txt         ?format=prometheus
+    openmetrics.txt        Accept: application/openmetrics-text;version=1.0.0
     stats.json             ?format=json
-    stats-capture.json     provenance sidecar (command, module commit, nginx
+    capture.json           provenance sidecar (command, module commit, nginx
                            version, traffic, normalization)
 
 Run from the repository root with an already built nginx:
@@ -45,7 +46,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "ci" / "tools"))
 from test_runtime_base import Origin, config_check_env, fetch
 
-FIXTURES = Path(__file__).with_name("fixtures")
+FIXTURES = Path(__file__).with_name("fixtures") / "stats-capture"
 ZONE = "zone"
 VHOST = "example.test"
 OM = "application/openmetrics-text;version=1.0.0"
@@ -162,11 +163,11 @@ http {{ access_log off;
     provenance = {"command": COMMAND.format(module=MODULE_ARGS["dynamic" if args.module else "static"]), "module_commit": commit, "nginx": version,
                   "zone": ZONE, "vhost": VHOST, "traffic": TRAFFIC,
                   "normalized": VOLATILE,
-                  "formats": {"stats-prometheus.txt": "GET /stats?format=prometheus",
-                              "stats-openmetrics.txt": f"GET /stats, Accept: {OM}",
+                  "formats": {"prometheus.txt": "GET /stats?format=prometheus",
+                              "openmetrics.txt": f"GET /stats, Accept: {OM}",
                               "stats.json": "GET /stats?format=json"}}
-    return {"stats.json": j, "stats-prometheus.txt": p, "stats-openmetrics.txt": o,
-            "stats-capture.json": json.dumps(provenance, indent=2) + "\n"}
+    return {"stats.json": j, "prometheus.txt": p, "openmetrics.txt": o,
+            "capture.json": json.dumps(provenance, indent=2) + "\n"}
 
 
 def main() -> int:
@@ -188,7 +189,7 @@ def main() -> int:
         # capture from a different nginx is a different provenance, so rerun the
         # capture rather than accepting the drift.
         def strip(name: str, text: str) -> str:
-            if name != "stats-capture.json":
+            if name != "capture.json":
                 return text
             data = json.loads(text)
             data.pop("module_commit")
