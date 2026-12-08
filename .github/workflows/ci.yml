@@ -1,4 +1,4 @@
-# sync-sha: 053194a1bb0abc2caa25e2c7fb630ee573c1e1df4cec419396928e6bcf9dfcf3
+# sync-sha: 6048788c899ebf7af2d057b958193930d25e0aa0a3b0b6633751bb75267e551d
 name: CI
 
 # Single entry point for the PR suite. The checks below used to be independent
@@ -46,6 +46,7 @@ jobs:
       testkit: ${{ steps.filter.outputs.testkit }}
       width: ${{ steps.filter.outputs.width }}
       lifetime: ${{ steps.filter.outputs.lifetime }}
+      stats: ${{ steps.filter.outputs.stats }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
@@ -106,6 +107,15 @@ jobs:
       contents: read
     uses: ./.github/workflows/codeql-lifetime.yml  # zizmor: ignore[self-repository] -- actionlint does not accept $/
 
+  # Pinned-collector scrape of the captured stats fixtures (Docker, digest pins).
+  stats-scrapers:
+    name: Stats scrapers
+    needs: changes
+    if: ${{ needs.changes.outputs.stats == 'true' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/stats-scrapers.yml  # zizmor: ignore[self-repository] -- actionlint does not accept $/
+
   # --- result gate -----------------------------------------------------------
   # One stable check ("CI / gate") summarising every lane above, so branch
   # protection can require a single name and lanes can be added, merged or
@@ -118,7 +128,7 @@ jobs:
   # asserts it.
   gate:
     name: gate
-    needs: [changes, asan, build-test, static, lifetime]
+    needs: [changes, asan, build-test, static, lifetime, stats-scrapers]
     if: ${{ always() }}
     runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
     timeout-minutes: 5
@@ -140,13 +150,13 @@ jobs:
           ALL_SELECTED: >-
             ${{ needs.changes.outputs.asan == 'true' && needs.changes.outputs.build == 'true' &&
                 needs.changes.outputs.code == 'true' && needs.changes.outputs.fuzz == 'true' &&
-                needs.changes.outputs.lifetime == 'true' && needs.changes.outputs.testkit == 'true' &&
-                needs.changes.outputs.width == 'true' }}
+                needs.changes.outputs.lifetime == 'true' && needs.changes.outputs.stats == 'true' &&
+                needs.changes.outputs.testkit == 'true' && needs.changes.outputs.width == 'true' }}
         run: |
           set -euo pipefail
           policy=$(git diff --name-only --no-renames "$BASE_SHA" "$GITHUB_SHA" -- \
             .gitattributes .github/workflows/ci.yml ci/tools/ci_impact.py ci/tools/ci-gate-verdict.py)
-          if [[ -n "$policy" && ( "$RESULTS" != 'success success success success success' ||
+          if [[ -n "$policy" && ( "$RESULTS" != 'success success success success success success' ||
                                   "$ALL_SELECTED" != true ) ]]; then
             echo '::error::CI policy changes must run every PR check'
             exit 1

@@ -13,7 +13,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 TOOLS = ROOT / "ci/tools"
 WORKFLOWS = ROOT / ".github/workflows"
-FLAGS = {"asan", "build", "code", "fuzz", "testkit", "width", "lifetime"}
+FLAGS = {"asan", "build", "code", "fuzz", "testkit", "width", "lifetime", "stats"}
 IDENTITY = ("-c", "user.name=CI fixture", "-c", "user.email=ci@example.invalid",
             "-c", "commit.gpgsign=false")
 COMMIT = (*IDENTITY, "commit", "-qm", "fixture")
@@ -93,7 +93,8 @@ class Impact(unittest.TestCase):
 
     def test_shared_inputs_select_dependents(self):
         for path in ("config", ".gitattributes", ".github/versions.env", ".github/scripts/load-versions.sh",
-                     ".github/actions/build-cache/action.yml", "ci/tools/ci-build.sh"):
+                     ".github/actions/build-cache/action.yml", "ci/tests/stats-contract.json",
+                     "ci/tools/ci-gate-verdict.py"):
             with self.subTest(path=path):
                 self.base = self.git("rev-parse", "HEAD")
                 self.change(path)
@@ -126,6 +127,29 @@ class Impact(unittest.TestCase):
                 self.change(path)
                 self.assert_selection(expected)
 
+    def test_stats_capture_fixture_selects_the_stats_job(self):
+        runtime_free = {"code", "stats"}
+        for path in ("ci/tests/fixtures/stats-capture/stats-capture.json",
+                     "ci/tools/stats-scrapers/prometheus.yml", "ci/tools/stats_scrapers.py",
+                     "ci/tests/test_stats_scrapers.py"):
+            with self.subTest(path=path):
+                self.base = self.git("rev-parse", "HEAD")
+                self.change(path)
+                self.assert_selection(runtime_free)
+        self.base = self.git("rev-parse", "HEAD")
+        self.change("contrib/stats-example.yml")
+        self.assert_selection({"code", "stats"})
+
+    def test_unrelated_changes_do_not_select_the_stats_job(self):
+        for path in ("README.md", "docs/guide.md", "ci/tools/ci-build.sh",
+                     "ci/tests/test_other.py", "ci/fuzz/targets.tsv", ".githooks/pre-commit"):
+            with self.subTest(path=path):
+                self.base = self.git("rev-parse", "HEAD")
+                self.change(path)
+                result, flags = self.select()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(flags["stats"], "false")
+
     def test_combines_focused_consumers(self):
         self.change("README.md", "ci/fuzz/targets.tsv", "ci/tools/areas/new.py")
         self.assert_selection({"asan", "build", "code", "fuzz", "width"})
@@ -151,7 +175,8 @@ class Impact(unittest.TestCase):
         self.git(*COMMIT)
         self.base = self.git("rev-parse", "HEAD")
         self.git(*IDENTITY, "merge", "--no-ff", "--no-edit", head)
-        self.assert_selection(FLAGS, head=head, use_checkout=True)
+        # Neither path touches a stats input, so the stats job stays unselected.
+        self.assert_selection(FLAGS - {"stats"}, head=head, use_checkout=True)
 
     def test_checkout_must_be_the_event_merge(self):
         self.change("README.md")
@@ -187,7 +212,7 @@ class Impact(unittest.TestCase):
                               capture_output=True, check=False).returncode
 
     def test_workflow_independently_rejects_skipped_checks_on_policy_change(self):
-        successes = "success success success success success"
+        successes = "success success success success success success"
         self.change("ci/tools/ci_impact.py")
         self.assertEqual(self.policy_result("true", successes), 0)
         self.assertNotEqual(self.policy_result("false", successes), 0)
@@ -219,7 +244,8 @@ class Verdict(unittest.TestCase):
                 "static": {"result": "success"}, **{
                     job: {"result": "success" if flag in enabled else "skipped"}
                     for job, flag in (("asan", "asan"), ("build-test", "build"),
-                                      ("lifetime", "lifetime"))}}
+                                      ("lifetime", "lifetime"),
+                                      ("stats-scrapers", "stats"))}}
 
     def run_gate(self, blob):
         text = blob if isinstance(blob, str) else json.dumps(blob)
@@ -274,7 +300,8 @@ class Workflow(unittest.TestCase):
         self.assertEqual(changes["steps"][-1]["run"], "python3 ci/tools/ci_impact.py")
         self.assertEqual(changes["outputs"], {
             name: f"${{{{ steps.filter.outputs.{name} }}}}" for name in FLAGS})
-        for lane, flag in (("asan", "asan"), ("build-test", "build"), ("lifetime", "lifetime")):
+        for lane, flag in (("asan", "asan"), ("build-test", "build"), ("lifetime", "lifetime"),
+                           ("stats-scrapers", "stats")):
             self.assertIn(f"needs.changes.outputs.{flag} == 'true'", jobs[lane]["if"])
         guard = next(step for step in jobs["gate"]["steps"]
                      if step.get("name") == "Require all checks for CI policy edits")

@@ -1,0 +1,15 @@
+# Telegraf HTTP input with the JSON parser against the captured stats JSON.
+[agent]
+  interval = "2s"
+  flush_interval = "1s"
+  omit_hostname = true
+
+[[inputs.http]]
+  urls = ["http://127.0.0.1:18080/good", "http://127.0.0.1:18080/bad"]
+  timeout = "1s"
+  name_override = "ct_stats_json"
+  data_format = "json"
+
+[[outputs.file]]
+  files = ["stdout"]
+  data_format = "json"

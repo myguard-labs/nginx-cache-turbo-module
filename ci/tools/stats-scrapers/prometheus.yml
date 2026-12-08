@@ -1,0 +1,21 @@
+# Offline scrape of the loopback fixture server. Both targets are scraped with
+# Prometheus defaults, so the OpenMetrics legs negotiate by Accept header.
+# Results leave through remote write to the same fixture server.
+global:
+  scrape_interval: 2s
+  scrape_timeout: 1s
+scrape_configs:
+  - job_name: ct_good
+    metrics_path: /good
+    static_configs:
+      - targets: ['127.0.0.1:18080']
+  - job_name: ct_bad
+    metrics_path: /bad
+    static_configs:
+      - targets: ['127.0.0.1:18080']
+remote_write:
+  - url: http://127.0.0.1:18080/write
+    queue_config:
+      min_shards: 1
+      max_shards: 1
+      batch_send_deadline: 1s

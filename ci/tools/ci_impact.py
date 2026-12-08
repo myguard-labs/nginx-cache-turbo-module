@@ -14,7 +14,10 @@ import re
 import subprocess
 import sys
 
-FLAGS = frozenset({"asan", "build", "code", "fuzz", "testkit", "width", "lifetime"})
+FLAGS = frozenset({"asan", "build", "code", "fuzz", "testkit", "width", "lifetime", "stats"})
+# Only the stats-scrapers job consumes the captures, the harness and its configs.
+NO_STATS = FLAGS - {"stats"}
+STATS_CODE = frozenset({"code", "stats"})
 RUNTIME = frozenset({"asan", "build", "code", "width"})
 TESTKIT = frozenset({"code", "testkit", "width"})
 STATIC_CODE = frozenset({"code"})
@@ -23,6 +26,12 @@ EXACT_IMPACT = {
     b"config": FLAGS,
     b".gitattributes": FLAGS,
     b".github/versions.env": FLAGS,
+    b"ci/tests/stats-contract.json": FLAGS,
+    # CI policy files: the gate requires every lane when they change.
+    b"ci/tools/ci_impact.py": FLAGS,
+    b"ci/tools/ci-gate-verdict.py": FLAGS,
+    b"ci/tools/stats_scrapers.py": STATS_CODE,
+    b"ci/tests/test_stats_scrapers.py": STATS_CODE,
     b"ci/tools/assert-fixtures.sh": RUNTIME | {"fuzz"},
     b"ci/fuzz/targets.tsv": FUZZ_REPLAY,
     b"ci/tests/unit/check_testkit_contract.sh": TESTKIT,
@@ -52,8 +61,10 @@ PREFIX_IMPACT: tuple[tuple[bytes | tuple[bytes, ...], frozenset[str]], ...] = (
     # Build & Test's unit Makefile also consumes fuzz shims and slicers.
     (b"ci/fuzz/", FUZZ_REPLAY | {"build"}),
     (b"ci/codeql/nginx-lifetime/", frozenset({"code", "lifetime", "width"})),
-    (b"ci/", FLAGS),
-    ((b".githooks/", b".vale/", b"contrib/"), STATIC_CODE),
+    ((b"ci/tests/fixtures/stats-capture/", b"ci/tools/stats-scrapers/"), STATS_CODE),
+    (b"ci/", NO_STATS),
+    (b"contrib/", STATIC_CODE | {"stats"}),
+    ((b".githooks/", b".vale/"), STATIC_CODE),
     (b".github/ISSUE_TEMPLATE/", frozenset()),
 )
 SHA = re.compile(r"[0-9a-f]{40}")

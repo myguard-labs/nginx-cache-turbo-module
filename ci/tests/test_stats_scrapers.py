@@ -1,0 +1,357 @@
+# Copyright (C) 2026 Thijs Eilander
+# SPDX-License-Identifier: BSD-2-Clause
+"""Docker-free checks of the stats scraper harness (ci/tools/stats_scrapers.py).
+
+The pinned collectors run in the `Stats scrapers` CI job. These tests cover what
+needs no Docker: the image pin gate, the fixture-derived expectations, the
+malformed copies, the accept and reject oracles (each with a named negative
+control), the Remote Write decoder and the CLI refusal paths.
+"""
+
+import importlib.util
+import json
+import re
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+TOOL = ROOT / "ci/tools/stats_scrapers.py"
+spec = importlib.util.spec_from_file_location("stats_scrapers", TOOL)
+ss = importlib.util.module_from_spec(spec)
+sys.modules["stats_scrapers"] = ss
+spec.loader.exec_module(ss)
+
+# The c1157 platform digests, repeated so an edited pin cannot pass silently.
+C1157 = {
+    "prometheus": "4b05278adfb2e2781063781edd7ca88cc649ea5270cea1696618886a37eeb298",
+    "vmagent": "b9975928894d258ccc3aa17eba092f4e35c97b61a3489e8f2b761d69b9cc38b8",
+    "alloy": "c67c59eb06be20cf1cf49b9049af91278d27e5740f864c9dc934b374b03c59d4",
+    "otel-contrib": "3a457b435f530121ad979771bc23d11f7ddd2cc7be219d27db0e6c3751750118",
+    "telegraf": "fce59f7435a59b96a2e2253232287155c705300dc44cd0b0e4893b4eb6d650ba",
+}
+
+
+def observation(expected, fmt_has_up=True, bad=None, bad_up=0.0):
+    """A collector result that satisfies the accept oracle (and `bad` if given)."""
+    obs = ss.Observation()
+    for key, value in expected.items():
+        obs.add(ss.GOOD, key[0], key[1], value)
+    if fmt_has_up:
+        obs.add(ss.GOOD, "up", (), 1.0)
+        obs.add(ss.BAD, "up", (), bad_up)
+    for key, value in (bad or {}).items():
+        obs.add(ss.BAD, key[0], key[1], value)
+    return obs
+
+
+@pytest.fixture(scope="module")
+def text():
+    return ss.build_bodies("text")
+
+
+# --- pin gate ---------------------------------------------------------------
+
+def test_pins_are_the_c1157_platform_digests():
+    assert {name: ref.rsplit("@sha256:", 1)[1] for name, ref in ss.PINS.items()} == C1157
+    for ref in ss.PINS.values():
+        assert ss.require_pin(ref) == ref
+
+
+@pytest.mark.parametrize("ref", [
+    "docker.io/prom/prometheus:v3.5.1",
+    "docker.io/prom/prometheus:latest",
+    "prom/prometheus",
+    "docker.io/prom/prometheus@sha256:" + "0" * 64,
+    "docker.io/prom/prometheus@sha256:" + C1157["prometheus"][:-1],
+    "docker.io/prom/prometheus@sha256:" + C1157["prometheus"].upper(),
+    "",
+    None,
+])
+def test_unpinned_or_unknown_reference_is_refused(ref):
+    with pytest.raises(ss.PinError):
+        ss.require_pin(ref)
+
+
+def test_cli_refuses_unpinned_image_before_touching_docker():
+    run = subprocess.run([sys.executable, str(TOOL), "run", "--image",
+                          "prometheus=docker.io/prom/prometheus:v3.5.1"],
+                         capture_output=True, text=True, check=False)
+    assert run.returncode == ss.EXIT_USAGE
+    assert "refusing unpinned" in run.stderr
+
+
+def test_cli_rejects_unknown_leg_and_collector():
+    for flag, value in (("--leg", "nope"), ("--collector", "nope")):
+        run = subprocess.run([sys.executable, str(TOOL), "run", flag, value],
+                             capture_output=True, text=True, check=False)
+        assert run.returncode == 2, run.stderr
+
+
+def test_legs_and_configs_are_consistent():
+    assert len(ss.LEGS) == len(set(ss.LEG_NAMES)) == 11
+    assert {leg.collector for leg in ss.LEGS} == set(ss.PINS)
+    for leg in ss.LEGS:
+        assert (ss.CONFIGS / leg.config).is_file(), leg.name
+        assert leg.bad in ("whole", "omit", "accept-all")
+        assert leg.mode in ("negotiate", "explicit")
+        assert any(leg.config_target in arg for arg in leg.args), leg.name
+    # vmagent accepts or omits rather than rejecting the whole target.
+    assert {leg.name: leg.bad for leg in ss.LEGS if leg.collector == "vmagent"} == {
+        "vmagent-text": "omit", "vmagent-openmetrics": "accept-all"}
+    # Only collectors that offer OpenMetrics in Accept are marked negotiating.
+    assert {leg.collector for leg in ss.LEGS if leg.mode == "explicit"} == {"vmagent", "telegraf"}
+    for config in ss.CONFIGS.iterdir():
+        assert "127.0.0.1:18080" in config.read_text(), config.name
+
+
+# --- expectations derived from the captured fixtures -------------------------
+
+def test_expected_set_is_parsed_from_the_fixture(text):
+    raw = (ss.FIXTURES / "prometheus.txt").read_bytes()
+    lines = [x for x in raw.splitlines() if x and not x.startswith(b"#")]
+    assert len(text["expected"]) == len(lines) > 60
+    key = ss.sample_key("cache_turbo_hits_total", [("zone", "zone")])
+    assert text["expected"][key] == 2.0
+    assert any(len(labels) == 3 for _, labels in text["expected"])  # vhost+backend+reason
+
+
+def test_text_and_openmetrics_fixtures_carry_the_same_samples(text):
+    assert ss.build_bodies("openmetrics")["expected"] == text["expected"]
+
+
+def test_json_expectation_flattens_numbers_only():
+    expected = ss.build_bodies("json")["expected"]
+    doc = json.loads((ss.FIXTURES / "stats.json").read_bytes())
+    assert expected[("hits", ())] == doc["hits"]
+    assert ("breaker_state", ()) not in expected
+    assert expected[("vhosts_0_requests_hit", ())] == doc["vhosts"][0]["requests"]["hit"]
+    with pytest.raises(ValueError, match="boolean"):
+        ss.flatten_json({"flag": True})
+
+
+def test_duplicate_or_unparsable_sample_lines_are_errors():
+    with pytest.raises(ValueError, match="duplicate"):
+        ss.parse_samples(b'cache_turbo_a{zone="z"} 1\ncache_turbo_a{zone="z"} 2\n')
+    with pytest.raises(ValueError, match="unparsed"):
+        ss.parse_samples(b"cache_turbo_a{zone=z} 1 2 3\n")
+
+
+def test_malformed_copies_differ_in_exactly_the_documented_way():
+    raw = (ss.FIXTURES / "prometheus.txt").read_bytes()
+    bad, key = ss.corrupt_text(raw)
+    assert bad.count(b"not-a-number") == 1 and key in ss.parse_samples(raw)
+    assert len(bad.splitlines()) == len(raw.splitlines())
+    om = (ss.FIXTURES / "openmetrics.txt").read_bytes()
+    assert om.endswith(b"# EOF\n")
+    assert ss.corrupt_openmetrics(om)[0] == om[:-len(b"# EOF\n")]
+    js = (ss.FIXTURES / "stats.json").read_bytes()
+    bad_js = ss.corrupt_json(js)[0]
+    assert bad_js[:-2] == js[:-2] and bad_js.endswith(b"!\n")
+    for call, body in ((ss.corrupt_openmetrics, b"x\n"), (ss.corrupt_json, b"[]\n")):
+        with pytest.raises(ValueError):
+            call(body)
+
+
+def test_controls_change_only_the_intended_body(text):
+    valid = ss.build_bodies("text", "valid-as-bad")
+    assert valid["bad"] == valid["good"] == text["good"] != text["bad"]
+    dropped = ss.build_bodies("text", "drop-sample")
+    assert dropped["bad"] == text["bad"] and dropped["expected"] == text["expected"]
+    assert ss.parse_samples(dropped["good"]).keys() < text["expected"].keys()
+    assert len(ss.parse_samples(dropped["good"])) == len(text["expected"]) - 1
+    om = ss.build_bodies("openmetrics", "corrupt-value")
+    assert om["bad"].endswith(b"# EOF\n") and b"not-a-number" in om["bad"]
+    jc = ss.build_bodies("json", "corrupt-value")
+    assert jc["bad"] == ss.build_bodies("json")["bad"]
+    js = ss.build_bodies("json", "drop-sample")
+    assert len(json.loads(js["good"])) == len(json.loads((ss.FIXTURES / "stats.json").read_bytes())) - 1
+    with pytest.raises(ValueError, match="unknown control"):
+        ss.build_bodies("text", "bogus")
+
+
+# --- accept oracle and its negative controls ---------------------------------
+
+def test_accept_oracle_green_on_the_exact_set(text):
+    assert ss.accept_failures(observation(text["expected"]), text["expected"], True) == []
+
+
+def test_accept_oracle_red_when_one_sample_is_missing(text):  # control: drop-sample
+    expected = dict(text["expected"])
+    gone = next(iter(expected))
+    obs = observation({k: v for k, v in expected.items() if k != gone})
+    failures = ss.accept_failures(obs, expected, True)
+    assert failures == [f"missing sample {ss.key_text(gone)}"]
+
+
+@pytest.mark.parametrize("mutate", ["value", "extra", "down", "no-up", "error"])
+def test_accept_oracle_red_on_other_defects(text, mutate):
+    expected = dict(text["expected"])
+    obs = observation(expected)
+    key = next(iter(expected))
+    if mutate == "value":
+        obs.add(ss.GOOD, key[0], key[1], expected[key] + 1)
+    elif mutate == "extra":
+        obs.add(ss.GOOD, "cache_turbo_extra", (), 1.0)
+    elif mutate == "down":
+        obs.add(ss.GOOD, "up", (), 0.0)
+    elif mutate == "no-up":
+        obs.up[ss.GOOD].clear()
+    else:
+        obs.errors.append("boom")
+    assert ss.accept_failures(obs, expected, True)
+
+
+def test_accept_oracle_ignores_staleness_nan_and_up_when_absent(text):
+    obs = observation(text["expected"], fmt_has_up=False)
+    obs.add(ss.GOOD, "cache_turbo_hits_total", (("zone", "zone"),), float("nan"))
+    assert ss.accept_failures(obs, text["expected"], False) == []
+
+
+# --- reject oracles and their negative controls ------------------------------
+
+def test_whole_target_reject_green_then_red_on_valid_as_bad(text):
+    expected = text["expected"]
+    assert ss.reject_failures(observation(expected), expected, "whole", None, True) == []
+    # control: valid fixture delivered where the malformed one belongs
+    valid = observation(expected, bad=expected, bad_up=1.0)
+    failures = ss.reject_failures(valid, expected, "whole", None, True)
+    assert len(failures) == len(expected) + 1 and "not down" in failures[-1]
+
+
+def test_whole_target_reject_needs_up_zero_or_a_log_error(text):
+    expected = text["expected"]
+    assert ss.reject_failures(observation(expected, bad_up=1.0), expected, "whole", None, True)
+    no_up = observation(expected, fmt_has_up=False)
+    assert ss.reject_failures(no_up, expected, "whole", None, False) == [
+        "no collector error names the bad target"]
+    no_up.log_errors.add(ss.BAD)
+    assert ss.reject_failures(no_up, expected, "whole", None, False) == []
+
+
+def test_omit_reject_names_exactly_the_corrupted_sample(text):
+    expected, corrupted = text["expected"], text["corrupted"]
+    kept = {k: v for k, v in expected.items() if k != corrupted}
+    good = observation(expected, bad=kept, bad_up=1.0)
+    assert ss.reject_failures(good, expected, "omit", corrupted, True) == []
+    # control: valid fixture as the bad target (nothing omitted) turns it red
+    valid = observation(expected, bad=expected, bad_up=1.0)
+    assert ss.reject_failures(valid, expected, "omit", corrupted, True) == [
+        f"unexpected sample {ss.key_text(corrupted)}"]
+    # whole-target rejection is not what omit means
+    assert ss.reject_failures(observation(expected), expected, "omit", corrupted, True)
+    assert ss.reject_failures(good, expected, "omit", None, True) == [
+        "omit oracle needs the corrupted sample key"]
+
+
+def test_accept_all_reject_mode_pins_non_rejection(text):
+    expected = text["expected"]
+    valid = observation(expected, bad=expected, bad_up=1.0)
+    assert ss.reject_failures(valid, expected, "accept-all", None, True) == []
+    one_short = {k: v for k, v in list(expected.items())[1:]}
+    short = observation(expected, bad=one_short, bad_up=1.0)
+    assert ss.reject_failures(short, expected, "accept-all", None, True)  # control: corrupt-value
+    assert ss.reject_failures(observation(expected), expected, "accept-all", None, True)
+    with pytest.raises(ValueError, match="unknown reject mode"):
+        ss.reject_failures(valid, expected, "bogus", None, True)
+
+
+# --- request and negotiation checks ------------------------------------------
+
+def request(path, accept, content_type, status=200):
+    return {"path": path, "status": status, "accept": accept, "content_type": content_type}
+
+
+def test_negotiation_requires_openmetrics_to_be_preferred():
+    leg = next(x for x in ss.LEGS if x.name == "prometheus-openmetrics")
+    om = ss.CONTENT_TYPES[ss.OPENMETRICS]
+    good = "application/openmetrics-text;version=1.0.0;q=0.6,text/plain;version=0.0.4;q=0.3"
+    seen = [request(p, good, om) for p in ("/good", "/bad") for _ in range(3)]
+    assert ss.negotiation_failures(leg, seen) == []
+    flipped = "text/plain;version=0.0.4;q=0.6,application/openmetrics-text;version=1.0.0;q=0.3"
+    assert ss.negotiation_failures(
+        leg, [request(p, flipped, om) for p in ("/good", "/bad") for _ in range(3)])
+    assert ss.negotiation_failures(leg, seen[:5])  # too few scrapes
+    assert ss.negotiation_failures(leg, [request("/good", good, "text/plain", 200)] * 3)
+
+
+def test_negotiate_picks_the_highest_weighted_offer():
+    offered = {ss.OPENMETRICS, ss.TEXT}
+    both = "application/openmetrics-text;version=1.0.0;q=0.7,text/plain;version=0.0.4;q=0.4"
+    assert ss.negotiate(both, offered) == ss.OPENMETRICS
+    assert ss.negotiate(both, {ss.TEXT}) == ss.TEXT
+    assert ss.negotiate("application/json;version=1", offered) is None
+
+
+# --- collector output parsers -------------------------------------------------
+
+def test_sink_observation_filters_names_and_checks_instance(text):
+    key = next(iter(text["expected"]))
+    row = {"labels": {"__name__": key[0], "job": ss.GOOD, "instance": ss.INSTANCE, **dict(key[1])},
+           "values": [text["expected"][key], "NaN"]}
+    other = {"labels": {"__name__": "scrape_duration_seconds", "job": ss.GOOD,
+                        "instance": ss.INSTANCE}, "values": [0.1]}
+    wrong = {"labels": {"__name__": key[0], "job": ss.GOOD, "instance": "elsewhere:1"},
+             "values": [1.0]}
+    obs = ss.observe_sink([{"path": "/write", "series": [row, other]}])
+    assert obs.series[ss.GOOD] == {key: {text["expected"][key]}} and not obs.errors
+    assert ss.observe_sink([{"path": "/write", "series": [wrong]}]).errors
+    assert ss.observe_sink([{"path": "/write", "error": "bad frame"}]).errors == ["bad frame"]
+
+
+def test_counter_family_aliases_map_back_to_the_sample_name(text):
+    aliases = ss.counter_aliases(text["expected"])
+    assert aliases["cache_turbo_hits"] == "cache_turbo_hits_total"
+    assert "cache_turbo_regen_cost_ms" not in aliases
+
+
+def test_telegraf_points_are_split_by_url_and_errors_name_the_target(text):
+    key = ss.sample_key("cache_turbo_hits_total", [("zone", "zone")])
+    point = {"name": "openmetric", "fields": {"cache_turbo_hits": 2}, "timestamp": 1,
+             "tags": {"url": f"http://{ss.INSTANCE}/good", "zone": "zone"}}
+    log = json.dumps(point) + f"\n2026-01-01T00:00:00Z E! error reading http://{ss.INSTANCE}/bad: EOF\n"
+    obs = ss.observe_telegraf(log, {key: 2.0}, "openmetrics")
+    assert obs.series[ss.GOOD] == {key: {2.0}} and obs.log_errors == {ss.BAD}
+    stray = json.dumps(dict(point, tags={"url": "http://elsewhere/good"}))
+    assert ss.observe_telegraf(stray, {key: 2.0}, "openmetrics").errors
+
+
+# --- Remote Write decoder -----------------------------------------------------
+
+def varint(n):
+    out = bytearray()
+    while True:
+        byte = n & 127
+        n >>= 7
+        out.append(byte | (128 if n else 0))
+        if not n:
+            return bytes(out)
+
+
+def field(number, payload):
+    return varint(number << 3 | 2) + varint(len(payload)) + payload
+
+
+def write_payload(name, value):
+    label = field(1, field(1, b"__name__") + field(2, name.encode()))
+    sample = field(2, varint(1 << 3 | 1) + struct.pack("<d", value))
+    block = field(1, label + sample)
+    assert len(block) <= 60  # short literal form: the tag carries length - 1
+    return varint(len(block)) + bytes([(len(block) - 1) << 2]) + block
+
+
+def test_remote_write_decoder_round_trip_and_truncation():
+    series = list(ss.write_request(write_payload("cache_turbo_hits_total", 2.0)))
+    assert series == [{"labels": {"__name__": "cache_turbo_hits_total"}, "values": [2.0]}]
+    nan = list(ss.write_request(write_payload("up", float("nan"))))
+    assert nan[0]["values"] == ["NaN"]
+    with pytest.raises(ValueError):
+        list(ss.write_request(write_payload("up", 1.0)[:-3]))
+
+
+def test_names_in_repo_match_the_documented_exit_codes():
+    assert re.search(r"Exit codes: 0 green, 2 .*3 accept .*4 reject .*5 harness",
+                     " ".join(ss.__doc__.split()))
