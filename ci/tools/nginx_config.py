@@ -78,9 +78,13 @@ PORT_OFFSETS: dict[str, int] = {
     # address, so a shared port would hand this stopped peer's pooled
     # connections to the later /redisdirty/ legs.
     "redis_held_reply": 40,
-    # _purge_del_error_leg() peer (/redisdirtypurge/). Its own port for the
-    # same keepalive-bucket reason: a stopped peer keeps accepted sockets, so
-    # sharing redis_dirty_reply would leak them into the /redisdirty/ legs.
+    # _purge_del_error_leg() peer (/redisdirtypurge/). Its own port because
+    # nginx's Redis keepalive pool is keyed by peer address and hands out a
+    # pooled connection without probing it; a pooled connection leaves the pool
+    # only when the worker handles its peer-close event. Sharing
+    # redis_dirty_reply could draw a pooled socket into the /redisdirty/ legs
+    # before nginx saw the close. See the redis_held_reply comment in
+    # ci/tools/areas/l2.py (test_l2_outcome_counters).
     "redis_purge_reply": 41,
     # _launch_fail_legs() peer (/l2launchfail/, /avlaunchfail/,
     # /mclaunchfail/): never bound. It is the port of 127.255.255.255, whose
