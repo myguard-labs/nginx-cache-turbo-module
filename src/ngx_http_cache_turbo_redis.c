@@ -3480,28 +3480,22 @@ ngx_http_cache_turbo_redis_line_end(u_char *p, u_char *end, u_char **crlf)
 
 /*
  * Whether a reply opening with an error line ('-' at p) is ready to refuse.
- * NGX_AGAIN while the line has no CR yet, or ends on its CR, and holds no
- * bare LF: a TCP-split "-ERR ...\r\n" is classified only once whole, so
- * error_reason() sees the same bytes it would in a single read. NGX_OK as
- * soon as the line is complete or already malformed (a bare LF before the
- * CR, a CR not followed by LF); the caller then refuses the reply. The wait
- * stays inside the reader's timeout and fill()'s reply cap, which tags a
- * full buffer PROTOCOL.
+ * Delegates to line_end() on the bytes after the '-'. NGX_AGAIN while the
+ * line has no CR yet, or ends on its CR, and holds no bare LF: a TCP-split
+ * "-ERR ...\r\n" is classified only once whole, so error_reason() sees the
+ * same bytes it would in a single read. NGX_OK as soon as the line is
+ * complete or already malformed (a bare LF before the CR, a CR not followed
+ * by LF); the caller then refuses the reply. The wait stays inside the
+ * reader's timeout and fill()'s reply cap, which tags a full buffer
+ * PROTOCOL.
  */
 static ngx_int_t
 ngx_http_cache_turbo_redis_error_line_ready(u_char *p, u_char *end)
 {
-    u_char  *cr;
+    u_char  *crlf;
 
-    cr = ngx_strlchr(p + 1, end, CR);
-    if (ngx_strlchr(p + 1, cr != NULL ? cr : end, LF) != NULL) {
-        return NGX_OK;                     /* bare LF: refuse now */
-    }
-    if (cr == NULL || cr + 1 == end) {
-        return NGX_AGAIN;                  /* line not complete yet */
-    }
-
-    return NGX_OK;
+    return ngx_http_cache_turbo_redis_line_end(p + 1, end, &crlf) == NGX_AGAIN
+           ? NGX_AGAIN : NGX_OK;
 }
 
 

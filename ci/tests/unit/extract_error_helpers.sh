@@ -122,6 +122,10 @@ extract_l2env_defines() {
 	extract_function "$REDIS_SRC" 'static ngx_uint_t' \
 		ngx_http_cache_turbo_redis_error_reason
 	printf '\n'
+	# error_line_ready delegates to line_end (CT-REDIS-ERROR-LINE-READY-DEDUP).
+	extract_function "$REDIS_SRC" 'static ngx_int_t' \
+		ngx_http_cache_turbo_redis_line_end
+	printf '\n'
 	# The error-line wait read_drain consults when frame() asks for more
 	# bytes: a bad ending already buffered is refused, not waited on.
 	extract_function "$REDIS_SRC" 'static ngx_int_t' \
@@ -209,6 +213,7 @@ for symbol in \
 	ngx_http_cache_turbo_redis_walk_detach \
 	ngx_http_cache_turbo_redis_walk_disarm_conn \
 	ngx_http_cache_turbo_redis_error_reason \
+	ngx_http_cache_turbo_redis_line_end \
 	ngx_http_cache_turbo_redis_error_line_ready \
 	ngx_http_cache_turbo_redis_sscan_advance \
 	ngx_http_cache_turbo_redis_sscan_resume \
