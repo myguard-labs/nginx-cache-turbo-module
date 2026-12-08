@@ -2560,10 +2560,10 @@ over the captured `/stats` fixtures in `ci/tests/fixtures/stats-capture/`.
 The job checks two things:
 
 - Every sample in the fixture arrives exactly once, with its exact value.
-- A malformed copy of the same fixture is handled as the collector documents
-  it. Every collector except vmagent rejects the whole scrape. vmagent on
-  Prometheus text drops only the bad sample and forwards the rest; on
-  OpenMetrics without `# EOF` it accepts all samples. These are observed
+- A malformed copy of the same fixture produces the behaviour recorded for
+  that collector. Every collector except vmagent rejects the whole scrape.
+  vmagent on Prometheus text drops only the bad sample and forwards the rest;
+  on OpenMetrics without `# EOF` it accepts all samples. These are observed
   collector behaviours, not a guarantee made by the module.
 
 The configs in [`ci/tools/stats-scrapers/`](ci/tools/stats-scrapers/)
