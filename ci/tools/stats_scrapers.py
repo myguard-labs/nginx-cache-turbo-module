@@ -164,6 +164,8 @@ LEGS = (
 )
 LEG_NAMES = [leg.name for leg in LEGS]
 FIXTURE_FILES = {"text": "prometheus.txt", "openmetrics": "openmetrics.txt", "json": "stats.json"}
+# Telegraf log line: `<RFC3339 timestamp> E! [plugin] message`; the level token is E! only.
+TELEGRAF_ERROR_LINE = re.compile(r"^\S+ E! ")
 SAMPLE = re.compile(rb"^(?P<name>[A-Za-z_:][\w:]*)(?:\{(?P<labels>.*)\})? (?P<value>[^ ]+)$")
 LABEL = re.compile(rb'(\w+)="((?:[^"\\]|\\.)*)"')
 MAX_BODY = 4 * 1024 * 1024
@@ -518,7 +520,7 @@ def observe_telegraf(logs, expected, fmt):
                         () if fmt == "json" else tags.items(), float(value),
                         point.get("timestamp"))
     for line in logs.splitlines():
-        if (" E!" in line or "error" in line.lower()) and f"{INSTANCE}/bad" in line:
+        if TELEGRAF_ERROR_LINE.match(line) and f"{INSTANCE}/bad" in line:
             obs.log_errors.add(BAD)
     return obs
 
@@ -960,7 +962,9 @@ def cmd_run(args):
             for kind, items in failures.items():
                 for item in items[:5]:
                     print(f"  {kind}: {item}", flush=True)
-    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
+    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError,
+            KeyError, TypeError) as exc:
+        # KeyError/TypeError: collector output or docker inspect with a missing key or wrong shape.
         print(f"HARNESS: {exc}", file=sys.stderr)
         code = EXIT_HARNESS
     except Interrupted as exc:
