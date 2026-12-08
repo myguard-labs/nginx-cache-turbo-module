@@ -213,6 +213,11 @@ the testkit checkout, must be the same absolute path outside both checkouts. A
 mismatch is an error, never a skipped comparison. The caller chooses the base
 commit.
 
+`ci/coverage/gate/lostcov.py` runs the lost-coverage comparison itself: it takes
+the base and candidate gcovr JSON profiles plus their checkout roots, and exits
+0 only when no unchanged site was lost (1 on a loss, 2 on unusable input or an
+empty mapping).
+
 A prior run's artifact was rejected as the base source. Deep has no run at an
 arbitrary base commit, artifacts expire, runner image updates move the
 compiler between runs (that would fail closed, but routinely), and trusting

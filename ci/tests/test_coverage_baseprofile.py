@@ -238,3 +238,49 @@ def test_prepare_rejects_unsafe_requests(repo, tmp_path):
         baseprofile.prepare(root, '0' * 40, str(tmp_path / 'unknown'))
     assert not (tmp_path / 'unknown').exists()
     assert baseprofile.main(['prepare', '--root', str(root), '--base', base[:7], '--out', str(tmp_path / 'x')]) == 2
+
+
+def worktrees(root):
+    return [line for line in git(root, 'worktree', 'list', '--porcelain').splitlines() if line.startswith('worktree ')]
+
+
+@pytest.mark.parametrize('failure', ['dirty', 'head', 'status-error'])
+def test_failed_prepare_leaves_no_registered_worktree(repo, tmp_path, monkeypatch, failure):
+    root, base, _ = repo
+    out = tmp_path / 'base'
+    real = baseprofile._git  # pylint: disable=protected-access
+
+    def faulty(where, *args):
+        result = real(where, *args)
+        if str(where) == str(out):
+            if failure == 'dirty' and args[0] == 'status':
+                return ' M src/a.c'
+            if failure == 'head' and args[0] == 'rev-parse':
+                return 'f' * 40
+            if failure == 'status-error' and args[0] == 'status':
+                raise ValueError('git status failed')
+        return result
+
+    monkeypatch.setattr(baseprofile, '_git', faulty)
+    match = 'git status failed' if failure == 'status-error' else 'does not hold a clean'
+    with pytest.raises(ValueError, match=match):
+        baseprofile.prepare(root, base, str(out))
+    assert worktrees(root) == [f'worktree {root}']
+    assert not out.exists()
+
+
+def test_cleanup_failure_does_not_mask_the_original_error(repo, tmp_path, monkeypatch):
+    root, base, _ = repo
+    out = tmp_path / 'base'
+    real = baseprofile._git  # pylint: disable=protected-access
+
+    def faulty(where, *args):
+        if args[0] == 'worktree' and args[1] in ('remove', 'prune'):
+            raise ValueError('cleanup failed')
+        if str(where) == str(out) and args[0] == 'status':
+            return ' M src/a.c'
+        return real(where, *args)
+
+    monkeypatch.setattr(baseprofile, '_git', faulty)
+    with pytest.raises(ValueError, match='does not hold a clean'):
+        baseprofile.prepare(root, base, str(out))
