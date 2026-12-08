@@ -4387,6 +4387,21 @@ def _purge_del_error_leg(ng: Nginx,
         peer.stop()
 
 
+def _errlog_count_in_window(ng: Nginx, start: int, needle: str) -> int:
+    """How many logs/error.log lines written strictly after byte offset
+    `start` contain `needle`. Same window discipline as
+    _errlog_l2_promote_rc_in_window."""
+    log = ng.root / "logs" / "error.log"
+    try:
+        with log.open("rb") as f:
+            f.seek(start)
+            tail = f.read()
+    except OSError as exc:
+        raise AssertionError(f"error.log unreadable: {exc}") from None
+    return sum(needle in ln
+               for ln in tail.decode("utf-8", errors="replace").splitlines())
+
+
 def _launch_fail_legs(ng: Nginx,
                       settle: Callable[[tuple[int, int, int],
                                         tuple[int, int, int], str], None],
@@ -4398,22 +4413,41 @@ def _launch_fail_legs(ng: Nginx,
     returns NGX_DECLINED before any op is in flight. The lookup counts once
     per request in l2_lookup_errors (never a backoff skip, connect_backoff=0)
     and l2_misses does not move (l2_done stays 0). The write-through SETs
-    fail to launch the same way and count as store errors, once per op."""
-    for uri, label, want in (
-            (f"/l2launchfail/obj-{stamp}", "redis object GET", (1, 1, 0)),
-            (f"/mclaunchfail/obj-{stamp}", "memcached object GET", (1, 1, 0)),
+    fail to launch the same way and count as store errors, once per op.
+
+    CT-L2-DECLINE-DOUBLE-GET: the outcome counters cannot see how many GETs
+    a request launched (l2_lookup_error_counted latches the second one), so
+    each leg also counts the launches themselves. Every op this request
+    sends to the peer logs one "connect() to <peer> failed" line; the
+    failed SETs are the store-error delta and the failed variant-index SADDs
+    the varidx_drops delta, so the rest are GETs: one object GET per request,
+    plus one Vary marker GET on the cold varied miss, never a repeat."""
+    peer = ("connect() to 127.255.255.255:"
+            f"{ng.port + PORT_OFFSETS['l2_launch_fail_peer']} failed")
+    for uri, label, want, gets in (
+            (f"/l2launchfail/obj-{stamp}", "redis object GET", (1, 1, 0), 1),
+            (f"/mclaunchfail/obj-{stamp}", "memcached object GET", (1, 1, 0),
+             1),
             # marker GET and object GET both fail to launch: one lookup
             # error (shared latch), object + marker SETs fail: two stores
             (f"/avlaunchfail/cold-{stamp}?v=al",
-             "redis Vary marker GET + object GET", (1, 2, 0))):
+             "redis Vary marker GET + object GET", (1, 2, 0), 2)):
         before = _l2_outcomes(ng)
         misses = _l2_misses(ng)
+        drops = _admin_stat(ng, "varidx_drops")
+        start = _errlog_window_start(ng)
         s, _, _ = fetch(ng.port, uri, headers={"Accept-Language": "en"})
         assert s == 200, f"{label} launch failure: {s}"
         settle(before, want,
                f"{label} that could not launch (synchronous connect failure)")
         assert _l2_misses(ng) == misses, \
             f"{label} launch failure moved l2_misses"
+        connects = _errlog_count_in_window(ng, start, peer)
+        sadds = _admin_stat(ng, "varidx_drops") - drops
+        assert connects - want[1] - sadds == gets, (
+            f"{label}: {connects} failed connects to the peer, {want[1]} "
+            f"SETs and {sadds} SADDs -> {connects - want[1] - sadds} GET "
+            f"launches, expected {gets} (a declined GET was relaunched)")
 
 
 def test_l2_outcome_counters(ng: Nginx, origin: Origin, redis: RedisServer,
@@ -4441,7 +4475,9 @@ def test_l2_outcome_counters(ng: Nginx, origin: Origin, redis: RedisServer,
     l2_backoff_counted latch in access_l2_declined; drop the
     launch-failure l2_lookup_errors bump in access_l2_declined; drop its
     l2_lookup_error_counted check; stop the /mc/ location writing through
-    (the healthy memcached key check goes red)."""
+    (the healthy memcached key check goes red); call backend->get a second
+    time after a launch-failed object GET (the counters stay green, the
+    launch count in _launch_fail_legs goes red)."""
     stamp = int(time.time() * 1000)
 
     def delta(before: tuple[int, int, int]) -> tuple[int, int, int]:
