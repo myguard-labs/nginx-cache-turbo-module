@@ -1,4 +1,4 @@
-# sync-sha: f050d837f22b782bdb45193e4d88ca86cf569c6d73d627524593185c07e98611
+# sync-sha: 5bcc7fb7fa6a12e9e850e96826142db8a4d71cad01b150838b6b2b3de237bb06
 name: CI Deep
 
 # Exhaustive dynamic analysis — monthly cron + on-demand only, NEVER on PR.
@@ -11,7 +11,10 @@ name: CI Deep
 # + coverage), D-fuzz-b (second third of the fuzz registry + scanbench + analyzer + ASan
 # repetitions 7..N, two at the default 8), D-compat (fuzz third c,
 # then all compatibility, Valgrind, testkit and full scanners). Long fuzz inputs retain their budget.
-# Structural regroup only: the <=125m measured wall target remains open.
+# Default dispatch 48038465302 met the <=125m wall (114m56s). Each lane's
+# default timeout is its largest measured job time +50% (runs 47519320963,
+# 47338317924, 48038465302); ci/tools/test_deep_lanes.py holds the samples
+# and checks every input branch.
 #   * memcheck runs under ci/tools/soak.sh, which passes
 #     --suppressions=ci/tools/valgrind.supp and --error-exitcode=99 — the
 #     drift-fix baseline for every module.
@@ -71,9 +74,9 @@ jobs:
     name: D-soak
     runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
     # ASan repetitions 1-6 run here (about 116m at run 46911893221's 19.3m
-    # each); 7..N run in D-fuzz-b after its fuzz wave. Keep the 240m timeout;
-    # the <=125m measured goal is open until a default dispatch proves it.
-    timeout-minutes: 240
+    # each); 7..N run in D-fuzz-b after its fuzz wave, so no input grows this
+    # lane. 185m = measured maximum 7374s +50%.
+    timeout-minutes: 185
     env:
       TEST_BASE_PORT: 19136
     steps:
@@ -310,9 +313,11 @@ jobs:
     # Targets run FUZZ_JOBS (3) at a time and each gets the full fuzz_seconds,
     # so a part of at most three targets (a third of the registry) is one
     # wave: 14400s = 240m at the largest accepted input, plus 120m for
-    # setup, corpus merge and (lane a) coverage. ci/tools/test_deep_lanes.py
-    # derives the wave count from the registry and checks both budgets.
-    timeout-minutes: ${{ inputs.fuzz_seconds > 3600 && 600 || 240 }}
+    # setup, corpus merge and (lane a) coverage. Default and scheduled runs
+    # (3600s; inputs.* is null on schedule, which compares as 0) get the
+    # measured maximum 4890s +50%. ci/tools/test_deep_lanes.py derives the
+    # wave count from the registry and checks every branch.
+    timeout-minutes: ${{ inputs.fuzz_seconds > 3600 && 600 || 123 }}
     env:
       TEST_BASE_PORT: 19200
     steps:
@@ -697,9 +702,11 @@ jobs:
     # so a part of at most three targets (a third of the registry) is one
     # wave: 14400s = 240m at the largest accepted input, plus 120m for
     # setup, corpus merge, scanbench and the analyzer, plus ASan soak repetitions
-    # 7..N (two at the default 8, about 40m). ci/tools/test_deep_lanes.py
-    # derives the wave count from the registry and checks both budgets.
-    timeout-minutes: ${{ inputs.fuzz_seconds > 3600 && 600 || 240 }}
+    # 7..N (two at the default 8, about 40m), so more than 8 repetitions also
+    # take the long limit. Default and scheduled runs get the measured maximum
+    # 6863s +50%. ci/tools/test_deep_lanes.py derives the wave count from the
+    # registry and checks every branch.
+    timeout-minutes: ${{ (inputs.fuzz_seconds > 3600 || inputs.soak_iterations > 8) && 600 || 172 }}
     env:
       # Own band for the ASan tail and the benchmark listeners; the next band
       # clear of every TEST_BASE_PORT and test-pinned port (lint-ci-ports.sh).
@@ -1228,8 +1235,10 @@ jobs:
   D-compat:
     name: D-compat
     runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
-    # Structural regroup only; tighten this after a complete measured dispatch.
-    timeout-minutes: 600
+    # One fuzz wave (part c) plus the compatibility groups: 600m keeps
+    # 14400s inputs; default and scheduled runs get the measured maximum
+    # 7682s +50%.
+    timeout-minutes: ${{ inputs.fuzz_seconds > 3600 && 600 || 193 }}
     env:
       TEST_BASE_PORT: 19328
     steps:
