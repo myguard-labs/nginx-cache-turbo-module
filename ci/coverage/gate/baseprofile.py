@@ -29,6 +29,7 @@ What a pass does NOT prove:
 """
 
 import argparse
+import contextlib
 import importlib.util
 import json
 import os
@@ -166,9 +167,17 @@ def prepare(candidate_root, base, base_root):
     _disjoint(base_root, candidate_root)
     commit = _git(candidate_root, 'rev-parse', '--verify', '--end-of-options', base + '^{commit}')
     _git(candidate_root, 'worktree', 'add', '--detach', '--', base_root, commit)
-    dirty = _git(base_root, 'status', '--porcelain=v1', '--untracked-files=all')
-    if _git(base_root, 'rev-parse', 'HEAD') != commit or dirty:
-        raise ValueError(f'base worktree {base_root} does not hold a clean {commit}')
+    try:
+        dirty = _git(base_root, 'status', '--porcelain=v1', '--untracked-files=all')
+        if _git(base_root, 'rev-parse', 'HEAD') != commit or dirty:
+            raise ValueError(f'base worktree {base_root} does not hold a clean {commit}')
+    except BaseException:
+        # Do not leave a failed base worktree registered in the candidate's .git.
+        # A cleanup failure must not mask the original error.
+        for args in (('worktree', 'remove', '--force', '--', base_root), ('worktree', 'prune')):
+            with contextlib.suppress(ValueError):
+                _git(candidate_root, *args)
+        raise
     return commit
 
 
