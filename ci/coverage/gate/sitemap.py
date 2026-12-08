@@ -10,7 +10,11 @@ rename-free `git diff` hunks between the two commits.
 
 Only lines outside changed hunks of regular, non-binary files present in both
 commits are mapped. Added, deleted, renamed (seen as delete plus add), type
-changed, binary and changed lines are excluded, never compared. An unchanged
+changed, binary and changed lines are excluded, never compared. Binary means a
+file the diff between the two commits lists as binary; a file whose blob is
+identical in both commits is not diffed, so it maps line for line identically
+whatever its content (binary included). Its sites cannot shift, and any record
+mismatch on it still fails closed as drift below. An unchanged
 line that is executable in one profile but not the other, or whose branch
 count differs, raises ValueError naming the site: such drift means the
 profiles were not built comparably, and skipping it could hide a loss.
