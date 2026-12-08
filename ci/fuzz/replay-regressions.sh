@@ -126,11 +126,19 @@ list_seeds() {
   if [ "$use_git" -eq 1 ]; then
     # Plain directory pathspec filtered by awk, not `:(glob)` magic: a caller
     # exporting GIT_LITERAL_PATHSPECS would turn the magic into a literal name.
-    git ls-files -z -- "$c/" | tr '\0' '\n' \
-      | awk -v d="$c/" 'index($0, d) == 1 && substr($0, length(d) + 1) ~ /^[0-9][0-9]_[^\/]*$/' \
+    # A path with an embedded newline cannot be carried line-wise: fail the
+    # listing (closed) instead of splitting it into fragments that name other
+    # files and silently skip the real seed.
+    git ls-files -z -- "$c/" \
+      | awk -v RS='\0' -v d="$c/" '
+          index($0, "\n") { bad = 1; next }
+          index($0, d) == 1 && substr($0, length(d) + 1) ~ /^[0-9][0-9]_[^\/]*$/ { print }
+          END { exit bad }' \
       | sort
   else
-    find "$c" -maxdepth 1 -type f -name '[0-9][0-9]_*' | sort
+    find "$c" -maxdepth 1 -type f -name '[0-9][0-9]_*' -print0 \
+      | awk -v RS='\0' 'index($0, "\n") { bad = 1; next } { print } END { exit bad }' \
+      | sort
   fi
 }
 seeds=0

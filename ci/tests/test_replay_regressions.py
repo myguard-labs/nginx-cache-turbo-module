@@ -240,6 +240,19 @@ class ReplayRegressionsTest(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn("all 2 corpus seed(s) replayed clean", r.stdout)
 
+    def test_newline_in_a_tracked_seed_name_fails_the_listing(self):
+        # Line-wise listing would split "01_seed\nnotes" into fragments, replay
+        # the clean 01_seed twice and never open the real file.
+        for tracked in (True, False):
+            with self.subTest(tracked=tracked):
+                d = self.make({"fuzz_a": {"u1": "ok"}},
+                              {"fuzz_a": {"01_seed": "ok", "01_seed\nnotes": "CRASH"}})
+                if tracked:
+                    self.git_track(d, "corp_fuzz_a/01_seed", "corp_fuzz_a/01_seed\nnotes")
+                r = self.run_script(d)
+                self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("cannot enumerate corpus seeds", r.stdout)
+
     def test_real_corpus_has_seeds_for_every_target(self):
         for row in (FUZZ / "targets.tsv").read_text().splitlines()[1:]:
             if not row or row.startswith("#"):
