@@ -1,5 +1,11 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Bugfix: the Redis GET reply length line and the SCAN/SSCAN purge
+       walk lines were accepted only up to their first CR, so a CR followed
+       by another byte, or a GET length line ending in a bare LF, waited
+       out the read timeout instead of failing. These lines now fail the
+       operation at once; a GET counts them as protocol, not timeout.
+
     *) Bugfix: bytes received together with the last Redis AUTH/SELECT
        preamble reply answer no command nginx has sent, but were silently
        dropped and the real command went out anyway. Such unsolicited bytes

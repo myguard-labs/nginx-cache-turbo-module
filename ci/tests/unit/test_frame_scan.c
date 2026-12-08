@@ -811,6 +811,63 @@ test_scan_error_line_waits_for_crlf(void)
                           "SCAN non-array, non-error reply is protocol");
 }
 
+/* CT-REDIS-GET-SCAN-STRAY-CR: every SCAN/SSCAN line is framed like frame()
+ * frames it. A bare LF, or a CR followed by any byte but LF, in the array
+ * header, a length line or a simple element is NGX_DECLINED as soon as the
+ * deciding byte is buffered (`at` bytes), never a wait for a later CRLF that
+ * only ends in the read timeout. Delivered one byte at a time into exact-size
+ * heap copies (a read past rlen is an ASan report), with the resume state
+ * carried across copies as read_scan/read_sscan carry it across fill(). */
+static void
+frame_scan_line_end_step(const char *wire, size_t at, const char *msg)
+{
+    ngx_http_cache_turbo_redis_op_t  op;
+    ngx_pool_t                       pool;
+    u_char                          *buf, *next = NULL;
+    ngx_int_t                        rc = NGX_AGAIN, rc_frame;
+    size_t                           total, delivered;
+
+    total = strlen(wire);
+    memset(&op, 0, sizeof(op));
+    pool.nallocs = 0;
+    op.pool = &pool;
+    op.rpool = &pool;
+
+    for (delivered = 1; delivered <= total; delivered++) {
+        buf = heap_fixture(wire, delivered);
+        op.rbuf = buf;
+        op.rlen = delivered;
+        rc = ngx_http_cache_turbo_redis_frame_scan(&op, &next);
+        rc_frame = ngx_http_cache_turbo_redis_frame(buf, buf + delivered, 0,
+                                                    &next);
+        free(buf);
+        CHECK(rc == rc_frame, msg);        /* same verdict as frame() */
+        if (rc != NGX_AGAIN) {
+            break;
+        }
+    }
+    CHECK(rc == NGX_DECLINED && delivered == at, msg);
+}
+
+static void
+test_scan_line_end_refused_at_once(void)
+{
+    frame_scan_line_end_step("*2\rX\r\n", 4,
+                             "SCAN stray CR in the array header");
+    frame_scan_line_end_step("*2\n$1\r\n0\r\n*0\r\n", 3,
+                             "SCAN bare LF ends the array header");
+    frame_scan_line_end_step("*2\r\n$1\rX\r\n0\r\n*0\r\n", 8,
+                             "SCAN stray CR in the cursor length line");
+    frame_scan_line_end_step("*2\r\n$1\r\n0\r\n*1\rX\r\n", 15,
+                             "SCAN stray CR in the nested keys header");
+    frame_scan_line_end_step("*2\r\n$1\r\n0\r\n*1\r\n+O\rK\r\n", 19,
+                             "SCAN stray CR in a simple element");
+    frame_scan_line_end_step("*2\r\n$1\r\n0\r\n*1\r\n:1\r2\r\n", 19,
+                             "SCAN stray CR in an integer element");
+    frame_scan_line_end_step("*1\r\n+O\nK\r\n", 7,
+                             "SCAN bare LF inside a simple element");
+}
+
 int
 main(void)
 {
@@ -829,6 +886,7 @@ main(void)
     test_scan_count_guard_boundary();
     test_resp_len_line_span();
     test_scan_error_line_waits_for_crlf();
+    test_scan_line_end_refused_at_once();
 
     (void) fprintf(stderr, "%d checks, %d failed\n", checks, failures);
     if (failures == 0) {

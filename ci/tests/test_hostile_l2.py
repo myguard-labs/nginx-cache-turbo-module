@@ -438,7 +438,24 @@ def test_lock_drain_line_end_cases_assert_protocol() -> None:
             assert c.step(planted).reply == reply, c.id
     reasoned = {c.id for c in CASES
                 if c.reason and c.family not in hl.PREAMBLE_FAMILIES}
-    assert reasoned == {f"{f}-{t}" for f in ("SET", "LOCK") for t in LINE_END}
+    assert reasoned == ({f"{f}-{t}" for f in ("SET", "LOCK") for t in LINE_END}
+                        | set(GET_LINE_END))
+
+
+GET_LINE_END = {"GET-LEN-STRAY-CR": b"$5\rX\r\n", "GET-LEN-LF-END": b"$5\n"}
+
+
+def test_get_line_end_cases_assert_protocol() -> None:
+    """CT-REDIS-GET-SCAN-STRAY-CR: a stray CR, or a bare LF with no later
+    CRLF, in the GET reply's length line is `protocol` at once (never a
+    timeout), and the connection is closed."""
+    planted = hl.Planted(b"", b"", b"", key=b"hl:k")
+    for cid, reply in GET_LINE_END.items():
+        c = next(c for c in CASES if c.id == cid)
+        assert c.family == "get" and c.expect_close, cid
+        assert c.reason == "protocol" and not c.expect_reuse, cid
+        assert not c.needs_planted, cid
+        assert c.step(planted).reply == reply, cid
 
 
 def test_reason_problem() -> None:
