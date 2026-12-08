@@ -1517,6 +1517,24 @@ def _outcome_delta(ng: Nginx, base: dict, want: dict, what: str,
     return state["d"]
 
 
+def _settle_refresh(ng: Nginx, base: dict, what: str,
+                    timeout: float = 5.0, settle: float = 0.4) -> None:
+    """Wait (bounded) until a refresh started after `base` has fully landed:
+    refresh_successes + refresh_failures moved by >= 1 against `base`, then
+    stayed unchanged for `settle`. Fails loudly on timeout, never continues."""
+    def _done() -> bool:
+        cur = _outcome_snap(ng)
+        return (cur["refresh_successes"] + cur["refresh_failures"]
+                - base["refresh_successes"] - base["refresh_failures"]) >= 1
+
+    assert wait_for(_done, timeout=timeout, interval=0.05), \
+        f"{what}: background refresh did not complete within {timeout}s"
+    landed = _outcome_snap(ng)
+    assert not wait_for(lambda: _outcome_snap(ng) != landed, timeout=settle,
+                        interval=0.05), \
+        f"{what}: refresh counters still moving after landing"
+
+
 def test_stats_outcomes_store_refresh(ng: Nginx, origin: Origin) -> None:
     """CT-STATS-OUTCOMES-STORE-REFRESH: `stores`, `refresh_successes` and
     `refresh_failures` move by EXACT deltas on the real request paths.
@@ -1540,25 +1558,53 @@ def test_stats_outcomes_store_refresh(ng: Nginx, origin: Origin) -> None:
             f"{uri}: expected the stale copy, got {s} {h.get('x-cache')} {b!r}"
 
     def _prime(uri: str):
-        base = _outcome_snap(ng)
-        s, b, _h = fetch(ng.port, uri)
-        assert s == 200 and b, f"prime {uri} failed: {s} {b!r}"
-        # fetch the HIT right after the miss, with no stats read between: the
-        # 1s fresh window must still be open. One combined exact delta then
-        # covers both: the cold miss stores +1 and the L1 hit moves nothing.
-        s2, b2, h2 = fetch(ng.port, uri)
-        assert s2 == 200 and h2.get("x-cache") == "HIT" and b2 == b, \
-            f"{uri}: expected HIT, got {s2} {h2.get('x-cache')}"
-        # the store runs inside the response path: no async settle needed
-        _outcome_delta(ng, base, {"stores": 1},
-                       f"(a) cold miss + (a) L1 hit {uri}", settle=0)
-        return b
+        """Store `uri` cold and prove one L1 HIT, returning (uri, body).
+
+        The /swr/ and /swr304/ locations use `cache_turbo_valid 1s` and the
+        lookup is fresh only while `ngx_time() < fresh_until` (whole seconds),
+        so the miss and the HIT must land in the same wall-clock second. Start
+        just after a second tick (large margin) and, if the measured wall time
+        still shows a tick between the two fetches (ASan / multi-worker
+        delay), the entry legitimately aged: retry on a fresh URI, bounded.
+        A HIT regression inside one second still fails the assert below; STALE
+        is never accepted as a pass."""
+        for attempt in range(4):
+            u = uri if attempt == 0 else f"{uri}-r{attempt}"
+            # wait until the wall clock is 0.02-0.15s past a tick
+            frac = time.time() % 1.0
+            if frac > 0.15:
+                time.sleep(1.02 - frac)
+            t0 = time.time()
+            base = _outcome_snap(ng)
+            s, b, _h = fetch(ng.port, u)
+            assert s == 200 and b, f"prime {u} failed: {s} {b!r}"
+            # fetch the HIT right after the miss, with no stats read between
+            s2, b2, h2 = fetch(ng.port, u)
+            t1 = time.time()
+            if int(t0) != int(t1) and h2.get("x-cache") == "STALE":
+                # A whole-second boundary was crossed. If that STALE serve
+                # started a background refresh (stale age >= 1s), let it land
+                # before the next attempt's baseline, or its stores/refresh
+                # counters would leak into that attempt's exact delta.
+                cur = _outcome_snap(ng)
+                if cur["refreshes"] != base["refreshes"]:
+                    _settle_refresh(ng, base, f"discarded prime {u}")
+                continue
+            assert s2 == 200 and h2.get("x-cache") == "HIT" and b2 == b, \
+                f"{u}: expected HIT, got {s2} {h2.get('x-cache')}"
+            # one combined exact delta covers both: the cold miss stores +1
+            # and the L1 hit moves nothing. The store runs inside the
+            # response path: no async settle needed.
+            _outcome_delta(ng, base, {"stores": 1},
+                           f"(a) cold miss + (a) L1 hit {u}", settle=0)
+            return u, b
+        raise AssertionError(f"{uri}: second boundary crossed on every prime")
 
     tag = f"{time.time_ns()}"
 
     # (b1) origin 200 refresh: stale serve, refresh stores, success +1.
     uri = f"/swr/so200-{tag}"
-    body = _prime(uri)
+    uri, body = _prime(uri)
     time.sleep(2.3)                      # >=1s INTO the stale window: the
                                          # dice threshold is whole-second based
     base = _outcome_snap(ng)
@@ -1569,7 +1615,7 @@ def test_stats_outcomes_store_refresh(ng: Nginx, origin: Origin) -> None:
 
     # (b2) origin 304 freshen: success +1, nothing stored, refreshes +2 (d).
     uri = f"/swr304/vld304-so-{tag}"
-    body = _prime(uri)
+    uri, body = _prime(uri)
     time.sleep(2.3)
     base = _outcome_snap(ng)
     _stale_read(uri, body)
@@ -1580,7 +1626,7 @@ def test_stats_outcomes_store_refresh(ng: Nginx, origin: Origin) -> None:
     # (b3) origin 503 and (b4) dropped connection: failures +1 each.
     for label, attr in (("503", "fail"), ("dropped", "drop")):
         uri = f"/swr/so{label}-{tag}"
-        body = _prime(uri)
+        uri, body = _prime(uri)
         time.sleep(2.3)
         base = _outcome_snap(ng)
         setattr(origin, attr, True)
