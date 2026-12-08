@@ -4829,7 +4829,7 @@ def nginx_config(root: pathlib.Path, port: int, module: pathlib.Path | None,
     sr_directive = ("cache_turbo_scan_resistant off;" if sr_off
                     else "cache_turbo_scan_resistant on;")
 
-    # DSN auth+db (v5): a backend reached via a full redis://user:pass@host/db
+    # DSN auth+db (v5): a backend reached via a full redis://user:<password>@host/db
     # DSN, and a plain SELECT-db (no auth) backend on the main instance.
     dsn_loc = ""
     if redis_auth_port is not None:
