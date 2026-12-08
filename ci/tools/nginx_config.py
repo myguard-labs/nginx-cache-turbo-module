@@ -78,9 +78,13 @@ PORT_OFFSETS: dict[str, int] = {
     # address, so a shared port would hand this stopped peer's pooled
     # connections to the later /redisdirty/ legs.
     "redis_held_reply": 40,
-    # _purge_del_error_leg() peer (/redisdirtypurge/). Its own port for the
-    # same keepalive-bucket reason: a stopped peer keeps accepted sockets, so
-    # sharing redis_dirty_reply would leak them into the /redisdirty/ legs.
+    # _purge_del_error_leg() peer (/redisdirtypurge/). Its own port because
+    # nginx's Redis keepalive pool is keyed by peer address and hands out a
+    # pooled connection without probing it; a pooled connection leaves the pool
+    # only when the worker handles its peer-close event. Sharing
+    # redis_dirty_reply could draw a pooled socket into the /redisdirty/ legs
+    # before nginx saw the close. See the redis_held_reply comment in
+    # ci/tools/areas/l2.py (test_l2_outcome_counters).
     "redis_purge_reply": 41,
     # _launch_fail_legs() peer (/l2launchfail/, /avlaunchfail/,
     # /mclaunchfail/): never bound. It is the port of 127.255.255.255, whose
@@ -4825,7 +4829,7 @@ def nginx_config(root: pathlib.Path, port: int, module: pathlib.Path | None,
     sr_directive = ("cache_turbo_scan_resistant off;" if sr_off
                     else "cache_turbo_scan_resistant on;")
 
-    # DSN auth+db (v5): a backend reached via a full redis://user:pass@host/db
+    # DSN auth+db (v5): a backend reached via a full redis://user:<password>@host/db
     # DSN, and a plain SELECT-db (no auth) backend on the main instance.
     dsn_loc = ""
     if redis_auth_port is not None:

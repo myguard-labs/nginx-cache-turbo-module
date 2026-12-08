@@ -2593,7 +2593,7 @@ so a whole fleet of nginx boxes share one cache: write-through on store, and one
 cache_turbo_redis redis://10.0.0.5:6379/0 keepalive=32 keepalive_timeout=60s;
 
 # with ACL user + password + db 2
-cache_turbo_redis redis://cache:s3cret@10.0.0.5:6379/2 keepalive=32 keepalive_timeout=60s;
+cache_turbo_redis redis://cache:<password>@10.0.0.5:6379/2 keepalive=32 keepalive_timeout=60s;
 
 # TLS (rediss://) — verifies the server cert against the system CA by default
 cache_turbo_redis rediss://redis.internal:6380/0 keepalive=32 keepalive_timeout=60s;
