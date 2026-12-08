@@ -1,0 +1,18 @@
+{
+  "command": "python3 ci/tests/capture_stats_fixtures.py --nginx-binary <objs>/nginx --module <objs>/ngx_http_cache_turbo_module.so --output <dir>",
+  "module_commit": "2bfe9035e70adfb9d368443a7ef01dd038abdd32",
+  "nginx": "nginx version: nginx/1.31.3",
+  "zone": "zone",
+  "vhost": "example.test",
+  "traffic": "GET /cache/a x3 (1 miss, 2 hits), GET /cache/b (miss), GET /cache/c with origin 503 (miss, origin http_5xx), GET /cache/d with origin connection drop (miss, origin transport)",
+  "normalized": {
+    "cost_ms": 40,
+    "used_bytes": 1024,
+    "zone_reserved_bytes": 45056
+  },
+  "formats": {
+    "prometheus.txt": "GET /stats?format=prometheus",
+    "openmetrics.txt": "GET /stats, Accept: application/openmetrics-text;version=1.0.0",
+    "stats.json": "GET /stats?format=json"
+  }
+}
