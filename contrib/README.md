@@ -13,12 +13,13 @@ thresholds to your workload.
 
 CI scrapes captured admin `/stats` fixtures on loopback with Prometheus,
 vmagent, Grafana Alloy, OpenTelemetry Collector Contrib and Telegraf, in
-Prometheus text, OpenMetrics and (for Telegraf) JSON formats. The formats and
-what the job checks are in
-[Verified scrapers](../README.md#verified-scrapers). The collector
-configs in [`../ci/tools/stats-scrapers/`](../ci/tools/stats-scrapers/) are CI
-harness starting points aimed at a loopback fixture; change the target to your
-admin endpoint before use.
+Prometheus text, OpenMetrics and (for Telegraf) JSON formats. Which collectors
+negotiate OpenMetrics and what the job checks are in
+[Verified scrapers](../README.md#verified-scrapers). The collector configs in
+[`../ci/tools/stats-scrapers/`](../ci/tools/stats-scrapers/) are CI harness
+configs that scrape `/good` and `/bad` fixture paths and send results back to
+the fixture server. To reuse one, point the scrape at your admin location,
+remove the bad-target job and configure your own output.
 
 ## Grafana dashboard
 

@@ -2551,15 +2551,20 @@ eviction rate together suggest the zone may need more memory.
 CI scrapes captured `/stats` fixtures, served on loopback, with five
 collectors: Prometheus, VictoriaMetrics vmagent, Grafana Alloy, OpenTelemetry
 Collector Contrib and Telegraf. Each one reads the Prometheus text format and
-the negotiated OpenMetrics format; Telegraf also reads the JSON format. That
-makes 11 scrape legs. The image pins are in
+the OpenMetrics format; Telegraf also reads the JSON format. That makes 11
+scrape legs. Prometheus, Alloy and the OpenTelemetry Collector negotiate
+OpenMetrics through their `Accept` header. vmagent and Telegraf are sent
+OpenMetrics regardless of what they ask for, so CI tests their OpenMetrics
+parsers, not negotiation. The image pins are in
 [`ci/tools/stats_scrapers.py`](ci/tools/stats_scrapers.py). The
 [stats-scrapers workflow](.github/workflows/stats-scrapers.yml) runs the legs
 over the captured `/stats` fixtures in `ci/tests/fixtures/stats-capture/`.
 
 The job checks two things:
 
-- Every sample in the fixture arrives exactly once, with its exact value.
+- Every fixture sample arrives with its exact name, labels and value, no
+  other sample arrives, and no sample arrives twice at the same timestamp.
+  Values are compared across all scrapes of the run, not per scrape.
 - A malformed copy of the same fixture produces the behaviour recorded for
   that collector. Every collector except vmagent rejects the whole scrape.
   vmagent on Prometheus text drops only the bad sample and forwards the rest;
@@ -2568,9 +2573,12 @@ The job checks two things:
 
 The configs in [`ci/tools/stats-scrapers/`](ci/tools/stats-scrapers/)
 (`prometheus.yml`, `vmagent.yml`, `alloy.alloy`, `otel-contrib.yml`,
-`telegraf-prometheus.toml`, `telegraf-json.toml`) are CI harness starting
-points. They target a loopback fixture, so point the target at your admin
-endpoint before use. For alerts and dashboards use
+`telegraf-prometheus.toml`, `telegraf-json.toml`) are CI harness configs, not
+drop-in configs. They scrape a loopback fixture server's `/good` and `/bad`
+paths and send results back to that server. To start from one, point the
+scrape at your admin location (for example `/_cache` with
+`format=prometheus`), remove the bad-target job and configure your own output.
+For alerts and dashboards use
 [`contrib/cache-turbo-alerts.yml`](contrib/cache-turbo-alerts.yml) and the
 [dashboard guide](contrib/README.md).
 
