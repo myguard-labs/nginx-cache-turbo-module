@@ -1,0 +1,251 @@
+# Copyright (C) 2026 Thijs Eilander
+# SPDX-License-Identifier: BSD-2-Clause
+"""Every family in stats-contract.json must appear in all three captured fixtures.
+
+The fixtures are written by capture_stats_fixtures.py from a running module
+build. This test reads them without nginx and fails, naming the family, when a
+contract family is missing from the Prometheus, OpenMetrics or JSON fixture,
+when a fixture has no zone, vhost or backend labelled samples, when the three
+formats disagree on a value, or when the provenance sidecar is incomplete.
+"""
+import json
+import re
+import shutil
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+FIXTURES = HERE / "fixtures"
+CONTRACT = json.loads((HERE / "stats-contract.json").read_text())
+# Prometheus family name suffix -> JSON key where the two differ.
+RENAMED = {"regen_cost_ms": "cost_ms", "zone_alloc_failures": "alloc_failures"}
+VHOST_FAMILIES = {f["name"] for f in CONTRACT["vhost_registry"]["families"]
+                  if f["labels"] != ["zone"]}
+BREAKER = {"closed": 0, "open": 1, "half-open": 2}
+SAMPLE = re.compile(r'^(?P<name>cache_turbo_\w+)\{(?P<labels>[^}]*)\} (?P<value>\d+)$')
+NAMES = ("stats-prometheus.txt", "stats-openmetrics.txt", "stats.json", "stats-capture.json")
+
+
+def json_key(name: str) -> str:
+    key = name.removeprefix("cache_turbo_").removesuffix("_total")
+    return RENAMED.get(key, key)
+
+
+def samples(text: str) -> dict:
+    """Return {(name, labels-text): int} for every sample line."""
+    found = {}
+    for line in text.splitlines():
+        match = SAMPLE.match(line)
+        if not match and line.startswith("cache_turbo_"):
+            raise ValueError(f"unparsed sample line {line!r}")
+        if match:
+            key = (match["name"], match["labels"])
+            if key in found:
+                raise ValueError(f"duplicate sample {key[0]}{{{key[1]}}}")
+            found[key] = int(match["value"])
+    return found
+
+
+def json_problems(values: dict) -> list[str]:
+    problems: list[str] = []
+    registry = CONTRACT["vhost_registry"]
+    for key in CONTRACT["json_keys"] + registry["json_keys"]:
+        if key not in values:
+            problems.append(f"stats.json: missing contract key {key}")
+    for family in CONTRACT["prometheus_families"]:
+        if json_key(family["name"]) not in values:
+            problems.append(f"stats.json: family {family['name']} has no key {json_key(family['name'])}")
+    slots = values.get("vhosts", [])
+    if not slots:
+        problems.append("stats.json: no vhost samples")
+    for slot in slots:
+        if not slot.get("vhost"):
+            problems.append("stats.json: vhost slot without a vhost label")
+        if not slot.get("requests"):
+            problems.append("stats.json: vhost slot without requests")
+        for backend, reasons in registry["backend_errors"].items():
+            if list(slot.get("backend_errors", {}).get(backend, {})) != reasons:
+                problems.append(f"stats.json: backend {backend} reasons missing")
+    # The capture drove real traffic: counters that stay zero mean nothing ran.
+    for key in ("hits", "misses", "stores", "entries", "origin_failures"):
+        if not values.get(key):
+            problems.append(f"stats.json: {key} is zero, capture did not exercise it")
+    for slot in slots:
+        origin = slot.get("backend_errors", {}).get("origin", {})
+        for reason in ("transport", "http_5xx"):
+            if origin.get(reason) != 1:
+                problems.append(f"stats.json: vhost {slot.get('vhost')} origin {reason} "
+                                f"is {origin.get(reason)}, capture drives exactly one")
+    if slots and not any(v for s in slots for v in s.get("requests", {}).values()):
+        problems.append("stats.json: vhost requests all zero")
+    return problems
+
+
+def structure_problems(fixture: str, text: str) -> list[str]:
+    problems: list[str] = []
+    openmetrics = fixture.endswith("openmetrics.txt")
+    found = samples(text)
+    families = [f["name"] for f in CONTRACT["prometheus_families"]]
+    families += [f["name"] for f in CONTRACT["vhost_registry"]["families"]]
+    for name in families:
+        if not any(key[0] == name for key in found):
+            problems.append(f"{fixture}: missing family {name}")
+        family = name.removesuffix("_total") if openmetrics else name
+        if f"# TYPE {family} " not in text or f"# HELP {family} " not in text:
+            problems.append(f"{fixture}: missing HELP/TYPE for {name}")
+    for key in found:
+        if 'zone="' not in key[1]:
+            problems.append(f"{fixture}: sample without zone label: {key[0]}")
+    if not any('vhost="' in k[1] for k in found):
+        problems.append(f"{fixture}: no vhost-labelled samples")
+    if not any('backend="' in k[1] and 'vhost="' in k[1] for k in found):
+        problems.append(f"{fixture}: no backend-labelled samples")
+    if openmetrics and not text.endswith("# EOF\n"):
+        problems.append(f"{fixture}: missing # EOF")
+    return problems
+
+
+def agreement_problems(fixture: str, found: dict, values: dict) -> list[str]:
+    """Values must equal the JSON capture of the same moment."""
+    problems: list[str] = []
+    for family in CONTRACT["prometheus_families"]:
+        name, key = family["name"], json_key(family["name"])
+        if key not in values:
+            continue
+        want = BREAKER[values[key]] if key == "breaker_state" else values[key]
+        got = {k[1]: v for k, v in found.items() if k[0] == name}
+        if got != {'zone="zone"': want}:
+            problems.append(f"{fixture}: {name} {got} != json {want} for zone")
+    expected = {}
+    for slot in values.get("vhosts", []):
+        tag = f'zone="zone",vhost="{slot["vhost"]}"'
+        for result, value in slot.get("requests", {}).items():
+            expected[("cache_turbo_vhost_requests_total", f'{tag},result="{result}"')] = value
+        for backend, reasons in slot.get("backend_errors", {}).items():
+            for reason, value in reasons.items():
+                expected[("cache_turbo_vhost_backend_errors_total",
+                          f'{tag},backend="{backend}",reason="{reason}"')] = value
+    actual = {k: v for k, v in found.items() if k[0] in VHOST_FAMILIES}
+    for key in sorted(expected.keys() | actual.keys()):
+        if expected.get(key) != actual.get(key):
+            problems.append(f"{fixture}: {key[0]}{{{key[1]}}} text {actual.get(key)} "
+                            f"!= json {expected.get(key)}")
+    return problems
+
+
+def check(directory: Path) -> list[str]:
+    """Return one problem string per violated expectation (empty when sound)."""
+    values = json.loads((directory / "stats.json").read_text())
+    problems = json_problems(values)
+    for fixture in ("stats-prometheus.txt", "stats-openmetrics.txt"):
+        text = (directory / fixture).read_text()
+        problems += structure_problems(fixture, text)
+        problems += agreement_problems(fixture, samples(text), values)
+    prov = json.loads((directory / "stats-capture.json").read_text())
+    for field in ("command", "module_commit", "nginx", "traffic", "normalized"):
+        if not prov.get(field):
+            problems.append(f"stats-capture.json: missing {field}")
+    if not re.fullmatch(r"[0-9a-f]{40}", prov.get("module_commit", "")):
+        problems.append("stats-capture.json: module_commit is not a full commit id")
+    return problems
+
+
+def test_committed_fixtures_cover_contract():
+    assert check(FIXTURES) == []
+
+
+@pytest.fixture
+def copy(tmp_path):
+    for name in NAMES:
+        shutil.copy(FIXTURES / name, tmp_path / name)
+    return tmp_path
+
+
+@pytest.mark.parametrize("fixture", ("stats-prometheus.txt", "stats-openmetrics.txt"))
+@pytest.mark.parametrize("family", ("cache_turbo_hits_total", "cache_turbo_regen_cost_ms",
+                                    "cache_turbo_vhost_backend_errors_total"))
+def test_missing_text_family_is_named(copy, fixture, family):
+    text = (copy / fixture).read_text()
+    kept = [ln for ln in text.splitlines(keepends=True)
+            if not ln.startswith((family + "{", family + " "))]
+    assert len(kept) < len(text.splitlines())
+    (copy / fixture).write_text("".join(kept))
+    assert any(family in p and fixture in p for p in check(copy))
+
+
+def test_missing_json_key_is_named(copy):
+    values = json.loads((copy / "stats.json").read_text())
+    del values["l2_neg_skips"]
+    (copy / "stats.json").write_text(json.dumps(values))
+    assert any("l2_neg_skips" in p for p in check(copy))
+
+
+@pytest.mark.parametrize("label", ('vhost="', 'backend="'))
+def test_missing_label_class_fails(copy, label):
+    for fixture in ("stats-prometheus.txt", "stats-openmetrics.txt"):
+        text = (copy / fixture).read_text()
+        kept = [ln for ln in text.splitlines(keepends=True) if ln.startswith("#") or label not in ln]
+        (copy / fixture).write_text("".join(kept))
+    assert any(label.split("=")[0] in p and "labelled" in p for p in check(copy))
+
+
+def test_empty_vhosts_json_fails(copy):
+    values = json.loads((copy / "stats.json").read_text())
+    values["vhosts"] = []
+    (copy / "stats.json").write_text(json.dumps(values))
+    assert any("no vhost samples" in p for p in check(copy))
+
+
+def test_format_disagreement_fails(copy):
+    text = (copy / "stats-prometheus.txt").read_text()
+    text = text.replace('cache_turbo_hits_total{zone="zone"} 2', 'cache_turbo_hits_total{zone="zone"} 9')
+    (copy / "stats-prometheus.txt").write_text(text)
+    assert any("cache_turbo_hits_total" in p for p in check(copy))
+
+
+def test_duplicate_sample_is_rejected(copy):
+    path = copy / "stats-prometheus.txt"
+    text = path.read_text()
+    line = 'cache_turbo_hits_total{zone="zone"} 2\n'
+    assert line in text
+    path.write_text(text.replace(line, line.replace(" 2", " 9") + line))
+    with pytest.raises(ValueError, match="duplicate sample cache_turbo_hits_total"):
+        check(copy)
+
+
+def test_extra_vhost_sample_is_rejected(copy):
+    path = copy / "stats-prometheus.txt"
+    path.write_text(path.read_text() +
+                    'cache_turbo_vhost_requests_total{zone="zone",vhost="ghost.test",result="hit"} 1\n')
+    assert any("ghost.test" in p for p in check(copy))
+
+
+def test_wrong_zone_label_is_rejected(copy):
+    path = copy / "stats-openmetrics.txt"
+    text = path.read_text()
+    line = 'cache_turbo_hits_total{zone="zone"} 2'
+    assert line in text
+    path.write_text(text.replace(line, line.replace('"zone"', '"other"')))
+    assert any("cache_turbo_hits_total" in p for p in check(copy))
+
+
+def test_decimal_duplicate_is_rejected(copy):
+    path = copy / "stats-prometheus.txt"
+    path.write_text(path.read_text() + 'cache_turbo_hits_total{zone="zone"} 9.0\n')
+    with pytest.raises(ValueError, match="unparsed sample line"):
+        check(copy)
+
+
+def test_zero_origin_error_is_rejected(copy):
+    values = json.loads((copy / "stats.json").read_text())
+    values["vhosts"][0]["backend_errors"]["origin"]["transport"] = 0
+    (copy / "stats.json").write_text(json.dumps(values))
+    assert any("origin transport" in p for p in check(copy))
+
+
+def test_incomplete_provenance_fails(copy):
+    prov = json.loads((copy / "stats-capture.json").read_text())
+    prov["module_commit"] = "abc"
+    (copy / "stats-capture.json").write_text(json.dumps(prov))
+    assert any("module_commit" in p for p in check(copy))

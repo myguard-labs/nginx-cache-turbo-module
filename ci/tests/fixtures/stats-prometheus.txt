@@ -1,9 +1,9 @@
 # HELP cache_turbo_hits_total Fresh L1 cache hits served.
 # TYPE cache_turbo_hits_total counter
-cache_turbo_hits_total{zone="zone"} 0
+cache_turbo_hits_total{zone="zone"} 2
 # HELP cache_turbo_misses_total Misses that went to the origin.
 # TYPE cache_turbo_misses_total counter
-cache_turbo_misses_total{zone="zone"} 0
+cache_turbo_misses_total{zone="zone"} 4
 # HELP cache_turbo_stale_serves_total Stale copies served while a refresh ran.
 # TYPE cache_turbo_stale_serves_total counter
 cache_turbo_stale_serves_total{zone="zone"} 0
@@ -57,7 +57,7 @@ cache_turbo_refuse_partial_total{zone="zone"} 0
 cache_turbo_refuse_head_total{zone="zone"} 0
 # HELP cache_turbo_regen_cost_ms Average origin regeneration cost in milliseconds.
 # TYPE cache_turbo_regen_cost_ms gauge
-cache_turbo_regen_cost_ms{zone="zone"} 0
+cache_turbo_regen_cost_ms{zone="zone"} 40
 # HELP cache_turbo_autotuned_beta Live autotuned SWR beta (x1000; 0 = none).
 # TYPE cache_turbo_autotuned_beta gauge
 cache_turbo_autotuned_beta{zone="zone"} 0
@@ -72,7 +72,7 @@ cache_turbo_sie_serves_total{zone="zone"} 0
 cache_turbo_breaker_serves_total{zone="zone"} 0
 # HELP cache_turbo_origin_failures_total Origin responses recorded as a failure by the circuit breaker.
 # TYPE cache_turbo_origin_failures_total counter
-cache_turbo_origin_failures_total{zone="zone"} 0
+cache_turbo_origin_failures_total{zone="zone"} 2
 # HELP cache_turbo_varidx_drops_total Auto-Vary variant-index writes dropped before reaching the transport at store time (self-heals on the next hit).
 # TYPE cache_turbo_varidx_drops_total counter
 cache_turbo_varidx_drops_total{zone="zone"} 0
@@ -96,31 +96,31 @@ cache_turbo_bg_inflight{zone="zone"} 0
 cache_turbo_sketch_gen{zone="zone"} 0
 # HELP cache_turbo_sketch_bumps_total Lifetime W-TinyLFU sketch increments (0 on a live zone means the sketch was never allocated).
 # TYPE cache_turbo_sketch_bumps_total counter
-cache_turbo_sketch_bumps_total{zone="zone"} 0
+cache_turbo_sketch_bumps_total{zone="zone"} 2
 # HELP cache_turbo_admission_refused_total New entries refused by W-TinyLFU admission control (cache_turbo_zone ... admission=on).
 # TYPE cache_turbo_admission_refused_total counter
 cache_turbo_admission_refused_total{zone="zone"} 0
 # HELP cache_turbo_used_bytes Slab bytes currently charged for cached payload and metadata in this zone (excludes fixed per-zone init overhead).
 # TYPE cache_turbo_used_bytes gauge
-cache_turbo_used_bytes{zone="zone"} 0
+cache_turbo_used_bytes{zone="zone"} 1024
 # HELP cache_turbo_markers Live count of L1 auto-Vary marker nodes resident in this zone (0 gates the vary-marker probe off, C3).
 # TYPE cache_turbo_markers gauge
 cache_turbo_markers{zone="zone"} 0
 # HELP cache_turbo_zone_size_bytes Configured shared-memory zone size in bytes.
 # TYPE cache_turbo_zone_size_bytes gauge
-cache_turbo_zone_size_bytes{zone="zone"} 0
+cache_turbo_zone_size_bytes{zone="zone"} 4194304
 # HELP cache_turbo_zone_reserved_bytes Zone bytes reserved by slab pages and allocator metadata (includes fixed zone overhead and bin slack).
 # TYPE cache_turbo_zone_reserved_bytes gauge
-cache_turbo_zone_reserved_bytes{zone="zone"} 0
+cache_turbo_zone_reserved_bytes{zone="zone"} 45056
 # HELP cache_turbo_entries Resident L1 nodes in this zone, including entries, counters and Vary markers.
 # TYPE cache_turbo_entries gauge
-cache_turbo_entries{zone="zone"} 0
+cache_turbo_entries{zone="zone"} 2
 # HELP cache_turbo_zone_alloc_failures_total Payload and metadata allocations that failed after eviction retries were exhausted.
 # TYPE cache_turbo_zone_alloc_failures_total counter
 cache_turbo_zone_alloc_failures_total{zone="zone"} 0
 # HELP cache_turbo_stores_total Cache objects stored in L1 after a complete response was captured (excludes Vary markers, refused and rolled-back stores).
 # TYPE cache_turbo_stores_total counter
-cache_turbo_stores_total{zone="zone"} 0
+cache_turbo_stores_total{zone="zone"} 2
 # HELP cache_turbo_refresh_successes_total Background refresh subrequests (non-5xx) that ended with the entry stored or freshened (admin warm excluded).
 # TYPE cache_turbo_refresh_successes_total counter
 cache_turbo_refresh_successes_total{zone="zone"} 0
@@ -138,15 +138,15 @@ cache_turbo_l2_store_errors_total{zone="zone"} 0
 cache_turbo_l2_backoff_skips_total{zone="zone"} 0
 # HELP cache_turbo_vhost_registry_drops_total Canonical vhost identities refused by the bounded registry.
 # TYPE cache_turbo_vhost_registry_drops_total counter
-cache_turbo_vhost_registry_drops_total{zone="zone"} 3
+cache_turbo_vhost_registry_drops_total{zone="zone"} 0
 # HELP cache_turbo_vhost_requests_total Cache requests by canonical vhost and result.
 # TYPE cache_turbo_vhost_requests_total counter
-cache_turbo_vhost_requests_total{zone="zone",vhost="example.test",result="hit"} 17
-cache_turbo_vhost_requests_total{zone="zone",vhost="example.test",result="miss"} 0
+cache_turbo_vhost_requests_total{zone="zone",vhost="example.test",result="hit"} 2
+cache_turbo_vhost_requests_total{zone="zone",vhost="example.test",result="miss"} 4
 # HELP cache_turbo_vhost_backend_errors_total Backend errors by canonical vhost, backend and reason.
 # TYPE cache_turbo_vhost_backend_errors_total counter
-cache_turbo_vhost_backend_errors_total{zone="zone",vhost="example.test",backend="origin",reason="transport"} 0
-cache_turbo_vhost_backend_errors_total{zone="zone",vhost="example.test",backend="origin",reason="http_5xx"} 0
+cache_turbo_vhost_backend_errors_total{zone="zone",vhost="example.test",backend="origin",reason="transport"} 1
+cache_turbo_vhost_backend_errors_total{zone="zone",vhost="example.test",backend="origin",reason="http_5xx"} 1
 cache_turbo_vhost_backend_errors_total{zone="zone",vhost="example.test",backend="redis",reason="connect"} 0
 cache_turbo_vhost_backend_errors_total{zone="zone",vhost="example.test",backend="redis",reason="timeout"} 0
 cache_turbo_vhost_backend_errors_total{zone="zone",vhost="example.test",backend="redis",reason="protocol"} 0
