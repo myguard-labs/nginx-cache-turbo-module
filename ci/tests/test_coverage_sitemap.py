@@ -154,6 +154,28 @@ def test_binary_and_untracked_files_are_excluded(repo):
     assert base == {('src/a.c', 1, None): 2} and candidate == {('src/a.c', 1, None): 0}
 
 
+
+def test_unchanged_binary_file_maps_identically(repo):
+    """A binary blob identical in both commits is not diffed, so it maps 1:1."""
+    (repo.root / 'src').mkdir()
+    (repo.root / 'src/b.c').write_bytes(b'\0bin\nline2\n')
+    head = repo.commit({'src/a.c': text(2)})
+    assert git(repo.root, 'diff', '--numstat', head, head) == ''
+    profile = {'src/b.c': ({1: 1, 2: 0}, {2: [0, 1]})}
+    other = {'src/b.c': ({1: 0, 2: 3}, {2: [1, 0]})}
+    base, candidate = repo.map(profile, other, head, head)
+    assert base == {
+        ('src/b.c', 1, None): 1, ('src/b.c', 2, None): 0,
+        ('src/b.c', 2, 0): 0, ('src/b.c', 2, 1): 1,
+    }
+    assert candidate == {
+        ('src/b.c', 1, None): 0, ('src/b.c', 2, None): 3,
+        ('src/b.c', 2, 0): 1, ('src/b.c', 2, 1): 0,
+    }
+    assert baseline.lost_coverage(base, candidate) == {('src/b.c', 1, None), ('src/b.c', 2, 1)}
+    with pytest.raises(ValueError, match=r"executability drift at \('src/b.c', 2, None\)"):
+        repo.map(profile, {'src/b.c': ({1: 1}, {})}, head, head)
+
 @pytest.mark.parametrize(
     ('base_profile', 'candidate_profile', 'message'),
     [

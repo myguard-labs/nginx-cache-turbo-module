@@ -193,6 +193,40 @@ file, or synchronization mechanism must either widen the matching row and its
 tests or document why the tool cannot model it; a green tool with zero covered
 translation units is a CI failure.
 
+### Coverage base profile
+
+The lost-coverage check compares each unchanged site's coverage in a base
+profile with the candidate's (`ci/coverage/gate/sitemap.py`, then
+`baseline.py`). The base profile must come from the same compiler, testkit,
+flags and test selection as the candidate, so CI Deep builds it in the same
+job: `ci/coverage/gate/baseprofile.py prepare` checks out the base commit in a
+fresh worktree outside the candidate checkout, the coverage capture runs there
+with the same toolchain and testkit checkout, and
+`baseprofile.py check BASE_PLAN CANDIDATE_PLAN` exits non-zero unless both
+capture plans match. It compares platform, compiler/linker/gcov/gcovr/dependency
+tool hashes, compiler and gcovr versions, flags, testkit commit, test commands,
+selected tests and merge recipe, and requires that the base profile was
+captured at the commit the candidate names as its base. Each side's own
+checkout path is the only text allowed to differ, and only for paths that stay
+inside it (no `.`, `..` or empty segment after it). Any other path, such as
+the testkit checkout, must be the same absolute path outside both checkouts. A
+mismatch is an error, never a skipped comparison. The caller chooses the base
+commit.
+
+A prior run's artifact was rejected as the base source. Deep has no run at an
+arbitrary base commit, artifacts expire, runner image updates move the
+compiler between runs (that would fail closed, but routinely), and trusting
+another run's bytes needs separate run provenance.
+
+Cost against the 125-minute CI Deep target: the current instrumented
+build-and-suite step took 982 s (scheduled run 47519320963) and 985 s (manual
+run 47338317924) in D-fuzz-a. One more such step would bring that job to
+about 5871 s and 5875 s of job time. The last jobs in those runs ended at
+7378 s (D-soak) and 7686 s (D-compat), so D-fuzz-a stays off the critical
+path with roughly 1500 s to spare. A capture run disables ccache and records
+every step, so its own time is not measured yet; the step that wires the base
+build into Deep must measure it.
+
 Before pushing a parser or fuzz-harness change, fuzz locally first:
 `ci/fuzz/build.sh` builds every target registered in `ci/fuzz/targets.tsv`, so a stale
 harness signature fails right there instead of in CI.
