@@ -62,6 +62,14 @@ Every case is judged on the same eight properties (PROPS):
               (CT-REDIS-PREAMBLE-OK-BARE-LF).  The SET drain and the lock
               reader refuse the same bad line endings as `protocol` at once,
               not at the read timeout (CT-REDIS-LOCK-DRAIN-FRAMING).
+              Admin families (DEL, SCAN, SSCAN) have no vhost counter slot,
+              so their P8 reads the case's error.log window instead
+              (Case.read_timeout, CT-HL2-ADMIN-REASON-OBSERVABLE): a case
+              the read deadline must cut (DRIP, NEVER, LEN-OVER-MAX) logs a
+              redis timeout line, and every other admin case -- a refused
+              frame, a peer close, an accepted reply -- logs none, so a
+              framing defect that waits out the timeout instead of failing
+              at once is red even though P5 still holds.
 
 A case whose armed command never reaches the peer did not exercise its fault:
 it fails H-fired (outside PROPS), which no KNOWN_RED row can waive.
@@ -106,6 +114,7 @@ import http.client
 import http.server
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -140,6 +149,14 @@ ERRLOG_CAP = 12           # new error.log lines allowed per case
 ERRLOG_LINE_MAX = 2048
 MARK = b"HL2JUNK"         # payload marker: must never be echoed into the log
 PREFIX = "hl:"
+# The INFO line every redis read path logs when its read deadline fires
+# (src/ngx_http_cache_turbo_redis.c: "redis read/SCAN/SSCAN/... timed out",
+# and the SSCAN "read timer fired on a SUSPENDED walk" variant).
+TIMEOUT_LOG = re.compile(r"cache_turbo: redis .*(?:timed out|read timer fired)")
+# Admin cases the read deadline must cut: a drip slower than the deadline,
+# no reply at all, and a length header announcing more bytes than the peer
+# ever sends (the reader waits for the rest until the deadline).
+ADMIN_DEADLINE_CASES = frozenset({"DRIP", "NEVER", "LEN-OVER-MAX"})
 
 _FAMILY_LOC = {"get": "r", "set": "r", "lock": "rl", "ctrl": "r",
                "auth": "ra", "select": "ra", "mcget": "m", "mcset": "m",
@@ -193,6 +210,10 @@ class Case:
     # P8-reason: the `redis` backend_errors reason the refused op must be
     # counted under; "" = not asserted.
     reason: str = ""
+    # P8-reason, admin families only: True = the read deadline must cut the
+    # op (a redis timeout line in the case's error.log window), False = it
+    # must not (no such line); None = not asserted.
+    read_timeout: bool | None = None
 
 
 @dataclass
@@ -418,6 +439,9 @@ def _common(fam: str, ok: bytes) -> list[Case]:
             lambda p: hp.Step(reply=b"+OK\r\n+OK\r\n" + p.same),
             needs_planted=True, reason="protocol",
             note="pre-answered SELECT + GET in the AUTH reply"))
+    if fam in ADMIN_FAMILIES:
+        cases = [dataclasses.replace(c, read_timeout=c.id.removeprefix(
+            f"{up}-") in ADMIN_DEADLINE_CASES) for c in cases]
     return cases
 
 
@@ -474,15 +498,26 @@ def _line_end_cases() -> list[Case]:
     # CT-REDIS-GET-SCAN-STRAY-CR: the GET reply's length line is framed the
     # same way.  Before, a stray CR or a bare LF with no later CRLF waited
     # out the read timeout (`timeout`) instead of failing as `protocol`.
-    # SCAN/SSCAN frame their lines the same way now, but admin ops have no
-    # vhost slot, so their reason cannot be asserted here (unit-tested in
-    # ci/tests/unit/test_frame_scan.c instead).
+    # SCAN/SSCAN frame their cursor's length line the same way.  Admin ops
+    # have no vhost slot: P8 asserts "refused before the read deadline"
+    # through the error.log window (read_timeout=False) instead of the
+    # `protocol` counter (framing unit-tested in ci/tests/unit/test_frame_scan.c).
     cases += [
         Case("GET-LEN-STRAY-CR", "get", _s(b"$5\rX\r\n"),
              reason="protocol", note="CR inside the length line"),
         Case("GET-LEN-LF-END", "get", _s(b"$5\n"), reason="protocol",
              note="length line ends in a bare LF"),
     ]
+    for fam in ("scan", "sscan"):
+        up = fam.upper()
+        cases += [
+            Case(f"{up}-LEN-STRAY-CR", fam, _s(b"*2\r\n$1\rX\r\n"),
+                 admin="fail", read_timeout=False,
+                 note="CR inside the cursor's length line"),
+            Case(f"{up}-LEN-LF-END", fam, _s(b"*2\r\n$1\n"), admin="fail",
+                 read_timeout=False,
+                 note="cursor length line ends in a bare LF"),
+        ]
     return cases
 
 
@@ -1155,6 +1190,21 @@ def reason_problem(case: Case, delta: int,
     return None
 
 
+def deadline_problem(case: Case, lines: list[str]) -> str | None:
+    """P8-reason for admin families: the case's error.log window carries a
+    redis timeout line exactly when Case.read_timeout says the read deadline
+    must cut the op."""
+    if case.read_timeout is None:
+        return None
+    hit = [ln for ln in lines if TIMEOUT_LOG.search(ln)]
+    if case.read_timeout and not hit:
+        return "no redis timeout line: the read deadline never cut the op"
+    if not case.read_timeout and hit:
+        return ("waited out the read deadline instead of failing at once: "
+                f"{hit[0][-120:]!r}")
+    return None
+
+
 def validate_only(only: set[str] | None, ids: list[str]) -> None:
     unknown = sorted((only or set()) - set(ids))
     if unknown:
@@ -1333,6 +1383,9 @@ def _run_case(rig: _Rig, case: Case, planted: Planted | None,
     if len(lines) > ERRLOG_CAP or bad or long_ or echo:
         fail["P6-errlog"] = (f"lines={len(lines)} fatal={bad[:2]} "
                              f"long={len(long_)} echo={[e[:160] for e in echo[:2]]}")
+    problem = deadline_problem(case, lines)
+    if problem:
+        fail.setdefault("P8-reason", problem)
     res.log = [ln[:300] for ln in lines[:20]]
     res.wire = [f"key={key} {PREFIX}{_sha(key)[:12]} probe={_sha(probe_key)[:12]}"]
     res.wire += [f"conn{c.conn} {c.line[:24]!r}" for c in peer.commands()
