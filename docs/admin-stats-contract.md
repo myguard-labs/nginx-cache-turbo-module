@@ -335,7 +335,10 @@ failing operation, in the slot of the vhost that issued it:
   the command is not sent. In the
   Redis write and lock drains, any reply line that ends in a bare LF,
   holds a bare LF before its CRLF, or holds a CR not followed by LF is
-  `protocol` at once, not a `timeout`, and the connection is not pooled. A
+  `protocol` at once, not a `timeout`, and the connection is not pooled.
+  The same holds for the length line of a Redis GET reply and for every
+  line of a SCAN or SSCAN page (admin purge walks have no vhost, so the
+  latter fail the purge without a per-vhost count). A
   memcached GET answered `END\r\n` followed by more bytes is `protocol`,
   and a bare LF on the GET first line is `protocol` at once, without
   waiting for more bytes. A local failure, such as an allocation

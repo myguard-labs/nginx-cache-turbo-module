@@ -1341,6 +1341,23 @@ main(void)
         (const u_char *) "$-1\r\n+", sizeof("$-1\r\n+") - 1,
         NGX_ERROR, NULL, 0);
 
+    /* CT-REDIS-GET-SCAN-STRAY-CR: the first CR or LF of the length line must
+     * be its CRLF. A stray CR or a bare LF is refused as soon as it is
+     * buffered (read_get tags it protocol) instead of waiting for a later
+     * CRLF until the read timeout; a line that ends on its CR still waits. */
+    failures += check_get_fixture("length line stray CR",
+        (const u_char *) "$3\rXfoo\r\n", sizeof("$3\rXfoo\r\n") - 1,
+        NGX_ERROR, NULL, 0);
+    failures += check_get_fixture("length line stray CR, no later CRLF",
+        (const u_char *) "$3\rX", sizeof("$3\rX") - 1,
+        NGX_ERROR, NULL, 0);
+    failures += check_get_fixture("length line bare LF, no CR yet",
+        (const u_char *) "$3\nfo", sizeof("$3\nfo") - 1,
+        NGX_ERROR, NULL, 0);
+    failures += check_get_fixture("length line ends on its CR waits",
+        (const u_char *) "$3\r", sizeof("$3\r") - 1,
+        NGX_AGAIN, NULL, 0);
+
     /* CR3-F2: an error reply is refused only once its line is complete, so
      * a split one classifies exactly as one read would; a bare LF, a CR
      * without its LF and bytes after the CRLF are still refused at once. */

@@ -448,7 +448,8 @@ def _line_end_cases() -> list[Case]:
     bare LF inside or at the end of the line, or a CR followed by another
     byte, is `protocol` at once (P8-reason: never `timeout`), and the
     connection is not pooled.  LOCK-PLUS-LF-INSIDE was already refused as
-    a foreign reply; it guards the same outcome."""
+    a foreign reply; it guards the same outcome.  The GET length line
+    follows the same rule (CT-REDIS-GET-SCAN-STRAY-CR)."""
     cases = []
     for fam in ("set", "lock"):
         up = fam.upper()
@@ -460,6 +461,18 @@ def _line_end_cases() -> list[Case]:
             Case(f"{up}-PLUS-STRAY-CR", fam, _s(b"+O\rK\r\n"),
                  reason="protocol", note="CR inside the line"),
         ]
+    # CT-REDIS-GET-SCAN-STRAY-CR: the GET reply's length line is framed the
+    # same way.  Before, a stray CR or a bare LF with no later CRLF waited
+    # out the read timeout (`timeout`) instead of failing as `protocol`.
+    # SCAN/SSCAN frame their lines the same way now, but admin ops have no
+    # vhost slot, so their reason cannot be asserted here (unit-tested in
+    # ci/tests/unit/test_frame_scan.c instead).
+    cases += [
+        Case("GET-LEN-STRAY-CR", "get", _s(b"$5\rX\r\n"),
+             reason="protocol", note="CR inside the length line"),
+        Case("GET-LEN-LF-END", "get", _s(b"$5\n"), reason="protocol",
+             note="length line ends in a bare LF"),
+    ]
     return cases
 
 

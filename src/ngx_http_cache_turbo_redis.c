@@ -3446,6 +3446,39 @@ ngx_http_cache_turbo_redis_error_reason(u_char *p, size_t len)
 
 
 /*
+ * Find the CRLF that ends the RESP line whose bytes after the type byte start
+ * at p. The first CR or LF in [p, end) must be that CRLF: NGX_OK with *crlf at
+ * its CR; NGX_AGAIN while no CR or LF is buffered yet, or the line ends on its
+ * CR so far; NGX_DECLINED on a bare LF, or a CR followed by any byte but LF.
+ * More bytes cannot repair such a line, so a reader that waited for a later
+ * CRLF would only run out its read timeout (CT-REDIS-LOCK-DRAIN-FRAMING,
+ * CT-REDIS-GET-SCAN-STRAY-CR). One pass over the line, no allocation.
+ */
+static ngx_int_t
+ngx_http_cache_turbo_redis_line_end(u_char *p, u_char *end, u_char **crlf)
+{
+    for ( /* void */ ; p < end && *p != CR && *p != LF; p++) {
+        /* void */
+    }
+    if (p == end) {
+        return NGX_AGAIN;                  /* line not complete yet */
+    }
+    if (*p == LF) {
+        return NGX_DECLINED;               /* bare LF */
+    }
+    if (p + 1 == end) {
+        return NGX_AGAIN;                  /* line ends on its CR so far */
+    }
+    if (p[1] != LF) {
+        return NGX_DECLINED;               /* stray CR */
+    }
+
+    *crlf = p;
+    return NGX_OK;
+}
+
+
+/*
  * Whether a reply opening with an error line ('-' at p) is ready to refuse.
  * NGX_AGAIN while the line has no CR yet, or ends on its CR, and holds no
  * bare LF: a TCP-split "-ERR ...\r\n" is classified only once whole, so
@@ -3478,9 +3511,11 @@ ngx_http_cache_turbo_redis_error_line_ready(u_char *p, u_char *end)
  *   NGX_AGAIN    - need more bytes
  *   NGX_DECLINED - DEFINITIVE miss: a well-formed `$-1` nil. The key is absent.
  *   NGX_ERROR    - the reply was not a usable answer: a Redis error reply, an
- *                  unexpected type byte, an unparseable length, or an oversized
- *                  payload, delimiter, or trailing bytes. The request still
- *                  proceeds as a miss, but L2's answer is UNKNOWN.
+ *                  unexpected type byte, an unparseable length, a length line
+ *                  holding a bare LF or a stray CR (refused at once, see
+ *                  redis_line_end()), or an oversized payload, delimiter, or
+ *                  trailing bytes. The request still proceeds as a miss, but
+ *                  L2's answer is UNKNOWN.
  *
  * ⚠ The NGX_DECLINED / NGX_ERROR split is load-bearing, not cosmetic: only
  * NGX_DECLINED may arm the L13 negative memo. Collapsing them (as this function
@@ -3515,9 +3550,18 @@ ngx_http_cache_turbo_redis_parse(ngx_http_cache_turbo_redis_op_t *op,
         return NGX_ERROR;
     }
 
-    crlf = ngx_strlchr(p + 1, end, CR);
-    if (crlf == NULL || crlf + 1 >= end || crlf[1] != LF) {
+    /* A bare LF or a stray CR in the length line can never become a CRLF:
+     * refuse it now rather than wait out the read timeout. */
+    switch (ngx_http_cache_turbo_redis_line_end(p + 1, end, &crlf)) {
+
+    case NGX_OK:
+        break;
+
+    case NGX_AGAIN:
         return NGX_AGAIN;                  /* length line not complete yet */
+
+    default:
+        return NGX_ERROR;                  /* bare LF or stray CR */
     }
 
     /* resp_len already separates the two cases this function must not conflate:
@@ -3676,20 +3720,9 @@ ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end, ngx_uint_t depth,
         return NGX_DECLINED;
     }
 
-    for (crlf = p + 1; crlf < end && *crlf != CR && *crlf != LF; crlf++) {
-        /* void */
-    }
-    if (crlf == end) {
-        return NGX_AGAIN;                  /* line not complete yet */
-    }
-    if (*crlf == LF) {
-        return NGX_DECLINED;               /* bare LF */
-    }
-    if (crlf + 1 == end) {
-        return NGX_AGAIN;                  /* line ends on its CR so far */
-    }
-    if (crlf[1] != LF) {
-        return NGX_DECLINED;               /* stray CR */
+    rc = ngx_http_cache_turbo_redis_line_end(p + 1, end, &crlf);
+    if (rc != NGX_OK) {
+        return rc;                         /* AGAIN, or bare LF / stray CR */
     }
 
     switch (*p) {
@@ -3758,11 +3791,11 @@ ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end, ngx_uint_t depth,
  *
  * Contract (part 1 of the required proof -- NOT stricter than frame()):
  *   - accepts the byte sequences frame() accepts: same RESP grammar,
- *     same MAX_REPLY / MAX_MEMBERS / MAX_DEPTH ceilings, same '*'-only
- *     entrypoint (the GET reply path keeps using plain frame(), unchanged).
- *     One difference: frame() refuses a line ending in a bare LF or holding
- *     a stray CR at once, while this walk still looks only for the first CR
- *     (a stray CR waits; a bare LF in a length line fails its digit check).
+ *     same MAX_REPLY / MAX_MEMBERS / MAX_DEPTH ceilings, and the same line
+ *     framing through redis_line_end(): a bare LF or a stray CR in any line
+ *     is NGX_DECLINED at once, never a wait (CT-REDIS-GET-SCAN-STRAY-CR).
+ *     The top level must be an array ('*'); plain frame() keeps serving
+ *     read_drain and read_lock, and the GET reply goes through parse().
  *   - same return values: NGX_OK with *next one byte past the reply,
  *     NGX_AGAIN on a short buffer, NGX_DECLINED on malformed/too-deep/oversize.
  *     A top-level error reply is NGX_AGAIN until its line is complete (or
@@ -3822,9 +3855,9 @@ ngx_http_cache_turbo_redis_frame_scan_prologue(
     if (*p != '*') {
         return NGX_DECLINED;
     }
-    crlf = ngx_strlchr(p + 1, end, CR);
-    if (crlf == NULL || crlf + 1 >= end || crlf[1] != LF) {
-        return NGX_AGAIN;
+    rc = ngx_http_cache_turbo_redis_line_end(p + 1, end, &crlf);
+    if (rc != NGX_OK) {
+        return rc;                         /* AGAIN, or bare LF / stray CR */
     }
     rc = ngx_http_cache_turbo_redis_resp_len_line(p, crlf, &v);
     if (rc == NGX_ERROR) {
@@ -3896,20 +3929,20 @@ ngx_http_cache_turbo_redis_frame_scan(ngx_http_cache_turbo_redis_op_t *op,
         case '+':
         case '-':
         case ':':
-            crlf = ngx_strlchr(p + 1, end, CR);
-            if (crlf == NULL || crlf + 1 >= end || crlf[1] != LF) {
+            rc = ngx_http_cache_turbo_redis_line_end(p + 1, end, &crlf);
+            if (rc != NGX_OK) {
                 op->frame_off = (size_t) (p - op->rbuf);
-                return NGX_AGAIN;
+                return rc;                 /* AGAIN, or bare LF / stray CR */
             }
             p = crlf + 2;
             op->frame_remain[d]--;
             break;
 
         case '$':
-            crlf = ngx_strlchr(p + 1, end, CR);
-            if (crlf == NULL || crlf + 1 >= end || crlf[1] != LF) {
+            rc = ngx_http_cache_turbo_redis_line_end(p + 1, end, &crlf);
+            if (rc != NGX_OK) {
                 op->frame_off = (size_t) (p - op->rbuf);
-                return NGX_AGAIN;
+                return rc;                 /* AGAIN, or bare LF / stray CR */
             }
             rc = ngx_http_cache_turbo_redis_resp_len_line(p, crlf, &v);
             if (rc == NGX_ERROR) {
@@ -3941,10 +3974,10 @@ ngx_http_cache_turbo_redis_frame_scan(ngx_http_cache_turbo_redis_op_t *op,
             if (op->frame_depth >= NGX_HTTP_CACHE_TURBO_REDIS_FRAME_MAX_DEPTH) {
                 return NGX_DECLINED;
             }
-            crlf = ngx_strlchr(p + 1, end, CR);
-            if (crlf == NULL || crlf + 1 >= end || crlf[1] != LF) {
+            rc = ngx_http_cache_turbo_redis_line_end(p + 1, end, &crlf);
+            if (rc != NGX_OK) {
                 op->frame_off = (size_t) (p - op->rbuf);
-                return NGX_AGAIN;
+                return rc;                 /* AGAIN, or bare LF / stray CR */
             }
             rc = ngx_http_cache_turbo_redis_resp_len_line(p, crlf, &v);
             if (rc == NGX_ERROR) {

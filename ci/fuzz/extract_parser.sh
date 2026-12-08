@@ -12,6 +12,8 @@
 #   ngx_http_cache_turbo_redis_error_reason()      - refused-reply reason
 #   ngx_http_cache_turbo_redis_error_line_ready()  - error-line wait (parse()
 #                                                    and the frame_scan prologue)
+#   ngx_http_cache_turbo_redis_line_end()          - CRLF line framing shared
+#                                                    by parse() and the framers
 #
 # plus the MAX_MEMBERS #define that sits among them (FRAME_MAX_DEPTH comes from
 # ngx_shim.h instead — see the awk rule below). They are captured in source order. _frame() is directly recursive, so the .inc emits a
@@ -102,7 +104,7 @@ awk '
         next
     }
     /^static (ngx_int_t|ngx_uint_t|size_t)$/ { pending = 1; buf = $0 ORS; next }
-    pending && /^ngx_http_cache_turbo_redis_(get_reply_max|parse(_array|_scan|_bulk)?|resp_len(_line)?|error_reason|error_line_ready|frame|frame_scan|frame_scan_prologue)\(/ {
+    pending && /^ngx_http_cache_turbo_redis_(get_reply_max|parse(_array|_scan|_bulk)?|resp_len(_line)?|error_reason|error_line_ready|line_end|frame|frame_scan|frame_scan_prologue)\(/ {
         capture = 1; pending = 0; printf "%s", buf; print; next
     }
     pending { pending = 0; buf = "" }
@@ -119,6 +121,7 @@ for fn in \
     'ngx_http_cache_turbo_redis_get_reply_max(' \
     'ngx_http_cache_turbo_redis_error_reason(' \
     'ngx_http_cache_turbo_redis_error_line_ready(' \
+    'ngx_http_cache_turbo_redis_line_end(' \
     'ngx_http_cache_turbo_redis_parse(' \
     'ngx_http_cache_turbo_redis_parse_scan(' \
     'ngx_http_cache_turbo_redis_parse_bulk(' \
