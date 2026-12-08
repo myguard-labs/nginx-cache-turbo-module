@@ -1,0 +1,12 @@
+{
+  // MD013 tables/code_blocks off: markdown tables cannot wrap and the
+  // fenced blocks hold nginx config and ASCII diagrams that must stay verbatim.
+  // Prose keeps the 80-column limit; all other rules are unchanged.
+  "config": {
+    "MD013": {
+      "line_length": 80,
+      "tables": false,
+      "code_blocks": false
+    }
+  }
+}
