@@ -9,6 +9,17 @@ thresholds to your workload.
 | [`grafana-dashboard.json`](grafana-dashboard.json) | Grafana dashboard for the module's Prometheus surface. |
 | [`cache-turbo-alerts.yml`](cache-turbo-alerts.yml) | Prometheus alert rules for the same scrape. |
 
+## Verified scrapers
+
+CI scrapes captured admin `/stats` fixtures on loopback with Prometheus,
+vmagent, Grafana Alloy, OpenTelemetry Collector Contrib and Telegraf, in
+Prometheus text, OpenMetrics and (for Telegraf) JSON formats. The formats and
+what the job checks are in
+[Verified scrapers](../README.md#verified-scrapers). The collector
+configs in [`../ci/tools/stats-scrapers/`](../ci/tools/stats-scrapers/) are CI
+harness starting points aimed at a loopback fixture; change the target to your
+admin endpoint before use.
+
 ## Grafana dashboard
 
 Import `grafana-dashboard.json` in Grafana (**Dashboards → New → Import → Upload

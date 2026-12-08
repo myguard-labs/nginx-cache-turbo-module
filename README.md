@@ -2546,6 +2546,34 @@ The eviction counter is cumulative. In Prometheus, use `rate()` over a
 5-minute window to get evictions per second. A falling hit ratio and rising
 eviction rate together suggest the zone may need more memory.
 
+### Verified scrapers
+
+CI scrapes captured `/stats` fixtures, served on loopback, with five
+collectors: Prometheus, VictoriaMetrics vmagent, Grafana Alloy, OpenTelemetry
+Collector Contrib and Telegraf. Each one reads the Prometheus text format and
+the negotiated OpenMetrics format; Telegraf also reads the JSON format. That
+makes 11 scrape legs. The image pins are in
+[`ci/tools/stats_scrapers.py`](ci/tools/stats_scrapers.py). The
+[stats-scrapers workflow](.github/workflows/stats-scrapers.yml) runs the legs
+over the captured `/stats` fixtures in `ci/tests/fixtures/stats-capture/`.
+
+The job checks two things:
+
+- Every sample in the fixture arrives exactly once, with its exact value.
+- A malformed copy of the same fixture is handled as the collector documents
+  it. Every collector except vmagent rejects the whole scrape. vmagent on
+  Prometheus text drops only the bad sample and forwards the rest; on
+  OpenMetrics without `# EOF` it accepts all samples. These are observed
+  collector behaviours, not a guarantee made by the module.
+
+The configs in [`ci/tools/stats-scrapers/`](ci/tools/stats-scrapers/)
+(`prometheus.yml`, `vmagent.yml`, `alloy.alloy`, `otel-contrib.yml`,
+`telegraf-prometheus.toml`, `telegraf-json.toml`) are CI harness starting
+points. They target a loopback fixture, so point the target at your admin
+endpoint before use. For alerts and dashboards use
+[`contrib/cache-turbo-alerts.yml`](contrib/cache-turbo-alerts.yml) and the
+[dashboard guide](contrib/README.md).
+
 ## Redis L2 (shared cache)
 
 By default the cache lives in each box's RAM (L1). Add Redis as a shared **L2**
