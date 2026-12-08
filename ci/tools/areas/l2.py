@@ -3975,7 +3975,9 @@ class _PlantedRedis(DirtyRedis):
     "held-garbage" park the reply until `release` is set, then answer
     normally or with garbage. A list of modes answers successive commands in
     order and then keeps its last entry. `seen` counts commands received and
-    `garbage_sent` the garbage replies fully written. A held reply is sent
+    `garbage_sent` the garbage replies fully written; `garbage_closed` counts
+    connections that got a garbage reply and were then closed by nginx (EOF
+    or reset seen while the peer was still running). A held reply is sent
     only after an explicit `release`: a hold that expires first is a fixture
     failure, recorded in `expired` (the connection is dropped, nothing is
     sent) for the test to assert empty. `get_log` records (key, mode) for
@@ -3988,6 +3990,7 @@ class _PlantedRedis(DirtyRedis):
         self.release = threading.Event()
         self.seen: dict[bytes, int] = {}
         self.garbage_sent = 0
+        self.garbage_closed = 0
         self.expired: list[bytes] = []
         self.replies: list[tuple[bytes, str]] = []
         self.get_log: list[tuple[bytes, str]] = []
@@ -4056,14 +4059,29 @@ class _PlantedRedis(DirtyRedis):
             times = self.received.get(command, [])
             return times[nth - 1] if len(times) >= nth else None
 
+    def _recv(self, conn: socket.socket, sent_garbage: bool) -> bytes:
+        """One recv(); b"" once nginx closed the connection (EOF or reset).
+        That close counts in garbage_closed if the connection carried a
+        garbage reply and stop() has not run (stop() shuts the accepted
+        sockets itself)."""
+        try:
+            chunk = conn.recv(65536)
+        except ConnectionResetError:
+            chunk = b""
+        if not chunk and sent_garbage and self._running:
+            with self._lock:
+                self.garbage_closed += 1
+        return chunk
+
     def _serve(self, conn: socket.socket) -> None:
         buf = b""
+        sent_garbage = False
         try:
             conn.settimeout(10)
             while self._running:
                 parsed = self._pop_command(buf)
                 while parsed is None:
-                    chunk = conn.recv(65536)
+                    chunk = self._recv(conn, sent_garbage)
                     if not chunk:
                         return
                     buf += chunk
@@ -4094,6 +4112,7 @@ class _PlantedRedis(DirtyRedis):
                     continue
                 if mode == "garbage":
                     conn.sendall(b"?garbage\r\n")
+                    sent_garbage = True
                     with self._lock:
                         self.garbage_sent += 1
                 elif command == b"EVAL":
@@ -4337,6 +4356,10 @@ def _held_get_legs(ng: Nginx, peer: _PlantedRedis, stamp: int,
     assert time.monotonic() < deadline, \
         f"{what}: pre-release budget {budget_s:.0f}s from the peer's " \
         f"receipt of B's held SET has passed before B's release"
+    # B is still parked on its held lock SET: a B that completed without
+    # waiting for it never exercised the held-lock ordering this leg needs
+    assert join_b.pending(), \
+        f"{what}: winner B completed before its held lock SET was released"
     peer.release.set()
     s, _, _ = join_b()
     assert s == 200, f"{what}: winner B {s}"
@@ -4375,12 +4398,26 @@ def _purge_del_error_leg(ng: Nginx,
         peer.modes[b"DEL"] = "garbage"
         dels = peer.count(b"DEL")
         garbage = peer.garbage_sent
+        closed = peer.garbage_closed
         before = _l2_outcomes(ng)
         s, pb, _ = fetch_raw(ng.port, uri, method="PURGE")
         assert s == 200, f"PURGE against a garbage-replying peer: {s} {pb}"
         assert wait_for(lambda: peer.count(b"DEL") > dels
                         and peer.garbage_sent > garbage), \
             "purge DEL leg: the DEL never reached the peer or was not failed"
+        # A written garbage reply is not yet an accounted one. nginx closes a
+        # failed DEL's connection in redis_op_done() only after its first
+        # statement, redis_l2_account(), so the peer seeing both DEL
+        # connections (object key and lock key) closed proves both failed
+        # DELs were accounted before the zero settle below reads the zone.
+        assert wait_for(lambda: peer.count(b"DEL") >= dels + 2
+                        and peer.garbage_sent >= garbage + 2
+                        and peer.garbage_closed >= closed + 2), \
+            f"purge DEL leg: nginx did not close both garbage-answered DEL " \
+            f"connections, so the failed DELs were never processed and " \
+            f"accounted (DELs {peer.count(b'DEL') - dels}, garbage replies " \
+            f"{peer.garbage_sent - garbage}, closed by nginx " \
+            f"{peer.garbage_closed - closed})"
         settle(before, (0, 0, 0), "PURGE DEL with a classified error")
         assert not peer.expired, f"held replies expired: {peer.expired}"
     finally:
@@ -4520,11 +4557,14 @@ def test_l2_outcome_counters(ng: Nginx, origin: Origin, redis: RedisServer,
 
     # --- a failed GET whose request is served from L1 after all -----------
     # Ahead of the legs below so each of its legs is the first to go red
-    # for the mutation that targets it. Its own port: stop() closes only the
-    # listener, so its accepted connections stay in nginx's keepalive pool
-    # (keyed by peer address) and each answers one more command with this
-    # peer's modes. On the /redisdirty/ port they served the later planted
-    # peer's legs (a nil or an EOF instead of the planted reply).
+    # for the mutation that targets it. Its own port (redis_held_reply):
+    # nginx's Redis keepalive pool is keyed by peer address, redis_ka_get()
+    # hands out a pooled connection without probing it, and a pooled
+    # connection leaves the pool only when the worker handles its
+    # peer-close event (redis_ka_close_handler). stop() closes this peer's
+    # accepted sockets, but on a shared port a later planted peer's op could
+    # still draw one of them before nginx saw the close and get an EOF
+    # instead of the planted reply.
     hold = _PlantedRedis(ng.port + PORT_OFFSETS["redis_held_reply"], "nil",
                          "ok")
     hold.start()
