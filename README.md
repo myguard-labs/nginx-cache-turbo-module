@@ -4,14 +4,17 @@
 [![Build&Test](https://github.com/myguard-labs/nginx-cache-turbo-module/actions/workflows/build-test.yml/badge.svg)](https://github.com/myguard-labs/nginx-cache-turbo-module/actions/workflows/build-test.yml)
 [![CodeQL](https://github.com/myguard-labs/nginx-cache-turbo-module/actions/workflows/codeql.yml/badge.svg)](https://github.com/myguard-labs/nginx-cache-turbo-module/actions/workflows/codeql.yml)
 [![A/UBSan](https://github.com/myguard-labs/nginx-cache-turbo-module/actions/workflows/asan.yml/badge.svg)](https://github.com/myguard-labs/nginx-cache-turbo-module/actions/workflows/asan.yml)
-[![CI Deep](https://github.com/myguard-labs/nginx-cache-turbo-module/actions/workflows/ci-deep.yml/badge.svg)](https://github.com/myguard-labs/nginx-cache-turbo-module/actions/workflows/ci-deep.yml)
+[![CI
+Deep](https://github.com/myguard-labs/nginx-cache-turbo-module/actions/workflows/ci-deep.yml/badge.svg)](https://github.com/myguard-labs/nginx-cache-turbo-module/actions/workflows/ci-deep.yml)
 [![Valgrind](https://github.com/myguard-labs/nginx-cache-turbo-module/actions/workflows/valgrind.yml/badge.svg)](https://github.com/myguard-labs/nginx-cache-turbo-module/actions/workflows/valgrind.yml)
-[![Testkit Valgrind](https://github.com/myguard-labs/nginx-cache-turbo-module/actions/workflows/testkit-valgrind.yml/badge.svg)](https://github.com/myguard-labs/nginx-cache-turbo-module/actions/workflows/testkit-valgrind.yml)
+[![Testkit
+Valgrind](https://github.com/myguard-labs/nginx-cache-turbo-module/actions/workflows/testkit-valgrind.yml/badge.svg)](https://github.com/myguard-labs/nginx-cache-turbo-module/actions/workflows/testkit-valgrind.yml)
 
 A built-in page cache for nginx. Think of it as a tiny Varnish that lives
 **inside** nginx — no extra daemon, no second port, no Lua.
 
-> **Writeup:** [nginx-cache-turbo — a built-in page cache](https://deb.myguard.nl/articles/nginx-cache-turbo/).
+> **Writeup:** [nginx-cache-turbo — a built-in page
+> cache](https://deb.myguard.nl/articles/nginx-cache-turbo/).
 > Ships in the **deb.myguard.nl nginx/angie stack** as
 > `libnginx-mod-http-cache-turbo` (nginx) / `angie-module-http-cache-turbo`
 > (Angie) — see [Building & the stack](#building--the-stack).
@@ -20,12 +23,13 @@ A built-in page cache for nginx. Think of it as a tiny Varnish that lives
 
 One `pull_request:` entry point. `ci.yml` orchestrates the three PR member
 workflows, so a change gets exactly one run of each. CodeQL is scheduled or
-manual, Valgrind is manual, and the long deep and testkit-valgrind workflows keep their own
+manual, Valgrind is manual, and the long deep and testkit-valgrind workflows
+keep their own
 scheduled/manual entry points. Lane measurements and the command to re-derive
 them live in `ci.yml`'s header comment.
 
 | Workflow | What it gates |
-|---|---|
+| --- | --- |
 | [Static](.github/workflows/static.yml) | one job, sequential sections: the `ci/linter/` gate (nginx conventions, ast-grep, shell, Python, Perl, YAML/actionlint/zizmor, spelling, workflow-policy checks, this module's own R7 shm-lock and suite-integrity checkers), script/source validation, the scanners (flawfinder >=4, tracked-policy clang-tidy, advisory GCC `-fanalyzer`, semgrep >=WARNING, gitleaks), the libFuzzer regression replay plus time-boxed run, and the [nginx-module-testkit](https://github.com/myguard-labs/nginx-module-testkit) prober leg: per-request allocation neutrality read out of the cycle pool, asserted in both directions (a staged tree must assert, an unstaged one must SKIP cleanly) |
 | [Build&Test](.github/workflows/build-test.yml) | one job: build variants, unit ASan/TSan, strict compile, the runtime driver, then the Test::Nginx preset suite |
 | [CodeQL](.github/workflows/codeql.yml) | CodeQL over the module TU; keeps its own monthly `schedule:` |
@@ -97,8 +101,10 @@ success on a tree that does not carry it — a leg that silently ran unsanitized
 would pass while observing nothing. The plain leg is guarded in the other
 direction too, since ASan moves the very allocation counters the oracles read.
 
-`detect_leaks` is deliberately **off** (testkit's default). nginx never frees its
-configuration pool, so LeakSanitizer reports the whole config parse as leaked and
+`detect_leaks` is deliberately **off** (testkit's default). nginx never frees
+its
+configuration pool, so LeakSanitizer reports the whole config parse as leaked
+and
 turns `nginx -t` into a bail-out before any oracle runs. The workaround people
 reach for — an LSan suppression file — is rejected here: `leak:ngx_create_pool`
 and `leak:main` were both disproven by negative control, and they suppress real
@@ -125,7 +131,8 @@ still SKIP cleanly under the same flags). The flag set exported around each
 scenario — `PROBER_VALGRIND`'s exact memcheck invocation and
 `PROBER_TIMEOUT_SCALE=40` — is copied verbatim from testkit's own
 `ci/prober/valgrind-scenarios.sh`, not re-derived; see that script's header
-in the [nginx-module-testkit](https://github.com/myguard-labs/nginx-module-testkit)
+in the
+[nginx-module-testkit](https://github.com/myguard-labs/nginx-module-testkit)
 repo for why each flag is there. This leg runs weekly
 ([Testkit Valgrind](.github/workflows/testkit-valgrind.yml)), not on every
 PR: memcheck is 20-50x slower than native, so the whole scenario tree under
@@ -179,12 +186,15 @@ a no-op prints exactly the same clean line as one that passes.
 
 - [The idea in 30 seconds](#the-idea-in-30-seconds)
 - [The tiers: L0 → L1 → L2](#the-tiers-l0--l1--l2)
-- [Mixing with nginx's native cache (`proxy_cache`)](#mixing-with-nginxs-native-cache-proxy_cache)
+- [Mixing with nginx's native cache
+  (`proxy_cache`)](#mixing-with-nginxs-native-cache-proxy_cache)
   - [When to pick which](#when-to-pick-which)
 - [Quick start](#quick-start)
 - [What it will and won't cache](#what-it-will-and-wont-cache)
-  - [Letting the origin decide (`cache_turbo_require_header`)](#letting-the-origin-decide-cache_turbo_require_header)
-  - [Conditional requests (`304 Not Modified`)](#conditional-requests-304-not-modified)
+  - [Letting the origin decide
+    (`cache_turbo_require_header`)](#letting-the-origin-decide-cache_turbo_require_header)
+  - [Conditional requests (`304 Not
+    Modified`)](#conditional-requests-304-not-modified)
   - [Auto-Vary (read the response `Vary`)](#auto-vary-read-the-response-vary)
 - [CMS backends (`cache_turbo_backend`)](#cms-backends-cache_turbo_backend)
   - [What each preset skips](#what-each-preset-skips)
@@ -192,22 +202,29 @@ a no-op prints exactly the same clean line as one that passes.
 - [The cache key](#the-cache-key)
   - [Cache-key normalization](#cache-key-normalization)
 - [Presets (pick a vibe, skip the knobs)](#presets-pick-a-vibe-skip-the-knobs)
-- [Microcaching (1-second TTL for APIs and PHP-FPM)](#microcaching-1-second-ttl-for-apis-and-php-fpm)
-- [Long-tail URLs: reach for `cache_turbo_min_uses` first](#long-tail-urls-reach-for-cache_turbo_min_uses-first)
-- [Scan-resistant eviction: `cache_turbo_scan_resistant`](#scan-resistant-eviction-cache_turbo_scan_resistant)
-- [Admission control: `cache_turbo_zone ... admission=on`](#admission-control-cache_turbo_zone--admissionon)
+- [Microcaching (1-second TTL for APIs and
+  PHP-FPM)](#microcaching-1-second-ttl-for-apis-and-php-fpm)
+- [Long-tail URLs: reach for `cache_turbo_min_uses`
+  first](#long-tail-urls-reach-for-cache_turbo_min_uses-first)
+- [Scan-resistant eviction:
+  `cache_turbo_scan_resistant`](#scan-resistant-eviction-cache_turbo_scan_resistant)
+- [Admission control: `cache_turbo_zone ...
+  admission=on`](#admission-control-cache_turbo_zone--admissionon)
 - [Zone sizing under LRU pressure](#zone-sizing-under-lru-pressure)
 - [What autotune actually tunes](#what-autotune-actually-tunes)
 - [Full example (the works)](#full-example-the-works)
   - [Using the control panel](#using-the-control-panel)
-- [Every directive in one place (full syntax)](#every-directive-in-one-place-full-syntax)
-  - [Mutually exclusive / interacting directives](#mutually-exclusive--interacting-directives)
+- [Every directive in one place (full
+  syntax)](#every-directive-in-one-place-full-syntax)
+  - [Mutually exclusive / interacting
+    directives](#mutually-exclusive--interacting-directives)
 - [Directive synopsis](#directive-synopsis)
   - [Variables](#variables)
   - [Admin endpoint verbs](#admin-endpoint-verbs)
 - [Monitoring (Prometheus + Grafana)](#monitoring-prometheus--grafana)
 - [Redis L2 (shared cache)](#redis-l2-shared-cache)
-  - [What `keepalive=` buys — and what is not established](#what-keepalive-buys--and-what-is-not-established)
+  - [What `keepalive=` buys — and what is not
+    established](#what-keepalive-buys--and-what-is-not-established)
   - [memcached L2 (alternative backend)](#memcached-l2-alternative-backend)
 - [Building & the stack](#building--the-stack)
 - [Benchmarking](#benchmarking)
@@ -274,7 +291,7 @@ cache, tag-based purging, cache warming, and live auto-tuning.
 cache-turbo is layered, fastest first. A request walks down only until something
 answers:
 
-```
+```text
             ┌────────────────────────── one nginx box ──────────────────────────┐
   client →  │  L1: shared-memory page cache  ──miss──▶  L2: Redis (optional)     │  ──miss──▶  origin
             │     (RAM, sub-millisecond)                  (shared by the fleet)   │            (your backend)
@@ -287,8 +304,10 @@ answers:
 - **L2 — Redis (optional, `cache_turbo_redis`).** A tier *shared by every nginx
   box*. Touched only on an L1 **miss** (one `GET`) and on store (async
   write-through) — never on an L1 hit. So one box warming a page warms the whole
-  fleet, and a restarted box refills from Redis instead of stampeding the origin.
-  The L2 key — and every purge index that points at it (variant index, tag index)
+  fleet, and a restarted box refills from Redis instead of stampeding the
+  origin.
+  The L2 key — and every purge index that points at it (variant index, tag
+  index)
   — is kept for the **full retention window**, `max(stale window, stale-if-error
   window)`, so an entry that is still serveable stays purgeable for exactly as
   long. (An index that expired before its object would leave content that is
@@ -306,7 +325,7 @@ answers:
 You can run cache-turbo together with `proxy_cache` / `fastcgi_cache` — they sit
 at **different layers**, so they stack cleanly:
 
-```
+```text
                 cache-turbo (ACCESS phase, shm)         proxy_cache (content phase, disk)
   request ─▶  ┌──────────────────────────────┐
               │  L1 lookup                    │
@@ -371,7 +390,7 @@ location / {
 `proxy_cache` is a fine, battle-tested cache. An honest side-by-side:
 
 | | **cache-turbo** | **nginx `proxy_cache`** |
-|---|:---:|:---:|
+| --- | :---: | :---: |
 | **Store / phase** | shared memory, ACCESS phase | disk, content phase |
 | **Throughput** | **+23–37 %** small/medium ([bench](BENCHMARK.md)) | baseline |
 | **Stale-while-revalidate + stale-if-error** | on by default | manual (`proxy_cache_use_stale`) |
@@ -385,9 +404,11 @@ location / {
 | **Built into nginx** | no — dynamic module | yes, nothing to install |
 | **Maturity** | newer | a decade of edge cases |
 
-> **Pick:** hot HTML and dynamic apps → **cache-turbo**. A giant cold / long-tail
+> **Pick:** hot HTML and dynamic apps → **cache-turbo**. A giant cold /
+> long-tail
 > on-disk archive → **`proxy_cache`**. In doubt, **stack them** — cache-turbo as
-> the RAM L0 over a `proxy_cache` disk tier ([above](#mixing-with-nginxs-native-cache-proxy_cache)).
+> the RAM L0 over a `proxy_cache` disk tier
+> ([above](#mixing-with-nginxs-native-cache-proxy_cache)).
 >
 > **Not** a differentiator: *caching* dynamic / php-fpm / API responses —
 > `fastcgi_cache` / `proxy_cache` do that too. cache-turbo's edge is the unified
@@ -406,7 +427,7 @@ adds **targeted** cache-control headers for exactly this, and with
 than `Cache-Control`**:
 
 | Priority | Header | Emitted by | TTL token |
-|:---:|---|---|---|
+| :---: | --- | --- | --- |
 | 1 (highest) | `Surrogate-Control` | Fastly, Akamai | `max-age` |
 | 2 | `CDN-Cache-Control` | Cloudflare (RFC 9213) | `s-maxage` > `max-age` |
 | 3 | `Cache-Control` | everyone | `s-maxage` > `max-age` |
@@ -426,8 +447,10 @@ ignoring the 60s browser TTL. Semantics:
 - **TTL precedence** — the highest-priority present header wins (table above).
   Only active under `cache_turbo_cache_control honor`.
 - **`no-store` veto** — a targeted `no-store`/`private`/`max-age=0` refuses the
-  shared store the same way a plain `Cache-Control: no-store` does. An origin can
-  therefore keep a page out of *this* cache while still letting the browser cache
+  shared store the same way a plain `Cache-Control: no-store` does. An origin
+  can
+  therefore keep a page out of *this* cache while still letting the browser
+  cache
   it.
 - **Stripped before store** — both targeted headers are removed before the entry
   is stored (like `Age`), so a cached **HIT never replays them downstream** to
@@ -436,7 +459,8 @@ ignoring the 60s browser TTL. Semantics:
 - **`ignore` mode** — `cache_turbo_cache_control ignore` discards the targeted
   variants too, alongside `Cache-Control`.
 
-> **See also:** [`cache_turbo_cache_control`](#directive-synopsis) for the full honor/
+> **See also:** [`cache_turbo_cache_control`](#directive-synopsis) for the full
+> honor/
 > respect/ignore semantics, and [Mixing with nginx's native
 > cache](#mixing-with-nginxs-native-cache-proxy_cache) for stacking with
 > `proxy_cache`.
@@ -446,7 +470,8 @@ ignoring the 60s browser TTL. Semantics:
 The headers above are about **freshness** flowing *down* to this cache. The
 other direction is **invalidation**: when the origin changes a page you want to
 drop it from *both* cache-turbo and the CDN edge in one go. Fastly (and any
-edge speaking the surrogate-key spec) purges by **tag** — you tell the edge which
+edge speaking the surrogate-key spec) purges by **tag** — you tell the edge
+which
 tags an object carries via a `Surrogate-Key` response header, then later issue a
 "purge everything tagged `X`".
 
@@ -535,8 +560,10 @@ $ curl -s -o /dev/null -D- localhost/ | grep -i x-cache
 X-Cache: HIT                                              # 2nd time: served from RAM
 ```
 
-> Use **GET** (`-s -o /dev/null -D-`), not `curl -sI`. A `HEAD` response is never
-> stored, so `-I` can never show you a `HIT` no matter how many times you run it.
+> Use **GET** (`-s -o /dev/null -D-`), not `curl -sI`. A `HEAD` response is
+> never
+> stored, so `-I` can never show you a `HIT` no matter how many times you run
+> it.
 
 `X-Cache: HIT` = fresh from cache. `X-Cache: STALE` = old copy while a refresh
 runs. No header = it went to the backend (a miss).
@@ -547,7 +574,8 @@ By default it stores a `200 OK` to a bodyless `GET` (never a `HEAD` — that wou
 store an empty body). A `GET` or `HEAD` with a non-empty `Content-Length` or
 chunked request body bypasses both cache lookup and storage, because the body
 can change application dispatch without appearing in the cache key. Requests
-carrying `X-HTTP-Method-Override`, `X-Method-Override`, or `X-HTTP-Method` do the
+carrying `X-HTTP-Method-Override`, `X-Method-Override`, or `X-HTTP-Method` do
+the
 same. Request-body bytes and override-header fields are not stripped; they
 remain available to the configured upstream. You can also cache **redirects
 and negative responses** by giving their status codes a TTL:
@@ -565,20 +593,24 @@ update). Internally this is a long finite TTL, so it still works across the L2
 (Redis/memcached) tier like any other entry.
 
 > `cache_turbo_valid` **replaces, it does not merge.** If a nested `location`
-> sets any `cache_turbo_valid` of its own, it discards the *entire* set inherited
+> sets any `cache_turbo_valid` of its own, it discards the *entire* set
+> inherited
 > from the parent (all status-code TTLs included) — standard nginx array-merge
-> semantics. Re-state every status line you still want in the nested block; don't
+> semantics. Re-state every status line you still want in the nested block;
+> don't
 > assume the parent's `301`/`404` TTLs carry through once you add a child rule.
 
 And it **refuses** to cache anything that looks per-user, so you don't
 accidentally serve Alice's logged-in page to Bob:
 
-- request had an `Authorization` header → not cached **and not served from cache**
+- request had an `Authorization` header → not cached **and not served from
+  cache**
   (an anonymously-primed copy is never handed to a credentialed request)
 - response sets a cookie (`Set-Cookie`) → not cached
 - response says `Cache-Control: private | no-store | no-cache | max-age=0 |
   s-maxage=0` → not cached
-- `206 Partial Content` → never cached (the cache key has no `Range`, so a stored
+- `206 Partial Content` → never cached (the cache key has no `Range`, so a
+  stored
   partial could be served for a different/whole range)
 - a response that arrives **already compressed from the origin** (a non-identity
   `Content-Encoding` set *before* our header filter, i.e. the upstream itself
@@ -712,12 +744,15 @@ axis rather than relying on auto-Vary.
 > `cache_turbo_auto_vary` *and* add the matching `cache_turbo_normalize_vary`
 > bucket (e.g. `encoding`) for an axis the origin already lists in `Vary`, the
 > cache splits on it **twice** — once via the normalized-args key, once via the
-> variant key — multiplying the slot count for no benefit. Pick one mechanism per
-> axis: `normalize_vary` when you know the axis up front, `auto_vary` to learn it
+> variant key — multiplying the slot count for no benefit. Pick one mechanism
+> per
+> axis: `normalize_vary` when you know the axis up front, `auto_vary` to learn
+> it
 > from the response.
 
 Keying is two-level: the L1 marker copy is node-local, while a configured L2
-marker mirror/recovery path is shared. The first time a URL's response is seen to
+marker mirror/recovery path is shared. The first time a URL's response is seen
+to
 vary, the module records a tiny *vary marker* in L1 and stores the body under a
 secondary *variant* key; later requests read the marker and resolve straight to
 their variant. The base slot stays empty for varied URLs, so a node that hasn't
@@ -740,7 +775,7 @@ intentional and safe. On by default.
 > `cache_turbo_key_encoded_origin on` opt-in stores supported encoding classes
 > separately and retains the serve-side `Accept-Encoding` guard; `auto_vary`
 > remains the safety net for response-driven variation.)
-
+>
 > **Don't turn `cache_turbo_auto_vary off` on a varied origin.** It is on by
 > default precisely because, with it **off**, the cache keys on the
 > **request**, not on the response's `Vary`, and there is **no safety net**: a
@@ -797,7 +832,8 @@ your control).
 
 ## CMS backends (`cache_turbo_backend`)
 
-A page cache in front of a CMS has one classic footgun: cache a *logged-in* page,
+A page cache in front of a CMS has one classic footgun: cache a *logged-in*
+page,
 the admin dashboard, or a cart, and serve it to the world. `cache_turbo_backend`
 is the built-in guard — name your CMS and the module **auto-skips** the dynamic
 surfaces (login/session traffic, admin URIs, search/preview) straight to the
@@ -825,8 +861,10 @@ preset inherited from the `server` block for one `location` — without it, a
 server-level `cache_turbo_backend wordpress;` applies everywhere below it and
 there is no way to opt a single location out.
 
-> **There is no `generic` / `auto` union, and both spellings are a config error.**
-> They used to mean `wordpress` + `woocommerce` + `joomla`. That was never a safe
+> **There is no `generic` / `auto` union, and both spellings are a config
+> error.**
+> They used to mean `wordpress` + `woocommerce` + `joomla`. That was never a
+> safe
 > default:
 >
 > - it **never covered every backend** — it named 3 of the 38 presets that now
@@ -838,11 +876,12 @@ there is no way to opt a single location out.
 >   current standalone preset has a partial remember-me rule, not full coverage.
 >
 > A default that is only correct if you already know which parts of it are wrong
-> is a footgun with a friendly name. nginx now **refuses to start** and names the
+> is a footgun with a friendly name. nginx now **refuses to start** and names
+> the
 > replacement — rather than accepting the word and enabling nothing, which on an
 > existing WordPress config would quietly start caching `/wp-admin/`.
 
-#### `cache_turbo_serve_authorized` — let credentialed requests read public entries
+### `cache_turbo_serve_authorized` — let credentialed requests read public entries
 
 **Off by default.** By default a request carrying an `Authorization` header is
 declined before the cache is even consulted, so a credentialed client can never
@@ -950,28 +989,28 @@ over-budget request is conservatively sent to the origin without lookup or
 storage; the trade is a lost cache hit, never a cacheable private request.
 
 | Preset | URI prefixes | Query args | Cookie header substrings |
-|---|---|---|---|
-| `wordpress`   | `/wp-admin/`, `/wp-login.php`, `/wp-cron.php`, `/xmlrpc.php`, `/wp-json/` | `preview`, `rest_route` | `wordpress_logged_in_`, `wp-postpass_`, `comment_author_` |
+| --- | --- | --- | --- |
+| `wordpress` | `/wp-admin/`, `/wp-login.php`, `/wp-cron.php`, `/xmlrpc.php`, `/wp-json/` | `preview`, `rest_route` | `wordpress_logged_in_`, `wp-postpass_`, `comment_author_` |
 | `woocommerce` | `/cart`, `/checkout`, `/my-account` | `wc-ajax` | `woocommerce_items_in_cart`, `woocommerce_cart_hash`, `wp_woocommerce_session_` |
-| `joomla`      | `/administrator/`, `/api/` | — | `joomla_remember_me_` ‡ |
+| `joomla` | `/administrator/`, `/api/` | — | `joomla_remember_me_` ‡ |
 | `xenforo` † ¤ ✦ | `/admin.php`, `/install/`, `/api/`, `/login`, `/logout`, `/lost-password`, `/register`, `/account`, `/conversations`, `/direct-messages`, `/misc` | `_xfToken` | `xf_session`, `xf_user`, `xf_session_admin`, `xf_lscxf_logged_in`; *(key)* `xf_style_id`, `xf_style_variation`, `xf_language_id` |
 | `discourse` † ◇ | `/admin`, `/session`, `/auth/`, `/login`, `/logout`, `/signup`, `/my/`, `/message-bus/`, `/drafts`, `/presence/`, `/notifications`, `/user_actions` | `api_key`, `api_username`, `user_api_key` | `_t=`; **◇ request headers** `Api-Key`, `User-Api-Key`, `X-Shared-Session-Key` bypass on presence |
-| `phpbb` †     | `/ucp.php`, `/mcp.php`, `/adm/`, `/posting.php`, `/memberlist.php`, `/search.php`, `/report.php` | `sid` | *(value)* `…_u != 1` ∆ |
-| `drupal` †    | `/user`, `/admin`, `/node/add`, `/system/`, `/core/install.php`, `/jsonapi`, `/oauth` | — | `SESS` ¥ |
+| `phpbb` † | `/ucp.php`, `/mcp.php`, `/adm/`, `/posting.php`, `/memberlist.php`, `/search.php`, `/report.php` | `sid` | *(value)* `…_u != 1` ∆ |
+| `drupal` † | `/user`, `/admin`, `/node/add`, `/system/`, `/core/install.php`, `/jsonapi`, `/oauth` | — | `SESS` ¥ |
 | `mediawiki` † | — ¶ | `veaction`, `returnto`, mutating `action=` values ‡ | `Token=`, `_session=`, `UserID=` |
 | `magento` † ✦ | `/checkout`, `/customer`, `/graphql`, `/rest`, `/soap`, `/sales`, `/newsletter`, `/wishlist`, `/paypal`, `/review`, `/page_cache/block/esi`, `/health_check.php` | — | *(key)* `X-Magento-Vary` ✦ |
 | `shopware6` † ✦ ∆ ◇ | `/account`, `/checkout`, `/admin`, `/api`, `/store-api` | — | *(key)* `sw-cache-hash` ✦; *(value)* `sw-cache-hash` = `not-cacheable` ∆; **◇ request headers** `sw-access-key`, `sw-language-id`, `sw-currency-id`, `sw-include-seo-urls`, `sw-cache-hash` bypass on presence and satisfy the 6.7.15+ `Vary` |
-| `ghost` † ◇   | `/ghost/`, `/members/`, `/p/`, `/r/` | `uuid`, `key`, `token`, `gift` | `ghost-members-ssr`, `ghost-admin-api-session`, `ghost-admin-toolbar`; **◇ request header** `X-Ghost-Preview` bypasses on presence |
+| `ghost` † ◇ | `/ghost/`, `/members/`, `/p/`, `/r/` | `uuid`, `key`, `token`, `gift` | `ghost-members-ssr`, `ghost-admin-api-session`, `ghost-admin-toolbar`; **◇ request header** `X-Ghost-Preview` bypasses on presence |
 | `wagtail` † § | `/admin/`, `/django-admin/`, `/documents/` | — | `sessionid` |
-| `kirby` † §   | `/panel` | — | `kirby_session` |
-| `typo3` † ※   | `/typo3` | `ADMCMD_prev` | `fe_typo_user`, `be_typo_user`, `ADMCMD_prev=` |
-| `invision` †  | `/admin`, `/login`, `/register`, `/lostpassword`, `/messenger` | `do=compose`, `do=post`, `do=reply`, `do=report`, `module=messaging` | `_loggedIn` (suffix); *(key)* `ips4_hasJS`, `ips4_theme`, `ips4_language` |
-| `smf` †       | — | `action=admin`, `action=login`, `action=login2`, `action=logintfa`, `action=logout`, `action=profile`, `action=pm`, `action=post`, `action=post2`, `action=moderate`, `action=reporttm`, `action=xmlhttp`, `action=signup`, `action=signup2`, `action=reminder`, `action=activate` | `SMFCookie` (presence-only) |
-| `vanilla` †   | `/dashboard`, `/entry/`, `/messages/`, `/post/`, `/api/` ⁂ | — | `Vanilla=` (legacy self-hosted only); SaaS `vf_*` names need an exact local rule |
-| `punbb` †     | `/admin/`, `/login`, `/post.php`, `/edit.php`, `/delete.php`, `/moderate.php`, `/profile.php`, `/register`, `/misc.php` | — | `forum_cookie`, `punbb_cookie` (presence-only) |
-| `phorum` †    | `admin.php`, `login.php`, `register.php`, `pm.php`, `posting.php`, `post.php`, `moderation.php`, `control.php`, `ajax.php`, `report.php`, `follow.php` | `phorum_session_v5` | `phorum_session_v5`, `phorum_session_st`, `phorum_admin_session`; *(key)* `list_style` |
-| `yabb` †      | — | `action=post`, `action=post2`, `action=login`, `action=login2`, `action=register`, `action=register2`, `action=admin`, `action=pm`, `action=imsend`, `action=imsend2` | `Y2User-`, `Y2Pass-`, `Y2Sess-` (prefix) |
-| `mybb` †      | `/member.php`, `/usercp.php`, `/private.php`, `/modcp.php`, `/newthread.php`, `/newreply.php`, `/editpost.php`, `/polls.php`, `/admin/`, `/xmlhttp.php`, `/task.php` | `action=login`, `action=do_login`, `action=logout`, `action=do_logout`, `action=register`, `action=do_register`, `action=activate`, `action=lostpw`, `action=do_lostpw`, `action=resetpassword` | `user` (suffix, presence); *(key)* `mybbtheme`, `mybblang` |
+| `kirby` † § | `/panel` | — | `kirby_session` |
+| `typo3` † ※ | `/typo3` | `ADMCMD_prev` | `fe_typo_user`, `be_typo_user`, `ADMCMD_prev=` |
+| `invision` † | `/admin`, `/login`, `/register`, `/lostpassword`, `/messenger` | `do=compose`, `do=post`, `do=reply`, `do=report`, `module=messaging` | `_loggedIn` (suffix); *(key)* `ips4_hasJS`, `ips4_theme`, `ips4_language` |
+| `smf` † | — | `action=admin`, `action=login`, `action=login2`, `action=logintfa`, `action=logout`, `action=profile`, `action=pm`, `action=post`, `action=post2`, `action=moderate`, `action=reporttm`, `action=xmlhttp`, `action=signup`, `action=signup2`, `action=reminder`, `action=activate` | `SMFCookie` (presence-only) |
+| `vanilla` † | `/dashboard`, `/entry/`, `/messages/`, `/post/`, `/api/` ⁂ | — | `Vanilla=` (legacy self-hosted only); SaaS `vf_*` names need an exact local rule |
+| `punbb` † | `/admin/`, `/login`, `/post.php`, `/edit.php`, `/delete.php`, `/moderate.php`, `/profile.php`, `/register`, `/misc.php` | — | `forum_cookie`, `punbb_cookie` (presence-only) |
+| `phorum` † | `admin.php`, `login.php`, `register.php`, `pm.php`, `posting.php`, `post.php`, `moderation.php`, `control.php`, `ajax.php`, `report.php`, `follow.php` | `phorum_session_v5` | `phorum_session_v5`, `phorum_session_st`, `phorum_admin_session`; *(key)* `list_style` |
+| `yabb` † | — | `action=post`, `action=post2`, `action=login`, `action=login2`, `action=register`, `action=register2`, `action=admin`, `action=pm`, `action=imsend`, `action=imsend2` | `Y2User-`, `Y2Pass-`, `Y2Sess-` (prefix) |
+| `mybb` † | `/member.php`, `/usercp.php`, `/private.php`, `/modcp.php`, `/newthread.php`, `/newreply.php`, `/editpost.php`, `/polls.php`, `/admin/`, `/xmlhttp.php`, `/task.php` | `action=login`, `action=do_login`, `action=logout`, `action=do_logout`, `action=register`, `action=do_register`, `action=activate`, `action=lostpw`, `action=do_lostpw`, `action=resetpassword` | `user` (suffix, presence); *(key)* `mybbtheme`, `mybblang` |
 | `vbulletin` † | `/login.php`, `/register.php`, `/usercp.php`, `/private.php`, `/profile.php`, `/cron.php`, `/admincp/` | — | `userid`, `password` (suffix, non-empty), `imloggedin` == `yes`; *(key)* `bb_languageid`, `bb_userstyleid` |
 | `textpattern` † | `/textpattern` | — | `txp_login_public`, `txp_login` |
 | `bludit` † | `/admin`, `/install.php` | `authentication` | `BLUDIT-KEY` (also `__Secure-`), `BLUDITREMEMBERUSERNAME`, `BLUDITREMEMBERTOKEN` |
@@ -1014,7 +1053,8 @@ to `/index.php` the URI the rule sees is `/index.php`: see
 mutating half of `ActionFactory::CORE_ACTIONS`. The read half (`view`,
 `history`, `raw`, `render`, `info`, `credits`) stays cacheable.
 
-¶ **`mediawiki` deliberately ships NO URI rule**, and that is the correct shape —
+¶ **`mediawiki` deliberately ships NO URI rule**, and that is the correct shape
+—
 it is what upstream does. It used to bypass `/index.php`, `/load.php` and
 `/api.php`; all three were wrong. On a stock wiki `$wgArticlePath` is
 `/index.php?title=Foo`, so **`/index.php` is the article read path** — that rule
@@ -1026,12 +1066,14 @@ path-based pass rule at all. The cookie rules plus the Cache-Control floor are
 the whole mechanism. Do not re-add a path rule here without a source that says
 MediaWiki cannot cache it.
 
-∆ **A cookie VALUE predicate, not a name match.** Most presets classify on cookie
+∆ **A cookie VALUE predicate, not a name match.** Most presets classify on
+cookie
 *name* presence. That is useless for an app that issues the **same** cookie to
 guests and members and puts the distinction in the **value** — a presence rule
 there matches everyone and identifies nobody. phpBB is the case: every non-bot
 visitor gets `<cookie_name>_u`, holding `1` (`ANONYMOUS`) for a guest and the
-real `user_id` for a member ([`session.php`](https://github.com/phpbb/phpbb/blob/master/phpBB/phpbb/session.php),
+real `user_id` for a member
+([`session.php`](https://github.com/phpbb/phpbb/blob/master/phpBB/phpbb/session.php),
 [`constants.php`](https://github.com/phpbb/phpbb/blob/master/phpBB/includes/constants.php)).
 So the preset tests `…_u != 1`.
 
@@ -1050,42 +1092,55 @@ bypass costs one cache miss, a false hit costs somebody else's session.
 preset cannot fully identify a logged-in user:
 
 | Preset | What it can and cannot see | What you must do |
-|---|---|---|
+| --- | --- | --- |
 | `joomla` | `joomla_remember_me_` is a real fixed prefix and is auth-only — but it exists **only** for users who ticked "Remember Me". A normally-logged-in frontend user carries only the session cookie, whose name is `md5($secret . $session_name)` — a per-install hash with **no** stable substring. That user is invisible to the matcher. | **Add your own `cache_turbo_bypass` *and* `cache_turbo_no_store`** on your install's session-cookie name if your site has frontend logins ([guide](docs/joomla.md)) — the bypass skips only the lookup, so on its own the logged-in page is still stored. Do not read the cookie rule as "handled". |
 | `phpbb` | **Handled by a cookie VALUE predicate** (∆). `_u`/`_k`/`_sid` are set for **guests too** (an anonymous visitor gets `_u=1` — `ANONYMOUS`), so presence identifies nobody; a logged-in member carries `_u=<user_id>`, never `1`. The preset now tests the **value**, matching the cookie **name by suffix** because the prefix is `config('cookie_name')` (default `phpbb`, often renamed). | **Nothing extra.** A stock `cache_turbo_backend phpbb;` now bypasses logged-in members. (Before this, it did **not** — see [guide](docs/phpbb.md).) |
 
-¤ **`xenforo` cannot be made both safe and fast on stock XenForo.** Stock XF2 has
-**no login-only cookie**. `xf_user` is the *remember-me* cookie — `completeLogin()`
-only mints it inside `if ($remember)`, so any member who does not tick "Stay logged
-in" carries **only** `xf_session`. The preset therefore bypasses on `xf_session` as
+¤ **`xenforo` cannot be made both safe and fast on stock XenForo.** Stock XF2
+has
+**no login-only cookie**. `xf_user` is the *remember-me* cookie —
+`completeLogin()`
+only mints it inside `if ($remember)`, so any member who does not tick "Stay
+logged
+in" carries **only** `xf_session`. The preset therefore bypasses on `xf_session`
+as
 well, which is the only correct cookie-only option, and it costs hit rate: XF's
-session is *lazy*, so a clean first-time guest still caches, but a guest who logs
-out, trips 2FA, or hits a captcha acquires a session and is uncacheable from then
+session is *lazy*, so a clean first-time guest still caches, but a guest who
+logs
+out, trips 2FA, or hits a captcha acquires a session and is uncacheable from
+then
 on. If you run LiteSpeed's XF2 plugin you get `xf_lscxf_logged_in`, a true
-login-only cookie (the plugin exists to create the cookie XF lacks) — that is the
+login-only cookie (the plugin exists to create the cookie XF lacks) — that is
+the
 fast path, and you can then drop `xf_session` with your own config. See
 [docs/xenforo.md](docs/xenforo.md).
 
-¥ **`drupal`'s `SESS` rule over-matches, deliberately.** `SESS` is a substring of
-`PHPSESSID` and `JSESSIONID`, so a co-hosted PHP or Java app under the same server
-block also bypasses. That is a **hit-rate loss on the other app, never a leak** —
+¥ **`drupal`'s `SESS` rule over-matches, deliberately.** `SESS` is a substring
+of
+`PHPSESSID` and `JSESSIONID`, so a co-hosted PHP or Java app under the same
+server
+block also bypasses. That is a **hit-rate loss on the other app, never a leak**
+—
 and it is the accepted price of closing a real leak on the Drupal side: Drupal
 opens a session for **anonymous** users whenever anything writes to `$_SESSION`
 (a status message after a form submit, cart contents), so a logged-in user's
 `SESS<hash>` cookie must be excluded or their page can be stored and served on.
 Narrow it with your own `cache_turbo_bypass $cookie_SESS<your-hash>` — paired
 with a `cache_turbo_no_store` on the same cookie, since a bypass only skips the
-lookup and still stores — if the collision costs you. Note `NO_CACHE` is **not** matched: it is contrib (not core) and is set
+lookup and still stores — if the collision costs you. Note `NO_CACHE` is **not**
+matched: it is contrib (not core) and is set
 for *logged-out* visitors by design, so it would cost hits and buy no safety.
 
 ✦ **A cookie VALUE folded into the cache KEY, not a bypass.** `magento` was the
-first preset that neither bypasses nor merely tests a cookie's value as a pass/fail
+first preset that neither bypasses nor merely tests a cookie's value as a
+pass/fail
 predicate (∆, above) — it puts the cookie's **value** into the cache key itself,
 via a distinct `key_cookies` tier. `X-Magento-Vary` is Magento's
 `Context::getVaryString()` — a salted hash of the sorted tuple
 `{customer_group, customer_logged_in, store, currency}`, present only when a
 field differs from its default (`Framework/App/Http/Context.php`). Magento's own
-Varnish VCL hashes this value into the cache key (`vcl_hash`) and never passes on
+Varnish VCL hashes this value into the cache key (`vcl_hash`) and never passes
+on
 it; the built-in PHP Full Page Cache folds the same value into its cache id
 (`Framework/App/PageCache/Identifier.php`). Two independent upstream
 implementations agree it is a key component, not a gate.
@@ -1104,35 +1159,43 @@ own bucket with a cookie like `NOT-X-Magento-Vary`. The module parses the raw
 `Cookie:` header itself (scanning **every** `Cookie:` header a client sends, not
 just the first) because nginx's `$cookie_` variables cannot represent a
 hyphenated name (`$cookie_X_Magento_Vary` silently never matches — no `-`→`_`
-translation for cookie names, unlike `$http_*`). See [magento.md](docs/magento.md).
+translation for cookie names, unlike `$http_*`). See
+[magento.md](docs/magento.md).
 
 `shopware6` uses the same tier on `sw-cache-hash`, `flarum` on the guest
-`locale` cookie and `opencart` on `currency` (both client-controlled values, so a
+`locale` cookie and `opencart` on `currency` (both client-controlled values, so
+a
 client can create several entries per URL), and `xenforo` uses it on the
 presentation cookies `xf_style_id` / `xf_style_variation` (XF 2.3 light/dark) /
 `xf_language_id` — the visitor's chosen style, dark-mode variation and language
-each get their own *shared* cache entry rather than being dropped from the cache.
+each get their own *shared* cache entry rather than being dropped from the
+cache.
 Unlike Magento's identity-derived vary string these are pure preference values,
-so there is no private data at stake; the point is purely to stop a dark-theme or
-second-language visitor from missing the cache. See [xenforo.md](docs/xenforo.md).
+so there is no private data at stake; the point is purely to stop a dark-theme
+or
+second-language visitor from missing the cache. See
+[xenforo.md](docs/xenforo.md).
 
-§ **Cookie rule is *conditional* — and fails safe.** Both of these ride a cookie the
+§ **Cookie rule is *conditional* — and fails safe.** Both of these ride a cookie
+the
 app issues only once a session actually exists, which is exactly what makes them
 shippable. That property is the *application's* to break:
 
 | Preset | The cookie stops meaning "logged in" when… | Consequence |
-|---|---|---|
+| --- | --- | --- |
 | `wagtail` | the Django app writes the session for guests — an anonymous cart, a large guest flash message (`contrib.messages` overflows to the session), or `CSRF_USE_SESSIONS=True` | every guest gets `sessionid` → **bypassed** → hit rate 0 |
 | `kirby` | a template calls `csrf()` (any contact/search/comment form) | guests on **that page** get `kirby_session` → that page stops caching |
 
 In both cases the failure direction is a **needless bypass — lost hits, never a
-leak.** That asymmetry is the entire reason they ship while `flarum` does not: an
+leak.** That asymmetry is the entire reason they ship while `flarum` does not:
+an
 ordinary Flarum login (remember-me unticked, the default) carries only the
 guest-issued `flarum_session`, so the only available cookie rule would serve a
 **cached anonymous page to a logged-in user**. Verify with
 `curl -sI https://site/ | grep -i set-cookie` — a logged-out request must set no
 cookie — and re-check after deploys. [wagtail](docs/wagtail.md) ·
-[kirby](docs/kirby.md) · [why not Django/Laravel themselves](docs/frameworks.md).
+[kirby](docs/kirby.md) · [why not Django/Laravel
+themselves](docs/frameworks.md).
 
 ※ **`typo3` is the same lazy-session shape — but the *only* preset here that
 fails UNSAFE, not safe.** `FrontendUserAuthentication` sets `$dontSetCookie =
@@ -1183,7 +1246,8 @@ a document navigation, so the tier costs no HTML hit. See
 axes Shopware 6.7.15+ puts in `Vary` on every storefront page; see
 [shopware6.md](docs/shopware6.md#gotchas).
 
-So a WordPress admin (`wordpress_logged_in_…` cookie), a `?preview=true` draft, a
+So a WordPress admin (`wordpress_logged_in_…` cookie), a `?preview=true` draft,
+a
 `/wp-json/` API call, a WooCommerce cart cookie, a `/checkout` page, a logged-in
 XenForo member (`xf_user`), a Discourse user (`_t`) or a MediaWiki editor
 (`…UserID`) all bypass the cache automatically — no hand-written
@@ -1208,8 +1272,10 @@ XenForo member (`xf_user`), a Discourse user (`_t`) or a MediaWiki editor
 > [**Sonarr / Radarr / Lidarr**](docs/servarr.md) ·
 > [**calibre**](docs/calibre.md) · [**Calibre-Web**](docs/calibreweb.md) ·
 > [**Spotweb**](docs/spotweb.md) (no preset) —
-> index at [`docs/`](docs/README.md). Running a framework rather than one of these
-> apps (Django, Laravel, Rails)? [**frameworks.md**](docs/frameworks.md) explains
+> index at [`docs/`](docs/README.md). Running a framework rather than one of
+> these
+> apps (Django, Laravel, Rails)? [**frameworks.md**](docs/frameworks.md)
+> explains
 > why there is no preset for it and how to derive your own rule.
 >
 > **PrestaShop, NodeBB, Grav or Craft CMS?** Those have guides too —
@@ -1226,11 +1292,13 @@ XenForo member (`xf_user`), a Discourse user (`_t`) or a MediaWiki editor
 > built-in `_u != 1` value predicate does protect members even though all
 > visitors receive the cookie. A bypass alone skips only lookup and still
 > stores. **`woocommerce` implies
-> `wordpress`** automatically (so `/wp-admin/` is covered without stacking); **`drupal` +
+> `wordpress`** automatically (so `/wp-admin/` is covered without stacking);
+> **`drupal` +
 > `mediawiki` lean on the origin's own `Cache-Control: private`**, so don't set
 > `cache_turbo_cache_control ignore` on those; **`woocommerce`'s `/cart`,
 > `/checkout`, `/my-account` prefixes are English defaults that match nothing on
-> a translated store** (WooCommerce creates the pages in the site locale), so add
+> a translated store** (WooCommerce creates the pages in the site locale), so
+> add
 > your own `cache_turbo_bypass_uri` there and rely on the stacked `wordpress`
 > cookie rules; and **`typo3`'s cookie name is
 > admin-overridable (`FE/cookieName`) — if you change it, add your own
@@ -1254,13 +1322,14 @@ it.** `curl -sI` your site with no cookies and look at what comes back in
 #### XenForo: which cookies bypass, and which belong in the key
 
 Stock XenForo has **no login-only cookie** (`xf_user` is only the *remember-me*
-cookie), so the ordinary member carries only `xf_session`. That forces `xf_session`
+cookie), so the ordinary member carries only `xf_session`. That forces
+`xf_session`
 into the bypass list even though guests get it too — the full reasoning is in
 [docs/xenforo.md](docs/xenforo.md#read-this-first-stock-xenforo-has-no-login-only-cookie).
 The preset:
 
 | Cookie / arg | Treatment | Why |
-|---|---|---|
+| --- | --- | --- |
 | `xf_user`, `xf_session_admin`, `xf_session` | **bypass** | the three identity signals. `xf_session` is guest-issued but is the only cookie a non-remember-me login carries — omitting it is a real cross-user leak. |
 | `xf_lscxf_logged_in` | **bypass** | LiteSpeed addon's true login-only cookie (present only if you run it). |
 | `_xfToken` (query arg) | **bypass** | XF's per-session CSRF token on some GET links (logout, style switcher). |
@@ -1330,7 +1399,8 @@ Three caveats worth checking against your install:
 - **Not a security boundary for your own private routes.** The presets cover the
   well-known CMS surfaces above; a custom `/members/`-style area still needs its
   own `cache_turbo_bypass $cookie_yoursession;` **plus
-  `cache_turbo_no_store $cookie_yoursession;`** — a bypass skips only the lookup,
+  `cache_turbo_no_store $cookie_yoursession;`** — a bypass skips only the
+  lookup,
   so without the `no_store` half the private page is still stored under the
   shared key (or a raw default key,
   `cache_turbo_key $scheme$host$request_uri;`, for origins that don't reliably
@@ -1380,12 +1450,18 @@ params (built-in denylist: `utm_*`, `fbclid`, `gclid`, `msclkid`, `mc_eid`,
 `cache_turbo_normalize_strip *` (a bare `*` is a zero-length prefix that matches
 every arg name).
 
-> **Alias caveat.** Because `$cache_turbo_normalized_args` *strips* `sid`/`sessionid`/`ref`
-> and *sorts* the rest, two distinct URLs that differ only in a stripped param (e.g.
-> two `?sessionid=` values) collapse onto **one** entry when you use the normalized
-> key. That is the point for tracking junk, but it is wrong if the origin actually
-> keys private content off such a param without marking it `private`/`Set-Cookie`.
-> For those origins use a raw, no-strip/no-sort key so distinct queries never alias:
+> **Alias caveat.** Because `$cache_turbo_normalized_args` *strips*
+> `sid`/`sessionid`/`ref`
+> and *sorts* the rest, two distinct URLs that differ only in a stripped param
+> (e.g.
+> two `?sessionid=` values) collapse onto **one** entry when you use the
+> normalized
+> key. That is the point for tracking junk, but it is wrong if the origin
+> actually
+> keys private content off such a param without marking it
+> `private`/`Set-Cookie`.
+> For those origins use a raw, no-strip/no-sort key so distinct queries never
+> alias:
 > `cache_turbo_key $scheme$host$request_uri;` (or the default raw key).
 
 ```nginx
@@ -1437,7 +1513,7 @@ cache_turbo_preset aggressive;   # long TTLs, wide stale window, eager refresh
 ```
 
 | Knob | `micro` | `conservative` | `balanced` (default) | `aggressive` |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | fresh TTL (`valid`) | 1s | 30s | 60s | 300s |
 | `beta` (refresh eagerness ×1000) | 1000 | 500 | 1000 | 3000 |
 | `lock_ttl` | 1s | 10s | 5s | 3s |
@@ -1451,7 +1527,8 @@ stored on its *second* cold miss, not its first, so a one-hit-wonder URL never
 spends a cache entry on itself. That is the trade an operator asking for maximum
 hit-rate on a long-tail site wants — but it costs one extra origin fetch for
 every genuinely repeated key, so it is deliberately **not** the default. If you
-want the aggressive TTLs without the admission gate, set `cache_turbo_min_uses 1`
+want the aggressive TTLs without the admission gate, set `cache_turbo_min_uses
+1`
 explicitly; an explicit directive beats the band like any other knob.
 
 The **stale window** is `valid × (multiplier − 1)`. So balanced + `valid 60s`
@@ -1524,9 +1601,11 @@ location ~ \.php$ {
 
 - **The `micro` preset keeps the window tight.** It is `valid 1s` + `lock_ttl
   1s` + a ×2 stale multiplier, so a copy is served stale for ≤1s more (≤2s old).
-  Using `balanced`/`aggressive` instead widens that (×4/×8 = up to 4s/8s stale) —
+  Using `balanced`/`aggressive` instead widens that (×4/×8 = up to 4s/8s stale)
+  —
   usually *not* what you want for "near-real-time". To microcache at a different
-  TTL, keep `cache_turbo_preset micro` and add an explicit `cache_turbo_valid 2s;`
+  TTL, keep `cache_turbo_preset micro` and add an explicit `cache_turbo_valid
+  2s;`
   (the explicit knob wins; the ×2 stale window scales with it).
 - **`cache_control` mode vs a fixed TTL.** A CMS preset (`cache_turbo_backend`)
   defaults `cache_turbo_cache_control` to **honor**, so
@@ -1537,7 +1616,8 @@ location ~ \.php$ {
 - **Per-user safety.** Anything with an `Authorization` request header, or a
   response with `Set-Cookie` / `Cache-Control: private`, is never cached or
   served from cache. For cookie-session apps add an explicit
-  `cache_turbo_bypass`/`cache_turbo_no_store` on the session cookie so a logged-in
+  `cache_turbo_bypass`/`cache_turbo_no_store` on the session cookie so a
+  logged-in
   GET is never collapsed onto the anonymous slot (example A).
 - **Background refresh stays on.** With `cache_turbo_background_update on` (the
   default) the once-per-second refresh is non-blocking — clients always get an
@@ -1547,7 +1627,10 @@ location ~ \.php$ {
 
 ## Your origin died
 
-Real-world stacks rarely emit `stale-if-error` (RFC 5861) — WordPress, PHP, Discourse, Magento typically ship zero grace window for outages. When the origin goes down and a cached page has already expired, `cache_turbo_keep_stale` lets you configure that grace window instead of waiting for the app to send one:
+Real-world stacks rarely emit `stale-if-error` (RFC 5861) — WordPress, PHP,
+Discourse, Magento typically ship zero grace window for outages. When the origin
+goes down and a cached page has already expired, `cache_turbo_keep_stale` lets
+you configure that grace window instead of waiting for the app to send one:
 
 ```nginx
 location / {
@@ -1558,14 +1641,25 @@ location / {
 }
 ```
 
-When the origin is unavailable and an entry has passed its `cache_turbo_valid` TTL, the response is still served (from cache) for as long as `cache_turbo_keep_stale` covers the request. After that window closes, the error surfaces normally (a 5xx or timeout).
+When the origin is unavailable and an entry has passed its `cache_turbo_valid`
+TTL, the response is still served (from cache) for as long as
+`cache_turbo_keep_stale` covers the request. After that window closes, the error
+surfaces normally (a 5xx or timeout).
 
-An origin that sends its own `stale-if-error` wins outright — `cache_turbo_keep_stale` is the last resort for the common case where it sends none, not a floor that widens one the origin already scoped. Two interactions worth knowing: `cache_turbo_cache_control ignore` does **not** disable `cache_turbo_keep_stale` (it makes the *upstream* header inert; this is *operator* config), while a response `must-revalidate` **does** suppress it — that directive forbids serving stale at all. Full precedence in the [Directive synopsis](#directive-synopsis) entry.
+An origin that sends its own `stale-if-error` wins outright —
+`cache_turbo_keep_stale` is the last resort for the common case where it sends
+none, not a floor that widens one the origin already scoped. Two interactions
+worth knowing: `cache_turbo_cache_control ignore` does **not** disable
+`cache_turbo_keep_stale` (it makes the *upstream* header inert; this is
+*operator* config), while a response `must-revalidate` **does** suppress it —
+that directive forbids serving stale at all. Full precedence in the [Directive
+synopsis](#directive-synopsis) entry.
 
 ### Which failures count as "the origin is down"
 
 By default, "down" means any 5xx. That covers a dead origin, because nginx turns
-a refused connection into a 502 and a hung one into a 504 before this module ever
+a refused connection into a 502 and a hung one into a 504 before this module
+ever
 sees the response. It does not cover a *half*-broken origin — a bad deploy that
 404s every page, an over-eager rate limiter answering 429 — because those are
 perfectly valid HTTP responses as far as the cache is concerned.
@@ -1577,23 +1671,29 @@ perfectly valid HTTP responses as far as the cache is concerned.
     cache_turbo_use_stale     error timeout http_404 http_429;
 ```
 
-Tokens: `off`, `error`, `timeout`, `http_403`, `http_404`, `http_429`, `http_500`,
+Tokens: `off`, `error`, `timeout`, `http_403`, `http_404`, `http_429`,
+`http_500`,
 `http_502`, `http_503`, `http_504`. The default is every 5xx, so leaving the
 directive out keeps today's behaviour exactly. `off` disables serve-on-error
 entirely and may only appear on its own.
 
 ⚠ **Naming tokens replaces the default — it does not extend it.** Writing
-`cache_turbo_use_stale http_500 http_502 http_503 http_504` looks like a spelled-out
-version of the default, but it is narrower: the default also covers the 5xx statuses
+`cache_turbo_use_stale http_500 http_502 http_503 http_504` looks like a
+spelled-out
+version of the default, but it is narrower: the default also covers the 5xx
+statuses
 that have no token of their own (501, 505, 507, 508, 510, 511), and those stop
-falling back to a stale copy the moment you name anything. If you want the default
-plus one more status, you still have to list the 5xx you care about explicitly, or
+falling back to a stale copy the moment you name anything. If you want the
+default
+plus one more status, you still have to list the 5xx you care about explicitly,
+or
 leave the directive out and accept every 5xx.
 
 ⚠ **`error` and `timeout` are vocabulary compatibility with
 `proxy_cache_use_stale`, not behavioural parity.** In nginx those are
 communication-failure classes: `error` means the connection failed, as distinct
-from an upstream that genuinely answered 502. This module decides at the response
+from an upstream that genuinely answered 502. This module decides at the
+response
 header filter, where the only thing it can see is the final status — by then a
 refused connection and a real 502 are the same number. So `error` behaves as
 `http_502` and `timeout` behaves as `http_504`. Write whichever reads better;
@@ -1601,7 +1701,9 @@ they select the same responses.
 
 ### Circuit breaker + stale-on-error for origin protection
 
-When the origin becomes unreliable (degraded response times, rare failures), you can combine the circuit breaker with `cache_turbo_keep_stale` to shield downstream clients and give the origin time to recover:
+When the origin becomes unreliable (degraded response times, rare failures), you
+can combine the circuit breaker with `cache_turbo_keep_stale` to shield
+downstream clients and give the origin time to recover:
 
 ```nginx
 location / {
@@ -1620,14 +1722,26 @@ location / {
 }
 ```
 
-The breaker trips OPEN after three 5xx responses within 30 seconds. While it is OPEN it does not contact the origin at all — that is the point — and requests are answered from the cached copy, fresh if it is under 5 minutes old and stale if it is older. Once the 2-minute OPEN window elapses, exactly one request is promoted to probe the origin: if that probe succeeds the breaker closes and normal traffic resumes, and if it fails the breaker stays OPEN for another window.
+The breaker trips OPEN after three 5xx responses within 30 seconds. While it is
+OPEN it does not contact the origin at all — that is the point — and requests
+are answered from the cached copy, fresh if it is under 5 minutes old and stale
+if it is older. Once the 2-minute OPEN window elapses, exactly one request is
+promoted to probe the origin: if that probe succeeds the breaker closes and
+normal traffic resumes, and if it fails the breaker stays OPEN for another
+window.
 
-A URI with no cached copy at all has nothing to fall back on, so those requests get a `503` carrying a `Retry-After` hint that tracks `cache_turbo_breaker_open`. The same applies once a copy ages past a location's `cache_turbo_keep_stale` window (24 hours by default): serving indefinitely old data is an explicit choice, not a default.
-
+A URI with no cached copy at all has nothing to fall back on, so those requests
+get a `503` carrying a `Retry-After` hint that tracks
+`cache_turbo_breaker_open`. The same applies once a copy ages past a location's
+`cache_turbo_keep_stale` window (24 hours by default): serving indefinitely old
+data is an explicit choice, not a default.
 
 ### Circuit breaker isolation: per-zone, not per-upstream
 
-⚠ **The breaker is keyed PER ZONE, not per upstream.** All locations sharing the same `cache_turbo_zone` name share one breaker state. This means **one failing upstream can trip the breaker for every location in that zone**, even locations proxying to unrelated healthy upstreams.
+⚠ **The breaker is keyed PER ZONE, not per upstream.** All locations sharing the
+same `cache_turbo_zone` name share one breaker state. This means **one failing
+upstream can trip the breaker for every location in that zone**, even locations
+proxying to unrelated healthy upstreams.
 
 **Observable effect:** If you have two API services in one zone:
 
@@ -1651,11 +1765,19 @@ http {
 }
 ```
 
-If `service-a.example.com` is down and trips the breaker (5 consecutive 5xx within 10 seconds, by default), then **`service-b.example.com` also gets rejected with a `503` while the breaker is open**, even though `service-b` is healthy. The breaker does not discriminate per-upstream — it only knows "the zone is down, do not call any origin".
+If `service-a.example.com` is down and trips the breaker (5 consecutive 5xx
+within 10 seconds, by default), then **`service-b.example.com` also gets
+rejected with a `503` while the breaker is open**, even though `service-b` is
+healthy. The breaker does not discriminate per-upstream — it only knows "the
+zone is down, do not call any origin".
 
-This is a deliberate design choice documented in the source (ngx_http_cache_turbo_module.h:266): the zone is already the accounting unit for stats and autotune, and a per-upstream breaker would need new keying logic with no proven operational gain.
+This is a deliberate design choice documented in the source
+(ngx_http_cache_turbo_module.h:266): the zone is already the accounting unit for
+stats and autotune, and a per-upstream breaker would need new keying logic with
+no proven operational gain.
 
-**Remedy:** Give independently failing or latency-sensitive upstreams their own zone:
+**Remedy:** Give independently failing or latency-sensitive upstreams their own
+zone:
 
 ```nginx
 http {
@@ -1678,9 +1800,14 @@ http {
 }
 ```
 
-Now each upstream has its own breaker state. If `service-a` is down, it trips only `ct_zone_a`'s breaker and serves stale to its own clients; `service-b` remains on its normal path and responds normally.
+Now each upstream has its own breaker state. If `service-a` is down, it trips
+only `ct_zone_a`'s breaker and serves stale to its own clients; `service-b`
+remains on its normal path and responds normally.
 
-The downside is **memory**: each zone reserves the size you give `cache_turbo_zone name=… SIZE`, regardless of fill. Split zones only when the failure domains actually differ. For a monolithic origin or a tightly coupled service pair that fails together, one shared zone is correct and saves memory.
+The downside is **memory**: each zone reserves the size you give
+`cache_turbo_zone name=… SIZE`, regardless of fill. Split zones only when the
+failure domains actually differ. For a monolithic origin or a tightly coupled
+service pair that fails together, one shared zone is correct and saves memory.
 
 ### What outage handling cannot do
 
@@ -1700,8 +1827,10 @@ can plan around them rather than discover them during an incident.
   to serve. A cold URL during an outage has nothing, and no directive changes
   that — see the `error_page` note below for making the failure look better.
 - **L1 lives in shared memory, so an nginx *restart* empties it.** A reload
-  preserves it; a restart does not. Configure a Redis or memcached L2 if you need
-  the cache to survive a restart during an outage — but note that Redis down *and*
+  preserves it; a restart does not. Configure a Redis or memcached L2 if you
+  need
+  the cache to survive a restart during an outage — but note that Redis down
+  *and*
   origin down leaves this module with nothing on either tier.
 - **Staleness past the `stale-if-error` window is by operator consent.** That is
   why `cache_turbo_keep_stale` defaults to `24h`, not `forever`: serving a
@@ -1710,14 +1839,16 @@ can plan around them rather than discover them during an incident.
   wrong for a given location (a bank balance, for example) and pick your own
   window with `cache_turbo_keep_stale <time>` otherwise.
 
-For the cold-URL case, prefer nginx's own error handling over anything this module
+For the cold-URL case, prefer nginx's own error handling over anything this
+module
 could add:
 
 ```nginx
     error_page 502 503 504 /maintenance.html;
 ```
 
-That keeps one mechanism for "the origin is unreachable and we have nothing", works
+That keeps one mechanism for "the origin is unreachable and we have nothing",
+works
 identically whether or not cache-turbo is in the location, and stays under your
 control rather than this module's.
 
@@ -1727,7 +1858,8 @@ If the cache is large but the hit rate is poor, the usual cause is not the TTL �
 it is **one-hit-wonder URLs**. Crawlers, tracking-parameter permutations, search
 queries and deep pagination each produce a key that is requested once and never
 again. Every one of them is stored, and each store evicts something that *was*
-being reused. Raising `cache_turbo_valid` does not help: the problem is what gets
+being reused. Raising `cache_turbo_valid` does not help: the problem is what
+gets
 admitted, not how long it stays.
 
 ```nginx
@@ -1741,22 +1873,28 @@ value — it removes the entire never-repeated class, and higher values mostly
 delay caching for genuinely popular pages.
 
 `cache_turbo_preset aggressive` already sets `min_uses 2` for you; every other
-preset leaves it at `1`. Setting the directive explicitly beats whichever band is
+preset leaves it at `1`. Setting the directive explicitly beats whichever band
+is
 in effect, in both directions.
 
 Watch `cache_turbo_min_uses_skips_total`. It counts requests that went to the
-origin *because* they were below the threshold: a large and growing number is the
+origin *because* they were below the threshold: a large and growing number is
+the
 long tail being kept out, which is the knob working — compare it against the hit
 rate rather than reading it as a problem on its own.
 
 Two interactions worth knowing:
 
 - **L2 wins over the gate.** A key already in Redis/memcached is served from L2
-  regardless of the local miss count — it is already proven popular, and a second
+  regardless of the local miss count — it is already proven popular, and a
+  second
   node should not have to re-learn that.
-- **It bounds attacker-chosen key cardinality.** When a visitor can steer the key
-  (a search term, a cookie value folded with `cache_turbo_key_cookie`), no cap on
-  the *value* bounds how many distinct keys they can mint. `min_uses` does, because
+- **It bounds attacker-chosen key cardinality.** When a visitor can steer the
+  key
+  (a search term, a cookie value folded with `cache_turbo_key_cookie`), no cap
+  on
+  the *value* bounds how many distinct keys they can mint. `min_uses` does,
+  because
   a key minted once is never stored.
 
 Use it with `cache_turbo_lock on`, not instead of it: `min_uses` decides what is
@@ -1765,39 +1903,85 @@ key is being filled.
 
 ## Zone sizing under LRU pressure
 
-The cache zone is a single shared-memory heap with a flat LRU (least-recently-used)
+The cache zone is a single shared-memory heap with a flat LRU
+(least-recently-used)
 eviction list. Four kinds of nodes live in this heap and compete for space:
 
-- **Entry nodes** — actual cached response bodies with metadata (one node + the response body)
-- **Single-flight stubs** — temporary markers during origin fetch (metadata only, no body)
-- **min_uses counters** — track cold-miss count before storing (metadata only, no body; one per unique key if `cache_turbo_min_uses > 1`)
-- **L2 negative memos** — "the origin didn't have this key" records (metadata only, if `cache_turbo_l2_negative_ttl` is set)
-- **Auto-Vary markers** — tiny records for two-level vary discovery (described in [Auto-Vary](#auto-vary-read-the-response-vary))
+- **Entry nodes** — actual cached response bodies with metadata (one node + the
+  response body)
+- **Single-flight stubs** — temporary markers during origin fetch (metadata
+  only, no body)
+- **min_uses counters** — track cold-miss count before storing (metadata only,
+  no body; one per unique key if `cache_turbo_min_uses > 1`)
+- **L2 negative memos** — "the origin didn't have this key" records (metadata
+  only, if `cache_turbo_l2_negative_ttl` is set)
+- **Auto-Vary markers** — tiny records for two-level vary discovery (described
+  in [Auto-Vary](#auto-vary-read-the-response-vary))
 
-By default the LRU is one flat queue and **eviction does not distinguish between them** (see [`cache_turbo_scan_resistant`](#scan-resistant-eviction-cache_turbo_scan_resistant) to split it into two segments). A counter node holds no response body (its `data` pointer is NULL) but still consumes a full node structure, so on a long-tail workload with `cache_turbo_min_uses 2` enabled, each unique URL costs a slot — the counter saves the response body, not the key slot itself. If your zone is undersized relative to unique key cardinality, the counters and memos can starve out your actual cached entries.
+By default the LRU is one flat queue and **eviction does not distinguish between
+them** (see
+[`cache_turbo_scan_resistant`](#scan-resistant-eviction-cache_turbo_scan_resistant) <!-- markdownlint-disable-line MD013 -->
+to split it into two segments). A counter node holds no response body (its
+`data` pointer is NULL) but still consumes a full node structure, so on a
+long-tail workload with `cache_turbo_min_uses 2` enabled, each unique URL costs
+a slot — the counter saves the response body, not the key slot itself. If your
+zone is undersized relative to unique key cardinality, the counters and memos
+can starve out your actual cached entries.
 
-**Auto-Vary markers are a second key-slot multiplier, and they share the same flat LRU as your objects.** Two-level keying stores a *tiny marker* node under the base URL key plus one full *variant* node per distinct variant seen (see [Auto-Vary](#auto-vary-read-the-response-vary)). A URL that varies across three encodings therefore holds up to four nodes — the marker plus three variant entries — where a non-varying URL holds one. On a zone under LRU pressure the markers compete for slots on equal terms with your hot object bodies: because eviction is variant-blind, a burst of cold varied URLs can evict a live marker, which forces the *next* request for that URL to re-discover the vary axis (an origin round-trip) before it can resolve to a variant again. Two consequences for sizing: (1) count each varied URL as `1 + variant_count` key slots, not one, in the cardinality term below; (2) if varied URLs dominate and you see marker churn (evictions high while origin traffic is flat), a larger zone protects markers more cheaply than any per-node tuning — the module keeps markers and objects on one heap by design, so the only lever is total zone size. `cache_turbo_scan_resistant` helps only indirectly: it shields the frequently-read (hot) segment, and a re-read marker is hot, so splitting the LRU keeps established markers out of the crawler-evicted probation segment.
+**Auto-Vary markers are a second key-slot multiplier, and they share the same
+flat LRU as your objects.** Two-level keying stores a *tiny marker* node under
+the base URL key plus one full *variant* node per distinct variant seen (see
+[Auto-Vary](#auto-vary-read-the-response-vary)). A URL that varies across three
+encodings therefore holds up to four nodes — the marker plus three variant
+entries — where a non-varying URL holds one. On a zone under LRU pressure the
+markers compete for slots on equal terms with your hot object bodies: because
+eviction is variant-blind, a burst of cold varied URLs can evict a live marker,
+which forces the *next* request for that URL to re-discover the vary axis (an
+origin round-trip) before it can resolve to a variant again. Two consequences
+for sizing: (1) count each varied URL as `1 + variant_count` key slots, not one,
+in the cardinality term below; (2) if varied URLs dominate and you see marker
+churn (evictions high while origin traffic is flat), a larger zone protects
+markers more cheaply than any per-node tuning — the module keeps markers and
+objects on one heap by design, so the only lever is total zone size.
+`cache_turbo_scan_resistant` helps only indirectly: it shields the
+frequently-read (hot) segment, and a re-read marker is hot, so splitting the LRU
+keeps established markers out of the crawler-evicted probation segment.
 
 **Watch for thrashing:**
 
-When evictions spike but your origin traffic hasn't changed, the zone is too small or the hit rate is genuinely collapsing. Check the `cache_turbo_evictions_total` counter, exposed at your admin endpoint:
+When evictions spike but your origin traffic hasn't changed, the zone is too
+small or the hit rate is genuinely collapsing. Check the
+`cache_turbo_evictions_total` counter, exposed at your admin endpoint:
 
 ```console
 $ curl 'localhost/_cache?format=prometheus' | grep evictions
 cache_turbo_evictions_total{zone="ct"} 42000
 ```
 
-A large and rapidly growing count under a stable workload signals that `min_uses` counters or young entries are being evicted faster than they can serve. The remedy is to **increase the zone size** (see sizing guidance below) or **lower `cache_turbo_min_uses`** (it is not useful on an undersized zone).
+A large and rapidly growing count under a stable workload signals that
+`min_uses` counters or young entries are being evicted faster than they can
+serve. The remedy is to **increase the zone size** (see sizing guidance below)
+or **lower `cache_turbo_min_uses`** (it is not useful on an undersized zone).
 
 **Rough sizing:**
 
-A node structure is **184 bytes** on a 64-bit build (`sizeof(ngx_http_cache_turbo_node_t)`: rbtree linkage, the 32-byte key, timestamps, flags, LRU linkage, and the two segmented-LRU fields). It is 184 whether or not `cache_turbo_scan_resistant` is enabled -- the fields exist unconditionally, they are simply never set to a non-zero value when the feature is off. Slab allocation rounds up and adds its own per-chunk overhead, so budget **~256 bytes per key** in practice rather than the bare struct size. This is incurred once per unique key, regardless of whether it is a counter, stub, or full entry. Add the response body byte count for each cached entry:
+A node structure is **184 bytes** on a 64-bit build
+(`sizeof(ngx_http_cache_turbo_node_t)`: rbtree linkage, the 32-byte key,
+timestamps, flags, LRU linkage, and the two segmented-LRU fields). It is 184
+whether or not `cache_turbo_scan_resistant` is enabled -- the fields exist
+unconditionally, they are simply never set to a non-zero value when the feature
+is off. Slab allocation rounds up and adds its own per-chunk overhead, so budget
+**~256 bytes per key** in practice rather than the bare struct size. This is
+incurred once per unique key, regardless of whether it is a counter, stub, or
+full entry. Add the response body byte count for each cached entry:
 
-```
+```text
 Zone size ≥ (unique_keys × ~256 bytes) + (cached_responses × avg_body_size)
 ```
 
-Treat that as an order-of-magnitude starting point, not a formula to size a zone to the megabyte — slab rounding depends on your allocation size distribution, which depends on your body sizes. Measure, then adjust.
+Treat that as an order-of-magnitude starting point, not a formula to size a zone
+to the megabyte — slab rounding depends on your allocation size distribution,
+which depends on your body sizes. Measure, then adjust.
 
 Example:
 
@@ -1805,20 +1989,34 @@ Example:
 - 2,000 of them cached (the other 8,000 are one-hit-wonders, admin URLs, etc.)
 - Average cached body: 50 KB
 
-```
+```text
 Minimum zone ≈ (10,000 × 256 bytes) + (2,000 × 50,000 bytes)
              ≈ 2.5 MB + 100 MB ≈ 103 MB
 ```
 
-Set `cache_turbo_zone name=ct 256m;` (rounding up for slab overhead + margin). Monitor `cache_turbo_evictions_total` for the first week. If it stays near zero, the zone is sized well. If it grows steadily, increase the zone size.
+Set `cache_turbo_zone name=ct 256m;` (rounding up for slab overhead + margin).
+Monitor `cache_turbo_evictions_total` for the first week. If it stays near zero,
+the zone is sized well. If it grows steadily, increase the zone size.
 
-**Note where the key-slot cost falls.** In the example above the 8,000 uncached keys cost a node slot *whether or not* `min_uses` is set — a cold miss allocates a node either way. What `min_uses 2` changes is that those 8,000 keys never get a response **body** attached, which is the expensive part. So `min_uses` reduces body storage on a long-tail workload; it does not reduce the key-slot count, and it is not a fix for a zone that is too small to hold your key cardinality.
+**Note where the key-slot cost falls.** In the example above the 8,000 uncached
+keys cost a node slot *whether or not* `min_uses` is set — a cold miss allocates
+a node either way. What `min_uses 2` changes is that those 8,000 keys never get
+a response **body** attached, which is the expensive part. So `min_uses` reduces
+body storage on a long-tail workload; it does not reduce the key-slot count, and
+it is not a fix for a zone that is too small to hold your key cardinality.
 
-That is also why it is not a default: on a workload whose unique-key count alone exceeds the zone, the counter nodes are pure overhead. **You cannot predict the break-even point without measuring** — set `min_uses 2`, monitor `cache_turbo_min_uses_skips_total` (cold misses sent to origin without storing) and `cache_turbo_evictions_total` (thrashing), and adjust zone size upward or `min_uses` back to 1.
+That is also why it is not a default: on a workload whose unique-key count alone
+exceeds the zone, the counter nodes are pure overhead. **You cannot predict the
+break-even point without measuring** — set `min_uses 2`, monitor
+`cache_turbo_min_uses_skips_total` (cold misses sent to origin without storing)
+and `cache_turbo_evictions_total` (thrashing), and adjust zone size upward or
+`min_uses` back to 1.
 
-The zone minimum is enforced at `8 × ngx_pagesize` (~32 KB on most systems); your `cache_turbo_zone` size directive must be at least that.
+The zone minimum is enforced at `8 × ngx_pagesize` (~32 KB on most systems);
+your `cache_turbo_zone` size directive must be at least that.
 
-See also: [Auto-Vary marker/variant scheme](#auto-vary-read-the-response-vary) (two-level keying on a single zone).
+See also: [Auto-Vary marker/variant scheme](#auto-vary-read-the-response-vary)
+(two-level keying on a single zone).
 
 ## Request pool sizing for module performance
 
@@ -1975,7 +2173,7 @@ allocated and the policy is inert. `sketch_gen` counts the sketch's aging
 halvings.
 
 | JSON field | Prometheus |
-|---|---|
+| --- | --- |
 | `admission_refused` | `cache_turbo_admission_refused_total` |
 | `sketch_bumps` | `cache_turbo_sketch_bumps_total` |
 | `sketch_gen` | `cache_turbo_sketch_gen` |
@@ -1990,7 +2188,7 @@ first quiet window. Off by default; the freshness contract you configured is
 never relaxed.
 
 | What it tunes | Under load | Bounded by | Touches freshness? |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | **`beta`** (refresh eagerness) | raised from the measured cost (`beta = cost_ms/20`, ×1000) so refreshes fire earlier and smooth the load | re-clamped to the location's preset band (`beta_min..beta_max`) | no |
 | **Stale window** (serve-stale grace) | widened by a load factor so a stale entry stays serveable longer before becoming a hard miss — fewer origin trips | ≤4× the configured stale window | **no — the fresh TTL is untouched; only the best-effort stale grace stretches** |
 | **`lock_ttl`** (single-flight window) | widened by the same factor so a slow regen isn't re-claimed mid-flight and more requests collapse onto it | ≤4× the configured `lock_ttl` | no |
@@ -1998,7 +2196,8 @@ never relaxed.
 The load factor is published per-zone as `cache_turbo_autotuned_load` (×1000;
 `1000` = baseline / not under load, up to `4000`). It is derived from the same
 cost signal as beta — `1×` at the moderate-load threshold, rising with a slower
-origin, hard-capped at `4×` — and **snaps back to `1000`** the first interval the
+origin, hard-capped at `4×` — and **snaps back to `1000`** the first interval
+the
 backend is no longer under load (low cost *or* a healthy hit-rate). So a traffic
 spike that overwhelms the origin transparently buys the cache more stale-serving
 headroom and tighter dogpile control, and it all reverts automatically once the
@@ -2227,7 +2426,7 @@ http {
 ### Mutually exclusive / interacting directives
 
 | Pair | Relationship | What happens |
-|---|---|---|
+| --- | --- | --- |
 | `cache_turbo_redis` ↔ `cache_turbo_memcached` | **hard error** | One L2 per block. Declaring both in the same block fails the config at start ("the two are mutually exclusive"). |
 | `cache_turbo_tag` → `cache_turbo_redis` | **required for purge-by-tag only** | The local **purge-by-tag index** needs Redis sorted-sets; with memcached or no L2 it is unavailable and cache-turbo warns at config time (memcached has no tag/`?all`/cross-node lock). The tag is **not** wasted without Redis if `cache_turbo_surrogate_key on` is set — the tags are then emitted downstream as a `Surrogate-Key` header for a fronting CDN (no Redis needed, no warning). |
 | `cache_turbo_auto_vary` ↔ `cache_turbo_normalize_vary` | **don't double-cover an axis** | Not an error, but keying the same axis (e.g. `encoding`) via both multiplies the slot count for no benefit. Pick one per axis. |
@@ -2238,7 +2437,7 @@ http {
 ## Directive synopsis
 
 | Directive | Context | Default | What it does |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `cache_turbo_zone name=NAME SIZE` | `http` | — | Declare a shared-memory cache zone (min 8 pages). |
 | `cache_turbo_vhost IDENTITY` | `server` | nginx's derived `server_name` (possibly empty) | Override the vhost identity this server's cache bindings report in the admin stats (per-vhost counters). Without an override, eligible registered bindings use nginx's derived server-name bytes, including the empty default name, limited to 255 bytes. One static literal of 1..255 bytes with no `$`; repeating this directive in one `server` is a config error, while several servers may declare the same identity and share its counters in a zone. Never taken from the request Host, SNI or variables. See [docs/admin-stats-contract.md](docs/admin-stats-contract.md). |
 | `cache_turbo_backend_log_interval TIME` / `off` | `http`, `server`, `location` | `60s` | Log backend outages (Redis, memcached, origin) per zone and vhost, with an opening error, spaced summaries, and a recovery notice. Locations share the outage state but apply their own summary interval (`1s`..`1h`). `off` suppresses records from that location without resetting the outage, so an enabled location can log recovery without a prior opening record. Records carry the zone, vhost identity, backend, reason, elapsed time and suppressed count as applicable. |
@@ -2318,7 +2517,7 @@ http {
 > `retry_after`) against the first one it saw for that zone, and warns at config
 > time when they diverge:
 >
-> ```
+> ```text
 > nginx: [warn] cache_turbo circuit breaker: this location's effective policy
 > (threshold=3 window=10 open=300 retry_after=30) diverges from another location
 > sharing the same cache_turbo_zone (threshold=3 window=10 open=30
@@ -2355,15 +2554,15 @@ http {
 > the healthy responses are interleaved into the same shared counter and keep
 > resetting it, so the failing backend may never accumulate an unbroken sequence
 > long enough to trip — the breaker can stay CLOSED against a genuinely dead
-> backend. See [Circuit breaker isolation: per-zone, not per-upstream](#circuit-breaker-isolation-per-zone-not-per-upstream)
+> backend. See [Circuit breaker isolation: per-zone, not
+> per-upstream](#circuit-breaker-isolation-per-zone-not-per-upstream)
 > for the opposite direction (one dead backend tripping healthy ones) and the
 > one-zone-per-upstream remedy.
-
 
 ### Variables
 
 | Variable | Value |
-|---|---|
+| --- | --- |
 | `$cache_turbo_normalized_args` | The request's query string with tracking params stripped and the rest sorted, plus the optional Vary bucket (`cache_turbo_normalize_vary`). It affects cache identity only when selected by an explicit `cache_turbo_key`; the built-in key uses the raw request URI. |
 | `$cache_turbo_active` | `1` when cache-turbo is engaged for this request (enabled, cacheable method, main request) **and** `cache_turbo_suppress_native on`; else `0`. Wire it into a stacked `proxy_cache` via `proxy_no_cache`/`proxy_cache_bypass` so the native cache defers. |
 | `$cache_turbo_beta` | The effective refresh `beta` ×1000 in force for this request (preset/explicit/autotuned). Handy for debugging/logging. |
@@ -2373,7 +2572,7 @@ http {
 ### Admin endpoint verbs
 
 | Request | Effect |
-|---|---|
+| --- | --- |
 | `GET /_cache` | JSON stats. Read-only: legacy `?autotune=1` is ignored on safe methods. |
 | `POST /_cache?action=autotune&value=1` | Force an immediate autotune recompute, then return the same JSON stats body a `GET /_cache` would. |
 | `GET /_cache?format=prometheus` | Same stats in Prometheus text format — scrape this. |
@@ -2397,9 +2596,11 @@ is running. In practice that means:
   member appeared behind the cursor. If you are purging in response to a content
   change and writes to that tag are still in flight, **re-issue the purge** once
   the writes have settled. A second purge is cheap and idempotent.
-- **A member may be reported twice.** If the set is resized mid-walk, `SSCAN` can
+- **A member may be reported twice.** If the set is resized mid-walk, `SSCAN`
+  can
   return the same member on two different pages. Dropping an already-dropped
-  object is a no-op, so this costs nothing — but it means `purged` counts members
+  object is a no-op, so this costs nothing — but it means `purged` counts
+  members
   *visited*, not *distinct* members, and can slightly over-report on a large tag
   that changed size during the purge. Treat it as a progress figure, not an
   inventory.
@@ -2418,7 +2619,8 @@ single-flight lock TTL in seconds
 *as the runtime actually uses it*: after preset-band resolution, after
 inheritance, and after the parse-time clamp to `4294967295` (the `time_t`
 ceiling that keeps `now + lock_ttl × load_factor` from overflowing). That last
-part is the reason it exists — `cache_turbo_lock_ttl 999999999s` is accepted, not
+part is the reason it exists — `cache_turbo_lock_ttl 999999999s` is accepted,
+not
 rejected, and reading `lock_ttl` back is how you see that it is behaving as the
 ceiling rather than as the number you wrote.
 
@@ -2468,7 +2670,7 @@ cache_turbo_autotuned_load{zone="ct"} 1000
 Every sample is labelled by `zone`, so one job can scrape many zones. Metrics:
 
 | Metric | Type | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | `cache_turbo_hits_total` | counter | Fresh hits served from RAM. |
 | `cache_turbo_misses_total` | counter | Requests that fell through to the backend. |
 | `cache_turbo_stale_serves_total` | counter | Old copies served during a refresh. |
@@ -2481,7 +2683,7 @@ Every sample is labelled by `zone`, so one job can scrape many zones. Metrics:
 | `cache_turbo_l2_neg_skips_total` | counter | L2 `GET`s skipped because a `cache_turbo_l2_negative_ttl` memo already recorded a miss for the key. Each unit is one L2 round-trip not taken. |
 | `cache_turbo_bypasses_total` | counter | Requests skipped to origin by a `cache_turbo_bypass` predicate or a CMS backend preset (a subset of misses). |
 | `cache_turbo_refuse_set_cookie_total` | counter | Store refused because the response carried `Set-Cookie` (RFC 9111 floor). |
-| `cache_turbo_refuse_encoded_total` | counter | Store refused because the response was already `Content-Encoding`'d — origin pre-compression, or a filter-order mistake. A rising count on an otherwise well-behaved origin usually means the origin pre-compresses; see [Mixing with nginx's native cache](#mixing-with-nginxs-native-cache). |
+| `cache_turbo_refuse_encoded_total` | counter | Store refused because the response was already `Content-Encoding`'d — origin pre-compression, or a filter-order mistake. A rising count on an otherwise well-behaved origin usually means the origin pre-compresses; see [Mixing with nginx's native cache](#mixing-with-nginxs-native-cache-proxy_cache). |
 | `cache_turbo_refuse_vary_unsafe_total` | counter | Store refused because the response `Vary` header named an axis outside the whitelist (`Accept-Encoding`/`User-Agent`/`Accept-Language`/`Origin`) or `*`. Does **not** include `Vary: Cookie`/`Authorization` (those are RFC 9111 floors, already visible via `refuse_set_cookie_total`/`refuse_authorization_total`'s siblings) — a rising count here is the signal to reach for `cache_turbo_vary_ignore`/`cache_turbo_vary_key` once available. |
 | `cache_turbo_refuse_authorization_total` | counter | Requests refused (lookup and store) for carrying `Authorization` (RFC 9111 floor). |
 | `cache_turbo_refuse_cache_control_total` | counter | Store refused by a `Cache-Control`/`CDN-Cache-Control`/`Surrogate-Control` directive (`no-store`/`no-cache`/`private`/`max-age=0`/`s-maxage=0`). |
@@ -2514,8 +2716,10 @@ scrape_configs:
 > public out.
 
 A ready-made **Grafana dashboard** is in
-[`contrib/grafana-dashboard.json`](contrib/grafana-dashboard.json) — import it and
-pick your Prometheus datasource. See [the dashboard and alert guide](contrib/README.md)
+[`contrib/grafana-dashboard.json`](contrib/grafana-dashboard.json) — import it
+and
+pick your Prometheus datasource. See [the dashboard and alert
+guide](contrib/README.md)
 for the per-zone and per-vhost panels and how to test the examples.
 
 Useful PromQL: **hit ratio**
@@ -2617,7 +2821,7 @@ The driver pipelines `AUTH` (+ ACL user) and `SELECT <db>` before each command;
 trailing option, which **overrides** the DSN:
 
 | Option | Default | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | `password=` | — | `AUTH` password (or put it in the DSN userinfo). |
 | `user=` | — | ACL username (Redis 6+). |
 | `db=` | `0` | `SELECT` this db number. Must be `0`–`15`, matching Redis's default `databases 16`; a larger index is rejected at config time rather than failing every L2 op at runtime. Same bound applies to the `/N` suffix of a DSN. |
@@ -2642,9 +2846,10 @@ trailing option, which **overrides** the DSN:
 >
 > There is a soft cap of **16 distinct pooled profiles per worker**; realistic
 > deployments use one to three. A configuration that exceeds it runs the extra
-> profiles unpooled (a fresh connection per op) rather than failing — safe, since
+> profiles unpooled (a fresh connection per op) rather than failing — safe,
+> since
 > L2 is advisory.
-
+>
 > TLS needs nginx built with `--with-http_ssl_module` (the stock `nginx`
 > package is). Without it, a `rediss://` / `tls=on` config is rejected at start.
 > Passwords sit in your nginx config — keep it `chmod 600` / out of git.
@@ -2704,7 +2909,8 @@ later ops instead of opening a fresh TCP connection each time (`0`, the default,
 opens one per op). `keepalive_timeout=` (default `60s`) is how long an idle
 pooled connection is kept before it is closed. memcached has no db, credentials
 or TLS, so a pool is keyed only by **peer address** — every location pointing at
-the same `HOST:PORT` shares its worker's pool, which is allocated at the size the
+the same `HOST:PORT` shares its worker's pool, which is allocated at the size
+the
 location that first touched it configured. A location with `keepalive=0` neither
 borrows from nor re-pools into that shared pool: it always dials a fresh
 connection, exactly as documented, and cannot drain a neighbouring location's
@@ -2752,9 +2958,12 @@ $ apt install angie-module-http-cache-turbo
 ```
 
 - **Module catalogues:** [nginx modules](https://deb.myguard.nl/nginx-modules/)
-  · [Angie modules (optimized & extended)](https://deb.myguard.nl/angie-modules-optimized-extended/)
-- **Directive synopsis:** [modules-synopsis / http-cache-turbo](https://deb.myguard.nl/nginx/modules-synopsis/http-cache-turbo/)
-- **Writeup:** [nginx-cache-turbo — a built-in page cache](https://deb.myguard.nl/articles/nginx-cache-turbo/)
+  · [Angie modules (optimized &
+  extended)](https://deb.myguard.nl/angie-modules-optimized-extended/)
+- **Directive synopsis:** [modules-synopsis /
+  http-cache-turbo](https://deb.myguard.nl/nginx/modules-synopsis/http-cache-turbo/)
+- **Writeup:** [nginx-cache-turbo — a built-in page
+  cache](https://deb.myguard.nl/articles/nginx-cache-turbo/)
 
 ## Benchmarking
 
@@ -2774,9 +2983,12 @@ $ SIZES="tiny medium large" REDIS="redis://127.0.0.1:6379/0" \
       MODULE="$module" ci/tools/bench.sh "$binary" 15 8   # all sizes + the L2-Redis run
 ```
 
-> Build the nginx binary as a **release** build (stock `-O`, **no** `-fsanitize`,
-> no valgrind) — sanitizers slow serving 10–50× and measure nothing real. That is
-> [`tools/soak.sh`](ci/tools/soak.sh)'s job: it proves the module *survives* heavy
+> Build the nginx binary as a **release** build (stock `-O`, **no**
+> `-fsanitize`,
+> no valgrind) — sanitizers slow serving 10–50× and measure nothing real. That
+> is
+> [`tools/soak.sh`](ci/tools/soak.sh)'s job: it proves the module *survives*
+> heavy
 > churn under ASAN/valgrind; bench.sh proves how *fast* it serves.
 
 Full method, the reference environment, a result set (cache-turbo **+23–37 %**

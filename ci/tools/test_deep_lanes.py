@@ -87,6 +87,35 @@ SOAK_REPEAT = 9242 / 8
 SOAK_SETUP = {"asan-soak": 59 + 102, "asan-tail": 300}
 JOB_FIXED = 10  # set up job, checkout, verdict, complete
 TARGET_WALL = 125 * 60
+# Full lane job times (s, job start to completion incl. post) of green Deep runs
+# at the default inputs (3600s fuzz, 8 soak repetitions): scheduled 47519320963,
+# manual 47338317924 and manual 48038465302 (exact main 4803ba77).
+LANE_SAMPLES = {
+    "D-soak": {47519320963: 7374, 47338317924: 7258, 48038465302: 6891},
+    "D-fuzz-a": {47519320963: 4889, 47338317924: 4890, 48038465302: 4545},
+    "D-fuzz-b": {47519320963: 6452, 47338317924: 6863, 48038465302: 6063},
+    "D-compat": {47519320963: 6887, 47338317924: 7682, 48038465302: 6290},
+}
+# Timeout = estimate +50%, whole minutes up: ceil(1.5 * s / 60) = ceil(s / 40).
+TIMEOUT_DIVISOR = 40
+DEFAULT_FUZZ = 3600
+DEFAULT_SOAK = 8
+FUZZ_MAX = 14400  # "Select fuzz duration" rejects larger inputs.
+# soak_iterations is uncapped; the budgets are checked up to 1.5x the default.
+SOAK_CHECKED = (0, 1, SOAK_HEAD, SOAK_HEAD + 1, DEFAULT_SOAK, DEFAULT_SOAK + 1, 12)
+FUZZ_CHECKED = (0, 1, DEFAULT_FUZZ - 1, DEFAULT_FUZZ, DEFAULT_FUZZ + 1, FUZZ_MAX)
+FUZZ_LANES = {"D-fuzz-a": "a", "D-fuzz-b": "b", "D-compat": "c"}
+# Comparison operators GitHub expressions allow between an input and a number.
+COMPARE = {
+    ">": lambda a, b: a > b,
+    ">=": lambda a, b: a >= b,
+    "<": lambda a, b: a < b,
+    "<=": lambda a, b: a <= b,
+    "==": lambda a, b: a == b,
+    "!=": lambda a, b: a != b,
+}
+TERM = re.compile(r"inputs\.(fuzz_seconds|soak_iterations) (>=|<=|==|!=|>|<) (\d+)")
+SELECT = re.compile(r"\$\{\{ (.+) && ([1-9]\d*) \|\| ([1-9]\d*) \}\}")
 
 
 def protected(step, group):
@@ -298,6 +327,67 @@ def soak_stubs(root):
     )
     for name in ("fuser", "python3"):
         (root / name).chmod(0o755)
+
+
+def timeout_minutes(value, inputs):
+    """Evaluate a job's timeout-minutes for one event's ``inputs`` context.
+
+    Accepts a positive int or exactly ``${{ COND && LONG || SHORT }}`` where COND
+    is one ``inputs.<name> OP <int>`` term or a parenthesized ``||`` list of them;
+    anything else raises, so the budget checks cannot skip an unparsed shape.
+    An absent input (schedule) is null, which GitHub compares as 0.
+    """
+    if isinstance(value, int) and not isinstance(value, bool):
+        if value < 1:
+            raise ValueError(f"timeout-minutes {value} is not positive")
+        return value
+    match = SELECT.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        raise ValueError(f"unparsed timeout-minutes shape: {value!r}")
+    cond, long_limit, short_limit = match.groups()
+    if cond.startswith("(") and cond.endswith(")"):
+        terms = cond[1:-1].split(" || ")
+    else:
+        # Unparenthesized `a || b && L || S` groups as `a || (b && L) || S`.
+        terms = [cond]
+    hit = False
+    for term in terms:
+        parsed = TERM.fullmatch(term)
+        if parsed is None:
+            raise ValueError(f"unparsed timeout condition: {term!r}")
+        name, op, number = parsed.groups()
+        actual = inputs.get(name)
+        hit |= COMPARE[op](0 if actual is None else actual, int(number))
+    return int(long_limit) if hit else int(short_limit)
+
+
+def default_timeout(lane):
+    """Largest measured job time +50%, in whole minutes rounded up."""
+    return -(-max(LANE_SAMPLES[lane].values()) // TIMEOUT_DIVISOR)
+
+
+def soak_repetitions(iterations):
+    """Repetitions each real soak selector runs for SOAK_ITERATIONS."""
+    counts = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        soak_stubs(Path(tmp))
+        for group in SOAK_LANE:
+            result, lines = run_soak_suite(group, iterations, Path(tmp))
+            if result.returncode != 0:
+                raise AssertionError(f"{group} x{iterations}: {result.stderr}")
+            counts[group] = len(lines)
+    return counts
+
+
+def lane_work(lane, waves, seconds, reps, base):
+    """Measured maximum job time (s) moved to other inputs: each fuzz wave
+    runs ``seconds`` instead of the default and each soak repetition the lane
+    gains or loses costs one measured repetition."""
+    work = max(LANE_SAMPLES[lane].values()) + waves * (seconds - DEFAULT_FUZZ)
+    for group, home in SOAK_LANE.items():
+        if home == lane:
+            work += (reps[group] - base[group]) * SOAK_REPEAT
+    return work
 
 
 def lane_wall(lane, lanes, soak_lanes, iterations=8):
@@ -565,12 +655,46 @@ class DeepLanes(unittest.TestCase):
                 self.assertEqual(result.returncode == 0, status == "0")
                 self.assertEqual(record.exists(), status == "0")
 
+    def test_timeout_expression_controls(self):
+        """The evaluator's null, boundary and shape-rejection behavior."""
+        shape = "${{ inputs.fuzz_seconds > 3600 && 600 || 123 }}"
+        self.assertEqual(timeout_minutes(shape, {}), 123)
+        self.assertEqual(timeout_minutes(shape, {"fuzz_seconds": 3600}), 123)
+        self.assertEqual(timeout_minutes(shape, {"fuzz_seconds": 3601}), 600)
+        either = (
+            "${{ (inputs.fuzz_seconds > 3600 || inputs.soak_iterations > 8)"
+            " && 600 || 172 }}"
+        )
+        self.assertEqual(timeout_minutes(either, {}), 172)
+        self.assertEqual(timeout_minutes(either, {"soak_iterations": 9}), 600)
+        # Null compares as 0, so `!= 3600` selects the long branch on schedule.
+        wrong = "${{ inputs.fuzz_seconds != 3600 && 600 || 123 }}"
+        self.assertEqual(timeout_minutes(wrong, {}), 600)
+        self.assertEqual(timeout_minutes(185, {}), 185)
+        for bad in (
+            0,
+            True,
+            "240",
+            (
+                "${{ inputs.fuzz_seconds > 3600 || inputs.soak_iterations > 8"
+                " && 600 || 172 }}"
+            ),
+            "${{ inputs.fuzz_second > 3600 && 600 || 123 }}",
+            "${{ github.event.inputs.fuzz_seconds > 3600 && 600 || 123 }}",
+            "${{ inputs.fuzz_seconds > 3600 && 600 || 0 }}",
+            "${{ !inputs.fuzz_seconds && 123 || 600 }}",
+        ):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                timeout_minutes(bad, {})
+
     def test_four_lanes_and_budgets(self):
         self.assertEqual(list(WORKFLOW["jobs"]), list(LANES))
         dispatch = WORKFLOW[True]["workflow_dispatch"]["inputs"]
-        self.assertEqual(dispatch["soak_iterations"]["default"], 8)
-        self.assertEqual(dispatch["fuzz_seconds"]["default"], 3600)
-        self.assertEqual(WORKFLOW["jobs"]["D-soak"]["timeout-minutes"], 240)
+        self.assertEqual(dispatch["soak_iterations"]["default"], DEFAULT_SOAK)
+        self.assertEqual(dispatch["fuzz_seconds"]["default"], DEFAULT_FUZZ)
+        # Number-typed inputs compare numerically in timeout-minutes.
+        self.assertEqual(dispatch["soak_iterations"]["type"], "number")
+        self.assertEqual(dispatch["fuzz_seconds"]["type"], "number")
         self.assertEqual(
             WORKFLOW["concurrency"],
             {"group": "ci-deep-${{ github.ref }}", "cancel-in-progress": False},
@@ -595,7 +719,8 @@ class DeepLanes(unittest.TestCase):
             "c": registry[2 * k :],
         }
         parts = {}
-        for lane, part in {"D-fuzz-a": "a", "D-fuzz-b": "b", "D-compat": "c"}.items():
+        waves = {"D-soak": 0}
+        for lane, part in FUZZ_LANES.items():
             job = WORKFLOW["jobs"][lane]
             step = next(
                 s
@@ -618,46 +743,67 @@ class DeepLanes(unittest.TestCase):
                 f"{lane}: part {part} has {len(parts[part])} targets, "
                 f"more than one wave of {jobs}",
             )
-            if lane == "D-compat":
-                # Plain limit: one wave (240m at 14400s) plus the compat groups.
-                self.assertIsInstance(job["timeout-minutes"], int)
-                self.assertGreaterEqual(job["timeout-minutes"], 14400 // 60 + 120)
-            else:
-                tail = 0
-                if lane == SOAK_LANE["asan-tail"]:
-                    # Default 8 repetitions leave 2 for the tail: 2 x 19.3m
-                    # measured plus a cold build, rounded up.
-                    tail = 45
-                self.assert_fuzz_timeout(job, len(parts[part]), jobs, tail)
+            waves[lane] = -(-len(parts[part]) // jobs)
+            self.assert_fuzz_input(job)
         flat = parts["a"] + parts["b"] + parts["c"]
         self.assertEqual(len(flat), len(set(flat)), "a target is doubled")
         self.assertEqual(
             sorted(flat), sorted(registry), "a target is dropped from the union"
         )
-
-    def assert_fuzz_timeout(self, job, targets, jobs, tail=0):
-        """Each lane fits ceil(targets/jobs) sequential waves of the full per-target
-        budget plus the non-fuzz steps, at the smallest and the largest input."""
-        match = re.fullmatch(
-            r"\$\{\{ inputs\.fuzz_seconds > (\d+) && (\d+) \|\| (\d+) \}\}",
-            job["timeout-minutes"],
+        self.assert_lane_timeouts(
+            {lane: job["timeout-minutes"] for lane, job in WORKFLOW["jobs"].items()},
+            waves,
         )
-        self.assertIsNotNone(match, job["timeout-minutes"])
-        threshold, long_limit, short_limit = map(int, match.groups())
-        waves = -(-targets // jobs)
-        # Setup, corpus merge and the lane's other groups, plus (lane b) the
-        # ASan soak tail, minutes.
-        overhead = 120 + tail
-        # fuzz_seconds is capped at 14400 by the "Select fuzz duration" step.
-        for seconds in (3600, 3601, 14400):
-            limit = long_limit if seconds > threshold else short_limit
-            self.assertGreaterEqual(
-                limit,
-                waves * seconds / 60 + overhead,
-                f"{waves} wave(s) of {seconds}s do not fit {limit}m",
-            )
-        # An unset input (schedule) resolves to the short limit and 3600s.
-        self.assertGreaterEqual(short_limit, waves * 60 + overhead)
+
+    def assert_fuzz_input(self, job):
+        """The timeout model's effective duration and 1..FUZZ_MAX range."""
+        select = next(
+            s for s in job["steps"] if s["name"].endswith("Select fuzz duration")
+        )
+        self.assertEqual(
+            select["env"]["FUZZ_SECONDS_INPUT"],
+            f"${{{{ inputs.fuzz_seconds || '{DEFAULT_FUZZ}' }}}}",
+        )
+        self.assertIn('[ "$FUZZ_SECONDS_INPUT" -lt 1 ]', select["run"])
+        self.assertIn(f'[ "$FUZZ_SECONDS_INPUT" -gt {FUZZ_MAX} ]', select["run"])
+
+    def assert_lane_timeouts(self, limits, waves):
+        """Default and scheduled runs get exactly the measured estimate +50%;
+        every other accepted input gets at least its work +50% and, past 3600s,
+        today's floor of one wave per part plus 120m (lane b +45m soak tail)."""
+        for lane in LANES:
+            for name, inputs in (
+                ("schedule", {}),
+                (
+                    "dispatch defaults",
+                    {"fuzz_seconds": DEFAULT_FUZZ, "soak_iterations": DEFAULT_SOAK},
+                ),
+            ):
+                self.assertEqual(
+                    timeout_minutes(limits[lane], inputs),
+                    default_timeout(lane),
+                    f"{lane}: {name} limit is not the measured estimate +50%",
+                )
+        reps = {n: soak_repetitions(n) for n in SOAK_CHECKED}
+        base = reps[DEFAULT_SOAK]
+        for fuzz in FUZZ_CHECKED:
+            # `inputs.fuzz_seconds || '3600'`: a 0 input runs the default.
+            seconds = fuzz or DEFAULT_FUZZ
+            for soak in SOAK_CHECKED:
+                inputs = {"fuzz_seconds": fuzz, "soak_iterations": soak}
+                for lane in LANES:
+                    limit = timeout_minutes(limits[lane], inputs)
+                    work = lane_work(lane, waves[lane], seconds, reps[soak], base)
+                    self.assertGreaterEqual(
+                        limit,
+                        -(-work // TIMEOUT_DIVISOR),
+                        f"{lane}: {inputs} needs {work:.0f}s +50%, limit {limit}m",
+                    )
+                    if seconds > DEFAULT_FUZZ and lane in FUZZ_LANES:
+                        floor = waves[lane] * seconds / 60 + 120
+                        if lane == SOAK_LANE["asan-tail"]:
+                            floor += 45
+                        self.assertGreaterEqual(limit, floor, f"{lane}: {inputs}")
 
     def test_fuzz_partition_reaches_the_runner(self):
         """Run each lane's real step with a stub run-concurrent.sh and compare the
