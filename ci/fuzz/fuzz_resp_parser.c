@@ -854,6 +854,31 @@ check_readers_whole(const u_char *buf, size_t size)
 }
 
 
+/* Oracle (b) of check_stream_readers() for the preamble reader: the whole
+ * run either received exactly the bytes the split run decided on and agrees
+ * with it, or it also received a trailer past the N-th reply. A split success
+ * then turns into the unsolicited-bytes refusal, tagged PROTOCOL. */
+static void
+check_stream_preamble_whole(const resp_reader_out_t *split,
+    const resp_reader_out_t *whole)
+{
+    unsigned  trailer;
+
+    trailer = whole->delivered != split->delivered;
+
+    if (whole->verdict
+        != (split->verdict == NGX_OK && !trailer ? NGX_OK : NGX_ERROR))
+    {
+        __builtin_trap();                  /* (b) segmentation changed verdict */
+    }
+    if (split->verdict == NGX_OK && trailer
+        && whole->reason != NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL)
+    {
+        __builtin_trap();                  /* (b) trailer refused off PROTOCOL */
+    }
+}
+
+
 /* Blocks 6s-7s: the readers under the fuzzer's segmentation. Control flags
  * (fuzz_stream.h bits 4-7): bit 0 = two preamble replies instead of one,
  * bit 1 = op unconnected (exercises the S231 backoff clear), bit 2 = late-EOF
@@ -869,9 +894,14 @@ check_readers_whole(const u_char *buf, size_t size)
  *       recv[] from the start: feeding the D bytes the split run had received
  *       when it decided, in ONE segment, must give the same verdict, clean
  *       flag and byte count.
- *   (b) the preamble verdict does not depend on segmentation at all: a '-'
- *       among the first N complete lines fails, N complete other lines
- *       succeed, and both are settled by a prefix, so whole and split agree.
+ *   (b) a preamble failure is settled by a prefix (a '-' or malformed line
+ *       among the first N, or no N lines before recv[] fills), so the whole
+ *       run fails too. A success means the N-th reply ends exactly where the
+ *       split run decided; any byte past it that arrives with the last
+ *       reply is unsolicited and refused (PROTOCOL). So the whole run
+ *       succeeds only if it received exactly the bytes the split run
+ *       decided on, and otherwise fails as PROTOCOL: a cut right after the
+ *       N-th reply legitimately succeeds before the trailer arrives.
  *   (c) the lock verdict is segmentation-independent only when the whole
  *       reply is exactly one framed reply that fits recv[]: with trailing
  *       bytes, a cut right after the first reply legitimately decides before
@@ -912,8 +942,8 @@ check_stream_readers(const ngx_fuzz_stream_t *s)
         {
             __builtin_trap();              /* (a) decision depends on history */
         }
-        if (!lock && split.verdict != whole.verdict) {
-            __builtin_trap();              /* (b) segmentation changed verdict */
+        if (!lock) {
+            check_stream_preamble_whole(&split, &whole);
         }
         if (lock && whole.clean && whole.delivered == s->len
             && (split.verdict != whole.verdict || !split.clean
