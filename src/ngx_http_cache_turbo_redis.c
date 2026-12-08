@@ -2936,8 +2936,11 @@ ngx_http_cache_turbo_redis_write(ngx_event_t *wev)
  * Consume the AUTH/SELECT preamble replies (each a one-line +OK / -ERR), then
  * send the real command. A '-' reply (auth failed, wrong db) fails the op, and
  * so does any line that is not a CRLF-framed '+' simple string (PROTOCOL). The
- * replies are tiny and arrive together, so the fixed recv[] scratch suffices;
- * we only ever need to count CRLF-terminated lines.
+ * command is not pipelined behind the preamble, so a byte after the last
+ * preamble reply answers nothing yet sent: it fails the op as PROTOCOL
+ * instead of being dropped. The replies are tiny and arrive together, so the
+ * fixed recv[] scratch suffices; we only ever need to count CRLF-terminated
+ * lines.
  */
 static void
 ngx_http_cache_turbo_redis_read_preamble(ngx_event_t *rev)
@@ -3045,6 +3048,19 @@ ngx_http_cache_turbo_redis_read_preamble(ngx_event_t *rev)
 
         if (seen < op->preamble_replies) {
             continue;                  /* need more reply bytes */
+        }
+
+        /* The command goes out only after this point, so anything left
+         * after the last preamble reply is unsolicited: a desynchronised or
+         * hostile peer. Refuse it rather than drop it with recv_len = 0. */
+        if (p < last) {
+            ngx_log_error(NGX_LOG_ERR, c->log, 0,
+                "cache_turbo: redis AUTH/SELECT reply followed by "
+                "unsolicited bytes");
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+            ngx_http_cache_turbo_redis_op_fail(op);
+            return;
         }
 
         /* preamble done: send the real command, install its reader */

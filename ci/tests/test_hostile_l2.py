@@ -379,10 +379,19 @@ def test_mcget_crlf_split_must_be_accepted() -> None:
         "CTRL-REARM-DRIP-INSIDE", "CTRL-MC-REARM-DRIP-INSIDE"}
 
 
+# CT-REDIS-PREAMBLE-TRAILING-BYTES: bytes trailing the last preamble reply,
+# sent in the same write (AUTH pre-answers SELECT), are `protocol` too.
+PREAMBLE_PLANTED = hl.Planted(b"$1\r\nx\r\n", b"", b"$1\r\ny\r\n",
+                              key=b"hl:k")
+PREAMBLE_TRAILING = {"AUTH-OK-UNSOLICITED": b"+OK\r\n+OK\r\n:1\r\n",
+                     "SELECT-OK-UNSOLICITED": b"+OK\r\n:1\r\n",
+                     "AUTH-EARLY-HIT": b"+OK\r\n+OK\r\n$1\r\nx\r\n",
+                     "SELECT-TRAIL": b"+OK\r\n$1\r\ny\r\n"}
+
+
 def test_preamble_framing_cases_assert_protocol() -> None:
     """CT-REDIS-PREAMBLE-OK-BARE-LF: a bare-LF or stray-CR success line and
     a wrong reply type in the AUTH/SELECT preamble are `protocol`."""
-    planted = hl.Planted(b"", b"", b"", key=b"hl:k")
     want = {"OK-BARE-LF": b"+OK\n", "OK-STRAY-CR": b"+O\rK\r\n",
             "TYPE-INT": b":1\r\n"}
     for fam in ("AUTH", "SELECT"):
@@ -390,11 +399,25 @@ def test_preamble_framing_cases_assert_protocol() -> None:
             c = next(c for c in CASES if c.id == f"{fam}-{tail}")
             assert c.family == fam.lower() and c.expect_close, c.id
             assert c.reason == "protocol", c.id
-            assert c.step(planted).reply == reply, c.id
+            assert c.step(PREAMBLE_PLANTED).reply == reply, c.id
     reasoned = {c.id for c in CASES
                 if c.reason and c.family in hl.PREAMBLE_FAMILIES}
-    assert reasoned == {f"{f}-{t}" for f in ("AUTH", "SELECT") for t in want}
+    assert reasoned == ({f"{f}-{t}" for f in ("AUTH", "SELECT") for t in want}
+                        | set(PREAMBLE_TRAILING))
     assert "P8-reason" in hl.PROPS
+
+
+@pytest.mark.parametrize("cid", sorted(PREAMBLE_TRAILING))
+def test_preamble_trailing_cases_assert_protocol(cid: str) -> None:
+    c = next(c for c in CASES if c.id == cid)
+    assert c.family in hl.PREAMBLE_FAMILIES
+    assert c.expect_close
+    assert c.reason == "protocol"
+    step = c.step(PREAMBLE_PLANTED)
+    assert step.reply == PREAMBLE_TRAILING[cid]
+    # One write: the junk rides with the last preamble reply.
+    assert (step.chunk, step.delay, step.late) == (0, 0.0, b"")
+    assert (step.then, step.never) == (hl.hp.NONE, False)
 
 
 LINE_END = {"PLUS-LF-INSIDE": b"+O\nK\r\n", "PLUS-LF-END": b"+OK\n",

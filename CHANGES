@@ -1,5 +1,11 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Bugfix: bytes received together with the last Redis AUTH/SELECT
+       preamble reply answer no command nginx has sent, but were silently
+       dropped and the real command went out anyway. Such unsolicited bytes
+       now fail the operation, count as protocol, and the command is not
+       sent.
+
     *) Bugfix: the Redis write and lock drains accepted a reply line with a
        bare LF before its CRLF as a complete reply, so a SET could pool its
        connection after such a reply, and waited out the read timeout on a

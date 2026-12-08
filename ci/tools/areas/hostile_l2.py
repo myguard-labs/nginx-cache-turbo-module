@@ -338,8 +338,12 @@ def _common(fam: str, ok: bytes) -> list[Case]:
         # A valid reply, then a second valid reply carrying a body nginx
         # stored for the probe key: in one write, and late on the idle
         # (possibly pooled) connection.
+        # SELECT-TRAIL: the probe body trails the last preamble reply in the
+        # same write, unsolicited (P8-reason).  AUTH-TRAIL's body is the
+        # second preamble line instead, refused as a malformed reply.
         Case(f"{up}-TRAIL", fam, lambda p, ok=ok: hp.Step(reply=ok + p.probe),
-             needs_planted=True, admin="any"),
+             needs_planted=True, admin="any",
+             reason="protocol" if fam == "select" else ""),
         Case(f"{up}-TRAIL-LATE", fam,
              lambda p, ok=ok: hp.Step(reply=ok, late=p.probe, late_delay=0.1),
              needs_planted=True, own_flow_ok=True,
@@ -397,10 +401,12 @@ def _common(fam: str, ok: bytes) -> list[Case]:
     elif fam == "auth":
         # The reply to AUTH answers SELECT too and appends a GET hit for the
         # case key before nginx has sent its GET: served = a sequencing bug.
+        # The GET bytes trail the last preamble reply in the same write, so
+        # the preamble refuses them as unsolicited (P8-reason).
         cases.append(Case(
             "AUTH-EARLY-HIT", fam,
             lambda p: hp.Step(reply=b"+OK\r\n+OK\r\n" + p.same),
-            needs_planted=True,
+            needs_planted=True, reason="protocol",
             note="pre-answered SELECT + GET in the AUTH reply"))
     return cases
 
@@ -409,7 +415,8 @@ def _preamble_cases() -> list[Case]:
     """CT-REDIS-PREAMBLE-OK-BARE-LF: AUTH and SELECT answer a CRLF-framed
     simple string or an error.  A success line ending in a bare LF or one
     with a stray CR fails the op as `protocol` before the real command goes
-    out (P8-reason; the wrong reply type is the *-TYPE-INT case)."""
+    out (P8-reason; the wrong reply type is the *-TYPE-INT case), and so do
+    bytes trailing the last preamble reply (*-OK-UNSOLICITED)."""
     cases = []
     for fam in ("auth", "select"):
         up = fam.upper()
@@ -419,6 +426,19 @@ def _preamble_cases() -> list[Case]:
             Case(f"{up}-OK-STRAY-CR", fam, _s(b"+O\rK\r\n"),
                  reason="protocol", note="CR inside the success line"),
         ]
+    # CT-REDIS-PREAMBLE-TRAILING-BYTES: nginx sends the real command only
+    # after the last preamble reply, so a byte past it answers nothing yet
+    # sent and fails the op as `protocol` instead of being dropped.  The
+    # junk goes out in ONE stub write together with the last preamble
+    # reply (AUTH's reply therefore pre-answers SELECT as well); split into
+    # a later write, it would reach the command's reader instead.
+    cases += [
+        Case("AUTH-OK-UNSOLICITED", "auth", _s(b"+OK\r\n+OK\r\n:1\r\n"),
+             reason="protocol",
+             note="unsolicited reply after the pre-answered SELECT"),
+        Case("SELECT-OK-UNSOLICITED", "select", _s(b"+OK\r\n:1\r\n"),
+             reason="protocol", note="unsolicited reply after SELECT's"),
+    ]
     return cases
 
 
