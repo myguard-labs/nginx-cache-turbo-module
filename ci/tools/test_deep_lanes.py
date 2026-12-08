@@ -101,8 +101,12 @@ TIMEOUT_DIVISOR = 40
 DEFAULT_FUZZ = 3600
 DEFAULT_SOAK = 8
 FUZZ_MAX = 14400  # "Select fuzz duration" rejects larger inputs.
-# soak_iterations is uncapped; the budgets are checked up to 1.5x the default.
+# The "Validate soak_iterations" gate rejects anything above the largest value
+# the budgets are proven for (1.5x the default); SOAK_MAX is derived from this
+# grid and test_soak_iterations_cap_is_validated_and_fits checks every value in
+# 0..SOAK_MAX against the lane limits.
 SOAK_CHECKED = (0, 1, SOAK_HEAD, SOAK_HEAD + 1, DEFAULT_SOAK, DEFAULT_SOAK + 1, 12)
+SOAK_MAX = max(SOAK_CHECKED)
 FUZZ_CHECKED = (0, 1, DEFAULT_FUZZ - 1, DEFAULT_FUZZ, DEFAULT_FUZZ + 1, FUZZ_MAX)
 FUZZ_LANES = {"D-fuzz-a": "a", "D-fuzz-b": "b", "D-compat": "c"}
 # Comparison operators GitHub expressions allow between an input and a number.
@@ -784,12 +788,13 @@ class DeepLanes(unittest.TestCase):
                     default_timeout(lane),
                     f"{lane}: {name} limit is not the measured estimate +50%",
                 )
-        reps = {n: soak_repetitions(n) for n in SOAK_CHECKED}
+        soaks = range(SOAK_MAX + 1)
+        reps = {n: soak_repetitions(n) for n in soaks}
         base = reps[DEFAULT_SOAK]
         for fuzz in FUZZ_CHECKED:
             # `inputs.fuzz_seconds || '3600'`: a 0 input runs the default.
             seconds = fuzz or DEFAULT_FUZZ
-            for soak in SOAK_CHECKED:
+            for soak in soaks:
                 inputs = {"fuzz_seconds": fuzz, "soak_iterations": soak}
                 for lane in LANES:
                     limit = timeout_minutes(limits[lane], inputs)
@@ -804,6 +809,83 @@ class DeepLanes(unittest.TestCase):
                         if lane == SOAK_LANE["asan-tail"]:
                             floor += 45
                         self.assertGreaterEqual(limit, floor, f"{lane}: {inputs}")
+
+    def test_soak_iterations_cap_is_validated_and_fits(self):
+        """Every job that consumes soak_iterations gates it first, fail closed,
+        at the largest value the lane limits are proven for."""
+        consumers = [
+            lane
+            for lane, job in WORKFLOW["jobs"].items()
+            if any("SOAK_ITERATIONS" in step.get("env", {}) for step in job["steps"])
+        ]
+        self.assertEqual(sorted(consumers), sorted(SOAK_LANE.values()))
+        for lane in consumers:
+            job = WORKFLOW["jobs"][lane]
+            with self.subTest(lane=lane):
+                gate = job["steps"][0]
+                self.assertEqual(gate["id"], "soak_cap")
+                self.assertTrue(gate["name"].startswith("Validate soak_iterations"))
+                # The gate validates exactly the expression the consumers read.
+                for step in job["steps"]:
+                    if "SOAK_ITERATIONS" in step.get("env", {}):
+                        self.assertEqual(
+                            gate["env"]["SOAK_ITERATIONS_INPUT"],
+                            step["env"]["SOAK_ITERATIONS"],
+                        )
+                self.assertEqual(
+                    gate["env"]["SOAK_ITERATIONS_INPUT"],
+                    f"${{{{ github.event.inputs.soak_iterations || {DEFAULT_SOAK} }}}}",
+                )
+                # Nothing runs before the gate and checkout waits for it, so
+                # no lane work starts on a rejected value.
+                self.assertEqual(job["steps"][1]["id"], "checkout")
+                self.assertEqual(
+                    job["steps"][1]["if"],
+                    "always() && steps.soak_cap.outcome == 'success'",
+                )
+                verdict_step = next(s for s in job["steps"] if s.get("id") == "verdict")
+                self.assertIn("soak_cap", verdict_step["env"]["LANE_REQUIRED"].split())
+                accepted = {}
+                for value in (
+                    "0",
+                    "1",
+                    str(SOAK_MAX - 1),
+                    str(SOAK_MAX),
+                    str(SOAK_MAX + 1),
+                    "000012",
+                    "99999999999999999999",
+                    "",
+                    "-1",
+                    "8.5",
+                    "1e1",
+                    "x",
+                ):
+                    result = subprocess.run(
+                        [
+                            "bash",
+                            "--noprofile",
+                            "--norc",
+                            "-eo",
+                            "pipefail",
+                            "-c",
+                            gate["run"],
+                        ],
+                        env={**os.environ, "SOAK_ITERATIONS_INPUT": value},
+                        text=True,
+                        capture_output=True,
+                        check=False,
+                    )
+                    accepted[value] = result.returncode == 0
+                    if result.returncode:
+                        self.assertEqual(result.returncode, 2, value)
+                        self.assertIn("::error::soak_iterations", result.stdout)
+                self.assertEqual(
+                    {v for v, ok in accepted.items() if ok},
+                    {"0", "1", str(SOAK_MAX - 1), str(SOAK_MAX)},
+                )
+        # Accepted values 0..SOAK_MAX all fit the lane limits (checked for each
+        # value, not just SOAK_CHECKED, in assert_lane_timeouts).
+        self.assertEqual(SOAK_MAX, max(SOAK_CHECKED))
 
     def test_fuzz_partition_reaches_the_runner(self):
         """Run each lane's real step with a stub run-concurrent.sh and compare the
@@ -888,7 +970,9 @@ class DeepLanes(unittest.TestCase):
             replay = names.index(group + " / Replay recorded regressions")
             fuzz = names.index(group + " / Fuzz targets concurrently")
             self.assertTrue(build < replay < fuzz, group)
-            self.assertEqual(steps[replay]["run"].strip(), "bash ci/fuzz/replay-regressions.sh")
+            self.assertEqual(
+                steps[replay]["run"].strip(), "bash ci/fuzz/replay-regressions.sh"
+            )
             rid = steps[replay]["id"]
             self.assertIn(
                 f"steps.{steps[build]['id']}.outcome == 'success'", steps[replay]["if"]
@@ -899,9 +983,10 @@ class DeepLanes(unittest.TestCase):
 
     def test_actions_and_private_outputs(self):
         for lane, job in WORKFLOW["jobs"].items():
-            self.assertEqual(job["steps"][0]["with"]["persist-credentials"], False)
+            checkout = next(s for s in job["steps"] if s.get("id") == "checkout")
+            self.assertEqual(checkout["with"]["persist-credentials"], False)
             if lane == "D-compat":
-                self.assertEqual(job["steps"][0]["with"]["fetch-depth"], 0)
+                self.assertEqual(checkout["with"]["fetch-depth"], 0)
             for step in job["steps"]:
                 if "uses" in step and not step["uses"].startswith("./"):
                     self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
@@ -977,17 +1062,20 @@ class DeepLanes(unittest.TestCase):
                     rc, output, _, _ = verdict(job, outcomes)
                     self.assertEqual(rc, 1, sid)
                     self.assertIn(sid + " (failure)", output)
-                    if sid == "checkout":
+                    if sid in ("soak_cap", "checkout"):
+                        # The input gate precedes checkout: either failing
+                        # leaves no later step running.
                         self.assertTrue(
                             all(
                                 v == "skipped"
                                 for k, v in outcomes.items()
-                                if k != "checkout"
+                                if k not in ("soak_cap", sid)
+                                and not (sid == "checkout" and k == "soak_cap")
                             )
                         )
                     else:
                         group = sid.rsplit("_", 1)[0]
-                        for other in required - {"checkout"}:
+                        for other in required - {"soak_cap", "checkout"}:
                             if other.rsplit("_", 1)[0] != group:
                                 self.assertEqual(
                                     outcomes[other], "success", (sid, other)
