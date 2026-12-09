@@ -111,7 +111,8 @@ HTTP/2 build, for example `ci/tools/ci-build.sh nginx 1.31.3 debug`. An empty
 
 In `--staged` mode (the hook) the selected tests run against the working tree,
 so when any test is selected and a tracked path differs between the index and
-the working tree the hook fails (exit 1) and lists up to 10 such paths: stage
+the working tree (an unstaged edit, or a path staged for deletion whose copy is
+still on disk) the hook fails (exit 1) and lists up to 10 such paths: stage
 the edits or set them aside. Untracked and ignored files (such as `.build`) do
 not count; `--files` mode is unchanged; `PRECOMMIT_TESTS=off` is the only
 opt-out.

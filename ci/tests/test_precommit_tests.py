@@ -517,6 +517,37 @@ class StagedVsWorktree(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("nothing to run", r.stdout)
 
+    def test_staged_deletion_with_copy_on_disk_fails(self):
+        self.git("rm", "-q", "--cached", "src/a.c")
+        r = self.staged()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("src/a.c", r.stderr)
+        self.assertNotIn("RAN-", r.stdout)
+
+    def test_staged_rename_with_old_copy_on_disk_fails(self):
+        self.git("mv", "src/a.c", "src/c.c")
+        (self.root / "src" / "a.c").write_text("a\n")
+        r = self.staged()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("src/a.c", r.stderr)
+
+    def test_staged_symlink_deletion_left_on_disk_fails(self):
+        (self.root / "src" / "l.c").symlink_to("missing-target")
+        self.git("add", "src/l.c")
+        self.git("commit", "-q", "-m", "link")
+        (self.root / "src" / "b.c").write_text("b3\n")
+        self.git("add", "src/b.c")
+        self.git("rm", "-q", "--cached", "src/l.c")
+        r = self.staged()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("src/l.c", r.stderr)
+
+    def test_staged_deletion_gone_from_disk_runs(self):
+        self.git("rm", "-q", "src/a.c")
+        r = self.staged()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("RAN-B", r.stdout)
+
     def test_files_mode_is_unchanged(self):
         self.dirty()
         r = sh("--map", str(self.root / "map.tsv"), "--files", "src/b.c",

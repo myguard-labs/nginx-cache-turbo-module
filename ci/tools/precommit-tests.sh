@@ -10,8 +10,9 @@
 #   precommit-tests.sh --staged            changed = `git diff --cached` names;
 #                                          when a row is selected, any tracked
 #                                          path differing between index and
-#                                          working tree (unstaged edit) is exit
-#                                          1: rows run on the working tree
+#                                          working tree (unstaged edit, or a
+#                                          staged deletion still on disk) is
+#                                          exit 1: rows run on the working tree
 #   precommit-tests.sh --files F [F...]    changed = the listed repo paths
 #   options: --dry-run   list what would run, run nothing (--staged keeps the
 #                        unstaged-edit check and its exit code)
@@ -354,9 +355,19 @@ fi
 # A tracked path that differs between the two would test the unstaged edit
 # instead of the staged commit, so fail closed (untracked and gitignored files
 # such as .build are not listed by `git diff`). No snapshot, no stash.
+# A path staged for deletion (or renamed away) is absent from the index, so
+# `git diff` cannot list it; a copy still on disk would be tested anyway.
 if [ "$SRC_MODE" = staged ]; then
     git -C "$ROOT" diff --name-only >"$PCT_TMP/unstaged" \
         || { echo "precommit-tests: git diff failed" >&2; exit 2; }
+    git -C "$ROOT" diff --cached --no-renames --diff-filter=D --name-only -z \
+        >"$PCT_TMP/staged-del" \
+        || { echo "precommit-tests: git diff --cached failed" >&2; exit 2; }
+    while IFS= read -r -d '' p; do
+        if [ -e "$ROOT/$p" ] || [ -L "$ROOT/$p" ]; then
+            printf '%s\n' "$p" >>"$PCT_TMP/unstaged"
+        fi
+    done <"$PCT_TMP/staged-del"
     if [ -s "$PCT_TMP/unstaged" ]; then
         n_unstaged="$(wc -l <"$PCT_TMP/unstaged")"
         {
