@@ -95,8 +95,8 @@ matrix_literals() {
                     sub(/[ ]*:.*/, "", curkey)
                 }
                 if (line !~ lit) next
-                inline = (line ~ (own "[A-Za-z0-9_-]*[ ]*:[^}]*1\\.[0-9]+\\.[0-9]+")) ||
-                    (line ~ "[{, ]version[ ]*:[^}]*1\\.[0-9]+\\.[0-9]+")
+                inline = (line ~ (own "[A-Za-z0-9_-]*[ ]*:[^:}]*1\\.[0-9]+\\.[0-9]+")) ||
+                    (line ~ "[{, ]version[ ]*:[^:}]*1\\.[0-9]+\\.[0-9]+")
                 keyed = (!start && (curkey ~ own || curkey == "version"))
                 if (inline || keyed) print file ":" NR ":" $0
             }' "$f"
@@ -111,7 +111,7 @@ version_args() {
 # another spelling: they go stale unnoticed.
 default_literals() {
     grep -nEH \
-        '\$\{(NGINX_(VERSION|MAINLINE|STABLE)|LEGACY_NGINX_VERSION|ANGIE_VERSION):-[0-9]|\$\{[0-9]+:-1\.[0-9]+\.[0-9]+' \
+        '\$\{(NGINX_(VERSION|MAINLINE|STABLE)|LEGACY_NGINX_VERSION|ANGIE_VERSION):-[0-9]|\$\{[0-9]+:-1\.[0-9]+\.[0-9]+\}' \
         "$@" || true
 }
 join_hits() {
@@ -157,6 +157,7 @@ ctl_expect matrix-inline hit matrix_literals "      matrix: { nginx: ['1.31.10']
 ctl_expect matrix-mixed hit matrix_literals $'      matrix:\n        nginx: [\'1.31.3\', \'${{ vars.NGINX_VERSION }}\']'
 ctl_expect matrix-inline-version hit matrix_literals "      matrix: { version: ['1.31.3'] }"
 ctl_expect matrix-inline-go-version clean matrix_literals "      matrix: { go-version: ['1.24.0'] }"
+ctl_expect matrix-inline-sibling clean matrix_literals "      matrix: { nginx: [mainline, stable], go-version: ['1.24.0'] }"
 ctl_expect matrix-go clean matrix_literals $'      matrix:\n        go-version: [1.24.0]'
 ctl_expect matrix-go-inline clean matrix_literals "      matrix: { go: ['1.24.0'] }"
 ctl_expect matrix-env clean matrix_literals $'      matrix:\n        v: ${{ fromJSON(needs.x.outputs.v) }}'
@@ -170,6 +171,8 @@ ctl_expect version-arg-env clean version_args '        run: ci/tools/x.sh --vers
 ctl_expect positional-port clean default_literals 'PORT="${1:-8080}"'
 # shellcheck disable=SC2016  # literal YAML/shell text, never expanded
 ctl_expect positional-ip clean default_literals 'HOST="${2:-127.0.0.1}"'
+# shellcheck disable=SC2016  # literal YAML/shell text, never expanded
+ctl_expect positional-dns clean default_literals 'DNS="${1:-1.1.1.1}"'
 # shellcheck disable=SC2016  # literal YAML/shell text, never expanded
 ctl_expect positional-default hit default_literals 'VERSION="${3:-1.31.3}"'
 # shellcheck disable=SC2016  # literal YAML/shell text, never expanded
