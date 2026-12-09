@@ -3799,7 +3799,8 @@ ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end, size_t room,
  * so a dribbled large array is framed in ONE linear pass instead of being
  * re-walked from op->rbuf on every partial fill (S231-L2-FRAMEQUAD).
  *
- * Contract (part 1 of the required proof -- NOT stricter than frame()):
+ * Contract (part 1 of the required proof -- NOT stricter than frame(),
+ * except for the two caps of this reader's own named below):
  *   - accepts the byte sequences frame() accepts: same RESP grammar,
  *     same MAX_REPLY / MAX_MEMBERS / MAX_DEPTH ceilings, and the same line
  *     framing through redis_line_end(): a bare LF or a stray CR in any line

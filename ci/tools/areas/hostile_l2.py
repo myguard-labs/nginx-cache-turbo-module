@@ -166,6 +166,9 @@ TIMEOUT_LOG = re.compile(r"cache_turbo: redis (?:read|GET|SCAN|SSCAN|lock|"
 ADMIN_DEADLINE_CASES = frozenset({"DRIP", "NEVER"})
 # NGX_HTTP_CACHE_TURBO_REDIS_MAX_ITER_REPLY: the SCAN/SSCAN page buffer cap.
 ITER_REPLY_MAX = 128 * 1024
+# LEN-OVER-MAX outcome per family: the drain (SET) and lock readers count
+# the refusal as `protocol`; the admin families have no reason slot.
+_LEN_OVER_MAX_REASON = {"set": "protocol", "lock": "protocol"}
 
 _FAMILY_LOC = {"get": "r", "set": "r", "lock": "rl", "ctrl": "r",
                "auth": "ra", "select": "ra", "mcget": "m", "mcset": "m",
@@ -396,8 +399,7 @@ def _common(fam: str, ok: bytes) -> list[Case]:
         cases.append(Case(f"{up}-LEN-OVER-MAX", fam,
                           _s(wrap(b"$%d\r\n" % (MAX_SIZE + 4096))),
                           admin=fail,
-                          reason="protocol" if fam in ("set", "lock")
-                          else ""))
+                          reason=_LEN_OVER_MAX_REASON.get(fam, "")))
     if fam in ("set", "del"):
         cases.append(Case(f"{up}-TYPE-NIL", fam, _s(b"$-1\r\n"),
                           expect_close=False))

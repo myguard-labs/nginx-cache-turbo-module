@@ -531,35 +531,41 @@ def test_scan_line_end_cases_refuse_before_the_deadline() -> None:
             assert c.step(planted).reply == reply, c.id
 
 
-def test_len_over_cap_cases_refuse_at_once() -> None:
+_BY_ID = {c.id: c for c in CASES}
+_OVER = b"$%d\r\n" % (hl.MAX_SIZE + 4096)
+_NO_BODY = hl.Planted(b"", b"", b"", key=b"hl:k")
+
+
+@pytest.mark.parametrize("fam", ["SET", "LOCK", "DEL", "SCAN", "SSCAN"])
+def test_len_over_max_cases_refuse_at_once(fam: str) -> None:
     """CT-REDIS-LEN-OVER-MAX-WAIT: a bulk length the reader's buffer can
     never hold is refused at once: `protocol` for SET and LOCK, no read
-    deadline for the admin families, and the SCAN/SSCAN cursor and page
-    caps are probed one byte past their edge."""
-    planted = hl.Planted(b"", b"", b"", key=b"hl:k")
-    over = b"$%d\r\n" % (hl.MAX_SIZE + 4096)
-    for fam in ("SET", "LOCK", "DEL", "SCAN", "SSCAN"):
-        c = next(c for c in CASES if c.id == f"{fam}-LEN-OVER-MAX")
-        assert c.expect_close and not c.expect_reuse, c.id
-        if fam in ("SET", "LOCK"):
-            assert c.reason == "protocol" and c.read_timeout is None, c.id
-            assert c.step(planted).reply == over, c.id
-        else:
-            assert not c.reason and c.read_timeout is False, c.id
-    for fam in ("SCAN", "SSCAN"):
-        c = next(c for c in CASES if c.id == f"{fam}-LEN-OVER-MAX")
-        assert c.step(planted).reply == b"*2\r\n" + over, c.id
-        c = next(c for c in CASES if c.id == f"{fam}-CURSOR-LEN-21")
-        assert c.admin == "fail" and c.read_timeout is False, c.id
-        assert c.step(planted).reply == b"*2\r\n$21\r\n", c.id
-        c = next(c for c in CASES if c.id == f"{fam}-KEY-LEN-OVER-PAGE")
-        assert c.admin == "fail" and c.read_timeout is False, c.id
-        reply = c.step(planted).reply
-        head = b"*2\r\n$1\r\n0\r\n*1\r\n$"
-        assert reply.startswith(head) and reply.endswith(b"\r\n"), c.id
-        n = int(reply[len(head):-2])
-        # the key payload and its CRLF end one byte past the page cap
-        assert len(reply) + n + 2 == hl.ITER_REPLY_MAX + 1, c.id
+    deadline for the admin families."""
+    c = _BY_ID[f"{fam}-LEN-OVER-MAX"]
+    assert c.expect_close and not c.expect_reuse, c.id
+    if fam in ("SET", "LOCK"):
+        assert c.reason == "protocol" and c.read_timeout is None, c.id
+    else:
+        assert not c.reason and c.read_timeout is False, c.id
+    head = b"*2\r\n" if fam in ("SCAN", "SSCAN") else b""
+    assert c.step(_NO_BODY).reply == head + _OVER, c.id
+
+
+@pytest.mark.parametrize("fam", ["SCAN", "SSCAN"])
+def test_scan_caps_are_probed_one_past_the_edge(fam: str) -> None:
+    """CT-REDIS-LEN-OVER-MAX-WAIT: the SCAN/SSCAN cursor and page caps are
+    probed one byte past their edge and refused without the deadline."""
+    c = _BY_ID[f"{fam}-CURSOR-LEN-21"]
+    assert c.admin == "fail" and c.read_timeout is False, c.id
+    assert c.step(_NO_BODY).reply == b"*2\r\n$21\r\n", c.id
+    c = _BY_ID[f"{fam}-KEY-LEN-OVER-PAGE"]
+    assert c.admin == "fail" and c.read_timeout is False, c.id
+    reply = c.step(_NO_BODY).reply
+    head = b"*2\r\n$1\r\n0\r\n*1\r\n$"
+    assert reply.startswith(head) and reply.endswith(b"\r\n"), c.id
+    n = int(reply[len(head):-2])
+    # the key payload and its CRLF end one byte past the page cap
+    assert len(reply) + n + 2 == hl.ITER_REPLY_MAX + 1, c.id
 
 
 _INFO = "2026/12/09 00:00:00 [info] 7#7: *3 "
