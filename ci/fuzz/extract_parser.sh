@@ -67,6 +67,7 @@ check_define NGX_HTTP_CACHE_TURBO_REDIS_MAX_REPLY
 check_define NGX_HTTP_CACHE_TURBO_REDIS_MAX_VALUE
 check_define NGX_HTTP_CACHE_TURBO_REDIS_GET_FRAMING_MAX
 check_define NGX_HTTP_CACHE_TURBO_REDIS_MAX_ITER_REPLY
+check_define NGX_HTTP_CACHE_TURBO_REDIS_CURSOR_MAX
 check_define NGX_HTTP_CACHE_TURBO_REDIS_MAX_MEMBERS
 check_define NGX_HTTP_CACHE_TURBO_REDIS_FRAME_MAX_DEPTH
 # GET-WRONG-KEY: redis_parse and get_reply_max add the L2 key-binding envelope
@@ -89,7 +90,7 @@ fuzz_atomic_begin
 cat > "$TMP_OUT" <<'PROTO'
 /* forward declaration — ngx_http_cache_turbo_redis_frame() is recursive */
 static ngx_int_t ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end,
-    ngx_uint_t depth, u_char **next);
+    size_t room, ngx_uint_t depth, u_char **next);
 
 PROTO
 

@@ -1104,10 +1104,11 @@ ngx_del_event(ngx_event_t *ev, ngx_int_t event, ngx_uint_t flags)
 }
 
 static ngx_int_t
-ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end, ngx_uint_t depth,
-    u_char **next)
+ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end, size_t room,
+    ngx_uint_t depth, u_char **next)
 {
     (void) p;
+    (void) room;
     (void) depth;
     *next = end;
     return ngx_test_redis_frame_result;

@@ -65,11 +65,14 @@ Every case is judged on the same eight properties (PROPS):
               Admin families (DEL, SCAN, SSCAN) have no vhost counter slot,
               so their P8 reads the case's error.log window instead
               (Case.read_timeout, CT-HL2-ADMIN-REASON-OBSERVABLE): a case
-              the read deadline must cut (DRIP, NEVER, LEN-OVER-MAX) logs a
-              redis timeout line, and every other admin case -- a refused
-              frame, a peer close, an accepted reply -- logs none, so a
-              framing defect that waits out the timeout instead of failing
-              at once is red even though P5 still holds.
+              the read deadline must cut (DRIP, NEVER) logs a redis timeout
+              line, and every other admin case -- a refused frame, a peer
+              close, an accepted reply -- logs none, so a framing defect
+              that waits out the timeout instead of failing at once is red
+              even though P5 still holds.  A bulk length the reader's
+              buffer can never hold (recv scratch, SCAN page cap, cursor
+              digits) is such a refused frame: `protocol` at once, not a
+              wait for bytes that cannot fit (CT-REDIS-LEN-OVER-MAX-WAIT).
 
 A case whose armed command never reaches the peer did not exercise its fault:
 it fails H-fired (outside PROPS), which no KNOWN_RED row can waive.
@@ -157,9 +160,15 @@ PREFIX = "hl:"
 TIMEOUT_LOG = re.compile(r"cache_turbo: redis (?:read|GET|SCAN|SSCAN|lock|"
                          r"AUTH/SELECT) .*?(?:timed out|read timer fired)")
 # Admin cases the read deadline must cut: a drip slower than the deadline,
-# no reply at all, and a length header announcing more bytes than the peer
-# ever sends (the reader waits for the rest until the deadline).
-ADMIN_DEADLINE_CASES = frozenset({"DRIP", "NEVER", "LEN-OVER-MAX"})
+# and no reply at all.  A length header announcing more bytes than the
+# reader's buffer can hold (LEN-OVER-MAX) is refused at once instead
+# (CT-REDIS-LEN-OVER-MAX-WAIT).
+ADMIN_DEADLINE_CASES = frozenset({"DRIP", "NEVER"})
+# NGX_HTTP_CACHE_TURBO_REDIS_MAX_ITER_REPLY: the SCAN/SSCAN page buffer cap.
+ITER_REPLY_MAX = 128 * 1024
+# LEN-OVER-MAX outcome per family: the drain (SET) and lock readers count
+# the refusal as `protocol`; the admin families have no reason slot.
+_LEN_OVER_MAX_REASON = {"set": "protocol", "lock": "protocol"}
 
 _FAMILY_LOC = {"get": "r", "set": "r", "lock": "rl", "ctrl": "r",
                "auth": "ra", "select": "ra", "mcget": "m", "mcset": "m",
@@ -384,9 +393,13 @@ def _common(fam: str, ok: bytes) -> list[Case]:
              note="unsolicited reply on the idle connection"),
     ]
     if fam in ("set", "lock", "del", "scan", "sscan"):
+        # CT-REDIS-LEN-OVER-MAX-WAIT: past the 256-byte recv scratch of the
+        # drain and the lock reader, past CURSOR_MAX for SCAN/SSCAN: refused
+        # as `protocol` at once, like GET-LEN-OVER-MAX, never the deadline.
         cases.append(Case(f"{up}-LEN-OVER-MAX", fam,
                           _s(wrap(b"$%d\r\n" % (MAX_SIZE + 4096))),
-                          admin=fail))
+                          admin=fail,
+                          reason=_LEN_OVER_MAX_REASON.get(fam, "")))
     if fam in ("set", "del"):
         cases.append(Case(f"{up}-TYPE-NIL", fam, _s(b"$-1\r\n"),
                           expect_close=False))
@@ -431,6 +444,17 @@ def _common(fam: str, ok: bytes) -> list[Case]:
                  _s(b"*2\r\n$1\r\n0\r\n*1\r\n$-2\r\n"), admin=fail),
             Case(f"{up}-ARRAY-3", fam,
                  _s(b"*3\r\n$1\r\n0\r\n*0\r\n*0\r\n"), admin=fail),
+            # CT-REDIS-LEN-OVER-MAX-WAIT: a cursor longer than 20 digits,
+            # and a key that would end past the page buffer cap, are
+            # refused once their length line is in, not at the deadline.
+            # The key's payload starts at byte 24 (15 + "$131047\r\n").
+            Case(f"{up}-CURSOR-LEN-21", fam, _s(b"*2\r\n$21\r\n"),
+                 admin=fail, note="one digit past a u64 cursor, no body"),
+            Case(f"{up}-KEY-LEN-OVER-PAGE", fam,
+                 _s(b"*2\r\n$1\r\n0\r\n*1\r\n$%d\r\n"
+                    % (ITER_REPLY_MAX - 24 - 2 + 1)),
+                 admin=fail,
+                 note="key ends one byte past the page cap, no body"),
         ]
     elif fam == "auth":
         # The reply to AUTH answers SELECT too and appends a GET hit for the

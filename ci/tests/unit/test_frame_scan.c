@@ -838,8 +838,8 @@ frame_scan_line_end_step(const char *wire, size_t at, const char *msg)
         op.rbuf = buf;
         op.rlen = delivered;
         rc = ngx_http_cache_turbo_redis_frame_scan(&op, &next);
-        rc_frame = ngx_http_cache_turbo_redis_frame(buf, buf + delivered, 0,
-                                                    &next);
+        rc_frame = ngx_http_cache_turbo_redis_frame(buf, buf + delivered,
+                                                    total, 0, &next);
         free(buf);
         CHECK(rc == rc_frame, msg);        /* same verdict as frame() */
         if (rc != NGX_AGAIN) {
@@ -868,6 +868,157 @@ test_scan_line_end_refused_at_once(void)
                              "SCAN bare LF inside a simple element");
 }
 
+/* CT-REDIS-LEN-OVER-MAX-WAIT: frame() serves read_lock and read_drain, whose
+ * replies land in the fixed 256-byte op->recv scratch. A bulk whose payload
+ * and CRLF would end past `room` can never be framed there, so it is
+ * NGX_DECLINED as soon as its length line is in; one that ends exactly at
+ * the edge still waits for its bytes. Exact-size heap copies (ASan). */
+static ngx_int_t
+frame_room_step(const char *wire, size_t skip, size_t room)
+{
+    u_char     *buf, *next = NULL;
+    size_t      len;
+    ngx_int_t   rc;
+
+    len = strlen(wire);
+    buf = heap_fixture(wire, len);
+    rc = ngx_http_cache_turbo_redis_frame(buf + skip, buf + len, room, 0,
+                                          &next);
+    free(buf);
+
+    return rc;
+}
+
+static void
+test_frame_bulk_len_vs_room(void)
+{
+    u_char      full[256], *buf, *next = NULL;
+    ngx_int_t   rc;
+
+    CHECK(frame_room_step("$248\r\n", 0, 256) == NGX_AGAIN,
+          "frame: bulk ending exactly at the room edge waits");
+    CHECK(frame_room_step("$249\r\n", 0, 256) == NGX_DECLINED,
+          "frame: bulk one byte past the room is refused at once");
+    CHECK(frame_room_step("$69632\r\n", 0, 256) == NGX_DECLINED,
+          "frame: LEN-OVER-MAX bulk is refused at once");
+    CHECK(frame_room_step("*1\r\n$244\r\n", 0, 256) == NGX_AGAIN,
+          "frame: nested bulk ending at the room edge waits");
+    CHECK(frame_room_step("*1\r\n$245\r\n", 0, 256) == NGX_DECLINED,
+          "frame: nested bulk past the room is refused at once");
+    /* read_drain frames its second reply with the room left after the first */
+    CHECK(frame_room_step("+OK\r\n$243\r\n", 5, 256 - 5) == NGX_AGAIN,
+          "frame: pipelined bulk ending at the room edge waits");
+    CHECK(frame_room_step("+OK\r\n$244\r\n", 5, 256 - 5) == NGX_DECLINED,
+          "frame: pipelined bulk past the room is refused at once");
+    CHECK(frame_room_step("$-1\r\n", 0, 5) == NGX_OK,
+          "frame: nil bulk needs no payload room");
+
+    /* a bulk filling the room exactly is a complete frame */
+    memset(full, 'x', sizeof(full));
+    memcpy(full, "$248\r\n", 6);
+    full[254] = CR;
+    full[255] = LF;
+    buf = heap_fixture((const char *) full, sizeof(full));
+    rc = ngx_http_cache_turbo_redis_frame(buf, buf + sizeof(full),
+                                          sizeof(full), 0, &next);
+    CHECK(rc == NGX_OK && next == buf + sizeof(full),
+          "frame: bulk filling the room exactly frames complete");
+    free(buf);
+}
+
+/* CT-REDIS-LEN-OVER-MAX-WAIT: frame_scan() refuses a SCAN cursor length past
+ * CURSOR_MAX (20 digits) once its length line is in, dribbled one byte at a
+ * time; a 20-digit cursor, and a long bulk anywhere but the cursor slot,
+ * still wait. *at is the byte count that produced the verdict. */
+static ngx_int_t
+scan_verdict_at(const char *wire, size_t reply_max, size_t *at)
+{
+    ngx_http_cache_turbo_redis_op_t  op;
+    ngx_pool_t                       pool;
+    u_char                          *buf, *next = NULL;
+    ngx_int_t                        rc = NGX_AGAIN;
+    size_t                           total, delivered;
+
+    total = strlen(wire);
+    memset(&op, 0, sizeof(op));
+    pool.nallocs = 0;
+    op.pool = &pool;
+    op.rpool = &pool;
+    op.reply_max = reply_max;
+
+    for (delivered = 1; delivered <= total; delivered++) {
+        buf = heap_fixture(wire, delivered);
+        op.rbuf = buf;
+        op.rlen = delivered;
+        rc = ngx_http_cache_turbo_redis_frame_scan(&op, &next);
+        free(buf);
+        if (rc != NGX_AGAIN) {
+            break;
+        }
+    }
+    *at = delivered;
+
+    return rc;
+}
+
+static void
+test_scan_cursor_len_cap(void)
+{
+    size_t     at;
+    ngx_int_t  rc;
+
+    rc = scan_verdict_at("*2\r\n$21\r\n", 0, &at);
+    CHECK(rc == NGX_DECLINED && at == 9,
+          "SCAN cursor length 21 is refused once its length line is in");
+    rc = scan_verdict_at("*2\r\n$69632\r\n", 0, &at);
+    CHECK(rc == NGX_DECLINED && at == 12,
+          "SCAN LEN-OVER-MAX cursor is refused once its length line is in");
+    rc = scan_verdict_at("*2\r\n$20\r\n", 0, &at);
+    CHECK(rc == NGX_AGAIN, "SCAN cursor length 20 waits for its digits");
+    rc = scan_verdict_at("*2\r\n$20\r\n18446744073709551615\r\n*0\r\n", 0,
+                         &at);
+    CHECK(rc == NGX_OK, "SCAN 20-digit cursor page frames complete");
+    rc = scan_verdict_at("*2\r\n$1\r\n0\r\n*1\r\n$21\r\n", 0, &at);
+    CHECK(rc == NGX_AGAIN, "SCAN key of length 21 is not a cursor");
+    rc = scan_verdict_at("*2\r\n$1\r\n0\r\n*2\r\n$21\r\n", 0, &at);
+    CHECK(rc == NGX_AGAIN,
+          "SCAN first key of a 2-key page is not a cursor");
+    rc = scan_verdict_at("*2\r\n$1\r\n0\r\n$21\r\n", 0, &at);
+    CHECK(rc == NGX_AGAIN, "SCAN second top-level element is not a cursor");
+}
+
+/* CT-REDIS-LEN-OVER-MAX-WAIT: fill() never grows rbuf past op->reply_max, so
+ * frame_scan() refuses a bulk that would end past it as soon as its length
+ * line is in; one ending exactly at reply_max waits, and reply_max 0 (unset)
+ * leaves MAX_REPLY as the only ceiling. */
+static void
+test_scan_bulk_len_vs_reply_max(void)
+{
+    char       wire[64];
+    size_t     at, off, fit;
+    int        n;
+    ngx_int_t  rc;
+
+    /* "*2\r\n$1\r\n0\r\n*1\r\n" + "$NNNNNN\r\n": the payload starts at 24 */
+    off = 4 + 7 + 4 + 9;
+    fit = NGX_HTTP_CACHE_TURBO_REDIS_MAX_ITER_REPLY - off - 2;
+
+    n = snprintf(wire, sizeof(wire), "*2\r\n$1\r\n0\r\n*1\r\n$%zu\r\n", fit);
+    CHECK(n > 0 && (size_t) n == off, "fixture: key payload offset");
+    rc = scan_verdict_at(wire, NGX_HTTP_CACHE_TURBO_REDIS_MAX_ITER_REPLY, &at);
+    CHECK(rc == NGX_AGAIN, "SCAN key ending exactly at reply_max waits");
+
+    n = snprintf(wire, sizeof(wire), "*2\r\n$1\r\n0\r\n*1\r\n$%zu\r\n",
+                 fit + 1);
+    CHECK(n > 0 && (size_t) n == off, "fixture: key payload offset (+1)");
+    rc = scan_verdict_at(wire, NGX_HTTP_CACHE_TURBO_REDIS_MAX_ITER_REPLY, &at);
+    CHECK(rc == NGX_DECLINED && at == off,
+          "SCAN key one byte past reply_max is refused at once");
+
+    rc = scan_verdict_at(wire, 0, &at);
+    CHECK(rc == NGX_AGAIN, "SCAN key with reply_max unset waits");
+}
+
 int
 main(void)
 {
@@ -887,6 +1038,9 @@ main(void)
     test_resp_len_line_span();
     test_scan_error_line_waits_for_crlf();
     test_scan_line_end_refused_at_once();
+    test_frame_bulk_len_vs_room();
+    test_scan_cursor_len_cap();
+    test_scan_bulk_len_vs_reply_max();
 
     (void) fprintf(stderr, "%d checks, %d failed\n", checks, failures);
     if (failures == 0) {
