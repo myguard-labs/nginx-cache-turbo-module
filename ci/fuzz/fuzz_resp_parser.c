@@ -1636,6 +1636,33 @@ main(void)
         "drain framed -ERR, peer open -> other, pooled", 2,
         "-ERR bad\r\n", 1, 1, 1, NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
 
+    /* CT-REDIS-PREAMBLE-STRAY-CR: an AUTH/SELECT reply line holding a CR
+     * not followed by LF, with no LF buffered yet, is refused as PROTOCOL
+     * at once while the peer keeps the connection open, not waited on; a
+     * line ending on its CR still waits for its LF. */
+    {
+        static const struct {
+            const char  *wire;
+            ngx_uint_t   nreplies;
+        } stray[] = {
+            { "+OK\rX", 1 }, { "-ERR bad\rX", 1 }, { "+OK\r\n+OK\rX", 2 },
+            { "+OK\r\n-ERR bad\rX", 2 }, { "+O\rK", 2 }
+        };
+        size_t  i;
+
+        for (i = 0; i < sizeof(stray) / sizeof(stray[0]); i++) {
+            failures += check_reader_open_fixture(
+                "preamble stray CR, no LF, peer open -> protocol at once", 0,
+                stray[i].wire, stray[i].nreplies, 1, 0,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+        }
+    }
+    failures += check_reader_open_fixture("preamble +OK ending on CR waits", 0,
+        "+OK\r", 1, 0, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+    failures += check_reader_open_fixture(
+        "preamble +OK then -ERR ending on CR waits", 0,
+        "+OK\r\n-ERR bad\r", 2, 0, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+
     if (failures == 0) {
         (void)fprintf(stderr, "RESP parser fixtures: split parity checks passed\n");
     }

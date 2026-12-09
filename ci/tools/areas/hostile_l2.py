@@ -59,7 +59,9 @@ Every case is judged on the same eight properties (PROPS):
               refused preamble).  AUTH and SELECT answer only a CRLF-framed
               "+..." or "-..." line: another reply type, or a success line
               ending in a bare LF or carrying a stray CR, is `protocol`
-              (CT-REDIS-PREAMBLE-OK-BARE-LF).  The SET drain and the lock
+              (CT-REDIS-PREAMBLE-OK-BARE-LF), and a stray CR with no LF
+              after it is `protocol` at once, not at the read timeout
+              (CT-REDIS-PREAMBLE-STRAY-CR).  The SET drain and the lock
               reader refuse the same bad line endings as `protocol` at once,
               not at the read timeout (CT-REDIS-LOCK-DRAIN-FRAMING).
               Admin families (DEL, SCAN, SSCAN) have no vhost counter slot,
@@ -499,6 +501,21 @@ def _preamble_cases() -> list[Case]:
              note="unsolicited reply after the pre-answered SELECT"),
         Case("SELECT-OK-UNSOLICITED", "select", _s(b"+OK\r\n:1\r\n"),
              reason="protocol", note="unsolicited reply after SELECT's"),
+    ]
+    # CT-REDIS-PREAMBLE-STRAY-CR: a reply line holding a CR not followed
+    # by LF, no LF after it, the connection held open (then=NONE).  Before,
+    # the reader waited for an LF and the op ended at the read timeout
+    # (`timeout`); now it is `protocol` at once.  SELECT only: in /ra/ the
+    # benign SELECT reply after an armed AUTH supplies an LF, so an AUTH
+    # variant reaches the stray-CR check in a complete line and never waited
+    # (AUTH alone is covered by the reader fixtures in fuzz_resp_parser.c).
+    # SELECT-CRLF-SPLIT (`+OK\r`, then `\n`) stays the accepted control.
+    cases += [
+        Case("SELECT-STRAY-CR-NO-LF", "select", _s(b"+OK\rX"),
+             reason="protocol", note="stray CR, no LF, peer holds open"),
+        Case("SELECT-ERR-STRAY-CR-NO-LF", "select", _s(b"-ERR bad\rX"),
+             reason="protocol",
+             note="stray CR in an error line, no LF, peer holds open"),
     ]
     return cases
 

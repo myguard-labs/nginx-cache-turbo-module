@@ -332,7 +332,8 @@ failing operation, in the slot of the vhost that issued it:
   `+` or `-`, is `protocol` and the real command is not sent. The real
   command is sent only after the last preamble reply, so a byte read
   together with that reply answers nothing yet sent: it is `protocol` and
-  the command is not sent. In the
+  the command is not sent. A preamble reply line holding a CR not followed
+  by LF is `protocol` at once, before its LF arrives, not a `timeout`. In the
   Redis write and lock drains, any reply line that ends in a bare LF,
   holds a bare LF before its CRLF, or holds a CR not followed by LF is
   `protocol` at once, not a `timeout`, and the connection is not pooled.

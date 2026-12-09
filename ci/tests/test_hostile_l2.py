@@ -411,6 +411,7 @@ def test_preamble_framing_cases_assert_protocol() -> None:
                 if c.reason and c.family in hl.PREAMBLE_FAMILIES}
     assert reasoned == ({f"{f}-{t}" for f in ("AUTH", "SELECT") for t in want}
                         | set(PREAMBLE_TRAILING) | set(PREAMBLE_COMMON)
+                        | set(PREAMBLE_STRAY_CR_NO_LF)
                         | {f"{f}-TYPE-ERR" for f in ("AUTH", "SELECT")}
                         | {"AUTH-TRAIL"})
     # CT-HL2-PREAMBLE-REASON-SWEEP: a refused non-"+" reply line is
@@ -434,6 +435,41 @@ def test_preamble_trailing_cases_assert_protocol(cid: str) -> None:
     # One write: the junk rides with the last preamble reply.
     assert (step.chunk, step.delay, step.late) == (0, 0.0, b"")
     assert (step.then, step.never) == (hl.hp.NONE, False)
+
+
+# CT-REDIS-PREAMBLE-STRAY-CR: a SELECT reply line holding a CR not followed
+# by LF, no LF after it, and the peer holding the connection open: refused as
+# `protocol` at once, never waited on until the read timeout.
+PREAMBLE_STRAY_CR_NO_LF = {"SELECT-STRAY-CR-NO-LF": b"+OK\rX",
+                           "SELECT-ERR-STRAY-CR-NO-LF": b"-ERR bad\rX"}
+
+
+@pytest.mark.parametrize("cid", sorted(PREAMBLE_STRAY_CR_NO_LF))
+def test_preamble_stray_cr_no_lf_cases_assert_protocol(cid: str) -> None:
+    c = next(c for c in CASES if c.id == cid)
+    assert c.family == "select"
+    assert c.expect_close and not c.expect_reuse and not c.needs_planted
+    assert c.reason == "protocol"
+    step = c.step(PREAMBLE_PLANTED)
+    assert step.reply == PREAMBLE_STRAY_CR_NO_LF[cid]
+    # No LF anywhere in the reply, the CR is not its last byte, and the peer
+    # holds the connection open after one write: only the stray CR itself
+    # can end the op before the read timeout.
+    assert b"\n" not in step.reply
+    assert b"\r" in step.reply[:-1] and not step.reply.endswith(b"\r")
+    assert (step.chunk, step.delay, step.late) == (0, 0.0, b"")
+    assert (step.then, step.never) == (hl.hp.NONE, False)
+
+
+@pytest.mark.parametrize("fam", ["AUTH", "SELECT"])
+def test_preamble_crlf_split_stays_accepted(fam: str) -> None:
+    """The split `+OK\r` then `\n` reply is the negative control of the
+    stray-CR refusal: a CR as the last received byte still waits."""
+    c = next(c for c in CASES if c.id == f"{fam}-CRLF-SPLIT")
+    step = c.step(PREAMBLE_PLANTED)
+    assert step.reply == b"+OK\r\n" and step.chunk == len(b"+OK\r")
+    assert step.delay > 0 and step.then == hl.hp.NONE
+    assert not c.expect_close and c.reason == ""
 
 
 LINE_END = {"PLUS-LF-INSIDE": b"+O\nK\r\n", "PLUS-LF-END": b"+OK\n",

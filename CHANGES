@@ -1,5 +1,11 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Bugfix: a Redis AUTH/SELECT preamble reply line holding a CR not
+       followed by LF, with no LF after it, waited out the read timeout and
+       counted as timeout. Such a line now fails the operation at once and
+       counts as protocol; a reply split right after its CR still waits
+       for the LF.
+
     *) Bugfix: a Redis SET, lock, purge DEL or SCAN/SSCAN reply announcing
        a bulk string longer than the reply could ever be (past the reply
        buffer, past the purge walk's page limit, or a cursor longer than 20
