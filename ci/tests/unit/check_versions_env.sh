@@ -99,7 +99,7 @@ matrix_literals() {
                 # `- "a:b"` is not a key and never changes the owner stack. A
                 # trailing CR (CRLF file) counts as end of line. Documented
                 # limit: a quoted key with an escaped or doubled quote
-                # (`"a\"b":`, `'it''s':`) or an empty one is not recognised.
+                # (`"a\"b":` or a key with a doubled apostrophe) or an empty one is not recognised.
                 bare = "[A-Za-z0-9_-]+"
                 dq = "\"[^\"]+\""
                 sq = q "[^" q "]+" q
