@@ -1,5 +1,18 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Change: POST /_cache?url_file= now also refuses, with 403 and an
+       error-log line, a "%" not followed by two hex digits (nginx's
+       decoder dropped it, so "list.txt%" read "list.txt") and a file
+       whose hard-link count is not 1 (a hard link inside
+       cache_turbo_warm_dir could name a file outside it). The worker
+       needs read and search permission on cache_turbo_warm_dir and every
+       subdirectory used; keep them writable only by trusted users.
+
+    *) Bugfix: a cache_turbo_warm_dir path that cannot be a directory
+       because one of its components is a regular file (for example a
+       trailing slash after a file) passed nginx -t and failed every
+       ?url_file= request with 500; it now fails nginx -t.
+
     *) Change: POST /_cache?url_file= now requires the new
        cache_turbo_warm_dir directive and only reads a file beneath that
        directory. The argument is a path relative to it; an absolute path,

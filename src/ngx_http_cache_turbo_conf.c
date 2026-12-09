@@ -2855,15 +2855,18 @@ ngx_http_cache_turbo_warm_max(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 /* cache_turbo_warm_dir <dir> (HG-URLFILE-CONFINE). The directory an admin
  * ?url_file= list must live beneath. A relative value resolves against the
  * nginx prefix, like other nginx paths. An existing non-directory is a
- * config error; a missing directory is accepted (nginx does not require
- * root/alias to exist at config time either, and the directory is opened
- * afresh on every request, so a missing one is a clean per-request 500). */
+ * config error, and so is a path whose stat fails with ENOTDIR (a component
+ * is a regular file, e.g. a trailing slash after one: "/x/list.txt/"); a
+ * missing directory (ENOENT) is accepted (nginx does not require root/alias
+ * to exist at config time either, and the directory is opened afresh on
+ * every request, so a missing one is a clean per-request 500). */
 char *
 ngx_http_cache_turbo_warm_dir(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
     ngx_http_cache_turbo_loc_conf_t  *clcf = conf;
 
     u_char           *p;
+    ngx_err_t         err;
     ngx_str_t        *value, name;
     ngx_file_info_t   fi;
 
@@ -2891,9 +2894,14 @@ ngx_http_cache_turbo_warm_dir(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     p[name.len] = '\0';
     name.data = p;
 
-    if (ngx_file_info(name.data, &fi) != NGX_FILE_ERROR
-        && !ngx_is_dir(&fi))
-    {
+    if (ngx_file_info(name.data, &fi) == NGX_FILE_ERROR) {
+        err = ngx_errno;
+        if (err == NGX_ENOTDIR) {
+            return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, err,
+                "cache_turbo_warm_dir: \"%V\" is not a directory", &name);
+        }
+
+    } else if (!ngx_is_dir(&fi)) {
         return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
             "cache_turbo_warm_dir: \"%V\" is not a directory", &name);
     }

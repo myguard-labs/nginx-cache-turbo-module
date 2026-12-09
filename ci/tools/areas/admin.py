@@ -2150,7 +2150,8 @@ def test_warm_url_file_binary_no_crash(ng: Nginx, origin: Origin) -> None:
 # a different error code.
 _URLFILE_CONFINE_BODY = (
     '{"error":"warm url_file: path must be relative to cache_turbo_warm_dir, '
-    'without .. components, control bytes or symlinks"}\n')
+    'without .. components, control bytes, malformed %-escapes, symlinks or '
+    'hard links"}\n')
 
 
 def _urlfile_confine_fixture(ng: Nginx, tag: str) -> tuple[pathlib.Path, str]:
@@ -2217,10 +2218,15 @@ def test_warm_url_file_disabled_without_warm_dir(ng: Nginx, origin: Origin) -> N
 def test_warm_url_file_rejects_absolute_and_malformed(ng: Nginx, origin: Origin) -> None:
     """HG-URLFILE-CONFINE: an absolute path (outside or even inside the dir),
     an empty path or component, and NUL/control bytes (raw or %-encoded) are
-    refused lexically with 403 before any open."""
+    refused lexically with 403 before any open. HG-URLFILE-FOLLOWUP: a '%'
+    not followed by two hex digits is refused before decoding; nginx's
+    decoder would drop it, so each such case below would otherwise alias an
+    existing valid list ("<tag>.txt%" -> "<tag>.txt", "%zz<tag>.txt" ->
+    "zz<tag>.txt") and warm. A well-formed escape still decodes and warms."""
     tag = f"wcf-abs-{time.time()}"
     lists, outside = _urlfile_confine_fixture(ng, tag)
     (lists / f"{tag}.txt").write_text(f"/wc/{tag}\n")
+    (lists / f"zz{tag}.txt").write_text(f"/wc/{tag}\n")
     cases = {
         str(ng.root / outside): "absolute path",
         str(lists / f"{tag}.txt"): "absolute path",
@@ -2231,10 +2237,24 @@ def test_warm_url_file_rejects_absolute_and_malformed(ng: Nginx, origin: Origin)
         f"{tag}.txt%00": "control byte in path",
         f"{tag}%01.txt": "control byte in path",
         f"{tag}.txt%0A": "control byte in path",
+        f"{tag}.txt%": "malformed percent escape",
+        f"{tag}.txt%4": "malformed percent escape",
+        f"{tag}.txt%4z": "malformed percent escape",
+        f"{tag}%2G.txt": "malformed percent escape",
+        f"%zz{tag}.txt": "malformed percent escape",
     }
     for arg, why in cases.items():
         _assert_urlfile_refused(ng, origin, tag, arg, _URLFILE_CONFINE_BODY,
                                 f"warm url_file refused: {why}")
+
+    # control: complete escapes (a digit pair and a lowercase hex letter)
+    # decode to "<tag>.txt" and warm.
+    base = origin.hits_for(tag)
+    arg = f"%{ord(tag[0]):02x}{tag[1:]}%2etxt"
+    s, b, _ = fetch(ng.port, f"/_cache_wc?url_file={arg}", method="POST")
+    assert s == 200 and json.loads(b)["warmed"] == 1, f"control {arg!r}: {s} {b!r}"
+    assert wait_for(lambda: origin.hits_for(tag) == base + 1), \
+        f"control {arg!r} never reached origin"
 
 
 def test_warm_url_file_rejects_traversal(ng: Nginx, origin: Origin) -> None:
@@ -2293,10 +2313,43 @@ def test_warm_url_file_rejects_symlinks(ng: Nginx, origin: Origin) -> None:
         "nested in-dir url_file never reached origin"
 
 
+def test_warm_url_file_rejects_hardlink(ng: Nginx, origin: Origin) -> None:
+    """HG-URLFILE-HARDLINK-OWNER: the walk confines the name, not the inode.
+    A hard link inside the dir to a list outside it is refused with 403 and
+    an error-log line (no read, no warm), and so is any file whose link count
+    is not 1, even when every name sits inside the dir. A single-link list
+    in the same dir still warms (control: the refusal is the link count)."""
+    tag = f"wcf-hlink-{time.time()}"
+    lists, outside = _urlfile_confine_fixture(ng, tag)
+    out_link = lists / f"{tag}-out.hl"
+    in_target = lists / f"{tag}-in-target.txt"
+    in_target.write_text(f"/wc/{tag}\n")
+    in_link = lists / f"{tag}-in.hl"
+    for link, target in ((out_link, ng.root / outside), (in_link, in_target)):
+        link.unlink(missing_ok=True)
+        os.link(target, link)
+    assert out_link.stat().st_nlink == 2 and in_target.stat().st_nlink == 2
+    for arg in (out_link.name, in_link.name, in_target.name):
+        _assert_urlfile_refused(
+            ng, origin, tag, arg, _URLFILE_CONFINE_BODY,
+            "warm url_file refused: file link count is not 1 (hard link)")
+
+    single = lists / f"{tag}-single.txt"
+    single.write_text(f"/wc/{tag}\n")
+    assert single.stat().st_nlink == 1
+    base = origin.hits_for(tag)
+    s, b, _ = fetch(ng.port, f"/_cache_wc?url_file={single.name}", method="POST")
+    assert s == 200 and json.loads(b)["warmed"] == 1, f"control: {s} {b!r}"
+    assert wait_for(lambda: origin.hits_for(tag) == base + 1), \
+        "single-link url_file never reached origin"
+
+
 def test_warm_dir_config_check(ng: Nginx) -> None:
     """HG-URLFILE-CONFINE: cache_turbo_warm_dir naming an existing
     non-directory fails nginx -t; a duplicate fails; a missing directory is
-    accepted (like root/alias, it is opened per request)."""
+    accepted (like root/alias, it is opened per request). HG-URLFILE-FOLLOWUP:
+    a path whose stat fails with ENOTDIR (a trailing slash after a regular
+    file, or a component below one) fails nginx -t as well."""
     anchor = "cache_turbo_warm_dir warm-lists;"
     assert anchor in nginx_config(
         ng.root, ng.port, ng.module, ng.origin_port, 1, ng.redis_port,
@@ -2310,6 +2363,12 @@ def test_warm_dir_config_check(ng: Nginx) -> None:
         anchor, f"cache_turbo_warm_dir {regular};", 1))
     assert r.returncode != 0, f"non-directory warm_dir accepted:\n{r.stdout}"
     assert "is not a directory" in r.stdout, r.stdout
+
+    for bad in (f"{regular}/", f"{regular}/sub"):
+        r = _config_test_result(ng, lambda c, bad=bad: c.replace(
+            anchor, f"cache_turbo_warm_dir {bad};", 1))
+        assert r.returncode != 0, f"warm_dir {bad!r} accepted:\n{r.stdout}"
+        assert "is not a directory" in r.stdout, r.stdout
 
     r = _config_test_result(ng, lambda c: c.replace(
         anchor, anchor + " " + anchor, 1))
