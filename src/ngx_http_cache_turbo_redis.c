@@ -3018,6 +3018,20 @@ ngx_http_cache_turbo_redis_read_preamble(ngx_event_t *rev)
         while (p < last && seen < op->preamble_replies) {
             u_char *crlf = ngx_strlchr(p, last, LF);
             if (crlf == NULL) {
+                /* No LF yet. A CR before the last received byte is not
+                 * followed by LF, so it can never be this line's CRLF and
+                 * more bytes cannot repair the line: refuse it now instead
+                 * of waiting out the read timeout or the full buffer
+                 * (CT-REDIS-PREAMBLE-STRAY-CR). A CR as the last byte may
+                 * still meet its LF. This holds for a "-" line too. */
+                if (ngx_strlchr(p, last - 1, CR) != NULL) {
+                    ngx_log_error(NGX_LOG_ERR, c->log, 0,
+                        "cache_turbo: redis AUTH/SELECT reply malformed");
+                    ngx_http_cache_turbo_l2_reason(op,
+                        NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+                    ngx_http_cache_turbo_redis_op_fail(op);
+                    return;
+                }
                 break;                 /* partial line: read more */
             }
             if (*p == '-') {
