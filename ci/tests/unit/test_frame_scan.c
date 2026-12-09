@@ -926,12 +926,13 @@ test_frame_bulk_len_vs_room(void)
     free(buf);
 }
 
-/* CT-REDIS-LEN-OVER-MAX-WAIT: frame_scan() refuses a SCAN cursor length past
- * CURSOR_MAX (20 digits) once its length line is in, dribbled one byte at a
- * time; a 20-digit cursor, and a long bulk anywhere but the cursor slot,
- * still wait. *at is the byte count that produced the verdict. */
+/* Feed `wire` to one op, first `first` bytes and then one more byte per
+ * call (first == strlen(wire): a single complete buffer), until a verdict
+ * other than NGX_AGAIN. *at is the byte count that produced the verdict;
+ * *next_off is *next's offset on NGX_OK, else 0. */
 static ngx_int_t
-scan_verdict_at(const char *wire, size_t reply_max, size_t *at)
+scan_run(const char *wire, size_t reply_max, size_t first, size_t *at,
+    size_t *next_off)
 {
     ngx_http_cache_turbo_redis_op_t  op;
     ngx_pool_t                       pool;
@@ -945,12 +946,16 @@ scan_verdict_at(const char *wire, size_t reply_max, size_t *at)
     op.pool = &pool;
     op.rpool = &pool;
     op.reply_max = reply_max;
+    *next_off = 0;
 
-    for (delivered = 1; delivered <= total; delivered++) {
+    for (delivered = first; delivered <= total; delivered++) {
         buf = heap_fixture(wire, delivered);
         op.rbuf = buf;
         op.rlen = delivered;
         rc = ngx_http_cache_turbo_redis_frame_scan(&op, &next);
+        if (rc == NGX_OK) {
+            *next_off = (size_t) (next - buf);
+        }
         free(buf);
         if (rc != NGX_AGAIN) {
             break;
@@ -959,6 +964,18 @@ scan_verdict_at(const char *wire, size_t reply_max, size_t *at)
     *at = delivered;
 
     return rc;
+}
+
+/* CT-REDIS-LEN-OVER-MAX-WAIT: frame_scan() refuses a SCAN cursor length past
+ * CURSOR_MAX (20 digits) once its length line is in, dribbled one byte at a
+ * time; a 20-digit cursor, and a long bulk anywhere but the cursor slot,
+ * still wait. *at is the byte count that produced the verdict. */
+static ngx_int_t
+scan_verdict_at(const char *wire, size_t reply_max, size_t *at)
+{
+    size_t  next_off;
+
+    return scan_run(wire, reply_max, 1, at, &next_off);
 }
 
 static void
@@ -985,6 +1002,56 @@ test_scan_cursor_len_cap(void)
           "SCAN first key of a 2-key page is not a cursor");
     rc = scan_verdict_at("*2\r\n$1\r\n0\r\n$21\r\n", 0, &at);
     CHECK(rc == NGX_AGAIN, "SCAN second top-level element is not a cursor");
+}
+
+/* CT-REDIS-FRAME-SCAN-CURSOR-SLOT: the CURSOR_MAX cap holds only the first
+ * element of a top-level 2-element array. The second element of a *3 reply
+ * reaches the same "two outstanding" point at depth 0 but is no cursor: it
+ * frames complete in one buffer and dribbled one byte at a time (the resume
+ * path keeps the top-level count across fill() calls). */
+#define LONG21  "abcdefghijklmnopqrstu"
+
+static void
+scan_slot_case(const char *wire, ngx_int_t want, size_t want_at,
+    const char *msg)
+{
+    size_t     total, at, next_off;
+    ngx_int_t  rc;
+
+    total = strlen(wire);
+    rc = scan_run(wire, 0, total, &at, &next_off);
+    CHECK(rc == want
+          && (want != NGX_OK || (at == total && next_off == total)), msg);
+    rc = scan_run(wire, 0, 1, &at, &next_off);
+    CHECK(rc == want && at == want_at
+          && (want != NGX_OK || next_off == total), msg);
+}
+
+static void
+test_scan_cursor_slot_exact(void)
+{
+    static const char  three_second[] =
+        "*3\r\n$1\r\n0\r\n$21\r\n" LONG21 "\r\n$1\r\nx\r\n";
+    static const char  two_cursor[] =
+        "*2\r\n$21\r\n" LONG21 "\r\n*0\r\n";
+    static const char  two_second[] =
+        "*2\r\n$1\r\n0\r\n$21\r\n" LONG21 "\r\n";
+    static const char  three_first[] =
+        "*3\r\n$21\r\n" LONG21 "\r\n$1\r\n0\r\n$1\r\nx\r\n";
+    static const char  one_only[] = "*1\r\n$21\r\n" LONG21 "\r\n";
+
+    CHECK(strlen(LONG21) == NGX_HTTP_CACHE_TURBO_REDIS_CURSOR_MAX + 1,
+          "fixture: long bulk is one past CURSOR_MAX");
+    scan_slot_case(three_second, NGX_OK, sizeof(three_second) - 1,
+                   "*3 second element past CURSOR_MAX frames complete");
+    scan_slot_case(two_cursor, NGX_DECLINED, 9,
+                   "*2 cursor past CURSOR_MAX is refused at its length line");
+    scan_slot_case(two_second, NGX_OK, sizeof(two_second) - 1,
+                   "*2 second element past CURSOR_MAX frames complete");
+    scan_slot_case(three_first, NGX_OK, sizeof(three_first) - 1,
+                   "*3 first element past CURSOR_MAX frames complete");
+    scan_slot_case(one_only, NGX_OK, sizeof(one_only) - 1,
+                   "*1 element past CURSOR_MAX frames complete");
 }
 
 /* CT-REDIS-LEN-OVER-MAX-WAIT: fill() never grows rbuf past op->reply_max, so
@@ -1040,6 +1107,7 @@ main(void)
     test_scan_line_end_refused_at_once();
     test_frame_bulk_len_vs_room();
     test_scan_cursor_len_cap();
+    test_scan_cursor_slot_exact();
     test_scan_bulk_len_vs_reply_max();
 
     (void) fprintf(stderr, "%d checks, %d failed\n", checks, failures);

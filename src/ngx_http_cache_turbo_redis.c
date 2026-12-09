@@ -188,6 +188,10 @@ typedef struct {
     size_t                       frame_off;
     ngx_uint_t                   frame_remain[NGX_HTTP_CACHE_TURBO_REDIS_FRAME_MAX_DEPTH];
     ngx_uint_t                   frame_depth;
+    /* Element count the top-level array header announced; set by the
+     * frame_scan() prologue on every fresh walk, read only by its cursor
+     * cap (CT-REDIS-FRAME-SCAN-CURSOR-SLOT), so it needs no reset. */
+    ngx_uint_t                   frame_top;
 
     /* AUD-SCAN1: pool the reply buffer (and, on the SCAN walk, everything else
      * that only has to live for one page) is allocated from. It is op->pool for
@@ -3793,7 +3797,7 @@ ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end, size_t room,
 
 
 /*
- * Frame a top-level array reply (SMEMBERS / SCAN), same acceptance set and
+ * Frame a top-level array reply (SCAN / SSCAN), same acceptance set and
  * same *next contract as ngx_http_cache_turbo_redis_frame(NULL depth 0), but
  * resumable across fill() calls via op->frame_off / frame_remain / frame_depth
  * so a dribbled large array is framed in ONE linear pass instead of being
@@ -3811,7 +3815,7 @@ ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end, size_t room,
  *     checked as soon as a bulk length line is in: a bulk that would end
  *     past op->reply_max (fill() never grows rbuf beyond it; 0 = unset,
  *     MAX_REPLY alone) is the counterpart of frame()'s `room`, and the
- *     cursor -- the first element of the top-level 2-tuple -- may not
+ *     cursor -- the first element of a top-level 2-element array -- may not
  *     announce more than CURSOR_MAX digits.  Either reply could only ever
  *     run out the read timeout; parse_scan() refuses both shapes anyway.
  *   - same return values: NGX_OK with *next one byte past the reply,
@@ -3820,8 +3824,8 @@ ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end, size_t room,
  *     already malformed), then NGX_DECLINED for the reader to classify.
  *   - same mutations: this function and frame() are both read-only over
  *     [rbuf, rbuf+rlen) -- neither touches the bytes. The only new mutation is
- *     to op->frame_off/frame_remain/frame_depth, which are pure resume state
- *     private to this op and read by no one else.
+ *     to op->frame_off/frame_remain/frame_depth/frame_top, which are pure
+ *     resume state private to this op and read by no one else.
  *   - a resumed walk is byte-for-byte the SAME walk a fresh frame() call
  *     would perform on the same final buffer: every element this function
  *     confirms complete is one frame() would also confirm complete at the
@@ -3842,7 +3846,7 @@ ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end, size_t room,
  * Fresh-walk prologue for frame_scan(): runs exactly once per page, when
  * frame_depth == 0 && frame_off == 0 ("not currently inside an array").
  * Parses the top-level element exactly like the resume loop below would.
- * It must be an array ('*') for the resumable path -- SCAN/SMEMBERS replies
+ * It must be an array ('*') for the resumable path -- SCAN/SSCAN replies
  * are always arrays; anything else is handed to plain frame() by the
  * caller-side convention (both callers only ever hit this on the '*' reply).
  *
@@ -3891,9 +3895,39 @@ ngx_http_cache_turbo_redis_frame_scan_prologue(
         return NGX_DECLINED;
     }
     op->frame_remain[0] = (ngx_uint_t) v;
+    op->frame_top = (ngx_uint_t) v;
     op->frame_depth = 1;
     op->frame_off = (size_t) (p - op->rbuf);
     *done = 0;
+
+    return NGX_OK;
+}
+
+
+/*
+ * frame_scan()'s two bulk caps (CT-REDIS-LEN-OVER-MAX-WAIT), checked once the
+ * length line of a bulk at depth d is in (it ends at crlf and announces v
+ * bytes): NGX_DECLINED when the bulk can never frame, else NGX_OK.  It cannot
+ * if it would end past op->reply_max, or if it is the SCAN cursor and
+ * announces more than CURSOR_MAX digits.  Only the first element of a
+ * top-level 2-element array is the cursor (CT-REDIS-FRAME-SCAN-CURSOR-SLOT);
+ * any other top-level count fails parse_scan() anyway.
+ */
+static ngx_int_t
+ngx_http_cache_turbo_redis_frame_scan_bulk_cap(
+    ngx_http_cache_turbo_redis_op_t *op, ngx_uint_t d, u_char *crlf,
+    ngx_int_t v)
+{
+    if (d == 0 && op->frame_top == 2 && op->frame_remain[0] == 2
+        && v > NGX_HTTP_CACHE_TURBO_REDIS_CURSOR_MAX)
+    {
+        return NGX_DECLINED;
+    }
+    if (op->reply_max != 0
+        && (size_t) (crlf + 2 - op->rbuf) + (size_t) v + 2 > op->reply_max)
+    {
+        return NGX_DECLINED;
+    }
 
     return NGX_OK;
 }
@@ -3974,14 +4008,9 @@ ngx_http_cache_turbo_redis_frame_scan(ngx_http_cache_turbo_redis_op_t *op,
             if ((size_t) v > NGX_HTTP_CACHE_TURBO_REDIS_MAX_REPLY) {
                 return NGX_DECLINED;
             }
-            /* CT-REDIS-LEN-OVER-MAX-WAIT: refuse now what can never frame.
-             * d == 0 with two elements outstanding is the cursor of a SCAN
-             * 2-tuple (any other top-level count fails parse_scan()). */
-            if ((d == 0 && op->frame_remain[0] == 2
-                 && v > NGX_HTTP_CACHE_TURBO_REDIS_CURSOR_MAX)
-                || (op->reply_max != 0
-                    && (size_t) (crlf + 2 - op->rbuf) + (size_t) v + 2
-                       > op->reply_max))
+            /* CT-REDIS-LEN-OVER-MAX-WAIT: refuse now what can never frame. */
+            if (ngx_http_cache_turbo_redis_frame_scan_bulk_cap(op, d, crlf, v)
+                != NGX_OK)
             {
                 return NGX_DECLINED;
             }
