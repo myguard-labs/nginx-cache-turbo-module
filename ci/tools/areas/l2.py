@@ -5899,13 +5899,15 @@ def _admin_warm_abort_site(ng: Nginx) -> AbortSite:
         arrange=lambda rig: lists.mkdir(parents=True, exist_ok=True),
         prime=False,
         method="POST",
-        target=lambda uri: f"/_ab_warm?url_file={path(uri)}",
+        # HG-URLFILE-CONFINE: url_file is relative to cache_turbo_warm_dir.
+        target=lambda uri: f"/_ab_warm?url_file={path(uri).name}",
         verify=verify,
         main_extra="thread_pool cache_turbo_warm threads=1 max_queue=64;",
         server_extra="""location = /_ab_warm {
             cache_turbo_admin abort;
+            cache_turbo_warm_dir %s;
             aio threads=cache_turbo_warm;
-        }""",
+        }""" % lists,
     )
 
 

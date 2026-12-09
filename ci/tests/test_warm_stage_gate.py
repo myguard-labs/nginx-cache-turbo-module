@@ -21,7 +21,10 @@ class WarmStageGate(unittest.TestCase):
 
             def fetch(_port, path, **kwargs):
                 if kwargs.get("method") == "POST":
-                    source = pathlib.Path(path.split("url_file=", 1)[1])
+                    # url_file is relative to cache_turbo_warm_dir
+                    # (root/warm-lists on /_cache_wc).
+                    source = (ng.root / "warm-lists"
+                              / path.split("url_file=", 1)[1])
                     entered = source.with_name(source.name + ".entered")
                     wait = source.with_name(source.name + ".wait")
                     paths.append((entered, wait))

@@ -1088,6 +1088,9 @@ ngx_http_cache_turbo_merge_zone_and_lock(
     ngx_conf_merge_value(conf->warm_max, prev->warm_max,
                          NGX_HTTP_CACHE_TURBO_WARM_MAX_DEFAULT);
 
+    /* HG-URLFILE-CONFINE: unset stays empty, which refuses ?url_file=. */
+    ngx_conf_merge_str_value(conf->warm_dir, prev->warm_dir, "");
+
     /* v10: cold-miss single-flight defaults ON — concurrent first-hits for one
      * cold key collapse to a single origin fetch; the rest wait up to
      * lock_timeout (default 5s) and serve the filled entry. */
@@ -2844,6 +2847,60 @@ ngx_http_cache_turbo_warm_max(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     }
 
     clcf->warm_max = n;
+
+    return NGX_CONF_OK;
+}
+
+
+/* cache_turbo_warm_dir <dir> (HG-URLFILE-CONFINE). The directory an admin
+ * ?url_file= list must live beneath. A relative value resolves against the
+ * nginx prefix, like other nginx paths. An existing non-directory is a
+ * config error; a missing directory is accepted (nginx does not require
+ * root/alias to exist at config time either, and the directory is opened
+ * afresh on every request, so a missing one is a clean per-request 500). */
+char *
+ngx_http_cache_turbo_warm_dir(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_http_cache_turbo_loc_conf_t  *clcf = conf;
+
+    u_char           *p;
+    ngx_str_t        *value, name;
+    ngx_file_info_t   fi;
+
+    if (clcf->warm_dir.data != NULL) {
+        return "is duplicate";
+    }
+
+    value = cf->args->elts;
+    name = value[1];
+
+    if (name.len == 0) {
+        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
+            "cache_turbo_warm_dir: empty directory");
+    }
+
+    if (ngx_conf_full_name(cf->cycle, &name, 0) != NGX_OK) {
+        return NGX_CONF_ERROR;
+    }
+
+    p = ngx_pnalloc(cf->pool, name.len + 1);
+    if (p == NULL) {
+        return NGX_CONF_ERROR;
+    }
+    ngx_memcpy(p, name.data, name.len);
+    p[name.len] = '\0';
+    name.data = p;
+
+    if (ngx_file_info(name.data, &fi) != NGX_FILE_ERROR
+        && !ngx_is_dir(&fi))
+    {
+        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
+            "cache_turbo_warm_dir: \"%V\" is not a directory", &name);
+    }
+
+    clcf->warm_dir = name;
+
+    (void) cmd;
 
     return NGX_CONF_OK;
 }

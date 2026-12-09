@@ -58,7 +58,12 @@ typedef struct {
     const char         *file_error;
     ngx_err_t           file_errno;
     ssize_t             nread;
+    /* nul: "<warm_dir>/<rel>" for logs and the TEST_FAULTS gates only; the
+     * file is opened as rel beneath the dir fd, never through nul. */
     u_char             *nul;
+    u_char             *dir;
+    u_char             *rel;
+    unsigned            symlink:1;
 } ngx_http_cache_turbo_warm_file_ctx_t;
 
 static ngx_int_t ngx_http_cache_turbo_warm_file_start(ngx_http_request_t *r,
@@ -1072,6 +1077,83 @@ ngx_http_cache_turbo_warm_file_read_error(ngx_http_request_t *r)
 
 
 static ngx_int_t
+ngx_http_cache_turbo_warm_file_disabled_error(ngx_http_request_t *r)
+{
+    ngx_str_t  body;
+
+    ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+        "cache_turbo: warm url_file refused: cache_turbo_warm_dir is not set");
+    ngx_str_set(&body,
+        "{\"error\":\"warm url_file: disabled (cache_turbo_warm_dir not "
+        "set)\"}\n");
+    return ngx_http_cache_turbo_send_json(r, NGX_HTTP_FORBIDDEN, &body);
+}
+
+
+static ngx_int_t
+ngx_http_cache_turbo_warm_file_confine_error(ngx_http_request_t *r,
+    const char *why)
+{
+    ngx_str_t  body;
+
+    ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+        "cache_turbo: warm url_file refused: %s", why);
+    ngx_str_set(&body,
+        "{\"error\":\"warm url_file: path must be relative to "
+        "cache_turbo_warm_dir, without .. components, control bytes or "
+        "symlinks\"}\n");
+    return ngx_http_cache_turbo_send_json(r, NGX_HTTP_FORBIDDEN, &body);
+}
+
+
+/* HG-URLFILE-CONFINE: purely lexical check of the decoded ?url_file= path,
+ * done on the event loop before any filesystem access. Returns NULL when
+ * the path may be opened beneath cache_turbo_warm_dir, else the reason for
+ * the error log. Symlinks are refused later by the O_NOFOLLOW walk. */
+static const char *
+ngx_http_cache_turbo_warm_file_rel_check(const u_char *p, size_t len)
+{
+    const u_char  *q, *last, *start;
+
+    if (len == 0) {
+        return "empty path";
+    }
+
+    if (p[0] == '/') {
+        return "absolute path";
+    }
+
+    last = p + len;
+
+    for (q = p; q < last; q++) {
+        if (*q < 0x20 || *q == 0x7f) {
+            return "control byte in path";
+        }
+    }
+
+    start = p;
+
+    for (q = p; q <= last; q++) {
+        if (q < last && *q != '/') {
+            continue;
+        }
+
+        if (q == start) {
+            return "empty path component";
+        }
+
+        if (q - start == 2 && start[0] == '.' && start[1] == '.') {
+            return "\"..\" path component";
+        }
+
+        start = q + 1;
+    }
+
+    return NULL;
+}
+
+
+static ngx_int_t
 ngx_http_cache_turbo_warm_file_schedule_error(ngx_http_request_t *r)
 {
     ngx_str_t  body;
@@ -1090,7 +1172,10 @@ static ngx_int_t
 ngx_http_cache_turbo_warm_file_start(ngx_http_request_t *r, ngx_str_t *path,
     ngx_int_t warm_max)
 {
-    u_char           *nul;
+    u_char                                *nul, *rel, *dst, *src;
+    size_t                                 rel_len;
+    const char                            *why;
+    ngx_http_cache_turbo_loc_conf_t       *ctcf;
     ngx_http_cache_turbo_warm_file_ctx_t  *ctx;
 #if (NGX_THREADS)
     u_char                    *buf;
@@ -1100,12 +1185,38 @@ ngx_http_cache_turbo_warm_file_start(ngx_http_request_t *r, ngx_str_t *path,
     ngx_http_core_loc_conf_t  *clcf;
 #endif
 
-    nul = ngx_pnalloc(r->pool, path->len + 1);
+    /* HG-URLFILE-CONFINE: no directory, no file read. Refused before any
+     * filesystem access or thread-pool prerequisite check. */
+    ctcf = ngx_http_get_module_loc_conf(r, ngx_http_cache_turbo_module);
+    if (ctcf->warm_dir.len == 0) {
+        return ngx_http_cache_turbo_warm_file_disabled_error(r);
+    }
+
+    /* Percent-decode once, then check the decoded bytes: %2e%2e, %2f and
+     * %00 are judged as the "..", "/" and NUL they become. */
+    rel = ngx_pnalloc(r->pool, path->len + 1);
+    if (rel == NULL) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+    dst = rel;
+    src = path->data;
+    ngx_unescape_uri(&dst, &src, path->len, 0);
+    rel_len = (size_t) (dst - rel);
+
+    why = ngx_http_cache_turbo_warm_file_rel_check(rel, rel_len);
+    if (why != NULL) {
+        return ngx_http_cache_turbo_warm_file_confine_error(r, why);
+    }
+    rel[rel_len] = '\0';
+
+    nul = ngx_pnalloc(r->pool, ctcf->warm_dir.len + 1 + rel_len + 1);
     if (nul == NULL) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
-    ngx_memcpy(nul, path->data, path->len);
-    nul[path->len] = '\0';
+    dst = ngx_cpymem(nul, ctcf->warm_dir.data, ctcf->warm_dir.len);
+    *dst++ = '/';
+    dst = ngx_cpymem(dst, rel, rel_len);
+    *dst = '\0';
 
     ctx = ngx_pcalloc(r->pool, sizeof(ngx_http_cache_turbo_warm_file_ctx_t));
     if (ctx == NULL) {
@@ -1115,6 +1226,8 @@ ngx_http_cache_turbo_warm_file_start(ngx_http_request_t *r, ngx_str_t *path,
     ctx->r = r;
     ctx->warm_max = warm_max;
     ctx->nul = nul;
+    ctx->dir = ctcf->warm_dir.data;
+    ctx->rel = rel;
     ctx->path = *path;
 #if (NGX_THREADS)
     clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
@@ -1247,6 +1360,82 @@ ngx_http_cache_turbo_warm_file_test_delay(
 #define ngx_http_cache_turbo_warm_file_test_delay(ctx, stage)
 #endif
 
+/* HG-URLFILE-CONFINE: open ctx->rel beneath ctx->dir one component at a
+ * time with O_NOFOLLOW, so a symlink anywhere in rel (intermediate or final)
+ * fails (reported as ELOOP) instead of being followed out of the directory.
+ * rel was already refused if absolute or holding a ".." or empty component,
+ * so the walk cannot climb above the directory fd. The configured directory
+ * itself is operator-trusted and opened normally. Runs on a thread-pool
+ * thread. */
+static ngx_fd_t
+ngx_http_cache_turbo_warm_file_open_beneath(
+    ngx_http_cache_turbo_warm_file_ctx_t *ctx)
+{
+    int          dfd, fd;
+    u_char      *p, *slash;
+    ngx_err_t    err = 0;
+    struct stat  st;
+
+    dfd = open((const char *) ctx->dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd == -1) {
+        ctx->file_errno = ngx_errno;
+        ctx->file_error = "open";
+        return NGX_INVALID_FILE;
+    }
+
+    p = ctx->rel;
+
+    for ( ;; ) {
+        slash = (u_char *) ngx_strchr(p, '/');
+        if (slash == NULL) {
+            break;
+        }
+
+        *slash = '\0';
+        fd = openat(dfd, (const char *) p,
+                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK
+                    | O_CLOEXEC);
+        err = ngx_errno;
+
+        /* Linux reports a symlinked intermediate directory opened with
+         * O_DIRECTORY|O_NOFOLLOW as ENOTDIR, not ELOOP: tell it apart from
+         * a regular file in the path with an lstat-style fstatat. */
+        if (fd == -1 && err == NGX_ENOTDIR
+            && fstatat(dfd, (const char *) p, &st, AT_SYMLINK_NOFOLLOW) == 0
+            && S_ISLNK(st.st_mode))
+        {
+            err = NGX_ELOOP;
+        }
+
+        *slash = '/';
+        (void) close(dfd);
+
+        if (fd == -1) {
+            goto failed;
+        }
+
+        dfd = fd;
+        p = slash + 1;
+    }
+
+    fd = openat(dfd, (const char *) p,
+                O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    err = ngx_errno;
+    (void) close(dfd);
+
+    if (fd != -1) {
+        return fd;
+    }
+
+failed:
+
+    ctx->file_errno = err;
+    ctx->file_error = "open";
+    ctx->symlink = (err == NGX_ELOOP);
+    return NGX_INVALID_FILE;
+}
+
+
 static void
 ngx_http_cache_turbo_warm_file_thread_handler(void *data, ngx_log_t *log)
 {
@@ -1256,11 +1445,8 @@ ngx_http_cache_turbo_warm_file_thread_handler(void *data, ngx_log_t *log)
 
     ctx = data;
     ngx_http_cache_turbo_warm_file_test_delay(ctx, "open");
-    fd = ngx_open_file(ctx->nul, NGX_FILE_RDONLY | NGX_FILE_NONBLOCK,
-                       NGX_FILE_OPEN, 0);
+    fd = ngx_http_cache_turbo_warm_file_open_beneath(ctx);
     if (fd == NGX_INVALID_FILE) {
-        ctx->file_errno = ngx_errno;
-        ctx->file_error = "open";
         return;
     }
 
@@ -1342,7 +1528,10 @@ ngx_http_cache_turbo_warm_file_thread_event(ngx_event_t *ev)
         return;
     }
     CT_PARK_CHECK_SLOT(r, ctx, "warm_file_start")
-    if (ctx->file_error) {
+    if (ctx->symlink) {
+        rc = ngx_http_cache_turbo_warm_file_confine_error(r,
+                 "symlink in path");
+    } else if (ctx->file_error) {
         ngx_log_error(NGX_LOG_ERR, r->connection->log, ctx->file_errno,
             "cache_turbo: warm url_file \"%s\" failed at %s",
             ctx->nul, ctx->file_error);

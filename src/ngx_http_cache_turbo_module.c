@@ -328,6 +328,16 @@ static ngx_command_t  ngx_http_cache_turbo_commands[] = {
       0,
       NULL },
 
+    /* HG-URLFILE-CONFINE: the directory ?url_file= is confined to. Unset
+     * (default) refuses ?url_file= with 403; see
+     * ngx_http_cache_turbo_warm_dir(). */
+    { ngx_string("cache_turbo_warm_dir"),
+      NGX_HTTP_LOC_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_TAKE1,
+      ngx_http_cache_turbo_warm_dir,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      0,
+      NULL },
+
     { ngx_string("cache_turbo_lock"),
       NGX_HTTP_LOC_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_FLAG,
       ngx_conf_set_flag_slot,

@@ -42,6 +42,9 @@ run_mutant() {
 
 run_mutant CTRL_ERROR_HELPERS_WARM_STATUS \
 	'warm prerequisite response must use HTTP 500' 'warm status'
+run_mutant CTRL_ERROR_HELPERS_WARM_DISABLED_STATUS \
+	'warm url_file without cache_turbo_warm_dir must use HTTP 403' \
+	'warm disabled status'
 run_mutant CTRL_ERROR_HELPERS_WARM_BODY \
 	'warm prerequisite response body must retain its exact JSON contract' \
 	'warm response body'

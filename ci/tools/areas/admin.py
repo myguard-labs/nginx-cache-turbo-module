@@ -22,6 +22,7 @@ from test_runtime_base import (
     _admin_stat,
     _config_test_result,
     _errlog_level,
+    _errlog_window_start,
     _redis_conns_received,
 )
 
@@ -1868,7 +1869,7 @@ def test_warm_url_file_populates(ng: Nginx, origin: Origin) -> None:
     list_path.write_text(f"{a}\n{b_uri}\n")
 
     base = origin.hits_for(tag)
-    s, body, _ = fetch(ng.port, f"/_cache_wc?url_file={list_path}", method="POST")
+    s, body, _ = fetch(ng.port, f"/_cache_wc?url_file={list_path.name}", method="POST")
     assert s == 200, f"warm url_file status {s}: {body!r}"
     assert json.loads(body)["warmed"] == 2, f"warmed count: {body}"
     assert wait_for(lambda: origin.hits_for(tag) == base + 2), \
@@ -1906,7 +1907,7 @@ def test_warm_url_file_no_trailing_newline(ng: Nginx, origin: Origin) -> None:
     list_path.write_text(uri)
 
     base = origin.hits_for(tag)
-    s, body, _ = fetch(ng.port, f"/_cache_wc?url_file={list_path}", method="POST")
+    s, body, _ = fetch(ng.port, f"/_cache_wc?url_file={list_path.name}", method="POST")
     assert s == 200, f"warm url_file(no newline) status {s}: {body!r}"
     assert json.loads(body)["warmed"] == 1, f"warmed count: {body}"
     assert wait_for(lambda: origin.hits_for(tag) == base + 1), \
@@ -1931,7 +1932,7 @@ def test_warm_url_file_bound_enforced(ng: Nginx, origin: Origin) -> None:
     list_path.write_text("\n".join(uris) + "\n")
 
     base = origin.hits_for(tag)
-    s, body, _ = fetch(ng.port, f"/_cache_wc?url_file={list_path}", method="POST")
+    s, body, _ = fetch(ng.port, f"/_cache_wc?url_file={list_path.name}", method="POST")
     assert s == 200, f"warm url_file status {s}: {body!r}"
     assert json.loads(body)["warmed"] == 3, f"warmed count: {body}"
     time.sleep(0.5)
@@ -1956,7 +1957,7 @@ def test_warm_url_file_empty(ng: Nginx, origin: Origin) -> None:
     assert list_path.stat().st_size == 0
 
     base = origin.hits_for(tag)
-    s, b, h = fetch(ng.port, f"/_cache_wc?url_file={list_path}", method="POST")
+    s, b, h = fetch(ng.port, f"/_cache_wc?url_file={list_path.name}", method="POST")
     assert s == 200, f"empty url_file status {s}: {b!r}"
     assert "application/json" in h.get("content-type", ""), h.get("content-type")
     assert json.loads(b)["warmed"] == 0, f"empty url_file warmed something: {b}"
@@ -1973,7 +1974,7 @@ def test_warm_url_file_missing(ng: Nginx) -> None:
     """P5-2-p0: a nonexistent url_file path is a clean 500 with a JSON error,
     never a crash and never a silently-empty warm (which would misreport
     success)."""
-    s, b, h = fetch(ng.port, "/_cache_wc?url_file=/nonexistent/path/does-not-exist",
+    s, b, h = fetch(ng.port, "/_cache_wc?url_file=does-not-exist",
                      method="POST")
     assert s == 500, f"missing url_file returned {s}, expected 500: {b!r}"
     assert "application/json" in h.get("content-type", ""), h.get("content-type")
@@ -1999,7 +2000,7 @@ def test_warm_url_file_fifo_does_not_block_worker(ng: Nginx) -> None:
     def _timed_fifo_fetch():
         started = time.monotonic()
         result = fetch(
-            ng.port, f"/_cache_wc?url_file={fifo_path}", None, "POST")
+            ng.port, f"/_cache_wc?url_file={fifo_path.name}", None, "POST")
         return result, time.monotonic() - started
 
     peer = threading.Thread(target=_delayed_fifo_peer, daemon=True)
@@ -2045,7 +2046,7 @@ def test_warm_url_file_io_stages_run_off_event_loop(ng: Nginx) -> None:
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
                 try:
                     delayed = pool.submit(
-                        fetch, ng.port, f"/_cache_wc?url_file={list_path}",
+                        fetch, ng.port, f"/_cache_wc?url_file={list_path.name}",
                         method="POST", timeout=completion_timeout)
                     deadline = time.monotonic() + completion_timeout
                     while not entered.is_file() and not delayed.done() \
@@ -2094,7 +2095,7 @@ def test_warm_url_file_oversize_rejected(ng: Nginx) -> None:
     list_path.write_text(("/wc/oversize-line\n") * 6000)   # ~108 KB > 64 KiB cap
     assert list_path.stat().st_size > 64 * 1024
 
-    s, b, h = fetch(ng.port, f"/_cache_wc?url_file={list_path}", method="POST")
+    s, b, h = fetch(ng.port, f"/_cache_wc?url_file={list_path.name}", method="POST")
     assert s == 500, f"oversize url_file returned {s}, expected 500: {b!r}"
     assert "application/json" in h.get("content-type", ""), h.get("content-type")
     assert "error" in json.loads(b), f"expected an error body, got {b!r}"
@@ -2110,7 +2111,7 @@ def test_warm_url_file_overlong_line_rejected(ng: Nginx) -> None:
     list_path = ng.root / "warm-lists" / "warm-list-longline.txt"
     list_path.write_text("/wc/" + "a" * 3000)   # no newline; single overlong line
 
-    s, b, h = fetch(ng.port, f"/_cache_wc?url_file={list_path}", method="POST")
+    s, b, h = fetch(ng.port, f"/_cache_wc?url_file={list_path.name}", method="POST")
     assert s == 500, f"overlong-line url_file returned {s}, expected 500: {b!r}"
     assert "application/json" in h.get("content-type", ""), h.get("content-type")
     assert "error" in json.loads(b), f"expected an error body, got {b!r}"
@@ -2128,7 +2129,7 @@ def test_warm_url_file_binary_no_crash(ng: Nginx, origin: Origin) -> None:
     list_path.write_bytes(bytes(range(256)) * 4)   # includes NUL, no newline
 
     base = origin.hits_for(tag)
-    s, b, h = fetch(ng.port, f"/_cache_wc?url_file={list_path}", method="POST")
+    s, b, h = fetch(ng.port, f"/_cache_wc?url_file={list_path.name}", method="POST")
     assert s in (200, 500), f"binary url_file returned {s}: {b!r}"
     assert "application/json" in h.get("content-type", ""), h.get("content-type")
     if s == 200:
@@ -2140,6 +2141,184 @@ def test_warm_url_file_binary_no_crash(ng: Nginx, origin: Origin) -> None:
     # this is the actual "did not crash" oracle.
     s2, _, _ = fetch(ng.port, "/_cache_wc")
     assert s2 == 200, f"worker unresponsive after binary url_file (status {s2})"
+
+
+# HG-URLFILE-CONFINE: ?url_file= is a local-file read capability, so it is
+# confined to cache_turbo_warm_dir (root/warm-lists on /_cache_wc; unset on
+# /_cache). Every refusal below plants a VALID list the base code would warm,
+# so a refusal that regressed shows up as a warm (origin hit, 200), not just
+# a different error code.
+_URLFILE_CONFINE_BODY = (
+    '{"error":"warm url_file: path must be relative to cache_turbo_warm_dir, '
+    'without .. components, control bytes or symlinks"}\n')
+
+
+def _urlfile_confine_fixture(ng: Nginx, tag: str) -> tuple[pathlib.Path, str]:
+    """A valid one-URL list OUTSIDE the warm dir (root/outside-<tag>.txt) and
+    the warm-lists dir itself. Returns (warm dir, outside list name)."""
+    lists = ng.root / "warm-lists"
+    lists.mkdir(exist_ok=True)
+    outside = ng.root / f"outside-{tag}.txt"
+    outside.write_text(f"/wc/{tag}\n")
+    return lists, outside.name
+
+
+def _assert_urlfile_refused(ng: Nginx, origin: Origin, tag: str, arg: str,
+                            body: str, log_line: str,
+                            admin: str = "/_cache_wc") -> None:
+    """POST ?url_file=<arg> (sent verbatim, already percent-encoded where the
+    caller wants it) must answer 403 with exactly `body`, log `log_line` in
+    this request's error-log window and fire no warm subrequest."""
+    base = origin.hits_for(tag)
+    log0 = _errlog_window_start(ng)
+    s, b, h = fetch(ng.port, f"{admin}?url_file={arg}", method="POST")
+    assert s == 403, f"url_file={arg!r} returned {s}, expected 403: {b!r}"
+    assert "application/json" in h.get("content-type", ""), h.get("content-type")
+    assert b == body, f"url_file={arg!r} body {b!r}"
+    assert wait_for(lambda: log_line in _errlog_since(ng, log0)), \
+        f"url_file={arg!r}: no error-log line {log_line!r}"
+    time.sleep(0.2)
+    assert origin.hits_for(tag) == base, f"url_file={arg!r} still warmed"
+
+
+def _errlog_since(ng: Nginx, offset: int) -> str:
+    log = ng.root / "logs" / "error.log"
+    try:
+        with log.open("rb") as fh:
+            fh.seek(offset)
+            return fh.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def test_warm_url_file_disabled_without_warm_dir(ng: Nginx, origin: Origin) -> None:
+    """HG-URLFILE-CONFINE: /_cache sets no cache_turbo_warm_dir, so ?url_file=
+    is refused before any filesystem access: 403, the exact disabled body and
+    one error-log line, even for a valid list inside root/warm-lists that
+    /_cache_wc would warm (positive control below)."""
+    tag = f"wcf-unset-{time.time()}"
+    lists, _ = _urlfile_confine_fixture(ng, tag)
+    (lists / f"{tag}.txt").write_text(f"/wc/{tag}\n")
+    for arg in (f"{tag}.txt", str(lists / f"{tag}.txt")):
+        _assert_urlfile_refused(
+            ng, origin, tag, arg,
+            '{"error":"warm url_file: disabled (cache_turbo_warm_dir not set)"}\n',
+            "warm url_file refused: cache_turbo_warm_dir is not set",
+            admin="/_cache")
+
+    # control: the same file through the location that sets the dir warms.
+    base = origin.hits_for(tag)
+    s, b, _ = fetch(ng.port, f"/_cache_wc?url_file={tag}.txt", method="POST")
+    assert s == 200 and json.loads(b)["warmed"] == 1, f"control: {s} {b!r}"
+    assert wait_for(lambda: origin.hits_for(tag) == base + 1), \
+        "control warm never reached origin"
+
+
+def test_warm_url_file_rejects_absolute_and_malformed(ng: Nginx, origin: Origin) -> None:
+    """HG-URLFILE-CONFINE: an absolute path (outside or even inside the dir),
+    an empty path or component, and NUL/control bytes (raw or %-encoded) are
+    refused lexically with 403 before any open."""
+    tag = f"wcf-abs-{time.time()}"
+    lists, outside = _urlfile_confine_fixture(ng, tag)
+    (lists / f"{tag}.txt").write_text(f"/wc/{tag}\n")
+    cases = {
+        str(ng.root / outside): "absolute path",
+        str(lists / f"{tag}.txt"): "absolute path",
+        f"%2F{tag}.txt": "absolute path",
+        "": "empty path",
+        f"sub//{tag}.txt": "empty path component",
+        f"{tag}.txt/": "empty path component",
+        f"{tag}.txt%00": "control byte in path",
+        f"{tag}%01.txt": "control byte in path",
+        f"{tag}.txt%0A": "control byte in path",
+    }
+    for arg, why in cases.items():
+        _assert_urlfile_refused(ng, origin, tag, arg, _URLFILE_CONFINE_BODY,
+                                f"warm url_file refused: {why}")
+
+
+def test_warm_url_file_rejects_traversal(ng: Nginx, origin: Origin) -> None:
+    """HG-URLFILE-CONFINE: a ".." component is refused whether sent plain or
+    percent-encoded (%2e%2e, %2f): the argument is decoded once and the
+    decoded bytes are checked. A double-encoded %252e%252e decodes to the
+    literal name "%2e%2e%2f...", one component that does not exist inside
+    the dir, so it cannot climb either (no warm, not 200)."""
+    tag = f"wcf-dotdot-{time.time()}"
+    lists, outside = _urlfile_confine_fixture(ng, tag)
+    (lists / "sub").mkdir(exist_ok=True)
+    for arg in (f"../{outside}", f"sub/../../{outside}", f"%2e%2e/{outside}",
+                f"%2E%2E%2F{outside}", f"..%2f{outside}", "..",
+                f"sub/%2e%2e/../{outside}"):
+        _assert_urlfile_refused(ng, origin, tag, arg, _URLFILE_CONFINE_BODY,
+                                'warm url_file refused: ".." path component')
+
+    base = origin.hits_for(tag)
+    s, b, _ = fetch(ng.port, f"/_cache_wc?url_file=%252e%252e%252f{outside}",
+                    method="POST")
+    assert s == 500, f"double-encoded traversal returned {s}: {b!r}"
+    time.sleep(0.2)
+    assert origin.hits_for(tag) == base, "double-encoded traversal warmed"
+
+
+def test_warm_url_file_rejects_symlinks(ng: Nginx, origin: Origin) -> None:
+    """HG-URLFILE-CONFINE: the file is opened component by component with
+    O_NOFOLLOW, so a symlink is refused wherever it sits: as the final
+    component (pointing outside, and even pointing at an in-dir list) and as
+    an intermediate directory pointing outside. A real subdirectory still
+    works (control: the walk itself is not what refuses)."""
+    tag = f"wcf-link-{time.time()}"
+    lists, outside = _urlfile_confine_fixture(ng, tag)
+    inside = lists / f"{tag}-inside.txt"
+    inside.write_text(f"/wc/{tag}\n")
+    final_out = lists / f"{tag}-out.lnk"
+    final_in = lists / f"{tag}-in.lnk"
+    dir_out = lists / f"{tag}-dir.lnk"
+    for link, target in ((final_out, ng.root / outside), (final_in, inside),
+                         (dir_out, ng.root)):
+        link.unlink(missing_ok=True)
+        link.symlink_to(target)
+    for arg in (final_out.name, final_in.name, f"{dir_out.name}/{outside}"):
+        _assert_urlfile_refused(ng, origin, tag, arg, _URLFILE_CONFINE_BODY,
+                                "warm url_file refused: symlink in path")
+
+    # control: a nested real directory walks and warms.
+    sub = lists / f"{tag}-real"
+    sub.mkdir(exist_ok=True)
+    (sub / "list.txt").write_text(f"/wc/{tag}\n")
+    base = origin.hits_for(tag)
+    s, b, _ = fetch(ng.port, f"/_cache_wc?url_file={sub.name}/list.txt",
+                    method="POST")
+    assert s == 200 and json.loads(b)["warmed"] == 1, f"control: {s} {b!r}"
+    assert wait_for(lambda: origin.hits_for(tag) == base + 1), \
+        "nested in-dir url_file never reached origin"
+
+
+def test_warm_dir_config_check(ng: Nginx) -> None:
+    """HG-URLFILE-CONFINE: cache_turbo_warm_dir naming an existing
+    non-directory fails nginx -t; a duplicate fails; a missing directory is
+    accepted (like root/alias, it is opened per request)."""
+    anchor = "cache_turbo_warm_dir warm-lists;"
+    assert anchor in nginx_config(
+        ng.root, ng.port, ng.module, ng.origin_port, 1, ng.redis_port,
+        ng.redis_auth_port, ng.redis_password, ng.redis_tls_port,
+        ng.redis_tls_ca, ng.memcached_port), \
+        f"test fixture missing anchor {anchor!r}"
+    regular = ng.root / "warm-dir-is-a-file"
+    regular.write_text("")
+
+    r = _config_test_result(ng, lambda c: c.replace(
+        anchor, f"cache_turbo_warm_dir {regular};", 1))
+    assert r.returncode != 0, f"non-directory warm_dir accepted:\n{r.stdout}"
+    assert "is not a directory" in r.stdout, r.stdout
+
+    r = _config_test_result(ng, lambda c: c.replace(
+        anchor, anchor + " " + anchor, 1))
+    assert r.returncode != 0, f"duplicate warm_dir accepted:\n{r.stdout}"
+    assert "is duplicate" in r.stdout, r.stdout
+
+    r = _config_test_result(ng, lambda c: c.replace(
+        anchor, f"cache_turbo_warm_dir {ng.root / 'no-such-warm-dir'};", 1))
+    assert r.returncode == 0, f"missing warm_dir rejected:\n{r.stdout}"
 
 
 def test_warm_strips_key_cookie(ng: Nginx, origin: Origin) -> None:
