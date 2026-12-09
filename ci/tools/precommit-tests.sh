@@ -7,9 +7,14 @@
 # commands that row names are run (CI-P4). CI keeps the full suites.
 #
 # Usage:
-#   precommit-tests.sh --staged            changed = `git diff --cached` names
+#   precommit-tests.sh --staged            changed = `git diff --cached` names;
+#                                          when a row is selected, any tracked
+#                                          path differing between index and
+#                                          working tree (unstaged edit) is exit
+#                                          1: rows run on the working tree
 #   precommit-tests.sh --files F [F...]    changed = the listed repo paths
-#   options: --dry-run   list what would run, run nothing
+#   options: --dry-run   list what would run, run nothing (--staged keeps the
+#                        unstaged-edit check and its exit code)
 #            --map FILE  alternate map (default ci/tools/precommit-test-map.tsv)
 #
 # Map format (TSV, '#' comments): <glob[|glob...]> <TAB> <needs> <TAB> <command>
@@ -343,6 +348,25 @@ done
 if [ "${#SEL[@]}" -eq 0 ]; then
     echo "precommit-tests: no tests mapped for ${#FILES[@]} changed path(s); nothing to run"
     exit 0
+fi
+
+# --staged selects from the index but every row runs against the WORKING TREE.
+# A tracked path that differs between the two would test the unstaged edit
+# instead of the staged commit, so fail closed (untracked and gitignored files
+# such as .build are not listed by `git diff`). No snapshot, no stash.
+if [ "$SRC_MODE" = staged ]; then
+    git -C "$ROOT" diff --name-only >"$PCT_TMP/unstaged" \
+        || { echo "precommit-tests: git diff failed" >&2; exit 2; }
+    if [ -s "$PCT_TMP/unstaged" ]; then
+        n_unstaged="$(wc -l <"$PCT_TMP/unstaged")"
+        {
+            echo "precommit-tests: FAIL: $n_unstaged tracked path(s) differ between the index and the working tree:"
+            head -n 10 "$PCT_TMP/unstaged" | sed 's/^/  /'
+            [ "$n_unstaged" -le 10 ] || echo "  ... and $((n_unstaged - 10)) more"
+            echo "precommit-tests: the hook tests the working tree, so these unstaged edits would be tested instead of the staged commit; stage them or set them aside (PRECOMMIT_TESTS=off is the only opt-out)"
+        } >&2
+        exit 1
+    fi
 fi
 
 # The implicit default bands matter only to a selected @area group.

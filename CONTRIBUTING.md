@@ -109,6 +109,12 @@ http2-only <test>` line per dropped test and exit 0; under
 HTTP/2 build, for example `ci/tools/ci-build.sh nginx 1.31.3 debug`. An empty
 `measured_s` or `date` field in a budget row is shown as `?` in the WARN line.
 
+In `--staged` mode (the hook) the selected tests run against the working tree,
+so when any test is selected and a tracked path differs between the index and the
+working tree the hook fails (exit 1) and lists up to 10 such paths: stage the
+edits or set them aside. Untracked and ignored files (such as `.build`) do not
+count; `--files` mode is unchanged; `PRECOMMIT_TESTS=off` is the only opt-out.
+
 Knobs: an existing build older than `src/` fails the hook in every mode but
 `off` (rebuild with `ci/tools/ci-build.sh`); `PRECOMMIT_TESTS=require` turns a
 missing build or tool into a failure,
