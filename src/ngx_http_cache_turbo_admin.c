@@ -1386,7 +1386,7 @@ ngx_http_cache_turbo_warm_file_open_beneath(
     p = ctx->rel;
 
     for ( ;; ) {
-        slash = (u_char *) ngx_strchr(p, '/');
+        slash = ngx_strlchr(p, p + ngx_strlen(p), '/');
         if (slash == NULL) {
             break;
         }
