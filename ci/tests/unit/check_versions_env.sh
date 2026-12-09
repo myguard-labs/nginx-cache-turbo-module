@@ -40,3 +40,32 @@ load_versions_env "$TMP"
 }
 
 echo "versions loader: valid pins accepted, syntax and names constrained"
+
+# Regression guard: workflows must take nginx/Angie pins from versions.env (via
+# .github/scripts/load-versions.sh), never assign a literal to a version key.
+# A literal goes stale the moment the bump bot moves the pin and breaks every
+# consumer (testkit-stage.sh refuses versions absent from versions.env).
+pin_literals() {
+    # Matches `KEY: "1.2.3"` / `KEY: 1.2.3` / `KEY=1.2.3` for pin-named keys.
+    grep -nEH \
+        '^[[:space:]]*(NGINX_(VERSION|MAINLINE|STABLE)|LEGACY_NGINX_VERSION|ANGIE_VERSION)[[:space:]]*[:=][[:space:]]*["'"'"']?[0-9]+\.[0-9]+' \
+        "$@" || true
+}
+if [ -z "${PIN_CHECK_FILES:-}" ]; then
+    set -- "$ROOT"/.github/workflows/*.yml
+else
+    # shellcheck disable=SC2086  # intentional word splitting of a test override
+    set -- $PIN_CHECK_FILES
+fi
+hits="$(pin_literals "$@")"
+# Shell defaults that duplicate a pin (`${NGINX_STABLE:-1.30.4}`) are the same
+# bug in another spelling: they go stale unnoticed.
+dflt="$(grep -nEH '\$\{(NGINX_(VERSION|MAINLINE|STABLE)|LEGACY_NGINX_VERSION|ANGIE_VERSION):-[0-9]' \
+    "$@" "$ROOT/ci/tools/testkit-stage.sh" "$ROOT/ci/tools/testkit-run.sh" || true)"
+hits="$hits${dflt:+${hits:+$'\n'}$dflt}"
+if [ -n "$hits" ]; then
+    echo "workflow hardcodes a version pin that .github/versions.env owns:" >&2
+    echo "$hits" >&2
+    exit 1
+fi
+echo "workflows: no hardcoded nginx/angie version pins"

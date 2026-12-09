@@ -1,4 +1,4 @@
-# sync-sha: 216fd1a8aab97e2d3b8ff9bd48a7e3d7527240628d44835480630b4b2318fc34
+# sync-sha: b017aa477ab2030284df0e7993b76198bfac3c98ee04444392e507aaac7631a5
 name: CI Deep
 
 # Exhaustive dynamic analysis — monthly cron + on-demand only, NEVER on PR.
@@ -1969,7 +1969,6 @@ jobs:
         if: always() && steps.checkout.outcome == 'success'
         continue-on-error: true
         env:
-          NGINX_VERSION: "1.31.3"
           BUILD_ROOT: ${{ github.workspace }}/.build/deep/testkit-sanitizer
         run: |
           # Former jobs did not inherit another check group's exported paths.
@@ -1986,7 +1985,6 @@ jobs:
 
         id: testkit_sanitizer_01
         env:
-          NGINX_VERSION: "1.31.3"
           BUILD_ROOT: ${{ github.workspace }}/.build/deep/testkit-sanitizer
         continue-on-error: true
         if: always() && steps.testkit_sanitizer_reset.outcome == 'success'
@@ -2008,7 +2006,6 @@ jobs:
 
         id: testkit_sanitizer_02
         env:
-          NGINX_VERSION: "1.31.3"
           BUILD_ROOT: ${{ github.workspace }}/.build/deep/testkit-sanitizer
         continue-on-error: true
         if: always() && steps.testkit_sanitizer_01.outcome == 'success'
@@ -2024,7 +2021,6 @@ jobs:
 
         id: testkit_sanitizer_03
         env:
-          NGINX_VERSION: "1.31.3"
           BUILD_ROOT: ${{ github.workspace }}/.build/deep/testkit-sanitizer
         continue-on-error: true
         if: always() && steps.testkit_sanitizer_02.outcome == 'success'
@@ -2052,7 +2048,6 @@ jobs:
 
         id: testkit_sanitizer_04
         env:
-          NGINX_VERSION: "1.31.3"
           BUILD_ROOT: ${{ github.workspace }}/.build/deep/testkit-sanitizer
         continue-on-error: true
         if: always() && steps.testkit_sanitizer_isolate.outcome == 'success'
@@ -2061,13 +2056,11 @@ jobs:
 
         id: testkit_sanitizer_05
         env:
-          NGINX_VERSION: "1.31.3"
           BUILD_ROOT: ${{ github.workspace }}/.build/deep/testkit-sanitizer
         continue-on-error: true
         if: always() && steps.testkit_sanitizer_04.outcome == 'success'
       - name: testkit-sanitizer / Stage cache-turbo + testkit ref probe under ASan/UBSan
         env:
-          NGINX_VERSION: "1.31.3"
           BUILD_ROOT: ${{ github.workspace }}/.build/deep/testkit-sanitizer
           TESTKIT_ROOT: ${{ github.workspace }}/.testkit-testkit-sanitizer
         run: ci/tools/testkit-stage.sh --version "$NGINX_VERSION" --sanitizer
@@ -2080,13 +2073,11 @@ jobs:
 
         id: testkit_sanitizer_07
         env:
-          NGINX_VERSION: "1.31.3"
           BUILD_ROOT: ${{ github.workspace }}/.build/deep/testkit-sanitizer
         continue-on-error: true
         if: always() && steps.testkit_sanitizer_06.outcome == 'success'
       - name: testkit-sanitizer / Prober scenarios on the sanitized tree
         env:
-          NGINX_VERSION: "1.31.3"
           BUILD_ROOT: ${{ github.workspace }}/.build/deep/testkit-sanitizer
           TESTKIT_ROOT: ${{ github.workspace }}/.testkit-testkit-sanitizer
         run: |

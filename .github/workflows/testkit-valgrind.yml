@@ -1,4 +1,4 @@
-# sync-sha: 2af2ffec93a50a4e2beda27e42c1cd427d21bd8c10b39672f43a32593b108d86
+# sync-sha: 3c6b27e63333726a10874bbc458945576a05b8f632a0aa0c75ef3d8cb0d8c92c
 name: Testkit Valgrind
 
 # Weekly memcheck soak of the testkit prober scenarios -- S21.
@@ -130,12 +130,15 @@ jobs:
       # multi-peer reservation at 19392-19455 that build-test.yml's own fence
       # now derives) -- 19584 is the first band clear of all of them.
       TEST_BASE_PORT: 19584
-      NGINX_VERSION: "1.31.3"
     steps:
       - name: Checkout
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
+
+      # versions.env owns the nginx pins; never hardcode one in this file.
+      - name: Load version pins
+        run: bash .github/scripts/load-versions.sh
 
       # Sibling repo, not a submodule -- same reasoning as testkit.yml: a
       # partial vendor copy cannot build (t/module/config compiles by
@@ -214,7 +217,7 @@ jobs:
         run: |
           source ci/tools/testkit-scenarios.sh
           ci/tools/testkit-run.sh --valgrind --expect-skip \
-            --version "${NGINX_STABLE:-1.30.4}" \
+            --version "$NGINX_STABLE" \
             -- "${TESTKIT_SCENARIOS_ALL[@]}"
 
       - name: Notify Discord on failure
@@ -233,4 +236,4 @@ jobs:
           curl -fsS -X POST -H "Authorization: Bot $DISCORD_BOT_TOKEN" \
             -H "Content-Type: application/json" \
             "https://discord.com/api/v10/channels/$DISCORD_CHANNEL_BUILDS/messages" \
-            -d "{\"content\":\"🔴 $GH_REPO — Testkit Valgrind FAILED. $GH_SERVER_URL/$GH_REPO/actions/runs/$GH_RUN_ID\"}" || true
+            -d "{\"content\":\"\\ud83d\\udd34 $GH_REPO \\u2014 Testkit Valgrind FAILED. $GH_SERVER_URL/$GH_REPO/actions/runs/$GH_RUN_ID\"}" || true
