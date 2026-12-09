@@ -231,7 +231,10 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         u_char    *next = NULL;
         ngx_int_t  rc;
 
-        rc = ngx_http_cache_turbo_redis_frame(buf, buf + size, 0, &next);
+        /* room == size: the input is all the buffer will ever hold, so a
+         * bulk announced past it is refused (CT-REDIS-LEN-OVER-MAX-WAIT). */
+        rc = ngx_http_cache_turbo_redis_frame(buf, buf + size, size, 0,
+                                              &next);
         if (rc != NGX_OK && rc != NGX_AGAIN && rc != NGX_DECLINED) {
             __builtin_trap();              /* undocumented return */
         }
@@ -1234,8 +1237,9 @@ parse_scan_dribbled(u_char *buf, size_t total, ngx_pool_t *pool,
         *nkeys = 0;
 
         if (delivered < total && want == NGX_OK) {
+            /* room == total: a prefix of a reply that fits stays AGAIN */
             frame_rc = ngx_http_cache_turbo_redis_frame(buf, buf + delivered,
-                                                        0, &next);
+                                                        total, 0, &next);
             if (frame_rc != NGX_AGAIN) {
                 __builtin_trap();
             }
@@ -1595,6 +1599,26 @@ main(void)
     failures += check_reader_open_fixture(
         "drain +OK then stray CR, peer open -> protocol at once", 2,
         "+OK\r\n+O\rK\r\n", 2, 1, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+    /* CT-REDIS-LEN-OVER-MAX-WAIT: a bulk that cannot fit the 256-byte recv
+     * scratch is refused at once while the peer keeps the connection open;
+     * one ending exactly at the scratch edge still waits for its bytes. */
+    failures += check_reader_open_fixture(
+        "lock LEN-OVER-MAX bulk, peer open -> protocol at once", 1,
+        "$69632\r\n", 0, 1, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+    failures += check_reader_open_fixture(
+        "drain LEN-OVER-MAX bulk, peer open -> protocol at once", 2,
+        "$69632\r\n", 1, 1, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+    failures += check_reader_open_fixture(
+        "lock bulk one past recv, peer open -> protocol at once", 1,
+        "$249\r\n", 0, 1, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+    failures += check_reader_open_fixture("lock bulk filling recv waits", 1,
+        "$248\r\n", 0, 0, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+    failures += check_reader_open_fixture(
+        "drain +OK then bulk one past recv -> protocol at once", 2,
+        "+OK\r\n$244\r\n", 2, 1, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+    failures += check_reader_open_fixture(
+        "drain +OK then bulk filling recv waits", 2,
+        "+OK\r\n$243\r\n", 2, 0, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
     failures += check_reader_open_fixture("lock +OK ending on CR waits", 1,
         "+OK\r", 0, 0, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
     failures += check_reader_open_fixture("drain :1 ending on CR waits", 2,

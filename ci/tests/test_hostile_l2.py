@@ -42,7 +42,8 @@ def test_every_listed_family_present(fam: str) -> None:
     if fam in ("SCAN", "SSCAN"):
         want += ["TYPE-NIL", "CURSOR-NONDIGIT", "CURSOR-EMPTY",
                  "CURSOR-OVER-U64", "CURSOR-U64-MAX", "KEYS-NOT-ARRAY",
-                 "KEYS-BADLEN", "ARRAY-3"]
+                 "KEYS-BADLEN", "ARRAY-3", "CURSOR-LEN-21",
+                 "KEY-LEN-OVER-PAGE"]
     if fam == "LOCK":
         want += ["TYPE-BULK", "HELD-NIL", "ACQUIRED-OK", "PLUS-QUEUED",
                  "PLUS-OKX"]
@@ -454,7 +455,8 @@ def test_lock_drain_line_end_cases_assert_protocol() -> None:
     reasoned = {c.id for c in CASES
                 if c.reason and c.family not in hl.PREAMBLE_FAMILIES}
     assert reasoned == ({f"{f}-{t}" for f in ("SET", "LOCK") for t in LINE_END}
-                        | set(GET_LINE_END))
+                        | set(GET_LINE_END)
+                        | {"SET-LEN-OVER-MAX", "LOCK-LEN-OVER-MAX"})
 
 
 GET_LINE_END = {"GET-LEN-STRAY-CR": b"$5\rX\r\n", "GET-LEN-LF-END": b"$5\n"}
@@ -497,7 +499,8 @@ def test_reason_problem() -> None:
 def test_admin_cases_assert_the_read_deadline() -> None:
     """CT-HL2-ADMIN-REASON-OBSERVABLE: admin ops have no vhost reason slot,
     so every admin case states whether the read deadline must cut it, and
-    exactly DRIP, NEVER and LEN-OVER-MAX must; no other case asserts it."""
+    exactly DRIP and NEVER must; no other case asserts it.  LEN-OVER-MAX
+    left the set with CT-REDIS-LEN-OVER-MAX-WAIT."""
     for c in CASES:
         if c.family not in hl.ADMIN_FAMILIES:
             assert c.read_timeout is None, c.id
@@ -505,7 +508,7 @@ def test_admin_cases_assert_the_read_deadline() -> None:
         tail = c.id.split("-", 1)[1]
         assert c.read_timeout is (tail in hl.ADMIN_DEADLINE_CASES), c.id
         assert not c.reason, c.id      # no counter slot to assert it on
-    assert hl.ADMIN_DEADLINE_CASES == {"DRIP", "NEVER", "LEN-OVER-MAX"}
+    assert hl.ADMIN_DEADLINE_CASES == {"DRIP", "NEVER"}
     for fam in ("DEL", "SCAN", "SSCAN"):
         for tail in hl.ADMIN_DEADLINE_CASES:
             assert f"{fam}-{tail}" in IDS
@@ -528,6 +531,37 @@ def test_scan_line_end_cases_refuse_before_the_deadline() -> None:
             assert c.step(planted).reply == reply, c.id
 
 
+def test_len_over_cap_cases_refuse_at_once() -> None:
+    """CT-REDIS-LEN-OVER-MAX-WAIT: a bulk length the reader's buffer can
+    never hold is refused at once: `protocol` for SET and LOCK, no read
+    deadline for the admin families, and the SCAN/SSCAN cursor and page
+    caps are probed one byte past their edge."""
+    planted = hl.Planted(b"", b"", b"", key=b"hl:k")
+    over = b"$%d\r\n" % (hl.MAX_SIZE + 4096)
+    for fam in ("SET", "LOCK", "DEL", "SCAN", "SSCAN"):
+        c = next(c for c in CASES if c.id == f"{fam}-LEN-OVER-MAX")
+        assert c.expect_close and not c.expect_reuse, c.id
+        if fam in ("SET", "LOCK"):
+            assert c.reason == "protocol" and c.read_timeout is None, c.id
+            assert c.step(planted).reply == over, c.id
+        else:
+            assert not c.reason and c.read_timeout is False, c.id
+    for fam in ("SCAN", "SSCAN"):
+        c = next(c for c in CASES if c.id == f"{fam}-LEN-OVER-MAX")
+        assert c.step(planted).reply == b"*2\r\n" + over, c.id
+        c = next(c for c in CASES if c.id == f"{fam}-CURSOR-LEN-21")
+        assert c.admin == "fail" and c.read_timeout is False, c.id
+        assert c.step(planted).reply == b"*2\r\n$21\r\n", c.id
+        c = next(c for c in CASES if c.id == f"{fam}-KEY-LEN-OVER-PAGE")
+        assert c.admin == "fail" and c.read_timeout is False, c.id
+        reply = c.step(planted).reply
+        head = b"*2\r\n$1\r\n0\r\n*1\r\n$"
+        assert reply.startswith(head) and reply.endswith(b"\r\n"), c.id
+        n = int(reply[len(head):-2])
+        # the key payload and its CRLF end one byte past the page cap
+        assert len(reply) + n + 2 == hl.ITER_REPLY_MAX + 1, c.id
+
+
 _INFO = "2026/12/09 00:00:00 [info] 7#7: *3 "
 
 
@@ -544,7 +578,10 @@ _INFO = "2026/12/09 00:00:00 [info] 7#7: *3 "
     ("DEL-NEVER", [_INFO + "cache_turbo: redis command error"], "never cut"),
     ("DEL-NEVER", [_INFO + "cache_turbo: redis read timed out"], None),
     ("SCAN-LEN-OVER-MAX", [_INFO + "cache_turbo: redis SCAN timed out"],
-     None),
+     "waited out"),
+    ("SCAN-LEN-OVER-MAX", [], None),
+    ("DEL-LEN-OVER-MAX", [_INFO + "cache_turbo: redis read timed out"],
+     "waited out"),
     # Write and TLS handshake deadlines are not read deadlines: no match.
     ("DEL-NEVER", [_INFO + "cache_turbo: redis write timed out "
                    "(110: Connection timed out)"], "never cut"),

@@ -58,6 +58,11 @@
  * Bound their replies independently of the GET limit. */
 #define NGX_HTTP_CACHE_TURBO_REDIS_MAX_ITER_REPLY  (128 * 1024)
 
+/* A SCAN/SSCAN cursor is an unsigned 64-bit decimal: at most 20 digits
+ * ("18446744073709551615"). A longer cursor length is refused as soon as its
+ * length line is in (CT-REDIS-LEN-OVER-MAX-WAIT). */
+#define NGX_HTTP_CACHE_TURBO_REDIS_CURSOR_MAX  20
+
 /* Upper bound on an array reply element count, so a bogus "*<huge>" header
  * can't make us allocate an enormous members array before any data arrives. */
 #define NGX_HTTP_CACHE_TURBO_REDIS_MAX_MEMBERS  (1024 * 1024)
@@ -308,7 +313,7 @@ static ngx_int_t ngx_http_cache_turbo_redis_launch(
     ngx_http_cache_turbo_redis_op_t *op,
     ngx_http_cache_turbo_loc_conf_t *clcf, void (*read_handler)(ngx_event_t *));
 static ngx_int_t ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end,
-    ngx_uint_t depth, u_char **next);
+    size_t room, ngx_uint_t depth, u_char **next);
 static ngx_int_t ngx_http_cache_turbo_redis_resp_len(u_char *p, size_t n,
     ngx_int_t *len);
 static ngx_uint_t ngx_http_cache_turbo_redis_error_reason(u_char *p,
@@ -3170,7 +3175,8 @@ ngx_http_cache_turbo_redis_read_drain(ngx_event_t *rev)
         p = op->recv;
         last = op->recv + op->recv_len;
         while (seen < expected) {
-            rc = ngx_http_cache_turbo_redis_frame(p, last, 0, &next);
+            rc = ngx_http_cache_turbo_redis_frame(p, last,
+                     sizeof(op->recv) - (size_t) (p - op->recv), 0, &next);
             /* frame() itself refuses a line that already ended badly
              * ("+OK\n", "-ERR a\rb"); an error line is also checked with the
              * GET reader's rule, so it never waits out the read timeout. */
@@ -3687,12 +3693,16 @@ ngx_http_cache_turbo_redis_read_get(ngx_event_t *rev)
  * CRLF: a bare LF, or a CR followed by any byte but LF, is NGX_DECLINED at
  * once. More bytes cannot repair that line, so waiting for a later CRLF
  * would only run out the read timeout (CT-REDIS-LOCK-DRAIN-FRAMING).
+ * `room` is how many bytes, counted from p, the caller's buffer can ever hold
+ * for this walk (end - p <= room): a bulk whose payload and CRLF would end
+ * past it can never be framed, so it is NGX_DECLINED as soon as its length
+ * line is in, not after the read timeout (CT-REDIS-LEN-OVER-MAX-WAIT).
  */
 static ngx_int_t
-ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end, ngx_uint_t depth,
-    u_char **next)
+ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end, size_t room,
+    ngx_uint_t depth, u_char **next)
 {
-    u_char     *crlf;
+    u_char     *crlf, *start;
     ngx_int_t   v, rc;
     ngx_uint_t  i;
 
@@ -3702,6 +3712,8 @@ ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end, ngx_uint_t depth,
     if (p >= end) {
         return NGX_AGAIN;
     }
+
+    start = p;
 
     switch (*p) {
     case '+':
@@ -3740,6 +3752,9 @@ ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end, ngx_uint_t depth,
             return NGX_DECLINED;
         }
         p = crlf + 2;
+        if ((size_t) v + 2 > room - (size_t) (p - start)) {
+            return NGX_DECLINED;           /* can never fit the buffer */
+        }
         if (end - p < v + 2) {             /* payload + trailing CRLF */
             return NGX_AGAIN;
         }
@@ -3765,7 +3780,8 @@ ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end, ngx_uint_t depth,
             return NGX_DECLINED;
         }
         for (i = 0; i < (ngx_uint_t) v; i++) {
-            rc = ngx_http_cache_turbo_redis_frame(p, end, depth + 1, &p);
+            rc = ngx_http_cache_turbo_redis_frame(p, end,
+                     room - (size_t) (p - start), depth + 1, &p);
             if (rc != NGX_OK) {
                 return rc;                 /* AGAIN or DECLINED bubbles up */
             }
@@ -3790,6 +3806,13 @@ ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end, ngx_uint_t depth,
  *     is NGX_DECLINED at once, never a wait (CT-REDIS-GET-SCAN-STRAY-CR).
  *     The top level must be an array ('*'); plain frame() keeps serving
  *     read_drain and read_lock, and the GET reply goes through parse().
+ *     Two caps are this reader's own (CT-REDIS-LEN-OVER-MAX-WAIT), both
+ *     checked as soon as a bulk length line is in: a bulk that would end
+ *     past op->reply_max (fill() never grows rbuf beyond it; 0 = unset,
+ *     MAX_REPLY alone) is the counterpart of frame()'s `room`, and the
+ *     cursor -- the first element of the top-level 2-tuple -- may not
+ *     announce more than CURSOR_MAX digits.  Either reply could only ever
+ *     run out the read timeout; parse_scan() refuses both shapes anyway.
  *   - same return values: NGX_OK with *next one byte past the reply,
  *     NGX_AGAIN on a short buffer, NGX_DECLINED on malformed/too-deep/oversize.
  *     A top-level error reply is NGX_AGAIN until its line is complete (or
@@ -3948,6 +3971,17 @@ ngx_http_cache_turbo_redis_frame_scan(ngx_http_cache_turbo_redis_op_t *op,
                 break;
             }
             if ((size_t) v > NGX_HTTP_CACHE_TURBO_REDIS_MAX_REPLY) {
+                return NGX_DECLINED;
+            }
+            /* CT-REDIS-LEN-OVER-MAX-WAIT: refuse now what can never frame.
+             * d == 0 with two elements outstanding is the cursor of a SCAN
+             * 2-tuple (any other top-level count fails parse_scan()). */
+            if ((d == 0 && op->frame_remain[0] == 2
+                 && v > NGX_HTTP_CACHE_TURBO_REDIS_CURSOR_MAX)
+                || (op->reply_max != 0
+                    && (size_t) (crlf + 2 - op->rbuf) + (size_t) v + 2
+                       > op->reply_max))
+            {
                 return NGX_DECLINED;
             }
             if (end - (crlf + 2) < v + 2) {
@@ -5656,7 +5690,7 @@ ngx_http_cache_turbo_redis_read_lock(ngx_event_t *rev)
 
         rc = ngx_http_cache_turbo_redis_frame(op->recv,
                                               op->recv + op->recv_len,
-                                              0, &next);
+                                              sizeof(op->recv), 0, &next);
         /* Like the drain: a partial reply waits, but a line whose bad
          * ending is already buffered is refused now, not at the timeout. */
         if (rc == NGX_AGAIN

@@ -94,6 +94,7 @@ typedef ngx_uint_t        ngx_msec_t;
      + NGX_HTTP_CACHE_TURBO_L2ENV_LEN \
      + NGX_HTTP_CACHE_TURBO_REDIS_GET_FRAMING_MAX)
 #define NGX_HTTP_CACHE_TURBO_REDIS_MAX_ITER_REPLY  (128 * 1024)
+#define NGX_HTTP_CACHE_TURBO_REDIS_CURSOR_MAX  20
 #define NGX_HTTP_CACHE_TURBO_REDIS_MAX_MEMBERS  (1024 * 1024)
 
 /* Recursion bound for the _frame() pre-framer. Same drift guard as above: the
@@ -189,6 +190,9 @@ typedef struct {
     ngx_pool_t *pool;
     ngx_pool_t *rpool;
     ngx_http_cache_turbo_loc_conf_t *clcf;
+    /* op-specific wire-reply ceiling: frame_scan() refuses a bulk that would
+     * end past it (CT-REDIS-LEN-OVER-MAX-WAIT); 0 = unset. */
+    size_t      reply_max;
 
     /* S231-L2-FRAMEQUAD resume state for _frame_scan(). See the shipped op
      * struct in src/ngx_http_cache_turbo_redis.c for the field contract. */

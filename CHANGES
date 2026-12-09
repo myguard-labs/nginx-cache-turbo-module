@@ -1,5 +1,11 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Bugfix: a Redis SET, lock, purge DEL or SCAN/SSCAN reply announcing
+       a bulk string longer than the reply could ever be (past the reply
+       buffer, past the purge walk's page limit, or a cursor longer than 20
+       digits) waited out the read timeout. Such a reply now fails the
+       operation at once and counts as protocol, as GET already did.
+
     *) Bugfix: the Redis GET reply length line and the SCAN/SSCAN purge
        walk lines were accepted only up to their first CR, so a CR followed
        by another byte, or a GET length line ending in a bare LF, waited
