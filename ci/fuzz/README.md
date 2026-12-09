@@ -149,6 +149,15 @@ recorded unit (a file other than `README.md`) that replays clean with
 the step. Add the directory and a first pin (see `regressions/README.md`) in the
 same change as the row.
 
+The same script then replays every checked-in corpus seed (the tracked `NN_*`
+files of the row's `corpus` directory) per file with `-runs=1`, so a seed that
+starts trapping after a parser change fails the PR instead of killing a Deep
+lane at startup, where libFuzzer loads the whole corpus. A missing corpus
+directory, or one without an `NN_*` seed, fails the step; libFuzzer's local
+discoveries (gitignored) are not replayed. `FUZZ_BIN_DIR` points the script at
+a binary directory other than this one: the commit hook's `@fuzz-replay` builds
+into a temp dir and runs the same script, so hook and CI cannot drift.
+
 ## RESP reply parsers
 
 The `fuzz_resp_parser` target covers the three Redis (RESP) reply parsers in
@@ -250,7 +259,7 @@ A crash drops a `crash-*` reproducer; re-run it with
 
 On affected PRs, `.github/workflows/static.yml` builds the sanitizer-backed
 fuzz targets, checks absent and empty Cookie headers, and replays the pinned
-regressions for every registered target. Timed exploration runs in
+regressions and the checked-in corpus seeds for every registered target. Timed exploration runs in
 `ci-deep.yml` on its schedule or by manual dispatch. The `D-fuzz-a`, `D-fuzz-b`,
 and `D-compat` jobs partition the same registry, with a default of 3600 seconds
 per target. Build & Test and the two ASan/UBSan runtime jobs remain PR checks.

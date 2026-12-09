@@ -27,7 +27,7 @@
 #              $ROOT $PCT_TMP $NGX_SRC $NGX_OBJS (+ NGINX_SRC/OBJS/VERSION)
 #            or one of the selector built-ins:
 #              @area A [A...]    run_named.py over every test in areas/A.py
-#              @fuzz-replay      build ci/fuzz targets, replay regressions only
+#              @fuzz-replay      build ci/fuzz targets, replay regressions + checked-in corpus seeds
 #              @make-check       make -C ci/tests/unit check (nginx tree)
 #   Capability gating (same as run_all in ci/tools/test_runtime.py): tests that
 #   run_all calls only under `if ng.fault_injection:` are derived mechanically
@@ -557,7 +557,7 @@ area_ok() {
 }
 
 fuzz_replay() {
-    local fz="$ROOT/ci/fuzz" t rc=0 files names
+    local fz="$ROOT/ci/fuzz" names
     bash "$fz/build.sh" "$PCT_TMP" >/dev/null || return 1
     # Target list: registry ci/fuzz/targets.tsv (validated by build.sh above).
     # Captured on its own so a failing or empty listing fails the replay
@@ -566,14 +566,13 @@ fuzz_replay() {
         || { echo "fuzz replay FAILED: cannot list targets from ci/fuzz/targets.tsv" >&2; return 1; }
     [ -n "$names" ] \
         || { echo "fuzz replay FAILED: ci/fuzz/targets.tsv lists no targets" >&2; return 1; }
-    while IFS= read -r t; do
-        # shellcheck disable=SC2207
-        files=($(find "$fz/regressions/$t" -maxdepth 1 -type f ! -name README.md 2>/dev/null))
-        if [ "${#files[@]}" -eq 0 ]; then echo "fuzz replay: $t: no regressions"; continue; fi
-        "$PCT_TMP/$t" "${files[@]}" >/dev/null 2>"$PCT_TMP/$t.err" \
-            || { echo "fuzz replay FAILED: $t" >&2; tail -5 "$PCT_TMP/$t.err" >&2; rc=1; }
-    done <<<"$names"
-    return "$rc"
+    # The same script Static and Deep run (regressions per unit, then the
+    # checked-in corpus seeds per file), over the binaries built above, so the
+    # hook and CI cannot drift and a missing or empty directory fails here too.
+    FUZZ_BIN_DIR="$PCT_TMP" bash "$fz/replay-regressions.sh" \
+        >"$PCT_TMP/fuzz-replay.out" 2>&1 \
+        || { echo "fuzz replay FAILED" >&2; tail -40 "$PCT_TMP/fuzz-replay.out" >&2; return 1; }
+    tail -2 "$PCT_TMP/fuzz-replay.out"
 }
 
 # Preflight a `needs` value; echo a reason and return 1 when unmet.

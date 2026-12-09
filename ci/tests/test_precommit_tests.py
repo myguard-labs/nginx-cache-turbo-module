@@ -344,12 +344,17 @@ class FakeRepo(unittest.TestCase):
         self.assertIn(f"build [build]: {plain.parent}", dr.stdout)
         self.assertIn(f"build [testkit]: {kit.parent}", dr.stdout)
 
-    def fuzz_root(self, names_script):
-        """Throwaway root whose ci/fuzz build.sh succeeds and targets.sh runs
-        `names_script`; the map's only row is the @fuzz-replay command."""
+    def fuzz_root(self, names_script, replay_rc=0):
+        """Throwaway root whose ci/fuzz build.sh succeeds, targets.sh runs
+        `names_script` and replay-regressions.sh (the script Static and Deep
+        share; the hook delegates to it) exits `replay_rc`; the map's only row
+        is the @fuzz-replay command."""
         fz = self.root / "ci" / "fuzz"
         (fz / "regressions" / "fuzz_ok").mkdir(parents=True)
         (fz / "regressions" / "fuzz_ok" / "unit1").write_text("x")
+        (fz / "replay-regressions.sh").write_text(
+            '#!/bin/sh\necho "bindir=$FUZZ_BIN_DIR"\n'
+            f'echo "stub replay"\nexit {replay_rc}\n')
         (fz / "build.sh").write_text(
             '#!/bin/sh\nprintf "#!/bin/sh\\nexit 0\\n" > "$1/fuzz_ok"\n'
             'chmod +x "$1/fuzz_ok"\n')
@@ -361,6 +366,12 @@ class FakeRepo(unittest.TestCase):
     def test_fuzz_replay_passes_with_a_valid_listing(self):
         r = self.fuzz_root("#!/bin/sh\necho fuzz_ok\n")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_fuzz_replay_delegates_and_propagates_failure(self):
+        r = self.fuzz_root("#!/bin/sh\necho fuzz_ok\n", replay_rc=1)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("fuzz replay FAILED", r.stderr)
+        self.assertIn("stub replay", r.stderr)
 
     def test_fuzz_replay_fails_when_target_listing_fails(self):
         r = self.fuzz_root("#!/bin/sh\necho fuzz_ok\nexit 1\n")

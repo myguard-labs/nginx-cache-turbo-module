@@ -5,7 +5,8 @@ lives here, one file per crash, forever. This directory is **fully tracked** —
 unlike `../corpus*/`, which tracks only the hand-written `NN_*` seeds and ignores
 libFuzzer's discoveries, nothing here is gitignored.
 
-`static.yml` replays these on affected PRs, so a crash
+`static.yml` replays these (and the checked-in `../corpus*/NN_*` seeds, in the
+same `replay-regressions.sh`) on affected PRs, so a crash
 that comes back fails in seconds instead of after the whole fuzz budget — and
 fails deterministically, rather than depending on the fuzzer rediscovering it.
 

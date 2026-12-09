@@ -4,6 +4,7 @@ matrix's CTRL-PLANTED-FRESH negative control on every run."""
 
 import http.client
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -389,6 +390,11 @@ PREAMBLE_TRAILING = {"AUTH-OK-UNSOLICITED": b"+OK\r\n+OK\r\n:1\r\n",
                      "SELECT-TRAIL": b"+OK\r\n$1\r\ny\r\n"}
 
 
+PREAMBLE_COMMON = {f"{f}-{t}" for f in ("AUTH", "SELECT") for t in (
+    "LEN-NEG2", "LEN-NONDIGIT", "LEN-EMPTY", "LEN-OVER-INT64", "LEN-HUGE",
+    "TYPE-NULLARR", "TYPE-RESP3-NULL", "TYPE-PUSH", "TYPE-MAP")}
+
+
 def test_preamble_framing_cases_assert_protocol() -> None:
     """CT-REDIS-PREAMBLE-OK-BARE-LF: a bare-LF or stray-CR success line and
     a wrong reply type in the AUTH/SELECT preamble are `protocol`."""
@@ -403,7 +409,16 @@ def test_preamble_framing_cases_assert_protocol() -> None:
     reasoned = {c.id for c in CASES
                 if c.reason and c.family in hl.PREAMBLE_FAMILIES}
     assert reasoned == ({f"{f}-{t}" for f in ("AUTH", "SELECT") for t in want}
-                        | set(PREAMBLE_TRAILING))
+                        | set(PREAMBLE_TRAILING) | set(PREAMBLE_COMMON)
+                        | {f"{f}-TYPE-ERR" for f in ("AUTH", "SELECT")}
+                        | {"AUTH-TRAIL"})
+    # CT-HL2-PREAMBLE-REASON-SWEEP: a refused non-"+" reply line is
+    # `protocol`; a framed -ERR is the one `auth_tls` refusal.
+    for f in ("AUTH", "SELECT"):
+        assert next(c for c in CASES if c.id == f"{f}-TYPE-ERR"
+                    ).reason == "auth_tls"
+    for cid in PREAMBLE_COMMON | {"AUTH-TRAIL"}:
+        assert next(c for c in CASES if c.id == cid).reason == "protocol", cid
     assert "P8-reason" in hl.PROPS
 
 
@@ -477,6 +492,101 @@ def test_reason_problem() -> None:
     assert hl.reason_problem(lock, 1, [get]) is None
     assert "delta 0" in hl.reason_problem(lock, 0, [])
     assert "delta 2" in hl.reason_problem(lock, 2, [])
+
+
+def test_admin_cases_assert_the_read_deadline() -> None:
+    """CT-HL2-ADMIN-REASON-OBSERVABLE: admin ops have no vhost reason slot,
+    so every admin case states whether the read deadline must cut it, and
+    exactly DRIP, NEVER and LEN-OVER-MAX must; no other case asserts it."""
+    for c in CASES:
+        if c.family not in hl.ADMIN_FAMILIES:
+            assert c.read_timeout is None, c.id
+            continue
+        tail = c.id.split("-", 1)[1]
+        assert c.read_timeout is (tail in hl.ADMIN_DEADLINE_CASES), c.id
+        assert not c.reason, c.id      # no counter slot to assert it on
+    assert hl.ADMIN_DEADLINE_CASES == {"DRIP", "NEVER", "LEN-OVER-MAX"}
+    for fam in ("DEL", "SCAN", "SSCAN"):
+        for tail in hl.ADMIN_DEADLINE_CASES:
+            assert f"{fam}-{tail}" in IDS
+
+
+SCAN_LINE_END = {"LEN-STRAY-CR": b"*2\r\n$1\rX\r\n", "LEN-LF-END": b"*2\r\n$1\n"}
+
+
+def test_scan_line_end_cases_refuse_before_the_deadline() -> None:
+    """CT-REDIS-GET-SCAN-STRAY-CR for the walk: a stray CR, or a bare LF
+    with no later CRLF, in the cursor's length line fails the purge at
+    once (read_timeout False) and closes the connection."""
+    planted = hl.Planted(b"", b"", b"", key=b"hl:k")
+    for fam in ("SCAN", "SSCAN"):
+        for tail, reply in SCAN_LINE_END.items():
+            c = next(c for c in CASES if c.id == f"{fam}-{tail}")
+            assert c.family == fam.lower() and c.expect_close, c.id
+            assert c.admin == "fail" and c.read_timeout is False, c.id
+            assert not c.expect_reuse and not c.needs_planted, c.id
+            assert c.step(planted).reply == reply, c.id
+
+
+_INFO = "2026/12/09 00:00:00 [info] 7#7: *3 "
+
+
+@pytest.mark.parametrize("cid,lines,want", [
+    ("SCAN-LEN-NEG2", [], None),
+    ("SCAN-LEN-NEG2", [_INFO + "cache_turbo: L2 all-purge abandoned"], None),
+    ("SCAN-LEN-NEG2", [_INFO + "cache_turbo: redis SCAN timed out "
+                       "(110: Connection timed out)"], "waited out"),
+    ("SSCAN-LEN-LF-END", [_INFO + "cache_turbo: redis SSCAN read timer "
+                          "fired on a SUSPENDED walk"], "waited out"),
+    ("DEL-TYPE-SIMPLE", [_INFO + "cache_turbo: redis read timed out"],
+     "waited out"),
+    ("DEL-NEVER", [], "never cut"),
+    ("DEL-NEVER", [_INFO + "cache_turbo: redis command error"], "never cut"),
+    ("DEL-NEVER", [_INFO + "cache_turbo: redis read timed out"], None),
+    ("SCAN-LEN-OVER-MAX", [_INFO + "cache_turbo: redis SCAN timed out"],
+     None),
+    # Write and TLS handshake deadlines are not read deadlines: no match.
+    ("DEL-NEVER", [_INFO + "cache_turbo: redis write timed out "
+                   "(110: Connection timed out)"], "never cut"),
+    ("DEL-NEVER", [_INFO + "cache_turbo: redis TLS handshake timed out"],
+     "never cut"),
+    ("SCAN-LEN-NEG2", [_INFO + "cache_turbo: redis write timed out"], None),
+    ("SCAN-LEN-NEG2", [_INFO + "cache_turbo: redis TLS handshake timed out"],
+     None),
+    ("DEL-NEVER", [_INFO + "cache_turbo: redis AUTH/SELECT timed out"], None),
+    ("DEL-NEVER", [_INFO + "cache_turbo: redis lock timed out"], None),
+    # Not an admin case: nothing asserted either way.
+    ("GET-NEVER", [], None),
+    ("GET-NEVER", [_INFO + "cache_turbo: redis GET timed out"], None),
+])
+def test_deadline_problem(cid: str, lines: list[str], want: str | None) -> None:
+    got = hl.deadline_problem(next(c for c in CASES if c.id == cid), lines)
+    assert (got is None) if want is None else (want in got), got
+
+
+def test_timeout_log_matches_every_redis_timeout_line() -> None:
+    """TIMEOUT_LOG is tied to the source: every redis.c log call carrying
+    NGX_ETIMEDOUT matches it, and no other redis.c log text does."""
+    src = (Path(__file__).resolve().parents[2] / "src"
+           / "ngx_http_cache_turbo_redis.c").read_text()
+    calls = re.findall(r"ngx_log_error\(\s*NGX_LOG_\w+,\s*[\w>\-]+,\s*"
+                       r"(\w+),\s*((?:\"(?:[^\"\\]|\\.)*\"\s*)+)", src)
+    assert calls
+    timed = [(err, "".join(re.findall(r"\"((?:[^\"\\]|\\.)*)\"", lit)))
+             for err, lit in calls]
+    hits = [t for err, t in timed if err == "NGX_ETIMEDOUT"]
+    assert len(hits) >= 5           # read, write, AUTH/SELECT, SCAN, SSCAN
+    # The write and TLS handshake deadlines are not read deadlines.
+    not_read = [t for t in hits if "write timed out" in t or "TLS" in t]
+    assert len(not_read) >= 2       # redis_write + both TLS handshake sites
+    for text in hits:
+        if text in not_read:
+            assert not hl.TIMEOUT_LOG.search(text), text
+        else:
+            assert hl.TIMEOUT_LOG.search(text), text
+    for err, text in timed:
+        if err != "NGX_ETIMEDOUT":
+            assert not hl.TIMEOUT_LOG.search(text), text
 
 
 def test_fire_publishes_command_and_time_together() -> None:
