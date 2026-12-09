@@ -8,7 +8,8 @@
 # unstaged/skip-direction leg) must SKIP here rather than fail hard at
 # `nginx -t`. run-scenario.sh runs this BEFORE prober_resolve, so
 # PROBER_RESOLVED_BUILD does not exist yet; recompute the same path lib.sh
-# will, taking flavor/version from argv ($2/$3) with the same defaults.
+# will, taking flavor from argv $2 (default nginx) and version from $3
+# (required; run-scenario.sh always passes it).
 #
 # nonzero exit  => run-scenario.sh emits "1..0 # SKIP <stdout of this gate>"
 FLAVOR="${2:-nginx}"

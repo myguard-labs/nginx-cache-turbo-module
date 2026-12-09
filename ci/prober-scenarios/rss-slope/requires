@@ -11,8 +11,8 @@
 #      unstaged/skip-direction leg) must SKIP here rather than fail hard at
 #      `nginx -t`. run-scenario.sh runs this BEFORE prober_resolve, so
 #      PROBER_RESOLVED_BUILD does not exist yet; recompute the same path
-#      lib.sh will, taking flavor/version from argv ($2/$3) with the same
-#      defaults.
+#      lib.sh will, taking flavor from argv $2 (default nginx) and version
+#      from $3 (required; run-scenario.sh always passes it).
 #
 #   2. /proc/self/smaps_rollup (Linux >= 4.14), same gate as testkit's own
 #      rss-slope/requires: the RSS oracle needs it. The cycle-pool slope
