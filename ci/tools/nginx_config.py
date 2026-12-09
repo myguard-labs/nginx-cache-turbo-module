@@ -434,6 +434,21 @@ def _redis_loc_01(origin_port, redis_port) -> str:
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
 
+        # HG-EQUIV-L2-PROMOTE-AUTH: L1 miss + L2 hit. A request carrying
+        # Authorization or the heqsess session cookie (the documented
+        # cache_turbo_bypass + cache_turbo_no_store pair) must never be served
+        # the L2 copy nor promote it into L1; an anonymous request promotes.
+        location /heql2/ {{
+            cache_turbo            main;
+            cache_turbo_key        $uri;
+            cache_turbo_valid      30s;
+            cache_turbo_keep_stale off;
+            cache_turbo_bypass     $cookie_heqsess;
+            cache_turbo_no_store   $cookie_heqsess;
+            cache_turbo_redis      127.0.0.1:{redis_port} prefix=ct: timeout=250ms;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
         # RFC-2 (CTB4): origin emits stale-if-error=30; the store path records an
         # absolute serve-on-error window (fresh + 30) in the blob's sie_ttl. L2 so
         # the raw blob can be read back and the field unpacked. valid 60s => the
@@ -1439,6 +1454,12 @@ http {{
     cache_turbo_zone name=s231ncz 16m;   # S231-NOCACHE-OUTAGE (breaker gets tripped OPEN)
     cache_turbo_zone name=s231nccz 16m;  # S231-NOCACHE-OUTAGE negative control (breaker CLOSED)
     cache_turbo_zone name=s231ncvz 16m;  # S231-NOCACHE-OUTAGE ordering (auto-Vary)
+    # HG-EQUIV-BREAKER-AUTH: private zone whose breaker the credential-veto
+    # test trips OPEN (shared by /heqbrk/ and /heqbrksa/, identical tuples).
+    cache_turbo_zone name=heqbrkz 4m;
+    # HG-EQUIV-STALE-AUTH: private zone for the SWR / stale-if-error /
+    # keep_stale credential-veto test (breaker off on every location).
+    cache_turbo_zone name=heqstz 4m;
     # O4.5: private zone for the breaker LIFECYCLE runtime coverage (state
     # machine end-to-end: OPEN on N failures, zero origin contact while OPEN,
     # 503+Retry-After on a cold key, CLOSE via the post-open probe). Own zone,
@@ -2776,7 +2797,88 @@ def _conf_05(origin_port) -> str:
 
 def _conf_06(origin_port) -> str:
     """Literal text of the generated nginx.conf (part 6)."""
-    return f"""        # S231-NOCACHE-OUTAGE negative control: identical shape to /s231nc/ but
+    return f"""        # HG-EQUIV-BREAKER-AUTH: /s231nc/'s fast-trip breaker shape on the
+        # private heqbrkz zone, plus the documented session-cookie pair
+        # (cache_turbo_bypass + cache_turbo_no_store on one cookie). Drives
+        # test_breaker_open_vetoes_credentialed_stale. /heqbrksa/ is the same
+        # tuple with cache_turbo_serve_authorized on: the opt-in arm.
+        location /heqbrk/ {{
+            cache_turbo                    heqbrkz;
+            cache_turbo_key                $uri;
+            cache_turbo_valid               1s;
+            cache_turbo_keep_stale         off;
+            cache_turbo_stale_mult          1;
+            cache_turbo_breaker             on;
+            cache_turbo_breaker_threshold   1;
+            cache_turbo_breaker_window     60s;
+            cache_turbo_breaker_open       30s;
+            cache_turbo_lock_timeout        2s;
+            cache_turbo_bypass             $cookie_heqsess;
+            cache_turbo_no_store           $cookie_heqsess;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
+        location /heqbrksa/ {{
+            cache_turbo                    heqbrkz;
+            cache_turbo_key                $uri;
+            cache_turbo_valid               1s;
+            cache_turbo_keep_stale         off;
+            cache_turbo_stale_mult          1;
+            cache_turbo_breaker             on;
+            cache_turbo_breaker_threshold   1;
+            cache_turbo_breaker_window     60s;
+            cache_turbo_breaker_open       30s;
+            cache_turbo_lock_timeout        2s;
+            cache_turbo_serve_authorized    on;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
+        # HG-EQUIV-STALE-AUTH: the three stale windows on the private heqstz
+        # zone, each with the documented session-cookie pair. /heqswr/ has
+        # stale_mult 8 (an 8s SWR window from the store); /heqsie/ and
+        # /heqks/ (stale_mult 1) expire with their 1s fresh window and fall
+        # back only through the response stale-if-error (sieserve marker) or
+        # keep_stale 1h.
+        # Drives test_stale_windows_veto_credentialed_requests.
+        location /heqswr/ {{
+            cache_turbo                    heqstz;
+            cache_turbo_key                $uri;
+            cache_turbo_valid               1s;
+            # The widest stale window (8s): the SWR arm runs after the
+            # outage arms, so a slow runner must not age it out first.
+            cache_turbo_stale_mult          8;
+            cache_turbo_keep_stale         off;
+            cache_turbo_breaker            off;
+            cache_turbo_bypass             $cookie_heqsess;
+            cache_turbo_no_store           $cookie_heqsess;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
+        location /heqsie/ {{
+            cache_turbo                    heqstz;
+            cache_turbo_key                $uri;
+            cache_turbo_valid               1s;
+            cache_turbo_stale_mult          1;
+            cache_turbo_keep_stale         off;
+            cache_turbo_breaker            off;
+            cache_turbo_bypass             $cookie_heqsess;
+            cache_turbo_no_store           $cookie_heqsess;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
+        location /heqks/ {{
+            cache_turbo                    heqstz;
+            cache_turbo_key                $uri;
+            cache_turbo_valid               1s;
+            cache_turbo_stale_mult          1;
+            cache_turbo_keep_stale          1h;
+            cache_turbo_breaker            off;
+            cache_turbo_bypass             $cookie_heqsess;
+            cache_turbo_no_store           $cookie_heqsess;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
+        # S231-NOCACHE-OUTAGE negative control: identical shape to /s231nc/ but
         # on its OWN zone (s231nccz) that is NEVER tripped -- proves the fix
         # only kicks in while the breaker is actually OPEN, not unconditionally.
         # Drives test_nocache_breaker_closed_still_revalidates. Also carries

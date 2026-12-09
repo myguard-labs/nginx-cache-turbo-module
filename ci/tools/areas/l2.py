@@ -401,6 +401,71 @@ def test_l2_expired_consults_l2(ng: Nginx, origin: Origin,
         "origin was hit even though L2 held a fresh copy (P6 regression)"
 
 
+# The BLOBF_AUTH_SHAREABLE bit of the CTB5 flags u16 (internal.h).
+BLOBF_AUTH_SHAREABLE = 0x0010
+
+
+def _heql2_credentialed_leaks(ng: Nginx, uri: str, seeded: bytes) -> list:
+    """Send every HEQ_CREDENTIALED shape to `uri` and return the leaks: an
+    X-Cache header, a non-200 status (the origin is healthy) or the seeded
+    L2 body."""
+    out = []
+    for label, hdr in HEQ_CREDENTIALED:
+        s, b, h = fetch(ng.port, uri, headers=hdr)
+        if s != 200 or h.get("x-cache") is not None or b == seeded.decode():
+            out.append((label, s, h.get("x-cache"), b == seeded.decode()))
+    return out
+
+
+def test_l2_promote_vetoes_credentialed_requests(
+        ng: Nginx, origin: Origin, redis: RedisServer) -> None:
+    """HG-EQUIV-L2-PROMOTE-AUTH: on an L1 miss with a valid L2 copy, a request
+    carrying Authorization or the location's session cookie is never served
+    the L2 copy and never promotes it into L1; an anonymous request does
+    (control). The seeded blob carries BLOBF_AUTH_SHAREABLE, so the serve
+    chokepoint would admit it for an Authorization request: the request-side
+    veto (access_eligible's Authorization gate, the cache_turbo_bypass
+    predicate) is the only refusal under test."""
+    seeded = b"heq-l2-seeded\n"
+    blob = make_ctb5_blob(seeded, headers={"Content-Type": "text/plain"},
+                          flags=BLOBF_AUTH_SHAREABLE)
+    cred_uri, anon_uri = "/heql2/heq-cred", "/heql2/heq-anon"
+    cred_key, anon_key = l2_key(cred_uri), l2_key(anon_uri)
+    redis.cli("DEL", cred_key, anon_key, lock_key(cred_uri), lock_key(anon_uri))
+    redis.set_raw(cred_key, blob, 60_000)
+    redis.set_raw(anon_key, blob, 60_000)
+
+    origin_before = origin.hits_for("/heq-cred")
+    leaks = _heql2_credentialed_leaks(ng, cred_uri, seeded)
+    assert not leaks, \
+        f"credentialed request served from L2 (label, status, x-cache, seeded): {leaks}"
+    assert origin.hits_for("/heq-cred") == origin_before + len(HEQ_CREDENTIALED), \
+        "credentialed requests did not all go to the origin"
+    assert redis.get_raw(cred_key) == blob, \
+        "a credentialed request rewrote the L2 copy"
+    # Drop L2: an anonymous read now MISSes to origin only if nothing above
+    # promoted the L2 copy into L1.
+    redis.cli("DEL", cred_key)
+    origin_before = origin.hits_for("/heq-cred")
+    s, b, h = fetch(ng.port, cred_uri)
+    assert s == 200 and h.get("x-cache") is None and b != seeded.decode(), \
+        f"a credentialed request promoted the L2 copy into L1: {s} {h.get('x-cache')}"
+    assert origin.hits_for("/heq-cred") == origin_before + 1, \
+        "post-DEL anonymous read did not reach the origin"
+
+    # Control: an anonymous read serves the L2 copy and promotes it into L1.
+    origin_before = origin.hits_for("/heq-anon")
+    s, b, h = fetch(ng.port, anon_uri)
+    assert s == 200 and h.get("x-cache") == "HIT" and b == seeded.decode(), \
+        f"anonymous L2 read: {s} {h.get('x-cache')} seeded={b == seeded.decode()}"
+    redis.cli("DEL", anon_key)
+    s, b, h = fetch(ng.port, anon_uri)
+    assert s == 200 and h.get("x-cache") == "HIT" and b == seeded.decode(), \
+        f"anonymous L2 hit was not promoted into L1: {s} {h.get('x-cache')}"
+    assert origin.hits_for("/heq-anon") == origin_before, \
+        "anonymous control reached the origin"
+
+
 def test_l2_preserves_original_freshness(ng: Nginx, origin: Origin,
                                          redis: RedisServer) -> None:
     """An L2 hit restores remaining freshness instead of resetting the location

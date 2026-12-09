@@ -32,9 +32,14 @@ import test_runtime_base as base
 # (disabled_without_warm_dir, rejects_absolute_and_malformed, rejects_traversal,
 # rejects_symlinks, warm_dir_config_check): 603 -> 608. The hg-urlfile
 # follow-up registers test_warm_url_file_rejects_hardlink: 608 -> 609.
+# HG-EQUIV-BREAKER-AUTH registers test_breaker_open_vetoes_credentialed_stale:
+# 609 -> 610. HG-EQUIV-STALE-AUTH registers
+# test_stale_windows_veto_credentialed_requests: 610 -> 611.
+# HG-EQUIV-L2-PROMOTE-AUTH registers
+# test_l2_promote_vetoes_credentialed_requests: 611 -> 612.
 ROSTER = {
-    "count": 609,
-    "sha256": "7dcb6d56f6d781a928bf6ea78820066ea2dbecf039fef06908522a117e95a8bf",
+    "count": 612,
+    "sha256": "9077935e831fe937e5725bfe30a9afe199b076dfa6379f2295a0faa7ae14fa1d",
 }
 
 PROBE = r"""

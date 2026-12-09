@@ -131,6 +131,7 @@ def run_all(ng: Nginx, origin: Origin,
     test_bypass_stale_never_serves_on_normal_path(ng, origin)        # S232 safety control
     test_bypass_stale_scoped_not_blanket(ng, origin)                 # S232 scope control
     test_bypass_stale_absent_directive_has_no_fallback(ng, origin)   # S232 default-unchanged control
+    test_breaker_open_vetoes_credentialed_stale(ng, origin)          # HG-EQUIV-BREAKER-AUTH
     if redis is not None:
         # O4.4-i (L2). Needs a real Redis: without an L2 backend the L2 arming
         # path never executes and every delta reads 0, so the test would pass
@@ -231,6 +232,7 @@ def run_all(ng: Nginx, origin: Origin,
     test_serve_authorized_refuses_non_shareable_entry(ng, origin)      # P3-4
     test_serve_authorized_never_stores_under_credentials(ng, origin)   # P3-4
     test_serve_authorized_off_by_default_still_refuses_lookup(ng, origin)
+    test_stale_windows_veto_credentialed_requests(ng, origin)        # HG-EQUIV-STALE-AUTH
     test_default_key_varies_by_host(ng)
     test_default_key_distinguishes_sessionids(ng)
     test_default_key_distinguishes_tracking_args(ng)
@@ -579,6 +581,7 @@ def run_all(ng: Nginx, origin: Origin,
         test_l2_cross_instance_fill(ng, origin, redis)
         test_l2_purge_key_drops_l2(ng, origin, redis)
         test_l2_expired_consults_l2(ng, origin, redis)
+        test_l2_promote_vetoes_credentialed_requests(ng, origin, redis)  # HG-EQUIV-L2-PROMOTE-AUTH
         test_request_cc_serve_verdict_l2(ng, origin, redis)  # C-S5-a L2 verdict arm
         test_l2_promote_race_never_overwrites_newer_l1_entry(
             ng, origin, redis)                          # AUD-L2-PROMOTE-RACE

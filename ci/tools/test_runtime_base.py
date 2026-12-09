@@ -1901,6 +1901,16 @@ def l2_key(uri: str, prefix: str = "ct:") -> str:
     return prefix + hashlib.sha256(uri.encode()).hexdigest()
 
 
+# HG-EQUIV: the credential shapes the request-side veto must refuse on every
+# serve path. The documented session-cookie shape is a cache_turbo_bypass +
+# cache_turbo_no_store pair on one cookie (README, the joomla/drupal notes);
+# every /heq*/ test location carries that pair on `heqsess`.
+HEQ_CREDENTIALED = (
+    ("Authorization", {"Authorization": "Bearer heq-principal"}),
+    ("session cookie", {"Cookie": "heqsess=heq-session"}),
+)
+
+
 def lock_key(uri: str, prefix: str = "ct:") -> str:
     """Mirror the module's cross-node lock key: <prefix>lock:<hex key hash>."""
     return prefix + "lock:" + hashlib.sha256(uri.encode()).hexdigest()
