@@ -1412,7 +1412,7 @@ class Origin:
                     handled, body = self._get_handle_special_cases(n)
                     if handled:
                         return
-                if "/account/profile/" in self.path:
+                if "/account/profile/" in self.path.split("?", 1)[0]:
                     body = self._deception_body(n)
                 if "charsetconvert" in self.path:
                     # "Привет\n" encoded as windows-1251. The nginx charset

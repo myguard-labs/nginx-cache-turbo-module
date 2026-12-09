@@ -729,10 +729,11 @@ location / {
 }
 ```
 
-A request carrying `Authorization`, and any response with `Set-Cookie` or
-`Cache-Control: private`, is refused either way; the allowlist covers what the
-module cannot see, namely a private body behind a static-looking URL with no
-such header.
+With the default policy (no `cache_turbo_serve_authorized`), a request
+carrying `Authorization` is never served from or stored in the cache, and any
+response with `Set-Cookie` or `Cache-Control: private` is refused either way;
+the allowlist covers what the module cannot see, namely a private body behind a
+static-looking URL with no such header.
 
 ### Conditional requests (`304 Not Modified`)
 
