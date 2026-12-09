@@ -1,4 +1,4 @@
-# sync-sha: 5e56412b15c6e44dd9839b821c3257e62a56eadd86031f0b1e641834aae53518
+# sync-sha: af35dace1f9e21812f551b70c8ecf23698e9289d7c5d0408332f21073fb6c753
 name: Static
 
 # Lane L-static (CI-L5): lint, validation, security scanners, fuzz regression
@@ -797,5 +797,5 @@ jobs:
           # scenario silently degrades to permanent-SKIP in the direction
           # that reads green.
           source ci/tools/testkit-scenarios.sh
-          ci/tools/testkit-run.sh --expect-skip --version "${NGINX_STABLE:-1.30.4}" \
+          ci/tools/testkit-run.sh --expect-skip --version "$NGINX_STABLE" \
             -- "${TESTKIT_SCENARIOS_ALL[@]}"

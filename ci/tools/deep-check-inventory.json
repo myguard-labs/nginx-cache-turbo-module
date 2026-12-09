@@ -370,35 +370,35 @@
   "testkit-sanitizer": [
     {
       "name": "Check out nginx-module-testkit",
-      "sha256": "a693475875cd59f989184a3040dee134da327131a2176cd81e9a527f46ab2db1"
+      "sha256": "48a66d34ec49a24e6677dc8ee8f4c47519249c74b3a67f727fb662180fbb575a"
     },
     {
       "name": "Install build dependencies",
-      "sha256": "fc43fa581f78090e5929886e20585e325cb58b296c21941b04f88a80d399b233"
+      "sha256": "384f07a11acd73fee0ac847547061d868f9251eb38b9479fb42890fb234cc0f7"
     },
     {
       "name": "Restore build caches",
-      "sha256": "4c7acb0e3f17a643e8e294532dbf7b4b10f52e887c2fc0b7fe72703837c1f7cc"
+      "sha256": "ac2dcd18e898750a3269c2b484918303d57791add157f7a8349bd584c8344f67"
     },
     {
       "name": "Sweep stale test listeners",
-      "sha256": "b06352de34781adcf4a5f006a18b2f6c54fd5ae34bf0fe463bace6769df66f73"
+      "sha256": "6654a8d4ee028133d25de97b41ce77a90493f44fbfe337a5f093a7a7bc42012e"
     },
     {
       "name": "Verify runtime port band",
-      "sha256": "b08baf094c319ce11794dd849ce364801c2c50a01e91bafebe624f098b37cc25"
+      "sha256": "2e840e3ddfb0d9fcee6f8f40239ade21c00c986d285db59a3d07d8a16be44b71"
     },
     {
       "name": "Stage cache-turbo + testkit ref probe under ASan/UBSan",
-      "sha256": "d57d30333d010735013aec4fd3be68742ab0f967b83ed01bf1c20bc4e7facf39"
+      "sha256": "9b287cff3628f285a5b18a1bbe2459529ac3e2a66c2aee65d588c97b9ad6c91e"
     },
     {
       "name": "Report compiler-cache effectiveness",
-      "sha256": "4318630c268a73ce6e79dab87e63ccda34d01830ef70a1cff190a519c61655c6"
+      "sha256": "6ee44868ad6f5ef00a73df06ce1e2765325c6beb3a596ca5f59863898f8c0017"
     },
     {
       "name": "Prober scenarios on the sanitized tree",
-      "sha256": "ecfe85a4069d218563e6971ada98fe6ef5f7736c0aa293f81115d7dab244b23b"
+      "sha256": "de9571351ff88615e2bee1cc9fd79ff65b3061f955f842a607720bffa8c4bca7"
     }
   ],
   "testkit-angie": [

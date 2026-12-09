@@ -165,7 +165,7 @@ ROOT="$PWD"
 load_versions_env "$ROOT/.github/versions.env"
 
 FLAVOR=nginx
-VERSION="${NGINX_VERSION:-1.31.3}"
+VERSION="${NGINX_VERSION:?NGINX_VERSION missing from .github/versions.env}"
 TESTKIT="${TESTKIT_ROOT:-}"
 JOBS=""
 SRC=""
