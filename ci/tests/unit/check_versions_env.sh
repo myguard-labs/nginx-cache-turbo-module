@@ -100,7 +100,10 @@ matrix_literals() {
                 # trailing CR (CRLF file) counts as end of line. Documented
                 # limit: a quoted key with an escaped or doubled quote
                 # (`"a\"b":` or a key with a doubled apostrophe) or an empty one is not recognised.
-                bare = "[A-Za-z0-9_-]+"
+                # Documented limit: flow depth is not tracked, so the no-space quoted form
+                # (`"a":1.30.4`) is also taken as a key in block context, where it is invalid
+                # YAML that GitHub rejects; a pin written that way is not seen.
+                bare ="[A-Za-z0-9_-]+"
                 dq = "\"[^\"]+\""
                 sq = q "[^" q "]+" q
                 keyre = "^[ -]*((" bare "[ ]*:([ \t\r[{]|$))|((" dq "|" sq ")[ ]*:))"
@@ -279,6 +282,8 @@ ctl_expect matrix-anchor-def hit matrix_literals $'      matrix:\n        nginx:
 # Documented limit: an alias is not resolved, and the anchored literal outside
 # the matrix is not seen. These controls pin that behaviour.
 ctl_expect matrix-alias-unresolved clean matrix_literals $'      matrix:\n        nginx: *pins'
+# Documented limit: a no-space quoted key in block context is invalid YAML (rejected by GitHub), so it is not a runnable pin; flow form is covered elsewhere.
+ctl_expect matrix-quoted-nospace-block-limit clean matrix_literals $'      matrix:\n        nginx:\n          "a":1.30.4'
 ctl_expect matrix-anchor-outside clean matrix_literals $'    env:\n      pins: &pins [1.30.4]\n    strategy:\n      matrix:\n        nginx: *pins'
 ctl_expect version-arg hit version_args '        run: ci/tools/testkit-stage.sh --version 1.31.10'
 ctl_expect version-arg-eq hit version_args '        run: ci/tools/testkit-run.sh --version=1.31.10'
