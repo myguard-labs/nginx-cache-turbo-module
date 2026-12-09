@@ -13,8 +13,8 @@
 #
 # run-scenario.sh runs this BEFORE prober_resolve, so PROBER_RESOLVED_BUILD
 # does not exist yet; recompute the same path lib.sh will, taking
-# flavor/version from argv ($2/$3) with the same defaults as the sibling
-# gates.
+# flavor from argv $2 (default nginx) and version from $3 (required;
+# run-scenario.sh always passes it), as the sibling gates do.
 FLAVOR="${2:-nginx}"
 VERSION="${3:?version argument missing (run-scenario.sh always passes it)}"
 BUILD="${PROBER_BUILD:-${PROBER_ROOT:-.}/.build/${FLAVOR}-${VERSION}}"

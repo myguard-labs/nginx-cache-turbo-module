@@ -66,45 +66,115 @@ input_literals() {
 # mainline, stable, legacy or is a bare `version`; a `go-version: [1.24.0]` or
 # gcc 14.2.0 matrix is a tool version this file does not own. The matrix block
 # ends at the first non-blank line at or left of its key.
+# Ownership is indent-scoped: a stack of keys by column, so a list item, a
+# nested key or a continuation line belongs to the nearest enclosing key and an
+# `include:`/`exclude:` entry never inherits a sibling's `nginx:` key. A flow
+# list spanning several lines is covered the same way (its continuation lines
+# are indented under the key). Documented limits, each proven by a control:
+# YAML anchors/aliases are not resolved (`nginx: *pins` is clean, the literal
+# behind `&pins` outside the matrix is not seen; `nginx: &p [1.30.4]` inside the
+# matrix is a hit), and a flow list whose continuation lines are not indented
+# deeper than their key is not valid block YAML and is not followed.
 matrix_literals() {
     local f
     for f in "$@"; do
-        awk -v file="$f" '
+        awk -v file="$f" -v q="'" '
             function indent(l) { match(l, /^[ ]*/); return RLENGTH }
+            function drop_from(pos,   p) {
+                for (p in K) if (p + 0 >= pos) delete K[p]
+            }
+            function owner(   p, best, bk) {
+                best = -1; bk = ""
+                for (p in K) if (p + 0 > best) { best = p + 0; bk = K[p] }
+                return bk
+            }
             BEGIN {
                 own = "(nginx|angie|mainline|stable|legacy)"
                 lit = "(^|[^0-9.])1\\.[0-9]+\\.[0-9]+"
+                qc = "[\"" q "]"
+                keyre = "^[ -]*" qc "?[A-Za-z0-9_-]+" qc "?[ ]*:"
             }
             /^[[:space:]]*#/ { next }
             /^[[:space:]]*$/ { next }
             {
                 ind = indent($0)
-                if (inm && ind <= mind) inm = 0
+                if (inm && ind <= mind) { inm = 0; split("", K) }
                 start = 0
                 if (!inm && $0 ~ /^[[:space:]]*matrix[[:space:]]*:/) {
-                    inm = 1; mind = ind; start = 1; curkey = ""
+                    inm = 1; mind = ind; start = 1; split("", K)
                 }
                 if (!inm) next
                 # Drop only the GitHub expression spans; a literal listed next
                 # to one is still a pin.
                 line = $0
                 gsub(/\$\{\{([^}]|\}[^}])*\}\}/, "", line)
-                if (match(line, /^[ -]*[A-Za-z0-9_-]+[ ]*:/)) {
+                # Keys deeper than this line belong to an earlier sibling.
+                drop_from(ind + 1)
+                curkey = ""
+                if (match(line, keyre)) {
                     curkey = line
                     sub(/^[ -]*/, "", curkey)
+                    kpos = length(line) - length(curkey)
                     sub(/[ ]*:.*/, "", curkey)
+                    gsub(qc, "", curkey)
+                    if (!start) { drop_from(kpos); K[kpos] = curkey }
+                } else if (!start) {
+                    curkey = owner()
                 }
+                if (start) curkey = ""
                 if (line !~ lit) next
-                inline = (line ~ (own "[A-Za-z0-9_-]*[ ]*:[^:}]*1\\.[0-9]+\\.[0-9]+")) ||
-                    (line ~ "[{, ]version[ ]*:[^:}]*1\\.[0-9]+\\.[0-9]+")
-                keyed = (!start && (curkey ~ own || curkey == "version"))
+                inline = (line ~ (own "[A-Za-z0-9_-]*" qc "?[ ]*:[^:}]*1\\.[0-9]+\\.[0-9]+")) ||
+                    (line ~ ("[{, ]" qc "?version" qc "?[ ]*:[^:}]*1\\.[0-9]+\\.[0-9]+"))
+                # A flow-mapping item (`- { go-version: 1.24.0 }`) names its own
+                # keys, which `inline` already checks; the enclosing key is not
+                # its owner.
+                flowmap = (line ~ /^[ -]*\{/)
+                keyed = (!start && !flowmap && (curkey ~ own || curkey == "version"))
                 if (inline || keyed) print file ":" NR ":" $0
             }' "$f"
     done
 }
-# `--version 1.31.10` / `--version=1.31.10` arguments.
+# `--version 1.31.10` / `--version=1.31.10` arguments of the testkit stage/run
+# scripts (their only consumers, which refuse versions absent from
+# versions.env), or of any command naming nginx/angie. The context
+# is read over the whole command: a backslash-continued command or a folded
+# `run: >` block, so the version argument may
+# precede the nginx/angie word on a later continuation line. A
+# non-nginx tool (`semgrep --version 1.169.0`) is not a pin this file owns.
+# Limits, each pinned by a control: a folded block is treated as one command
+# even where YAML keeps newlines (over-approximation, it can only flag a
+# literal sitting in the same block as a testkit/nginx/angie word), and a
+# command substitution that spans lines without a backslash is not joined.
 version_args() {
-    grep -nEH -e '--version[ =]+["'"'"']?1\.[0-9]+\.[0-9]+' "$@" || true
+    local f
+    for f in "$@"; do
+        awk -v file="$f" -v q="'" '
+            BEGIN {
+                arg = "--version[ =]+[\"" q "]?1\\.[0-9]+\\.[0-9]+"
+                ctx = "(testkit-(stage|run)\\.sh|nginx|angie)"
+                fold = -1
+            }
+            function flush(   i) {
+                if (here) for (i = 1; i <= n; i++) print hit[i]
+                here = 0; n = 0
+            }
+            {
+                blank = ($0 ~ /^[ ]*$/)
+                match($0, /^[ ]*/)
+                ind = RLENGTH
+                # A folded scalar (`run: >-`) is one command: its lines are
+                # joined until a line at or left of the key ends the block.
+                if (fold >= 0 && !blank && ind <= fold) { flush(); fold = -1 }
+                if (tolower($0) ~ ctx) here = 1
+                if ($0 ~ arg) hit[++n] = file ":" NR ":" $0
+                if (fold < 0 && $0 ~ /:[ ]*>[0-9+-]*[ ]*(#.*)?$/) {
+                    k = $0
+                    sub(/^[ -]*/, "", k)
+                    fold = length($0) - length(k)
+                } else if (fold < 0 && $0 !~ /\\[ ]*$/) flush()
+            }
+            END { flush() }' "$f"
+    done
 }
 # Shell defaults that duplicate a pin (`${NGINX_STABLE:-1.30.4}`, and the
 # positional `${3:-1.31.3}` of the prober `requires` gates) are the same bug in
@@ -163,10 +233,41 @@ ctl_expect matrix-go-inline clean matrix_literals "      matrix: { go: ['1.24.0'
 ctl_expect matrix-env clean matrix_literals $'      matrix:\n        v: ${{ fromJSON(needs.x.outputs.v) }}'
 ctl_expect matrix-tool clean matrix_literals $'      matrix:\n        gcc: [14.2.0]'
 ctl_expect matrix-after clean matrix_literals $'      matrix:\n        v: [a]\n    steps:\n      - run: x 1.31.10'
-ctl_expect version-arg hit version_args '        run: ci/tools/x.sh --version 1.31.10'
-ctl_expect version-arg-eq hit version_args '        run: ci/tools/x.sh --version=1.31.10'
+ctl_expect matrix-include-item hit matrix_literals $'      matrix:\n        include:\n          - gcc: 14\n            nginx: 1.31.10'
+ctl_expect matrix-include-nested hit matrix_literals $'      matrix:\n        include:\n          - nginx:\n              - 1.31.10'
+ctl_expect matrix-include-flow-item clean matrix_literals $'      matrix:\n        include:\n          - gcc: 14\n            nginx: mainline\n          - { go-version: 1.24.0 }'
+ctl_expect matrix-axis-flow-item clean matrix_literals $'      matrix:\n        nginx:\n          - track: mainline\n          - { go-version: 1.24.0 }'
+ctl_expect matrix-axis-flow-item-pin hit matrix_literals $'      matrix:\n        nginx:\n          - track: mainline\n          - { nginx: 1.31.10 }'
+ctl_expect matrix-include-scalar-item clean matrix_literals $'      matrix:\n        include:\n          - nginx: mainline\n          - 1.24.0'
+ctl_expect matrix-include-sibling-list clean matrix_literals $'      matrix:\n        nginx: [mainline]\n        include:\n          - gcc: 14\n            flags:\n              - 1.31.10'
+ctl_expect matrix-list-same-indent hit matrix_literals $'      matrix:\n        nginx:\n        - 1.30.4'
+ctl_expect matrix-exclude-item hit matrix_literals $'      matrix:\n        exclude:\n          - angie: 1.30.4'
+ctl_expect matrix-multiline-flow hit matrix_literals $'      matrix:\n        nginx: [\n          mainline,\n          1.30.4\n        ]'
+ctl_expect matrix-multiline-flow-tool clean matrix_literals $'      matrix:\n        nginx: [mainline]\n        go-version: [\n          1.24.0,\n          1.25.1\n        ]'
+ctl_expect matrix-quoted-key-clean clean matrix_literals $'      matrix:\n        nginx:\n          - track: mainline\n        "go-version": [1.24.0]'
+ctl_expect matrix-quoted-key hit matrix_literals $'      matrix:\n        "nginx": [1.31.10]'
+ctl_expect matrix-quoted-inline hit matrix_literals "      matrix: { 'nginx': ['1.31.10'] }"
+ctl_expect matrix-anchor-def hit matrix_literals $'      matrix:\n        nginx: &pins [1.30.4]'
+# Documented limit: an alias is not resolved, and the anchored literal outside
+# the matrix is not seen. These controls pin that behaviour.
+ctl_expect matrix-alias-unresolved clean matrix_literals $'      matrix:\n        nginx: *pins'
+ctl_expect matrix-anchor-outside clean matrix_literals $'    env:\n      pins: &pins [1.30.4]\n    strategy:\n      matrix:\n        nginx: *pins'
+ctl_expect version-arg hit version_args '        run: ci/tools/testkit-stage.sh --version 1.31.10'
+ctl_expect version-arg-eq hit version_args '        run: ci/tools/testkit-run.sh --version=1.31.10'
+ctl_expect version-arg-nginx hit version_args '        run: ./build.sh --flavor nginx --version 1.31.10'
+ctl_expect version-arg-continued hit version_args $'        run: |\n          ci/tools/testkit-run.sh --flavor angie \\\n            --version 1.12.6'
+ctl_expect version-arg-context-later hit version_args $'        run: |\n          ./build.sh --version 1.31.10 \\\n            --flavor nginx'
+ctl_expect version-arg-folded hit version_args $'        run: >-\n          ci/tools/testkit-run.sh --flavor angie\n          --version 1.12.6'
+ctl_expect version-arg-folded-after clean version_args $'        - run: >-\n            ci/tools/testkit-run.sh --flavor angie\n          name: x\n          env: some-tool --version 1.24.0'
+ctl_expect version-arg-folded-indent hit version_args $'        run: >2-\n          ci/tools/testkit-run.sh --flavor angie\n          --version 1.12.6'
+ctl_expect version-arg-folded-comment hit version_args $'        run: >- # testkit call\n          ci/tools/testkit-run.sh --flavor angie\n          --version 1.12.6'
+# Documented limit: a multi-line command substitution is not joined.
+ctl_expect version-arg-subst-limit clean version_args $'        run: |\n          ci/tools/testkit-run.sh --flavor "$(\n            printf nginx\n          )" --version 1.31.10'
+ctl_expect version-arg-tool-continued clean version_args $'        run: |\n          some-tool --version 1.24.0 \\\n            --verbose'
 # shellcheck disable=SC2016  # literal YAML/shell text, never expanded
-ctl_expect version-arg-env clean version_args '        run: ci/tools/x.sh --version "$NGINX_VERSION"'
+ctl_expect version-arg-env clean version_args '        run: ci/tools/testkit-stage.sh --version "$NGINX_VERSION"'
+ctl_expect version-arg-tool clean version_args '        run: some-tool --version 1.24.0'
+ctl_expect version-arg-tool-after-testkit clean version_args $'        run: |\n          ci/tools/testkit-run.sh --version "$V"\n          some-tool --version 1.24.0'
 # shellcheck disable=SC2016  # literal YAML/shell text, never expanded
 ctl_expect positional-port clean default_literals 'PORT="${1:-8080}"'
 # shellcheck disable=SC2016  # literal YAML/shell text, never expanded
