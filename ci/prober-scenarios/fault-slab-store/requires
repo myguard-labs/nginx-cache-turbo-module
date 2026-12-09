@@ -30,7 +30,7 @@
 # does not exist yet; recompute the same path lib.sh will, taking flavor and
 # version from argv ($2/$3) with the same defaults, as the sibling gates do.
 FLAVOR="${2:-nginx}"
-VERSION="${3:-1.31.3}"
+VERSION="${3:?version argument missing (run-scenario.sh always passes it)}"
 BUILD="${PROBER_BUILD:-${PROBER_ROOT:-.}/.build/${FLAVOR}-${VERSION}}"
 
 SO="$BUILD/objs/ngx_http_cache_turbo_module.so"

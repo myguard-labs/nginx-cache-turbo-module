@@ -1,4 +1,4 @@
-# sync-sha: b017aa477ab2030284df0e7993b76198bfac3c98ee04444392e507aaac7631a5
+# sync-sha: 5de572003beef61584b37019d7b984c4b83d4b0427b753bf6497ecf43ef603f5
 name: CI Deep
 
 # Exhaustive dynamic analysis — monthly cron + on-demand only, NEVER on PR.
@@ -1988,6 +1988,14 @@ jobs:
           BUILD_ROOT: ${{ github.workspace }}/.build/deep/testkit-sanitizer
         continue-on-error: true
         if: always() && steps.testkit_sanitizer_reset.outcome == 'success'
+      - name: testkit-sanitizer / Load version pins
+        run: bash .github/scripts/load-versions.sh
+
+        id: testkit_sanitizer_02
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/testkit-sanitizer
+        continue-on-error: true
+        if: always() && steps.testkit_sanitizer_01.outcome == 'success'
       - name: testkit-sanitizer / Install build dependencies
         run: |
           sudo apt-get update
@@ -2004,11 +2012,11 @@ jobs:
           sudo apt-get install -y build-essential ccache curl eatmydata \
             libpcre2-dev libssl-dev redis-server redis-tools zlib1g-dev
 
-        id: testkit_sanitizer_02
+        id: testkit_sanitizer_03
         env:
           BUILD_ROOT: ${{ github.workspace }}/.build/deep/testkit-sanitizer
         continue-on-error: true
-        if: always() && steps.testkit_sanitizer_01.outcome == 'success'
+        if: always() && steps.testkit_sanitizer_02.outcome == 'success'
       - name: testkit-sanitizer / Restore build caches
         uses: ./.github/actions/build-cache  # zizmor: ignore[self-repository] -- $/ not yet accepted by actionlint
         with:
@@ -2019,14 +2027,14 @@ jobs:
           mode: testkit-asan
           nginx-version: ${{ env.NGINX_VERSION }}
 
-        id: testkit_sanitizer_03
+        id: testkit_sanitizer_04
         env:
           BUILD_ROOT: ${{ github.workspace }}/.build/deep/testkit-sanitizer
         continue-on-error: true
-        if: always() && steps.testkit_sanitizer_02.outcome == 'success'
+        if: always() && steps.testkit_sanitizer_03.outcome == 'success'
       - name: testkit-sanitizer / Isolate build outputs
         id: testkit_sanitizer_isolate
-        if: always() && steps.testkit_sanitizer_03.outcome == 'success'
+        if: always() && steps.testkit_sanitizer_04.outcome == 'success'
         continue-on-error: true
         env:
           BUILD_ROOT: ${{ github.workspace }}/.build/deep/testkit-sanitizer
@@ -2046,7 +2054,7 @@ jobs:
           done
           sleep 1
 
-        id: testkit_sanitizer_04
+        id: testkit_sanitizer_05
         env:
           BUILD_ROOT: ${{ github.workspace }}/.build/deep/testkit-sanitizer
         continue-on-error: true
@@ -2054,28 +2062,28 @@ jobs:
       - name: testkit-sanitizer / Verify runtime port band
         run: ci/tools/max-port.sh "$TEST_BASE_PORT"
 
-        id: testkit_sanitizer_05
+        id: testkit_sanitizer_06
         env:
           BUILD_ROOT: ${{ github.workspace }}/.build/deep/testkit-sanitizer
         continue-on-error: true
-        if: always() && steps.testkit_sanitizer_04.outcome == 'success'
+        if: always() && steps.testkit_sanitizer_05.outcome == 'success'
       - name: testkit-sanitizer / Stage cache-turbo + testkit ref probe under ASan/UBSan
         env:
           BUILD_ROOT: ${{ github.workspace }}/.build/deep/testkit-sanitizer
           TESTKIT_ROOT: ${{ github.workspace }}/.testkit-testkit-sanitizer
         run: ci/tools/testkit-stage.sh --version "$NGINX_VERSION" --sanitizer
 
-        id: testkit_sanitizer_06
+        id: testkit_sanitizer_07
         continue-on-error: true
-        if: always() && steps.testkit_sanitizer_05.outcome == 'success'
+        if: always() && steps.testkit_sanitizer_06.outcome == 'success'
       - name: testkit-sanitizer / Report compiler-cache effectiveness
         run: ccache --show-stats
 
-        id: testkit_sanitizer_07
+        id: testkit_sanitizer_08
         env:
           BUILD_ROOT: ${{ github.workspace }}/.build/deep/testkit-sanitizer
         continue-on-error: true
-        if: always() && steps.testkit_sanitizer_06.outcome == 'success'
+        if: always() && steps.testkit_sanitizer_07.outcome == 'success'
       - name: testkit-sanitizer / Prober scenarios on the sanitized tree
         env:
           BUILD_ROOT: ${{ github.workspace }}/.build/deep/testkit-sanitizer
@@ -2112,9 +2120,9 @@ jobs:
             --port "$TEST_BASE_PORT" \
             -- "${TESTKIT_SCENARIOS_SANITIZED[@]}"
 
-        id: testkit_sanitizer_08
+        id: testkit_sanitizer_09
         continue-on-error: true
-        if: always() && steps.testkit_sanitizer_06.outcome == 'success'
+        if: always() && steps.testkit_sanitizer_07.outcome == 'success'
       - name: testkit-angie / Reset previous check environment
         id: testkit_angie_reset
         if: always() && steps.checkout.outcome == 'success'
@@ -2461,8 +2469,8 @@ jobs:
             compat_angie_07 legacy_runtime_reset legacy_runtime_01 legacy_runtime_02 legacy_runtime_03 legacy_runtime_isolate
             legacy_runtime_04 legacy_runtime_05 legacy_runtime_06 legacy_runtime_07 memcheck_reset memcheck_01 memcheck_02
             memcheck_03 memcheck_04 memcheck_isolate memcheck_05 memcheck_06 testkit_sanitizer_reset testkit_sanitizer_01
-            testkit_sanitizer_02 testkit_sanitizer_03 testkit_sanitizer_isolate testkit_sanitizer_04 testkit_sanitizer_05
-            testkit_sanitizer_06 testkit_sanitizer_07 testkit_sanitizer_08 testkit_angie_reset testkit_angie_01 testkit_angie_02
+            testkit_sanitizer_02 testkit_sanitizer_03 testkit_sanitizer_04 testkit_sanitizer_isolate testkit_sanitizer_05 testkit_sanitizer_06
+            testkit_sanitizer_07 testkit_sanitizer_08 testkit_sanitizer_09 testkit_angie_reset testkit_angie_01 testkit_angie_02
             testkit_angie_03 testkit_angie_04 testkit_angie_isolate testkit_angie_05 testkit_angie_06 testkit_angie_07 testkit_angie_08
             testkit_angie_09 testkit_angie_10 scanners_reset scanners_01 scanners_02 scanners_03 scanners_04 scanners_05 scanners_isolate
             scanners_06 scanners_07 scanners_08 scanners_analyzer scanners_09 scanners_10

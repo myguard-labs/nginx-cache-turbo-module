@@ -51,18 +51,149 @@ pin_literals() {
         '^[[:space:]]*(NGINX_(VERSION|MAINLINE|STABLE)|LEGACY_NGINX_VERSION|ANGIE_VERSION)[[:space:]]*[:=][[:space:]]*["'"'"']?[0-9]+\.[0-9]+' \
         "$@" || true
 }
+# Lowercase action inputs (`nginx-version: 1.31.10`, `angie_version: 1.12.6`).
+# `nginx-version: ${{ env.NGINX_VERSION }}` has no digit after the colon, so it
+# stays legal. The key must name nginx/angie/mainline/stable/legacy, so a tool
+# version such as `semgrep-version: 1.169.0` is not a pin this file owns.
+input_literals() {
+    grep -nEH \
+        '^[[:space:]-]*[a-z0-9_-]*(nginx|angie|mainline|stable|legacy)[a-z0-9_-]*version[[:space:]]*:[[:space:]]*["'"'"']?[0-9]+\.[0-9]+' \
+        "$@" || true
+}
+# Literal nginx/Angie versions inside a `matrix:` block, as a mapping value, a
+# list item or a flow-list element, including an inline `matrix: { nginx: [..] }`.
+# nginx and Angie versions are 1.N.M and the owning key names nginx, angie,
+# mainline, stable, legacy or is a bare `version`; a `go-version: [1.24.0]` or
+# gcc 14.2.0 matrix is a tool version this file does not own. The matrix block
+# ends at the first non-blank line at or left of its key.
+matrix_literals() {
+    local f
+    for f in "$@"; do
+        awk -v file="$f" '
+            function indent(l) { match(l, /^[ ]*/); return RLENGTH }
+            BEGIN {
+                own = "(nginx|angie|mainline|stable|legacy)"
+                lit = "(^|[^0-9.])1\\.[0-9]+\\.[0-9]+"
+            }
+            /^[[:space:]]*#/ { next }
+            /^[[:space:]]*$/ { next }
+            {
+                ind = indent($0)
+                if (inm && ind <= mind) inm = 0
+                start = 0
+                if (!inm && $0 ~ /^[[:space:]]*matrix[[:space:]]*:/) {
+                    inm = 1; mind = ind; start = 1; curkey = ""
+                }
+                if (!inm) next
+                # Drop only the GitHub expression spans; a literal listed next
+                # to one is still a pin.
+                line = $0
+                gsub(/\$\{\{([^}]|\}[^}])*\}\}/, "", line)
+                if (match(line, /^[ -]*[A-Za-z0-9_-]+[ ]*:/)) {
+                    curkey = line
+                    sub(/^[ -]*/, "", curkey)
+                    sub(/[ ]*:.*/, "", curkey)
+                }
+                if (line !~ lit) next
+                inline = (line ~ (own "[A-Za-z0-9_-]*[ ]*:[^:}]*1\\.[0-9]+\\.[0-9]+")) ||
+                    (line ~ "[{, ]version[ ]*:[^:}]*1\\.[0-9]+\\.[0-9]+")
+                keyed = (!start && (curkey ~ own || curkey == "version"))
+                if (inline || keyed) print file ":" NR ":" $0
+            }' "$f"
+    done
+}
+# `--version 1.31.10` / `--version=1.31.10` arguments.
+version_args() {
+    grep -nEH -e '--version[ =]+["'"'"']?1\.[0-9]+\.[0-9]+' "$@" || true
+}
+# Shell defaults that duplicate a pin (`${NGINX_STABLE:-1.30.4}`, and the
+# positional `${3:-1.31.3}` of the prober `requires` gates) are the same bug in
+# another spelling: they go stale unnoticed.
+default_literals() {
+    grep -nEH \
+        '\$\{(NGINX_(VERSION|MAINLINE|STABLE)|LEGACY_NGINX_VERSION|ANGIE_VERSION):-[0-9]|\$\{[0-9]+:-1\.[0-9]+\.[0-9]+\}' \
+        "$@" || true
+}
+join_hits() {
+    local out="" h
+    for h in "$@"; do
+        out="$out${h:+${out:+$'\n'}$h}"
+    done
+    printf '%s' "$out"
+}
+scan_pins() {
+    join_hits "$(pin_literals "$@")" "$(input_literals "$@")" \
+        "$(matrix_literals "$@")" "$(version_args "$@")"
+}
+
+# Self-controls: each pattern must fire on its broken spelling and stay quiet on
+# the sanctioned one, so a regex edit that stops matching turns this red.
+ctl="$(mktemp -d)"
+trap 'rm -f "$TMP"; rm -rf "$ctl"' EXIT
+ctl_expect() { # <name> <want: hit|clean> <function> <content>
+    printf '%s\n' "$4" > "$ctl/wf.yml"
+    local got
+    got="$("$3" "$ctl/wf.yml")"
+    if [ "$2" = hit ] && [ -z "$got" ]; then
+        echo "pin guard self-control '$1' missed its literal" >&2
+        exit 1
+    fi
+    if [ "$2" = clean ] && [ -n "$got" ]; then
+        echo "pin guard self-control '$1' flagged a sanctioned spelling: $got" >&2
+        exit 1
+    fi
+}
+# shellcheck disable=SC2016  # the controls are literal YAML/shell text, never expanded
+ctl_expect input-literal hit input_literals '        nginx-version: 1.31.10'
+ctl_expect input-literal-quoted hit input_literals '          angie_version: "1.12.6"'
+# shellcheck disable=SC2016  # literal YAML/shell text, never expanded
+ctl_expect input-env clean input_literals '          nginx-version: ${{ env.NGINX_VERSION }}'
+ctl_expect input-tool clean input_literals '          semgrep-version: 1.169.0'
+ctl_expect matrix-map hit matrix_literals $'    strategy:\n      matrix:\n        nginx: 1.31.10'
+ctl_expect matrix-list hit matrix_literals $'      matrix:\n        nginx:\n          - "1.30.4"'
+ctl_expect matrix-flow hit matrix_literals $'      matrix:\n        angie: [1.30.4, 1.31.10]'
+ctl_expect matrix-inline hit matrix_literals "      matrix: { nginx: ['1.31.10'] }"
+# shellcheck disable=SC2016  # literal YAML text, never expanded
+ctl_expect matrix-mixed hit matrix_literals $'      matrix:\n        nginx: [\'1.31.3\', \'${{ vars.NGINX_VERSION }}\']'
+ctl_expect matrix-inline-version hit matrix_literals "      matrix: { version: ['1.31.3'] }"
+ctl_expect matrix-inline-go-version clean matrix_literals "      matrix: { go-version: ['1.24.0'] }"
+ctl_expect matrix-inline-sibling clean matrix_literals "      matrix: { nginx: [mainline, stable], go-version: ['1.24.0'] }"
+ctl_expect matrix-go clean matrix_literals $'      matrix:\n        go-version: [1.24.0]'
+ctl_expect matrix-go-inline clean matrix_literals "      matrix: { go: ['1.24.0'] }"
+ctl_expect matrix-env clean matrix_literals $'      matrix:\n        v: ${{ fromJSON(needs.x.outputs.v) }}'
+ctl_expect matrix-tool clean matrix_literals $'      matrix:\n        gcc: [14.2.0]'
+ctl_expect matrix-after clean matrix_literals $'      matrix:\n        v: [a]\n    steps:\n      - run: x 1.31.10'
+ctl_expect version-arg hit version_args '        run: ci/tools/x.sh --version 1.31.10'
+ctl_expect version-arg-eq hit version_args '        run: ci/tools/x.sh --version=1.31.10'
+# shellcheck disable=SC2016  # literal YAML/shell text, never expanded
+ctl_expect version-arg-env clean version_args '        run: ci/tools/x.sh --version "$NGINX_VERSION"'
+# shellcheck disable=SC2016  # literal YAML/shell text, never expanded
+ctl_expect positional-port clean default_literals 'PORT="${1:-8080}"'
+# shellcheck disable=SC2016  # literal YAML/shell text, never expanded
+ctl_expect positional-ip clean default_literals 'HOST="${2:-127.0.0.1}"'
+# shellcheck disable=SC2016  # literal YAML/shell text, never expanded
+ctl_expect positional-dns clean default_literals 'DNS="${1:-1.1.1.1}"'
+# shellcheck disable=SC2016  # literal YAML/shell text, never expanded
+ctl_expect positional-default hit default_literals 'VERSION="${3:-1.31.3}"'
+# shellcheck disable=SC2016  # literal YAML/shell text, never expanded
+ctl_expect positional-fail-closed clean default_literals 'VERSION="${3:?version argument missing}"'
+
 if [ -z "${PIN_CHECK_FILES:-}" ]; then
     set -- "$ROOT"/.github/workflows/*.yml
 else
     # shellcheck disable=SC2086  # intentional word splitting of a test override
     set -- $PIN_CHECK_FILES
 fi
-hits="$(pin_literals "$@")"
-# Shell defaults that duplicate a pin (`${NGINX_STABLE:-1.30.4}`) are the same
-# bug in another spelling: they go stale unnoticed.
-dflt="$(grep -nEH '\$\{(NGINX_(VERSION|MAINLINE|STABLE)|LEGACY_NGINX_VERSION|ANGIE_VERSION):-[0-9]' \
-    "$@" "$ROOT/ci/tools/testkit-stage.sh" "$ROOT/ci/tools/testkit-run.sh" || true)"
-hits="$hits${dflt:+${hits:+$'\n'}$dflt}"
+if [ -z "${PIN_CHECK_REQUIRES:-}" ]; then
+    # shellcheck disable=SC2206  # glob expansion is the point
+    reqs=("$ROOT"/ci/prober-scenarios/*/requires)
+else
+    # shellcheck disable=SC2206  # intentional word splitting of a test override
+    reqs=($PIN_CHECK_REQUIRES)
+fi
+hits="$(scan_pins "$@")"
+dflt="$(default_literals "$@" "$ROOT/ci/tools/testkit-stage.sh" "$ROOT/ci/tools/testkit-run.sh" "${reqs[@]}")"
+hits="$(join_hits "$hits" "$dflt")"
 if [ -n "$hits" ]; then
     echo "workflow hardcodes a version pin that .github/versions.env owns:" >&2
     echo "$hits" >&2

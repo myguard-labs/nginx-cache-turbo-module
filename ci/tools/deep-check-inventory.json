@@ -373,6 +373,10 @@
       "sha256": "48a66d34ec49a24e6677dc8ee8f4c47519249c74b3a67f727fb662180fbb575a"
     },
     {
+      "name": "Load version pins",
+      "sha256": "c914ec450a687f259b06c4bb8c59a2890cb0fe4a181dab68dc5ee4c6bc763cfd"
+    },
+    {
       "name": "Install build dependencies",
       "sha256": "384f07a11acd73fee0ac847547061d868f9251eb38b9479fb42890fb234cc0f7"
     },
