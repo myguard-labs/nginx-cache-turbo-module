@@ -84,15 +84,19 @@ matrix_literals() {
                 if (!inm && $0 ~ /^[[:space:]]*matrix[[:space:]]*:/) {
                     inm = 1; mind = ind; start = 1; curkey = ""
                 }
-                if (!inm || $0 ~ /\$\{\{/) next
+                if (!inm) next
+                # Drop only the GitHub expression spans; a literal listed next
+                # to one is still a pin.
                 line = $0
+                gsub(/\$\{\{([^}]|\}[^}])*\}\}/, "", line)
                 if (match(line, /^[ -]*[A-Za-z0-9_-]+[ ]*:/)) {
                     curkey = line
                     sub(/^[ -]*/, "", curkey)
                     sub(/[ ]*:.*/, "", curkey)
                 }
                 if (line !~ lit) next
-                inline = (line ~ (own "[A-Za-z0-9_-]*[ ]*:[^}]*1\\.[0-9]+\\.[0-9]+"))
+                inline = (line ~ (own "[A-Za-z0-9_-]*[ ]*:[^}]*1\\.[0-9]+\\.[0-9]+")) ||
+                    (line ~ "[{, ]version[ ]*:[^}]*1\\.[0-9]+\\.[0-9]+")
                 keyed = (!start && (curkey ~ own || curkey == "version"))
                 if (inline || keyed) print file ":" NR ":" $0
             }' "$f"
@@ -149,6 +153,10 @@ ctl_expect matrix-map hit matrix_literals $'    strategy:\n      matrix:\n      
 ctl_expect matrix-list hit matrix_literals $'      matrix:\n        nginx:\n          - "1.30.4"'
 ctl_expect matrix-flow hit matrix_literals $'      matrix:\n        angie: [1.30.4, 1.31.10]'
 ctl_expect matrix-inline hit matrix_literals "      matrix: { nginx: ['1.31.10'] }"
+# shellcheck disable=SC2016  # literal YAML text, never expanded
+ctl_expect matrix-mixed hit matrix_literals $'      matrix:\n        nginx: [\'1.31.3\', \'${{ vars.NGINX_VERSION }}\']'
+ctl_expect matrix-inline-version hit matrix_literals "      matrix: { version: ['1.31.3'] }"
+ctl_expect matrix-inline-go-version clean matrix_literals "      matrix: { go-version: ['1.24.0'] }"
 ctl_expect matrix-go clean matrix_literals $'      matrix:\n        go-version: [1.24.0]'
 ctl_expect matrix-go-inline clean matrix_literals "      matrix: { go: ['1.24.0'] }"
 ctl_expect matrix-env clean matrix_literals $'      matrix:\n        v: ${{ fromJSON(needs.x.outputs.v) }}'
