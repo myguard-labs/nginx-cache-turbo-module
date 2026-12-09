@@ -30,10 +30,11 @@ import test_runtime_base as base
 # running a native suite locally, only the fixtures and test bodies are inert.
 # PR #710 (HG-URLFILE-CONFINE) registers 5 url_file confinement tests
 # (disabled_without_warm_dir, rejects_absolute_and_malformed, rejects_traversal,
-# rejects_symlinks, warm_dir_config_check): 603 -> 608.
+# rejects_symlinks, warm_dir_config_check): 603 -> 608. The hg-urlfile
+# follow-up registers test_warm_url_file_rejects_hardlink: 608 -> 609.
 ROSTER = {
-    "count": 608,
-    "sha256": "45df4efa7ac532ba3eca7ab43e5f55eb0b821bf02708c1255150c17fff13979f",
+    "count": 609,
+    "sha256": "7dcb6d56f6d781a928bf6ea78820066ea2dbecf039fef06908522a117e95a8bf",
 }
 
 PROBE = r"""

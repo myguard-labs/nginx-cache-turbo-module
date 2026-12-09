@@ -64,6 +64,7 @@ typedef struct {
     u_char             *dir;
     u_char             *rel;
     unsigned            symlink:1;
+    unsigned            hardlink:1;
 } ngx_http_cache_turbo_warm_file_ctx_t;
 
 static ngx_int_t ngx_http_cache_turbo_warm_file_start(ngx_http_request_t *r,
@@ -1100,9 +1101,48 @@ ngx_http_cache_turbo_warm_file_confine_error(ngx_http_request_t *r,
         "cache_turbo: warm url_file refused: %s", why);
     ngx_str_set(&body,
         "{\"error\":\"warm url_file: path must be relative to "
-        "cache_turbo_warm_dir, without .. components, control bytes or "
-        "symlinks\"}\n");
+        "cache_turbo_warm_dir, without .. components, control bytes, "
+        "malformed %-escapes, symlinks or hard links\"}\n");
     return ngx_http_cache_turbo_send_json(r, NGX_HTTP_FORBIDDEN, &body);
+}
+
+
+/* HG-URLFILE-FOLLOWUP: ngx_unescape_uri() silently drops a '%' that is not
+ * followed by two hex digits ("a.txt%" and "a.txt%4" decode to "a.txt",
+ * "%zz" to "zz"), so such an argument would select a file it does not name.
+ * Checked on the raw argument, before decoding. Returns NULL when every '%'
+ * starts a complete escape, else the reason for the error log. */
+static const char *
+ngx_http_cache_turbo_warm_file_pct_check(const u_char *p, size_t len)
+{
+    u_char      c;
+    size_t      i;
+    ngx_uint_t  k;
+
+    for (i = 0; i < len; i++) {
+        if (p[i] != '%') {
+            continue;
+        }
+
+        if (len - i < 3) {
+            return "malformed percent escape";
+        }
+
+        for (k = 1; k <= 2; k++) {
+            if (p[i + k] >= '0' && p[i + k] <= '9') {
+                continue;
+            }
+
+            c = (u_char) (p[i + k] | 0x20);
+            if (c < 'a' || c > 'f') {
+                return "malformed percent escape";
+            }
+        }
+
+        i += 2;
+    }
+
+    return NULL;
 }
 
 
@@ -1153,6 +1193,31 @@ ngx_http_cache_turbo_warm_file_rel_check(const u_char *p, size_t len)
 }
 
 
+/* Refuse a malformed '%' on the raw argument, percent-decode it once into
+ * rel (path->len + 1 bytes), then check the decoded bytes: %2e%2e, %2f and
+ * %00 are judged as the "..", "/" and NUL they become. Returns NULL with
+ * *rel_len set when rel may be opened, else the reason for the error log. */
+static const char *
+ngx_http_cache_turbo_warm_file_decode(ngx_str_t *path, u_char *rel,
+    size_t *rel_len)
+{
+    u_char      *dst, *src;
+    const char  *why;
+
+    why = ngx_http_cache_turbo_warm_file_pct_check(path->data, path->len);
+    if (why != NULL) {
+        return why;
+    }
+
+    dst = rel;
+    src = path->data;
+    ngx_unescape_uri(&dst, &src, path->len, 0);
+    *rel_len = (size_t) (dst - rel);
+
+    return ngx_http_cache_turbo_warm_file_rel_check(rel, *rel_len);
+}
+
+
 static ngx_int_t
 ngx_http_cache_turbo_warm_file_schedule_error(ngx_http_request_t *r)
 {
@@ -1172,7 +1237,7 @@ static ngx_int_t
 ngx_http_cache_turbo_warm_file_start(ngx_http_request_t *r, ngx_str_t *path,
     ngx_int_t warm_max)
 {
-    u_char                                *nul, *rel, *dst, *src;
+    u_char                                *nul, *rel, *dst;
     size_t                                 rel_len;
     const char                            *why;
     ngx_http_cache_turbo_loc_conf_t       *ctcf;
@@ -1192,18 +1257,12 @@ ngx_http_cache_turbo_warm_file_start(ngx_http_request_t *r, ngx_str_t *path,
         return ngx_http_cache_turbo_warm_file_disabled_error(r);
     }
 
-    /* Percent-decode once, then check the decoded bytes: %2e%2e, %2f and
-     * %00 are judged as the "..", "/" and NUL they become. */
     rel = ngx_pnalloc(r->pool, path->len + 1);
     if (rel == NULL) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
-    dst = rel;
-    src = path->data;
-    ngx_unescape_uri(&dst, &src, path->len, 0);
-    rel_len = (size_t) (dst - rel);
 
-    why = ngx_http_cache_turbo_warm_file_rel_check(rel, rel_len);
+    why = ngx_http_cache_turbo_warm_file_decode(path, rel, &rel_len);
     if (why != NULL) {
         return ngx_http_cache_turbo_warm_file_confine_error(r, why);
     }
@@ -1464,6 +1523,17 @@ ngx_http_cache_turbo_warm_file_thread_handler(void *data, ngx_log_t *log)
         return;
     }
 
+    /* HG-URLFILE-HARDLINK-OWNER: the walk confines the name to the
+     * directory, but a hard link inside it can name an inode that also lives
+     * outside it. Only a single-link file is read; keeping the directory
+     * writable only by trusted users stays an operator duty (README). */
+    if (fi.st_nlink != 1) {
+        ctx->hardlink = 1;
+        ctx->file_error = "hard link";
+        ngx_close_file(fd);
+        return;
+    }
+
     if (ngx_file_size(&fi) < 0
         || ngx_file_size(&fi) > NGX_HTTP_CACHE_TURBO_WARM_FILE_MAX_SIZE)
     {
@@ -1531,6 +1601,9 @@ ngx_http_cache_turbo_warm_file_thread_event(ngx_event_t *ev)
     if (ctx->symlink) {
         rc = ngx_http_cache_turbo_warm_file_confine_error(r,
                  "symlink in path");
+    } else if (ctx->hardlink) {
+        rc = ngx_http_cache_turbo_warm_file_confine_error(r,
+                 "file link count is not 1 (hard link)");
     } else if (ctx->file_error) {
         ngx_log_error(NGX_LOG_ERR, r->connection->log, ctx->file_errno,
             "cache_turbo: warm url_file \"%s\" failed at %s",
