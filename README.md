@@ -200,6 +200,7 @@ a no-op prints exactly the same clean line as one that passes.
   - [What each preset skips](#what-each-preset-skips)
   - [Interactions and safety](#interactions-and-safety)
 - [The cache key](#the-cache-key)
+  - [Forwarded and original-target headers (trusted-hop template)](#forwarded-and-original-target-headers-trusted-hop-template)
   - [Cache-key normalization](#cache-key-normalization)
 - [Presets (pick a vibe, skip the knobs)](#presets-pick-a-vibe-skip-the-knobs)
 - [Microcaching (1-second TTL for APIs and
@@ -1479,6 +1480,52 @@ Set your own with `cache_turbo_key` using any nginx variables:
 ```nginx
 cache_turbo_key $scheme$host$uri$is_args$args;
 ```
+
+### Forwarded and original-target headers (trusted-hop template)
+
+A cached response is served to everyone who maps to the same key. If the
+origin builds its body, a `Location`/`Link` or its routing from a request
+header the client chose, one attacker request can store a response that every
+later visitor receives. The headers to distrust are `Forwarded`,
+`X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Forwarded-For`,
+`X-Forwarded-Port`, `X-Forwarded-Prefix`, `X-Original-URL` and
+`X-Rewrite-URL`. `Vary` is not a repair for them: the set of values is
+attacker-controlled and unbounded.
+
+At the first trusted edge (the nginx running `cache_turbo`) drop whatever the
+client sent and rebuild only the fields the origin needs from values nginx
+itself established (`$host`, `$scheme`, `$remote_addr`). An empty
+`proxy_set_header` value removes the header from the upstream request:
+
+<!-- ct-trusted-hop-template:begin -->
+```nginx
+proxy_set_header Forwarded          "";
+proxy_set_header X-Forwarded-For    $remote_addr;
+proxy_set_header X-Forwarded-Host   $host;
+proxy_set_header X-Forwarded-Proto  $scheme;
+proxy_set_header X-Forwarded-Port   $server_port;
+proxy_set_header X-Forwarded-Prefix "";
+proxy_set_header X-Original-URL     "";
+proxy_set_header X-Rewrite-URL      "";
+```
+<!-- ct-trusted-hop-template:end -->
+
+Put these lines in the `location` that has `proxy_pass` and `cache_turbo`
+(or inherit them from the enclosing `server`, provided that `location` sets no
+`proxy_set_header` of its own: nginx does not merge them). Drop a rebuilt line
+your origin does not use; never replace it with `$http_...` of the same header.
+
+- Trust a prior proxy (a CDN, a load balancer) only by its source range:
+  `set_real_ip_from <cidr>;` with `real_ip_header X-Forwarded-For;` or a
+  `geo` map of known hops, and then use the resulting `$remote_addr`. A
+  forwarding header that merely exists proves nothing.
+- `$proxy_add_x_forwarded_for` appends `$remote_addr` to the inbound
+  `X-Forwarded-For` chain. It sets no trust: whatever the client put in front
+  stays in front, so an origin that reads the first value reads an attacker
+  value. Use `$remote_addr` as above unless you have declared the trusted hops.
+- If the origin must see a header this template removes, either keep it out of
+  the cached routes (`cache_turbo_bypass`) or put the trusted value in
+  `cache_turbo_key`.
 
 ### Cache-key normalization
 
