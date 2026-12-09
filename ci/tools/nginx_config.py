@@ -4471,6 +4471,87 @@ def _conf_12(origin_port) -> str:
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
 
+        # HG-DECEPT-SUFFIX: web cache deception. A dynamic route answers
+        # /account/profile/x.css with a body private to the credential. The
+        # mount prefix carries the origin's response-header marker (setcookie /
+        # ccprivate / ccpublic / plain) and is kept in the proxied URI (no URI
+        # part on proxy_pass) so each variant counts its own origin hits.
+        # decept-a-*: credential is an Authorization header (request-side veto).
+        # decept-c-*: credential is the decsess cookie, which has no built-in
+        # meaning -- the README bypass + no_store pair on $cookie_decsess.
+        # decept-ctl: a public static .css route that must still HIT.
+        location /decept-a-setcookie/ {{
+            cache_turbo            main;
+            cache_turbo_key        $request_uri;
+            cache_turbo_valid      30s;
+            add_header             X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+        location /decept-a-ccprivate/ {{
+            cache_turbo            main;
+            cache_turbo_key        $request_uri;
+            cache_turbo_valid      30s;
+            add_header             X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+        location /decept-a-ccpublic/ {{
+            cache_turbo            main;
+            cache_turbo_key        $request_uri;
+            cache_turbo_valid      30s;
+            add_header             X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+        location /decept-a-plain/ {{
+            cache_turbo            main;
+            cache_turbo_key        $request_uri;
+            cache_turbo_valid      30s;
+            add_header             X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+        location /decept-c-setcookie/ {{
+            cache_turbo            main;
+            cache_turbo_key        $request_uri;
+            cache_turbo_valid      30s;
+            cache_turbo_bypass     $cookie_decsess;
+            cache_turbo_no_store   $cookie_decsess;
+            add_header             X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+        location /decept-c-ccprivate/ {{
+            cache_turbo            main;
+            cache_turbo_key        $request_uri;
+            cache_turbo_valid      30s;
+            cache_turbo_bypass     $cookie_decsess;
+            cache_turbo_no_store   $cookie_decsess;
+            add_header             X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+        location /decept-c-ccpublic/ {{
+            cache_turbo            main;
+            cache_turbo_key        $request_uri;
+            cache_turbo_valid      30s;
+            cache_turbo_bypass     $cookie_decsess;
+            cache_turbo_no_store   $cookie_decsess;
+            add_header             X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+        location /decept-c-plain/ {{
+            cache_turbo            main;
+            cache_turbo_key        $request_uri;
+            cache_turbo_valid      30s;
+            cache_turbo_bypass     $cookie_decsess;
+            cache_turbo_no_store   $cookie_decsess;
+            add_header             X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+        location /decept-ctl/ {{
+            cache_turbo            main;
+            cache_turbo_key        $request_uri;
+            cache_turbo_valid      30s;
+            add_header             X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+
         # cache_turbo_vary_ignore (P3-3): Accept is dropped from the response
         # Vary header BEFORE the whitelist/unknown-axis check, so a response
         # varying only on Accept (a very common API/image-CDN axis the
