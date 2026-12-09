@@ -92,7 +92,19 @@ matrix_literals() {
                 own = "(nginx|angie|mainline|stable|legacy)"
                 lit = "(^|[^0-9.])1\\.[0-9]+\\.[0-9]+"
                 qc = "[\"" q "]"
-                keyre = "^[ -]*" qc "?[A-Za-z0-9_-]+" qc "?[ ]*:"
+                # A mapping key is a bare word followed by `:` and a space, tab,
+                # flow-collection opener or end of line, or a matched-pair quoted string (spaces
+                # allowed) followed by `:` (JSON style `"k":v` is valid in a
+                # flow mapping). A scalar such as `- http://host/x` or
+                # `- "a:b"` is not a key and never changes the owner stack. A
+                # trailing CR (CRLF file) counts as end of line. Documented
+                # limit: a quoted key with an escaped or doubled quote
+                # (`"a\"b":` or a key with a doubled apostrophe) or an empty one is not recognised.
+                bare = "[A-Za-z0-9_-]+"
+                dq = "\"[^\"]+\""
+                sq = q "[^" q "]+" q
+                keyre = "^[ -]*((" bare "[ ]*:([ \t\r[{]|$))|((" dq "|" sq ")[ ]*:))"
+                keyonly = "^(" bare "|" dq "|" sq ")"
             }
             /^[[:space:]]*#/ { next }
             /^[[:space:]]*$/ { next }
@@ -115,8 +127,9 @@ matrix_literals() {
                     curkey = line
                     sub(/^[ -]*/, "", curkey)
                     kpos = length(line) - length(curkey)
-                    sub(/[ ]*:.*/, "", curkey)
-                    gsub(qc, "", curkey)
+                    if (match(curkey, keyonly)) curkey = substr(curkey, 1, RLENGTH)
+                    # Strip only the enclosing quote pair, never one inside.
+                    if (curkey ~ ("^" qc) && curkey ~ (qc "$")) curkey = substr(curkey, 2, length(curkey) - 2)
                     if (!start) { drop_from(kpos); K[kpos] = curkey }
                 } else if (!start) {
                     curkey = owner()
@@ -247,6 +260,21 @@ ctl_expect matrix-multiline-flow-tool clean matrix_literals $'      matrix:\n   
 ctl_expect matrix-quoted-key-clean clean matrix_literals $'      matrix:\n        nginx:\n          - track: mainline\n        "go-version": [1.24.0]'
 ctl_expect matrix-quoted-key hit matrix_literals $'      matrix:\n        "nginx": [1.31.10]'
 ctl_expect matrix-quoted-inline hit matrix_literals "      matrix: { 'nginx': ['1.31.10'] }"
+# A scalar item or flow element holding a colon is not a key (`http:` must not
+# become the owner); a quoted key may contain spaces.
+ctl_expect matrix-scalar-colon-multiline hit matrix_literals $'      matrix:\n        nginx:\n          - http://x\n            1.30.4'
+ctl_expect matrix-scalar-colon-flow hit matrix_literals $'      matrix:\n        nginx: [\n          http://x,\n          1.30.4 ]'
+ctl_expect matrix-scalar-colon-item hit matrix_literals $'      matrix:\n        nginx:\n          - http://x\n          - 1.30.4'
+ctl_expect matrix-scalar-quoted-colon hit matrix_literals $'      matrix:\n        nginx:\n          - "a:b"\n          - 1.30.4'
+ctl_expect matrix-scalar-colon-clean clean matrix_literals $'      matrix:\n        include:\n          - http://x:1.31.10'
+ctl_expect matrix-quoted-space-key hit matrix_literals $'      matrix:\n        "nginx version": [1.31.10]'
+ctl_expect matrix-single-quoted-space-key hit matrix_literals $'      matrix:\n        \'angie build\': 1.30.4'
+ctl_expect matrix-quoted-space-key-clean clean matrix_literals $'      matrix:\n        nginx:\n          - track: mainline\n        "go tool": [1.24.0]'
+ctl_expect matrix-key-tab hit matrix_literals $'      matrix:\n        nginx:\t[1.31.10]'
+ctl_expect matrix-quoted-key-nospace-clean clean matrix_literals $'      matrix:\n        nginx: {\n          "go-version":[1.24.0] }'
+ctl_expect matrix-bare-key-flow-clean clean matrix_literals $'      matrix:\n        nginx: {\n          go-version:[1.24.0] }'
+ctl_expect matrix-key-crlf hit matrix_literals $'      matrix:\r\n        nginx:\r\n          - 1.31.10\r'
+ctl_expect matrix-quoted-inner-quote-clean clean matrix_literals $'      matrix:\n        "ng\'inx": [1.31.10]'
 ctl_expect matrix-anchor-def hit matrix_literals $'      matrix:\n        nginx: &pins [1.30.4]'
 # Documented limit: an alias is not resolved, and the anchored literal outside
 # the matrix is not seen. These controls pin that behaviour.
