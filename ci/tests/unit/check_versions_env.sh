@@ -61,25 +61,40 @@ input_literals() {
         "$@" || true
 }
 # Literal nginx/Angie versions inside a `matrix:` block, as a mapping value, a
-# list item or a flow-list element. nginx and Angie versions are 1.N.M, which
-# keeps gcc 14.2.0, python 3.12.4 and similar tool versions out of scope.
-# The matrix block ends at the first non-blank line at or left of its key.
+# list item or a flow-list element, including an inline `matrix: { nginx: [..] }`.
+# nginx and Angie versions are 1.N.M and the owning key names nginx, angie,
+# mainline, stable, legacy or is a bare `version`; a `go-version: [1.24.0]` or
+# gcc 14.2.0 matrix is a tool version this file does not own. The matrix block
+# ends at the first non-blank line at or left of its key.
 matrix_literals() {
     local f
     for f in "$@"; do
         awk -v file="$f" '
             function indent(l) { match(l, /^[ ]*/); return RLENGTH }
+            BEGIN {
+                own = "(nginx|angie|mainline|stable|legacy)"
+                lit = "(^|[^0-9.])1\\.[0-9]+\\.[0-9]+"
+            }
             /^[[:space:]]*#/ { next }
             /^[[:space:]]*$/ { next }
             {
                 ind = indent($0)
                 if (inm && ind <= mind) inm = 0
+                start = 0
                 if (!inm && $0 ~ /^[[:space:]]*matrix[[:space:]]*:/) {
-                    inm = 1; mind = ind; next
+                    inm = 1; mind = ind; start = 1; curkey = ""
                 }
-                if (inm && $0 ~ /(^|[^0-9.])1\.[0-9]+\.[0-9]+/ && $0 !~ /\$\{\{/) {
-                    print file ":" NR ":" $0
+                if (!inm || $0 ~ /\$\{\{/) next
+                line = $0
+                if (match(line, /^[ -]*[A-Za-z0-9_-]+[ ]*:/)) {
+                    curkey = line
+                    sub(/^[ -]*/, "", curkey)
+                    sub(/[ ]*:.*/, "", curkey)
                 }
+                if (line !~ lit) next
+                inline = (line ~ (own "[A-Za-z0-9_-]*[ ]*:[^}]*1\\.[0-9]+\\.[0-9]+"))
+                keyed = (!start && (curkey ~ own || curkey == "version"))
+                if (inline || keyed) print file ":" NR ":" $0
             }' "$f"
     done
 }
@@ -92,7 +107,7 @@ version_args() {
 # another spelling: they go stale unnoticed.
 default_literals() {
     grep -nEH \
-        '\$\{((NGINX_(VERSION|MAINLINE|STABLE)|LEGACY_NGINX_VERSION|ANGIE_VERSION)|[0-9]+):-[0-9]' \
+        '\$\{(NGINX_(VERSION|MAINLINE|STABLE)|LEGACY_NGINX_VERSION|ANGIE_VERSION):-[0-9]|\$\{[0-9]+:-[0-9]+\.[0-9]+\.[0-9]+' \
         "$@" || true
 }
 join_hits() {
@@ -131,8 +146,11 @@ ctl_expect input-literal-quoted hit input_literals '          angie_version: "1.
 ctl_expect input-env clean input_literals '          nginx-version: ${{ env.NGINX_VERSION }}'
 ctl_expect input-tool clean input_literals '          semgrep-version: 1.169.0'
 ctl_expect matrix-map hit matrix_literals $'    strategy:\n      matrix:\n        nginx: 1.31.10'
-ctl_expect matrix-list hit matrix_literals $'      matrix:\n        v:\n          - "1.30.4"'
-ctl_expect matrix-flow hit matrix_literals $'      matrix:\n        v: [1.30.4, 1.31.10]'
+ctl_expect matrix-list hit matrix_literals $'      matrix:\n        nginx:\n          - "1.30.4"'
+ctl_expect matrix-flow hit matrix_literals $'      matrix:\n        angie: [1.30.4, 1.31.10]'
+ctl_expect matrix-inline hit matrix_literals "      matrix: { nginx: ['1.31.10'] }"
+ctl_expect matrix-go clean matrix_literals $'      matrix:\n        go-version: [1.24.0]'
+ctl_expect matrix-go-inline clean matrix_literals "      matrix: { go: ['1.24.0'] }"
 ctl_expect matrix-env clean matrix_literals $'      matrix:\n        v: ${{ fromJSON(needs.x.outputs.v) }}'
 ctl_expect matrix-tool clean matrix_literals $'      matrix:\n        gcc: [14.2.0]'
 ctl_expect matrix-after clean matrix_literals $'      matrix:\n        v: [a]\n    steps:\n      - run: x 1.31.10'
@@ -140,6 +158,8 @@ ctl_expect version-arg hit version_args '        run: ci/tools/x.sh --version 1.
 ctl_expect version-arg-eq hit version_args '        run: ci/tools/x.sh --version=1.31.10'
 # shellcheck disable=SC2016  # literal YAML/shell text, never expanded
 ctl_expect version-arg-env clean version_args '        run: ci/tools/x.sh --version "$NGINX_VERSION"'
+# shellcheck disable=SC2016  # literal YAML/shell text, never expanded
+ctl_expect positional-port clean default_literals 'PORT="${1:-8080}"'
 # shellcheck disable=SC2016  # literal YAML/shell text, never expanded
 ctl_expect positional-default hit default_literals 'VERSION="${3:-1.31.3}"'
 # shellcheck disable=SC2016  # literal YAML/shell text, never expanded
