@@ -137,6 +137,10 @@ matrix_literals() {
 # `run: >` block, so the version argument may
 # precede the nginx/angie word on a later continuation line. A
 # non-nginx tool (`semgrep --version 1.169.0`) is not a pin this file owns.
+# Limits, each pinned by a control: a folded block is treated as one command
+# even where YAML keeps newlines (over-approximation, it can only flag a
+# literal sitting in the same block as a testkit/nginx/angie word), and a
+# command substitution that spans lines without a backslash is not joined.
 version_args() {
     local f
     for f in "$@"; do
@@ -159,7 +163,7 @@ version_args() {
                 if (fold >= 0 && !blank && ind <= fold) { flush(); fold = -1 }
                 if (tolower($0) ~ ctx) here = 1
                 if ($0 ~ arg) hit[++n] = file ":" NR ":" $0
-                if (fold < 0 && $0 ~ /:[ ]*>[-+]?[ ]*$/) {
+                if (fold < 0 && $0 ~ /:[ ]*>[-+]?[ ]*(#.*)?$/) {
                     k = $0
                     sub(/^[ -]*/, "", k)
                     fold = length($0) - length(k)
@@ -249,6 +253,9 @@ ctl_expect version-arg-continued hit version_args $'        run: |\n          ci
 ctl_expect version-arg-context-later hit version_args $'        run: |\n          ./build.sh --version 1.31.10 \\\n            --flavor nginx'
 ctl_expect version-arg-folded hit version_args $'        run: >-\n          ci/tools/testkit-run.sh --flavor angie\n          --version 1.12.6'
 ctl_expect version-arg-folded-after clean version_args $'        - run: >-\n            ci/tools/testkit-run.sh --flavor angie\n          name: x\n          env: some-tool --version 1.24.0'
+ctl_expect version-arg-folded-comment hit version_args $'        run: >- # testkit call\n          ci/tools/testkit-run.sh --flavor angie\n          --version 1.12.6'
+# Documented limit: a multi-line command substitution is not joined.
+ctl_expect version-arg-subst-limit clean version_args $'        run: |\n          ci/tools/testkit-run.sh --flavor "$(\n            printf nginx\n          )" --version 1.31.10'
 ctl_expect version-arg-tool-continued clean version_args $'        run: |\n          some-tool --version 1.24.0 \\\n            --verbose'
 # shellcheck disable=SC2016  # literal YAML/shell text, never expanded
 ctl_expect version-arg-env clean version_args '        run: ci/tools/testkit-stage.sh --version "$NGINX_VERSION"'
