@@ -412,6 +412,7 @@ def test_preamble_framing_cases_assert_protocol() -> None:
     assert reasoned == ({f"{f}-{t}" for f in ("AUTH", "SELECT") for t in want}
                         | set(PREAMBLE_TRAILING) | set(PREAMBLE_COMMON)
                         | set(PREAMBLE_STRAY_CR_NO_LF)
+                        | set(PREAMBLE_TYPE_NO_LF)
                         | {f"{f}-TYPE-ERR" for f in ("AUTH", "SELECT")}
                         | {"AUTH-TRAIL"})
     # CT-HL2-PREAMBLE-REASON-SWEEP: a refused non-"+" reply line is
@@ -457,6 +458,31 @@ def test_preamble_stray_cr_no_lf_cases_assert_protocol(cid: str) -> None:
     # can end the op before the read timeout.
     assert b"\n" not in step.reply
     assert b"\r" in step.reply[:-1] and not step.reply.endswith(b"\r")
+    assert (step.chunk, step.delay, step.late) == (0, 0.0, b"")
+    assert (step.then, step.never) == (hl.hp.NONE, False)
+
+
+# CT-REDIS-PREAMBLE-TYPE-WAIT: a SELECT reply line whose first byte is
+# neither "+" nor "-", no LF after it, and the peer holding the connection
+# open: refused as `protocol` on that byte, never waited on until the read
+# timeout.
+PREAMBLE_TYPE_NO_LF = {"SELECT-INT-NO-LF": b":1",
+                       "SELECT-BULK-NO-LF": b"$3"}
+
+
+@pytest.mark.parametrize("cid", sorted(PREAMBLE_TYPE_NO_LF))
+def test_preamble_type_no_lf_cases_assert_protocol(cid: str) -> None:
+    c = next(c for c in CASES if c.id == cid)
+    assert c.family == "select"
+    assert c.expect_close and not c.expect_reuse and not c.needs_planted
+    assert c.reason == "protocol"
+    step = c.step(PREAMBLE_PLANTED)
+    assert step.reply == PREAMBLE_TYPE_NO_LF[cid]
+    # The wrong type shows in the first byte; no CR or LF follows it, and
+    # the peer holds the connection open after one write: only the type
+    # byte itself can end the op before the read timeout.
+    assert step.reply[:1] not in (b"+", b"-")
+    assert b"\n" not in step.reply and b"\r" not in step.reply
     assert (step.chunk, step.delay, step.late) == (0, 0.0, b"")
     assert (step.then, step.never) == (hl.hp.NONE, False)
 

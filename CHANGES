@@ -1,5 +1,11 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Bugfix: a Redis AUTH/SELECT preamble reply line of a type other
+       than "+" or "-" (for example ":1" or "$3"), with no LF yet, waited
+       out the read timeout and counted as timeout. Such a line now fails
+       the operation on its first byte and counts as protocol; a partial
+       "+" or "-" line still waits for the rest.
+
     *) Bugfix: a Redis AUTH/SELECT preamble reply line holding a CR not
        followed by LF, with no LF after it, waited out the read timeout and
        counted as timeout. Such a line now fails the operation at once and
