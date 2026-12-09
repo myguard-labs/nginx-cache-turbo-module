@@ -115,6 +115,28 @@ PORT_OFFSETS: dict[str, int] = {
 }
 
 
+_TRUSTED_HOP_BEGIN = "<!-- ct-trusted-hop-template:begin -->"
+_TRUSTED_HOP_END = "<!-- ct-trusted-hop-template:end -->"
+
+
+def trusted_hop_template(indent: str = " " * 12) -> str:
+    """The README trusted-hop snippet, extracted verbatim between its HTML
+    comment markers (HG-FWD-HOST-PROTO): the tests run the documented template, not a
+    copy of it. Fails loudly when a marker or the fenced block is missing."""
+    readme = pathlib.Path(__file__).resolve().parents[2] / "README.md"
+    text = readme.read_text()
+    assert text.count(_TRUSTED_HOP_BEGIN) == 1 and \
+        text.count(_TRUSTED_HOP_END) == 1, \
+        "README trusted-hop template markers missing or duplicated"
+    block = text.split(_TRUSTED_HOP_BEGIN, 1)[1].split(_TRUSTED_HOP_END, 1)[0]
+    fence = re.fullmatch(r"\s*```nginx\n(.*?)\n```\s*", block, re.DOTALL)
+    assert fence, "README trusted-hop template is not one ```nginx fence"
+    lines = [ln.strip() for ln in fence.group(1).splitlines() if ln.strip()]
+    assert lines and all(ln.startswith("proxy_set_header ") and
+                         ln.endswith(";") for ln in lines), lines
+    return "\n".join(indent + ln for ln in lines)
+
+
 def _errlog_level() -> str:
     """error_log level for the harness nginx, overridable for diagnosis.
 
@@ -4549,6 +4571,17 @@ def _conf_12(origin_port) -> str:
             cache_turbo_key        $request_uri;
             cache_turbo_valid      30s;
             add_header             X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+
+        # HG-FWD-HOST-PROTO: the origin reflects X-Forwarded-Host,
+        # X-Forwarded-Proto and Forwarded. The location carries the README
+        # trusted-hop template, extracted verbatim at render time.
+        location /fwd-hp/ {{
+            cache_turbo            main;
+            cache_turbo_valid      30s;
+            add_header             X-CT-Status $cache_turbo_status always;
+{trusted_hop_template()}
             proxy_pass http://127.0.0.1:{origin_port};
         }}
 

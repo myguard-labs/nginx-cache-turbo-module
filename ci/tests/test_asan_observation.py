@@ -38,9 +38,11 @@ import test_runtime_base as base
 # HG-EQUIV-L2-PROMOTE-AUTH registers
 # test_l2_promote_vetoes_credentialed_requests: 611 -> 612.
 # HG-DECEPT-SUFFIX registers test_web_cache_deception_suffix: 612 -> 613.
+# HG-FWD-HOST-PROTO registers test_forwarded_host_proto_never_cross_served:
+# 613 -> 614.
 ROSTER = {
-    "count": 613,
-    "sha256": "34322d40d9129c7540bf9220404aa7fd8be48763fc5a72b68733905bea4a5f33",
+    "count": 614,
+    "sha256": "561a53c69dcdbb353ccf91c86c319fc5364586a171f06178ea36d975f0a0d87d",
 }
 
 PROBE = r"""

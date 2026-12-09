@@ -3646,3 +3646,52 @@ def test_web_cache_deception_suffix(ng: Nginx, origin: Origin) -> None:
     assert h1.get("x-ct-status") == "MISS", h1
     assert h2.get("x-cache") == "HIT" and h2.get("x-ct-status") == "HIT", h2
     assert origin.hits_for(p) - base == 1, origin.hits_for(p) - base
+
+
+# HG-FWD-HOST-PROTO: the origin reflects X-Forwarded-Host, X-Forwarded-Proto
+# and Forwarded into the body, a Location and a Link header and answers a
+# cacheable 200. The location carries the README trusted-hop template.
+FWD_EVIL = {
+    "X-Forwarded-Host": "evil-fwd.example",
+    "X-Forwarded-Proto": "evilproto",
+    "Forwarded": "for=6.6.6.6;host=evil-fwd.example;proto=evilproto",
+}
+FWD_MARKERS = ("evil-fwd.example", "evilproto", "6.6.6.6")
+
+
+def _fwd_assert_clean(label: str, got: tuple) -> str:
+    """No attacker value in the body, Location or Link; the origin saw the
+    values nginx established ($host, $scheme) and no Forwarded header."""
+    s, b, h = got
+    assert s == 200, (label, s)
+    surfaces = (b, h.get("location", ""), h.get("link", ""))
+    for marker in FWD_MARKERS:
+        assert not any(marker in x for x in surfaces), (
+            label, "attacker forwarding value reached the response", marker,
+            surfaces)
+    assert "host=127.0.0.1 proto=http forwarded=- " in b, (label, b)
+    assert h.get("location") == "http://127.0.0.1/next", (label, h)
+    return b
+
+
+def test_forwarded_host_proto_never_cross_served(ng: Nginx,
+                                                 origin: Origin) -> None:
+    """HG-FWD-HOST-PROTO: with the README trusted-hop template, an attacker's
+    X-Forwarded-Host / X-Forwarded-Proto / Forwarded values never reach the
+    origin, so they never land in a cached body, Location or Link a victim
+    receives. Victim-first and attacker-first, each: MISS then HIT, one origin
+    contact, identical bodies."""
+    for seq in ("attacker-first", "victim-first"):
+        path = f"/fwd-hp/page-{seq}"
+        base = origin.hits_for(path)
+        first_hdr = {} if seq == "victim-first" else FWD_EVIL
+        second_hdr = FWD_EVIL if seq == "victim-first" else {}
+        g1 = fetch(ng.port, path, headers=first_hdr)
+        g2 = fetch(ng.port, path, headers=second_hdr)
+        b1 = _fwd_assert_clean(f"{seq}/first", g1)
+        b2 = _fwd_assert_clean(f"{seq}/second", g2)
+        assert b1 == b2, (seq, "bodies differ", b1, b2)
+        assert g1[2].get("x-ct-status") == "MISS", (seq, g1[2])
+        assert g2[2].get("x-ct-status") == "HIT", (seq, g2[2])
+        assert origin.hits_for(path) - base == 1, (
+            seq, origin.hits_for(path) - base)
