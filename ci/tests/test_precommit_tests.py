@@ -23,6 +23,7 @@ import sys
 import tempfile
 import time
 import unittest
+from typing import ClassVar
 from unittest import mock
 
 REPO = pathlib.Path(__file__).resolve().parent.parent.parent
@@ -426,7 +427,8 @@ class FakeRepo(unittest.TestCase):
 
 
 class StagedVsWorktree(unittest.TestCase):
-    GENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
+    GENV: ClassVar[dict[str, str]] = {"GIT_CONFIG_GLOBAL": "/dev/null",
+                                      "GIT_CONFIG_SYSTEM": "/dev/null"}
 
     def git(self, *a, env=None):
         # A commit-time run inherits `-c core.hooksPath=...` through
