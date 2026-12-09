@@ -129,8 +129,9 @@ matrix_literals() {
 }
 # `--version 1.31.10` / `--version=1.31.10` arguments of the testkit stage/run
 # scripts (their only consumers, which refuse versions absent from
-# versions.env), or of any command naming nginx/angie. A literal on a
-# backslash-continued line inherits the context of the line it continues. A
+# versions.env), or of any command naming nginx/angie. The context
+# is read over the whole backslash-continued command, so the version argument may
+# precede the nginx/angie word on a later continuation line. A
 # non-nginx tool (`semgrep --version 1.169.0`) is not a pin this file owns.
 version_args() {
     local f
@@ -140,12 +141,16 @@ version_args() {
                 arg = "--version[ =]+[\"" q "]?1\\.[0-9]+\\.[0-9]+"
                 ctx = "(testkit-(stage|run)\\.sh|nginx|angie)"
             }
+            function flush(   i) {
+                if (here) for (i = 1; i <= n; i++) print hit[i]
+                here = 0; n = 0
+            }
             {
-                low = tolower($0)
-                here = (low ~ ctx) || cont
-                cont = ($0 ~ /\\[ ]*$/) ? here : 0
-                if (here && $0 ~ arg) print file ":" NR ":" $0
-            }' "$f"
+                if (tolower($0) ~ ctx) here = 1
+                if ($0 ~ arg) hit[++n] = file ":" NR ":" $0
+                if ($0 !~ /\\[ ]*$/) flush()
+            }
+            END { flush() }' "$f"
     done
 }
 # Shell defaults that duplicate a pin (`${NGINX_STABLE:-1.30.4}`, and the
@@ -223,6 +228,8 @@ ctl_expect version-arg hit version_args '        run: ci/tools/testkit-stage.sh 
 ctl_expect version-arg-eq hit version_args '        run: ci/tools/testkit-run.sh --version=1.31.10'
 ctl_expect version-arg-nginx hit version_args '        run: ./build.sh --flavor nginx --version 1.31.10'
 ctl_expect version-arg-continued hit version_args $'        run: |\n          ci/tools/testkit-run.sh --flavor angie \\\n            --version 1.12.6'
+ctl_expect version-arg-context-later hit version_args $'        run: |\n          ./build.sh --version 1.31.10 \\\n            --flavor nginx'
+ctl_expect version-arg-tool-continued clean version_args $'        run: |\n          some-tool --version 1.24.0 \\\n            --verbose'
 # shellcheck disable=SC2016  # literal YAML/shell text, never expanded
 ctl_expect version-arg-env clean version_args '        run: ci/tools/testkit-stage.sh --version "$NGINX_VERSION"'
 ctl_expect version-arg-tool clean version_args '        run: some-tool --version 1.24.0'
