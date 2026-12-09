@@ -461,6 +461,33 @@ class DeepLanes(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_each_group_loads_version_pins_before_first_pin_use(self):
+        # A group must not rely on an earlier group's GITHUB_ENV write: those
+        # loads are success()-gated and may be skipped, leaving NGINX_VERSION
+        # empty (continue-on-error then hides the refusal).
+        for job in WORKFLOW["jobs"].values():
+            seen = {}
+            for step in job["steps"]:
+                name = step.get("name", "")
+                if " / " not in name:
+                    continue
+                group, short = name.split(" / ", 1)
+                state = seen.setdefault(group, {"loaded": False, "bad": None})
+                if short == "Load version pins":
+                    state["loaded"] = True
+                elif (
+                    "NGINX_VERSION" in json.dumps(step, sort_keys=True)
+                    and not state["loaded"]
+                    and state["bad"] is None
+                ):
+                    state["bad"] = name
+            for group, state in seen.items():
+                self.assertIsNone(
+                    state["bad"],
+                    f"{group}: {state['bad']} uses NGINX_VERSION before the "
+                    "group's own Load version pins step",
+                )
+
     def test_original_inventory(self):
         expected = json.loads(MANIFEST.read_text(encoding="utf-8"))
         self.assertEqual(inventory(WORKFLOW), expected)
