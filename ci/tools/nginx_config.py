@@ -2843,6 +2843,9 @@ def _conf_06(origin_port) -> str:
             cache_turbo                    heqstz;
             cache_turbo_key                $uri;
             cache_turbo_valid               1s;
+            # The widest stale window (8s): the SWR arm runs after the
+            # outage arms, so a slow runner must not age it out first.
+            cache_turbo_stale_mult          8;
             cache_turbo_keep_stale         off;
             cache_turbo_breaker            off;
             cache_turbo_bypass             $cookie_heqsess;

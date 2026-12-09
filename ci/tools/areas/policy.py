@@ -3494,8 +3494,8 @@ def test_stale_windows_veto_credentialed_requests(
         primed[p] = b
 
     # /heqsie/ and /heqks/: past fresh (1s) and stale_mult 1, so only the
-    # stale-if-error / keep_stale window can serve. /heqswr/: default
-    # stale_mult, so still inside its stale window.
+    # stale-if-error / keep_stale window can serve. /heqswr/: stale_mult 8,
+    # so still inside its stale window when its arm runs after the others.
     time.sleep(1.3)
     leaks = []
     origin.fail = True
