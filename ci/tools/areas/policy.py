@@ -3445,3 +3445,86 @@ def test_serve_reason_variable(ng: Nginx, origin: Origin) -> None:
     finally:
         origin.fail = False
         drain_origin(origin)
+
+
+def _heq_credentialed_leaks(ng: Nginx, path: str, primed: bytes,
+                            live: bool) -> list:
+    """Send every HEQ_CREDENTIALED shape to `path` and return the leaks: an
+    X-Cache header, the primed body, or a status that disagrees with `live`
+    (True: the origin is healthy and must answer 200; False: the origin is
+    failing, so a 200 can only come from a stored copy)."""
+    out = []
+    for label, hdr in HEQ_CREDENTIALED:
+        s, b, h = fetch(ng.port, path, headers=hdr)
+        if h.get("x-cache") is not None or (s == 200) != live or b == primed:
+            out.append((path, label, s, h.get("x-cache"), b == primed))
+    return out
+
+
+def test_stale_windows_veto_credentialed_requests(
+        ng: Nginx, origin: Origin) -> None:
+    """HG-EQUIV-STALE-AUTH: inside a stale-if-error window (/heqsie/, the
+    response's own stale-if-error=30), a keep_stale window (/heqks/,
+    keep_stale 1h) and an SWR window (/heqswr/), a request carrying
+    Authorization or the location's session cookie is never served the
+    stored copy and its own response is never stored; an anonymous request
+    still gets STALE-IF-ERROR / STALE (the controls).
+
+    Every entry carries the `ccpublic` marker so the RFC 9111 SS3.5
+    BLOBF_AUTH_SHAREABLE serve gate admits it: the request-side veto (the
+    Authorization lookup gate and the cookie bypass predicate) is then the
+    only refusal left. Credentialed outcomes are collected and asserted
+    together, so a negative control shows every window that leaked. The
+    SIE/keep_stale arms run first, against a failing origin that stores
+    nothing; the SWR arm runs last because a leaked STALE serve there fires
+    a background refresh that rewrites the entry.
+
+    No store under credentials: the SWR arm's credentialed requests reach a
+    healthy origin that answers `public`. Had either response been stored,
+    the anonymous control would read it as a fresh HIT instead of the
+    primed copy as STALE."""
+    swr = "/heqswr/ccpublic-heqswr-veto"
+    sie = "/heqsie/ccpublic-sieserve-heqsie-veto"
+    keep = "/heqks/ccpublic-heqks-veto"
+    primed = {}
+    for p in (sie, keep, swr):
+        s, b, h = fetch(ng.port, p)
+        assert s == 200 and b and "x-cache" not in h, \
+            f"prime {p} failed: {s} {b!r} {h.get('x-cache')!r}"
+        primed[p] = b
+
+    # /heqsie/ and /heqks/: past fresh (1s) and stale_mult 1, so only the
+    # stale-if-error / keep_stale window can serve. /heqswr/: default
+    # stale_mult, so still inside its stale window.
+    time.sleep(1.3)
+    leaks = []
+    origin.fail = True
+    try:
+        for p in (sie, keep):
+            leaks += _heq_credentialed_leaks(ng, p, primed[p], live=False)
+            s, b, h = fetch(ng.port, p)
+            assert s == 200 and b == primed[p], \
+                (f"anonymous control {p}: dead origin was not covered by the "
+                 f"fallback window, got {s} {b!r}; leaks={leaks}")
+            assert h.get("x-cache") == "STALE-IF-ERROR", \
+                (f"anonymous control {p} served X-Cache={h.get('x-cache')!r}, "
+                 f"expected STALE-IF-ERROR; leaks={leaks}")
+    finally:
+        origin.fail = False
+        drain_origin(origin)
+
+    try:
+        leaks += _heq_credentialed_leaks(ng, swr, primed[swr], live=True)
+        s, b, h = fetch(ng.port, swr)
+        assert s == 200 and b == primed[swr], \
+            (f"anonymous control {swr}: expected the primed copy, got {s} "
+             f"{b!r} -- a credentialed response was stored; leaks={leaks}")
+        assert h.get("x-cache") == "STALE", \
+            (f"anonymous control {swr} served X-Cache={h.get('x-cache')!r}, "
+             f"expected STALE; leaks={leaks}")
+    finally:
+        drain_origin(origin)
+
+    assert not leaks, \
+        ("a credentialed request was served from, or stored into, a stale "
+         f"window (path, credential, status, X-Cache, primed body): {leaks}")

@@ -232,6 +232,7 @@ def run_all(ng: Nginx, origin: Origin,
     test_serve_authorized_refuses_non_shareable_entry(ng, origin)      # P3-4
     test_serve_authorized_never_stores_under_credentials(ng, origin)   # P3-4
     test_serve_authorized_off_by_default_still_refuses_lookup(ng, origin)
+    test_stale_windows_veto_credentialed_requests(ng, origin)        # HG-EQUIV-STALE-AUTH
     test_default_key_varies_by_host(ng)
     test_default_key_distinguishes_sessionids(ng)
     test_default_key_distinguishes_tracking_args(ng)

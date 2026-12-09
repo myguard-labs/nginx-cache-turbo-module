@@ -1442,6 +1442,9 @@ http {{
     # HG-EQUIV-BREAKER-AUTH: private zone whose breaker the credential-veto
     # test trips OPEN (shared by /heqbrk/ and /heqbrksa/, identical tuples).
     cache_turbo_zone name=heqbrkz 4m;
+    # HG-EQUIV-STALE-AUTH: private zone for the SWR / stale-if-error /
+    # keep_stale credential-veto test (breaker off on every location).
+    cache_turbo_zone name=heqstz 4m;
     # O4.5: private zone for the breaker LIFECYCLE runtime coverage (state
     # machine end-to-end: OPEN on N failures, zero origin contact while OPEN,
     # 503+Retry-After on a cold key, CLOSE via the post-open probe). Own zone,
@@ -2812,6 +2815,47 @@ def _conf_06(origin_port) -> str:
             cache_turbo_breaker_open       30s;
             cache_turbo_lock_timeout        2s;
             cache_turbo_serve_authorized    on;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
+        # HG-EQUIV-STALE-AUTH: the three stale windows on the private heqstz
+        # zone, each with the documented session-cookie pair. /heqswr/ keeps
+        # the default stale_mult (SWR window after the 1s fresh one);
+        # /heqsie/ and /heqks/ expire after 2s and fall back only through
+        # the response stale-if-error (sieserve marker) or keep_stale 1h.
+        # Drives test_stale_windows_veto_credentialed_requests.
+        location /heqswr/ {{
+            cache_turbo                    heqstz;
+            cache_turbo_key                $uri;
+            cache_turbo_valid               1s;
+            cache_turbo_keep_stale         off;
+            cache_turbo_breaker            off;
+            cache_turbo_bypass             $cookie_heqsess;
+            cache_turbo_no_store           $cookie_heqsess;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
+        location /heqsie/ {{
+            cache_turbo                    heqstz;
+            cache_turbo_key                $uri;
+            cache_turbo_valid               1s;
+            cache_turbo_stale_mult          1;
+            cache_turbo_keep_stale         off;
+            cache_turbo_breaker            off;
+            cache_turbo_bypass             $cookie_heqsess;
+            cache_turbo_no_store           $cookie_heqsess;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
+        location /heqks/ {{
+            cache_turbo                    heqstz;
+            cache_turbo_key                $uri;
+            cache_turbo_valid               1s;
+            cache_turbo_stale_mult          1;
+            cache_turbo_keep_stale          1h;
+            cache_turbo_breaker            off;
+            cache_turbo_bypass             $cookie_heqsess;
+            cache_turbo_no_store           $cookie_heqsess;
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
 
