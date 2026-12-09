@@ -127,9 +127,26 @@ matrix_literals() {
             }' "$f"
     done
 }
-# `--version 1.31.10` / `--version=1.31.10` arguments.
+# `--version 1.31.10` / `--version=1.31.10` arguments of the testkit stage/run
+# scripts (their only consumers, which refuse versions absent from
+# versions.env), or of any command naming nginx/angie. A literal on a
+# backslash-continued line inherits the context of the line it continues. A
+# non-nginx tool (`semgrep --version 1.169.0`) is not a pin this file owns.
 version_args() {
-    grep -nEH -e '--version[ =]+["'"'"']?1\.[0-9]+\.[0-9]+' "$@" || true
+    local f
+    for f in "$@"; do
+        awk -v file="$f" -v q="'" '
+            BEGIN {
+                arg = "--version[ =]+[\"" q "]?1\\.[0-9]+\\.[0-9]+"
+                ctx = "(testkit-(stage|run)\\.sh|nginx|angie)"
+            }
+            {
+                low = tolower($0)
+                here = (low ~ ctx) || cont
+                cont = ($0 ~ /\\[ ]*$/) ? here : 0
+                if (here && $0 ~ arg) print file ":" NR ":" $0
+            }' "$f"
+    done
 }
 # Shell defaults that duplicate a pin (`${NGINX_STABLE:-1.30.4}`, and the
 # positional `${3:-1.31.3}` of the prober `requires` gates) are the same bug in
@@ -202,10 +219,14 @@ ctl_expect matrix-anchor-def hit matrix_literals $'      matrix:\n        nginx:
 # the matrix is not seen. These controls pin that behaviour.
 ctl_expect matrix-alias-unresolved clean matrix_literals $'      matrix:\n        nginx: *pins'
 ctl_expect matrix-anchor-outside clean matrix_literals $'    env:\n      pins: &pins [1.30.4]\n    strategy:\n      matrix:\n        nginx: *pins'
-ctl_expect version-arg hit version_args '        run: ci/tools/x.sh --version 1.31.10'
-ctl_expect version-arg-eq hit version_args '        run: ci/tools/x.sh --version=1.31.10'
+ctl_expect version-arg hit version_args '        run: ci/tools/testkit-stage.sh --version 1.31.10'
+ctl_expect version-arg-eq hit version_args '        run: ci/tools/testkit-run.sh --version=1.31.10'
+ctl_expect version-arg-nginx hit version_args '        run: ./build.sh --flavor nginx --version 1.31.10'
+ctl_expect version-arg-continued hit version_args $'        run: |\n          ci/tools/testkit-run.sh --flavor angie \\\n            --version 1.12.6'
 # shellcheck disable=SC2016  # literal YAML/shell text, never expanded
-ctl_expect version-arg-env clean version_args '        run: ci/tools/x.sh --version "$NGINX_VERSION"'
+ctl_expect version-arg-env clean version_args '        run: ci/tools/testkit-stage.sh --version "$NGINX_VERSION"'
+ctl_expect version-arg-tool clean version_args '        run: some-tool --version 1.24.0'
+ctl_expect version-arg-tool-after-testkit clean version_args $'        run: |\n          ci/tools/testkit-run.sh --version "$V"\n          some-tool --version 1.24.0'
 # shellcheck disable=SC2016  # literal YAML/shell text, never expanded
 ctl_expect positional-port clean default_literals 'PORT="${1:-8080}"'
 # shellcheck disable=SC2016  # literal YAML/shell text, never expanded
