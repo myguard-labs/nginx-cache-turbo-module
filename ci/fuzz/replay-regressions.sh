@@ -112,8 +112,11 @@ echo "replayed $total recorded regression(s) across all targets, all clean"
 # checkout the seeds are listed from the index, so an untracked NN_* file
 # cannot satisfy the minimum here and then fail CI's clean checkout; without
 # a usable checkout (tarball, ownership refusal) the directory is listed.
+# Git mode needs this script to be tracked in the enclosing index: a module
+# unpacked inside an unrelated checkout must not read that foreign index.
 use_git=0
-if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+  && git ls-files --error-unmatch -- replay-regressions.sh >/dev/null 2>&1; then
   use_git=1
 fi
 list_seeds() {
