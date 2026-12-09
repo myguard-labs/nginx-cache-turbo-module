@@ -3487,15 +3487,17 @@ def test_stale_windows_veto_credentialed_requests(
     sie = "/heqsie/ccpublic-sieserve-heqsie-veto"
     keep = "/heqks/ccpublic-heqks-veto"
     primed = {}
-    for p in (sie, keep, swr):
+
+    def prime(p: str) -> None:
         s, b, h = fetch(ng.port, p)
         assert s == 200 and b and "x-cache" not in h, \
             f"prime {p} failed: {s} {b!r} {h.get('x-cache')!r}"
         primed[p] = b
 
-    # /heqsie/ and /heqks/: past fresh (1s) and stale_mult 1, so only the
-    # stale-if-error / keep_stale window can serve. /heqswr/: stale_mult 8,
-    # so still inside its stale window when its arm runs after the others.
+    for p in (sie, keep):
+        prime(p)
+    # Past fresh (1s) and stale_mult 1, so only the stale-if-error /
+    # keep_stale window can serve.
     time.sleep(1.3)
     leaks = []
     origin.fail = True
@@ -3513,6 +3515,10 @@ def test_stale_windows_veto_credentialed_requests(
         origin.fail = False
         drain_origin(origin)
 
+    # /heqswr/ is primed only now, so the outage arms above cannot age it out
+    # of its stale window (stale_mult 8): past fresh, inside the window.
+    prime(swr)
+    time.sleep(1.3)
     try:
         leaks += _heq_credentialed_leaks(ng, swr, primed[swr], live=True)
         s, b, h = fetch(ng.port, swr)
