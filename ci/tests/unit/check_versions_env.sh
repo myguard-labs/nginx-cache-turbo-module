@@ -66,11 +66,28 @@ input_literals() {
 # mainline, stable, legacy or is a bare `version`; a `go-version: [1.24.0]` or
 # gcc 14.2.0 matrix is a tool version this file does not own. The matrix block
 # ends at the first non-blank line at or left of its key.
+# Ownership is indent-scoped: a stack of keys by column, so a list item, a
+# nested key or a continuation line belongs to the nearest enclosing key and an
+# `include:`/`exclude:` entry never inherits a sibling's `nginx:` key. A flow
+# list spanning several lines is covered the same way (its continuation lines
+# are indented under the key). Documented limits, each proven by a control:
+# YAML anchors/aliases are not resolved (`nginx: *pins` is clean, the literal
+# behind `&pins` outside the matrix is not seen; `nginx: &p [1.30.4]` inside the
+# matrix is a hit), and a flow list whose continuation lines are not indented
+# deeper than their key is not valid block YAML and is not followed.
 matrix_literals() {
     local f
     for f in "$@"; do
         awk -v file="$f" '
             function indent(l) { match(l, /^[ ]*/); return RLENGTH }
+            function drop_from(pos,   p) {
+                for (p in K) if (p + 0 >= pos) delete K[p]
+            }
+            function owner(   p, best, bk) {
+                best = -1; bk = ""
+                for (p in K) if (p + 0 > best) { best = p + 0; bk = K[p] }
+                return bk
+            }
             BEGIN {
                 own = "(nginx|angie|mainline|stable|legacy)"
                 lit = "(^|[^0-9.])1\\.[0-9]+\\.[0-9]+"
@@ -79,21 +96,29 @@ matrix_literals() {
             /^[[:space:]]*$/ { next }
             {
                 ind = indent($0)
-                if (inm && ind <= mind) inm = 0
+                if (inm && ind <= mind) { inm = 0; split("", K) }
                 start = 0
                 if (!inm && $0 ~ /^[[:space:]]*matrix[[:space:]]*:/) {
-                    inm = 1; mind = ind; start = 1; curkey = ""
+                    inm = 1; mind = ind; start = 1; split("", K)
                 }
                 if (!inm) next
                 # Drop only the GitHub expression spans; a literal listed next
                 # to one is still a pin.
                 line = $0
                 gsub(/\$\{\{([^}]|\}[^}])*\}\}/, "", line)
+                # Keys deeper than this line belong to an earlier sibling.
+                drop_from(ind + 1)
+                curkey = ""
                 if (match(line, /^[ -]*[A-Za-z0-9_-]+[ ]*:/)) {
                     curkey = line
                     sub(/^[ -]*/, "", curkey)
+                    kpos = length(line) - length(curkey)
                     sub(/[ ]*:.*/, "", curkey)
+                    if (!start) { drop_from(kpos); K[kpos] = curkey }
+                } else if (!start) {
+                    curkey = owner()
                 }
+                if (start) curkey = ""
                 if (line !~ lit) next
                 inline = (line ~ (own "[A-Za-z0-9_-]*[ ]*:[^:}]*1\\.[0-9]+\\.[0-9]+")) ||
                     (line ~ "[{, ]version[ ]*:[^:}]*1\\.[0-9]+\\.[0-9]+")
@@ -163,6 +188,20 @@ ctl_expect matrix-go-inline clean matrix_literals "      matrix: { go: ['1.24.0'
 ctl_expect matrix-env clean matrix_literals $'      matrix:\n        v: ${{ fromJSON(needs.x.outputs.v) }}'
 ctl_expect matrix-tool clean matrix_literals $'      matrix:\n        gcc: [14.2.0]'
 ctl_expect matrix-after clean matrix_literals $'      matrix:\n        v: [a]\n    steps:\n      - run: x 1.31.10'
+ctl_expect matrix-include-item hit matrix_literals $'      matrix:\n        include:\n          - gcc: 14\n            nginx: 1.31.10'
+ctl_expect matrix-include-nested hit matrix_literals $'      matrix:\n        include:\n          - nginx:\n              - 1.31.10'
+ctl_expect matrix-include-flow-item clean matrix_literals $'      matrix:\n        include:\n          - gcc: 14\n            nginx: mainline\n          - { go-version: 1.24.0 }'
+ctl_expect matrix-include-scalar-item clean matrix_literals $'      matrix:\n        include:\n          - nginx: mainline\n          - 1.24.0'
+ctl_expect matrix-include-sibling-list clean matrix_literals $'      matrix:\n        nginx: [mainline]\n        include:\n          - gcc: 14\n            flags:\n              - 1.31.10'
+ctl_expect matrix-list-same-indent hit matrix_literals $'      matrix:\n        nginx:\n        - 1.30.4'
+ctl_expect matrix-exclude-item hit matrix_literals $'      matrix:\n        exclude:\n          - angie: 1.30.4'
+ctl_expect matrix-multiline-flow hit matrix_literals $'      matrix:\n        nginx: [\n          mainline,\n          1.30.4\n        ]'
+ctl_expect matrix-multiline-flow-tool clean matrix_literals $'      matrix:\n        nginx: [mainline]\n        go-version: [\n          1.24.0,\n          1.25.1\n        ]'
+ctl_expect matrix-anchor-def hit matrix_literals $'      matrix:\n        nginx: &pins [1.30.4]'
+# Documented limit: an alias is not resolved, and the anchored literal outside
+# the matrix is not seen. These controls pin that behaviour.
+ctl_expect matrix-alias-unresolved clean matrix_literals $'      matrix:\n        nginx: *pins'
+ctl_expect matrix-anchor-outside clean matrix_literals $'    env:\n      pins: &pins [1.30.4]\n    strategy:\n      matrix:\n        nginx: *pins'
 ctl_expect version-arg hit version_args '        run: ci/tools/x.sh --version 1.31.10'
 ctl_expect version-arg-eq hit version_args '        run: ci/tools/x.sh --version=1.31.10'
 # shellcheck disable=SC2016  # literal YAML/shell text, never expanded
