@@ -35,9 +35,11 @@ import test_runtime_base as base
 # HG-EQUIV-BREAKER-AUTH registers test_breaker_open_vetoes_credentialed_stale:
 # 609 -> 610. HG-EQUIV-STALE-AUTH registers
 # test_stale_windows_veto_credentialed_requests: 610 -> 611.
+# HG-EQUIV-L2-PROMOTE-AUTH registers
+# test_l2_promote_vetoes_credentialed_requests: 611 -> 612.
 ROSTER = {
-    "count": 611,
-    "sha256": "47092717302404f1f5f4a992b0b7d57ca62ac25a4979fb9f71ce81f3a4d2956a",
+    "count": 612,
+    "sha256": "9077935e831fe937e5725bfe30a9afe199b076dfa6379f2295a0faa7ae14fa1d",
 }
 
 PROBE = r"""

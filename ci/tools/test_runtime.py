@@ -581,6 +581,7 @@ def run_all(ng: Nginx, origin: Origin,
         test_l2_cross_instance_fill(ng, origin, redis)
         test_l2_purge_key_drops_l2(ng, origin, redis)
         test_l2_expired_consults_l2(ng, origin, redis)
+        test_l2_promote_vetoes_credentialed_requests(ng, origin, redis)  # HG-EQUIV-L2-PROMOTE-AUTH
         test_request_cc_serve_verdict_l2(ng, origin, redis)  # C-S5-a L2 verdict arm
         test_l2_promote_race_never_overwrites_newer_l1_entry(
             ng, origin, redis)                          # AUD-L2-PROMOTE-RACE

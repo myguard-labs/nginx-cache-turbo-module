@@ -434,6 +434,21 @@ def _redis_loc_01(origin_port, redis_port) -> str:
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
 
+        # HG-EQUIV-L2-PROMOTE-AUTH: L1 miss + L2 hit. A request carrying
+        # Authorization or the heqsess session cookie (the documented
+        # cache_turbo_bypass + cache_turbo_no_store pair) must never be served
+        # the L2 copy nor promote it into L1; an anonymous request promotes.
+        location /heql2/ {{
+            cache_turbo            main;
+            cache_turbo_key        $uri;
+            cache_turbo_valid      30s;
+            cache_turbo_keep_stale off;
+            cache_turbo_bypass     $cookie_heqsess;
+            cache_turbo_no_store   $cookie_heqsess;
+            cache_turbo_redis      127.0.0.1:{redis_port} prefix=ct: timeout=250ms;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
         # RFC-2 (CTB4): origin emits stale-if-error=30; the store path records an
         # absolute serve-on-error window (fresh + 30) in the blob's sie_ttl. L2 so
         # the raw blob can be read back and the field unpacked. valid 60s => the
