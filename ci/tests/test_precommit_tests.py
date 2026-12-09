@@ -794,6 +794,15 @@ class AreaL2(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("redis-server is not available", r.stderr)
 
+    def test_missing_redis_still_skips_in_auto(self):
+        r = self.run_sel({"PRECOMMIT_TESTS": "auto",
+                          "PRECOMMIT_REDIS_SERVER": "no-such-redis-bin",
+                          "PRECOMMIT_MEMCACHED_SERVER": "fake-mc"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("*** SKIP *** (NOT RUN): an L2 test is selected but "
+                      "redis-server is not available", r.stderr)
+        self.assertNotIn("stale build", r.stderr)
+
 
 FAKE_RUNNER = """\
 import os
@@ -1710,18 +1719,21 @@ class AreaShards(unittest.TestCase):
             self.assertEqual(names, kept[s::k], argv)
             self.assertNotIn("--fault-injection", argv)
 
-    def test_stale_build_is_skip_or_require_fail(self):
+    def test_stale_build_fails_closed_except_off(self):
         src = self.root / "src"
         src.mkdir()
         (src / "ngx_http_cache_turbo_x.c").write_text("x\n")
         os.utime(self.ngx, (1, 1))
-        r = self.run_sel(PRECOMMIT_TESTS="auto")
+        for mode in ("auto", "require"):
+            r = self.run_sel(PRECOMMIT_TESTS=mode)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("FAIL (stale build)", r.stderr)
+            self.assertIn("ngx_http_cache_turbo_x.c", r.stderr)
+            self.assertIn("ci/tools/ci-build.sh", r.stderr)
+            self.assertNotIn("SKIP", r.stderr)
+            self.assertEqual(self.runs(r), [])
+        r = self.run_sel(PRECOMMIT_TESTS="off")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("*** SKIP *** (NOT RUN): stale build", r.stderr)
-        self.assertEqual(self.runs(r), [])
-        r = self.run_sel()
-        self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("PRECOMMIT_TESTS=require): stale build", r.stderr)
         self.assertEqual(self.runs(r), [])
 
     def test_dry_run_lists_shards_and_runs_nothing(self):

@@ -45,8 +45,10 @@
 #   and still fail when broken. Without this gate @area hostile_http2 would be a
 #   silent PASS in <1s on a plain build (the matrix only prints its own
 #   "H2-ARM skip" line); its budget row is measured on an http_v2 build.
-#   An @area group is also SKIPPED (FAIL under require) when the build is older
-#   than the module sources it exercises (stale build; rebuild first).
+#   An @area group FAILS (every mode but off) when an existing build is older
+#   than the module sources it exercises (stale build): the line names the
+#   newer source and the rebuild command. A stale build can only give a false
+#   pass or a false failure; the fix is always a rebuild.
 #   An unmatched src/ path falls back to @make-check; any other unmatched
 #   path (docs, workflows, ...) selects nothing.
 #   @warning-baseline  (map row for src/*.c|src/*.h) runs
@@ -112,7 +114,7 @@
 #   PRECOMMIT_ROOT       (default: repo containing this script; for tests)
 #
 # Exit: 0 all selected tests passed (or none selected / loud SKIP),
-#       1 a test failed or require-mode could not run, 2 usage.
+#       1 a test failed, a stale build, or require-mode could not run, 2 usage.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -534,10 +536,11 @@ area_budget_report() {
     return 0
 }
 
-# Echo a reason and return 1 when an @area group cannot give a truthful result.
-# Stale build: a build older than the sources it tests fails on the NEW
-# behaviour (a pre-preset build 404s `servarr`), which reads as a test failure
-# when it is a missing rebuild.
+# Echo a reason and return non-zero when an @area group cannot give a truthful
+# result: 1 = missing tool (loud SKIP, FAIL under require), 2 = stale build
+# (always FAIL: a build older than the sources it tests fails on the NEW
+# behaviour (a pre-preset build 404s `servarr`) or skips, and the fix is a
+# rebuild, never a skip).
 area_ok() {
     local a ref stale l2=0
     ref="${MODULE:-$NGX_OBJS/nginx}"
@@ -547,7 +550,7 @@ area_ok() {
     stale="$(find "$ROOT/src" -maxdepth 1 \( -name '*.c' -o -name '*.h' \) -newer "$ref" 2>/dev/null | head -1)"
     if [ -n "$stale" ]; then
         echo "stale build: ${stale#"$ROOT"/} is newer than ${ref#"$ROOT"/}; rebuild with ci/tools/ci-build.sh"
-        return 1
+        return 2
     fi
     if [ "$l2" = 1 ]; then
         [ -x "$REDIS_BIN" ] || { echo "an L2 test is selected but redis-server is not available (set PRECOMMIT_REDIS_SERVER)"; return 1; }
@@ -906,8 +909,12 @@ for row in "${SEL[@]}"; do
             warning_baseline || { echo "precommit-tests: FAIL: $cmd" >&2; rc=1; }
             continue ;;
         "@area "*)
-            if ! why="$(area_ok "$cmd")"; then
-                if [ "$MODE" = require ]; then
+            why="$(area_ok "$cmd")"; aok=$?
+            if [ "$aok" -ne 0 ]; then
+                if [ "$aok" = 2 ]; then
+                    echo "precommit-tests: FAIL (stale build): $why; needed by: $cmd" >&2
+                    rc=1
+                elif [ "$MODE" = require ]; then
                     echo "precommit-tests: FAIL (PRECOMMIT_TESTS=require): $why; needed by: $cmd" >&2
                     rc=1
                 else
