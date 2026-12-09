@@ -125,7 +125,11 @@ matrix_literals() {
                 if (line !~ lit) next
                 inline = (line ~ (own "[A-Za-z0-9_-]*" qc "?[ ]*:[^:}]*1\\.[0-9]+\\.[0-9]+")) ||
                     (line ~ ("[{, ]" qc "?version" qc "?[ ]*:[^:}]*1\\.[0-9]+\\.[0-9]+"))
-                keyed = (!start && (curkey ~ own || curkey == "version"))
+                # A flow-mapping item (`- { go-version: 1.24.0 }`) names its own
+                # keys, which `inline` already checks; the enclosing key is not
+                # its owner.
+                flowmap = (line ~ /^[ -]*\{/)
+                keyed = (!start && !flowmap && (curkey ~ own || curkey == "version"))
                 if (inline || keyed) print file ":" NR ":" $0
             }' "$f"
     done
@@ -163,7 +167,7 @@ version_args() {
                 if (fold >= 0 && !blank && ind <= fold) { flush(); fold = -1 }
                 if (tolower($0) ~ ctx) here = 1
                 if ($0 ~ arg) hit[++n] = file ":" NR ":" $0
-                if (fold < 0 && $0 ~ /:[ ]*>[-+]?[ ]*(#.*)?$/) {
+                if (fold < 0 && $0 ~ /:[ ]*>[0-9+-]*[ ]*(#.*)?$/) {
                     k = $0
                     sub(/^[ -]*/, "", k)
                     fold = length($0) - length(k)
@@ -232,6 +236,8 @@ ctl_expect matrix-after clean matrix_literals $'      matrix:\n        v: [a]\n 
 ctl_expect matrix-include-item hit matrix_literals $'      matrix:\n        include:\n          - gcc: 14\n            nginx: 1.31.10'
 ctl_expect matrix-include-nested hit matrix_literals $'      matrix:\n        include:\n          - nginx:\n              - 1.31.10'
 ctl_expect matrix-include-flow-item clean matrix_literals $'      matrix:\n        include:\n          - gcc: 14\n            nginx: mainline\n          - { go-version: 1.24.0 }'
+ctl_expect matrix-axis-flow-item clean matrix_literals $'      matrix:\n        nginx:\n          - track: mainline\n          - { go-version: 1.24.0 }'
+ctl_expect matrix-axis-flow-item-pin hit matrix_literals $'      matrix:\n        nginx:\n          - track: mainline\n          - { nginx: 1.31.10 }'
 ctl_expect matrix-include-scalar-item clean matrix_literals $'      matrix:\n        include:\n          - nginx: mainline\n          - 1.24.0'
 ctl_expect matrix-include-sibling-list clean matrix_literals $'      matrix:\n        nginx: [mainline]\n        include:\n          - gcc: 14\n            flags:\n              - 1.31.10'
 ctl_expect matrix-list-same-indent hit matrix_literals $'      matrix:\n        nginx:\n        - 1.30.4'
@@ -253,6 +259,7 @@ ctl_expect version-arg-continued hit version_args $'        run: |\n          ci
 ctl_expect version-arg-context-later hit version_args $'        run: |\n          ./build.sh --version 1.31.10 \\\n            --flavor nginx'
 ctl_expect version-arg-folded hit version_args $'        run: >-\n          ci/tools/testkit-run.sh --flavor angie\n          --version 1.12.6'
 ctl_expect version-arg-folded-after clean version_args $'        - run: >-\n            ci/tools/testkit-run.sh --flavor angie\n          name: x\n          env: some-tool --version 1.24.0'
+ctl_expect version-arg-folded-indent hit version_args $'        run: >2-\n          ci/tools/testkit-run.sh --flavor angie\n          --version 1.12.6'
 ctl_expect version-arg-folded-comment hit version_args $'        run: >- # testkit call\n          ci/tools/testkit-run.sh --flavor angie\n          --version 1.12.6'
 # Documented limit: a multi-line command substitution is not joined.
 ctl_expect version-arg-subst-limit clean version_args $'        run: |\n          ci/tools/testkit-run.sh --flavor "$(\n            printf nginx\n          )" --version 1.31.10'
