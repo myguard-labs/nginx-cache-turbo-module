@@ -2834,10 +2834,11 @@ def _conf_06(origin_port) -> str:
         }}
 
         # HG-EQUIV-STALE-AUTH: the three stale windows on the private heqstz
-        # zone, each with the documented session-cookie pair. /heqswr/ keeps
-        # the default stale_mult (SWR window after the 1s fresh one);
-        # /heqsie/ and /heqks/ expire after 2s and fall back only through
-        # the response stale-if-error (sieserve marker) or keep_stale 1h.
+        # zone, each with the documented session-cookie pair. /heqswr/ has
+        # stale_mult 8 (an 8s SWR window from the store); /heqsie/ and
+        # /heqks/ (stale_mult 1) expire with their 1s fresh window and fall
+        # back only through the response stale-if-error (sieserve marker) or
+        # keep_stale 1h.
         # Drives test_stale_windows_veto_credentialed_requests.
         location /heqswr/ {{
             cache_turbo                    heqstz;
