@@ -78,7 +78,7 @@ input_literals() {
 matrix_literals() {
     local f
     for f in "$@"; do
-        awk -v file="$f" '
+        awk -v file="$f" -v q="'" '
             function indent(l) { match(l, /^[ ]*/); return RLENGTH }
             function drop_from(pos,   p) {
                 for (p in K) if (p + 0 >= pos) delete K[p]
@@ -91,6 +91,8 @@ matrix_literals() {
             BEGIN {
                 own = "(nginx|angie|mainline|stable|legacy)"
                 lit = "(^|[^0-9.])1\\.[0-9]+\\.[0-9]+"
+                qc = "[\"" q "]"
+                keyre = "^[ -]*" qc "?[A-Za-z0-9_-]+" qc "?[ ]*:"
             }
             /^[[:space:]]*#/ { next }
             /^[[:space:]]*$/ { next }
@@ -109,19 +111,20 @@ matrix_literals() {
                 # Keys deeper than this line belong to an earlier sibling.
                 drop_from(ind + 1)
                 curkey = ""
-                if (match(line, /^[ -]*[A-Za-z0-9_-]+[ ]*:/)) {
+                if (match(line, keyre)) {
                     curkey = line
                     sub(/^[ -]*/, "", curkey)
                     kpos = length(line) - length(curkey)
                     sub(/[ ]*:.*/, "", curkey)
+                    gsub(qc, "", curkey)
                     if (!start) { drop_from(kpos); K[kpos] = curkey }
                 } else if (!start) {
                     curkey = owner()
                 }
                 if (start) curkey = ""
                 if (line !~ lit) next
-                inline = (line ~ (own "[A-Za-z0-9_-]*[ ]*:[^:}]*1\\.[0-9]+\\.[0-9]+")) ||
-                    (line ~ "[{, ]version[ ]*:[^:}]*1\\.[0-9]+\\.[0-9]+")
+                inline = (line ~ (own "[A-Za-z0-9_-]*" qc "?[ ]*:[^:}]*1\\.[0-9]+\\.[0-9]+")) ||
+                    (line ~ ("[{, ]" qc "?version" qc "?[ ]*:[^:}]*1\\.[0-9]+\\.[0-9]+"))
                 keyed = (!start && (curkey ~ own || curkey == "version"))
                 if (inline || keyed) print file ":" NR ":" $0
             }' "$f"
@@ -130,7 +133,8 @@ matrix_literals() {
 # `--version 1.31.10` / `--version=1.31.10` arguments of the testkit stage/run
 # scripts (their only consumers, which refuse versions absent from
 # versions.env), or of any command naming nginx/angie. The context
-# is read over the whole backslash-continued command, so the version argument may
+# is read over the whole command: a backslash-continued command or a folded
+# `run: >` block, so the version argument may
 # precede the nginx/angie word on a later continuation line. A
 # non-nginx tool (`semgrep --version 1.169.0`) is not a pin this file owns.
 version_args() {
@@ -140,15 +144,26 @@ version_args() {
             BEGIN {
                 arg = "--version[ =]+[\"" q "]?1\\.[0-9]+\\.[0-9]+"
                 ctx = "(testkit-(stage|run)\\.sh|nginx|angie)"
+                fold = -1
             }
             function flush(   i) {
                 if (here) for (i = 1; i <= n; i++) print hit[i]
                 here = 0; n = 0
             }
             {
+                blank = ($0 ~ /^[ ]*$/)
+                match($0, /^[ ]*/)
+                ind = RLENGTH
+                # A folded scalar (`run: >-`) is one command: its lines are
+                # joined until a line at or left of the key ends the block.
+                if (fold >= 0 && !blank && ind <= fold) { flush(); fold = -1 }
                 if (tolower($0) ~ ctx) here = 1
                 if ($0 ~ arg) hit[++n] = file ":" NR ":" $0
-                if ($0 !~ /\\[ ]*$/) flush()
+                if (fold < 0 && $0 ~ /:[ ]*>[-+]?[ ]*$/) {
+                    k = $0
+                    sub(/^[ -]*/, "", k)
+                    fold = length($0) - length(k)
+                } else if (fold < 0 && $0 !~ /\\[ ]*$/) flush()
             }
             END { flush() }' "$f"
     done
@@ -219,6 +234,9 @@ ctl_expect matrix-list-same-indent hit matrix_literals $'      matrix:\n        
 ctl_expect matrix-exclude-item hit matrix_literals $'      matrix:\n        exclude:\n          - angie: 1.30.4'
 ctl_expect matrix-multiline-flow hit matrix_literals $'      matrix:\n        nginx: [\n          mainline,\n          1.30.4\n        ]'
 ctl_expect matrix-multiline-flow-tool clean matrix_literals $'      matrix:\n        nginx: [mainline]\n        go-version: [\n          1.24.0,\n          1.25.1\n        ]'
+ctl_expect matrix-quoted-key-clean clean matrix_literals $'      matrix:\n        nginx:\n          - track: mainline\n        "go-version": [1.24.0]'
+ctl_expect matrix-quoted-key hit matrix_literals $'      matrix:\n        "nginx": [1.31.10]'
+ctl_expect matrix-quoted-inline hit matrix_literals "      matrix: { 'nginx': ['1.31.10'] }"
 ctl_expect matrix-anchor-def hit matrix_literals $'      matrix:\n        nginx: &pins [1.30.4]'
 # Documented limit: an alias is not resolved, and the anchored literal outside
 # the matrix is not seen. These controls pin that behaviour.
@@ -229,6 +247,8 @@ ctl_expect version-arg-eq hit version_args '        run: ci/tools/testkit-run.sh
 ctl_expect version-arg-nginx hit version_args '        run: ./build.sh --flavor nginx --version 1.31.10'
 ctl_expect version-arg-continued hit version_args $'        run: |\n          ci/tools/testkit-run.sh --flavor angie \\\n            --version 1.12.6'
 ctl_expect version-arg-context-later hit version_args $'        run: |\n          ./build.sh --version 1.31.10 \\\n            --flavor nginx'
+ctl_expect version-arg-folded hit version_args $'        run: >-\n          ci/tools/testkit-run.sh --flavor angie\n          --version 1.12.6'
+ctl_expect version-arg-folded-after clean version_args $'        - run: >-\n            ci/tools/testkit-run.sh --flavor angie\n          name: x\n          env: some-tool --version 1.24.0'
 ctl_expect version-arg-tool-continued clean version_args $'        run: |\n          some-tool --version 1.24.0 \\\n            --verbose'
 # shellcheck disable=SC2016  # literal YAML/shell text, never expanded
 ctl_expect version-arg-env clean version_args '        run: ci/tools/testkit-stage.sh --version "$NGINX_VERSION"'
