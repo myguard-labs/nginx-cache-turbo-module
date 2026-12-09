@@ -329,6 +329,22 @@ class Origin:
                 return (f"request-gate-{n} body={digest} "
                         f"{' '.join(fields)}\n").encode()
 
+            def _deception_body(self, n: int) -> bytes:
+                """HG-DECEPT-SUFFIX: a dynamic route whose body is private to
+                the credential. A request carrying Authorization or the
+                `decsess` session cookie gets a body that names that credential
+                (stable, so a leaked copy is recognisable byte for byte);
+                anyone else gets a fresh anonymous body."""
+                cred = self.headers.get("Authorization")
+                if cred is None:
+                    for part in (self.headers.get("Cookie") or "").split(";"):
+                        name, _, value = part.strip().partition("=")
+                        if name == "decsess":
+                            cred = value
+                if cred is None:
+                    return f"anonymous-profile-{n}\n".encode()
+                return f"VICTIM-PRIVATE-PROFILE principal={cred}\n".encode()
+
             def do_HEAD(self):
                 # A HEAD must reach the origin (no body); the module must NOT
                 # store it as the GET entry.
@@ -1396,6 +1412,8 @@ class Origin:
                     handled, body = self._get_handle_special_cases(n)
                     if handled:
                         return
+                if "/account/profile/" in self.path.split("?", 1)[0]:
+                    body = self._deception_body(n)
                 if "charsetconvert" in self.path:
                     # "Привет\n" encoded as windows-1251. The nginx charset
                     # filter must convert these bytes to UTF-8 independently

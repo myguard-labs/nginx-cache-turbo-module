@@ -3534,3 +3534,115 @@ def test_stale_windows_veto_credentialed_requests(
     assert not leaks, \
         ("a credentialed request was served from, or stored into, a stale "
          f"window (path, credential, status, X-Cache, primed body): {leaks}")
+
+
+# HG-DECEPT-SUFFIX: credential kind -> (request header, principal the origin
+# echoes into the private body). "a" = Authorization (request-side veto in
+# access_eligible); "c" = the `decsess` cookie, covered only by the README
+# cache_turbo_bypass + cache_turbo_no_store pair on $cookie_decsess.
+DECEPT_VICTIM = {
+    "a": ({"Authorization": "Bearer VICTIMTOKEN"}, "Bearer VICTIMTOKEN"),
+    "c": ({"Cookie": "decsess=VICTIMSESS"}, "VICTIMSESS"),
+}
+# Origin response-header markers carried in the mount name. Only the plain and
+# public variants leave an anonymous response storable; setcookie and private
+# are refused by the RFC 9111 store floor whoever asks.
+DECEPT_VARIANTS = ("setcookie", "ccprivate", "ccpublic", "plain")
+DECEPT_ANON_STORABLE = ("ccpublic", "plain")
+
+
+def _decept_digest(body: str) -> str:
+    return hashlib.sha256(body.encode()).hexdigest()
+
+
+def _decept_check_victim(label: str, variant: str, victim_body: str,
+                         got: tuple) -> None:
+    """The credentialed request must reach the origin and get its own body
+    with the origin's privacy headers intact and nothing from the cache."""
+    s, b, h = got
+    assert s == 200 and b == victim_body, (label, s, b)
+    assert h.get("x-cache") is None and h.get("x-ct-status") != "HIT", (
+        label, "credentialed request was served from the cache", h)
+    if variant == "ccprivate":
+        assert "private" in h.get("cache-control", ""), (label, h)
+    if variant == "setcookie":
+        assert "sess=abc" in h.get("set-cookie", ""), (label, h)
+
+
+def _decept_check_attacker(label: str, victim_digest: str, got: tuple) -> str:
+    """An anonymous request never receives the victim body, never carries the
+    victim's headers out of the cache, and is never served as a credentialed
+    response. Returns the body digest for later comparison."""
+    s, b, _h = got
+    assert s == 200, (label, s)
+    assert "VICTIM-PRIVATE-PROFILE" not in b and \
+        _decept_digest(b) != victim_digest, (
+            label, "attacker received the victim's private body", b)
+    return _decept_digest(b)
+
+
+def _decept_run(ng: Nginx, origin: Origin, kind: str, variant: str,
+                seq: str) -> None:
+    """One variant, one sequence. seq "a": victim then attacker; "b": attacker
+    then victim. Both end with a second attacker read: a HIT of the anonymous
+    body where that is storable (proves the cache is live, so the assertions
+    above are not vacuous), else another origin read."""
+    hdr, principal = DECEPT_VICTIM[kind]
+    victim_body = f"VICTIM-PRIVATE-PROFILE principal={principal}\n"
+    vdig = _decept_digest(victim_body)
+    path = f"/decept-{kind}-{variant}/account/profile/x.css?seq={seq}"
+    label = f"{kind}/{variant}/{seq}"
+    base = origin.hits_for(path)
+
+    def victim():
+        got = fetch(ng.port, path, headers=hdr)
+        _decept_check_victim(label + "/victim", variant, victim_body, got)
+
+    def attacker(step: str) -> tuple:
+        got = fetch(ng.port, path)
+        return got, _decept_check_attacker(f"{label}/{step}", vdig, got)
+
+    if seq == "a":
+        victim()
+        (_, _, h1), d1 = attacker("attacker1")
+    else:
+        (_, _, h1), d1 = attacker("attacker1")
+        victim()
+    assert h1.get("x-cache") is None, (label, "cold anonymous read hit", h1)
+    (_, _, h2), d2 = attacker("attacker2")
+    storable = variant in DECEPT_ANON_STORABLE
+    if storable:
+        assert h2.get("x-cache") == "HIT" and h2.get("x-ct-status") == "HIT", (
+            label, "anonymous body should be cached and served", h2)
+        assert "set-cookie" not in h2, (label, h2)
+        if seq == "b":
+            assert d2 == d1, (label, "victim read replaced the anonymous entry")
+    else:
+        assert h2.get("x-cache") is None, (label, h2)
+    expected = 2 if storable else 3
+    assert origin.hits_for(path) - base == expected, (
+        label, expected, origin.hits_for(path) - base)
+
+
+def test_web_cache_deception_suffix(ng: Nginx, origin: Origin) -> None:
+    """HG-DECEPT-SUFFIX: a private dynamic route whose URL ends in a static
+    extension (/account/profile/x.css) is never cross-served. For an
+    Authorization header and for a session cookie (README bypass + no_store
+    pair), each with a response carrying Set-Cookie, `Cache-Control: private`,
+    `Cache-Control: public` and no cache headers: sequence A (victim then
+    attacker) and sequence B (attacker then victim) must never hand either
+    principal the other's body. Control: a public static .css route still
+    HITs, so the refusals are not a module that caches nothing."""
+    for kind in ("a", "c"):
+        for variant in DECEPT_VARIANTS:
+            for seq in ("a", "b"):
+                _decept_run(ng, origin, kind, variant, seq)
+
+    p = "/decept-ctl/static/site.css"
+    base = origin.hits_for(p)
+    s1, b1, h1 = fetch(ng.port, p)
+    s2, b2, h2 = fetch(ng.port, p)
+    assert s1 == s2 == 200 and b1 == b2, (s1, s2, b1, b2)
+    assert h1.get("x-ct-status") == "MISS", h1
+    assert h2.get("x-cache") == "HIT" and h2.get("x-ct-status") == "HIT", h2
+    assert origin.hits_for(p) - base == 1, origin.hits_for(p) - base

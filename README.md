@@ -695,6 +695,46 @@ Two details worth knowing:
 Unset — the default, and every location that doesn't name it — leaves the normal
 rules above completely untouched.
 
+**Route allowlist against web cache deception.** An attacker lures a logged-in
+user to `/account/profile/x.css`; a dynamic app that ignores the trailing
+segment answers with the private profile, and a cache that trusts the `.css`
+suffix would store it for the next anonymous visitor. The module never takes
+the extension or the `Content-Type` as proof that a response is shareable; at
+most they can veto (a type or header that says "private" is refused), never
+approve. So for a site that mixes static files with an
+application, name the cacheable routes instead of caching everything the
+application can answer, and make every dynamic route opt in:
+
+```nginx
+# 1) cache only explicit static locations
+location /assets/ {
+    cache_turbo       main;
+    cache_turbo_valid 1h;
+    proxy_pass http://app;
+}
+
+# 2) a dynamic route is cached only if the application says so, per response
+location /app/ {
+    cache_turbo                main;
+    cache_turbo_require_header X-Cacheable;   # the app sets it on shareable pages only
+    # an identity cookie still needs the pair (a bypass alone still stores)
+    cache_turbo_bypass         $http_authorization $cookie_session;
+    cache_turbo_no_store       $http_authorization $cookie_session;
+    proxy_pass http://app;
+}
+
+# 3) everything else is not cached: no cache_turbo directive at all
+location / {
+    proxy_pass http://app;
+}
+```
+
+With the default policy (no `cache_turbo_serve_authorized`), a request
+carrying `Authorization` is never served from or stored in the cache, and any
+response with `Set-Cookie` or `Cache-Control: private` is refused either way;
+the allowlist covers what the module cannot see, namely a private body behind a
+static-looking URL with no such header.
+
 ### Conditional requests (`304 Not Modified`)
 
 If the origin gave the cached `200` an `ETag` or `Last-Modified`, the module
