@@ -2349,7 +2349,10 @@ def test_warm_dir_config_check(ng: Nginx) -> None:
     non-directory fails nginx -t; a duplicate fails; a missing directory is
     accepted (like root/alias, it is opened per request). HG-URLFILE-FOLLOWUP:
     a path whose stat fails with ENOTDIR (a trailing slash after a regular
-    file, or a component below one) fails nginx -t as well."""
+    file, or a component below one) fails nginx -t as well.
+    HG-URLFILE-WARMDIR-ENAMETOOLONG: so does one whose stat fails with
+    ENAMETOOLONG (a component over NAME_MAX), while a symlink loop (ELOOP,
+    repairable on disk) stays accepted."""
     anchor = "cache_turbo_warm_dir warm-lists;"
     assert anchor in nginx_config(
         ng.root, ng.port, ng.module, ng.origin_port, 1, ng.redis_port,
@@ -2378,6 +2381,22 @@ def test_warm_dir_config_check(ng: Nginx) -> None:
     r = _config_test_result(ng, lambda c: c.replace(
         anchor, f"cache_turbo_warm_dir {ng.root / 'no-such-warm-dir'};", 1))
     assert r.returncode == 0, f"missing warm_dir rejected:\n{r.stdout}"
+
+    long_name = ng.root / ("a" * 256)
+    r = _config_test_result(ng, lambda c: c.replace(
+        anchor, f"cache_turbo_warm_dir {long_name};", 1))
+    assert r.returncode != 0, f"over-long warm_dir accepted:\n{r.stdout}"
+    assert "name too long" in r.stdout, r.stdout
+
+    loop = ng.root / "warm-dir-loop"
+    if not loop.is_symlink():
+        loop.symlink_to(loop.name)
+    try:
+        r = _config_test_result(ng, lambda c: c.replace(
+            anchor, f"cache_turbo_warm_dir {loop}/;", 1))
+    finally:
+        loop.unlink()
+    assert r.returncode == 0, f"symlink-loop warm_dir rejected:\n{r.stdout}"
 
 
 def test_warm_strips_key_cookie(ng: Nginx, origin: Origin) -> None:

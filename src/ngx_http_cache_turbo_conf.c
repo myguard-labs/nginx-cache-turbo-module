@@ -2856,10 +2856,13 @@ ngx_http_cache_turbo_warm_max(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
  * ?url_file= list must live beneath. A relative value resolves against the
  * nginx prefix, like other nginx paths. An existing non-directory is a
  * config error, and so is a path whose stat fails with ENOTDIR (a component
- * is a regular file, e.g. a trailing slash after one: "/x/list.txt/"); a
- * missing directory (ENOENT) is accepted (nginx does not require root/alias
- * to exist at config time either, and the directory is opened afresh on
- * every request, so a missing one is a clean per-request 500). */
+ * is a regular file, e.g. a trailing slash after one: "/x/list.txt/") or
+ * ENAMETOOLONG (a component or the whole path exceeds the system limit, so
+ * the directory can never be opened). A missing directory (ENOENT) is
+ * accepted (nginx does not require root/alias to exist at config time
+ * either, and the directory is opened afresh on every request, so a missing
+ * one is a clean per-request 500); so are EACCES (the master stats as root,
+ * workers may differ) and ELOOP (a symlink loop is repairable on disk). */
 char *
 ngx_http_cache_turbo_warm_dir(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
@@ -2896,9 +2899,10 @@ ngx_http_cache_turbo_warm_dir(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     if (ngx_file_info(name.data, &fi) == NGX_FILE_ERROR) {
         err = ngx_errno;
-        if (err == NGX_ENOTDIR) {
+        if (err == NGX_ENOTDIR || err == NGX_ENAMETOOLONG) {
             return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, err,
-                "cache_turbo_warm_dir: \"%V\" is not a directory", &name);
+                "cache_turbo_warm_dir: \"%V\" %s", &name,
+                err == NGX_ENOTDIR ? "is not a directory" : "name too long");
         }
 
     } else if (!ngx_is_dir(&fi)) {
