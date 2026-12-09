@@ -1,5 +1,14 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Change: POST /_cache?url_file= now requires the new
+       cache_turbo_warm_dir directive and only reads a file beneath that
+       directory. The argument is a path relative to it; an absolute path,
+       a ".." component (also percent-encoded), a control byte or a
+       symlink anywhere in the path is refused with 403 and an error-log
+       line. Without the directive ?url_file= answers 403. Configurations
+       that passed absolute paths must set cache_turbo_warm_dir and send
+       the file name relative to it.
+
     *) Bugfix: a Redis AUTH/SELECT preamble reply line of a type other
        than "+" or "-" (for example ":1" or "$3"), with no LF yet, waited
        out the read timeout and counted as timeout. Such a line now fails

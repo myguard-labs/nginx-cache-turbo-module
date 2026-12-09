@@ -4728,6 +4728,10 @@ def _conf_13(origin_port) -> str:
         location = /_cache_wc {{
             cache_turbo_admin    warmcapz;
             cache_turbo_warm_max 3;
+            # HG-URLFILE-CONFINE: ?url_file= reads only beneath this dir
+            # (relative: resolved against the -p prefix, i.e. root/warm-lists).
+            # /_cache leaves it unset, which refuses ?url_file= outright.
+            cache_turbo_warm_dir warm-lists;
             aio threads=cache_turbo_warm;
             allow 127.0.0.1;
             deny all;

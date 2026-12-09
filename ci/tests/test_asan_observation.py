@@ -28,9 +28,12 @@ import test_runtime_base as base
 # Independent pin from the unchanged, both-mode c1112 manifest. Tests replay
 # those calls through real _instrument and live journal consumption. To avoid
 # running a native suite locally, only the fixtures and test bodies are inert.
+# PR #710 (HG-URLFILE-CONFINE) registers 5 url_file confinement tests
+# (disabled_without_warm_dir, rejects_absolute_and_malformed, rejects_traversal,
+# rejects_symlinks, warm_dir_config_check): 603 -> 608.
 ROSTER = {
-    "count": 603,
-    "sha256": "e60ab70d6a97e97e35103fbfdae794ca2bd33228e43a0687a74e17b3cbdf40a8",
+    "count": 608,
+    "sha256": "45df4efa7ac532ba3eca7ab43e5f55eb0b821bf02708c1255150c17fff13979f",
 }
 
 PROBE = r"""

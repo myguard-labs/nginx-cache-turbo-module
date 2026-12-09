@@ -80,6 +80,9 @@ extract_l2env_defines() {
 	extract_function "$ADMIN_SRC" 'static ngx_int_t' \
 		'ngx_http_cache_turbo_warm_file_schedule_error'
 	printf '\n'
+	extract_function "$ADMIN_SRC" 'static ngx_int_t' \
+		'ngx_http_cache_turbo_warm_file_disabled_error'
+	printf '\n'
 	# CT-STATS-OUTCOMES: the memcached failure-reason split shared by the
 	# GET reader and the SET/DELETE drain (framed error line or failure
 	# status = other, anything else = protocol), tested directly. It must
@@ -201,6 +204,7 @@ for symbol in \
 	ngx_http_cache_turbo_l2env_strip \
 	ngx_http_cache_turbo_warm_file_prereq_error \
 	ngx_http_cache_turbo_warm_file_schedule_error \
+	ngx_http_cache_turbo_warm_file_disabled_error \
 	ngx_http_cache_turbo_mc_error_reason \
 	ngx_http_cache_turbo_mc_backoff_fail \
 	ngx_http_cache_turbo_mc_write \
@@ -354,6 +358,13 @@ if [ "${CTRL_ERROR_HELPERS_WARM_STATUS:-0}" = 1 ]; then
 	mutate_function_exact ngx_http_cache_turbo_warm_file_prereq_error \
 		'ngx_http_cache_turbo_send_json(r, NGX_HTTP_INTERNAL_SERVER_ERROR,' \
 		'ngx_http_cache_turbo_send_json(r, NGX_HTTP_OK,' 'warm status'
+fi
+
+if [ "${CTRL_ERROR_HELPERS_WARM_DISABLED_STATUS:-0}" = 1 ]; then
+	mutate_function_exact ngx_http_cache_turbo_warm_file_disabled_error \
+		'ngx_http_cache_turbo_send_json(r, NGX_HTTP_FORBIDDEN,' \
+		'ngx_http_cache_turbo_send_json(r, NGX_HTTP_OK,' \
+		'warm disabled status'
 fi
 
 if [ "${CTRL_ERROR_HELPERS_WARM_BODY:-0}" = 1 ]; then

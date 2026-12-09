@@ -2281,7 +2281,7 @@ $ curl -X POST 'localhost/_cache?all=1'               # nuke the whole zone
 $ curl -X POST 'localhost/_cache?url=/,/blog/,/about' # pre-warm cold pages
 {"warmed":3}
 
-$ curl -X POST 'localhost/_cache?url_file=/etc/myapp/warm-list.txt' # or from a file, one path per line
+$ curl -X POST 'localhost/_cache?url_file=warm-list.txt' # or from a file under cache_turbo_warm_dir, one path per line
 {"warmed":3}
 ```
 
@@ -2291,6 +2291,10 @@ $ curl -X POST 'localhost/_cache?url_file=/etc/myapp/warm-list.txt' # or from a 
 > request (default `32`); `?url_file=` additionally bounds the file read
 > itself (64 KiB max size, 2048-byte max line length) so an operator-supplied
 > list cannot become an unbounded allocation or an unbounded origin fan-out.
+> `?url_file=` reads a local file, so it is off until the admin location sets
+> `cache_turbo_warm_dir <dir>`, and then only opens a path relative to that
+> directory: absolute paths, `..` components, control bytes and symlinks are
+> refused with `403`.
 
 ## Every directive in one place (full syntax)
 
@@ -2362,6 +2366,7 @@ http {
             cache_turbo_min_uses_window   0;         # no counter expiry window
             cache_turbo_scan_resistant     on;       # protected_pct=80 by default
             cache_turbo_warm_max           32;       # max URLs per warm request
+            # cache_turbo_warm_dir         /etc/myapp/warm;  # ?url_file= reads only beneath it (unset: refused)
 
             # ── per-request opt-outs ────────────────────────────────────
             # Derive bypass/no-store variables from trusted auth state.
@@ -2487,6 +2492,7 @@ http {
 | `cache_turbo_surrogate_key on\|off` | `server`, `location` | `off` | Emit the `cache_turbo_tag` list downstream as a `Surrogate-Key` header on the MISS/store response **and on every HIT/STALE serve** (a CDN POP can refill from a hit), so a fronting CDN (Fastly, …) can purge-by-tag in sync. No `cache_turbo_redis` required. See [Purge-syncing the CDN](#purge-syncing-the-cdn-cache_turbo_surrogate_key). |
 | `cache_turbo_admin NAME` | `location` | — | Make this location a control endpoint for zone `NAME` (stats/purge/warm). Gate with `allow`/`deny`. |
 | `cache_turbo_warm_max N` | `server`, `location` | `32` | Ceiling on how many URLs one `POST /_cache?url=...` or `?url_file=...` request may fire warm subrequests for — bounds the operator-supplied origin fan-out a single admin call can trigger. `N` must be a positive integer up to `4096`; `0`, negatives and non-numeric values are rejected at config time rather than silently coerced. |
+| `cache_turbo_warm_dir dir` | `server`, `location` | unset (`?url_file=` refused) | The only directory `POST /_cache?url_file=<path>` may read a URL list from. `<path>` is percent-decoded once and must then be relative to `dir`: an empty path or component, an absolute path, a `..` component or a control byte is refused with `403` and an error-log line before any file access. The file is opened one component at a time without following symlinks, so a symlink anywhere in `<path>` is refused with `403` too. A relative `dir` resolves against the nginx prefix. An existing non-directory fails `nginx -t`; a missing directory is accepted and makes each `?url_file=` a clean `500` until it exists. Unset, `?url_file=` answers `403` `{"error":"warm url_file: disabled (cache_turbo_warm_dir not set)"}`. |
 | `cache_turbo_normalize_strip NAME...` | `server`, `location` | — | Extra query args to drop from `$cache_turbo_normalized_args` (trailing `*` = prefix; a bare `*` matches every name = drop all), on top of the built-ins. |
 | `cache_turbo_normalize_max_args N` | `server`, `location` | `64` | Cap on how many kept (post-strip) query params `$cache_turbo_normalized_args` will sort. Above the cap normalization is **skipped** and the raw query string is keyed instead — the request is still served and still keys consistently, it just is not order-/junk-normalized. Bounds the O(n²) sort an unauthenticated request can trigger *before* the cache lookup. `0` = unlimited (no cap). |
 | `cache_turbo_normalize_vary TOKEN...` | `server`, `location` | off | Append a variant bucket to `$cache_turbo_normalized_args`: `encoding` (br/gzip/identity) and/or `device` (mobile/desktop). |
@@ -2580,7 +2586,7 @@ http {
 | `POST /_cache?key=<string>` | Purge one entry. `<string>` is hashed **verbatim**, so it must equal the entry's full cache-key value — for the built-in default key that is `<host><uri><raw-query-string>` (e.g. `example.com/blog/post-42?id=1`), **not** just the path. The argument is not URL-decoded: percent escapes become literal key bytes, and a raw `&` terminates the argument. Use a `PURGE` request to the cached URL (above) when its reconstructed key cannot be represented verbatim as one query argument. Drops L1 + L2. |
 | `POST /_cache?tag=<name>` | Purge every page tagged `<name>` across L1 + L2. The Redis tag index is enumerated by a paginated `SSCAN` cursor walk, so a tag of **any** size is purgeable — there is no longer a set size above which the purge fails outright. Members are dropped page by page as the walk proceeds. A `200` with `{"purged":N}` means the walk reached the end of the set. If the walk does **not** finish — read timeout, malformed reply, the internal page cap, or the `cache_turbo_redis` `scan_deadline=` wall clock — the response is `500` with `{"purged":N,"l2":"incomplete"}`, where **`N` is the number of members already dropped before the walk was abandoned** (the purge is genuinely partial, so the count is reported honestly rather than as `0`). The tag index itself is **retained** on an incomplete walk, so re-issuing the same purge picks up what is left. ⚠ **Completeness caveat, see below.** |
 | `POST /_cache?url=<path[,path,...]>` | Warm those paths (background prefetch). Each warm subrequest fetches **anonymously** — the admin request's `Cookie` header is stripped, so the entry is stored under the cookieless anonymous key a visitor looks up (and no per-visitor/segment body is pulled from the origin), even if you trigger the warm from a logged-in browser. Fires at most `cache_turbo_warm_max` subrequests (default `32`) regardless of list length. |
-| `POST /_cache?url_file=<path>` | Same as `?url=`, but the list of paths comes from a file on disk (one `path[?query]` per line, CRLF tolerated) instead of the query string — useful when the list is longer than comfortably fits in a URL. Requires nginx built with `--with-threads` and an available/default `thread_pool`; opening, validating, and reading the file are posted through nginx's thread pool, and a missing prerequisite is a clean `500` with a JSON error body plus an error-log entry. A 60-second watchdog logs that an operation is still running but does not unsafely cancel the thread or release its request; completion retains sole ownership of cleanup. Subject to the same `cache_turbo_warm_max` cap, plus its own bounded read: the file must be a regular file no larger than 64 KiB, and no single line may exceed 2048 bytes; either limit, or a missing/unreadable file, is a clean `500` with a JSON error body, never a crash or a silent partial warm. A failed thread-pool post or a dynamic `thread_pool` value that cannot be evaluated for the request produces a separate clean `500` scheduling error rather than being reported as a missing prerequisite. A named pool that does not exist remains a prerequisite error. |
+| `POST /_cache?url_file=<path>` | Same as `?url=`, but the list of paths comes from a file on disk (one `path[?query]` per line, CRLF tolerated) instead of the query string. The file must live beneath `cache_turbo_warm_dir` and `<path>` is relative to it (see that directive: absolute paths, `..`, control bytes and symlinks are `403`; unset directive is `403`) — useful when the list is longer than comfortably fits in a URL. Requires nginx built with `--with-threads` and an available/default `thread_pool`; opening, validating, and reading the file are posted through nginx's thread pool, and a missing prerequisite is a clean `500` with a JSON error body plus an error-log entry. A 60-second watchdog logs that an operation is still running but does not unsafely cancel the thread or release its request; completion retains sole ownership of cleanup. Subject to the same `cache_turbo_warm_max` cap, plus its own bounded read: the file must be a regular file no larger than 64 KiB, and no single line may exceed 2048 bytes; either limit, or a missing/unreadable file, is a clean `500` with a JSON error body, never a crash or a silent partial warm. A failed thread-pool post or a dynamic `thread_pool` value that cannot be evaluated for the request produces a separate clean `500` scheduling error rather than being reported as a missing prerequisite. A named pool that does not exist remains a prerequisite error. |
 
 #### Purge-by-tag completeness
 

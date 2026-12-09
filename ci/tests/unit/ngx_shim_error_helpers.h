@@ -22,6 +22,7 @@ typedef unsigned char  u_char;
 #define NGX_LOG_INFO                     6
 #define NGX_ETIMEDOUT                  110
 #define NGX_HTTP_OK                    200
+#define NGX_HTTP_FORBIDDEN             403
 #define NGX_HTTP_INTERNAL_SERVER_ERROR 500
 #define CR                              '\r'
 #define LF                              '\n'

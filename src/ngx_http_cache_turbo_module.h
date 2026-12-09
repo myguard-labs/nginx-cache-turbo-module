@@ -2156,6 +2156,13 @@ typedef struct {
      * config time to NGX_HTTP_CACHE_TURBO_WARM_MAX_CEILING. */
     ngx_int_t                warm_max;
 
+    /* cache_turbo_warm_dir <dir> (HG-URLFILE-CONFINE). The only directory
+     * ?url_file= may read from: the argument is a path relative to it,
+     * opened component by component without following symlinks. Unset
+     * (len 0 after merge) refuses ?url_file= outright. Absolute after
+     * ngx_conf_full_name() against the nginx prefix; NUL-terminated. */
+    ngx_str_t                warm_dir;
+
     /* Cold-miss single-flight (v10). When on (default), the FIRST request to
      * cold-miss a key (no L1 node, L2 also misses) becomes the single
      * regenerator (per box via a stub shm node, cross-node via the v4-2 Redis
