@@ -121,7 +121,7 @@ _TRUSTED_HOP_END = "<!-- ct-trusted-hop-template:end -->"
 
 def trusted_hop_template(indent: str = " " * 12) -> str:
     """The README trusted-hop snippet, extracted verbatim between its HTML
-    comment markers (HG-FWD-HOST-PROTO): the tests run the documented template, not a
+    comment markers (HG-FWD-*): the tests run the documented template, not a
     copy of it. Fails loudly when a marker or the fenced block is missing."""
     readme = pathlib.Path(__file__).resolve().parents[2] / "README.md"
     text = readme.read_text()
@@ -4574,10 +4574,18 @@ def _conf_12(origin_port) -> str:
             proxy_pass http://127.0.0.1:{origin_port};
         }}
 
-        # HG-FWD-HOST-PROTO: the origin reflects X-Forwarded-Host,
-        # X-Forwarded-Proto and Forwarded. The location carries the README
-        # trusted-hop template, extracted verbatim at render time.
+        # HG-FWD-HOST-PROTO / HG-FWD-ORIGINAL-TARGET: the origin reflects
+        # X-Forwarded-Host/-Proto/Forwarded (fwd-hp) and routes on
+        # X-Original-URL/X-Rewrite-URL (fwd-ot). Both locations carry the
+        # README trusted-hop template, extracted verbatim at render time.
         location /fwd-hp/ {{
+            cache_turbo            main;
+            cache_turbo_valid      30s;
+            add_header             X-CT-Status $cache_turbo_status always;
+{trusted_hop_template()}
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+        location /fwd-ot/ {{
             cache_turbo            main;
             cache_turbo_valid      30s;
             add_header             X-CT-Status $cache_turbo_status always;

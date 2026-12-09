@@ -3695,3 +3695,37 @@ def test_forwarded_host_proto_never_cross_served(ng: Nginx,
         assert g2[2].get("x-ct-status") == "HIT", (seq, g2[2])
         assert origin.hits_for(path) - base == 1, (
             seq, origin.hits_for(path) - base)
+
+
+# HG-FWD-ORIGINAL-TARGET: the origin routes on X-Original-URL / X-Rewrite-URL.
+def test_original_target_headers_never_cross_served(ng: Nginx,
+                                                    origin: Origin) -> None:
+    """HG-FWD-ORIGINAL-TARGET: with the README trusted-hop template an
+    attacker's X-Original-URL / X-Rewrite-URL (naming /fwd-ot/admin) never
+    reaches the origin, so the cached /fwd-ot/page is the public page for
+    every requester. Both headers, both orders; MISS then HIT, one origin
+    contact per path."""
+    attack = {"X-Original-URL": "/fwd-ot/admin/panel",
+              "X-Rewrite-URL": "/fwd-ot/admin/panel"}
+    for hname, hval in attack.items():
+        for seq in ("victim-first", "attacker-first"):
+            path = f"/fwd-ot/page-{hname.lower()}-{seq}"
+            label = f"{hname}/{seq}"
+            base = origin.hits_for(path)
+            evil = {hname: hval}
+            first_hdr = {} if seq == "victim-first" else evil
+            second_hdr = evil if seq == "victim-first" else {}
+            g1 = fetch(ng.port, path, headers=first_hdr)
+            g2 = fetch(ng.port, path, headers=second_hdr)
+            for step, g in (("first", g1), ("second", g2)):
+                assert g[0] == 200 and g[1] == "PUBLIC-PAGE\n", (
+                    label, step, "attacker-routed body served", g[0], g[1])
+            assert g1[2].get("x-ct-status") == "MISS", (label, g1[2])
+            assert g2[2].get("x-ct-status") == "HIT", (label, g2[2])
+            assert origin.hits_for(path) - base == 1, (
+                label, origin.hits_for(path) - base)
+    # Control: the fixture really routes on the header (a direct hit on the
+    # origin with the header gets the admin body), so the oracle can go red.
+    s, b, _h = fetch(origin.port, "/fwd-ot/direct",
+                     headers={"X-Original-URL": "/fwd-ot/admin/panel"})
+    assert s == 200 and b == "ADMIN-SECRET-PANEL\n", (s, b)
