@@ -61,9 +61,11 @@ Every case is judged on the same eight properties (PROPS):
               ending in a bare LF or carrying a stray CR, is `protocol`
               (CT-REDIS-PREAMBLE-OK-BARE-LF), and a stray CR with no LF
               after it is `protocol` at once, not at the read timeout
-              (CT-REDIS-PREAMBLE-STRAY-CR).  The SET drain and the lock
-              reader refuse the same bad line endings as `protocol` at once,
-              not at the read timeout (CT-REDIS-LOCK-DRAIN-FRAMING).
+              (CT-REDIS-PREAMBLE-STRAY-CR), as is a line of another reply
+              type before its LF (CT-REDIS-PREAMBLE-TYPE-WAIT).  The SET
+              drain and the lock reader refuse the same bad line endings as
+              `protocol` at once, not at the read timeout
+              (CT-REDIS-LOCK-DRAIN-FRAMING).
               Admin families (DEL, SCAN, SSCAN) have no vhost counter slot,
               so their P8 reads the case's error.log window instead
               (Case.read_timeout, CT-HL2-ADMIN-REASON-OBSERVABLE): a case
@@ -516,6 +518,18 @@ def _preamble_cases() -> list[Case]:
         Case("SELECT-ERR-STRAY-CR-NO-LF", "select", _s(b"-ERR bad\rX"),
              reason="protocol",
              note="stray CR in an error line, no LF, peer holds open"),
+    ]
+    # CT-REDIS-PREAMBLE-TYPE-WAIT: a reply line whose first byte is neither
+    # "+" nor "-", no LF after it, the connection held open (then=NONE).
+    # Before, the reader judged the type only once an LF arrived, so the op
+    # ended at the read timeout (`timeout`); now the first byte refuses it
+    # as `protocol` at once.  SELECT only, for the same reason as above
+    # (AUTH alone is covered by the reader fixtures in fuzz_resp_parser.c).
+    cases += [
+        Case("SELECT-INT-NO-LF", "select", _s(b":1"), reason="protocol",
+             note="integer reply type, no LF, peer holds open"),
+        Case("SELECT-BULK-NO-LF", "select", _s(b"$3"), reason="protocol",
+             note="bulk reply type, no LF, peer holds open"),
     ]
     return cases
 

@@ -1663,6 +1663,42 @@ main(void)
         "preamble +OK then -ERR ending on CR waits", 0,
         "+OK\r\n-ERR bad\r", 2, 0, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
 
+    /* CT-REDIS-PREAMBLE-TYPE-WAIT: AUTH and SELECT answer only a "+" or
+     * "-" line, so a reply line whose first byte is anything else is
+     * refused as PROTOCOL at once while the peer keeps the connection open,
+     * before its LF arrives (AUTH alone: 1 reply; SELECT after AUTH: 2). A
+     * partial "+" or "-" line still waits for the rest of its bytes. */
+    {
+        static const struct {
+            const char  *wire;
+            ngx_uint_t   nreplies;
+        } wrong[] = {
+            { ":1", 1 }, { "$3", 1 }, { "*1", 1 }, { "_", 1 }, { ":", 1 },
+            { "\r", 1 }, { "+OK\r\n:1", 2 }, { "+OK\r\n$3", 2 },
+            { "+OK\r\n_", 2 }
+        };
+        static const struct {
+            const char  *wire;
+            ngx_uint_t   nreplies;
+        } partial[] = {
+            { "+", 1 }, { "-", 1 }, { "-ERR", 1 }, { "+OK", 1 },
+            { "+OK\r\n+", 2 }, { "+OK\r\n-ERR", 2 }
+        };
+        size_t  i;
+
+        for (i = 0; i < sizeof(wrong) / sizeof(wrong[0]); i++) {
+            failures += check_reader_open_fixture(
+                "preamble wrong type, no LF, peer open -> protocol at once", 0,
+                wrong[i].wire, wrong[i].nreplies, 1, 0,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
+        }
+        for (i = 0; i < sizeof(partial) / sizeof(partial[0]); i++) {
+            failures += check_reader_open_fixture(
+                "preamble partial +/- line waits", 0, partial[i].wire,
+                partial[i].nreplies, 0, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE);
+        }
+    }
+
     if (failures == 0) {
         (void)fprintf(stderr, "RESP parser fixtures: split parity checks passed\n");
     }
