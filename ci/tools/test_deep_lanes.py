@@ -465,9 +465,12 @@ class DeepLanes(unittest.TestCase):
         # A group must not rely on an earlier group's GITHUB_ENV write: those
         # loads are success()-gated and may be skipped, leaving NGINX_VERSION
         # empty (continue-on-error then hides the refusal).
+        pin_use = re.compile(
+            r"NGINX_(VERSION|MAINLINE|STABLE)|LEGACY_NGINX_VERSION|ANGIE_VERSION"
+        )
         for job in WORKFLOW["jobs"].values():
             seen = {}
-            for step in job["steps"]:
+            for step in job.get("steps", []):
                 name = step.get("name", "")
                 if " / " not in name:
                     continue
@@ -476,7 +479,7 @@ class DeepLanes(unittest.TestCase):
                 if short == "Load version pins":
                     state["loaded"] = True
                 elif (
-                    "NGINX_VERSION" in json.dumps(step, sort_keys=True)
+                    pin_use.search(json.dumps(step, sort_keys=True))
                     and not state["loaded"]
                     and state["bad"] is None
                 ):
@@ -484,7 +487,7 @@ class DeepLanes(unittest.TestCase):
             for group, state in seen.items():
                 self.assertIsNone(
                     state["bad"],
-                    f"{group}: {state['bad']} uses NGINX_VERSION before the "
+                    f"{group}: {state['bad']} uses a version pin before the "
                     "group's own Load version pins step",
                 )
 

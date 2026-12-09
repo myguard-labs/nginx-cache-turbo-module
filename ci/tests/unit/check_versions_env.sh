@@ -107,7 +107,7 @@ version_args() {
 # another spelling: they go stale unnoticed.
 default_literals() {
     grep -nEH \
-        '\$\{(NGINX_(VERSION|MAINLINE|STABLE)|LEGACY_NGINX_VERSION|ANGIE_VERSION):-[0-9]|\$\{[0-9]+:-[0-9]+\.[0-9]+\.[0-9]+' \
+        '\$\{(NGINX_(VERSION|MAINLINE|STABLE)|LEGACY_NGINX_VERSION|ANGIE_VERSION):-[0-9]|\$\{[0-9]+:-1\.[0-9]+\.[0-9]+' \
         "$@" || true
 }
 join_hits() {
@@ -160,6 +160,8 @@ ctl_expect version-arg-eq hit version_args '        run: ci/tools/x.sh --version
 ctl_expect version-arg-env clean version_args '        run: ci/tools/x.sh --version "$NGINX_VERSION"'
 # shellcheck disable=SC2016  # literal YAML/shell text, never expanded
 ctl_expect positional-port clean default_literals 'PORT="${1:-8080}"'
+# shellcheck disable=SC2016  # literal YAML/shell text, never expanded
+ctl_expect positional-ip clean default_literals 'HOST="${2:-127.0.0.1}"'
 # shellcheck disable=SC2016  # literal YAML/shell text, never expanded
 ctl_expect positional-default hit default_literals 'VERSION="${3:-1.31.3}"'
 # shellcheck disable=SC2016  # literal YAML/shell text, never expanded
