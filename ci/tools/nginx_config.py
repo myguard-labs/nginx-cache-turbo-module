@@ -1439,6 +1439,9 @@ http {{
     cache_turbo_zone name=s231ncz 16m;   # S231-NOCACHE-OUTAGE (breaker gets tripped OPEN)
     cache_turbo_zone name=s231nccz 16m;  # S231-NOCACHE-OUTAGE negative control (breaker CLOSED)
     cache_turbo_zone name=s231ncvz 16m;  # S231-NOCACHE-OUTAGE ordering (auto-Vary)
+    # HG-EQUIV-BREAKER-AUTH: private zone whose breaker the credential-veto
+    # test trips OPEN (shared by /heqbrk/ and /heqbrksa/, identical tuples).
+    cache_turbo_zone name=heqbrkz 4m;
     # O4.5: private zone for the breaker LIFECYCLE runtime coverage (state
     # machine end-to-end: OPEN on N failures, zero origin contact while OPEN,
     # 503+Retry-After on a cold key, CLOSE via the post-open probe). Own zone,
@@ -2776,7 +2779,43 @@ def _conf_05(origin_port) -> str:
 
 def _conf_06(origin_port) -> str:
     """Literal text of the generated nginx.conf (part 6)."""
-    return f"""        # S231-NOCACHE-OUTAGE negative control: identical shape to /s231nc/ but
+    return f"""        # HG-EQUIV-BREAKER-AUTH: /s231nc/'s fast-trip breaker shape on the
+        # private heqbrkz zone, plus the documented session-cookie pair
+        # (cache_turbo_bypass + cache_turbo_no_store on one cookie). Drives
+        # test_breaker_open_vetoes_credentialed_stale. /heqbrksa/ is the same
+        # tuple with cache_turbo_serve_authorized on: the opt-in arm.
+        location /heqbrk/ {{
+            cache_turbo                    heqbrkz;
+            cache_turbo_key                $uri;
+            cache_turbo_valid               1s;
+            cache_turbo_keep_stale         off;
+            cache_turbo_stale_mult          1;
+            cache_turbo_breaker             on;
+            cache_turbo_breaker_threshold   1;
+            cache_turbo_breaker_window     60s;
+            cache_turbo_breaker_open       30s;
+            cache_turbo_lock_timeout        2s;
+            cache_turbo_bypass             $cookie_heqsess;
+            cache_turbo_no_store           $cookie_heqsess;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
+        location /heqbrksa/ {{
+            cache_turbo                    heqbrkz;
+            cache_turbo_key                $uri;
+            cache_turbo_valid               1s;
+            cache_turbo_keep_stale         off;
+            cache_turbo_stale_mult          1;
+            cache_turbo_breaker             on;
+            cache_turbo_breaker_threshold   1;
+            cache_turbo_breaker_window     60s;
+            cache_turbo_breaker_open       30s;
+            cache_turbo_lock_timeout        2s;
+            cache_turbo_serve_authorized    on;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
+        # S231-NOCACHE-OUTAGE negative control: identical shape to /s231nc/ but
         # on its OWN zone (s231nccz) that is NEVER tripped -- proves the fix
         # only kicks in while the breaker is actually OPEN, not unconditionally.
         # Drives test_nocache_breaker_closed_still_revalidates. Also carries

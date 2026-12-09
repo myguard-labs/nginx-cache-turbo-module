@@ -2091,3 +2091,64 @@ def test_max_size_not_cached(ng: Nginx) -> None:
         assert s == 200, f"oversize delegate served {s}, expected live 200"
         assert b, "oversize response lost its body"
         assert "x-cache" not in h, "oversized response should not be cached"
+
+
+def test_breaker_open_vetoes_credentialed_stale(
+        ng: Nginx, origin: Origin) -> None:
+    """HG-EQUIV-BREAKER-AUTH: with the breaker OPEN and an armed fallback for
+    the key, a request carrying Authorization or the location's session
+    cookie is never answered STALE-BREAKER; an anonymous request still is,
+    and a location that opts into cache_turbo_serve_authorized serves the
+    credentialed request from the fallback.
+
+    The entries carry the `ccpublic` marker on purpose: a `public` response
+    satisfies the RFC 9111 SS3.5 BLOBF_AUTH_SHAREABLE serve gate, so the
+    request-side veto (the Authorization lookup gate in access_eligible() and
+    the cookie bypass predicate) is the only thing that can refuse the
+    credentialed serve. Against a non-public entry the serve gate alone
+    would keep this green with the request-side veto removed."""
+    path = "/heqbrk/ccpublic-heqbrk-veto"
+    opt_in = "/heqbrksa/ccpublic-heqbrk-optin"
+    s0, b0, _ = fetch(ng.port, path)
+    assert s0 == 200 and b0, f"prime failed: {s0} {b0!r}"
+    s1, b1, _ = fetch(ng.port, opt_in)
+    assert s1 == 200 and b1, f"opt-in prime failed: {s1} {b1!r}"
+
+    time.sleep(1.3)   # past fresh (1s), stale_mult 1: L1-expired, breaker arms
+    origin.fail = True
+    try:
+        s_trip, _, _ = fetch(ng.port, path)
+        assert s_trip != 200, \
+            ("tripping request was answered 200 -- expected it to reach "
+             f"the dead origin and fail, got {s_trip}")
+
+        for label, hdr in HEQ_CREDENTIALED:
+            s, b, h = fetch(ng.port, path, headers=hdr)
+            assert h.get("x-cache") != "STALE-BREAKER", \
+                ("breaker OPEN served the anonymous fallback to a request "
+                 f"carrying {label}: X-Cache={h.get('x-cache')!r}")
+            assert s != 200 and b != b0, \
+                (f"a request carrying {label} received the cached body while "
+                 f"the breaker was OPEN: {s} {b!r}")
+
+        before = origin.hits_for("/ccpublic-heqbrk-veto")
+        s, b, h = fetch(ng.port, path)
+        assert s == 200 and b == b0, \
+            ("anonymous control: breaker OPEN did not serve the armed "
+             f"fallback, got {s} {b!r}")
+        assert h.get("x-cache") == "STALE-BREAKER", \
+            (f"anonymous control served X-Cache={h.get('x-cache')!r}, "
+             "expected STALE-BREAKER")
+        assert origin.hits_for("/ccpublic-heqbrk-veto") == before, \
+            "anonymous STALE-BREAKER serve contacted the dead origin"
+
+        s, b, h = fetch(ng.port, opt_in, headers=HEQ_CREDENTIALED[0][1])
+        assert s == 200 and b == b1, \
+            ("serve_authorized opt-in: a credentialed request was not served "
+             f"the public fallback, got {s} {b!r}")
+        assert h.get("x-cache") == "STALE-BREAKER", \
+            (f"serve_authorized opt-in served X-Cache={h.get('x-cache')!r}, "
+             "expected STALE-BREAKER")
+    finally:
+        origin.fail = False
+        drain_origin(origin)

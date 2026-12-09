@@ -131,6 +131,7 @@ def run_all(ng: Nginx, origin: Origin,
     test_bypass_stale_never_serves_on_normal_path(ng, origin)        # S232 safety control
     test_bypass_stale_scoped_not_blanket(ng, origin)                 # S232 scope control
     test_bypass_stale_absent_directive_has_no_fallback(ng, origin)   # S232 default-unchanged control
+    test_breaker_open_vetoes_credentialed_stale(ng, origin)          # HG-EQUIV-BREAKER-AUTH
     if redis is not None:
         # O4.4-i (L2). Needs a real Redis: without an L2 backend the L2 arming
         # path never executes and every delta reads 0, so the test would pass
