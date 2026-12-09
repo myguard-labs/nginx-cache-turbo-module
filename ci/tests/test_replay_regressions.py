@@ -48,10 +48,11 @@ class ReplayRegressionsTest(unittest.TestCase):
         return d
 
     def git_track(self, d, *paths):
-        """Make d a git checkout and stage only `paths` (the tracked seeds)."""
+        """Make d a git checkout and stage the script plus `paths` (the tracked seeds)."""
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         subprocess.run(["git", "init", "-q", str(d)], env=env, check=True)
-        subprocess.run(["git", "-C", str(d), "add", "--", *paths], env=env, check=True)
+        subprocess.run(["git", "-C", str(d), "add", "--", "replay-regressions.sh", *paths],
+                       env=env, check=True)
 
     def fake_tool(self, d, name, body):
         """A stub `name` first on PATH; returns the PATH value to run with."""
@@ -158,12 +159,31 @@ class ReplayRegressionsTest(unittest.TestCase):
         shutil.copytree(d, top / "ci" / "fuzz")
         clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         subprocess.run(["git", "init", "-q", str(top)], env=clean, check=True)
-        subprocess.run(["git", "-C", str(top), "add", "--", "ci/fuzz/corp_fuzz_a/01_x"],
-                       env=clean, check=True)
+        subprocess.run(["git", "-C", str(top), "add", "--", "ci/fuzz/corp_fuzz_a/01_x",
+                        "ci/fuzz/replay-regressions.sh"], env=clean, check=True)
         r = self.run_script(top / "ci" / "fuzz", cwd=top, GIT_DIR=".git",
                             GIT_INDEX_FILE=".git/index")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("all 1 corpus seed(s) replayed clean", r.stdout)
+
+    def test_script_in_unrelated_outer_checkout_falls_back_to_find(self):
+        # The module is unpacked inside an unrelated checkout that tracks other
+        # files: the foreign index lists no seeds, so the script must not use
+        # it. Untracked seeds are then listed by find and replayed.
+        d = self.make({"fuzz_a": {"u1": "ok"}}, {"fuzz_a": {"01_x": "ok"}})
+        top = d.parent / (d.name + "_outer")
+        self.addCleanup(shutil.rmtree, top, ignore_errors=True)
+        top.mkdir()
+        (top / "unrelated.txt").write_text("x")
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        subprocess.run(["git", "init", "-q", str(top)], env=clean, check=True)
+        subprocess.run(["git", "-C", str(top), "add", "--", "unrelated.txt"],
+                       env=clean, check=True)
+        shutil.copytree(d, top / "fuzz")
+        r = self.run_script(top / "fuzz", cwd=top)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("all 1 corpus seed(s) replayed clean", r.stdout)
+        self.assertNotIn("no checked-in corpus seeds", r.stdout)
 
     def test_only_untracked_corpus_seeds_fail_the_target(self):
         d = self.make({"fuzz_a": {"u1": "ok"}}, {"fuzz_a": {"01_x": "ok"}})
@@ -203,7 +223,7 @@ class ReplayRegressionsTest(unittest.TestCase):
         d = self.make({"fuzz_a": {"u1": "ok"}})
         self.git_track(d, "corp_fuzz_a/01_seed")
         path = self.fake_tool(d, "git", (
-            'case "$1" in ls-files) echo corp_fuzz_a/01_seed; exit 5;; esac\n'
+            'case "$*" in *"ls-files -z"*) echo corp_fuzz_a/01_seed; exit 5;; esac\n'
             'exec "$(PATH=${PATH#*:} command -v git)" "$@"\n'))
         r = self.run_script(d, PATH=path)
         self.assertNotEqual(r.returncode, 0)

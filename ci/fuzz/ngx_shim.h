@@ -199,6 +199,7 @@ typedef struct {
     size_t      frame_off;
     ngx_uint_t  frame_remain[NGX_HTTP_CACHE_TURBO_REDIS_FRAME_MAX_DEPTH];
     ngx_uint_t  frame_depth;
+    ngx_uint_t  frame_top;
 
     /* AUTH/SELECT preamble and lock (SET NX PX) reply readers
      * (read_preamble / read_lock / read_drain, sliced by

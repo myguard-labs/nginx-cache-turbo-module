@@ -105,7 +105,7 @@ awk '
         next
     }
     /^static (ngx_int_t|ngx_uint_t|size_t)$/ { pending = 1; buf = $0 ORS; next }
-    pending && /^ngx_http_cache_turbo_redis_(get_reply_max|parse(_array|_scan|_bulk)?|resp_len(_line)?|error_reason|error_line_ready|line_end|frame|frame_scan|frame_scan_prologue)\(/ {
+    pending && /^ngx_http_cache_turbo_redis_(get_reply_max|parse(_array|_scan|_bulk)?|resp_len(_line)?|error_reason|error_line_ready|line_end|frame|frame_scan|frame_scan_prologue|frame_scan_bulk_cap)\(/ {
         capture = 1; pending = 0; printf "%s", buf; print; next
     }
     pending { pending = 0; buf = "" }
@@ -128,7 +128,8 @@ for fn in \
     'ngx_http_cache_turbo_redis_parse_bulk(' \
     'ngx_http_cache_turbo_redis_frame(' \
     'ngx_http_cache_turbo_redis_frame_scan(' \
-    'ngx_http_cache_turbo_redis_frame_scan_prologue('
+    'ngx_http_cache_turbo_redis_frame_scan_prologue(' \
+    'ngx_http_cache_turbo_redis_frame_scan_bulk_cap('
 do
     # Anchored at column 0: this matches the DEFINITION line only. A bare -F
     # match would also hit the forward declaration this script emits for

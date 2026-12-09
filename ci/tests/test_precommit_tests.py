@@ -23,6 +23,7 @@ import sys
 import tempfile
 import time
 import unittest
+from typing import ClassVar
 from unittest import mock
 
 REPO = pathlib.Path(__file__).resolve().parent.parent.parent
@@ -425,6 +426,152 @@ class FakeRepo(unittest.TestCase):
         self.assertNotIn("RAN-A", r.stdout)
 
 
+class StagedVsWorktree(unittest.TestCase):
+    GENV: ClassVar[dict[str, str]] = {"GIT_CONFIG_GLOBAL": "/dev/null",
+                                      "GIT_CONFIG_SYSTEM": "/dev/null"}
+
+    def git(self, *a, env=None):
+        # A commit-time run inherits `-c core.hooksPath=...` through
+        # GIT_CONFIG_PARAMETERS: keep the scratch repo's commits hook-free.
+        subprocess.run(["git", "-c", "core.hooksPath=/dev/null",
+                        "-c", "commit.gpgsign=false", "-C", str(self.root), *a],
+                       check=True,
+                       env={**clean_git_env(), **self.GENV, **(env or {})},
+                       capture_output=True)
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()  # pylint: disable=R1732
+        self.addCleanup(self._td.cleanup)
+        self.root = pathlib.Path(self._td.name)
+        (self.root / "map.tsv").write_text(FakeRepo.MAP)
+        self.git("init", "-q")
+        self.git("config", "user.email", "t@example.invalid")
+        self.git("config", "user.name", "t")
+        (self.root / "src").mkdir()
+        (self.root / "src" / "a.c").write_text("a\n")
+        (self.root / "src" / "b.c").write_text("b\n")
+        (self.root / "notes.md").write_text("n\n")
+        self.git("add", "src/a.c", "src/b.c", "notes.md")
+        self.git("commit", "-q", "-m", "base")
+        (self.root / "src" / "b.c").write_text("b2\n")
+        self.git("add", "src/b.c")
+
+    def staged(self, *extra, env=None, cwd=None):
+        return sh("--map", str(self.root / "map.tsv"), "--staged", *extra,
+                  root=self.root, env={**self.GENV, **(env or {})}, cwd=cwd)
+
+    def dirty(self):
+        (self.root / "src" / "a.c").write_text("a-unstaged\n")
+
+    def test_clean_tree_runs_selected_rows(self):
+        r = self.staged()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("RAN-B", r.stdout)
+
+    def test_unstaged_tracked_edit_fails_closed(self):
+        self.dirty()
+        r = self.staged()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("src/a.c", r.stderr)
+        self.assertIn("working tree", r.stderr)
+        self.assertNotIn("RAN-", r.stdout)
+        self.assertNotIn("precommit-tests: RUN", r.stdout)
+
+    def test_dry_run_staged_has_same_exit(self):
+        self.dirty()
+        r = self.staged("--dry-run")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn("PLAN", r.stdout)
+
+    def test_many_paths_are_capped_at_ten(self):
+        for i in range(12):
+            (self.root / f"f{i}.txt").write_text("1\n")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "more")
+        (self.root / "src" / "b.c").write_text("b3\n")
+        self.git("add", "src/b.c")
+        for i in range(12):
+            (self.root / f"f{i}.txt").write_text("2\n")
+        r = self.staged()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("12 tracked path(s)", r.stderr)
+        self.assertIn("and 2 more", r.stderr)
+        self.assertEqual(r.stderr.count(".txt"), 10)
+
+    def test_untracked_file_is_ignored(self):
+        (self.root / "extra.txt").write_text("x\n")
+        r = self.staged()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("RAN-B", r.stdout)
+
+    def test_off_is_the_opt_out(self):
+        self.dirty()
+        r = self.staged(env={"PRECOMMIT_TESTS": "off"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_no_selected_rows_ignores_unstaged_edit(self):
+        self.git("reset", "-q", "src/b.c")
+        self.git("checkout", "-q", "--", "src/b.c")
+        (self.root / "notes.md").write_text("n2\n")
+        self.git("add", "notes.md")
+        self.dirty()
+        r = self.staged()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("nothing to run", r.stdout)
+
+    def test_staged_deletion_with_copy_on_disk_fails(self):
+        self.git("rm", "-q", "--cached", "src/a.c")
+        r = self.staged()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("src/a.c", r.stderr)
+        self.assertNotIn("RAN-", r.stdout)
+
+    def test_staged_rename_with_old_copy_on_disk_fails(self):
+        self.git("mv", "src/a.c", "src/c.c")
+        (self.root / "src" / "a.c").write_text("a\n")
+        r = self.staged()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("src/a.c", r.stderr)
+
+    def test_staged_symlink_deletion_left_on_disk_fails(self):
+        (self.root / "src" / "l.c").symlink_to("missing-target")
+        self.git("add", "src/l.c")
+        self.git("commit", "-q", "-m", "link")
+        (self.root / "src" / "b.c").write_text("b3\n")
+        self.git("add", "src/b.c")
+        self.git("rm", "-q", "--cached", "src/l.c")
+        r = self.staged()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("src/l.c", r.stderr)
+
+    def test_staged_deletion_gone_from_disk_runs(self):
+        self.git("rm", "-q", "src/a.c")
+        r = self.staged()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("RAN-B", r.stdout)
+
+    def test_files_mode_is_unchanged(self):
+        self.dirty()
+        r = sh("--map", str(self.root / "map.tsv"), "--files", "src/b.c",
+               root=self.root, env=self.GENV)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def hook_env(self):
+        return {"GIT_DIR": str(self.root / ".git"),
+                "GIT_INDEX_FILE": str(self.root / ".git" / "index")}
+
+    def test_hook_env_below_root_clean_runs(self):
+        r = self.staged(env=self.hook_env(), cwd=self.root / "src")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("RAN-B", r.stdout)
+
+    def test_hook_env_below_root_unstaged_fails(self):
+        self.dirty()
+        r = self.staged(env=self.hook_env(), cwd=self.root / "src")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("src/a.c", r.stderr)
+
+
 class WarningGate(unittest.TestCase):
     """@warning-baseline: ci/tools/warning_baseline_gate.py for staged C
     changes, or one explicit SKIP line (FAIL under require) when it cannot run.
@@ -793,6 +940,15 @@ class AreaL2(unittest.TestCase):
                           "PRECOMMIT_MEMCACHED_SERVER": "fake-mc"})
         self.assertEqual(r.returncode, 1)
         self.assertIn("redis-server is not available", r.stderr)
+
+    def test_missing_redis_still_skips_in_auto(self):
+        r = self.run_sel({"PRECOMMIT_TESTS": "auto",
+                          "PRECOMMIT_REDIS_SERVER": "no-such-redis-bin",
+                          "PRECOMMIT_MEMCACHED_SERVER": "fake-mc"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("*** SKIP *** (NOT RUN): an L2 test is selected but "
+                      "redis-server is not available", r.stderr)
+        self.assertNotIn("stale build", r.stderr)
 
 
 FAKE_RUNNER = """\
@@ -1710,18 +1866,21 @@ class AreaShards(unittest.TestCase):
             self.assertEqual(names, kept[s::k], argv)
             self.assertNotIn("--fault-injection", argv)
 
-    def test_stale_build_is_skip_or_require_fail(self):
+    def test_stale_build_fails_closed_except_off(self):
         src = self.root / "src"
         src.mkdir()
         (src / "ngx_http_cache_turbo_x.c").write_text("x\n")
         os.utime(self.ngx, (1, 1))
-        r = self.run_sel(PRECOMMIT_TESTS="auto")
+        for mode in ("auto", "require"):
+            r = self.run_sel(PRECOMMIT_TESTS=mode)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("FAIL (stale build)", r.stderr)
+            self.assertIn("ngx_http_cache_turbo_x.c", r.stderr)
+            self.assertIn("ci/tools/ci-build.sh", r.stderr)
+            self.assertNotIn("SKIP", r.stderr)
+            self.assertEqual(self.runs(r), [])
+        r = self.run_sel(PRECOMMIT_TESTS="off")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("*** SKIP *** (NOT RUN): stale build", r.stderr)
-        self.assertEqual(self.runs(r), [])
-        r = self.run_sel()
-        self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("PRECOMMIT_TESTS=require): stale build", r.stderr)
         self.assertEqual(self.runs(r), [])
 
     def test_dry_run_lists_shards_and_runs_nothing(self):

@@ -96,9 +96,9 @@ is never fixed by narrowing a mapping or dropping a test; re-measure instead:
 build once with `ci/tools/ci-build.sh nginx 1.31.3 nginx` in a quiet container
 (`eilandert/goldenimage:ci`, uid 1000, no CI run in progress), run
 `ci/tools/precommit-tests.sh --files <file mapped to the area>` twice (a run
-under 2 seconds is a stale-build SKIP, not a measurement), take the larger
-`area <name> wall` line and update the row. `PRECOMMIT_AREA_BUDGETS=<file>`
-selects another budget file.
+under 2 seconds is not a measurement; a stale build now fails the hook), take
+the larger `area <name> wall` line and update the row.
+`PRECOMMIT_AREA_BUDGETS=<file>` selects another budget file.
 
 The L2 HTTP/2 abort arms (`*_h2_*`, `*_http2`) and the `hostile_http2` matrix
 need `--with-http_v2_module`, which `ci-build.sh`'s `nginx` mode clears. On such
@@ -109,7 +109,17 @@ http2-only <test>` line per dropped test and exit 0; under
 HTTP/2 build, for example `ci/tools/ci-build.sh nginx 1.31.3 debug`. An empty
 `measured_s` or `date` field in a budget row is shown as `?` in the WARN line.
 
-Knobs: `PRECOMMIT_TESTS=require` turns a missing build or tool into a failure,
+In `--staged` mode (the hook) the selected tests run against the working tree,
+so when any test is selected and a tracked path differs between the index and
+the working tree (an unstaged edit, or a path staged for deletion whose copy is
+still on disk) the hook fails (exit 1) and lists up to 10 such paths: stage
+the edits or set them aside. Untracked and ignored files (such as `.build`) do
+not count; `--files` mode is unchanged; `PRECOMMIT_TESTS=off` is the only
+opt-out.
+
+Knobs: an existing build older than `src/` fails the hook in every mode but
+`off` (rebuild with `ci/tools/ci-build.sh`); `PRECOMMIT_TESTS=require` turns a
+missing build or tool into a failure,
 `PRECOMMIT_TESTS=off` skips step 3. `AST_GREP_ESSENTIALS=<dir>` points step 1 at
 a checkout of `myguard-labs/ast-grep-essentials` (default
 `/opt/myguard/labs/ast-grep-essentials`; a missing pack is exit 2, not a pass).

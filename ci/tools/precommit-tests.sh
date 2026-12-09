@@ -7,9 +7,15 @@
 # commands that row names are run (CI-P4). CI keeps the full suites.
 #
 # Usage:
-#   precommit-tests.sh --staged            changed = `git diff --cached` names
+#   precommit-tests.sh --staged            changed = `git diff --cached` names;
+#                                          when a row is selected, any tracked
+#                                          path differing between index and
+#                                          working tree (unstaged edit, or a
+#                                          staged deletion still on disk) is
+#                                          exit 1: rows run on the working tree
 #   precommit-tests.sh --files F [F...]    changed = the listed repo paths
-#   options: --dry-run   list what would run, run nothing
+#   options: --dry-run   list what would run, run nothing (--staged keeps the
+#                        unstaged-edit check and its exit code)
 #            --map FILE  alternate map (default ci/tools/precommit-test-map.tsv)
 #
 # Map format (TSV, '#' comments): <glob[|glob...]> <TAB> <needs> <TAB> <command>
@@ -45,8 +51,10 @@
 #   and still fail when broken. Without this gate @area hostile_http2 would be a
 #   silent PASS in <1s on a plain build (the matrix only prints its own
 #   "H2-ARM skip" line); its budget row is measured on an http_v2 build.
-#   An @area group is also SKIPPED (FAIL under require) when the build is older
-#   than the module sources it exercises (stale build; rebuild first).
+#   An @area group FAILS (every mode but off) when an existing build is older
+#   than the module sources it exercises (stale build): the line names the
+#   newer source and the rebuild command. A stale build can only give a false
+#   pass or a false failure; the fix is always a rebuild.
 #   An unmatched src/ path falls back to @make-check; any other unmatched
 #   path (docs, workflows, ...) selects nothing.
 #   @warning-baseline  (map row for src/*.c|src/*.h) runs
@@ -112,7 +120,7 @@
 #   PRECOMMIT_ROOT       (default: repo containing this script; for tests)
 #
 # Exit: 0 all selected tests passed (or none selected / loud SKIP),
-#       1 a test failed or require-mode could not run, 2 usage.
+#       1 a test failed, a stale build, or require-mode could not run, 2 usage.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -343,6 +351,35 @@ if [ "${#SEL[@]}" -eq 0 ]; then
     exit 0
 fi
 
+# --staged selects from the index but every row runs against the WORKING TREE.
+# A tracked path that differs between the two would test the unstaged edit
+# instead of the staged commit, so fail closed (untracked and gitignored files
+# such as .build are not listed by `git diff`). No snapshot, no stash.
+# A path staged for deletion (or renamed away) is absent from the index, so
+# `git diff` cannot list it; a copy still on disk would be tested anyway.
+if [ "$SRC_MODE" = staged ]; then
+    git -C "$ROOT" diff --name-only >"$PCT_TMP/unstaged" \
+        || { echo "precommit-tests: git diff failed" >&2; exit 2; }
+    git -C "$ROOT" diff --cached --no-renames --diff-filter=D --name-only -z \
+        >"$PCT_TMP/staged-del" \
+        || { echo "precommit-tests: git diff --cached failed" >&2; exit 2; }
+    while IFS= read -r -d '' p; do
+        if [ -e "$ROOT/$p" ] || [ -L "$ROOT/$p" ]; then
+            printf '%s\n' "$p" >>"$PCT_TMP/unstaged"
+        fi
+    done <"$PCT_TMP/staged-del"
+    if [ -s "$PCT_TMP/unstaged" ]; then
+        n_unstaged="$(wc -l <"$PCT_TMP/unstaged")"
+        {
+            echo "precommit-tests: FAIL: $n_unstaged tracked path(s) differ between the index and the working tree:"
+            head -n 10 "$PCT_TMP/unstaged" | sed 's/^/  /'
+            [ "$n_unstaged" -le 10 ] || echo "  ... and $((n_unstaged - 10)) more"
+            echo "precommit-tests: the hook tests the working tree, so these unstaged edits would be tested instead of the staged commit; stage them or set them aside (PRECOMMIT_TESTS=off is the only opt-out)"
+        } >&2
+        exit 1
+    fi
+fi
+
 # The implicit default bands matter only to a selected @area group.
 if [ "$BAND_EXPLICIT" = 0 ]; then
     for row in "${SEL[@]}"; do
@@ -534,10 +571,11 @@ area_budget_report() {
     return 0
 }
 
-# Echo a reason and return 1 when an @area group cannot give a truthful result.
-# Stale build: a build older than the sources it tests fails on the NEW
-# behaviour (a pre-preset build 404s `servarr`), which reads as a test failure
-# when it is a missing rebuild.
+# Echo a reason and return non-zero when an @area group cannot give a truthful
+# result: 1 = missing tool (loud SKIP, FAIL under require), 2 = stale build
+# (always FAIL: a build older than the sources it tests fails on the NEW
+# behaviour (a pre-preset build 404s `servarr`) or skips, and the fix is a
+# rebuild, never a skip).
 area_ok() {
     local a ref stale l2=0
     ref="${MODULE:-$NGX_OBJS/nginx}"
@@ -547,7 +585,7 @@ area_ok() {
     stale="$(find "$ROOT/src" -maxdepth 1 \( -name '*.c' -o -name '*.h' \) -newer "$ref" 2>/dev/null | head -1)"
     if [ -n "$stale" ]; then
         echo "stale build: ${stale#"$ROOT"/} is newer than ${ref#"$ROOT"/}; rebuild with ci/tools/ci-build.sh"
-        return 1
+        return 2
     fi
     if [ "$l2" = 1 ]; then
         [ -x "$REDIS_BIN" ] || { echo "an L2 test is selected but redis-server is not available (set PRECOMMIT_REDIS_SERVER)"; return 1; }
@@ -906,8 +944,12 @@ for row in "${SEL[@]}"; do
             warning_baseline || { echo "precommit-tests: FAIL: $cmd" >&2; rc=1; }
             continue ;;
         "@area "*)
-            if ! why="$(area_ok "$cmd")"; then
-                if [ "$MODE" = require ]; then
+            why="$(area_ok "$cmd")"; aok=$?
+            if [ "$aok" -ne 0 ]; then
+                if [ "$aok" = 2 ]; then
+                    echo "precommit-tests: FAIL (stale build): $why; needed by: $cmd" >&2
+                    rc=1
+                elif [ "$MODE" = require ]; then
                     echo "precommit-tests: FAIL (PRECOMMIT_TESTS=require): $why; needed by: $cmd" >&2
                     rc=1
                 else
