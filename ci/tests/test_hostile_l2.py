@@ -807,3 +807,32 @@ def test_summary_counts_verdicts() -> None:
     rs = [hl.Result("a", verdict="green"), hl.Result("b", verdict="green"),
           hl.Result("c", verdict="known-red")]
     assert hl.summarize(rs) == {"total": 3, "green": 2, "known-red": 1}
+
+
+_ITER_REPLY_DEFINE = re.compile(
+    r"^#define[ \t]+NGX_HTTP_CACHE_TURBO_REDIS_MAX_ITER_REPLY[ \t]+\(([^()\n]*)\)[ \t]*$",
+    re.MULTILINE)
+_INT_PRODUCT = re.compile(r"^\s*\d+(\s*\*\s*\d+)*\s*$")
+
+
+def test_iter_reply_max_matches_c_define() -> None:
+    """hostile_l2.ITER_REPLY_MAX must equal the C cap it mirrors, so a lowered
+    NGX_HTTP_CACHE_TURBO_REDIS_MAX_ITER_REPLY cannot silently weaken the
+    KEY-LEN-OVER-PAGE case."""
+    src = (Path(__file__).resolve().parents[2] / "src"
+           / "ngx_http_cache_turbo_redis.c")
+    text = src.read_text(encoding="utf-8")
+    found = _ITER_REPLY_DEFINE.findall(text)
+    assert len(found) == 1, (
+        "expected exactly one '#define NGX_HTTP_CACHE_TURBO_REDIS_MAX_ITER_REPLY "
+        f"(<integer product>)' in {src.name}, found {len(found)}")
+    body = found[0]
+    assert _INT_PRODUCT.match(body), (
+        f"unsupported define shape in {src.name}: {body!r} "
+        "(only integer literals joined by '*' are accepted)")
+    value = 1
+    for factor in body.split("*"):
+        value *= int(factor)
+    assert value == hl.ITER_REPLY_MAX, (
+        f"hostile_l2.ITER_REPLY_MAX={hl.ITER_REPLY_MAX} drifted from "
+        f"{src.name} NGX_HTTP_CACHE_TURBO_REDIS_MAX_ITER_REPLY={value}")
