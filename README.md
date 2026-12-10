@@ -1478,11 +1478,12 @@ enable normalized matching (params stripped, args sorted), set
 > `server` blocks separate `cache_turbo_zone`s is an equally valid fix.
 
 `nginx -t` (and every start or reload) warns about this case. When the
-locations that cache into one zone are served by listeners on more than one
-port, and the key of some of them has no `$server_port`, it prints one
-warning for that zone naming the two ports. When those listeners mix plain and
-`ssl` (or `quic`) listeners, and the key has no `$scheme`, it prints one
-warning for that zone. The raw default key has neither variable. The
+locations that cache into one zone omit `$server_port` from their key and
+those locations' own listeners span more than one port, it prints one
+warning for that zone naming two of the ports. When the listeners of the
+locations whose key omits `$scheme` mix plain and `ssl` (or `quic`)
+listeners, it prints one warning for that zone. The warning says the ports or
+schemes can share entries, not that they do. The raw default key has neither variable. The
 check never rejects a configuration. It looks for the variable names in the
 `cache_turbo_key` text (`$scheme`, `${scheme}`, `$server_port`,
 `${server_port}`). A key that gets the scheme or port only through a `map` or

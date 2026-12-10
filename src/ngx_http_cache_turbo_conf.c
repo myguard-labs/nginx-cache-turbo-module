@@ -1917,7 +1917,7 @@ ngx_http_cache_turbo_authority_zone(ngx_conf_t *cf,
         ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
             "cache_turbo: zone \"%V\" serves http and https listeners but "
             "the cache key of a location using it omits $scheme, so both "
-            "schemes share entries; add $scheme to cache_turbo_key or use "
+            "schemes can share entries; add $scheme to cache_turbo_key or use "
             "separate zones", name);
     }
 
@@ -1926,7 +1926,7 @@ ngx_http_cache_turbo_authority_zone(ngx_conf_t *cf,
         ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
             "cache_turbo: zone \"%V\" serves listeners on different ports "
             "(%ui and %ui) but the cache key of a location using it omits "
-            "$server_port, so those ports share entries; add $server_port "
+            "$server_port, so those ports can share entries; add $server_port "
             "to cache_turbo_key or use separate zones", name,
             (ngx_uint_t) seen.ports[0], (ngx_uint_t) seen.ports[1]);
     }
