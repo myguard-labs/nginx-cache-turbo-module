@@ -3256,3 +3256,131 @@ def test_p4_5_chained_serve_slow_client_drain(ng: Nginx, origin: Origin) -> None
     assert body.decode("ascii") == prime, \
         "slow-drain body differs from the primed body -- the tail bytes did " \
         "not come from the live blob"
+
+
+# HG-DIFF-ORIGIN-IDENTITY: path and query spellings whose origin targets
+# differ. `{p}` is `/<loc>/<stem>`; the stem is unique per pair and order so
+# no entry is shared between runs. Each pair is sent A then B and B then A.
+HD_PAIRS: tuple[tuple[str, str, str], ...] = (
+    ("enc-slash-lower", "{p}/a%2fb", "{p}/a/b"),
+    ("enc-slash-upper", "{p}/a%2Fb", "{p}/a/b"),
+    ("enc-slash-case", "{p}/a%2fb", "{p}/a%2Fb"),
+    ("enc-backslash", "{p}/a%5cb", "{p}/a\\b"),
+    ("enc-dot-lower", "{p}/a/%2e/b", "{p}/a/./b"),
+    ("enc-dot-upper", "{p}/a/%2E/b", "{p}/a/./b"),
+    ("enc-dotdot", "{p}/a/%2e%2e/b", "{p}/a/../b"),
+    ("enc-dot-case", "{p}/a/%2e/b", "{p}/a/%2E/b"),
+    ("double-enc", "{p}/a%252fb", "{p}/a%2fb"),
+    ("double-enc-plain", "{p}/a%252fb", "{p}/a/b"),
+    ("dotseg-current", "{p}/a/./b", "{p}/a/b"),
+    ("dotseg-parent", "{p}/a/../b", "{p}/b"),
+    ("repeat-slash", "{p}//a", "{p}/a"),
+    ("path-params", "{p}/a;x=1", "{p}/a"),
+    ("path-case", "{p}/A", "{p}/a"),
+    ("query-absent-empty", "{p}/q", "{p}/q?"),
+    ("query-dup-order", "{p}/q?a=1&a=2", "{p}/q?a=2&a=1"),
+    ("query-name-order", "{p}/q?a=1&b=2", "{p}/q?b=2&a=1"),
+    ("query-empty-value", "{p}/q?a=", "{p}/q?a"),
+    ("query-enc-delim", "{p}/q?a=1%26b=2", "{p}/q?a=1&b=2"),
+    ("query-tracking", "{p}/q?utm_source=x", "{p}/q"),
+)
+# The `$host$uri` negative control must collide at least here (dot segments,
+# %2f, query): proof the oracle can see a shared entry.
+HD_URI_KEY_COLLIDES = frozenset({
+    "enc-slash-lower", "enc-dot-lower", "enc-dotdot", "dotseg-current",
+    "dotseg-parent", "query-absent-empty", "query-dup-order",
+    "query-name-order", "query-tracking",
+})
+
+
+def _hd_get(port: int, target: str) -> tuple[int, str]:
+    """GET with the request target sent verbatim (no client normalization).
+    Returns (status, echoed origin target or ''); status 0 = no response."""
+    _bump_conn()
+    with socket.create_connection(("127.0.0.1", port),
+                                  timeout=HTTP_TIMEOUT) as sock:
+        sock.sendall(b"GET " + target.encode("latin-1")
+                     + b" HTTP/1.1\r\nHost: localhost\r\n"
+                     b"Connection: close\r\n\r\n")
+        buf = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    head, _, body = buf.partition(b"\r\n\r\n")
+    first = head.split(b"\r\n", 1)[0].split()
+    status = int(first[1]) if len(first) > 1 and first[1].isdigit() else 0
+    text = body.decode("latin-1")
+    marker = "hd-echo target="
+    echo = text.split(marker, 1)[1].rstrip("\n") if marker in text else ""
+    return status, echo
+
+
+def _hd_oracle(ng: Nginx, origin: Origin, loc: str) -> dict[str, list[str]]:
+    """Run every HD_PAIRS pair on `/<loc>/` in both orders. Returns
+    {label: [violation, ...]} for pairs where the second request was served
+    another target's entry or the origin did not see it."""
+    found: dict[str, list[str]] = {}
+    for idx, (label, a_tpl, b_tpl) in enumerate(HD_PAIRS):
+        def target(tpl: str, stem: str) -> str:
+            return tpl.format(p=f"/{loc}/{stem}")
+
+        def norm(echo: str, stem: str) -> str:
+            return echo.replace(stem, "S")
+
+        refs = {}
+        for side, tpl in (("a", a_tpl), ("b", b_tpl)):
+            stem = f"hd{idx:02d}r{side}"
+            status, echo = _hd_get(ng.port, target(tpl, stem))
+            refs[side] = (status, norm(echo, stem))
+        for order, (x, y) in (("ab", ("a", "b")), ("ba", ("b", "a"))):
+            tpls = {"a": a_tpl, "b": b_tpl}
+            stem = f"hd{idx:02d}{order}"
+            first_status, _ = _hd_get(ng.port, target(tpls[x], stem))
+            before = origin.hits_for(f"/{loc}/{stem}/")
+            status, echo = _hd_get(ng.port, target(tpls[y], stem))
+            seen = origin.hits_for(f"/{loc}/{stem}/") - before
+            ref_status, ref_echo = refs[y]
+            bad = []
+            if first_status != refs[x][0]:
+                bad.append(f"first {first_status} != reference {refs[x][0]}")
+            if status != ref_status:
+                bad.append(f"second status {status} != reference {ref_status}")
+            elif ref_status == 200:
+                if norm(echo, stem) != ref_echo:
+                    bad.append(f"served echo {norm(echo, stem)!r}, own "
+                               f"target echoes {ref_echo!r}")
+                if refs[x][1] != ref_echo and seen != 1:
+                    bad.append(f"origin saw {seen} contacts for the second "
+                               "request, wanted 1")
+            elif seen != 0:
+                bad.append(f"rejected request ({status}) reached the origin")
+            if bad:
+                found.setdefault(label, []).extend(f"{order}: {m}" for m in bad)
+    return found
+
+
+def test_origin_target_identity_never_cross_served(ng: Nginx,
+                                                   origin: Origin) -> None:
+    """HG-DIFF-ORIGIN-IDENTITY: an origin that echoes the exact request target
+    it received, behind the raw default key (`proxy_pass` without a URI part
+    forwards the raw target). For each path/query spelling pair, A then B and
+    B then A: whenever the origin-received targets differ, B is never served
+    A's body and the origin saw B; a HIT is allowed only when the echoed
+    target equals B's own. Negative control: the `/hdu/` location keyed on
+    `$host$uri` must show the dot-segment, `%2f` and query collisions, so a
+    vacuous oracle cannot pass. An empty request target is a 400 that never
+    reaches the origin (nginx core)."""
+    raw = _hd_oracle(ng, origin, "hdr")
+    assert not raw, \
+        f"raw default key served another origin target: {raw}"
+    uri = _hd_oracle(ng, origin, "hdu")
+    missing = sorted(HD_URI_KEY_COLLIDES - set(uri))
+    assert not missing, \
+        f"$host$uri key control did not collide for {missing}: oracle vacuous"
+
+    base = origin.hits_for("/hd")
+    status, _ = _hd_get(ng.port, "")
+    assert status == 400, f"empty request target answered {status}, not 400"
+    assert origin.hits_for("/hd") == base, "empty target reached the origin"

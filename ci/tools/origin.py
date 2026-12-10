@@ -1490,6 +1490,22 @@ class Origin:
                     # stay cacheable.
                     self.send_header("Vary", "Accept")
 
+            def _hd_echo_response(self) -> None:
+                """HG-DIFF-ORIGIN-IDENTITY: echoes the exact request target
+                (raw path + raw query) the origin received into a header and
+                the body of a cacheable 200."""
+                body = f"hd-echo target={self.path}\n".encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Cache-Control", "public, max-age=60")
+                self.send_header("X-Echo-Target", self.path)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except BrokenPipeError:
+                    pass
+
             def do_GET(self):
                 _phase_get()
                 if origin.delay:
@@ -1511,6 +1527,9 @@ class Origin:
                     return
                 if self.path.startswith("/ha-echo/"):
                     self._ha_echo_response(n)
+                    return
+                if self.path.startswith(("/hdr/", "/hdu/")):
+                    self._hd_echo_response()
                     return
                 if self.path.startswith(("/sxdef/", "/sxpos/")):
                     self._status_response(n)

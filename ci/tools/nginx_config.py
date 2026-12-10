@@ -4582,6 +4582,25 @@ def _conf_12(origin_port) -> str:
             proxy_pass http://127.0.0.1:{origin_port};
         }}
 
+        # HG-DIFF-ORIGIN-IDENTITY: the origin echoes the exact request target
+        # it received. /hdr/ is the raw default key (no cache_turbo_key);
+        # /hdu/ is keyed on `$host$uri`, which normalizes the path and drops
+        # the query: a permanent negative control that must collide. Both
+        # forward the raw target (proxy_pass without a URI part).
+        location /hdr/ {{
+            cache_turbo            main;
+            cache_turbo_valid      30s;
+            add_header             X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+        location /hdu/ {{
+            cache_turbo            main;
+            cache_turbo_key        $host$uri;
+            cache_turbo_valid      30s;
+            add_header             X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+
         # HG-FWD-HOST-PROTO / HG-FWD-ORIGINAL-TARGET: the origin reflects
         # X-Forwarded-Host/-Proto/Forwarded (fwd-hp) and routes on
         # X-Original-URL/X-Rewrite-URL (fwd-ot). Both locations carry the

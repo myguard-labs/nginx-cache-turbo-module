@@ -51,9 +51,11 @@ import test_runtime_base as base
 # HG-AUTHORITY-HOST-FORMS registers test_authority_host_forms_key_identity:
 # 620 -> 621.
 # HG-ADMIN-AUTHN-TEST registers test_admin_behind_auth_basic: 621 -> 622.
+# HG-DIFF-ORIGIN-IDENTITY registers
+# test_origin_target_identity_never_cross_served: 622 -> 623.
 ROSTER = {
-    "count": 622,
-    "sha256": "2bf3dab917e9c46cc0f46cdbad8c876c7682b535a1808f7efbfffc759ba1c4b3",
+    "count": 623,
+    "sha256": "d24aff80ca319283aa11dd96be4ab1bb4d1e54690b281eef89fa07fc4b6d4c6b",
 }
 
 PROBE = r"""
