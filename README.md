@@ -1530,13 +1530,16 @@ your origin does not use; never replace it with `$http_...` of the same header.
   A custom `cache_turbo_key` without `$host` on a catch-all `server` would
   still cache an attacker-chosen host.
 - If the origin must see a header this template removes, either keep it out of
-  the cached routes (`cache_turbo_bypass`) or put the trusted value in
-  `cache_turbo_key`.
+  the cached routes (`cache_turbo_bypass` and `cache_turbo_no_store` on the
+  same predicate, or `cache_turbo_bypass_uri` for the whole route;
+  `cache_turbo_bypass` alone still stores the response) or put the trusted
+  value in `cache_turbo_key`.
 - The same applies to the values the template rebuilds: `X-Forwarded-For`
   (`$remote_addr`) cannot be spoofed, but it still differs per client. If the
   origin puts any rebuilt value into a response, either keep that route out of
-  the cache (`cache_turbo_bypass`) or key on that value, or one client's
-  response is served to the next.
+  the cache (`cache_turbo_bypass` with `cache_turbo_no_store`, or
+  `cache_turbo_bypass_uri`) or key on that value, or one client's response is
+  served to the next.
 
 ### Cache-key normalization
 
