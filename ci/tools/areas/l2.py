@@ -1412,6 +1412,13 @@ def test_security_nav_headers_replay_byte_identical_l2(
     assert_hdr_replay_identical(miss, hit, "L2")
 
     again = fetch_header_pairs(ng.port, uri)          # now an L1 HIT
+    assert [v for k, v in again[2] if k.lower() == "x-cache"] == ["HIT"], \
+        f"follow-up was not exactly one HIT: {again[2]!r}"
+    assert origin.hits_for("hdrreplay-l2") == origin_before, \
+        "follow-up reached the origin"
+    # L1 serve, not a second Redis replay: l2_hits unchanged since the promote.
+    assert _admin_stat(ng, "l2_hits") == l2_before + 1, \
+        "follow-up was an L2 serve, not an L1 HIT (l2_hits moved again)"
     assert_hdr_replay_identical(miss, again, "L2-then-L1")
 
 
