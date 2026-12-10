@@ -13,6 +13,7 @@ from __future__ import annotations
 # private helpers this module actually calls are imported explicitly.
 import contextlib
 
+from nginx_config import php_fpm_template
 from test_runtime_base import *
 from test_runtime_base import (
     _admin_stat,
@@ -592,6 +593,54 @@ def test_r31_normalize_max_args_config_bounds(ng: Nginx) -> None:
     _config_rejects(ng, "r31-twoargs", anchor,
                     anchor + "\n            cache_turbo_normalize_max_args 8 9;",
                     "invalid number of arguments")
+
+
+def test_php_fpm_template_config(ng: Nginx) -> None:
+    """HG-PHP-TEMPLATE-LINT: the README PHP-FPM template (extracted between its
+    markers) is accepted by `nginx -t` with fastcgi_pass aimed at a stub unix
+    socket (nginx -t does not connect). A broken snippet turns this red, so the
+    documented template cannot rot. Positive control first (the unmodified
+    template passes), then two negative controls: a misspelled directive and a
+    dropped `;` inside the template are REJECTED, proving the lint can fail."""
+    tpl = php_fpm_template()
+    anchor = "cache_turbo_zone name=main 16m;"
+    sock = ng.root.parent / "php-fpm-tpl" / "stub.sock"
+    stub = "unix:" + str(sock)
+    assert "fastcgi_pass  unix:/run/php/app.sock;" in tpl
+    assert "listen      80;" in tpl
+    # the template's `include fastcgi_params;` resolves next to the nginx.conf
+    params = ng.root.parent / "php-fpm-tpl" / "conf" / "fastcgi_params"
+    params.parent.mkdir(parents=True, exist_ok=True)
+    params.write_text(
+        "fastcgi_param  QUERY_STRING       $query_string;\n"
+        "fastcgi_param  REQUEST_METHOD     $request_method;\n"
+        "fastcgi_param  SCRIPT_NAME        $fastcgi_script_name;\n"
+        "fastcgi_param  REQUEST_URI        $request_uri;\n"
+        "fastcgi_param  DOCUMENT_ROOT      $document_root;\n"
+        "fastcgi_param  SERVER_PROTOCOL    $server_protocol;\n"
+        "fastcgi_param  REMOTE_ADDR        $remote_addr;\n", encoding="ascii")
+
+    def render(body: str) -> str:
+        # nginx -t really binds `listen` (port 80 is privileged, and a TCP
+        # port could collide with the live harness), so aim it at a unix
+        # socket beside the stub FPM socket; nothing else is altered.
+        return (anchor + "\n    cache_turbo_zone name=ct 16m;\n"
+                + body.replace("unix:/run/php/app.sock", stub)
+                      .replace("listen      80;",
+                               "listen      unix:" + str(sock.parent / "l.sock") + ";"))
+
+    _config_accepts(ng, "php-fpm-tpl", anchor, render(tpl))
+    for tag, old, new, want in (
+            ("php-fpm-tpl-typo", "cache_turbo_require_header ",
+             "cache_turbo_require_headr ", "unknown directive"),
+            ("php-fpm-tpl-semi", "fastcgi_param HTTP_PROXY      \"\";",
+             "fastcgi_param HTTP_PROXY      \"\"", "fastcgi_param")):
+        assert tpl.count(old) == 1, (tag, old)
+        (ng.root.parent / tag / "conf").mkdir(parents=True, exist_ok=True)
+        (ng.root.parent / tag / "conf" / "fastcgi_params").write_text(
+            params.read_text(), encoding="ascii")
+        _config_rejects(ng, tag, anchor, render(tpl.replace(old, new)),
+                        want)
 
 
 def test_cache_redirect(ng: Nginx) -> None:
