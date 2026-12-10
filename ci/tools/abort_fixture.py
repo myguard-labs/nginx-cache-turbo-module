@@ -1257,7 +1257,7 @@ class Http1Client:
 
 # RFC 9113 frame types and flags, only those this client uses.
 H2_DATA, H2_HEADERS, H2_RST_STREAM, H2_SETTINGS = 0, 1, 3, 4
-H2_GOAWAY, H2_WINDOW_UPDATE = 7, 8
+H2_PING, H2_GOAWAY, H2_WINDOW_UPDATE = 6, 7, 8
 H2_FLAG_ACK = 0x1
 H2_FLAG_END_STREAM = 0x1
 H2_FLAG_END_HEADERS = 0x4
@@ -1332,20 +1332,66 @@ class H2Client:
         self.sock.sendall(_h2_frame(H2_RST_STREAM, 0, stream,
                                     struct.pack(">I", H2_CANCEL)))
 
+    def ping(self, payload: bytes) -> None:
+        """PING (RFC 9113 6.7) on stream 0; payload is exactly 8 opaque bytes."""
+        assert len(payload) == 8, payload
+        self.sock.sendall(_h2_frame(H2_PING, 0, 0, payload))
+
+    def wait_ping_ack(self, payload: bytes, timeout: float = 5.0) -> None:
+        """Read frames until the PING ACK echoing `payload`. nginx handles a
+        connection's frames in order, so the ACK proves every frame sent before
+        the PING (a RST_STREAM) was processed. Other frames are skipped."""
+        budget = timeout * sanitizer_time_scale()
+        deadline = time.monotonic() + budget
+        prev = self.sock.gettimeout()
+        try:
+            while True:
+                try:
+                    ftype, flags, _sid, data = self._read_frame(deadline)
+                except TimeoutError:
+                    raise AssertionError(
+                        f"h2c: no PING ACK within {budget:.1f}s") from None
+                if ftype == H2_SETTINGS and not flags & H2_FLAG_ACK:
+                    self.sock.sendall(_h2_frame(H2_SETTINGS, H2_FLAG_ACK, 0))
+                elif ftype == H2_GOAWAY:
+                    raise AssertionError(
+                        f"h2c: GOAWAY before PING ACK: {data!r}")
+                elif ftype == H2_PING and flags & H2_FLAG_ACK and _sid == 0:
+                    assert data == payload, \
+                        f"PING ACK payload {data!r} != {payload!r}"
+                    return
+        finally:
+            self.sock.settimeout(prev)
+
     def close(self) -> None:
         """Close the connection with a FIN, not an RST: see _drain_nonblocking."""
         _drain_nonblocking(self.sock)
         self.sock.close()
 
-    def _read_frame(self) -> tuple[int, int, int, bytes]:
+    def _recv_chunk(self, deadline: float | None) -> bytes:
+        """One recv(); with a monotonic `deadline`, bound it by the time left
+        (TimeoutError once spent), so split frames cannot each get a full
+        timeout. deadline None keeps the socket's own timeout."""
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("h2c: deadline passed mid-frame")
+            self.sock.settimeout(left)
+        return self.sock.recv(65536)
+
+    def _read_frame(self, deadline: float | None = None
+                    ) -> tuple[int, int, int, bytes]:
+        if deadline is not None and time.monotonic() >= deadline:
+            # frames already buffered must not slip past a spent deadline
+            raise TimeoutError("h2c: deadline passed before the frame")
         while len(self.buf) < 9:
-            chunk = self.sock.recv(65536)
+            chunk = self._recv_chunk(deadline)
             if not chunk:
                 raise AssertionError("h2c: connection closed mid-response")
             self.buf += chunk
         length = int.from_bytes(self.buf[:3], "big")
         while len(self.buf) < 9 + length:
-            chunk = self.sock.recv(65536)
+            chunk = self._recv_chunk(deadline)
             if not chunk:
                 raise AssertionError("h2c: connection closed mid-frame")
             self.buf += chunk
