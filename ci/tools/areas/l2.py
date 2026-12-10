@@ -34,6 +34,7 @@ from abort_fixture import (
     run_walk_timeout_test,
     walk_timeout_ms,
 )
+from nginx_config import redis_acl_template
 
 # Underscore-prefixed names are NOT re-exported by `import *`, so the
 # private helpers this module actually calls are imported explicitly.
@@ -4864,6 +4865,199 @@ def test_l2_unlock_refused_is_logged(ng: Nginx, origin: Origin,
         node.stop()
         redis.cli("ACL", "DELUSER", _L2LOCK_NOEVAL_USER)
         drain_origin(origin)
+
+
+def _acl_snapshot(ng: Nginx) -> dict:
+    """Every channel an ACL refusal could surface on, read off zone aclz's
+    stats: the zone l2_* / tag_index_drops counters and the summed vhost
+    `redis` backend_errors reasons."""
+    _, b, _ = fetch(ng.port, "/_cache_aclz")
+    d = json.loads(b)
+    snap = {k: int(d.get(k, 0)) for k in
+            ("l2_lookup_errors", "l2_store_errors", "tag_index_drops")}
+    snap["vhost_redis_errors"] = sum(
+        int(n) for s in d.get("vhosts", [])
+        for n in s["backend_errors"]["redis"].values())
+    return snap
+
+
+_ACL_LOG_RE = re.compile(r"\[(warn|error|crit|alert|emerg)\]|"
+                         r"\[notice\].*cache_turbo")
+
+
+def test_l2_redis_acl_least_privilege(ng: Nginx, origin: Origin,
+                                      redis: RedisServer) -> None:
+    """HG-L2-REDIS-ACL: the README's least-privilege Redis ACL user is exactly
+    enough, and nothing more.
+
+    The oracle is the README itself: redis_acl_template() extracts the
+    documented `ACL SETUSER` line (only the password and prefix placeholders
+    are substituted) and the test runs it.
+      A. With the documented user every operation works end to end: store,
+         L2 hit after an L1 drop, single-key PURGE, tag purge, ?all=1 purge,
+         the tag-set EXPIRE, and the db=3 SELECT preamble.
+      B. ACL DRYRUN: keys outside the prefix, pub/sub, FLUSHALL, CONFIG and
+         KEYS are refused for that user.
+      C. Per-command removal: dropping one listed command breaks the one
+         operation that needs it (it is not decoration) AND the failure is
+         visible (a zone counter, a vhost redis backend error, the admin reply
+         or an error.log warn+/cache_turbo line), never silent. Every leg is
+         collected, then asserted once, so one run names every defect.
+    EVAL is skipped here: it is only sent after a failed store, which has no
+    natural trigger; CT-L2-UNLOCK-EVAL-SILENT (test_l2_unlock_refused_is_logged,
+    fault injection) covers the refused-EVAL path.
+
+    Negative control: drop +unlink from the README template; phase A (all
+    operations work) fails."""
+    user, rules = redis_acl_template()
+    rules = [r.replace(">CHANGE-ME", ">aclpw").replace("~ct:*", "~ctacl:*")
+             for r in rules]
+    assert ">aclpw" in rules and "~ctacl:*" in rules, rules
+    pfx, tagname = "ctacl:", "aclt"
+    tkey = tag_key(tagname, pfx)
+    log = ng.root / "logs" / "error.log"
+    cmds = [r[1:] for r in rules if r.startswith("+")]
+
+    def db3(*args: str) -> str:
+        return redis.cli("-n", "3", *args)
+
+    def key_in(uri: str) -> bool:
+        return db3("EXISTS", l2_key(uri, pfx)) == "1"
+
+    def prime(stem: str) -> str:
+        s, body, _ = fetch(ng.port, "/l2acl/" + stem)
+        assert s == 200, f"prime {stem}: {s}"
+        wait_for(lambda: key_in("/l2acl/" + stem), timeout=1.0)
+        return body
+
+    def admin(q: str) -> tuple[int, str]:
+        s, b, _ = fetch(ng.port, "/_cache_acl?" + q, method="POST")
+        return s, b
+
+    def reply_bad(s: int, b: str) -> bool:
+        return s != 200 or json.loads(b).get("l2") not in (None, "complete")
+
+    # Each leg runs one operation on fresh uri stems and returns
+    # (took_effect, admin_reply_bad).
+    def leg_get(n: str):
+        body = prime(f"{n}g")
+        # the prime's cross-node lock outlives the store (PX expiry); a
+        # refused L2 GET would otherwise park the re-read on our own lock
+        db3("DEL", lock_key(f"/l2acl/{n}g", pfx))
+        s, _, _ = fetch(ng.port, "/_cache_aclz?all=1", method="POST")
+        assert s == 200, f"L1 drop: {s}"
+        s, b2, h = fetch(ng.port, f"/l2acl/{n}g")
+        return (s == 200 and b2 == body and h.get("x-cache") == "HIT"), False
+
+    def leg_set(n: str):
+        fetch(ng.port, f"/l2acl/{n}s")
+        return wait_for(lambda: key_in(f"/l2acl/{n}s"), timeout=0.8), False
+
+    def leg_del(n: str):
+        prime(f"{n}d")
+        s, _, _ = fetch_raw(ng.port, f"/l2acl/{n}d", method="PURGE")
+        return (wait_for(lambda: not key_in(f"/l2acl/{n}d"), timeout=0.8),
+                s != 200)
+
+    def leg_sadd(n: str):
+        prime(f"{n}a")
+        return wait_for(lambda: db3("SCARD", tkey) not in ("0", ""),
+                        timeout=0.8), False
+
+    def leg_expire(n: str):
+        prime(f"{n}e")
+        return wait_for(lambda: int(db3("PTTL", tkey) or -1) > 0,
+                        timeout=0.8), False
+
+    def leg_tag(n: str):
+        stems = [f"{n}t1", f"{n}t2"]
+        for u in stems:
+            prime(u)
+        s, b = admin(f"tag={tagname}")
+        gone = wait_for(lambda: not any(key_in("/l2acl/" + u) for u in stems)
+                        and db3("EXISTS", tkey) == "0", timeout=0.8)
+        return gone, reply_bad(s, b)
+
+    def leg_all(n: str):
+        prime(f"{n}x")
+        s, b = admin("all=1")
+        return (wait_for(lambda: not key_in(f"/l2acl/{n}x"), timeout=0.8),
+                reply_bad(s, b))
+
+    def leg_select(n: str):
+        fetch(ng.port, f"/l2acl/{n}q")
+        return wait_for(lambda: key_in(f"/l2acl/{n}q"), timeout=0.8), False
+
+    legs = {"get": leg_get, "set": leg_set, "del": leg_del, "sadd": leg_sadd,
+            "expire": leg_expire, "unlink": leg_tag, "srem": leg_tag,
+            "sscan": leg_tag, "scan": leg_all, "select": leg_select}
+    # eval: no natural trigger, see the docstring. Only a listed command
+    # without a leg is drift here; a leg whose command the template lacks is
+    # left to phase A, which must then fail (the negative control).
+    extra = sorted(set(cmds) - set(legs) - {"eval"})
+    assert not extra, f"README lists commands no leg exercises: {extra}"
+
+    def run_leg(cmd: str, n: str) -> tuple[bool, bool]:
+        """(took_effect, noticed) for one leg."""
+        snap0 = _acl_snapshot(ng)
+        off = _errlog_window_start(ng)
+        ok, admin_bad = legs[cmd](n)
+        time.sleep(0.4)
+        snap1 = _acl_snapshot(ng)
+        with log.open("rb") as f:
+            f.seek(off)
+            tail = f.read().decode("utf-8", errors="replace")
+        loglines = [ln for ln in tail.splitlines()
+                    if _ACL_LOG_RE.search(ln) and "cache_turbo" in ln
+                    and "recovered" not in ln]
+        return ok, (admin_bad or bool(loglines) or snap1 != snap0)
+
+    redis.cli("ACL", "SETUSER", user, *rules)
+    problems: list[str] = []
+    try:
+        # B. key and command isolation (server-side, no nginx involved)
+        def dry(*cmd: str) -> bool:
+            return "OK" in redis.cli("ACL", "DRYRUN", user, *cmd)
+        if not dry("GET", pfx + "x"):
+            problems.append("B: documented user cannot GET its own prefix")
+        for cmd in (("GET", "other:x"), ("SET", "other:x", "1"),
+                    ("PUBLISH", "ch", "m"), ("SUBSCRIBE", "ch"),
+                    ("FLUSHALL",), ("KEYS", "*"), ("CONFIG", "GET", "*"),
+                    ("INFO",)):
+            if dry(*cmd):
+                problems.append(f"B: ACL DRYRUN allows {cmd}")
+
+        # A. every operation works through the documented user
+        db3("FLUSHDB")
+        for cmd in ("get", "set", "del", "sadd", "expire", "unlink", "scan",
+                    "select"):
+            ok, _ = run_leg(cmd, f"a{cmd}")
+            if not ok:
+                problems.append(f"A: {cmd} leg did not work as the "
+                                f"documented ACL user")
+
+        # C. remove each listed command in turn
+        for cmd in cmds:
+            if cmd == "eval":
+                continue
+            redis.cli("ACL", "SETUSER", user, "-" + cmd)
+            try:
+                db3("FLUSHDB")
+                ok, noticed = run_leg(cmd, f"c{cmd}")
+            finally:
+                redis.cli("ACL", "SETUSER", user, "+" + cmd)
+            if ok:
+                problems.append(f"C: -{cmd} did not break its operation "
+                                f"(template lists a command it does not need)")
+            if not noticed:
+                problems.append(f"C: -{cmd} refusal is SILENT (no zone "
+                                f"counter, vhost redis error, admin reply "
+                                f"or error.log line moved)")
+    finally:
+        redis.cli("ACL", "DELUSER", user)
+        db3("FLUSHDB")
+        drain_origin(origin)
+    assert not problems, "\n".join(problems)
 
 
 def test_purge_all_clears_l2(ng: Nginx, origin: Origin,

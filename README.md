@@ -3002,6 +3002,39 @@ trailing option, which **overrides** the DSN:
 > package is). Without it, a `rediss://` / `tls=on` config is rejected at start.
 > Passwords sit in your nginx config — keep it `chmod 600` / out of git.
 
+### Least-privilege Redis ACL user
+
+The module needs only the commands below and only keys under its `prefix=`, so
+give it an ACL user that can do nothing else (Redis 6+). Replace `CHANGE-ME` with
+a long random password and `ct:` with your `prefix=`:
+
+<!-- ct-redis-acl-template:begin -->
+```redis
+ACL SETUSER cacheturbo reset on >CHANGE-ME ~ct:* resetchannels -@all +get +set +del +unlink +sadd +srem +expire +sscan +scan +eval +select
+```
+<!-- ct-redis-acl-template:end -->
+
+```nginx
+cache_turbo_redis 10.0.0.5:6379 prefix=ct: user=cacheturbo password=CHANGE-ME;
+```
+
+Nothing outside `~ct:*` is readable or writable for this user, no pub/sub channel
+is reachable (`resetchannels`), and every command not listed is refused. `AUTH`
+itself is not on the list: the template is exactly what the integration test
+logs in with. Each listed command is used for one job:
+
+| Command | Used for |
+| --- | --- |
+| `GET` | L2 lookup on an L1 miss (object and Vary marker). |
+| `SET` | Write-through store, the Vary marker, and the cross-node lock (`SET ... NX PX`). |
+| `DEL` | Single-key purge (object key and lock key). |
+| `UNLINK` | Tag purge and `?all=1` purge delete the keys they find. |
+| `SADD`, `EXPIRE` | Tag index: add the object to its tag set and bound the set's lifetime (`EXPIRE ... NX`/`GT`, Redis 7.0+). |
+| `SSCAN`, `SREM` | Tag purge walks the tag set and drops the members it has deleted. |
+| `SCAN` | `?all=1` purge walks the keyspace with `MATCH <prefix>*`. |
+| `EVAL` | Releases the cross-node lock after a failed store (compare-and-delete). Optional: without it the module logs a warning (`redis did not confirm a cross-node lock release`) and the lock simply waits for its `PX` expiry. The script calls `GET` and `DEL` as this user, so both must stay on the list. |
+| `SELECT` | Only needed when `db=` is above `0`; drop it otherwise. |
+
 ### What `keepalive=` buys — and what is not established
 
 The default is `0` (off), which opens **and closes** a Redis connection for

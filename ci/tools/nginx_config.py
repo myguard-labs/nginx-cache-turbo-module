@@ -145,6 +145,31 @@ def trusted_hop_template(indent: str = " " * 12) -> str:
     return "\n".join(indent + ln for ln in lines)
 
 
+_REDIS_ACL_BEGIN = "<!-- ct-redis-acl-template:begin -->"
+_REDIS_ACL_END = "<!-- ct-redis-acl-template:end -->"
+
+
+def redis_acl_template() -> tuple[str, list[str]]:
+    """The README least-privilege Redis ACL template (HG-L2-REDIS-ACL),
+    extracted between its HTML comment markers: the test runs the documented
+    `ACL SETUSER` line, not a copy. Returns (user, rules) where rules are the
+    tokens after the user name. Fails loudly when a marker, the fence or the
+    one-line shape is missing."""
+    readme = pathlib.Path(__file__).resolve().parents[2] / "README.md"
+    text = readme.read_text()
+    assert text.count(_REDIS_ACL_BEGIN) == 1 and \
+        text.count(_REDIS_ACL_END) == 1, \
+        "README Redis ACL template markers missing or duplicated"
+    block = text.split(_REDIS_ACL_BEGIN, 1)[1].split(_REDIS_ACL_END, 1)[0]
+    fence = re.fullmatch(r"\s*```redis\n(.*?)\n```\s*", block, re.DOTALL)
+    assert fence, "README Redis ACL template is not one ```redis fence"
+    lines = [ln.strip() for ln in fence.group(1).splitlines() if ln.strip()]
+    assert len(lines) == 1, lines
+    tokens = lines[0].split()
+    assert tokens[:2] == ["ACL", "SETUSER"] and len(tokens) > 4, tokens
+    return tokens[2], tokens[3:]
+
+
 def _errlog_level() -> str:
     """error_log level for the harness nginx, overridable for diagnosis.
 
@@ -1574,6 +1599,9 @@ http {{
     # into its own zone keeps the two fault classes from cross-contaminating
     # each other's tests.
     cache_turbo_zone name=tcapz 1m;
+    # HG-L2-REDIS-ACL: private zone for /l2acl/ so its l2_* and vhost redis
+    # counters (read off /_cache_aclz) move only for the ACL-user legs.
+    cache_turbo_zone name=aclz 1m;
     cache_turbo_zone name=serialcapz 1m;
     cache_turbo_zone name=l2negz 1m;
     # SUITE-1: private zone for the long-memo outage location (/l2negout/), kept
@@ -5276,6 +5304,37 @@ def nginx_config(root: pathlib.Path, port: int, module: pathlib.Path | None,
             cache_turbo_valid 30s;
             cache_turbo_redis 127.0.0.1:{redis_port} db=1;
             proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
+        # HG-L2-REDIS-ACL (test_l2_redis_acl_least_privilege): L2 reached as the
+        # least-privilege ACL user the README documents. No keepalive, so every
+        # op logs in again and sees the ACL in force at that moment. db=3 makes
+        # SELECT part of the preamble. Zone aclz is private to this test.
+        location /l2acl/ {{
+            cache_turbo          aclz;
+            cache_turbo_key      $uri;
+            cache_turbo_valid    30s;
+            cache_turbo_lock_ttl 5s;
+            cache_turbo_purge    on;
+            cache_turbo_tag      "aclt";
+            cache_turbo_redis    127.0.0.1:{redis_port} prefix=ctacl: db=3 timeout=250ms user=cacheturbo password=aclpw;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
+        # Purge/tag-purge/all-purge through the same ACL user.
+        location = /_cache_acl {{
+            cache_turbo_admin    aclz;
+            cache_turbo_redis    127.0.0.1:{redis_port} prefix=ctacl: db=3 timeout=250ms user=cacheturbo password=aclpw;
+            allow 127.0.0.1;
+            deny all;
+        }}
+
+        # Stats and L1-only purge for zone aclz (no cache_turbo_redis, so it
+        # cannot reach Redis).
+        location = /_cache_aclz {{
+            cache_turbo_admin    aclz;
+            allow 127.0.0.1;
+            deny all;
         }}
 
         # CT-STATS-OUTCOMES-L2 (CR5-F2): the peer is the loopback-range

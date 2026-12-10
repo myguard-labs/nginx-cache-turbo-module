@@ -1879,6 +1879,51 @@ ngx_http_cache_turbo_redis_del_many_cb(ngx_http_cache_turbo_loc_conf_t *clcf,
 }
 
 
+/* HG-L2-REDIS-ACL: drain callback of the tag purge's per-page SREM. An
+ * SREM Redis did not confirm (an error reply such as an ACL user without
+ * +srem, a timeout, a lost connection) leaves the purge itself done -- the
+ * page's keys were already UNLINKed -- but the tag set keeps those members
+ * as stale entries until they expire or are reused. Say so at warn, at most
+ * once a minute per worker, with a count of the reports held back in
+ * between, exactly like unlock_done (CT-L2-UNLOCK-EVAL-SILENT). The reply
+ * text itself is read_drain's info line. */
+#define NGX_HTTP_CACHE_TURBO_REDIS_SREM_LOG_MS  60000
+
+static ngx_msec_t  ngx_http_cache_turbo_redis_srem_log_next;
+static ngx_uint_t  ngx_http_cache_turbo_redis_srem_log_held;
+static ngx_uint_t  ngx_http_cache_turbo_redis_srem_log_armed;
+
+
+static void
+ngx_http_cache_turbo_redis_srem_done(void *data, ngx_int_t rc)
+{
+    if (rc == NGX_OK) {
+        return;
+    }
+
+    if (ngx_http_cache_turbo_redis_srem_log_armed
+        && (ngx_msec_int_t) (ngx_current_msec
+                             - ngx_http_cache_turbo_redis_srem_log_next) < 0)
+    {
+        ngx_http_cache_turbo_redis_srem_log_held++;
+        return;
+    }
+
+    ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+                  "cache_turbo: redis did not confirm a tag-index cleanup "
+                  "(SREM refused, e.g. an ACL without +srem, or the reply "
+                  "failed); the purged keys were removed but the tag set "
+                  "keeps them as stale members until they expire or are "
+                  "reused (%ui more held back since the last report)",
+                  ngx_http_cache_turbo_redis_srem_log_held);
+
+    ngx_http_cache_turbo_redis_srem_log_held = 0;
+    ngx_http_cache_turbo_redis_srem_log_armed = 1;
+    ngx_http_cache_turbo_redis_srem_log_next =
+        ngx_current_msec + NGX_HTTP_CACHE_TURBO_REDIS_SREM_LOG_MS;
+}
+
+
 /*
  * TODO-REDIS-PAGINATION: drop `members` from the set `setkey`, pipelined and
  * chunked exactly like del_many.
@@ -1912,9 +1957,10 @@ ngx_http_cache_turbo_redis_srem_many(ngx_http_cache_turbo_loc_conf_t *clcf,
     lead[0].len = sizeof("SREM") - 1;
     lead[1] = *setkey;
 
-    /* Fire-and-forget: a launch and a nothing-to-send are both success. */
+    /* Fire-and-forget for the caller: a launch and a nothing-to-send are
+     * both success. An unconfirmed SREM is reported by srem_done above. */
     return ngx_http_cache_turbo_redis_cmd_many(clcf, lead, 2, members,
-                                               nmembers, 1, NULL, 0, NULL)
+               nmembers, 1, ngx_http_cache_turbo_redis_srem_done, 0, NULL)
                == NGX_ERROR ? NGX_ERROR : NGX_OK;
 }
 

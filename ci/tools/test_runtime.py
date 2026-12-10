@@ -695,6 +695,7 @@ def run_all(ng: Nginx, origin: Origin,
         if ng.fault_injection:
             test_l2_set_fail_releases_cross_node_lock(ng, origin, redis)
             test_l2_unlock_refused_is_logged(ng, origin, redis)
+        test_l2_redis_acl_least_privilege(ng, origin, redis)  # HG-L2-REDIS-ACL
         test_cross_node_winner_owner_token_preserved(ng, origin, redis)  # AUD-NXLOCK-OWNER
         test_l2_miss_counted_once_on_cold_park(ng, origin)  # double-count guard
         test_l2_db_select(ng, origin, redis)         # SELECT-only preamble
