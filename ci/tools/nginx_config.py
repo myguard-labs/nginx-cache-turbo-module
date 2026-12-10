@@ -1820,10 +1820,16 @@ def _conf_01(dsn_loc, fault_loc, mc_loc, origin_port, port, redis_loc, root, sk_
             cache_turbo_admin    main;
             cache_turbo_warm_max 2;
             cache_turbo_test_warm_ctx_fail on;
+            # HG-WARM-MAX-POSTED-MIXED-URLFILE: ?url_file= under root/warm-lists
+            # (same relative form as /_cache_wc) reaches the same bound.
+            cache_turbo_warm_dir warm-lists;
+            aio threads=cache_turbo_warm;
         }}
         location = /_cache_wmpc {{
             cache_turbo_admin    main;
             cache_turbo_warm_max 2;
+            cache_turbo_warm_dir warm-lists;
+            aio threads=cache_turbo_warm;
         }}
 
         # Dedicated long-TTL fixture for the 500-request contention probe.
