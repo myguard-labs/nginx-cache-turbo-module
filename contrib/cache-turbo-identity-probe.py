@@ -22,6 +22,12 @@ shared body from a leaked one and reports LEAK; point it at an
 identity-specific URL. The same holds for a Set-Cookie the origin sends to
 everyone (a static locale or consent cookie): it is reported as a leak.
 
+Attribution runs over all six fetches in request order, across both rounds. A
+response for one identity is a leak when its body or one of its cookie
+name=value pairs was already received by the other identity and never by this
+one; an identity repeating its own body or cookie is fine. Output names cookies
+only (an unparsable one prints "<unnamed-cookie>"), never values.
+
 Usage:
   cache-turbo-identity-probe.py URL -A 'Cookie: sid=alice' -B 'Cookie: sid=bob'
   cache-turbo-identity-probe.py URL -A 'Authorization: Bearer a' \\
@@ -72,10 +78,22 @@ class Resp:
                 f"set-cookie={len(self.set_cookie)}")
 
 
-def cookie_names(values):
-    """Cookie names only (text before the first '='): values and attributes
-    can be session tokens and must never reach the output."""
-    return sorted({v.partition("=")[0].strip() or "?" for v in values})
+def cookie_pair(value):
+    """The name=value pair of a Set-Cookie header: the first ';' segment only,
+    so attributes never take part in the comparison."""
+    return value.split(";", 1)[0].strip()
+
+
+def cookie_names(pairs):
+    """Cookie names only: values and attributes can be session tokens and must
+    never reach the output. A pair that is not a valid name=value prints a
+    fixed placeholder, never its text."""
+    out = set()
+    for pair in pairs:
+        name, sep, _ = pair.partition("=")
+        name = name.strip()
+        out.add(name if sep and TOKEN.match(name) else "<unnamed-cookie>")
+    return sorted(out)
 
 
 def parse_headers(items, who):
@@ -141,33 +159,36 @@ def fetch(url, headers, timeout):
         conn.close()
 
 
-def check_round(first_name, first_resp, second_name, second_resp):
-    """Findings for: first identity primed, second identity fetched."""
-    found = []
-    if second_resp.sha == first_resp.sha:
-        found.append(f"{second_name} received {first_name}'s body "
-                     f"({first_resp.brief()})")
-    cookies = set(first_resp.set_cookie) & set(second_resp.set_cookie)
-    if cookies:
-        found.append(f"{second_name} received {first_name}'s Set-Cookie "
-                     f"{cookie_names(cookies)}")
-    if first_resp.private and second_resp.ct_status == "HIT":
-        found.append(f"{second_name} got a cache HIT after {first_name} "
-                     "primed a private/no-store response")
-    return found
-
-
 def probe(url, a_headers, b_headers, timeout):
     ids = {"A": a_headers, "B": b_headers}
     findings = []
     trace = []
+    # what each identity has received so far, across both rounds
+    seen_body = {"A": set(), "B": set()}
+    seen_cookie = {"A": set(), "B": set()}
+    count = [0]
 
     def get(name):
+        other = "B" if name == "A" else "A"
         r = fetch(url, ids[name], timeout)
         if not 200 <= r.status < 300:
             raise ProbeError(
                 f"identity {name} got status {r.status}; the probe needs "
                 "2xx, identity-specific responses (give the final URL)")
+        count[0] += 1
+        n = count[0]
+        pairs = {cookie_pair(v) for v in r.set_cookie}
+        # a body or cookie the other identity already received, that this
+        # identity never had before, came from the other identity's response
+        if r.sha in seen_body[other] and r.sha not in seen_body[name]:
+            findings.append(f"request {n}: {name} received {other}'s body "
+                            f"({r.brief()})")
+        stray = (pairs & seen_cookie[other]) - seen_cookie[name]
+        if stray:
+            findings.append(f"request {n}: {name} received {other}'s "
+                            f"Set-Cookie {cookie_names(stray)}")
+        seen_body[name].add(r.sha)
+        seen_cookie[name] |= pairs
         return r
 
     for first, second in (("A", "B"), ("B", "A")):
@@ -176,17 +197,9 @@ def probe(url, a_headers, b_headers, timeout):
         r3 = get(first)
         trace.append(f"{first}: {r1.detail()} | {second}: {r2.detail()} | "
                      f"{first} again: {r3.detail()}")
-        findings += check_round(first, r1, second, r2)
-        # the primed identity must keep its own representation afterwards
-        if r3.sha != r1.sha and r3.sha == r2.sha:
-            findings.append(f"{first} received {second}'s body after "
-                            f"{second} was fetched ({r2.brief()})")
-        # a cookie the other identity got, that the primed identity did not
-        # have first, must not reach the primed identity on its repeat fetch
-        stray = (set(r3.set_cookie) & set(r2.set_cookie)) - set(r1.set_cookie)
-        if stray:
-            findings.append(f"{first} received {second}'s Set-Cookie "
-                            f"{cookie_names(stray)} after {second} was fetched")
+        if r1.private and r2.ct_status == "HIT":
+            findings.append(f"{second} got a cache HIT after {first} "
+                            "primed a private/no-store response")
     return findings, trace
 
 

@@ -126,11 +126,13 @@ It primes the URL as A, fetches it as B, fetches it as A again, then does the
 same with B first. Per response it records the status, the SHA-256 of the body
 and the privacy headers (`Set-Cookie`, `Cache-Control` `private` / `no-store`,
 `Vary`, and `X-CT-Status` when your location echoes it). The verdict compares
-body hashes and `Set-Cookie` values across the two identities and checks
+body hashes and `Set-Cookie` name=value pairs across the two identities over
+all six fetches in request order (a body or cookie that one identity received
+earlier and the other never had, is a leak, whichever round it shows up in) and checks
 private/no-store responses against an `X-CT-Status` of `HIT`; `-v` also shows
 the status, `Vary` and `X-CT-Status` per response. Output never contains
 `Set-Cookie` values or your `-A`/`-B` header values; a cookie finding names
-the cookie only. Exit status:
+the cookie only (an unparsable one prints `<unnamed-cookie>`). Exit status:
 
 - `0`, line starts with `OK`: the identities stayed separated.
 - `1`, line starts with `LEAK`: one identity received the other's body or

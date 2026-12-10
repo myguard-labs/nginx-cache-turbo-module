@@ -91,10 +91,47 @@ class ThirdFetchCookie(unittest.TestCase):
         self.assertNotIn("=", out.split("LEAK", 1)[1].split("Set-Cookie", 1)[1])
 
     def test_same_identity_repeated_cookie_is_ok(self):
-        r = seq([(b"a", "sa=1"), (b"b", "sb=1"), (b"a", "sa=1")] * 2)
+        r = seq([(b"a", "sa=1"), (b"b", "sb=1"), (b"a", "sa=1"),
+                 (b"b", "sb=1"), (b"a", "sa=1"), (b"b", "sb=1")])
         rc, out = run(r)
         self.assertEqual(rc, 0, out)
         self.assertTrue(out.startswith("OK"), out)
+
+    def test_previous_clean_fixture_order_was_a_leak_control(self):
+        # round 2 (requests B,A,B) answered a,b,a: B receives A's body
+        r = seq([(b"a", "sa=1"), (b"b", "sb=1"), (b"a", "sa=1")] * 2)
+        rc, out = run(r)
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(out.startswith("LEAK"), out)
+
+
+class CrossRound(unittest.TestCase):
+    def test_cross_round_body_leak(self):
+        # request 4 is B and receives A's earlier body
+        rc, out = run(seq([(b"a", None), (b"b", None), (b"a", None),
+                           (b"a", None), (b"b", None), (b"a", None)]))
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(out.count("LEAK"), 1, out)
+        self.assertIn("request 4", out)
+
+    def test_cross_round_cookie_leak(self):
+        # A,B,A,B,A,B answered sa,sb,sa,sa,sb,sa with distinct bodies
+        cs = ["sa=1", "sb=1", "sa=1", "sa=1", "sb=1", "sa=1"]
+        bodies = [b"a1", b"b1", b"a2", b"b2", b"a3", b"b3"]
+        rc, out = run(seq(list(zip(bodies, cs, strict=True))))
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(out.count("LEAK"), 1, out)
+        self.assertIn("sa", out)
+        self.assertNotIn("sa=1", out)
+
+    def test_malformed_cookie_never_echoes_text(self):
+        r = seq([(b"a1", "TOKEN; Path=/"), (b"b1", None), (b"a2", "TOKEN; Path=/"),
+                 (b"b2", "TOKEN; Path=/"), (b"a3", None), (b"b3", None)])
+        rc, out = run(r)
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("TOKEN", out)
+        self.assertNotIn("Path", out)
+        self.assertIn("<unnamed-cookie>", out)
 
 
 class NoSecretsInOutput(unittest.TestCase):
