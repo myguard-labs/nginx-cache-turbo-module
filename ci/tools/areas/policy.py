@@ -3918,3 +3918,24 @@ def test_nginx_generated_errors_never_cached(ng: Nginx, origin: Origin) -> None:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+
+
+def test_default_status_policy_never_stores_redirects(ng: Nginx,
+                                                      origin: Origin) -> None:
+    """HG-STATUS-3XX-DEFAULT: on a location with the default status policy an
+    origin 301/302/307/308 is never stored: two GETs of one URL both reach the
+    origin, each carries its own Location and neither is a HIT. (Opt-in
+    redirect caching is test_cache_redirect.)"""
+    for code in (301, 302, 307, 308):
+        path = f"/sxdef/redir-{os.getpid()}-{code}"
+        base = origin.hits_for(path)
+        got = [fetch_raw(ng.port, path) for _ in range(2)]
+        for i, (status, _body, hdr) in enumerate(got):
+            assert status == code, (code, i, status)
+            assert hdr.get("location", "").startswith("/dest-"), (code, i, hdr)
+            assert hdr.get("x-ct-status") != "HIT" and \
+                hdr.get("x-cache") != "HIT", (code, i, hdr)
+        assert got[0][2]["location"] != got[1][2]["location"], (
+            code, "second Location is a replay", got)
+        assert origin.hits_for(path) - base == 2, (
+            code, "origin not contacted twice", origin.hits_for(path) - base)

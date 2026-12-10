@@ -43,9 +43,11 @@ import test_runtime_base as base
 # test_original_target_headers_never_cross_served: 613 -> 615.
 # HG-STATUS-ERR-DEFAULT registers test_default_status_policy_never_stores_errors
 # and test_nginx_generated_errors_never_cached: 615 -> 617.
+# HG-STATUS-3XX-DEFAULT registers
+# test_default_status_policy_never_stores_redirects: 617 -> 618.
 ROSTER = {
-    "count": 617,
-    "sha256": "278170617218d45be460794ead00bc0c886029a19703d113a2445d966f9d5663",
+    "count": 618,
+    "sha256": "95e88b242b03c6d20c1e31d469dfc85cd5590f543321c30e1e12897015509e33",
 }
 
 PROBE = r"""
