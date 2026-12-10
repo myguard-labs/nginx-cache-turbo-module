@@ -4895,7 +4895,8 @@ def test_l2_redis_acl_least_privilege(ng: Nginx, origin: Origin,
     are substituted) and the test runs it.
       A. With the documented user every operation works end to end: store,
          L2 hit after an L1 drop, single-key PURGE, tag purge, ?all=1 purge,
-         the tag-set EXPIRE, and the db=3 SELECT preamble.
+         the tag-set EXPIRE, and the db=3 SELECT preamble; no leg may get a
+         non-200 or partial admin reply.
       B. ACL DRYRUN: keys outside the prefix, pub/sub, FLUSHALL, CONFIG and
          KEYS are refused for that user.
       C. Per-command removal: dropping one listed command breaks the one
@@ -5010,8 +5011,8 @@ def test_l2_redis_acl_least_privilege(ng: Nginx, origin: Origin,
     extra = sorted(set(cmds) - set(legs) - {"eval"})
     assert not extra, f"README lists commands no leg exercises: {extra}"
 
-    def run_leg(cmd: str, n: str) -> tuple[bool, bool]:
-        """(took_effect, noticed) for one leg."""
+    def run_leg(cmd: str, n: str) -> tuple[bool, bool, bool]:
+        """(took_effect, noticed, admin_bad) for one leg."""
         snap0 = _acl_snapshot(node)
         off = _errlog_window_start(node)
         ok, admin_bad = legs[cmd](n)
@@ -5023,7 +5024,7 @@ def test_l2_redis_acl_least_privilege(ng: Nginx, origin: Origin,
         loglines = [ln for ln in tail.splitlines()
                     if _ACL_LOG_RE.search(ln) and "cache_turbo" in ln
                     and "recovered" not in ln]
-        return ok, (admin_bad or bool(loglines) or snap1 != snap0)
+        return ok, (admin_bad or bool(loglines) or snap1 != snap0), admin_bad
 
     redis.cli("ACL", "SETUSER", user, *rules)
     problems: list[str] = []
@@ -5045,10 +5046,14 @@ def test_l2_redis_acl_least_privilege(ng: Nginx, origin: Origin,
         db3("FLUSHDB")
         for cmd in ("get", "set", "del", "sadd", "expire", "unlink", "scan",
                     "select"):
-            ok, _ = run_leg(cmd, f"a{cmd}")
+            ok, _, a_bad = run_leg(cmd, f"a{cmd}")
             if not ok:
                 problems.append(f"A: {cmd} leg did not work as the "
                                 f"documented ACL user")
+            if a_bad:
+                # a non-200 or partial admin reply with the documented user
+                problems.append(f"A: {cmd} leg got a failed or partial "
+                                f"admin reply as the documented ACL user")
 
         # C. remove each listed command in turn
         for cmd in cmds:
@@ -5060,7 +5065,7 @@ def test_l2_redis_acl_least_privilege(ng: Nginx, origin: Origin,
                     node.stop()       # fresh worker: no armed SREM rate limit
                     node.start()
                 db3("FLUSHDB")
-                ok, noticed = run_leg(cmd, f"c{cmd}")
+                ok, noticed, _ = run_leg(cmd, f"c{cmd}")
             finally:
                 redis.cli("ACL", "SETUSER", user, "+" + cmd)
             if ok:

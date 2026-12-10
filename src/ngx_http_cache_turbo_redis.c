@@ -1882,8 +1882,9 @@ ngx_http_cache_turbo_redis_del_many_cb(ngx_http_cache_turbo_loc_conf_t *clcf,
 /* HG-L2-REDIS-ACL: drain callback of the tag purge's per-page SREM. An
  * SREM Redis did not confirm (an error reply such as an ACL user without
  * +srem, a timeout, a lost connection) leaves the purge itself done -- the
- * page's keys were already UNLINKed -- but the tag set keeps those members
- * as stale entries until they expire or are reused. Say so at warn, at most
+ * page's keys were already UNLINKed -- but the tag set MAY keep those
+ * members as stale entries until they expire or are reused (a lost reply
+ * may still have been applied; Redis did not say). Say so at warn, at most
  * once a minute per worker, with a count of the reports held back in
  * between, exactly like unlock_done (CT-L2-UNLOCK-EVAL-SILENT). The reply
  * text itself is read_drain's info line. */
@@ -1913,8 +1914,8 @@ ngx_http_cache_turbo_redis_srem_done(void *data, ngx_int_t rc)
                   "cache_turbo: redis did not confirm a tag-index cleanup "
                   "(SREM refused, e.g. an ACL without +srem, or the reply "
                   "failed); the purged keys were removed but the tag set "
-                  "keeps them as stale members until they expire or are "
-                  "reused (%ui more held back since the last report)",
+                  "may keep them as stale members until they expire or "
+                  "are reused (%ui more held back since the last report)",
                   ngx_http_cache_turbo_redis_srem_log_held);
 
     ngx_http_cache_turbo_redis_srem_log_held = 0;

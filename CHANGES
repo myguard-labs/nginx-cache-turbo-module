@@ -2,10 +2,11 @@ Changes with the nginx-cache-turbo-module (unreleased)
 
     *) Bugfix: when Redis refused the SREM that drops purged members from
        a tag set (for example an ACL user without +srem), a purge by tag
-       removed the keys but left the tag set listing them, and the only
-       trace was an info-level reply line. The module now logs a warn line,
-       at most once a minute per worker with a count of the reports held
-       back; the purge reply is unchanged.
+       removed the keys but the tag set could keep listing them, and the
+       only trace was an info-level reply line. The module now logs a warn
+       line saying Redis did not confirm the cleanup and the tag set may
+       retain stale members, at most once a minute per worker with a count of
+       the reports held back; the purge reply is unchanged.
 
     *) Feature: the stats endpoint now exports metadata_nodes (Prometheus
        cache_turbo_metadata_nodes, a gauge of resident L1 key-metadata nodes
