@@ -210,13 +210,16 @@ width; sketch aging
 resets the cursor, not `sketch_gen` or the lifetime `sketch_bumps` value.
 
 `metadata_nodes` is a live gauge of resident L1 key-metadata nodes that hold
-no stored body: the COUNTER node kind, which holds min_uses admission
-counters, cold-miss lock stubs and L2 negative memos. Vary markers are in
-`markers`, not here. It is a subset of `entries` and is sampled with it under
-the same mutex hold, so one sample satisfies `metadata_nodes <= entries`. It
-is not a count of stores. Without L2 and outside an in-flight fetch it equals
-the min_uses admission-pending count; with L2 negative memos or an in-flight
-cold-miss lock stub it is larger, and a min_uses-only split is not exported.
+no stored body: the resident COUNTER node kind, which holds min_uses
+counters, cold-miss lock stubs and L2 negative memos. A min_uses key stays
+COUNTER-kind until a store succeeds, so it includes keys that passed the
+threshold whose store was refused (for example the response policy refused
+capture, as for `Set-Cookie`) or failed; it is not a count of below-threshold
+keys. Vary markers are in `markers`, not here. It is a subset of `entries`
+and is sampled with it under the same mutex hold, so one sample satisfies
+`metadata_nodes <= entries`. It is not a count of stores. With no L2 negative
+memos and no in-flight cold-miss lock stub it is the count of min_uses counter
+nodes; otherwise it is larger, and a min_uses-only split is not exported.
 `key_nodes_created` is a lifetime counter of brand-new L1 key nodes linked,
 whether or not a body is ever stored; in-place reuse of a resident node and
 removals do not move it. Both are zero-initialised on a fresh zone and retain

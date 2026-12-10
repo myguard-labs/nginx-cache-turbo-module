@@ -136,7 +136,7 @@ cache_turbo_l2_store_errors_total{zone="zone"} 0
 # HELP cache_turbo_l2_backoff_skips_total L2 GETs (object or Vary marker, once per request) and SETs (once per op) skipped while the connect backoff window was open; a skipped attempt is never a lookup error, a later failed one can be.
 # TYPE cache_turbo_l2_backoff_skips_total counter
 cache_turbo_l2_backoff_skips_total{zone="zone"} 0
-# HELP cache_turbo_metadata_nodes Resident L1 key-metadata nodes holding no stored body (min_uses admission counters, cold-miss lock stubs, L2 negative memos; Vary markers are in markers); a subset of entries.
+# HELP cache_turbo_metadata_nodes Resident L1 key-metadata nodes holding no stored body (COUNTER-kind nodes: min_uses counters, including keys past the threshold whose store was refused or failed, cold-miss lock stubs, L2 negative memos; Vary markers are in markers); a subset of entries.
 # TYPE cache_turbo_metadata_nodes gauge
 cache_turbo_metadata_nodes{zone="zone"} 0
 # HELP cache_turbo_key_nodes_created_total New L1 key nodes inserted into the zone (entries, min_uses counters, lock stubs, Vary markers), whether or not a body is later stored; entries is the resident set, stores the stored bodies.

@@ -6665,6 +6665,27 @@ test_stats_key_node_telemetry(void)
                   "creation is lifetime");
     CHECK(ngx_test_alerts == 0, "telemetry: no unpaired removal");
     CHECK(ngx_test_lock_balanced(), "telemetry: no leaked slab lock");
+
+    /* Underflow guard: an unmatched COUNTER removal on a zeroed gauge must
+     * leave it at 0 (not wrap the unsigned value) and raise one ALERT. */
+    zone_reset();
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(0), 3, 0);
+    REQUIRE(find(0) != NULL, "telemetry: guard counter resident");
+    g_sh.metadata_nodes = 0;                 /* simulate the pairing bug */
+    ngx_http_cache_turbo_shm_drop_locked(&g_zone, find(0));
+    CHECK(g_sh.metadata_nodes == 0 && ngx_test_alerts == 1,
+          "telemetry: unmatched COUNTER removal does not wrap the gauge");
+
+    /* Same guard on the COUNTER->ENTRY reuse path of store_locked(). */
+    ngx_test_alerts = 0;
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(1), 3, 0);
+    REQUIRE(find(1) != NULL, "telemetry: promotion-guard counter resident");
+    g_sh.metadata_nodes = 0;
+    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, KEY(1), body,
+                sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
+            "telemetry: promotion on zeroed gauge stores");
+    CHECK(g_sh.metadata_nodes == 0 && ngx_test_alerts == 1,
+          "telemetry: unmatched COUNTER->ENTRY does not wrap the gauge");
 }
 #undef TELE
 

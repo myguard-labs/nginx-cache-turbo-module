@@ -283,7 +283,7 @@
     },
     {
       "name": "cache_turbo_metadata_nodes",
-      "help": "Resident L1 key-metadata nodes holding no stored body (min_uses admission counters, cold-miss lock stubs, L2 negative memos; Vary markers are in markers); a subset of entries.",
+      "help": "Resident L1 key-metadata nodes holding no stored body (COUNTER-kind nodes: min_uses counters, including keys past the threshold whose store was refused or failed, cold-miss lock stubs, L2 negative memos; Vary markers are in markers); a subset of entries.",
       "type": "gauge"
     },
     {

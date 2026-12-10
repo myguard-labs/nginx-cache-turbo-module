@@ -243,7 +243,8 @@ ngx_http_cache_turbo_stats_descriptors[] = {
       CT_STATS_COUNTER, offsetof(ngx_http_cache_turbo_stats_t, l2_backoff_skips), 45 },
     { ngx_string("metadata_nodes"),
       ngx_string("cache_turbo_metadata_nodes"),
-      ngx_string("Resident L1 key-metadata nodes holding no stored body (min_uses admission counters,"
+      ngx_string("Resident L1 key-metadata nodes holding no stored body (COUNTER-kind nodes: min_uses"
+                 " counters, including keys past the threshold whose store was refused or failed,"
                  " cold-miss lock stubs, L2 negative memos; Vary markers are in markers); a subset of"
                  " entries."),
       CT_STATS_GAUGE, offsetof(ngx_http_cache_turbo_stats_t, metadata_nodes), 46 },

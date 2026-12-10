@@ -1278,8 +1278,17 @@ ngx_http_cache_turbo_shm_entry_removed(ngx_http_cache_turbo_zone_t *z,
     ngx_http_cache_turbo_node_t *ctn)
 {
     if (ctn->kind == NGX_HTTP_CACHE_TURBO_NODE_COUNTER) {
-        (void) ngx_atomic_fetch_add(
-            &ngx_http_cache_turbo_zone_sh(z)->metadata_nodes, -1);
+        /* Caller holds the shpool mutex (see above), so the check and the
+         * decrement cannot race another writer. */
+        if (ngx_http_cache_turbo_zone_sh(z)->metadata_nodes != 0) {
+            (void) ngx_atomic_fetch_add(
+                &ngx_http_cache_turbo_zone_sh(z)->metadata_nodes, -1);
+
+        } else {
+            ngx_log_error(NGX_LOG_ALERT, ngx_cycle->log, 0,
+                          "cache_turbo: metadata_nodes underflow -- "
+                          "insert/remove pairing bug");
+        }
     }
 
     if (ngx_http_cache_turbo_zone_sh(z)->n_entries != 0) {
@@ -2150,9 +2159,17 @@ ngx_http_cache_turbo_shm_store_locked(ngx_http_cache_turbo_zone_t *z,
         if (ctn->kind == NGX_HTTP_CACHE_TURBO_NODE_COUNTER) {
             /* HG-CARD-TELEMETRY: a min_uses counter or stub promoted to a
              * stored entry leaves the metadata_nodes gauge; the node is reused, so
-             * key_nodes_created does not move. */
-            (void) ngx_atomic_fetch_add(
-                &ngx_http_cache_turbo_zone_sh(z)->metadata_nodes, -1);
+             * key_nodes_created does not move. shm_store_locked() runs under
+             * the shpool mutex, so the nonzero check cannot race. */
+            if (ngx_http_cache_turbo_zone_sh(z)->metadata_nodes != 0) {
+                (void) ngx_atomic_fetch_add(
+                    &ngx_http_cache_turbo_zone_sh(z)->metadata_nodes, -1);
+
+            } else {
+                ngx_log_error(NGX_LOG_ALERT, ngx_cycle->log, 0,
+                              "cache_turbo: metadata_nodes underflow -- "
+                              "insert/remove pairing bug");
+            }
         }
         ctn->kind = NGX_HTTP_CACHE_TURBO_NODE_ENTRY;  /* now holds a body */
         ctn->data = body;
