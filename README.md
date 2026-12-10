@@ -1814,6 +1814,13 @@ listen.owner = www-data
 listen.group = www-data
 listen.mode  = 0660
 
+; a pool must set its process manager (sizes are examples; tune per app)
+pm = dynamic
+pm.max_children      = 16
+pm.start_servers     = 4
+pm.min_spare_servers = 2
+pm.max_spare_servers = 6
+
 ; only .php files are executed, whatever nginx forwards
 security.limit_extensions = .php
 ; do not hand nginx's environment (or its secrets) to the app
@@ -1840,9 +1847,13 @@ What each part buys you:
   and uploaded non-PHP files away from the interpreter. `SCRIPT_FILENAME` is
   built from `$document_root$fastcgi_script_name`, so it always points inside
   the docroot.
-- **One pool, user and socket per application.** A compromised app cannot read
-  another app's files or talk to its pool; `listen.owner`/`listen.mode` let only
-  nginx connect. `clear_env = yes` keeps the process environment out of PHP.
+- **One pool, user and socket per application.** Each app runs as its own user
+  and `listen.owner`/`listen.mode` let only nginx connect to its socket, so
+  another app cannot talk to this pool. That separates *processes*; it only
+  separates *files* if each app's tree and config are owned by its own user
+  and not world-readable (for example mode `0750`, with nginx's group granted
+  read access to `public/` only). `clear_env = yes` keeps the process
+  environment out of PHP.
 - **Status stays private.** `pm.status_path` is served only by the loopback
   `location = /fpm-status`; it carries no `cache_turbo` directive, so it is
   never cached.
