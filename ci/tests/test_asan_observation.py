@@ -66,9 +66,10 @@ import test_runtime_base as base
 # test_security_nav_headers_replay_byte_identical_l2: 629 -> 630.
 # HG-L2-REDIS-ACL registers test_l2_redis_acl_least_privilege: 630 -> 631.
 # HG-PHP-TEMPLATE-LINT registers test_php_fpm_template_config: 631 -> 632.
+# HG-FOR-REASON-SAFE registers test_status_vars_carry_only_vocabulary: 632 -> 633.
 ROSTER = {
-    "count": 632,
-    "sha256": "eebdb35d2adab1e08a10a0153ad556d314ae349b8a86ff33b4990a3f838f43d0",
+    "count": 633,
+    "sha256": "e19d99733dfcb70ef0a07da9f50feb644f4afff72adb6dcfe97fe396fd00df4c",
 }
 
 PROBE = r"""
