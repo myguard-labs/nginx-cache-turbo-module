@@ -259,7 +259,6 @@ def test_min_uses_unique_key_flood_bounded(ng: Nginx, origin: Origin) -> None:
     size = _admin_stat(ng, "zone_size_bytes", ep)
     assert size > 0, f"zone_size_bytes={size}"
     bound = size // 128
-    skips0 = _admin_min_uses_skips(ng, ep)
     evict0 = _admin_stat(ng, "evictions", ep)
 
     # Hot key: miss, miss (stores), then two HIT touches straddling a 1s
@@ -276,6 +275,9 @@ def test_min_uses_unique_key_flood_bounded(ng: Nginx, origin: Origin) -> None:
         assert s == 200 and h.get("x-ct-status") == "HIT", \
             f"hot touch{n}: {s} {h.get('x-ct-status')}"
 
+    # Baseline AFTER the priming: the hot key's own misses/touches are not
+    # part of the flood, so the delta below is exactly the flood's skips.
+    skips0 = _admin_min_uses_skips(ng, ep)
     flood = bound * 8
     peak = 0
     nflood = 0
@@ -304,9 +306,10 @@ def test_min_uses_unique_key_flood_bounded(ng: Nginx, origin: Origin) -> None:
     print(f"  min_uses flood: keys={nflood} bound={bound} peak={peak} final={final}")
     assert 0 < peak <= bound, f"peak entries {peak} not in (0, {bound}]"
     assert final <= bound, f"entries {final} > bound {bound} after the flood"
-    # Counters really were allocated: every unique first miss was a min_uses skip.
-    assert _admin_min_uses_skips(ng, ep) - skips0 >= nflood, \
-        f"min_uses skips {_admin_min_uses_skips(ng, ep) - skips0} < flood {nflood}"
+    # Counters really were allocated: every unique first miss was a min_uses
+    # skip; the mid-flood hot touches are HITs and add none.
+    skipped = _admin_min_uses_skips(ng, ep) - skips0
+    assert skipped == nflood, f"min_uses skips {skipped} != flood {nflood}"
     assert mid_evict - evict0 > 0, "flood forced no eviction: reclaim never ran"
     assert _admin_stat(ng, "evictions", ep) > mid_evict, \
         "second wave reclaimed nothing: counter metadata is not reclaimed"
@@ -316,12 +319,10 @@ def test_min_uses_unique_key_flood_bounded(ng: Nginx, origin: Origin) -> None:
     assert s == 200 and h.get("x-ct-status") == "HIT", \
         f"hot key not retained after the flood: {h.get('x-ct-status')}"
 
-    try:
-        with open(log, "rb") as fh:
-            fh.seek(off0)
-            window = fh.read().decode("latin-1")
-    except OSError:
-        window = ""
+    # An unreadable error log must fail the test, never count as clean.
+    with open(log, "rb") as fh:
+        fh.seek(off0)
+        window = fh.read().decode("latin-1")
     bad = [ln for ln in window.splitlines()
            if "[crit]" in ln or "[emerg]" in ln or "alloc" in ln.lower()]
     assert not bad, f"error log has crit/alloc lines during the flood: {bad[:3]}"
