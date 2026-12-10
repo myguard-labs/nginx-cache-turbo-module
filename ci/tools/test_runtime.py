@@ -254,6 +254,7 @@ def run_all(ng: Nginx, origin: Origin,
     test_default_key_admin_purge_reconstruction(ng)
     test_r31_normalize_max_args_over_cap_serves_and_keys_consistently(ng)
     test_r31_normalize_max_args_config_bounds(ng)
+    test_php_fpm_template_config(ng)
     test_cache_redirect(ng)
     test_cache_negative_404(ng)
     test_head_not_stored(ng)

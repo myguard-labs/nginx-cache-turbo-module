@@ -172,6 +172,35 @@ def redis_acl_template() -> tuple[str, list[str]]:
     return tokens[2], tokens[3:]
 
 
+_PHP_FPM_BEGIN = "<!-- ct-php-fpm-template:begin -->"
+_PHP_FPM_END = "<!-- ct-php-fpm-template:end -->"
+
+
+def php_fpm_template() -> str:
+    """The README hardened PHP-FPM server template (HG-PHP-TEMPLATE-LINT),
+    extracted between its HTML comment markers: the test runs `nginx -t` on
+    the documented text, not a copy. Fails loudly when a marker or the one
+    ```nginx fence is missing/duplicated, or the text is not one ASCII
+    `server { ... }` block with the hardening lines the README promises."""
+    readme = pathlib.Path(__file__).resolve().parents[2] / "README.md"
+    text = readme.read_text()
+    assert text.count(_PHP_FPM_BEGIN) == 1 and \
+        text.count(_PHP_FPM_END) == 1, \
+        "README PHP-FPM template markers missing or duplicated"
+    block = text.split(_PHP_FPM_BEGIN, 1)[1].split(_PHP_FPM_END, 1)[0]
+    fence = re.fullmatch(r"\s*```nginx\n(.*?)\n```\s*", block, re.DOTALL)
+    assert fence, "README PHP-FPM template is not one ```nginx fence"
+    body = fence.group(1)
+    assert body.isascii(), "README PHP-FPM template must be pure ASCII"
+    assert body.startswith("server {") and body.endswith("\n}"), \
+        "README PHP-FPM template is not one server block"
+    for need in ("try_files $fastcgi_script_name =404;",
+                 "fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;",
+                 "cache_turbo_require_header ", "fastcgi_pass  unix:"):
+        assert need in body, f"README PHP-FPM template lost {need!r}"
+    return body
+
+
 def _errlog_level() -> str:
     """error_log level for the harness nginx, overridable for diagnosis.
 
