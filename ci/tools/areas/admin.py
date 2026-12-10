@@ -1465,13 +1465,17 @@ def test_warm_populates(ng: Nginx, origin: Origin) -> None:
     import json
     uri = "/c/warm-pop"
     base = origin.hits_for("warm-pop")
+    stores_before = _admin_stat(ng, "stores")
     s, b, _ = fetch(ng.port, f"/_cache?url={uri}", method="POST")
     assert s == 200, f"warm status {s}"
     assert json.loads(b)["warmed"] == 1, f"warmed count: {b}"
-    # the bg subrequest reaching origin is our completion signal
+    # the bg subrequest reaching origin proves the fetch, not the store: wait
+    # for the zone's `stores` counter (objects final in L1) without touching
+    # the origin
     assert wait_for(lambda: origin.hits_for("warm-pop") == base + 1), \
         "warm subrequest never hit the origin"
-    time.sleep(0.2)                     # let the store settle after the response
+    assert wait_for(lambda: _admin_stat(ng, "stores") > stores_before), \
+        "warm subrequest hit the origin but never stored"
     after = origin.hits_for("warm-pop")
     # first real visit must be served from the warm-populated entry
     s2, _, h2 = fetch(ng.port, uri)
@@ -1535,8 +1539,8 @@ def _authn_server(ng: Nginx, auth: bool = True) -> collections.abc.Iterator[int]
             f"proxy_pass http://127.0.0.1:{ng.origin_port}/; }} }} }}\n")
         command = ng.runner + [str(ng.binary), "-p", directory, "-c",
                                str(root / "nginx.conf")]
-        process = subprocess.Popen(command, stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL)
+        process = spawn_group(command, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL)
         try:
             for _ in range(100):
                 try:
@@ -1573,8 +1577,9 @@ def _admin_authn_oracles(ng: Nginx, origin: Origin, auth: bool) -> None:
         origin hit count unchanged; (d) wrong password, same proof;
     (b) no-credential POST ?url= -> 401, origin never sees the path (no warm);
     (c) no-credential POST ?action=autotune&value=1 -> 401, autotuned_beta and
-        cost_ms unchanged (0 before; an accepted force over the primed slow
-        miss window publishes a verdict > 0);
+        autotuned_load unchanged (an accepted force over the primed slow miss
+        window publishes a verdict > 0); cost_ms is excluded, it is a live
+        average that every origin miss moves;
     (e) authenticated POST purge (entry then a MISS), warm (origin hit, then
         a HIT) and autotune (200, verdict > 0) all succeed;
     (f) CSRF-shaped GET mutations (?key=, ?all=1, ?url=, ?action=autotune&value=1):
@@ -1599,6 +1604,15 @@ def _admin_authn_oracles(ng: Nginx, origin: Origin, auth: bool) -> None:
                 assert s == 200, f"authenticated stats status {s}"
                 st = json.loads(b)
                 return (st["autotuned_beta"], st["cost_ms"])
+
+            def forced() -> tuple:
+                # Only what an accepted ?action=autotune force publishes.
+                # cost_ms is the zone's live average of every origin miss
+                # (shm.c: cost_sum_ms / cost_count), so the (a)/(b) seeds and
+                # any window tick move it without a force; it is no oracle.
+                _, b, _ = fetch(port, "/_cache", headers=good if auth else None)
+                st = json.loads(b)
+                return (st["autotuned_beta"], st["autotuned_load"])
 
             def purge_target(tag: str) -> str:
                 s0, _, _ = fetch(port, f"/c/{tag}")
@@ -1651,12 +1665,14 @@ def _admin_authn_oracles(ng: Nginx, origin: Origin, auth: bool) -> None:
                 "(b) a refused warm still reached the origin"
 
             # (c) no-credential autotune force: tune state unchanged
+            forced_before = forced()    # right before (c): a short window
             s, _, _ = fetch(port, "/_cache?action=autotune&value=1", method="POST")
             assert s == 401, f"(c) unauthenticated autotune status {s}"
             s, _, _ = fetch(port, "/_cache?action=autotune&value=1", method="POST",
                             headers=bad)
             assert s == 401, f"(d) wrong-password autotune status {s}"
-            assert tune() == tune_before, "(c) refused autotune changed the tune state"
+            assert forced() == forced_before, \
+                "(c) refused autotune changed the tune state"
 
             # (f) CSRF-shaped GET mutations, unauthenticated then authenticated
             warm_get = "authn-warm-get"
@@ -1673,7 +1689,8 @@ def _admin_authn_oracles(ng: Nginx, origin: Origin, auth: bool) -> None:
                     f"(f) authenticated GET {query} is not the stats body: {b[:200]}"
             time.sleep(0.5)
             assert origin.hits_for(warm_get) == 0, "(f) a GET ?url= warmed the cache"
-            assert tune() == tune_before, "(f) a GET ?action=autotune changed the tune"
+            assert forced() == forced_before, \
+                "(f) a GET ?action=autotune changed the tune"
             still_hit(uri, base, tag, "(f) GET mutations")
 
             # (e) authenticated mutations succeed
@@ -1686,12 +1703,25 @@ def _admin_authn_oracles(ng: Nginx, origin: Origin, auth: bool) -> None:
                 f"(e) post-purge read did not refill from the origin " \
                 f"({origin.hits_for(tag)} vs {base + 1})"
             warm_ok = "authn-warm-ok"
+
+            def stores() -> int:
+                s, b, _ = fetch(port, "/_cache", headers=good if auth else None)
+                assert s == 200, f"(e) authenticated stats status {s}"
+                return int(json.loads(b)["stores"])
+
+            # the post-purge refill's own store must land before the baseline
+            assert wait_for(lambda: fetch(port, uri)[2].get("x-cache") == "HIT"), \
+                "(e) post-purge refill never became a HIT"
+            stores_before = stores()
             s, b, _ = fetch(port, f"/_cache?url=/c/{warm_ok}", method="POST",
                             headers=good)
             assert s == 200 and json.loads(b)["warmed"] == 1, f"(e) warm: {s} {b}"
             assert wait_for(lambda: origin.hits_for(warm_ok) == 1), \
                 "(e) authenticated warm never reached the origin"
-            time.sleep(0.2)
+            # the origin hit proves the fetch, not the store; wait on the
+            # zone's stores counter, which never touches the origin
+            assert wait_for(lambda: stores() > stores_before), \
+                "(e) authenticated warm reached the origin but never stored"
             s, _, h = fetch(port, f"/c/{warm_ok}")
             assert s == 200 and h.get("x-cache") == "HIT", \
                 f"(e) warm did not populate ({s}, {h.get('x-cache')})"
@@ -3080,7 +3110,7 @@ def _stop_admin_server(process, sig=None):
     try:
         return process.wait(timeout=10)
     except subprocess.TimeoutExpired:
-        process.kill()
+        kill_group(process)
         return process.wait()
 
 
@@ -3258,8 +3288,8 @@ def test_admin_raw_zone_labels(ng: Nginx) -> None:
                 assert checked.returncode != 0, "empty zone name accepted"
                 continue
             assert checked.returncode == 0, (token, checked.stderr)
-            process = subprocess.Popen(command, stdout=subprocess.DEVNULL,
-                                       stderr=subprocess.DEVNULL)
+            process = spawn_group(command, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL)
             try:
                 for _ in range(50):
                     try:
@@ -3306,8 +3336,8 @@ def test_admin_stats_reload_restart(ng: Nginx) -> None:
         command = ng.runner + [str(ng.binary), "-p", directory, "-c", str(config)]
 
         def start():
-            process = subprocess.Popen(command, stdout=subprocess.DEVNULL,
-                                       stderr=subprocess.DEVNULL)
+            process = spawn_group(command, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL)
             try:
                 for _ in range(50):
                     try:
@@ -3390,7 +3420,7 @@ def test_admin_stats_capacity(ng: Nginx) -> None:
             f"proxy_pass http://127.0.0.1:{origin_port}/; }} }} }}\n")
         command = ng.runner + [str(ng.binary), "-p", directory, "-c", str(config)]
         with (root / "stderr.log").open("w") as stderr:
-            process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=stderr)
+            process = spawn_group(command, stdout=subprocess.DEVNULL, stderr=stderr)
 
         def stats():
             status, body, _ = fetch(port, "/stats")

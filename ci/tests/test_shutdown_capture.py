@@ -16,7 +16,10 @@ class ShutdownCapture(unittest.TestCase):
         server = base.Nginx.__new__(base.Nginx)
         server.root = root
         server.output_path = root / "output.log"
-        server.process = mock.Mock(pid=123, returncode=-signal.SIGKILL)
+        # A bare Mock answers any attribute truthily; pin the single-process
+        # path explicitly (kill_group falls back to process.kill()).
+        server.process = mock.Mock(pid=123, returncode=-signal.SIGKILL,
+                                   ct_group_leader=False)
         return server
 
     def test_timeout_captures_before_kill_and_preserves_failure(self):
@@ -47,6 +50,27 @@ class ShutdownCapture(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 server.stop()
             process.kill.assert_called_once_with()
+            self.assertEqual(process.wait.call_count, 2)
+
+    def test_group_leader_forced_path_captures_then_group_kills_then_reaps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            server = self.server(pathlib.Path(tmp))
+            process = server.process
+            process.ct_group_leader = True
+            process.returncode = None
+            events = []
+            process.poll.return_value = None
+            process.terminate.side_effect = lambda: events.append("term")
+            process.wait.side_effect = [subprocess.TimeoutExpired("nginx", 15), None]
+            server._capture_shutdown = lambda: events.append("capture")
+            server.diagnostics = lambda: ""
+            with mock.patch.object(base.os, "killpg",
+                                   side_effect=lambda *a: events.append(("killpg", a))):
+                with self.assertRaises(RuntimeError):
+                    server.stop()
+            process.kill.assert_not_called()
+            self.assertEqual(events[:2], ["term", "capture"])
+            self.assertEqual(events[2], ("killpg", (123, signal.SIGKILL)))
             self.assertEqual(process.wait.call_count, 2)
 
     def test_normal_shutdown_does_not_capture(self):

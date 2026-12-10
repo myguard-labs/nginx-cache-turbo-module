@@ -73,6 +73,36 @@ def _track(proc: subprocess.Popen) -> subprocess.Popen:
     return proc
 
 
+# An nginx master forks workers. SIGKILL on the master alone reparents the
+# worker to init, where it keeps the test port and its cwd. Servers started
+# through spawn_group() lead their own session (pgid == pid), so the forced
+# path can signal the whole tree, runner wrapper (valgrind, rr) included. The
+# marker lives on the Popen object, never in a pid set: a reused pid must not
+# route an unrelated child to killpg.
+def spawn_group(command: list[str], **kwargs) -> subprocess.Popen:
+    """Popen `command` as a session/group leader and _track it for reaping."""
+    proc = subprocess.Popen(command, start_new_session=True, **kwargs)
+    proc.ct_group_leader = True  # type: ignore[attr-defined]
+    return _track(proc)
+
+
+def kill_group(proc: subprocess.Popen) -> None:
+    """SIGKILL the whole process group of a spawn_group() child; fall back to
+    the single process for any other child. A vanished group is not an error.
+
+    The group id is the leader's pid, which is reserved only while the leader
+    is unreaped (or a member lives). Once the harness has reaped the leader
+    the id may belong to an unrelated group, so a reaped leader is a no-op."""
+    try:
+        if getattr(proc, "ct_group_leader", False):
+            if proc.returncode is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def _reap_spawned() -> None:
     for proc in _SPAWNED:
         try:
@@ -95,7 +125,20 @@ def _reap_spawned() -> None:
         except Exception as exc:  # noqa: BLE001 - still attempt forced cleanup
             print(f"child cleanup: wait failed: {exc}", file=sys.stderr)
         try:
-            proc.kill()
+            # Self-contained on purpose: test_reap_spawned.py executes this
+            # function from its source AST alone, so it cannot call
+            # kill_group(). Same rule: group-kill a spawn_group() leader that
+            # is still unreaped, otherwise kill the single process.
+            import os
+            import signal
+            if getattr(proc, "ct_group_leader", False) is True:
+                if proc.returncode is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+            else:
+                proc.kill()
         except Exception as exc:  # noqa: BLE001 - still attempt to reap
             print(f"child cleanup: kill failed: {exc}", file=sys.stderr)
         try:
@@ -839,10 +882,10 @@ class Nginx:
     def start(self) -> None:
         self.write_config()
         out = self.output_path.open("a", encoding="utf-8")
-        self.process = _track(subprocess.Popen(self.command(), text=True,
-                                        stdout=out,
-                                        stderr=subprocess.STDOUT,
-                                        env=self.server_env()))
+        self.process = spawn_group(self.command(), text=True,
+                                   stdout=out,
+                                   stderr=subprocess.STDOUT,
+                                   env=self.server_env())
         out.close()
         try:
             wait_port(self.port)
@@ -1029,7 +1072,7 @@ class Nginx:
                     self._capture_shutdown()
                 except Exception:  # noqa: BLE001, S110 -- cleanup must proceed
                     pass
-                self.process.kill()
+                kill_group(self.process)
                 self.process.wait(timeout=5)
         rc = self.process.returncode
         self.process = None

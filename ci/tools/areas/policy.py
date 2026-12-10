@@ -2277,11 +2277,24 @@ def test_rfc1_request_max_stale(ng: Nginx, origin: Origin) -> None:
     sp, _, hp = fetch_raw(ng.port, "/maxstale/cond-max-ms")        # prime, fresh 1s
     assert sp == 200 and hp.get("etag") == '"v11etag"', \
         f"prime must carry the origin's conditional validator: {sp} {hp}"
+    # MAXSTALE-REFRESH-RACE (c1216, recurrence of s214): the max-stale STALE
+    # serve below arms a background refresh of ITS key. Probing the no-max-stale
+    # case on the same key lets that refresh finish first, so the probe reads a
+    # correct fresh `HIT age: 0` and fails `"x-cache" not in h1`. The probe
+    # gets its own key, primed with the first and so equally stale, which no
+    # refresh ever touches: its revalidation reaching the origin is then the
+    # only way its hit count moves. ("/cond-probe" shares no substring with
+    # "/cond-max-ms", and hits_for() matches substrings.)
+    probe = "/maxstale/cond-probe"
+    sq, _, hq = fetch_raw(ng.port, probe)                           # prime, fresh 1s
+    assert sq == 200 and hq.get("etag") == '"v11etag"', \
+        f"probe prime must carry the origin's conditional validator: {sq} {hq}"
     ttl = 1.0
     slack = 0.75                    # generous margin: a long wait is cheap,
                                      # a flake is not -- see TTL-REVAL-RACE
     time.sleep((ttl + slack) * sanitizer_time_scale())
     before = origin.hits_for("/cond-max-ms")
+    before_probe = origin.hits_for("/cond-probe")
     # max-stale present -> accept the stale copy (beta 1, no refresh)
     s0, b0, h0 = fetch_raw(ng.port, "/maxstale/cond-max-ms",
                            headers={"Cache-Control": "max-age=1, max-stale=30"})
@@ -2290,9 +2303,9 @@ def test_rfc1_request_max_stale(ng: Nginx, origin: Origin) -> None:
     assert s0 == 200 and b0 and h0.get("x-cache") == "STALE", \
         f"max-stale must permit the stale serve: {s0} {h0}"
     # same tight max-age but NO max-stale -> no stale tolerance -> revalidate
-    s1, _, h1 = fetch_raw(ng.port, "/maxstale/cond-max-ms",
+    s1, _, h1 = fetch_raw(ng.port, probe,
                           headers={"Cache-Control": "max-age=1"})
-    assert origin.hits_for("/cond-max-ms") == before + 1, \
+    assert origin.hits_for("/cond-probe") == before_probe + 1, \
         f"no-max-stale revalidation must hit origin: {s1} {h1}"
     assert s1 == 200 and "x-cache" not in h1, \
         f"max-age without max-stale must revalidate a stale entry: {h1}"
@@ -3842,8 +3855,8 @@ def test_nginx_generated_errors_never_cached(ng: Nginx, origin: Origin) -> None:
             "  }\n}\n")
         command = ng.runner + [str(ng.binary), "-p", directory, "-c", str(config)]
         with (root / "stderr.log").open("w") as stderr:
-            process = subprocess.Popen(command, stdout=subprocess.DEVNULL,
-                                       stderr=stderr)
+            process = spawn_group(command, stdout=subprocess.DEVNULL,
+                                  stderr=stderr)
         holder = None
         try:
             ready = False
@@ -3938,7 +3951,7 @@ def test_nginx_generated_errors_never_cached(ng: Nginx, origin: Origin) -> None:
             try:
                 shutdown_rc = process.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                process.kill()
+                kill_group(process)
                 process.wait()
                 shutdown_rc = None  # a forced kill is a failed shutdown
         if shutdown_rc not in (0, -signal.SIGTERM):
@@ -3982,8 +3995,8 @@ def _ha_private_nginx(ng: Nginx, ports: list[int], locations: str):
             f"{locations}\n  }}\n}}\n")
         command = ng.runner + [str(ng.binary), "-p", directory, "-c", str(config)]
         with (root / "stderr.log").open("w") as stderr:
-            process = subprocess.Popen(command, stdout=subprocess.DEVNULL,
-                                       stderr=stderr)
+            process = spawn_group(command, stdout=subprocess.DEVNULL,
+                                  stderr=stderr)
         try:
             ready = False
             for _ in range(100):
@@ -4011,7 +4024,7 @@ def _ha_private_nginx(ng: Nginx, ports: list[int], locations: str):
             try:
                 shutdown_rc = process.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                process.kill()
+                kill_group(process)
                 process.wait()
                 shutdown_rc = None  # a forced kill is a failed shutdown
         if shutdown_rc not in (0, -signal.SIGTERM):
