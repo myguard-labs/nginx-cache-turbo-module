@@ -125,7 +125,20 @@ def _reap_spawned() -> None:
         except Exception as exc:  # noqa: BLE001 - still attempt forced cleanup
             print(f"child cleanup: wait failed: {exc}", file=sys.stderr)
         try:
-            kill_group(proc)
+            # Self-contained on purpose: test_reap_spawned.py executes this
+            # function from its source AST alone, so it cannot call
+            # kill_group(). Same rule: group-kill a spawn_group() leader that
+            # is still unreaped, otherwise kill the single process.
+            import os
+            import signal
+            if getattr(proc, "ct_group_leader", False) is True:
+                if proc.returncode is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+            else:
+                proc.kill()
         except Exception as exc:  # noqa: BLE001 - still attempt to reap
             print(f"child cleanup: kill failed: {exc}", file=sys.stderr)
         try:
