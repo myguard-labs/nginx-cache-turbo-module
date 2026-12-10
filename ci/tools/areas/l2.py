@@ -6670,10 +6670,11 @@ def _audit_exactly_one(node: Nginx, off: int, forbid: list[str]) -> dict[str, st
     line = lines[0]
     for needle in forbid:
         assert needle not in line, f"audit line leaks {needle!r}: {line!r}"
-    fields = dict(kv.split("=", 1)
-                  for kv in line.split(_AUDIT_MARK, 1)[1].split(" "))
-    assert list(fields) == _AUDIT_KEYS, f"audit field shape: {line!r}"
-    return fields
+    pairs = [kv.split("=", 1)
+             for kv in line.split(_AUDIT_MARK, 1)[1].split(" ")]
+    # ordered keys, before dict(): a repeated key must not collapse silently
+    assert [p[0] for p in pairs] == _AUDIT_KEYS, f"audit field shape: {line!r}"
+    return {k: v for k, v in pairs}
 
 
 def _audit_forbid(uri: str) -> list[str]:
@@ -6831,6 +6832,10 @@ def test_l2_audit_tag_walk_aborted_on_page_two_counts_page_one(
                 ("purge_tag", "POST", "499"), got
             assert got["count"] == str(page1), \
                 f"count {got['count']} != page-1 members {page1}: {got}"
+            # the held page-2 reply drains after the hold: still one line
+            time.sleep(1.6 * scale)
+            assert len(_audit_since(rig.node, off)) == 1, \
+                f"late audit line after the held reply drained: {got}"
             rig.node.wait_worker()
         finally:
             db("FLUSHDB")
