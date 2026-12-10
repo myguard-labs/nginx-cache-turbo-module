@@ -1657,8 +1657,11 @@ def _admin_authn_oracles(ng: Nginx, origin: Origin, auth: bool) -> None:
                 s, _, _ = fetch(port, query)
                 assert s == 401, f"(f) unauthenticated GET {query} status {s}"
             for query in gets:
-                s, _, _ = fetch(port, query, headers=good)
+                s, b, _ = fetch(port, query, headers=good)
                 assert s == 200, f"(f) authenticated GET {query} status {s}"
+                st = json.loads(b)
+                assert "autotuned_beta" in st and "cost_ms" in st, \
+                    f"(f) authenticated GET {query} is not the stats body: {b[:200]}"
             time.sleep(0.5)
             assert origin.hits_for(warm_get) == 0, "(f) a GET ?url= warmed the cache"
             assert tune() == tune_before, "(f) a GET ?action=autotune changed the tune"
@@ -1667,8 +1670,12 @@ def _admin_authn_oracles(ng: Nginx, origin: Origin, auth: bool) -> None:
             # (e) authenticated mutations succeed
             s, b, _ = fetch(port, f"/_cache?key={uri}", method="POST", headers=good)
             assert s == 200 and json.loads(b)["purged"] == 1, f"(e) purge: {s} {b}"
-            _, _, h = fetch(port, uri)
-            assert h.get("x-cache") != "HIT", "(e) authenticated purge left a HIT"
+            s, _, h = fetch(port, uri)
+            assert s == 200 and h.get("x-cache") != "HIT", \
+                f"(e) authenticated purge did not yield a fresh 200 ({s}, {h.get('x-cache')})"
+            assert origin.hits_for(tag) == base + 1, \
+                f"(e) post-purge read did not refill from the origin " \
+                f"({origin.hits_for(tag)} vs {base + 1})"
             warm_ok = "authn-warm-ok"
             s, b, _ = fetch(port, f"/_cache?url=/c/{warm_ok}", method="POST",
                             headers=good)
