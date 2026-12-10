@@ -76,14 +76,13 @@ def _track(proc: subprocess.Popen) -> subprocess.Popen:
 # An nginx master forks workers. SIGKILL on the master alone reparents the
 # worker to init, where it keeps the test port and its cwd. Servers started
 # through spawn_group() lead their own session (pgid == pid), so the forced
-# path can signal the whole tree, runner wrapper (valgrind, rr) included.
-_GROUP_LEADERS: set[int] = set()
-
-
+# path can signal the whole tree, runner wrapper (valgrind, rr) included. The
+# marker lives on the Popen object, never in a pid set: a reused pid must not
+# route an unrelated child to killpg.
 def spawn_group(command: list[str], **kwargs) -> subprocess.Popen:
     """Popen `command` as a session/group leader and _track it for reaping."""
     proc = subprocess.Popen(command, start_new_session=True, **kwargs)
-    _GROUP_LEADERS.add(proc.pid)
+    proc.ct_group_leader = True  # type: ignore[attr-defined]
     return _track(proc)
 
 
@@ -91,9 +90,8 @@ def kill_group(proc: subprocess.Popen) -> None:
     """SIGKILL the whole process group of a spawn_group() child; fall back to
     the single process for any other child. A vanished group is not an error."""
     try:
-        pid = getattr(proc, "pid", None)
-        if pid in _GROUP_LEADERS:
-            os.killpg(pid, signal.SIGKILL)
+        if getattr(proc, "ct_group_leader", False):
+            os.killpg(proc.pid, signal.SIGKILL)
         else:
             proc.kill()
     except (ProcessLookupError, PermissionError):
