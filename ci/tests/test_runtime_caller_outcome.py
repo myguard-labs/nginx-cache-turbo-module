@@ -39,7 +39,7 @@ class CallerOutcomeTests(unittest.TestCase):
             self.assertEqual(runtime._expected_roots(source, config), seen)
         # These additions extend the current roster; the historical 588-call
         # qualification remains evidence for its original caller only. The
-        # non-stats roster is pinned at 613: PR #710
+        # non-stats roster is pinned at 614: PR #710
         # (HG-URLFILE-CONFINE) adds 5 url_file confinement tests to 595, the
         # hg-urlfile follow-up adds test_warm_url_file_rejects_hardlink,
         # HG-EQUIV-BREAKER-AUTH adds test_breaker_open_vetoes_credentialed_stale
@@ -54,7 +54,8 @@ class CallerOutcomeTests(unittest.TestCase):
         # test_default_status_policy_never_stores_redirects; HG-STATUS-REDIRECT-REFLECT
         # adds test_redirect_location_never_reflects_attacker_authority;
         # HG-AUTHORITY-SCHEME-PORT adds test_authority_scheme_port_key and
-        # HG-AUTHORITY-HOST-FORMS adds test_authority_host_forms_key_identity.
+        # HG-AUTHORITY-HOST-FORMS adds test_authority_host_forms_key_identity and
+        # HG-ADMIN-AUTHN-TEST adds test_admin_behind_auth_basic.
         stats_roots = (
             "test_admin_wire_contract",
             "test_admin_stats_capacity",
@@ -67,7 +68,7 @@ class CallerOutcomeTests(unittest.TestCase):
         )
         for name in stats_roots:
             self.assertEqual(full.count(name), 1, name)
-        self.assertEqual(len([name for name in full if name not in stats_roots]), 613)
+        self.assertEqual(len([name for name in full if name not in stats_roots]), 614)
 
     def test_manifest_rejects_unsupported_inactive_branch(self):
         source = b"def run_all():\n    if redis is not None:\n        arbitrary()\n"

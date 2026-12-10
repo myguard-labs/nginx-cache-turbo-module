@@ -363,6 +363,7 @@ def run_all(ng: Nginx, origin: Origin,
     test_admin_unsupported_method_405(ng)
     test_admin_purge_key(ng)
     test_admin_gating(ng)
+    test_admin_behind_auth_basic(ng, origin)
     test_warm_populates(ng, origin)
     test_stats_outcomes_store_refresh(ng, origin)
     test_stats_refresh_store_head(ng, origin)  # CT-STATS-REFRESH-SH-IT

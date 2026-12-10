@@ -1482,6 +1482,235 @@ def test_warm_populates(ng: Nginx, origin: Origin) -> None:
         f"GET after warm hit the origin ({origin.hits_for('warm-pop')} vs {after})"
 
 
+_AUTHN_USER = "ctadmin"
+_AUTHN_PASS = "ct-authn-pass"
+
+
+def _basic(user: str, password: str) -> dict:
+    """Authorization header for HTTP Basic credentials."""
+    import base64
+
+    token = base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
+    return {"Authorization": f"Basic {token}"}
+
+
+@contextlib.contextmanager
+def _authn_server(ng: Nginx, auth: bool = True) -> collections.abc.Iterator[int]:
+    """Private one-worker nginx on its own port: zone `authn` served by a
+    cached location (/c/) and an autotune location (/ats/), administered at
+    /_cache. With auth=True the admin location sits behind core auth_basic
+    (access phase, before the module's content handler); the htpasswd file is
+    written into the run's temp dir with a {PLAIN} entry. auth=False is the
+    negative-control config (HG-ADMIN-AUTHN-TEST). Shutdown rc is checked."""
+    import pathlib
+    import subprocess
+    import sys
+    import tempfile
+
+    load = f"load_module {ng.module};\n" if ng.module else ""
+    with tempfile.TemporaryDirectory(prefix="admin-authn-") as directory:
+        root = pathlib.Path(directory)
+        root.chmod(0o755)
+        (root / "logs").mkdir()
+        htpasswd = root / "htpasswd"
+        htpasswd.write_text(f"{_AUTHN_USER}:{{PLAIN}}{_AUTHN_PASS}\n")
+        htpasswd.chmod(0o644)
+        port = ng.port + PORT_OFFSETS["admin_authn"]
+        marker = root.name
+        auth_lines = (f"auth_basic \"admin\"; auth_basic_user_file {htpasswd}; "
+                      if auth else "")
+        (root / "nginx.conf").write_text(
+            f"{load}pid {root}/nginx.pid;\ndaemon off;\n"
+            f"error_log {root}/error.log notice;\n"
+            "events {}\nhttp { access_log off; cache_turbo_zone name=authn 4m; "
+            f"server {{ listen 127.0.0.1:{port}; "
+            f"location = /_cache {{ add_header X-Authn-Probe {marker} always; "
+            f"{auth_lines}cache_turbo_admin authn; }} "
+            "location /c/ { cache_turbo authn; cache_turbo_key $uri; "
+            "cache_turbo_valid 60s; "
+            f"proxy_pass http://127.0.0.1:{ng.origin_port}/; }} "
+            "location /ats/ { cache_turbo authn; cache_turbo_key $uri; "
+            "cache_turbo_valid 60s; cache_turbo_autotune on; "
+            "cache_turbo_background_update off; "
+            f"proxy_pass http://127.0.0.1:{ng.origin_port}/; }} }} }}\n")
+        command = ng.runner + [str(ng.binary), "-p", directory, "-c",
+                               str(root / "nginx.conf")]
+        process = subprocess.Popen(command, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(100):
+                try:
+                    # /c/ proxies to the origin; readiness needs only a reply
+                    _, _, probe = fetch(port, "/_cache")
+                except OSError:
+                    time.sleep(0.05)
+                    continue
+                assert process.poll() is None, \
+                    f"isolated admin-authn nginx exited early rc={process.returncode}"
+                # a foreign listener on the port also answers; only the
+                # per-instance marker proves the reply came from our nginx
+                if probe.get("x-authn-probe") == marker:
+                    break
+                time.sleep(0.05)
+            else:
+                raise AssertionError("isolated admin-authn nginx did not start")
+            yield port
+        finally:
+            failed = sys.exc_info()[0] is not None
+            returncode = _stop_admin_server(process)
+            if not failed:
+                assert returncode in (0, -15), f"admin-authn nginx exit {returncode}"
+
+
+def _admin_authn_oracles(ng: Nginx, origin: Origin, auth: bool) -> None:
+    """HG-ADMIN-AUTHN-TEST: the admin endpoint behind nginx core auth_basic on
+    its own listener. auth_basic runs in the access phase, ahead of the
+    module's admin content handler (src/ngx_http_cache_turbo_access.c), so an
+    unauthenticated or wrong-password request must be refused with 401 BEFORE
+    any purge/warm/autotune work. Each refusal carries a side-effect proof:
+
+    (a) no-credential POST ?key= (also PUT/DELETE) -> 401, entry still a HIT,
+        origin hit count unchanged; (d) wrong password, same proof;
+    (b) no-credential POST ?url= -> 401, origin never sees the path (no warm);
+    (c) no-credential POST ?action=autotune&value=1 -> 401, autotuned_beta and
+        cost_ms unchanged (0 before; an accepted force over the primed slow
+        miss window publishes a verdict > 0);
+    (e) authenticated POST purge (entry then a MISS), warm (origin hit, then
+        a HIT) and autotune (200, verdict > 0) all succeed;
+    (f) CSRF-shaped GET mutations (?key=, ?all=1, ?url=, ?action=autotune&value=1):
+        unauthenticated -> 401; authenticated -> observed 200 (the read-only
+        stats body), and nothing mutates: entry still a HIT, no warm origin
+        hit, tune state unchanged. The module itself refuses GET mutation, so
+        no config change can turn (f)-authenticated red; it stays because it
+        asserts the real read-only GET contract under auth. The 405 method
+        gate is covered by test_admin_unsupported_method_405.
+
+    The `auth` parameter exists for the negative control only: auth=False
+    drops auth_basic from the admin location, which turns (a)-(c) red."""
+    import json
+
+    good = _basic(_AUTHN_USER, _AUTHN_PASS)
+    bad = _basic(_AUTHN_USER, "wrong-password")
+    origin.delay = 0.04
+    try:
+        with _authn_server(ng, auth) as port:
+            def tune() -> tuple:
+                s, b, _ = fetch(port, "/_cache", headers=good if auth else None)
+                assert s == 200, f"authenticated stats status {s}"
+                st = json.loads(b)
+                return (st["autotuned_beta"], st["cost_ms"])
+
+            def purge_target(tag: str) -> str:
+                s0, _, _ = fetch(port, f"/c/{tag}")
+                assert s0 == 200, f"seed {tag} status {s0}"
+                assert wait_for(lambda: fetch(port, f"/c/{tag}")[2].get("x-cache")
+                                == "HIT"), f"{tag} never became a HIT"
+                return f"/c/{tag}"
+
+            def still_hit(uri: str, base: int, tag: str, what: str) -> None:
+                s2, _, h2 = fetch(port, uri)
+                assert s2 == 200 and h2.get("x-cache") == "HIT", \
+                    f"{what}: entry is no longer a HIT ({s2}, {h2.get('x-cache')})"
+                assert origin.hits_for(tag) == base, \
+                    f"{what}: origin hit count moved ({origin.hits_for(tag)} vs {base})"
+
+            # Prime the autotune window so an accepted force would publish a verdict.
+            fetch(port, "/ats/authn-seed")
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=16) as ex:
+                list(ex.map(lambda i: fetch(port, f"/ats/authn-k{i}"), range(110)))
+            tune_before = tune()
+            assert tune_before[0] == 0, \
+                f"tune state not pristine before the oracles: {tune_before}"
+
+            # (a) + (d) no-credential / wrong-password purge by key
+            tag = "authn-keep"
+            uri = purge_target(tag)
+            base = origin.hits_for(tag)
+            for method in ("POST", "PUT", "DELETE"):
+                s, _, h = fetch(port, f"/_cache?key={uri}", method=method)
+                assert s == 401, f"(a) unauthenticated {method} key purge status {s}"
+                assert "www-authenticate" in h, f"(a) 401 without a challenge: {h}"
+                still_hit(uri, base, tag, f"(a) {method} no credentials")
+            s, _, _ = fetch(port, f"/_cache?key={uri}", method="POST", headers=bad)
+            assert s == 401, f"(d) wrong-password key purge status {s}"
+            still_hit(uri, base, tag, "(d) wrong password")
+            s, _, _ = fetch(port, "/_cache?all=1", method="POST")
+            assert s == 401, f"(a) unauthenticated purge-all status {s}"
+            still_hit(uri, base, tag, "(a) purge-all no credentials")
+
+            # (b) no-credential warm: the origin never sees the path
+            warm_tag = "authn-warm-unauth"
+            s, _, _ = fetch(port, f"/_cache?url=/c/{warm_tag}", method="POST")
+            assert s == 401, f"(b) unauthenticated warm status {s}"
+            s, _, _ = fetch(port, f"/_cache?url=/c/{warm_tag}", method="POST",
+                            headers=bad)
+            assert s == 401, f"(d) wrong-password warm status {s}"
+            time.sleep(0.5)             # a (wrongly) accepted warm is asynchronous
+            assert origin.hits_for(warm_tag) == 0, \
+                "(b) a refused warm still reached the origin"
+
+            # (c) no-credential autotune force: tune state unchanged
+            s, _, _ = fetch(port, "/_cache?action=autotune&value=1", method="POST")
+            assert s == 401, f"(c) unauthenticated autotune status {s}"
+            s, _, _ = fetch(port, "/_cache?action=autotune&value=1", method="POST",
+                            headers=bad)
+            assert s == 401, f"(d) wrong-password autotune status {s}"
+            assert tune() == tune_before, "(c) refused autotune changed the tune state"
+
+            # (f) CSRF-shaped GET mutations, unauthenticated then authenticated
+            warm_get = "authn-warm-get"
+            gets = (f"/_cache?key={uri}", "/_cache?all=1",
+                    f"/_cache?url=/c/{warm_get}", "/_cache?action=autotune&value=1")
+            for query in gets:
+                s, _, _ = fetch(port, query)
+                assert s == 401, f"(f) unauthenticated GET {query} status {s}"
+            for query in gets:
+                s, b, _ = fetch(port, query, headers=good)
+                assert s == 200, f"(f) authenticated GET {query} status {s}"
+                st = json.loads(b)
+                assert "autotuned_beta" in st and "cost_ms" in st, \
+                    f"(f) authenticated GET {query} is not the stats body: {b[:200]}"
+            time.sleep(0.5)
+            assert origin.hits_for(warm_get) == 0, "(f) a GET ?url= warmed the cache"
+            assert tune() == tune_before, "(f) a GET ?action=autotune changed the tune"
+            still_hit(uri, base, tag, "(f) GET mutations")
+
+            # (e) authenticated mutations succeed
+            s, b, _ = fetch(port, f"/_cache?key={uri}", method="POST", headers=good)
+            assert s == 200 and json.loads(b)["purged"] == 1, f"(e) purge: {s} {b}"
+            s, _, h = fetch(port, uri)
+            assert s == 200 and h.get("x-cache") != "HIT", \
+                f"(e) authenticated purge did not yield a fresh 200 ({s}, {h.get('x-cache')})"
+            assert origin.hits_for(tag) == base + 1, \
+                f"(e) post-purge read did not refill from the origin " \
+                f"({origin.hits_for(tag)} vs {base + 1})"
+            warm_ok = "authn-warm-ok"
+            s, b, _ = fetch(port, f"/_cache?url=/c/{warm_ok}", method="POST",
+                            headers=good)
+            assert s == 200 and json.loads(b)["warmed"] == 1, f"(e) warm: {s} {b}"
+            assert wait_for(lambda: origin.hits_for(warm_ok) == 1), \
+                "(e) authenticated warm never reached the origin"
+            time.sleep(0.2)
+            s, _, h = fetch(port, f"/c/{warm_ok}")
+            assert s == 200 and h.get("x-cache") == "HIT", \
+                f"(e) warm did not populate ({s}, {h.get('x-cache')})"
+            assert origin.hits_for(warm_ok) == 1, "(e) HIT after warm hit the origin"
+            s, b, _ = fetch(port, "/_cache?action=autotune&value=1", method="POST",
+                            headers=good)
+            assert s == 200, f"(e) authenticated autotune status {s}"
+            assert json.loads(b)["autotuned_beta"] > 0, \
+                f"(e) authenticated autotune published no verdict: {b}"
+    finally:
+        origin.reset_delay()
+        drain_origin(origin)
+
+
+def test_admin_behind_auth_basic(ng: Nginx, origin: Origin) -> None:
+    """HG-ADMIN-AUTHN-TEST: see _admin_authn_oracles (oracles a-f)."""
+    _admin_authn_oracles(ng, origin, True)
+
+
 _OUTCOME_FIELDS = ("stores", "refresh_successes", "refresh_failures",
                    "refreshes")
 
