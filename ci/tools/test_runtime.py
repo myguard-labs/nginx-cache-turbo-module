@@ -235,6 +235,10 @@ def run_all(ng: Nginx, origin: Origin,
     test_stale_windows_veto_credentialed_requests(ng, origin)        # HG-EQUIV-STALE-AUTH
     test_web_cache_deception_suffix(ng, origin)                      # HG-DECEPT-SUFFIX
     test_forwarded_host_proto_never_cross_served(ng, origin)         # HG-FWD-HOST-PROTO
+    test_default_status_policy_never_stores_errors(ng, origin)       # HG-STATUS-ERR-DEFAULT
+    test_nginx_generated_errors_never_cached(ng, origin)             # HG-STATUS-ERR-DEFAULT
+    test_default_status_policy_never_stores_redirects(ng, origin)    # HG-STATUS-3XX-DEFAULT
+    test_redirect_location_never_reflects_attacker_authority(ng, origin)  # HG-STATUS-REDIRECT-REFLECT
     test_original_target_headers_never_cross_served(ng, origin)      # HG-FWD-ORIGINAL-TARGET
     test_default_key_varies_by_host(ng)
     test_default_key_distinguishes_sessionids(ng)

@@ -39,7 +39,7 @@ class CallerOutcomeTests(unittest.TestCase):
             self.assertEqual(runtime._expected_roots(source, config), seen)
         # These additions extend the current roster; the historical 588-call
         # qualification remains evidence for its original caller only. The
-        # non-stats roster is pinned at 607: PR #710
+        # non-stats roster is pinned at 611: PR #710
         # (HG-URLFILE-CONFINE) adds 5 url_file confinement tests to 595, the
         # hg-urlfile follow-up adds test_warm_url_file_rejects_hardlink,
         # HG-EQUIV-BREAKER-AUTH adds test_breaker_open_vetoes_credentialed_stale
@@ -48,7 +48,11 @@ class CallerOutcomeTests(unittest.TestCase):
         # test_l2_promote_vetoes_credentialed_requests and HG-DECEPT-SUFFIX
         # adds test_web_cache_deception_suffix; HG-FWD-HOST-PROTO and
         # HG-FWD-ORIGINAL-TARGET add test_forwarded_host_proto_never_cross_served
-        # and test_original_target_headers_never_cross_served.
+        # and test_original_target_headers_never_cross_served; HG-STATUS-ERR-DEFAULT
+        # adds test_default_status_policy_never_stores_errors and
+        # test_nginx_generated_errors_never_cached; HG-STATUS-3XX-DEFAULT adds
+        # test_default_status_policy_never_stores_redirects; HG-STATUS-REDIRECT-REFLECT
+        # adds test_redirect_location_never_reflects_attacker_authority.
         stats_roots = (
             "test_admin_wire_contract",
             "test_admin_stats_capacity",
@@ -61,7 +65,7 @@ class CallerOutcomeTests(unittest.TestCase):
         )
         for name in stats_roots:
             self.assertEqual(full.count(name), 1, name)
-        self.assertEqual(len([name for name in full if name not in stats_roots]), 607)
+        self.assertEqual(len([name for name in full if name not in stats_roots]), 611)
 
     def test_manifest_rejects_unsupported_inactive_branch(self):
         source = b"def run_all():\n    if redis is not None:\n        arbitrary()\n"
