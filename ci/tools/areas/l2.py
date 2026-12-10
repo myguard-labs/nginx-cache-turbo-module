@@ -9,6 +9,7 @@ star-imports this module, so every test stays reachable as
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable
 
 from abort_fixture import (
@@ -17,6 +18,7 @@ from abort_fixture import (
     AbortSite,
     ColdWaitAnchor,
     FileAnchor,
+    H2Client,
     Http1Client,
     ProxyAnchor,
     WalkAnchor,
@@ -6631,3 +6633,204 @@ def test_l2_shutdown_memcached_get_hit_http1(
         ng: Nginx, origin: Origin, mc: MemcachedServer) -> None:
     run_shutdown_test(ng, origin, _memcached_get_abort_site(mc), "http1_hit",
                       hit=memcached_hit_reply)
+
+
+# --------------------------------------------------------------------------- #
+# HG-FOR-CONTROL-AUDIT-L2: one `cache_turbo audit:` line per admin mutation
+# that parks on an L2 walk (PR #729). The line is written once, from the
+# request's cleanup, so a walk that parks, completes, is cut off by the client
+# or is aborted mid-walk must still produce exactly one.
+# --------------------------------------------------------------------------- #
+
+_AUDIT_MARK = "cache_turbo audit: "
+_AUDIT_KEYS = ["action", "method", "client", "count", "status"]
+
+
+def _audit_since(node: Nginx, off: int) -> list[str]:
+    """Audit lines written to the node's error log since byte offset `off`."""
+    try:
+        with (node.root / "logs" / "error.log").open("rb") as fh:
+            fh.seek(off)
+            text = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return []
+    return [ln for ln in text.splitlines() if _AUDIT_MARK in ln]
+
+
+def _audit_exactly_one(node: Nginx, off: int, forbid: list[str]) -> dict[str, str]:
+    """Wait (bounded) for the audit line, then require exactly one in the log
+    slice written since `off`, in the fixed field shape, carrying none of the
+    `forbid` bytes (tag, key and query of the request)."""
+    scale = sanitizer_time_scale()
+    assert wait_for(lambda: _audit_since(node, off), timeout=10.0 * scale), \
+        "no audit line within the deadline"
+    time.sleep(0.3 * scale)        # a duplicate line would land in this window
+    lines = _audit_since(node, off)
+    assert len(lines) == 1, f"{len(lines)} audit lines, wanted 1: {lines!r}"
+    line = lines[0]
+    for needle in forbid:
+        assert needle not in line, f"audit line leaks {needle!r}: {line!r}"
+    fields = dict(kv.split("=", 1)
+                  for kv in line.split(_AUDIT_MARK, 1)[1].split(" "))
+    assert list(fields) == _AUDIT_KEYS, f"audit field shape: {line!r}"
+    return fields
+
+
+def _audit_forbid(uri: str) -> list[str]:
+    seed = _abort_walk_keys(ABORT_SSCAN_PREFIX, uri)[0][len(ABORT_SSCAN_PREFIX):]
+    return [_abort_tag(uri), seed, "?tag", "?all", ABORT_SSCAN_PREFIX]
+
+
+def test_l2_audit_tag_walk_completes_one_line(
+        ng: Nginx, origin: Origin, redis: RedisServer) -> None:
+    """A POST ?tag= that parks on the SSCAN walk and completes writes exactly
+    one audit line: count = members purged, status = the reply status."""
+    site = _sscan_walk_abort_site(redis)
+    with AbortRig(ng, site, "audit-done", 1) as rig:
+        uri = rig.uris[0]
+        off = _errlog_window_start(rig.node)
+        status, _, body = Http1Client(
+            rig.node.port, site.request_target(uri), site.method).read_response()
+        site.verify(rig, uri, status, body)
+        got = _audit_exactly_one(rig.node, off, _audit_forbid(uri))
+        assert got == {"action": "purge_tag", "method": "POST",
+                       "client": "127.0.0.1",
+                       "count": str(json.loads(body)["purged"]),
+                       "status": str(status)}, got
+        assert got["count"] == str(ABORT_WALK_KEYS), got
+
+
+def test_l2_audit_purge_all_walk_completes_one_line(
+        ng: Nginx, origin: Origin, redis: RedisServer) -> None:
+    """A POST ?all=1 with L2 configured, parked on the SCAN walk, completes:
+    exactly one audit line, count = the reply's "purged", status = reply."""
+    site = _scan_walk_abort_site(redis)
+    with AbortRig(ng, site, "audit-all", 1) as rig:
+        uri = rig.uris[0]
+        rig.anchor(uri)                        # writes this request's keys
+        off = _errlog_window_start(rig.node)
+        status, _, body = Http1Client(
+            rig.node.port, site.request_target(uri), site.method).read_response()
+        site.verify(rig, uri, status, body)
+        got = _audit_exactly_one(rig.node, off, _audit_forbid(uri) + ["all=1"])
+        assert got == {"action": "purge_all", "method": "POST",
+                       "client": "127.0.0.1",
+                       "count": str(json.loads(body)["purged"]),
+                       "status": str(status)}, got
+
+
+def test_l2_audit_tag_walk_http1_disconnect_one_line(
+        ng: Nginx, origin: Origin, redis: RedisServer) -> None:
+    """The client resets while the request is parked on the walk. An HTTP/1
+    request that is parked does not read its connection, so nginx learns of
+    the reset only when the walk answers: the reply status stands (200) and
+    the page is counted. Still exactly one line."""
+    site = _sscan_walk_abort_site(redis)
+    with AbortRig(ng, site, "audit-h1", 1) as rig:
+        uri = rig.uris[0]
+        anchor = rig.anchor(uri)
+        off = _errlog_window_start(rig.node)
+        client = Http1Client(rig.node.port, site.request_target(uri),
+                             site.method)
+        anchor.wait_parked()
+        client.abort_rst()
+        anchor.settle()
+        rig.node.wait_worker()
+        got = _audit_exactly_one(rig.node, off, _audit_forbid(uri))
+        assert (got["action"], got["method"], got["status"]) == \
+            ("purge_tag", "POST", "200"), got
+        assert got["count"] == str(ABORT_WALK_KEYS), got
+
+
+def test_l2_audit_tag_walk_http2_disconnect_499_one_line(
+        ng: Nginx, origin: Origin, redis: RedisServer) -> None:
+    """An HTTP/2 stream reset while the request is parked on the walk reaches
+    nginx at once: it finalizes the request with 499, and the audit line
+    written at cleanup carries status=499. Exactly one line."""
+    site = _sscan_walk_abort_site(redis)
+    with AbortRig(ng, site, "audit-h2", 1) as rig:
+        rig.node.require_http2()
+        uri = rig.uris[0]
+        anchor = rig.anchor(uri)
+        off = _errlog_window_start(rig.node)
+        h2 = H2Client(rig.node.h2_port)
+        h2.send_request(site.request_target(uri), site.method)
+        anchor.wait_parked()
+        h2.rst_stream()
+        anchor.settle()
+        h2.close()
+        rig.node.wait_worker()
+        got = _audit_exactly_one(rig.node, off, _audit_forbid(uri))
+        assert (got["action"], got["method"], got["status"]) == \
+            ("purge_tag", "POST", "499"), got
+        assert 0 <= int(got["count"]) <= ABORT_WALK_KEYS, got
+
+
+def test_l2_audit_tag_walk_aborted_on_page_two_counts_page_one(
+        ng: Nginx, origin: Origin, redis: RedisServer) -> None:
+    """A multi-page tag walk whose client resets (HTTP/2) after page 1 settled
+    and while page 2's SSCAN reply is held: one audit line with count = the
+    members of page 1 only and status=499 (CodeRabbit 4877243811: the count
+    is updated per settled page, not only by the terminal callback).
+
+    Page 2 is named by its SSCAN cursor, read from redis with the same
+    command the walk sends for page 1 (same set, same state), and held at the
+    proxy so the abort lands while page 2 is in flight."""
+    n = 700                                    # ~3 pages at COUNT 256
+    base = _sscan_walk_abort_site(redis)
+
+    def db(*args: str) -> str:
+        return redis.cli("-n", ABORT_SSCAN_DB, *args)
+
+    def fill_many(rig: AbortRig) -> None:
+        tkey = f"{ABORT_SSCAN_PREFIX}tag:{_abort_tag(rig.uris[0])}"
+        with socket.create_connection(("127.0.0.1", redis.port), 5) as s:
+            s.settimeout(20)
+            for args in (("SELECT", ABORT_SSCAN_DB),):
+                s.sendall(_resp(*args))
+                assert s.recv(64).startswith(b"+OK")
+            for lo in range(0, n, 350):
+                cmd, replies = b"", 0
+                for i in range(lo, min(lo + 350, n)):
+                    m = f"{ABORT_SSCAN_PREFIX}{i:064x}"
+                    cmd += _resp("SET", m, "v", "EX", "300")
+                    cmd += _resp("SADD", tkey, m)
+                    replies += 2
+                s.sendall(cmd)
+                buf = b""
+                while buf.count(b"\r\n") < replies:
+                    chunk = s.recv(65536)
+                    assert chunk, "redis closed mid-pipeline"
+                    buf += chunk
+
+    site = dataclasses.replace(base, arrange=fill_many)
+    scale = sanitizer_time_scale()
+    with AbortRig(ng, site, "audit-p2", 1) as rig:
+        try:
+            rig.node.require_http2()
+            uri = rig.uris[0]
+            tkey = f"{ABORT_SSCAN_PREFIX}tag:{_abort_tag(uri)}"
+            probe = db("SSCAN", tkey, "0", "COUNT", "256").split()
+            cursor, page1 = probe[0], len(probe) - 1
+            assert cursor != "0" and page1 > 0, \
+                f"fixture: the set did not span two pages: {probe[:3]}"
+            marker = _resp_args("SSCAN", tkey, cursor)     # page 2's SSCAN
+            rig.proxy.watch([marker])
+            rig.proxy.hold(marker, 1.5 * scale)
+            off = _errlog_window_start(rig.node)
+            h2 = H2Client(rig.node.h2_port)
+            h2.send_request(site.request_target(uri), site.method)
+            # Page 1 has settled (UNLINK answered and counted) before page 2's
+            # SSCAN is sent; its reply is the one held.
+            rig.proxy.wait_seen(marker, timeout=15.0)
+            h2.rst_stream()
+            time.sleep(0.05 * scale)
+            h2.close()
+            got = _audit_exactly_one(rig.node, off, _audit_forbid(uri))
+            assert (got["action"], got["method"], got["status"]) == \
+                ("purge_tag", "POST", "499"), got
+            assert got["count"] == str(page1), \
+                f"count {got['count']} != page-1 members {page1}: {got}"
+            rig.node.wait_worker()
+        finally:
+            db("FLUSHDB")

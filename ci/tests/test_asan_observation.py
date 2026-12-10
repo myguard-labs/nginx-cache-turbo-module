@@ -69,9 +69,10 @@ import test_runtime_base as base
 # HG-FOR-REASON-SAFE registers test_status_vars_carry_only_vocabulary: 632 -> 633.
 # HG-FOR-CANARY registers test_identity_probe_script: 633 -> 634.
 # HG-FOR-CONTROL-AUDIT registers test_admin_audit_log_lines: 634 -> 635.
+# HG-FOR-CONTROL-AUDIT-L2 registers 5 audit-line walk tests: 635 -> 640.
 ROSTER = {
-    "count": 635,
-    "sha256": "b35e9b748933544ad699e6b3c79473c0b76b26f60ff808212dc837cc027891e9",
+    "count": 640,
+    "sha256": "3a1e642698911d3f49af2d25b430f8da681708797b7ab612111f738836a22497",
 }
 
 PROBE = r"""
