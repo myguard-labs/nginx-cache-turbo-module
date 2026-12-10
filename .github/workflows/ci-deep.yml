@@ -1,4 +1,4 @@
-# sync-sha: 7c2e4477fb5e32ae167fc8130af29b680dd8908349fed8a820fdc23b906c4df6
+# sync-sha: 5de572003beef61584b37019d7b984c4b83d4b0427b753bf6497ecf43ef603f5
 name: CI Deep
 
 # Exhaustive dynamic analysis — monthly cron + on-demand only, NEVER on PR.
@@ -45,9 +45,6 @@ on:
     # Monthly, day 5 @ 03:30 UTC — staggered per repo so ci-deep runs
     # don't pile up on the shared self-hosted runners.
     - cron: "30 3 5 * *"
-    # Temporary CI-D3-NOTIFY-PROOF control (2026-12-10 02:17 UTC), removed by
-    # the follow-up revert PR.
-    - cron: "17 2 10 12 *"
   workflow_dispatch:
     inputs:
       fuzz_seconds:
@@ -88,10 +85,7 @@ jobs:
         continue-on-error: true
         env:
           SOAK_ITERATIONS_INPUT: ${{ github.event.inputs.soak_iterations || 8 }}
-          CI_D3_NOTIFY_CONTROL: ${{ github.event.schedule == '17 2 10 12 *' }}
         run: |
-          # Temporary CI-D3-NOTIFY-PROOF control: removed by the revert PR.
-          if [ "$CI_D3_NOTIFY_CONTROL" = true ]; then echo "::error::temporary CI-D3-NOTIFY-PROOF control: deliberate scheduled failure"; exit 2; fi
           # Fail closed before any expensive work: the lane limits are proven
           # only up to 12 repetitions (test_deep_lanes.py SOAK_CHECKED).
           case "$SOAK_ITERATIONS_INPUT" in
