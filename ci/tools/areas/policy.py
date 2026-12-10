@@ -3729,3 +3729,192 @@ def test_original_target_headers_never_cross_served(ng: Nginx,
     for hname, hval in attack.items():
         s, b, _h = fetch(origin.port, "/fwd-ot/direct", headers={hname: hval})
         assert s == 200 and b == "ADMIN-SECRET-PANEL\n", (hname, s, b)
+
+
+# HG-STATUS-ERR-DEFAULT: with the default status policy (a 200 TTL and no
+# status-code line) an error is never stored. The origin answers /sxdef/<code>
+# with exactly <code>; /sxpos/ opts into `cache_turbo_valid 404 1m`.
+SX_ERROR_CODES = (400, 401, 403, 404, 405, 410, 421, 429, 500, 503)
+
+
+def _sx_assert_not_stored(prefix: str, ng: Nginx, origin: Origin,
+                          code: int) -> None:
+    path = f"{prefix}{code}"
+    base = origin.hits_for(path)
+    got = [fetch_raw(ng.port, path) for _ in range(2)]
+    for i, (status, body, hdr) in enumerate(got):
+        assert status == code, (code, i, status)
+        assert body.startswith(f"sx-{code}-"), (code, i, body)
+        assert hdr.get("x-ct-status") != "HIT" and \
+            hdr.get("x-cache") != "HIT", (code, i, hdr)
+    assert got[0][1] != got[1][1], (code, "second body is a replay", got)
+    assert origin.hits_for(path) - base == 2, (
+        code, "origin not contacted twice", origin.hits_for(path) - base)
+
+
+def test_default_status_policy_never_stores_errors(ng: Nginx,
+                                                   origin: Origin) -> None:
+    """HG-STATUS-ERR-DEFAULT: on a location with the default status policy an
+    origin 400/401/403/404/405/410/421/429/500/503 is never stored: two GETs of
+    one URL both reach the origin and neither is a HIT. Positive control: a
+    location with `cache_turbo_valid 404 1m` stores the same 404."""
+    for code in SX_ERROR_CODES:
+        _sx_assert_not_stored(f"/sxdef/err-{os.getpid()}-", ng, origin, code)
+    path = f"/sxpos/err-{os.getpid()}-404"
+    base = origin.hits_for(path)
+    s1, b1, h1 = fetch_raw(ng.port, path)
+    s2, b2, h2 = fetch_raw(ng.port, path)
+    assert s1 == 404 and s2 == 404, (s1, s2)
+    assert h1.get("x-ct-status") == "MISS", h1
+    assert h2.get("x-ct-status") == "HIT" and h2.get("x-cache") == "HIT", h2
+    assert b1 == b2 and b1.startswith("sx-404-"), (b1, b2)
+    assert origin.hits_for(path) - base == 1, origin.hits_for(path) - base
+
+
+def _sx_raw_exchange(port: int, payload: bytes, body_after: bytes = b"") \
+        -> tuple[int, str]:
+    """One raw HTTP/1.1 exchange (status, header block) for the requests a
+    client library refuses to build: an oversized request line or header, a
+    declared body past client_max_body_size."""
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+        sock.sendall(payload)
+        if body_after:
+            try:
+                sock.sendall(body_after)
+            except OSError:
+                pass            # nginx may already have answered and closed
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+    head = data.split(b"\r\n\r\n", 1)[0].decode("latin-1")
+    return int(head.split(" ", 2)[1]), head
+
+
+def test_nginx_generated_errors_never_cached(ng: Nginx, origin: Origin) -> None:
+    """HG-STATUS-ERR-DEFAULT: nginx-generated 413/414/header-too-large and
+    limit_req/limit_conn rejections on a default-policy cache_turbo location
+    never poison the URL: the next legitimate request is a MISS that reaches
+    the origin, answers 200 and is then cached normally. Runs a private
+    one-worker nginx (small header buffers, 1k body cap, request/connection
+    limits keyed on X-Lim) in front of the shared origin."""
+    import pathlib
+    import tempfile
+
+    port = ng.port + PORT_OFFSETS["status_err_node"]
+    load = f"load_module {ng.module};\n" if ng.module else ""
+    loc = ("cache_turbo sxerr; cache_turbo_key $arg_k; cache_turbo_valid 30s; "
+           "add_header X-CT-Status $cache_turbo_status always; "
+           f"proxy_pass http://127.0.0.1:{ng.origin_port};")
+    with tempfile.TemporaryDirectory(prefix="status-err-") as directory:
+        root = pathlib.Path(directory)
+        root.chmod(0o755)
+        (root / "logs").mkdir()
+        config = root / "nginx.conf"
+        config.write_text(
+            f"{load}pid {root}/nginx.pid; daemon off; worker_processes 1;\n"
+            f"error_log {root}/error.log notice;\nevents {{}}\nhttp {{\n"
+            "  access_log off;\n"
+            "  client_header_buffer_size 1k;\n"
+            "  large_client_header_buffers 2 1k;\n"
+            "  client_max_body_size 1k;\n"
+            "  limit_req_zone $http_x_lim zone=sxreq:1m rate=1r/m;\n"
+            "  limit_req_status 429;\n"
+            "  limit_conn_zone $http_x_lim zone=sxconn:1m;\n"
+            "  cache_turbo_zone name=sxerr 2m;\n"
+            f"  server {{\n    listen 127.0.0.1:{port};\n"
+            f"    location /gen/ {{ {loc} }}\n"
+            f"    location /lreq/ {{ limit_req zone=sxreq; {loc} }}\n"
+            f"    location /lconn/ {{ limit_conn sxconn 1; {loc} }}\n"
+            "  }\n}\n")
+        command = ng.runner + [str(ng.binary), "-p", directory, "-c", str(config)]
+        with (root / "stderr.log").open("w") as stderr:
+            process = subprocess.Popen(command, stdout=subprocess.DEVNULL,
+                                       stderr=stderr)
+        holder = None
+        try:
+            for _ in range(100):
+                try:
+                    fetch(port, "/gen/ready?k=ready")
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            else:
+                raise AssertionError(
+                    "status-error server did not start: rc="
+                    f"{process.poll()} "
+                    + (root / "stderr.log").read_text()[-400:])
+
+            def follow_up(label: str, path: str, needle: str) -> None:
+                base = origin.hits_for(needle)
+                s1, b1, h1 = fetch(port, path)
+                assert s1 == 200, (label, "follow-up status", s1, b1)
+                assert h1.get("x-ct-status") == "MISS", (label, h1)
+                assert origin.hits_for(needle) - base == 1, (
+                    label, "follow-up did not reach the origin")
+                s2, b2, h2 = fetch(port, path)
+                assert s2 == 200 and b2 == b1, (label, s2, b2, b1)
+                assert h2.get("x-ct-status") == "HIT", (label, h2)
+                assert origin.hits_for(needle) - base == 1, (
+                    label, "control: a 200 must cache on this location")
+
+            host = b"Host: 127.0.0.1\r\nConnection: close\r\n"
+            # 413: a declared body over client_max_body_size.
+            tag = f"b413-{os.getpid()}"
+            status, head = _sx_raw_exchange(
+                port, f"GET /gen/x?k={tag} HTTP/1.1\r\n".encode() + host
+                + b"Content-Length: 4096\r\n\r\n", b"b" * 4096)
+            assert status == 413, (status, head)
+            follow_up("413", f"/gen/x?k={tag}", tag)
+            # 414: a request line past the header buffer.
+            tag = f"u414-{os.getpid()}"
+            status, head = _sx_raw_exchange(
+                port, f"GET /gen/x?k={tag}&pad={'a' * 2000} HTTP/1.1\r\n"
+                .encode() + host + b"\r\n")
+            assert status == 414, (status, head)
+            follow_up("414", f"/gen/x?k={tag}", tag)
+            # header line past the header buffer (400 on this nginx; the
+            # packet's 431 class: refuse by size, never store).
+            tag = f"h431-{os.getpid()}"
+            status, head = _sx_raw_exchange(
+                port, f"GET /gen/x?k={tag} HTTP/1.1\r\n".encode() + host
+                + b"X-Pad: " + b"a" * 2000 + b"\r\n\r\n")
+            assert status in (400, 431), (status, head)
+            follow_up("431", f"/gen/x?k={tag}", tag)
+            # limit_req: drain the X-Lim bucket, then the keyed request is
+            # rejected; the unkeyed follow-up is not limited.
+            fetch(port, "/lreq/x?k=lr-prime", headers={"X-Lim": "lr"})
+            tag = f"lr429-{os.getpid()}"
+            status, _, _ = fetch(port, f"/lreq/x?k={tag}",
+                                 headers={"X-Lim": "lr"})
+            assert status == 429, status
+            follow_up("limit_req", f"/lreq/x?k={tag}", tag)
+            # limit_conn: hold the one X-Lim slot with a stalled POST body.
+            holder = socket.create_connection(("127.0.0.1", port), timeout=10)
+            holder.sendall(b"POST /lconn/hold?k=hold HTTP/1.1\r\n" + host
+                           + b"X-Lim: lc\r\nContent-Length: 100\r\n\r\n"
+                           + b"h" * 10)
+            for _ in range(100):
+                probe, _, _ = fetch(port, "/lconn/probe?k=probe",
+                                    headers={"X-Lim": "lc"})
+                if probe == 503:
+                    break
+                time.sleep(0.05)
+            else:
+                raise AssertionError("limit_conn slot was never held")
+            tag = f"lc503-{os.getpid()}"
+            status, _, _ = fetch(port, f"/lconn/x?k={tag}",
+                                 headers={"X-Lim": "lc"})
+            assert status == 503, status
+            follow_up("limit_conn", f"/lconn/x?k={tag}", tag)
+        finally:
+            if holder is not None:
+                holder.close()
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()

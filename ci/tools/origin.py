@@ -382,6 +382,23 @@ class Origin:
                 except BrokenPipeError:
                     pass
 
+            def _status_response(self, n: int) -> None:
+                """HG-STATUS-*: /sxdef/<code> and /sxpos/<code> answer exactly
+                <code> with a per-contact body; a 3xx carries a Location. The
+                code is the path part after its last dash (path part only)."""
+                code = int(self.path.split("?", 1)[0].rsplit("-", 1)[1])
+                body = f"sx-{code}-{n}\n".encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                if 300 <= code < 400:
+                    self.send_header("Location", f"/dest-{n}")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except BrokenPipeError:
+                    pass
+
             def do_HEAD(self):
                 # A HEAD must reach the origin (no body); the module must NOT
                 # store it as the GET entry.
@@ -1446,6 +1463,9 @@ class Origin:
                     return
                 if self.path.startswith(("/fwd-hp/", "/fwd-ot/")):
                     self._fwd_response()
+                    return
+                if self.path.startswith(("/sxdef/", "/sxpos/")):
+                    self._status_response(n)
                     return
                 body = self._request_gate_observation(n)
                 if body is None:

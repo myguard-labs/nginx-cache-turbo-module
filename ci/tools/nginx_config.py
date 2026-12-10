@@ -107,6 +107,9 @@ PORT_OFFSETS: dict[str, int] = {
     "hostile_l2_memcached": 36,
     "hostile_l2_harvest": 37,
     "hostile_l2_origin": 39,
+    # HG-STATUS-ERR-DEFAULT: test_nginx_generated_errors_never_cached() runs
+    # its own one-worker nginx here (small header buffers, body cap, limits).
+    "status_err_node": 43,
     # areas/admin.py: short-lived one-purpose nginx instances.
     "admin_zone_names": 55,      # test_admin_raw_zone_labels()
     "admin_reload": 56,          # test_admin_stats_reload_restart() isolated server
@@ -4590,6 +4593,24 @@ def _conf_12(origin_port) -> str:
             cache_turbo_valid      30s;
             add_header             X-CT-Status $cache_turbo_status always;
 {trusted_hop_template()}
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+
+        # HG-STATUS-ERR-DEFAULT / HG-STATUS-3XX-DEFAULT: /sxdef/ has the
+        # default status policy (cache_turbo + a 200 TTL only, no status-code
+        # line); /sxpos/ opts into 404 caching as the positive control. The
+        # origin answers /sxdef/<code> and /sxpos/<code> with exactly <code>.
+        location /sxdef/ {{
+            cache_turbo            main;
+            cache_turbo_valid      30s;
+            add_header             X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+        location /sxpos/ {{
+            cache_turbo            main;
+            cache_turbo_valid      30s;
+            cache_turbo_valid      404 1m;
+            add_header             X-CT-Status $cache_turbo_status always;
             proxy_pass http://127.0.0.1:{origin_port};
         }}
 

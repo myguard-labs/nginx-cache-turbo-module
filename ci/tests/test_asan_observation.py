@@ -41,9 +41,11 @@ import test_runtime_base as base
 # HG-FWD-HOST-PROTO and HG-FWD-ORIGINAL-TARGET register
 # test_forwarded_host_proto_never_cross_served and
 # test_original_target_headers_never_cross_served: 613 -> 615.
+# HG-STATUS-ERR-DEFAULT registers test_default_status_policy_never_stores_errors
+# and test_nginx_generated_errors_never_cached: 615 -> 617.
 ROSTER = {
-    "count": 615,
-    "sha256": "30b987109b1c76c5d90c6fc0f1068d2a09444d7e71c3d896c8421c43912f84ea",
+    "count": 617,
+    "sha256": "278170617218d45be460794ead00bc0c886029a19703d113a2445d966f9d5663",
 }
 
 PROBE = r"""
