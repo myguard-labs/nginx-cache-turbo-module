@@ -110,6 +110,10 @@ PORT_OFFSETS: dict[str, int] = {
     # HG-STATUS-ERR-DEFAULT: test_nginx_generated_errors_never_cached() runs
     # its own one-worker nginx here (small header buffers, body cap, limits).
     "status_err_node": 43,
+    # HG-AUTHORITY-SCHEME-PORT / -HOST-FORMS: policy.py private nginx with
+    # one zone behind two listen ports (+43 above is status_err_node).
+    "authority_node_a": 44,
+    "authority_node_b": 45,
     # areas/admin.py: short-lived one-purpose nginx instances.
     "admin_zone_names": 55,      # test_admin_raw_zone_labels()
     "admin_reload": 56,          # test_admin_stats_reload_restart() isolated server
