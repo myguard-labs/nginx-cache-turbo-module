@@ -1371,6 +1371,50 @@ def test_l2_sie_serve_survives_l1_purge(ng: Nginx, origin: Origin,
         drain_origin(origin)
 
 
+def test_security_nav_headers_replay_byte_identical_l2(
+        ng: Nginx, origin: Origin, redis: RedisServer) -> None:
+    """HG-HDR-REPLAY-L2 (row 11): the same oracle as the L1 leg, but the HIT is
+    an L2 promote. Prime stores L1+L2; an L1-only purge (the /_cache endpoint
+    has no cache_turbo_redis, so it cannot reach Redis) leaves only the Redis
+    blob; the next request must be served from L2 (zone l2_hits +1, origin not
+    contacted) with every WWW-Authenticate / CSP / Report-To /
+    Reporting-Endpoints / Refresh / Link line exactly once and byte-identical
+    to the origin value, no added header beyond X-Cache/Age/Accept-Ranges, the
+    same body, and no redirect. A follow-up L1 HIT must match too.
+
+    Negative control: a staged test-side mutant that compares against an
+    altered Link value (or expects Refresh twice) fails the commit hook."""
+    import json
+    uri = "/l2/hdrreplay-l2"
+    key = l2_key(uri)
+    redis.cli("DEL", key, lock_key(uri))
+
+    miss = fetch_header_pairs(ng.port, uri)
+    assert not any(k.lower() == "x-cache" for k, _ in miss[2]), \
+        f"prime was not a MISS: {miss[2]!r}"
+    assert wait_for(lambda: redis.cli("EXISTS", key) == "1"), \
+        "object never written to L2"
+
+    s, b, _ = fetch(ng.port, f"/_cache?key={uri}", method="POST")
+    assert s == 200 and json.loads(b)["purged"] == 1, f"L1 purge result: {s} {b}"
+    assert redis.cli("EXISTS", key) == "1", \
+        "L1-only purge deleted the L2 key (test setup broken)"
+
+    origin_before = origin.hits_for("hdrreplay-l2")
+    l2_before = _admin_stat(ng, "l2_hits")
+    hit = fetch_header_pairs(ng.port, uri)
+    assert [v for k, v in hit[2] if k.lower() == "x-cache"] == ["HIT"], \
+        f"L2 promote was not a HIT: {hit[2]!r}"
+    assert origin.hits_for("hdrreplay-l2") == origin_before, \
+        "L2 promote reached the origin"
+    assert _admin_stat(ng, "l2_hits") == l2_before + 1, \
+        "HIT was not served from L2 (l2_hits did not move by 1)"
+    assert_hdr_replay_identical(miss, hit, "L2")
+
+    again = fetch_header_pairs(ng.port, uri)          # now an L1 HIT
+    assert_hdr_replay_identical(miss, again, "L2-then-L1")
+
+
 def test_l2_stale_refetch_does_not_stall_on_lock(ng: Nginx, origin: Origin,
                                                  redis: RedisServer) -> None:
     """V-HANG-2: a request that finds an entry past its stored stale window must

@@ -62,9 +62,11 @@ import test_runtime_base as base
 # HG-CARD-TELEMETRY registers test_metadata_nodes_key_nodes_created: 627 -> 628.
 # HG-HDR-REPLAY-L1 registers
 # test_security_nav_headers_replay_byte_identical_l1: 628 -> 629.
+# HG-HDR-REPLAY-L2 registers
+# test_security_nav_headers_replay_byte_identical_l2: 629 -> 630.
 ROSTER = {
-    "count": 629,
-    "sha256": "1d5311ae633785229e9c6dd3e920ef1326ccb1c906655794bc46671dd591a964",
+    "count": 630,
+    "sha256": "86556420c9679e29417ba52f644aeb6c4a281cf3dfdbe67f6ca6acaf31d477c3",
 }
 
 PROBE = r"""
