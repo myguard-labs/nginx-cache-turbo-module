@@ -80,6 +80,7 @@ def run_all(ng: Nginx, origin: Origin,
     test_compressed_edge_identity_capture(ng)
     test_header_fidelity(ng)
     test_downstream_charset_conversion_repeats_on_hit(ng)
+    test_security_nav_headers_replay_byte_identical_l1(ng, origin)  # HG-HDR-REPLAY-L1
     if ng.fault_injection:
         test_restore_allocation_failure_fails_closed(ng, origin)
         test_file_backed_delegate_never_stores(ng, origin)

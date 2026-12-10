@@ -614,6 +614,30 @@ def test_header_fidelity(ng: Nginx) -> None:
         f"custom header lost: {h.get('x-backend')}"
 
 
+def test_security_nav_headers_replay_byte_identical_l1(
+        ng: Nginx, origin: Origin) -> None:
+    """HG-HDR-REPLAY-L1 (row 11): an origin 200 carrying WWW-Authenticate,
+    Content-Security-Policy, Report-To, Reporting-Endpoints, Refresh and Link
+    is replayed by an L1 HIT with each header exactly once and byte-identical
+    to the origin/MISS value (commas, quotes and a multi-challenge
+    WWW-Authenticate included), no added header beyond X-Cache/Age, the same
+    200 body, no Location, and no second origin request.
+
+    Negative control: make the origin emit one header twice on a refill (or
+    `proxy_hide_header` one of them) and the oracle is red by exit code."""
+    path = "/c/hdrreplay-l1"
+    miss = fetch_header_pairs(ng.port, path)
+    assert not any(k.lower() == "x-cache" for k, _ in miss[2]), \
+        f"prime was not a MISS: {miss[2]!r}"
+    before = origin.hits_for("hdrreplay-l1")
+    hit = fetch_header_pairs(ng.port, path)
+    assert [v for k, v in hit[2] if k.lower() == "x-cache"] == ["HIT"], \
+        f"second request was not a HIT: {hit[2]!r}"
+    assert origin.hits_for("hdrreplay-l1") == before, \
+        "HIT reached the origin"
+    assert_hdr_replay_identical(miss, hit, "L1")
+
+
 def test_downstream_charset_conversion_repeats_on_hit(ng: Nginx) -> None:
     """AUD30 preservation: cache pre-conversion windows-1251 bytes and typed
     source-charset metadata, then make nginx convert independently on MISS and
