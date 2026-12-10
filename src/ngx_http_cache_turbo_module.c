@@ -5922,6 +5922,14 @@ ngx_http_cache_turbo_init(ngx_conf_t *cf)
     }
     *h = ngx_http_cache_turbo_precontent_handler;
 
+    /* HG-FOR-CONTROL-AUDIT: arm the admin/PURGE audit record before ACCESS,
+     * so an allow/deny or auth_basic denial is audited too. */
+    h = ngx_array_push(&cmcf->phases[NGX_HTTP_PREACCESS_PHASE].handlers);
+    if (h == NULL) {
+        return NGX_ERROR;
+    }
+    *h = ngx_http_cache_turbo_audit_preaccess_handler;
+
     if (ngx_http_cache_turbo_filter_chain_init() != NGX_OK) {
         return NGX_ERROR;
     }

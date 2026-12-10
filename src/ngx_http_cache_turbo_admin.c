@@ -95,6 +95,7 @@ typedef struct {
  * count as they learn them. */
 typedef struct {
     ngx_http_request_t  *request;
+    const char          *method;   /* fixed label captured when armed */
     ngx_uint_t           action;
     ngx_uint_t           count;
 } ngx_http_cache_turbo_audit_t;
@@ -142,8 +143,8 @@ ngx_http_cache_turbo_audit_method(ngx_http_request_t *r)
  * cleared: same file, level and next-chain, but no request context, so no
  * key, tag, url, url_file path, query, cookie or header byte can reach it. */
 static void
-ngx_http_cache_turbo_audit_write(ngx_http_request_t *r, ngx_uint_t action,
-    ngx_uint_t count, ngx_uint_t status)
+ngx_http_cache_turbo_audit_write(ngx_http_request_t *r, const char *method,
+    ngx_uint_t action, ngx_uint_t count, ngx_uint_t status)
 {
     ngx_log_t  log;
 
@@ -160,8 +161,7 @@ ngx_http_cache_turbo_audit_write(ngx_http_request_t *r, ngx_uint_t action,
     ngx_log_error(NGX_LOG_NOTICE, &log, 0,
                   "cache_turbo audit: action=%s method=%s client=%V "
                   "count=%ui status=%ui",
-                  ngx_http_cache_turbo_audit_actions[action],
-                  ngx_http_cache_turbo_audit_method(r),
+                  ngx_http_cache_turbo_audit_actions[action], method,
                   &r->connection->addr_text, count, status);
 }
 
@@ -173,7 +173,7 @@ ngx_http_cache_turbo_audit_cleanup(void *data)
     ngx_http_request_t            *r;
 
     r = a->request;
-    ngx_http_cache_turbo_audit_write(r, a->action, a->count,
+    ngx_http_cache_turbo_audit_write(r, a->method, a->action, a->count,
         r->err_status ? (ngx_uint_t) r->err_status : r->headers_out.status);
 }
 
@@ -194,7 +194,9 @@ ngx_http_cache_turbo_audit_find(ngx_http_request_t *r)
 
 
 /* Arm the audit record for this request. Idempotent (an error_page redirect
- * back into the same handler keeps the one record). If the record cannot be
+ * or internal redirect keeps the one record, and an UNKNOWN re-arm keeps an
+ * action already set). The method label is fixed here: error_page rewrites
+ * r->method to GET before the cleanup runs. If the record cannot be
  * allocated the line is written at once with status 500, which is the status
  * every caller then returns. */
 ngx_int_t
@@ -205,19 +207,23 @@ ngx_http_cache_turbo_audit_begin(ngx_http_request_t *r, ngx_uint_t action)
 
     a = ngx_http_cache_turbo_audit_find(r);
     if (a != NULL) {
-        a->action = action;
+        if (action != NGX_HTTP_CACHE_TURBO_AUDIT_UNKNOWN) {
+            a->action = action;
+        }
         return NGX_OK;
     }
 
     cln = ngx_http_cleanup_add(r, sizeof(ngx_http_cache_turbo_audit_t));
     if (cln == NULL) {
-        ngx_http_cache_turbo_audit_write(r, action, 0,
+        ngx_http_cache_turbo_audit_write(r, ngx_http_cache_turbo_audit_method(r),
+                                         action, 0,
                                          NGX_HTTP_INTERNAL_SERVER_ERROR);
         return NGX_ERROR;
     }
 
     a = cln->data;
     a->request = r->main;
+    a->method = ngx_http_cache_turbo_audit_method(r);
     a->action = action;
     a->count = 0;
     cln->handler = ngx_http_cache_turbo_audit_cleanup;
@@ -250,7 +256,55 @@ ngx_http_cache_turbo_audit_count(ngx_http_request_t *r, ngx_uint_t count)
 }
 
 
-/* Admin entry: GET/HEAD stats reads are not audited; every other method is. */
+/* PREACCESS arm. An ACCESS-phase denial (allow/deny, auth_basic,
+ * auth_request) finalizes the request before the admin content handler or
+ * the PURGE precontent handler runs, so the record is armed here, after
+ * location selection and before any access check: a denied attempt logs
+ * action=unknown with its final 401/403. Runs for every request, so an
+ * ordinary location declines on the two loc-conf flags with no allocation
+ * and no argument parse. */
+ngx_int_t
+ngx_http_cache_turbo_audit_preaccess_handler(ngx_http_request_t *r)
+{
+    ngx_http_cache_turbo_loc_conf_t  *clcf;
+
+    clcf = ngx_http_get_module_loc_conf(r, ngx_http_cache_turbo_module);
+
+    if (!clcf->admin && !clcf->purge) {
+        return NGX_DECLINED;
+    }
+
+    if (r != r->main) {
+        return NGX_DECLINED;
+    }
+
+    if (clcf->admin) {
+        if (clcf->admin_zone == NULL
+            || (r->method & (NGX_HTTP_GET|NGX_HTTP_HEAD)))
+        {
+            return NGX_DECLINED;
+        }
+
+    } else if (!clcf->enable || clcf->shm_zone == NULL
+               || r->method_name.len != sizeof("PURGE") - 1
+               || ngx_strncmp(r->method_name.data, "PURGE",
+                              sizeof("PURGE") - 1) != 0)
+    {
+        return NGX_DECLINED;
+    }
+
+    if (ngx_http_cache_turbo_audit_begin(r, NGX_HTTP_CACHE_TURBO_AUDIT_UNKNOWN)
+        != NGX_OK)
+    {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    return NGX_DECLINED;
+}
+
+
+/* Admin entry: GET/HEAD stats reads are not audited; every other method is.
+ * The PREACCESS arm normally created the record already; this keeps it. */
 static ngx_int_t
 ngx_http_cache_turbo_admin_audit_begin(ngx_http_request_t *r)
 {

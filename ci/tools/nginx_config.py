@@ -1774,6 +1774,24 @@ def _conf_01(dsn_loc, fault_loc, mc_loc, origin_port, port, redis_loc, root, sk_
             cache_turbo_purge    on;
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
+        # ... and one whose ACCESS phase denies every PURGE (403 audited).
+        location /auditpd/ {{
+            cache_turbo          main;
+            cache_turbo_key      $uri;
+            cache_turbo_purge    on;
+            deny all;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+        # An admin location whose 400 goes through a URI error_page (which
+        # rewrites the method to GET); the audit line keeps the client's.
+        location = /_cache_auditep {{
+            cache_turbo_admin    main;
+            error_page 400 /auditerr;
+        }}
+        location = /auditerr {{
+            internal;
+            return 200 "audit-error-page\n";
+        }}
 
         # Dedicated long-TTL fixture for the 500-request contention probe.
         # Under ASan on a loaded runner, a 30s entry can expire during the

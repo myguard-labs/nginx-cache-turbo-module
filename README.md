@@ -2882,8 +2882,8 @@ http {
 #### Admin audit log
 
 Every admin request other than `GET`/`HEAD` (purge, warm, autotune, and the
-`400`/`405`/`4xx`/`5xx` rejections of those) and every location `PURGE`
-request writes exactly one line to the location's `error_log` at `notice`
+`400`/`405`/`4xx`/`5xx` rejections of those, including an `allow`/`deny` or
+`auth_basic` denial) and every location `PURGE` request writes exactly one line to the location's `error_log` at `notice`
 level, once the final status is known (a parked L2 walk or a `url_file`
 thread-pool read logs at completion, not at dispatch). `GET`/`HEAD` stats
 reads are not logged.
@@ -2896,8 +2896,10 @@ cache_turbo audit: action=<purge_all|purge_key|purge_tag|warm|warm_file|autotune
 - `count` is the number of entries purged, the number of warm subrequests
   fired, `1` for an applied autotune, and `0` otherwise.
 - `action=unknown` is a mutation method without a recognised verb (the
-  no-action `400`, or a `405` method); `method=OTHER` is any method outside
-  the fixed set.
+  no-action `400`, or a `405` method) or an attempt the access phase denied
+  (`allow`/`deny`, `auth_basic`: status `401`/`403`) before the verb was
+  read; `method=OTHER` is any method outside the fixed set. `method` is the
+  method the client sent, also when an `error_page` redirect answered it.
 - Redaction: the line never carries the key, tag, url, `url_file` path,
   query string, cookies, `Authorization` or any other header. It is written
   without the request context nginx normally appends to error-log lines

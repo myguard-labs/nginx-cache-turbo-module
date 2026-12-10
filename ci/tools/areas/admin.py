@@ -12,6 +12,7 @@ from __future__ import annotations
 import collections
 import collections.abc
 import contextlib
+import pathlib
 
 # Underscore-prefixed names are NOT re-exported by `import *`, so the
 # private helpers this module actually calls are imported explicitly.
@@ -1709,13 +1710,15 @@ def _basic(user: str, password: str) -> dict:
 
 
 @contextlib.contextmanager
-def _authn_server(ng: Nginx, auth: bool = True) -> collections.abc.Iterator[int]:
+def _authn_server(ng: Nginx, auth: bool = True
+                  ) -> collections.abc.Iterator[tuple[int, pathlib.Path]]:
     """Private one-worker nginx on its own port: zone `authn` served by a
     cached location (/c/) and an autotune location (/ats/), administered at
     /_cache. With auth=True the admin location sits behind core auth_basic
     (access phase, before the module's content handler); the htpasswd file is
     written into the run's temp dir with a {PLAIN} entry. auth=False is the
-    negative-control config (HG-ADMIN-AUTHN-TEST). Shutdown rc is checked."""
+    negative-control config (HG-ADMIN-AUTHN-TEST). Yields (port, root); the
+    notice-level error log is root/error.log. Shutdown rc is checked."""
     import pathlib
     import subprocess
     import sys
@@ -1768,7 +1771,7 @@ def _authn_server(ng: Nginx, auth: bool = True) -> collections.abc.Iterator[int]
                 time.sleep(0.05)
             else:
                 raise AssertionError("isolated admin-authn nginx did not start")
-            yield port
+            yield port, root
         finally:
             failed = sys.exc_info()[0] is not None
             returncode = _stop_admin_server(process)
@@ -1808,7 +1811,7 @@ def _admin_authn_oracles(ng: Nginx, origin: Origin, auth: bool) -> None:
     bad = _basic(_AUTHN_USER, "wrong-password")
     origin.delay = 0.04
     try:
-        with _authn_server(ng, auth) as port:
+        with _authn_server(ng, auth) as (port, _root):
             def tune() -> tuple:
                 s, b, _ = fetch(port, "/_cache", headers=good if auth else None)
                 assert s == 200, f"authenticated stats status {s}"
@@ -2681,21 +2684,30 @@ def _audit_parse(line: str) -> dict[str, str]:
 
 
 def _audit_request(ng: Nginx, path: str, method: str, marker: str,
-                   want: dict[str, object]) -> tuple[int, str]:
+                   want: dict[str, object], port: int | None = None,
+                   log: pathlib.Path | None = None) -> tuple[int, str]:
     """Send one request carrying `marker` in a Cookie, an Authorization and a
     custom header (the caller also puts it into the query/key/tag/url/path),
     then require exactly one new audit line with the expected fields and none
-    of the marker bytes."""
-    log0 = _errlog_window_start(ng)
-    s, b, _ = fetch(ng.port, path, method=method, headers={
+    of the marker bytes. `port`/`log` select another server and its error log
+    (default: the harness server and root/logs/error.log)."""
+    log = log or ng.root / "logs" / "error.log"
+    log0 = log.stat().st_size if log.exists() else 0
+
+    def since() -> str:
+        with log.open("rb") as fh:
+            fh.seek(log0)
+            return fh.read().decode("utf-8", "replace")
+
+    s, b, _ = fetch(port or ng.port, path, method=method, headers={
         "Cookie": f"sid={marker}-cookie",
         "Authorization": f"Bearer {marker}-token",
         "X-Audit-Probe": f"{marker}-header",
     })
-    assert wait_for(lambda: _audit_lines(_errlog_since(ng, log0))), \
+    assert wait_for(lambda: _audit_lines(since())), \
         f"{method} {path}: no audit line (status {s}, body {b!r})"
     time.sleep(0.3)        # a duplicate line would land in this window
-    lines = _audit_lines(_errlog_since(ng, log0))
+    lines = _audit_lines(since())
     assert len(lines) == 1, f"{method} {path}: {len(lines)} audit lines: {lines!r}"
     assert marker not in lines[0], f"audit line leaks request bytes: {lines[0]!r}"
     got = _audit_parse(lines[0])
@@ -2758,6 +2770,22 @@ def test_admin_audit_log_lines(ng: Nginx, origin: Origin) -> None:
     s, b = _audit_request(ng, f"/_cache?all=1&q={mk}", "DELETE", mk,
                           {"action": "purge_all", "count": _PURGED_FROM_REPLY})
     assert s == 200 and json.loads(b)["purged"] >= 1, b
+
+    # error_page rewrites r->method to GET before the request is freed; the
+    # line keeps the method the client sent, with the final (400) status.
+    s, b = _audit_request(ng, f"/_cache_auditep?action=autotune&value=1&format={mk}",
+                          "POST", mk, {"action": "autotune", "count": 0})
+    assert (s, b) == (400, "audit-error-page\n"), (s, b)
+    # ACCESS-phase denials run before the admin content handler and the
+    # PURGE precontent: armed in PREACCESS, logged as action=unknown.
+    with _authn_server(ng, True) as (port, root):
+        s, _ = _audit_request(ng, f"/_cache?key=/c/{mk}-k&q={mk}", "POST", mk,
+                              {"action": "unknown", "count": 0},
+                              port=port, log=root / "error.log")
+        assert s == 401, s
+    s, _ = _audit_request(ng, f"/auditpd/{mk}-d?q={mk}", "PURGE", mk,
+                          {"action": "unknown", "count": 0})
+    assert s == 403, s
 
     # Reads are not audited: plain stats, a stats GET that names mutation
     # arguments, and HEAD.

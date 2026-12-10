@@ -4182,6 +4182,7 @@ void ngx_http_cache_turbo_audit_action(ngx_http_request_t *r,
     ngx_uint_t action);
 void ngx_http_cache_turbo_audit_count(ngx_http_request_t *r,
     ngx_uint_t count);
+ngx_int_t ngx_http_cache_turbo_audit_preaccess_handler(ngx_http_request_t *r);
 
 
 
