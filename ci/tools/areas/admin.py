@@ -3556,6 +3556,9 @@ def test_admin_wire_contract(ng: Nginx) -> None:
                 lines.extend(f'{name}{{{tags},result="{result}"}} {value}\n'
                              for result, value in slot["requests"].items())
                 continue
+            if family["labels"] == ["zone", "vhost"]:
+                lines.append(f'{name}{{{tags}}} {slot["key_nodes_created"]}\n')
+                continue
             for backend, reasons in slot["backend_errors"].items():
                 lines.extend(
                     f'{name}{{{tags},backend="{backend}",reason="{reason}"}} {value}\n'
