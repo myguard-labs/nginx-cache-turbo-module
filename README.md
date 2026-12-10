@@ -2844,6 +2844,8 @@ Every sample is labelled by `zone`, so one job can scrape many zones. Metrics:
 | `cache_turbo_origin_failures_total` | counter | Origin responses recorded as a failure by the circuit breaker. |
 | `cache_turbo_breaker_opens_total` | counter | Lifetime count of CLOSED->OPEN circuit breaker trips. |
 | `cache_turbo_breaker_state` | gauge | Circuit breaker state (0=closed, 1=open, 2=half-open). |
+| `cache_turbo_metadata_nodes` | gauge | Resident key-metadata nodes holding no stored body: `cache_turbo_min_uses` counters, cold-miss lock stubs and L2 negative memos. A subset of entries; not a count of stores. |
+| `cache_turbo_key_nodes_created_total` | counter | New key nodes inserted into the zone, whether or not a body is ever stored. A rate far above stores means unique-key churn. |
 | `cache_turbo_used_bytes` | gauge | Slab bytes currently charged for cached payload and metadata in this zone. Excludes fixed per-zone init overhead (the zone's own control block and the W-TinyLFU sketch), which is allocated once and never freed. This is the **demand** side of the zone's memory: the gap between it and the zone's configured size is slab fragmentation plus allocator bin rounding, so watching the two together tells you whether a zone that is evicting is genuinely full or merely fragmented. |
 
 `prometheus.yml`:
