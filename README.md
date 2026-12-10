@@ -3005,8 +3005,9 @@ trailing option, which **overrides** the DSN:
 ### Least-privilege Redis ACL user
 
 The module needs only the commands below and only keys under its `prefix=`, so
-give it an ACL user that can do nothing else (Redis 6+). Replace `CHANGE-ME` with
-a long random password and `ct:` with your `prefix=`:
+give it an ACL user that can do nothing else (Redis 6.2+ for `resetchannels`;
+the tag index needs Redis 7.0+). Replace `CHANGE-ME` with a long random
+password and `ct:` with your `prefix=`:
 
 <!-- ct-redis-acl-template:begin -->
 ```redis
@@ -3018,8 +3019,9 @@ ACL SETUSER cacheturbo reset on >CHANGE-ME ~ct:* resetchannels -@all +get +set +
 cache_turbo_redis 10.0.0.5:6379 prefix=ct: user=cacheturbo password=CHANGE-ME;
 ```
 
-Nothing outside `~ct:*` is readable or writable for this user, no pub/sub channel
-is reachable (`resetchannels`), and every command not listed is refused. `AUTH`
+Nothing outside `~ct:*` is readable or writable for this user (key names are
+still visible to `SCAN`, see below), no pub/sub channel is reachable
+(`resetchannels`), and every command not listed is refused. `AUTH`
 itself is not on the list: the template is exactly what the integration test
 logs in with. Each listed command is used for one job:
 
@@ -3046,9 +3048,12 @@ logs in with. Each listed command is used for one job:
   db that holds sessions, queues or other durable data: give the cache a
   dedicated instance, or at least its own `db=` and `prefix=` with the ACL
   user above. `db=` only separates keyspaces; it is not an access boundary,
-  so the ACL key pattern is what keeps the module out of other keys. A
-  dedicated cache instance can also run an eviction `maxmemory-policy`
-  (for example `allkeys-lru`) that would be wrong for durable data.
+  so the ACL key pattern is what keeps the module out of other keys' values.
+  It does not hide their names: `SCAN` lists every key of the selected db
+  and `SELECT` reaches every db, so when other key names must stay private,
+  use a dedicated instance. A dedicated cache instance can also run an
+  eviction `maxmemory-policy` (for example `allkeys-lru`) that would be
+  wrong for durable data.
 - **memcached is never public.** Bind it to loopback or a private network
   only, firewall its port, and turn UDP off (`-U 0`). This module's
   memcached client speaks plain TCP with no SASL and no TLS, so the network

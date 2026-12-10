@@ -4959,12 +4959,16 @@ def test_l2_redis_acl_least_privilege(ng: Nginx, origin: Origin,
         return (wait_for(lambda: not key_in(f"/l2acl/{n}d"), timeout=0.8),
                 s != 200)
 
+    # sadd/expire drop the tag set first, so only this leg's store can
+    # recreate it: an earlier leg's set (members, TTL) cannot pass for it.
     def leg_sadd(n: str):
+        db3("DEL", tkey)
         prime(f"{n}a")
         return wait_for(lambda: db3("SCARD", tkey) not in ("0", ""),
                         timeout=0.8), False
 
     def leg_expire(n: str):
+        db3("DEL", tkey)
         prime(f"{n}e")
         return wait_for(lambda: int(db3("PTTL", tkey) or -1) > 0,
                         timeout=0.8), False
