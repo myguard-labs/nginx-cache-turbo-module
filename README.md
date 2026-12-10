@@ -1692,7 +1692,11 @@ location /api/ {
 
 ```nginx
 # B) PHP-FPM (WordPress/Laravel/…) — 1s microcache
+# (hardened variant with script check, pool and status: see "PHP-FPM behind
+# cache-turbo (hardened template)" below)
 location ~ \.php$ {
+    try_files $fastcgi_script_name =404;      # never hand FPM a missing script
+
     cache_turbo               ct;
     cache_turbo_preset        micro;          # valid 1s + lock_ttl 1s + ×2 stale
     cache_turbo_lock          on;
@@ -1740,6 +1744,126 @@ location ~ \.php$ {
   instant answer and a 5xx during refresh leaves the last good copy in place
   (stale-if-error). Turn it off only if you need every served body strictly ≤1s
   old at the cost of one client per second waiting on the backend.
+
+## PHP-FPM behind cache-turbo (hardened template)
+
+Example B above is the shortest PHP-FPM microcache. A production PHP site also
+needs the nginx-to-FPM hop locked down, so a request can only ever run a script
+that exists, and the cache only stores what the application affirms. This
+template assumes `cache_turbo_zone name=ct 256m;` in `http` and one FPM pool
+per application. The `fastcgi_params` file is the one shipped with nginx.
+
+<!-- ct-php-fpm-template:begin -->
+```nginx
+server {
+    listen      80;
+    server_name app.example.com;
+
+    # exact docroot: the release symlink, public/ only (never the repo root)
+    root  /var/www/app/current/public;
+    index index.php;
+
+    # front controller: a real file, else the router script
+    location / {
+        try_files $uri $uri/ /index.php$is_args$args;
+    }
+
+    # only ever *.php; /x.php/extra never reaches FPM
+    location ~ \.php$ {
+        # refuse non-existent scripts here, before FPM is asked
+        try_files $fastcgi_script_name =404;
+
+        cache_turbo                ct;
+        cache_turbo_require_header X-App-Cacheable;      # store only what the app affirms
+        cache_turbo_bypass         $http_authorization $cookie_PHPSESSID;
+        cache_turbo_no_store       $http_authorization $cookie_PHPSESSID;
+
+        # bump per deploy: old entries stop matching and age out
+        set                 $app_release r20261210;
+        cache_turbo_key     $app_release$scheme$host$request_uri;
+
+        include       fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_param HTTP_PROXY      "";
+        fastcgi_pass  unix:/run/php/app.sock;   # this application's own pool
+    }
+
+    # FPM status: loopback only, never cached, never a public URL
+    location = /fpm-status {
+        allow 127.0.0.1;
+        allow ::1;
+        deny  all;
+
+        include       fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $fastcgi_script_name;
+        fastcgi_pass  unix:/run/php/app.sock;
+    }
+}
+```
+<!-- ct-php-fpm-template:end -->
+
+The matching pool, one file per application (`/etc/php/*/fpm/pool.d/app.conf`):
+
+```ini
+[app]
+user  = app
+group = app
+listen = /run/php/app.sock
+listen.owner = www-data
+listen.group = www-data
+listen.mode  = 0660
+
+; only .php files are executed, whatever nginx forwards
+security.limit_extensions = .php
+; do not hand nginx's environment (or its secrets) to the app
+clear_env = yes
+
+; reachable only through the loopback /fpm-status location above
+pm.status_path = /fpm-status
+```
+
+What each part buys you:
+
+- **Exact `root` and a script check.** `try_files $fastcgi_script_name =404;`
+  answers `404` for a script that does not exist, and `\.php$` plus
+  `security.limit_extensions = .php` (belt and braces) keep path-info tricks
+  and uploaded non-PHP files away from the interpreter. `SCRIPT_FILENAME` is
+  built from `$document_root$fastcgi_script_name`, so it always points inside
+  the docroot.
+- **One pool, user and socket per application.** A compromised app cannot read
+  another app's files or talk to its pool; `listen.owner`/`listen.mode` let only
+  nginx connect. `clear_env = yes` keeps the process environment out of PHP.
+- **Status stays private.** `pm.status_path` is served only by the loopback
+  `location = /fpm-status`; it carries no `cache_turbo` directive, so it is
+  never cached.
+- **Opt-in caching.** `cache_turbo_require_header` makes a PHP response
+  uncacheable unless the application sends `X-App-Cacheable: yes` on that
+  response ([details](#letting-the-origin-decide-cache_turbo_require_header)).
+  The bypass/no-store pair keeps an `Authorization` or session-cookie request
+  out of the cache in both directions.
+
+**The application cache boundary.**
+
+- **OPcache and APCu are not page caches.** OPcache holds compiled PHP code and
+  APCu holds application data, both inside the FPM process. They make a *miss*
+  cheaper; they never answer a request without running PHP. cache-turbo is the
+  only layer here that stores and serves a whole response.
+- **A response is cached only when the app opts in.** Send the
+  `X-App-Cacheable` header from pages that are the same for every visitor, and
+  nothing else. A response with `Set-Cookie` or `Cache-Control: private`, or a
+  request with `Authorization`, is refused regardless.
+- **Invalidate with purge or tag.** After a content change drop a page with a
+  `PURGE` request to its URL (`cache_turbo_purge on;` on an allow-listed
+  location) or with the admin endpoint `POST /_cache?key=<full key>`; the key
+  is hashed verbatim, so with this template's key it is the release label, then
+  scheme, host and request URI joined with no separator. Purge by tag
+  (`POST /_cache?tag=post-42`) needs `cache_turbo_redis` and a
+  `cache_turbo_tag` on the location (see the
+  [directive synopsis](#directive-synopsis)); without Redis, purge by key or
+  the whole zone (`?all=1`).
+- **Version the key on deploy.** Changing `$app_release` (or any other part of
+  `cache_turbo_key`) makes every old entry unreachable, so a release never
+  serves the previous release's HTML; stale entries age out by their TTL.
 
 ## Your origin died
 
