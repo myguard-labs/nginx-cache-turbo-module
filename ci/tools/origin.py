@@ -345,6 +345,43 @@ class Origin:
                     return f"anonymous-profile-{n}\n".encode()
                 return f"VICTIM-PRIVATE-PROFILE principal={cred}\n".encode()
 
+            def _fwd_response(self) -> None:
+                """HG-FWD-HOST-PROTO / HG-FWD-ORIGINAL-TARGET: an origin that
+                trusts client-chosen forwarding headers. /fwd-hp/ reflects
+                X-Forwarded-Host, X-Forwarded-Proto and Forwarded into the
+                body, a Location and a Link header; /fwd-ot/ routes on
+                X-Original-URL / X-Rewrite-URL (a path containing /admin
+                answers a different body). Always a cacheable 200."""
+                route = self.path.split("?", 1)[0]
+                if route.startswith("/fwd-hp/"):
+                    host = self.headers.get("X-Forwarded-Host", "-")
+                    proto = self.headers.get("X-Forwarded-Proto", "-")
+                    fwd = self.headers.get("Forwarded", "-")
+                    nxt = f"{proto}://{host}/next"
+                    body = (f"fwd-hp host={host} proto={proto} "
+                            f"forwarded={fwd} next={nxt}\n").encode()
+                    extra = (("Location", nxt),
+                             ("Link", f"<{nxt}>; rel=canonical"))
+                else:
+                    target = (self.headers.get("X-Original-URL")
+                              or self.headers.get("X-Rewrite-URL") or route)
+                    if "/admin" in target.split("?", 1)[0]:
+                        body = b"ADMIN-SECRET-PANEL\n"
+                    else:
+                        body = b"PUBLIC-PAGE\n"
+                    extra = ()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Cache-Control", "public, max-age=60")
+                for name, value in extra:
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except BrokenPipeError:
+                    pass
+
             def do_HEAD(self):
                 # A HEAD must reach the origin (no body); the module must NOT
                 # store it as the GET entry.
@@ -1406,6 +1443,9 @@ class Origin:
                 if self._get_handle_swr_drop(n):
                     return
                 if self._get_handle_hard_failure(n):
+                    return
+                if self.path.startswith(("/fwd-hp/", "/fwd-ot/")):
+                    self._fwd_response()
                     return
                 body = self._request_gate_observation(n)
                 if body is None:
