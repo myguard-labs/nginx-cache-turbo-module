@@ -310,14 +310,16 @@ backend objects are `origin` (`transport`, `http_5xx`), `redis` and `memcached`
 counter is emitted, including zero; a counter is zero until its failure occurs.
 
 `key_nodes_created` is a lifetime counter of the brand-new L1 key nodes that
-requests bound to this vhost created. It moves at the same
-`shm:lru_insert_new` funnel as the zone `key_nodes_created`, by exactly one per
-new node: a min_uses counter, a cold-miss lock stub, an L2 negative memo, a
-Vary marker or a stored entry. In-place reuse (a repeat miss, the promotion of
-a counter or stub to an entry, a refresh) does not move it. A creation with
-no vhost slot (no binding or a registry-refused identity) moves only the zone
-counter, so the sum over vhosts is at most the zone
-`key_nodes_created`. Label the catch-all `default_server` with its own
+requests bound to this vhost created. It moves at the same `shm:lru_insert_new`
+funnel as the zone `key_nodes_created`, by exactly one per new node: a min_uses
+counter, a cold-miss lock stub, an L2 negative memo, a Vary marker or a stored
+entry. In-place reuse (a repeat miss, the promotion of a counter or stub to an
+entry, a refresh) does not move it. A creation with no vhost slot (no binding
+or a registry-refused identity) moves only the zone counter, so the sum over
+vhosts is at most the zone `key_nodes_created`. The bound holds only with no
+creation in flight: a scrape reads the zone counter before the vhost slots, so
+creations that land between the two reads can put one scrape's vhost sum ahead
+of its zone value. Label the catch-all `default_server` with its own
 `cache_turbo_vhost` identity to see unknown-Host key churn per vhost.
 
 The request path increments these counters at the terminal site of the

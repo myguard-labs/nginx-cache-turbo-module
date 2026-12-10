@@ -2790,7 +2790,8 @@ reject unknown hosts in that catch-all (`return 444;`) so they never reach the
 cache; the counter then stays at zero. Each vhost's
 `key_nodes_created` counts only the nodes its own requests created; creations
 without a vhost binding count in the zone total only, so the per-vhost sum is
-at most the zone `key_nodes_created`.
+at most the zone `key_nodes_created` (a scrape taken while new nodes are being
+created can read the vhost counters slightly ahead of the zone counter).
 
 > **Bypassed traffic reaches the origin uncached — rate-limit it there.**
 > `cache_turbo_bypass`, `cache_turbo_bypass_uri` and the preset bypass tiers

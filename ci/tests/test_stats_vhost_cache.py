@@ -429,6 +429,9 @@ def lifecycle(args):
     held = []
     try:
         server.configure(["alpha", "beta"], 4)
+        # Exact key nodes across both reloads: retained slots keep their
+        # count, and old and new workers credit the same slot.
+        server.nodes = {"alpha": 0, "beta": 0}
         initial = server.start()
         server.request("/cache/seed", "alpha", "miss")
         # Warm generation makes master pool retirement observable in debug.
@@ -439,6 +442,7 @@ def lifecycle(args):
         for path in ("/cache/seed", "/cache/old-miss"):
             held.append(server.hold(path))
         new = server.reload(["beta", "alpha", "gamma"], 4)
+        server.nodes["gamma"] = 0
         require(new["pid"] != before["pid"] and before["pid"] in children(server.process.pid),
                 "cache-native-both-generations-live")
         require(new["cycle_pool"] != before["cycle_pool"], "cache-native-new-config-pool")
