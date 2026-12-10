@@ -3760,6 +3760,9 @@ def test_default_status_policy_never_stores_errors(ng: Nginx,
     location with `cache_turbo_valid 404 1m` stores the same 404."""
     for code in SX_ERROR_CODES:
         _sx_assert_not_stored(f"/sxdef/err-{os.getpid()}-", ng, origin, code)
+    # The documented bare form /sxdef/<code> (no dash prefix) answers too.
+    for code in (404, 503):
+        _sx_assert_not_stored("/sxdef/", ng, origin, code)
     path = f"/sxpos/err-{os.getpid()}-404"
     base = origin.hits_for(path)
     s1, b1, h1 = fetch_raw(ng.port, path)
