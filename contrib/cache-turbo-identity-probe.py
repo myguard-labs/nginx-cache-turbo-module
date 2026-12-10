@@ -99,10 +99,19 @@ def fetch(url, headers, timeout):
             conn.putheader(name, value)
         conn.endheaders()
         resp = conn.getresponse()
-        body = resp.read(MAX_BODY + 1)
+        try:
+            body = resp.read(MAX_BODY + 1)
+        except http.client.IncompleteRead as exc:
+            raise ValueError("truncated response body (peer closed early after "
+                             f"{len(exc.partial)} bytes)") from exc
         if len(body) > MAX_BODY:
             raise ValueError(f"response body over {MAX_BODY} bytes; the probe "
                              "hashes the whole body")
+        # a bounded read() returns a short body without raising when the peer
+        # closes before Content-Length bytes; the unread remainder is in length
+        if resp.length:
+            raise ValueError("truncated response body (peer closed early, "
+                             f"{resp.length} declared bytes missing)")
         return Resp(resp.status, body, resp.getheaders())
     finally:
         conn.close()
@@ -147,6 +156,12 @@ def probe(url, a_headers, b_headers, timeout):
         if r3.sha != r1.sha and r3.sha == r2.sha:
             findings.append(f"{first} received {second}'s body after "
                             f"{second} was fetched ({r2.brief()})")
+        # a cookie the other identity got, that the primed identity did not
+        # have first, must not reach the primed identity on its repeat fetch
+        stray = (set(r3.set_cookie) & set(r2.set_cookie)) - set(r1.set_cookie)
+        if stray:
+            findings.append(f"{first} received {second}'s Set-Cookie "
+                            f"{sorted(stray)} after {second} was fetched")
     return findings, trace
 
 
