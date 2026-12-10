@@ -47,9 +47,12 @@ import test_runtime_base as base
 # test_default_status_policy_never_stores_redirects: 617 -> 618.
 # HG-STATUS-REDIRECT-REFLECT registers
 # test_redirect_location_never_reflects_attacker_authority: 618 -> 619.
+# HG-AUTHORITY-SCHEME-PORT registers test_authority_scheme_port_key: 619 -> 620.
+# HG-AUTHORITY-HOST-FORMS registers test_authority_host_forms_key_identity:
+# 620 -> 621.
 ROSTER = {
-    "count": 619,
-    "sha256": "9165f5939e3e5b52fbb48d456cea2a199ccbab950c6b07d18a7133e32131f39b",
+    "count": 621,
+    "sha256": "1de2ae1dd284873c37984517a52dd5d810453401e8e757dfe7b2295e7ed69faf",
 }
 
 PROBE = r"""

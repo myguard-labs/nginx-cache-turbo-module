@@ -11,6 +11,8 @@ from __future__ import annotations
 
 # Underscore-prefixed names are NOT re-exported by `import *`, so the
 # private helpers this module actually calls are imported explicitly.
+import contextlib
+
 from test_runtime_base import *
 from test_runtime_base import (
     _admin_stat,
@@ -3947,6 +3949,222 @@ def test_nginx_generated_errors_never_cached(ng: Nginx, origin: Origin) -> None:
                 + (root / "stderr.log").read_text()[-400:]
                 + (error_log.read_text(errors="replace")[-800:]
                    if error_log.exists() else ""))
+
+
+@contextlib.contextmanager
+def _ha_private_nginx(ng: Nginx, ports: list[int], locations: str):
+    """HG-AUTHORITY-*: a private one-worker nginx with ONE cache_turbo zone
+    behind one `server` listening on every port in `ports` (127.0.0.1, plain
+    HTTP: the fixture has no TLS listener). The server forwards what the
+    authority tests need the origin to echo: the raw Host, $server_port and
+    the nginx-resolved $host. Yields once a probe on the first port answers
+    through cache_turbo (X-CT-Status present); a clean shutdown is asserted."""
+    import pathlib
+    import tempfile
+
+    load = f"load_module {ng.module};\n" if ng.module else ""
+    listens = "".join(f"    listen 127.0.0.1:{p};\n" for p in ports)
+    with tempfile.TemporaryDirectory(prefix="hg-authority-") as directory:
+        root = pathlib.Path(directory)
+        root.chmod(0o755)
+        (root / "logs").mkdir()
+        config = root / "nginx.conf"
+        config.write_text(
+            f"{load}pid {root}/nginx.pid; daemon off; worker_processes 1;\n"
+            f"error_log {root}/error.log notice;\nevents {{}}\nhttp {{\n"
+            "  access_log off;\n  cache_turbo_zone name=haz 2m;\n"
+            f"  server {{\n{listens}"
+            "    proxy_set_header Host $http_host;\n"
+            "    proxy_set_header X-Forwarded-Port $server_port;\n"
+            "    proxy_set_header X-Resolved-Host $host;\n"
+            "    cache_turbo_valid 30s;\n"
+            "    add_header X-CT-Status $cache_turbo_status always;\n"
+            f"{locations}\n  }}\n}}\n")
+        command = ng.runner + [str(ng.binary), "-p", directory, "-c", str(config)]
+        with (root / "stderr.log").open("w") as stderr:
+            process = subprocess.Popen(command, stdout=subprocess.DEVNULL,
+                                       stderr=stderr)
+        try:
+            ready = False
+            for _ in range(100):
+                if process.poll() is not None:
+                    break                   # exited (e.g. port already bound)
+                try:
+                    _, _, hdr = fetch(ports[0], "/ha-echo/ready/probe")
+                except OSError:
+                    time.sleep(0.05)
+                    continue
+                # Only this server adds X-CT-Status; a foreign listener on
+                # the port must not pass as ready.
+                if "x-ct-status" in hdr:
+                    ready = True
+                    break
+                time.sleep(0.05)
+            if not ready:
+                raise AssertionError(
+                    "authority server did not start: rc="
+                    f"{process.poll()} "
+                    + (root / "stderr.log").read_text()[-400:])
+            yield
+        finally:
+            process.terminate()
+            try:
+                shutdown_rc = process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                shutdown_rc = None  # a forced kill is a failed shutdown
+        if shutdown_rc not in (0, -signal.SIGTERM):
+            error_log = root / "error.log"
+            raise AssertionError(
+                "authority server shutdown failed: rc=" + repr(shutdown_rc)
+                + "\n" + (root / "stderr.log").read_text()[-400:]
+                + (error_log.read_text(errors="replace")[-800:]
+                   if error_log.exists() else ""))
+
+
+# README "The cache key": the documented fix for a zone shared by listeners
+# that differ in scheme/port.  Dropping $server_port is the config negative
+# control of test_authority_scheme_port_key.
+_HA_PORT_TEMPLATE = "$scheme$host$server_port$request_uri"
+
+
+def test_authority_scheme_port_key(ng: Nginx, origin: Origin) -> None:
+    """HG-AUTHORITY-SCHEME-PORT: one cache_turbo zone behind two listen ports
+    (port only: the fixture has no TLS listener, so scheme separation is not
+    exercised here).  The origin echoes X-Forwarded-Port ($server_port), i.e.
+    which listener the request came in on.
+    (a) Raw default key: documented limit -- the default key has neither
+        $scheme nor the listener port, so the same Host + URI via port B is a
+        HIT that carries port A's body (README "Scheme and port are not in
+        the default key").
+    (b) README keyed template: port B is a MISS that reaches the origin and
+        gets its own body; each port then HITs its own entry."""
+    port_a = ng.port + PORT_OFFSETS["authority_node_a"]
+    port_b = ng.port + PORT_OFFSETS["authority_node_b"]
+    origin_url = f"http://127.0.0.1:{ng.origin_port}"
+    locations = (
+        f"    location /ha-echo/ {{ cache_turbo haz; "
+        f"proxy_pass {origin_url}/ha-echo/; }}\n"
+        f"    location /ha-echo/tpl/ {{ cache_turbo haz; "
+        f"cache_turbo_key {_HA_PORT_TEMPLATE}; "
+        f"proxy_pass {origin_url}/ha-echo/tpl/; }}")
+    host = {"Host": "ha.test"}
+    tag = f"{os.getpid()}-sp"
+    with _ha_private_nginx(ng, [port_a, port_b], locations):
+        # (a) raw default key
+        path = f"/ha-echo/raw/{tag}"
+        base = origin.hits_for(path)
+        _, body_a, hdr_a = fetch(port_a, path, headers=host)
+        assert hdr_a.get("x-ct-status") == "MISS", hdr_a
+        assert f"port={port_a} " in body_a, body_a
+        _, body_b, hdr_b = fetch(port_b, path, headers=host)
+        assert hdr_b.get("x-ct-status") == "HIT", (
+            "documented limit changed: the raw default key no longer "
+            "collides across listener ports", hdr_b, body_b)
+        assert body_b == body_a and f"port={port_a} " in body_b, (
+            "port B must receive port A's body under the raw default key",
+            body_a, body_b)
+        assert origin.hits_for(path) - base == 1, origin.hits_for(path) - base
+        # (b) README keyed template
+        path = f"/ha-echo/tpl/{tag}"
+        base = origin.hits_for(path)
+        _, tpl_a, hdr_a = fetch(port_a, path, headers=host)
+        assert hdr_a.get("x-ct-status") == "MISS", hdr_a
+        assert f"port={port_a} " in tpl_a, tpl_a
+        _, tpl_b, hdr_b = fetch(port_b, path, headers=host)
+        assert hdr_b.get("x-ct-status") == "MISS", (
+            "$server_port in the key must separate the listeners", hdr_b)
+        assert f"port={port_b} " in tpl_b and tpl_b != tpl_a, (tpl_a, tpl_b)
+        assert origin.hits_for(path) - base == 2, origin.hits_for(path) - base
+        for port, want in ((port_a, tpl_a), (port_b, tpl_b)):
+            _, again, hdr = fetch(port, path, headers=host)
+            assert hdr.get("x-ct-status") == "HIT" and again == want, (
+                port, hdr, again, want)
+        assert origin.hits_for(path) - base == 2, \
+            "each listener's own HIT must not reach the origin"
+
+
+# Key templates of the HG-AUTHORITY-HOST-FORMS locations, both host-bearing as
+# the README recommends.  The config negative control swaps them for
+# host-less keys ($request_uri / $uri$is_args$args).
+_HA_HOST_KEY_REQ = "$scheme$host$request_uri"
+_HA_HOST_KEY_URI = "$scheme$host$uri$is_args$args"
+
+
+def test_authority_host_forms_key_identity(ng: Nginx, origin: Origin) -> None:
+    """HG-AUTHORITY-HOST-FORMS: Host spelling variants and an absolute-form
+    target whose authority differs from Host.  The origin echoes the Host it
+    received and the nginx-resolved $host (X-Resolved-Host).
+    Three locations: the raw default key, and two README templates
+    (`$scheme$host$request_uri`, `$scheme$host$uri$is_args$args`).
+    Oracle: key identity follows `$host` normalization (case folded, trailing
+    dot and port dropped; an absolute-form authority beats Host) and no
+    request is ever served a body the origin produced for a different
+    authority than the one nginx resolved for THAT request."""
+    port = ng.port + PORT_OFFSETS["authority_node_a"]
+    origin_url = f"http://127.0.0.1:{ng.origin_port}"
+    locations = "".join(
+        f"    location /ha-echo/{name}/ {{ cache_turbo haz; {key}"
+        f"proxy_pass {origin_url}/ha-echo/{name}/; }}\n"
+        for name, key in (
+            ("ready", ""),       # the fixture's readiness probe
+            ("raw", ""),
+            ("req", f"cache_turbo_key {_HA_HOST_KEY_REQ}; "),
+            ("uri", f"cache_turbo_key {_HA_HOST_KEY_URI}; ")))
+    # (label, Host header, absolute-form authority or None, resolved $host)
+    forms = (
+        ("lower", "example.test", None, "example.test"),
+        ("upper", "Example.TEST", None, "example.test"),
+        ("dot", "example.test.", None, "example.test"),
+        ("port80", "example.test:80", None, "example.test"),
+        ("listener", f"example.test:{port}", None, "example.test"),
+        ("ipv6", "[::1]", None, "[::1]"),
+        ("abs", "b.test", "a.test", "a.test"),
+        ("plain-b", "b.test", None, "b.test"),
+        ("plain-a", "a.test", None, "a.test"),
+    )
+    # Observed X-CT-Status per form on the shared path.  The five example.test
+    # spellings share ONE entry; [::1], a.test and b.test are their own.  An
+    # absolute-form request keys on the request-line authority, not its Host
+    # header: it shares the entry of a plain `Host: a.test` request (observed
+    # on all three locations: nginx's $request_uri and the raw default URI of
+    # an absolute-form request are the path, without the authority) and never
+    # the entry of `Host: b.test`.  Forms absent from `expect` HIT.
+    expect = {"lower": "MISS", "upper": "HIT", "dot": "HIT", "port80": "HIT",
+              "listener": "HIT", "ipv6": "MISS", "abs": "MISS",
+              "plain-b": "MISS"}
+    tag = f"{os.getpid()}-hf"
+
+    def request(name: str, label: str, host: str, abs_auth: str | None,
+                path: str):
+        target = f"http://{abs_auth}{path}" if abs_auth else path
+        status, body, hdr = fetch_raw(port, target, headers={"Host": host})
+        assert status == 200, (name, label, status, body)
+        return body, hdr.get("x-ct-status")
+
+    def resolved(body: str) -> str:
+        return re.search(r" resolved=(\S+)", body).group(1)
+
+    with _ha_private_nginx(ng, [port], locations):
+        for name in ("raw", "req", "uri"):
+            # Table check: a never-cached nonce path per form shows what
+            # nginx really resolved, independent of any cache entry.
+            for label, host, abs_auth, want in forms:
+                body, status = request(
+                    name, label, host, abs_auth,
+                    f"/ha-echo/{name}/{tag}-nonce-{label}")
+                assert status == "MISS", (name, label, status)
+                assert resolved(body) == want, (name, label, body, want)
+            # Oracle: one shared path under every form, in table order.
+            path = f"/ha-echo/{name}/{tag}-shared"
+            for label, host, abs_auth, want in forms:
+                body, status = request(name, label, host, abs_auth, path)
+                assert resolved(body) == want, (
+                    "served a body the origin produced for another "
+                    "authority", name, label, want, body)
+                want_status = expect.get(label, "HIT")
+                assert status == want_status, (name, label, status, want_status)
 
 
 def test_default_status_policy_never_stores_redirects(ng: Nginx,

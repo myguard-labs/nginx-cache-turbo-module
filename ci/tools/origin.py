@@ -382,6 +382,26 @@ class Origin:
                 except BrokenPipeError:
                     pass
 
+            def _ha_echo_response(self, n: int) -> None:
+                """HG-AUTHORITY-*: reflects the request authority the origin
+                received (Host, X-Forwarded-Port, X-Resolved-Host) into a
+                cacheable 200 body, so a test can tell which authority an
+                entry was produced for."""
+                body = (f"ha-echo n={n} "
+                        f"port={self.headers.get('X-Forwarded-Port', '-')} "
+                        f"host={self.headers.get('Host', '-')} "
+                        f"resolved={self.headers.get('X-Resolved-Host', '-')}"
+                        "\n").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Cache-Control", "public, max-age=60")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except BrokenPipeError:
+                    pass
+
             def _status_response(self, n: int) -> None:
                 """HG-STATUS-*: /sxdef/<code> and /sxpos/<code> answer exactly
                 <code> with a per-contact body; a 3xx carries a Location. The
@@ -1488,6 +1508,9 @@ class Origin:
                     return
                 if self.path.startswith(("/fwd-hp/", "/fwd-ot/")):
                     self._fwd_response()
+                    return
+                if self.path.startswith("/ha-echo/"):
+                    self._ha_echo_response(n)
                     return
                 if self.path.startswith(("/sxdef/", "/sxpos/")):
                     self._status_response(n)
