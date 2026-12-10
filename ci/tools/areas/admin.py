@@ -1465,13 +1465,17 @@ def test_warm_populates(ng: Nginx, origin: Origin) -> None:
     import json
     uri = "/c/warm-pop"
     base = origin.hits_for("warm-pop")
+    stores_before = _admin_stat(ng, "stores")
     s, b, _ = fetch(ng.port, f"/_cache?url={uri}", method="POST")
     assert s == 200, f"warm status {s}"
     assert json.loads(b)["warmed"] == 1, f"warmed count: {b}"
-    # the bg subrequest reaching origin is our completion signal
+    # the bg subrequest reaching origin proves the fetch, not the store: wait
+    # for the zone's `stores` counter (objects final in L1) without touching
+    # the origin
     assert wait_for(lambda: origin.hits_for("warm-pop") == base + 1), \
         "warm subrequest never hit the origin"
-    time.sleep(0.2)                     # let the store settle after the response
+    assert wait_for(lambda: _admin_stat(ng, "stores") > stores_before), \
+        "warm subrequest hit the origin but never stored"
     after = origin.hits_for("warm-pop")
     # first real visit must be served from the warm-populated entry
     s2, _, h2 = fetch(ng.port, uri)
@@ -1686,12 +1690,25 @@ def _admin_authn_oracles(ng: Nginx, origin: Origin, auth: bool) -> None:
                 f"(e) post-purge read did not refill from the origin " \
                 f"({origin.hits_for(tag)} vs {base + 1})"
             warm_ok = "authn-warm-ok"
+
+            def stores() -> int:
+                s, b, _ = fetch(port, "/_cache", headers=good if auth else None)
+                assert s == 200, f"(e) authenticated stats status {s}"
+                return int(json.loads(b)["stores"])
+
+            # the post-purge refill's own store must land before the baseline
+            assert wait_for(lambda: fetch(port, uri)[2].get("x-cache") == "HIT"), \
+                "(e) post-purge refill never became a HIT"
+            stores_before = stores()
             s, b, _ = fetch(port, f"/_cache?url=/c/{warm_ok}", method="POST",
                             headers=good)
             assert s == 200 and json.loads(b)["warmed"] == 1, f"(e) warm: {s} {b}"
             assert wait_for(lambda: origin.hits_for(warm_ok) == 1), \
                 "(e) authenticated warm never reached the origin"
-            time.sleep(0.2)
+            # the origin hit proves the fetch, not the store; wait on the
+            # zone's stores counter, which never touches the origin
+            assert wait_for(lambda: stores() > stores_before), \
+                "(e) authenticated warm reached the origin but never stored"
             s, _, h = fetch(port, f"/c/{warm_ok}")
             assert s == 200 and h.get("x-cache") == "HIT", \
                 f"(e) warm did not populate ({s}, {h.get('x-cache')})"
