@@ -1,5 +1,12 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Feature: nginx -t now warns, once per zone, when the locations
+       caching into one cache_turbo zone are served by listeners on
+       different ports and their cache_turbo_key lacks $server_port, or by
+       plain and ssl listeners and the key lacks $scheme. The default key
+       has neither, so such listeners share cache entries. The check only
+       warns; no configuration is rejected.
+
     *) Change: POST /_cache?url_file= now also refuses, with 403 and an
        error-log line, a "%" not followed by two hex digits (nginx's
        decoder dropped it, so "list.txt%" read "list.txt") and a file

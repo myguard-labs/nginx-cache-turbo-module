@@ -115,6 +115,7 @@ def run_all(ng: Nginx, origin: Origin,
     test_breaker_directives_accepted(ng)                     # O4.4
     test_breaker_policy_divergence_warns(ng)                 # O4.4-d
     test_breaker_policy_identical_no_warning(ng)              # O4.4-d
+    test_zone_authority_warning(ng)                          # HG-AUTHORITY-ZONE-WARN
     test_breaker_open_zero_rejected(ng)                      # O4.4 / O4.3-a
     test_breaker_arming_gated_on_breaker_enable(ng, origin)  # O4.4
     test_breaker_shipped_default_trips_and_serves_stale(ng, origin)  # S231-DEFAULTS
