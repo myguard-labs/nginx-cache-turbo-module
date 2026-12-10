@@ -3763,6 +3763,11 @@ def test_default_status_policy_never_stores_errors(ng: Nginx,
     # The documented bare form /sxdef/<code> (no dash prefix) answers too.
     for code in (404, 503):
         _sx_assert_not_stored("/sxdef/", ng, origin, code)
+    # Fixture guard: a no-body status or a hostile-length field is answered
+    # as a well-formed 400, never a dropped connection (502 via nginx).
+    for bad in ("204", "100", "9" * 4301):
+        status, _, _ = fetch_raw(ng.origin_port, f"/sxdef/{bad}")
+        assert status == 400, (bad[:8], status)
     path = f"/sxpos/err-{os.getpid()}-404"
     base = origin.hits_for(path)
     s1, b1, h1 = fetch_raw(ng.port, path)
