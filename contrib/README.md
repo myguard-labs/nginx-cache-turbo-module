@@ -128,7 +128,9 @@ and the privacy headers (`Set-Cookie`, `Cache-Control` `private` / `no-store`,
 `Vary`, and `X-CT-Status` when your location echoes it). The verdict compares
 body hashes and `Set-Cookie` values across the two identities and checks
 private/no-store responses against an `X-CT-Status` of `HIT`; `-v` also shows
-the status, `Vary` and `X-CT-Status` per response. Exit status:
+the status, `Vary` and `X-CT-Status` per response. Output never contains
+`Set-Cookie` values or your `-A`/`-B` header values; a cookie finding names
+the cookie only. Exit status:
 
 - `0`, line starts with `OK`: the identities stayed separated.
 - `1`, line starts with `LEAK`: one identity received the other's body or

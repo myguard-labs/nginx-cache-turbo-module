@@ -63,12 +63,19 @@ class Resp:
                 f"set-cookie={len(self.set_cookie)}")
 
 
+def cookie_names(values):
+    """Cookie names only (text before the first '='): values and attributes
+    can be session tokens and must never reach the output."""
+    return sorted({v.partition("=")[0].strip() or "?" for v in values})
+
+
 def parse_headers(items):
     out = []
     for item in items:
         name, sep, value = item.partition(":")
         if not sep or not name.strip():
-            raise ValueError(f"bad header (want 'Name: value'): {item!r}")
+            raise ValueError("bad header (want 'Name: value'); the value is "
+                             "not echoed")
         out.append((name.strip(), value.strip()))
     return out
 
@@ -76,7 +83,7 @@ def parse_headers(items):
 def fetch(url, headers, timeout):
     u = urllib.parse.urlsplit(url)
     if u.scheme not in ("http", "https") or not u.hostname:
-        raise ValueError(f"bad URL: {url!r}")
+        raise ValueError("bad URL (want http:// or https:// with a host)")
     if u.scheme == "https":
         conn = http.client.HTTPSConnection(
             u.hostname, u.port, timeout=timeout,
@@ -125,7 +132,8 @@ def check_round(first_name, first_resp, second_name, second_resp):
                      f"({first_resp.brief()})")
     cookies = set(first_resp.set_cookie) & set(second_resp.set_cookie)
     if cookies:
-        found.append(f"{second_name} received {first_name}'s Set-Cookie")
+        found.append(f"{second_name} received {first_name}'s Set-Cookie "
+                     f"{cookie_names(cookies)}")
     if first_resp.private and second_resp.ct_status == "HIT":
         found.append(f"{second_name} got a cache HIT after {first_name} "
                      "primed a private/no-store response")
@@ -161,7 +169,7 @@ def probe(url, a_headers, b_headers, timeout):
         stray = (set(r3.set_cookie) & set(r2.set_cookie)) - set(r1.set_cookie)
         if stray:
             findings.append(f"{first} received {second}'s Set-Cookie "
-                            f"{sorted(stray)} after {second} was fetched")
+                            f"{cookie_names(stray)} after {second} was fetched")
     return findings, trace
 
 

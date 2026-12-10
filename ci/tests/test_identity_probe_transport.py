@@ -51,12 +51,13 @@ class Server:
         self.srv.server_close()
 
 
-def run(replies):
+def run(replies, extra=(), a="X-Id: a", b="X-Id: b"):
     out = io.StringIO()
-    with Server(replies) as url, contextlib.redirect_stdout(out):
-        rc = probe.main([url, "-A", "X-Id: a", "-B", "X-Id: b",
-                         "--timeout", "5"])
-    return rc, out.getvalue()
+    err = io.StringIO()
+    with Server(replies) as url, contextlib.redirect_stdout(out), \
+            contextlib.redirect_stderr(err):
+        rc = probe.main([url, "-A", a, "-B", b, "--timeout", "5", *extra])
+    return rc, out.getvalue() + err.getvalue()
 
 
 def seq(items):
@@ -85,13 +86,50 @@ class ThirdFetchCookie(unittest.TestCase):
         rc, out = run(r)
         self.assertEqual(rc, 1, out)
         self.assertTrue(out.startswith("LEAK"), out)
-        self.assertIn("sb=1", out)
+        self.assertIn("sb", out)
+        self.assertNotIn("sb=1", out)
+        self.assertNotIn("=", out.split("LEAK", 1)[1].split("Set-Cookie", 1)[1])
 
     def test_same_identity_repeated_cookie_is_ok(self):
         r = seq([(b"a", "sa=1"), (b"b", "sb=1"), (b"a", "sa=1")] * 2)
         rc, out = run(r)
         self.assertEqual(rc, 0, out)
         self.assertTrue(out.startswith("OK"), out)
+
+
+class NoSecretsInOutput(unittest.TestCase):
+    TOK_A = "tokA-9f3c1d"
+    TOK_B = "tokB-77e2ab"
+
+    def test_set_cookie_value_and_attrs_never_printed(self):
+        r = seq([(b"a", "sa=SECRETA; Path=/; HttpOnly"),
+                 (b"b", "sb=SECRETB; Secure"),
+                 (b"a", "sb=SECRETB; Secure")] * 2)
+        for extra in ((), ("-v",)):
+            r2 = list(r)
+            rc, out = run(r2, extra)
+            self.assertEqual(rc, 1, out)
+            for secret in ("SECRETA", "SECRETB", "HttpOnly", "Path=/"):
+                self.assertNotIn(secret, out)
+
+    def test_identity_header_values_never_printed(self):
+        for extra in ((), ("-v",)):
+            for r, want in ((seq([(b"x", None)] * 6), 1),
+                            (seq([(b"a", None), (b"b", None)] * 3), 0)):
+                rc, out = run(r, extra, f"Authorization: {self.TOK_A}",
+                              f"Authorization: {self.TOK_B}")
+                self.assertEqual(rc, want, out)
+                self.assertNotIn(self.TOK_A, out)
+                self.assertNotIn(self.TOK_B, out)
+
+    def test_error_paths_never_print_header_values(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = probe.main(["http://127.0.0.1:1/x", "-A",
+                             f"Authorization {self.TOK_A}", "-B", "X: b"])
+        self.assertEqual(rc, 2)
+        self.assertTrue(out.getvalue().startswith("ERROR"))
+        self.assertNotIn(self.TOK_A, out.getvalue())
 
 
 if __name__ == "__main__":
