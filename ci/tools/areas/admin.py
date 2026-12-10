@@ -289,10 +289,16 @@ def test_min_uses_unique_key_flood_bounded(ng: Nginx, origin: Origin) -> None:
             assert s == 200, f"flood {tag}-{i} -> {s}"
             nflood += 1
             if i % 50 == 49:
-                ent = _admin_stat(ng, "entries", ep)
+                st = _telemetry_stats(ng, ep)
+                ent = st["entries"]
                 peak = max(peak, ent)
                 assert ent <= bound, \
                     f"zone unbounded: entries={ent} > bound={bound} after {nflood} unique keys"
+                # HG-CARD-TELEMETRY: one locked sample; every resident node
+                # but the hot ENTRY is an admission-pending counter node.
+                assert st["metadata_nodes"] == ent - 1, \
+                    f"metadata_nodes={st['metadata_nodes']} != entries-1={ent - 1} " \
+                    f"after {nflood} unique keys"
                 s, _, h = fetch(ng.port, hot)
                 assert s == 200 and h.get("x-ct-status") == "HIT", \
                     f"hot key lost mid-flood after {nflood} keys: {h.get('x-ct-status')}"
@@ -319,6 +325,20 @@ def test_min_uses_unique_key_flood_bounded(ng: Nginx, origin: Origin) -> None:
     assert s == 200 and h.get("x-ct-status") == "HIT", \
         f"hot key not retained after the flood: {h.get('x-ct-status')}"
 
+    # HG-CARD-TELEMETRY: the pending gauge stays a bounded subset of entries
+    # after reclaim, key creations cover every flood key, and a purge-all
+    # returns both gauges to zero.
+    st = _telemetry_stats(ng, ep)
+    assert st["metadata_nodes"] <= st["entries"] <= bound, \
+        f"after flood: pending={st['metadata_nodes']} entries={st['entries']} bound={bound}"
+    assert st["key_nodes_created"] >= nflood, \
+        f"key_nodes_created={st['key_nodes_created']} < flood {nflood}"
+    s, b, _ = fetch(ng.port, f"{ep}?all=1", method="POST")
+    assert s == 200, f"purge-all after flood -> {s} {b}"
+    st = _telemetry_stats(ng, ep)
+    assert st["entries"] == 0 and st["metadata_nodes"] == 0, \
+        f"purge-all left entries={st['entries']} pending={st['metadata_nodes']}"
+
     # An unreadable error log must fail the test, never count as clean.
     with open(log, "rb") as fh:
         fh.seek(off0)
@@ -326,6 +346,96 @@ def test_min_uses_unique_key_flood_bounded(ng: Nginx, origin: Origin) -> None:
     bad = [ln for ln in window.splitlines()
            if "[crit]" in ln or "[emerg]" in ln or "alloc" in ln.lower()]
     assert not bad, f"error log has crit/alloc lines during the flood: {bad[:3]}"
+
+
+def _telemetry_stats(ng: Nginx, endpoint: str) -> dict:
+    """One admin JSON snapshot that must carry the node telemetry fields; a
+    build without them fails instead of reading 0 (unlike _admin_stat)."""
+    s, b, _ = fetch(ng.port, endpoint)
+    assert s == 200, f"{endpoint} -> {s}"
+    st = json.loads(b)
+    for name in ("entries", "metadata_nodes", "key_nodes_created"):
+        assert isinstance(st.get(name), int), f"{endpoint} lacks integer {name}: {b[:200]}"
+    return st
+
+
+def _telemetry_delta(ng: Nginx, base: dict) -> tuple[int, int, int]:
+    st = _telemetry_stats(ng, "/_cache_hgtele")
+    return (st["metadata_nodes"] - base["metadata_nodes"],
+            st["key_nodes_created"] - base["key_nodes_created"],
+            st["entries"] - base["entries"])
+
+
+def test_metadata_nodes_key_nodes_created(ng: Nginx, origin: Origin) -> None:
+    """HG-CARD-TELEMETRY: `metadata_nodes` (gauge) counts resident
+    admission-pending counter nodes; `key_nodes_created` (counter) counts every
+    new L1 node, whether or not a body is later stored.
+
+    /hgtele/ is min_uses 3 and /hgtelep/ min_uses off, both on the private
+    zone hgtelez. Deltas are exact (pending, created, entries):
+    K unique below-threshold misses -> (K, K, K); the 2nd miss of one key ->
+    (0, 0, 0); its 3rd request stores -> (-1, 0, 0) and the 4th is a HIT;
+    purging one pending key -> (-1, 0, -1); a plain key -> (0, 1, 1) and its
+    HIT -> (0, 0, 0); purge-all -> pending and entries 0, created unchanged.
+
+    NEGATIVE CONTROLS (observed red, see the PR body): dropping the
+    COUNTER->ENTRY decrement in shm_store_locked() leaves the store leg at
+    (0, 0, 0); dropping the key_nodes_created bump in lru_insert_new() leaves
+    the first leg at (K, 0, K).
+    """
+    ep = "/_cache_hgtele"
+    stamp = time.time_ns()
+    keys = [f"/hgtele/u-{stamp}-{i}" for i in range(5)]
+    k = len(keys)
+
+    base = _telemetry_stats(ng, ep)
+    for uri in keys:
+        s, _, h = fetch(ng.port, uri)
+        assert s == 200 and h.get("x-ct-status") != "HIT", f"{uri}: {s} {h.get('x-ct-status')}"
+    assert _telemetry_delta(ng, base) == (k, k, k), \
+        f"unique below-threshold misses: delta {_telemetry_delta(ng, base)} != {(k, k, k)}"
+
+    base = _telemetry_stats(ng, ep)
+    s, _, h = fetch(ng.port, keys[0])                       # 2nd miss, still pending
+    assert s == 200 and h.get("x-ct-status") != "HIT", f"2nd miss: {h.get('x-ct-status')}"
+    assert _telemetry_delta(ng, base) == (0, 0, 0), \
+        f"2nd below-threshold miss moved {_telemetry_delta(ng, base)}"
+
+    base = _telemetry_stats(ng, ep)
+    s, _, h = fetch(ng.port, keys[0])                       # 3rd use: stores
+    assert s == 200 and h.get("x-ct-status") != "HIT", f"3rd use: {h.get('x-ct-status')}"
+    s, _, h = fetch(ng.port, keys[0])
+    assert s == 200 and h.get("x-ct-status") == "HIT", \
+        f"4th request must HIT after the store: {h.get('x-ct-status')}"
+    assert _telemetry_delta(ng, base) == (-1, 0, 0), \
+        f"promotion to a stored entry: delta {_telemetry_delta(ng, base)} != (-1, 0, 0)"
+
+    base = _telemetry_stats(ng, ep)
+    s, b, _ = fetch(ng.port, f"{ep}?key={keys[1]}", method="POST")
+    assert s == 200 and json.loads(b).get("purged") == 1, f"purge pending key: {s} {b}"
+    assert _telemetry_delta(ng, base) == (-1, 0, -1), \
+        f"purge of a pending key: delta {_telemetry_delta(ng, base)} != (-1, 0, -1)"
+
+    base = _telemetry_stats(ng, ep)
+    plain = f"/hgtelep/p-{stamp}"
+    s, _, h = fetch(ng.port, plain)
+    assert s == 200 and h.get("x-ct-status") != "HIT", f"plain miss: {h.get('x-ct-status')}"
+    assert _telemetry_delta(ng, base) == (0, 1, 1), \
+        f"plain cached key: delta {_telemetry_delta(ng, base)} != (0, 1, 1)"
+    base = _telemetry_stats(ng, ep)
+    s, _, h = fetch(ng.port, plain)
+    assert s == 200 and h.get("x-ct-status") == "HIT", f"plain HIT: {h.get('x-ct-status')}"
+    assert _telemetry_delta(ng, base) == (0, 0, 0), \
+        f"plain HIT moved {_telemetry_delta(ng, base)}"
+
+    base = _telemetry_stats(ng, ep)
+    s, b, _ = fetch(ng.port, f"{ep}?all=1", method="POST")
+    assert s == 200, f"purge-all: {s} {b}"
+    st = _telemetry_stats(ng, ep)
+    assert st["metadata_nodes"] == 0 and st["entries"] == 0, \
+        f"purge-all left pending={st['metadata_nodes']} entries={st['entries']}"
+    assert st["key_nodes_created"] == base["key_nodes_created"], \
+        "purge-all must not move the key_nodes_created counter"
 
 
 def test_min_uses_directive_beats_band(ng: Nginx, origin: Origin) -> None:

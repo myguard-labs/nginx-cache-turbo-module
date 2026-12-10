@@ -1058,6 +1058,23 @@ typedef struct ngx_http_cache_turbo_shctx_s {
     ngx_atomic_t             l2_store_errors;
     ngx_atomic_t             l2_backoff_skips;
 
+    /* HG-CARD-TELEMETRY: key-metadata accounting, both mutated only under the
+     * zone mutex and read by shm_stats() inside its capacity lock hold, so one
+     * sample satisfies metadata_nodes <= entries.
+     * metadata_nodes is a live gauge of resident
+     * NGX_HTTP_CACHE_TURBO_NODE_COUNTER nodes (no stored body: min_uses
+     * admission-pending keys, plus cold-miss stubs and L2 negative memos,
+     * which share that kind). lru_insert_new() adds one for a new COUNTER
+     * node; shm_entry_removed() (every final node removal) and the
+     * COUNTER->ENTRY reuse in shm_store_locked() subtract one. No other site
+     * changes a resident node's kind to or from COUNTER.
+     * key_nodes_created is a lifetime counter bumped once per brand-new node
+     * linked by lru_insert_new() (entry, counter/stub/memo or Vary marker),
+     * independent of whether a body is ever stored; in-place reuse of a
+     * resident node never bumps it. */
+    ngx_atomic_t             metadata_nodes;
+    ngx_atomic_t             key_nodes_created;
+
     /* P0-1: ngx_http_cache_turbo_response_policy()'s cacheable_reason.
      * NONE (0) means no response-policy veto fired. */
 #define NGX_HTTP_CACHE_TURBO_REFUSE_NONE            0
@@ -1830,6 +1847,9 @@ typedef struct {
     ngx_atomic_uint_t   l2_lookup_errors;
     ngx_atomic_uint_t   l2_store_errors;
     ngx_atomic_uint_t   l2_backoff_skips;
+    /* HG-CARD-TELEMETRY: see the shctx fields of the same names. */
+    ngx_atomic_uint_t   metadata_nodes;
+    ngx_atomic_uint_t   key_nodes_created;
 } ngx_http_cache_turbo_stats_t;
 
 

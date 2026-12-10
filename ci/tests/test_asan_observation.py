@@ -59,9 +59,10 @@ import test_runtime_base as base
 # HG-CARD-MINUSES-FLOOD registers test_min_uses_unique_key_flood_bounded and
 # HG-CARD-BYPASS-FLOOD registers test_bypass_flood_counts_match_origin:
 # 625 -> 627.
+# HG-CARD-TELEMETRY registers test_metadata_nodes_key_nodes_created: 627 -> 628.
 ROSTER = {
-    "count": 627,
-    "sha256": "c07b032466865c22c6e212496b2749c8823a06f2d87f4ab3db36aa0f34be3fba",
+    "count": 628,
+    "sha256": "b9488dcbbc570ca6d2ee7979d7ff8f6764dfc02c3985eb37b2167b2d399e6535",
 }
 
 PROBE = r"""

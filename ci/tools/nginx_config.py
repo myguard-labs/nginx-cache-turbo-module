@@ -1643,6 +1643,9 @@ def _conf_01(dsn_loc, fault_loc, mc_loc, origin_port, port, redis_loc, root, sk_
     # HG-CARD-BYPASS-FLOOD: private zone so the bypasses/entries deltas are not
     # polluted by `main`'s other bypass locations.
     cache_turbo_zone name=bypcardz 1m;
+    # HG-CARD-TELEMETRY: private zone so the metadata_nodes gauge and the
+    # key_nodes_created counter deltas see only this test's traffic.
+    cache_turbo_zone name=hgtelez 1m;
 
     # Q1 end-to-end: stacked native proxy_cache, one zone per suppress mode, so
     # a test can prove cache_turbo_suppress_native actually keeps the native
@@ -4271,6 +4274,31 @@ def _conf_11(origin_port, sr_directive) -> str:
 
         location = /_cache_mincard {{
             cache_turbo_admin    mincardz;
+            allow 127.0.0.1;
+            deny all;
+        }}
+
+        # HG-CARD-TELEMETRY: min_uses 3 (admission-pending counter nodes) and a
+        # min_uses-off sibling on the same private zone.
+        location /hgtele/ {{
+            cache_turbo               hgtelez;
+            cache_turbo_key           $uri;
+            cache_turbo_valid         300s;
+            cache_turbo_min_uses      3;
+            add_header                X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
+        location /hgtelep/ {{
+            cache_turbo               hgtelez;
+            cache_turbo_key           $uri;
+            cache_turbo_valid         300s;
+            add_header                X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
+        location = /_cache_hgtele {{
+            cache_turbo_admin    hgtelez;
             allow 127.0.0.1;
             deny all;
         }}

@@ -40,7 +40,7 @@ HELP_ESCAPED_STRING = re.compile(r'(?:[^\n"\\]|\\[n"\\])*')
 def test_openmetrics_help_is_escaped_string(exposition_binary):
     helps = [line.split(" ", 3)[3] for line in body(exposition_binary, "openmetrics").splitlines()
              if line.startswith("# HELP ")]
-    assert len(helps) == 49
+    assert len(helps) == 51
     bad = [h for h in helps if not HELP_ESCAPED_STRING.fullmatch(h)]
     assert not bad, f"OpenMetrics HELP is not an escaped-string: {bad}"
     # Prometheus 0.0.4 HELP escapes only backslash and LF: '"' stays raw.

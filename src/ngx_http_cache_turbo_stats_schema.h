@@ -241,6 +241,19 @@ ngx_http_cache_turbo_stats_descriptors[] = {
                  " connect backoff window was open; a skipped attempt is never a lookup error, a later failed"
                  " one can be."),
       CT_STATS_COUNTER, offsetof(ngx_http_cache_turbo_stats_t, l2_backoff_skips), 45 },
+    { ngx_string("metadata_nodes"),
+      ngx_string("cache_turbo_metadata_nodes"),
+      ngx_string("Resident L1 key-metadata nodes holding no stored body (COUNTER-kind nodes: min_uses"
+                 " counters, including keys past the threshold whose store was refused or failed,"
+                 " cold-miss lock stubs, L2 negative memos; Vary markers are in markers); a subset of"
+                 " entries."),
+      CT_STATS_GAUGE, offsetof(ngx_http_cache_turbo_stats_t, metadata_nodes), 46 },
+    { ngx_string("key_nodes_created"),
+      ngx_string("cache_turbo_key_nodes_created_total"),
+      ngx_string("New L1 key nodes inserted into the zone (entries, min_uses counters, lock stubs, Vary"
+                 " markers), whether or not a body is later stored; entries is the resident set, stores the"
+                 " stored bodies."),
+      CT_STATS_COUNTER, offsetof(ngx_http_cache_turbo_stats_t, key_nodes_created), 47 },
     { ngx_string("lock_ttl"), ngx_null_string, ngx_null_string,
       CT_STATS_TIME, 0, 0 }
 };
