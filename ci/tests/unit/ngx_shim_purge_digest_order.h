@@ -147,6 +147,7 @@ struct ngx_http_cache_turbo_loc_conf_s {
 };
 
 typedef struct {
+    ngx_http_request_t               *request;
     ngx_http_cache_turbo_loc_conf_t  *clcf;
     ngx_http_cache_turbo_zone_t      *zone;
     ngx_str_t                         tag;

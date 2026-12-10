@@ -2787,6 +2787,39 @@ def test_admin_audit_log_lines(ng: Nginx, origin: Origin) -> None:
                           {"action": "unknown", "count": 0})
     assert s == 403, s
 
+    # The destination is fixed when the record is armed: the admin location
+    # logs NOTICE to its own file, its error_page target logs only `error`
+    # to another one. The line lands once in the admin file, nowhere else.
+    logs = ng.root / "logs"
+    other0 = {f: (logs / f).stat().st_size if (logs / f).exists() else 0
+              for f in ("audit-other.log", "error.log")}
+    s, b = _audit_request(ng, f"/_cache_auditlog?action=autotune&value=1&format={mk}",
+                          "POST", mk, {"action": "autotune", "count": 0},
+                          log=logs / "audit-admin.log")
+    assert (s, b) == (400, "audit-error-page\n"), (s, b)
+    for f, off in other0.items():
+        with (logs / f).open("rb") as fh:
+            fh.seek(off)
+            moved = _audit_lines(fh.read().decode("utf-8", "replace"))
+        assert moved == [], f"audit line also written to {f}: {moved!r}"
+
+    # Synchronous auto-Vary invalidation: the base key holds nothing (the
+    # entry lives under its variant key), the marker generation bump is the
+    # one purged item, and the audit count equals the reply's.
+    s, _, h = fetch(ng.port, f"/auditp/{mk}-v?v=al",
+                    headers={"Accept-Language": "nl"})
+    assert s == 200, (s, h)
+    s, b = _audit_request(ng, f"/auditp/{mk}-v?q={mk}", "PURGE", mk,
+                          {"action": "purge", "count": 1})
+    assert (s, json.loads(b)["purged"]) == (200, 1), b
+
+    # A warm subrequest that posted but whose later setup failed still runs:
+    # the audit counts it, the reply's "warmed" does not (TEST_FAULTS-only).
+    if ng.fault_injection:
+        s, b = _audit_request(ng, f"/_cache_auditwf?url=/c/{mk}-wf1,/c/{mk}-wf2&q={mk}",
+                              "POST", mk, {"action": "warm", "count": 2})
+        assert (s, json.loads(b)["warmed"]) == (200, 0), b
+
     # Reads are not audited: plain stats, a stats GET that names mutation
     # arguments, and HEAD.
     log0 = _errlog_window_start(ng)

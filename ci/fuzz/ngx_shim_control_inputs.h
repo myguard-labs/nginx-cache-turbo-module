@@ -375,6 +375,9 @@ ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
 /* HG-FOR-CONTROL-AUDIT: the audit record lives on the real request's cleanup
  * chain, which the shim does not model. */
 #define ngx_http_cache_turbo_audit_count(r, n)  ((void) (r), (void) (n))
+/* warm_one()'s "posted, later setup failed" return (module.h); the stub
+ * above never posts, so it returns only NGX_OK or NGX_ERROR. */
+#define NGX_HTTP_CACHE_TURBO_WARM_POSTED_ERROR  (-4)  /* NGX_DONE */
 
 static int         ngx_fuzz_replies;
 static ngx_int_t   ngx_fuzz_reply_status;

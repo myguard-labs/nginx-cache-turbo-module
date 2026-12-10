@@ -3984,6 +3984,8 @@ ngx_int_t ngx_http_cache_turbo_digest(const void *data, size_t len,
 /* State carried through an async tag purge from the admin handler (or the
  * variant-index purge in module.c) to the SMEMBERS completion callback. */
 typedef struct {
+    ngx_http_request_t               *request;  /* owner; the tagpurge lives
+                                                 * in its r->pool */
     ngx_http_cache_turbo_loc_conf_t  *clcf;
     ngx_http_cache_turbo_zone_t      *zone;
     ngx_str_t                         tag;    /* copied into r->pool */
@@ -4157,7 +4159,13 @@ ngx_int_t ngx_http_cache_turbo_tag_purge_complete(ngx_http_request_t *r,
  * sr->unparsed_uri so ngx_http_proxy_create_request() never falls into the
  * memcpy(dst, NULL, 0) UB at ngx_http_proxy_module.c:1383. Pass NULL when the
  * caller has no such raw text (internal warms always pass byte-identical
- * uri/args and take the inherit path instead). */
+ * uri/args and take the inherit path instead).
+ *
+ * Returns NGX_OK when the warm subrequest was posted and fully set up,
+ * NGX_HTTP_CACHE_TURBO_WARM_POSTED_ERROR when it was posted (it cannot be
+ * unwound, so it still runs) but a later setup step failed, and NGX_DECLINED
+ * or NGX_ERROR when nothing was posted. */
+#define NGX_HTTP_CACHE_TURBO_WARM_POSTED_ERROR  NGX_DONE
 ngx_int_t ngx_http_cache_turbo_warm_one(ngx_http_request_t *r,
     ngx_str_t *uri, ngx_str_t *args, u_char *snap, size_t snap_len,
     ngx_http_cache_turbo_ctx_t **ctx_out, ngx_str_t *unparsed_uri_src);

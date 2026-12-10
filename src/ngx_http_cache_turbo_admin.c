@@ -98,6 +98,10 @@ typedef struct {
     const char          *method;   /* fixed label captured when armed */
     ngx_uint_t           action;
     ngx_uint_t           count;
+    ngx_log_t            log;      /* sanitized destination captured when
+                                    * armed: an error_page or internal
+                                    * redirect later swaps the connection
+                                    * log for the target location's */
 } ngx_http_cache_turbo_audit_t;
 
 
@@ -143,22 +147,26 @@ ngx_http_cache_turbo_audit_method(ngx_http_request_t *r)
  * cleared: same file, level and next-chain, but no request context, so no
  * key, tag, url, url_file path, query, cookie or header byte can reach it. */
 static void
-ngx_http_cache_turbo_audit_write(ngx_http_request_t *r, const char *method,
-    ngx_uint_t action, ngx_uint_t count, ngx_uint_t status)
+ngx_http_cache_turbo_audit_log_copy(ngx_http_request_t *r, ngx_log_t *log)
 {
-    ngx_log_t  log;
+    *log = *r->connection->log;
+    log->handler = NULL;
+    log->data = NULL;
+}
 
+
+static void
+ngx_http_cache_turbo_audit_write(ngx_http_request_t *r, ngx_log_t *log,
+    const char *method, ngx_uint_t action, ngx_uint_t count,
+    ngx_uint_t status)
+{
     if (action >= sizeof(ngx_http_cache_turbo_audit_actions)
                   / sizeof(ngx_http_cache_turbo_audit_actions[0]))
     {
         action = NGX_HTTP_CACHE_TURBO_AUDIT_UNKNOWN;
     }
 
-    log = *r->connection->log;
-    log.handler = NULL;
-    log.data = NULL;
-
-    ngx_log_error(NGX_LOG_NOTICE, &log, 0,
+    ngx_log_error(NGX_LOG_NOTICE, log, 0,
                   "cache_turbo audit: action=%s method=%s client=%V "
                   "count=%ui status=%ui",
                   ngx_http_cache_turbo_audit_actions[action], method,
@@ -173,7 +181,8 @@ ngx_http_cache_turbo_audit_cleanup(void *data)
     ngx_http_request_t            *r;
 
     r = a->request;
-    ngx_http_cache_turbo_audit_write(r, a->method, a->action, a->count,
+    ngx_http_cache_turbo_audit_write(r, &a->log, a->method, a->action,
+        a->count,
         r->err_status ? (ngx_uint_t) r->err_status : r->headers_out.status);
 }
 
@@ -196,12 +205,14 @@ ngx_http_cache_turbo_audit_find(ngx_http_request_t *r)
 /* Arm the audit record for this request. Idempotent (an error_page redirect
  * or internal redirect keeps the one record, and an UNKNOWN re-arm keeps an
  * action already set). The method label is fixed here: error_page rewrites
- * r->method to GET before the cleanup runs. If the record cannot be
+ * r->method to GET before the cleanup runs, and so is the log destination:
+ * the redirect target's error_log replaces the connection log. If the record cannot be
  * allocated the line is written at once with status 500, which is the status
  * every caller then returns. */
 ngx_int_t
 ngx_http_cache_turbo_audit_begin(ngx_http_request_t *r, ngx_uint_t action)
 {
+    ngx_log_t                      log;
     ngx_http_cleanup_t            *cln;
     ngx_http_cache_turbo_audit_t  *a;
 
@@ -215,7 +226,9 @@ ngx_http_cache_turbo_audit_begin(ngx_http_request_t *r, ngx_uint_t action)
 
     cln = ngx_http_cleanup_add(r, sizeof(ngx_http_cache_turbo_audit_t));
     if (cln == NULL) {
-        ngx_http_cache_turbo_audit_write(r, ngx_http_cache_turbo_audit_method(r),
+        ngx_http_cache_turbo_audit_log_copy(r, &log);
+        ngx_http_cache_turbo_audit_write(r, &log,
+                                         ngx_http_cache_turbo_audit_method(r),
                                          action, 0,
                                          NGX_HTTP_INTERNAL_SERVER_ERROR);
         return NGX_ERROR;
@@ -226,6 +239,7 @@ ngx_http_cache_turbo_audit_begin(ngx_http_request_t *r, ngx_uint_t action)
     a->method = ngx_http_cache_turbo_audit_method(r);
     a->action = action;
     a->count = 0;
+    ngx_http_cache_turbo_audit_log_copy(r, &a->log);
     cln->handler = ngx_http_cache_turbo_audit_cleanup;
 
     return NGX_OK;
@@ -594,6 +608,7 @@ ngx_http_cache_turbo_admin_purge_tag(ngx_http_request_t *r,
     if (tp == NULL) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
+    tp->request = r;
     tp->clcf = clcf;
     tp->zone = z;
     tp->is_auto_vary = 0;
@@ -1148,7 +1163,8 @@ ngx_http_cache_turbo_warm(ngx_http_request_t *r, ngx_str_t *urls,
     ngx_int_t warm_max)
 {
     u_char     *p, *last, *sep, *raw_end, *q, *dst, *s;
-    ngx_uint_t  warmed = 0;
+    ngx_int_t   rc;
+    ngx_uint_t  warmed = 0, posted = 0;
 
     ngx_str_t   uri, args, body;
     u_char     *out;
@@ -1228,12 +1244,26 @@ ngx_http_cache_turbo_warm(ngx_http_request_t *r, ngx_str_t *urls,
 
                     if (uri.len > 0 && uri.data[0] == '/'
                         && ngx_http_cache_turbo_warm_uri_is_safe(&uri)
-                        && ngx_http_cache_turbo_warm_raw_is_safe(&raw)
-                        && ngx_http_cache_turbo_warm_one(r, &uri, &args, NULL, 0,
-                                                         NULL, &raw)
-                           == NGX_OK)
+                        && ngx_http_cache_turbo_warm_raw_is_safe(&raw))
                     {
-                        warmed++;
+                        rc = ngx_http_cache_turbo_warm_one(r, &uri, &args,
+                                                           NULL, 0, NULL,
+                                                           &raw);
+                        if (rc == NGX_OK) {
+                            warmed++;
+                        }
+
+                        /* The audit counts subrequests POSTED, including one
+                         * whose setup failed after posting (it still runs),
+                         * and is refreshed per launch so an early 500 below
+                         * keeps the work already fired. The reply's
+                         * "warmed" stays the NGX_OK count. */
+                        if (rc == NGX_OK
+                            || rc == NGX_HTTP_CACHE_TURBO_WARM_POSTED_ERROR)
+                        {
+                            posted++;
+                            ngx_http_cache_turbo_audit_count(r, posted);
+                        }
                     }
                 }
             }
@@ -1247,8 +1277,6 @@ ngx_http_cache_turbo_warm(ngx_http_request_t *r, ngx_str_t *urls,
         }
         p = sep + 1;
     }
-
-    ngx_http_cache_turbo_audit_count(r, warmed);
 
     out = ngx_pnalloc(r->pool, sizeof("{\"warmed\":4294967295}\n"));
     if (out == NULL) {

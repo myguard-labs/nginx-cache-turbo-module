@@ -2893,13 +2893,21 @@ cache_turbo audit: action=<purge_all|purge_key|purge_tag|warm|warm_file|autotune
 ```
 
 - `client` is the connection address (after `real_ip`, when configured).
-- `count` is the number of entries purged, the number of warm subrequests
-  fired, `1` for an applied autotune, and `0` otherwise.
+- `count` is the number of entries purged (equal to the reply's `purged`,
+  and kept per page for a tag walk cut short by a client abort), the number
+  of warm subrequests posted (including one whose setup failed after posting,
+  which still runs, so it can exceed the reply's `warmed`, and kept when a
+  later list entry fails the request with `500`), `1` for an applied
+  autotune, and `0` otherwise.
 - `action=unknown` is a mutation method without a recognised verb (the
   no-action `400`, or a `405` method) or an attempt the access phase denied
   (`allow`/`deny`, `auth_basic`: status `401`/`403`) before the verb was
   read; `method=OTHER` is any method outside the fixed set. `method` is the
   method the client sent, also when an `error_page` redirect answered it.
+- The destination is the `error_log` of the admin or `PURGE` location that
+  received the request, fixed before the access phase: an `error_page` or
+  internal redirect to a location with another `error_log` neither moves
+  nor drops the line.
 - Redaction: the line never carries the key, tag, url, `url_file` path,
   query string, cookies, `Authorization` or any other header. It is written
   without the request context nginx normally appends to error-log lines

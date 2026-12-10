@@ -1792,6 +1792,27 @@ def _conf_01(dsn_loc, fault_loc, mc_loc, origin_port, port, redis_loc, root, sk_
             internal;
             return 200 "audit-error-page\n";
         }}
+        # The audit destination is the admin location's own error_log, fixed
+        # when the record is armed: the error_page target logs to another
+        # file at `error`, so a destination re-read at request free would
+        # drop the NOTICE line (or move it there).
+        location = /_cache_auditlog {{
+            cache_turbo_admin    main;
+            error_log {root}/logs/audit-admin.log notice;
+            error_page 400 /auditerr2;
+        }}
+        location = /auditerr2 {{
+            internal;
+            error_log {root}/logs/audit-other.log error;
+            return 200 "audit-error-page\n";
+        }}
+        # A warm whose subrequest posts but whose later setup fails
+        # (TEST_FAULTS-only; stripped on other builds): the reply counts 0
+        # warmed, the audit counts the posted subrequests.
+        location = /_cache_auditwf {{
+            cache_turbo_admin    main;
+            cache_turbo_test_warm_ctx_fail on;
+        }}
 
         # Dedicated long-TTL fixture for the 500-request contention probe.
         # Under ASan on a loaded runner, a 30s entry can expire during the

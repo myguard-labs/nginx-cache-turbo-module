@@ -139,6 +139,7 @@ ngx_http_cache_turbo_purge_auto_vary(ngx_http_request_t *r,
             return NGX_OK;
         }
 
+        tp->request = r;
         tp->clcf = clcf;
         tp->zone = z;
         tp->is_auto_vary = 1;
@@ -384,6 +385,10 @@ ngx_http_cache_turbo_purge_request(ngx_http_request_t *r,
         if (rc != NGX_OK) {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
+
+        /* the synchronous generation bump counted itself into `purged`;
+         * keep the audit equal to the reply */
+        ngx_http_cache_turbo_audit_count(r, purged);
     }
 
     p = ngx_pnalloc(r->pool, sizeof("{\"purged\":4294967295}\n"));
@@ -495,6 +500,13 @@ ngx_http_cache_turbo_tag_purge_page_settle(
                 tp->purged++;
             }
         }
+
+        /* HG-FOR-CONTROL-AUDIT: record progress per settled page. A request
+         * terminated while a later page is in flight never reaches the
+         * terminal callback (the detached walk skips it), and its audit line
+         * must still count what earlier pages removed. Every caller of
+         * settle() runs with the request alive. */
+        ngx_http_cache_turbo_audit_count(tp->request, tp->purged);
 
         /* Drop this page's members from the tag set itself, so an ABANDONED
          * walk leaves behind a set holding only what it never reached. The
