@@ -228,6 +228,106 @@ def test_min_uses_band_balanced_is_1(ng: Nginx, origin: Origin) -> None:
     assert origin.hits_for("/band-minuses-default") == base + 1, "req2 must be served from cache"
 
 
+def test_min_uses_unique_key_flood_bounded(ng: Nginx, origin: Origin) -> None:
+    """HG-CARD-MINUSES-FLOOD: `cache_turbo_min_uses 2` still allocates one
+    counter node per unique cold key, so a hostile unique-key flood must not
+    grow the zone without bound.
+
+    /mincard/ is a private 64k zone (the enforced minimum). Capacity bound,
+    derived: a node carries a 32-byte key hash, an ngx_rbtree_node_t (40 bytes
+    on LP64), an ngx_queue_t (16 bytes) plus bookkeeping fields (>= 40 bytes),
+    so sizeof(node) >= 128 and the zone can never hold more than
+    zone_size_bytes // 128 nodes. The flood is >= 8x that bound, one fetch per
+    unique key, polling `entries` every 50 requests.
+
+    Asserted: (1) `entries` never exceeds the bound, and (2) the counters were
+    really allocated (peak > 0 and min_uses_skips == flood size, so the
+    oracle is not vacuous); (3) no [crit]/alloc line in the error log window;
+    (4) `alloc_failures` stays 0; (5) a promoted hot key touched throughout is
+    still a HIT after the flood; (6) metadata is reclaimed: evictions moved and
+    a second flood wave still ends under the bound.
+
+    NEGATIVE CONTROL (observed red, see the PR body): disabling the
+    evict-and-retry loop in shm_alloc_evict() (`while (0 && p == NULL && ...)`)
+    makes counters un-reclaimable; the zone fills, later keys cannot allocate
+    a counter, and the min_uses_skips == flood oracle fails (191 < 6144).
+    """
+    mp = "/mincard/"
+    ep = "/_cache_mincard"
+    log = ng.root / "logs" / "error.log"
+    off0 = _errlog_window_start(ng)
+    size = _admin_stat(ng, "zone_size_bytes", ep)
+    assert size > 0, f"zone_size_bytes={size}"
+    bound = size // 128
+    evict0 = _admin_stat(ng, "evictions", ep)
+
+    # Hot key: miss, miss (stores), then two HIT touches straddling a 1s
+    # boundary so the coarse LRU gate lets the promotion through (same
+    # priming as _s8_hot_status).
+    hot = f"{mp}hot-{time.time()}"
+    for i in (1, 2):
+        s, _, h = fetch(ng.port, hot)
+        assert s == 200 and h.get("x-ct-status") in ("MISS", "EXPIRED"), \
+            f"hot prime {i}: {s} {h.get('x-ct-status')}"
+    for n in (1, 2):
+        time.sleep(1.2)
+        s, _, h = fetch(ng.port, hot)
+        assert s == 200 and h.get("x-ct-status") == "HIT", \
+            f"hot touch{n}: {s} {h.get('x-ct-status')}"
+
+    # Baseline AFTER the priming: the hot key's own misses/touches are not
+    # part of the flood, so the delta below is exactly the flood's skips.
+    skips0 = _admin_min_uses_skips(ng, ep)
+    flood = bound * 8
+    peak = 0
+    nflood = 0
+
+    def _wave(tag: str, n: int) -> None:
+        nonlocal peak, nflood
+        for i in range(n):
+            s, _, _ = fetch(ng.port, f"{mp}u-{tag}-{i}")
+            assert s == 200, f"flood {tag}-{i} -> {s}"
+            nflood += 1
+            if i % 50 == 49:
+                ent = _admin_stat(ng, "entries", ep)
+                peak = max(peak, ent)
+                assert ent <= bound, \
+                    f"zone unbounded: entries={ent} > bound={bound} after {nflood} unique keys"
+                s, _, h = fetch(ng.port, hot)
+                assert s == 200 and h.get("x-ct-status") == "HIT", \
+                    f"hot key lost mid-flood after {nflood} keys: {h.get('x-ct-status')}"
+
+    with _no_origin_delay(origin):
+        _wave("a", flood)
+        mid_evict = _admin_stat(ng, "evictions", ep)
+        _wave("b", flood // 2)
+
+    final = _admin_stat(ng, "entries", ep)
+    print(f"  min_uses flood: keys={nflood} bound={bound} peak={peak} final={final}")
+    assert 0 < peak <= bound, f"peak entries {peak} not in (0, {bound}]"
+    assert final <= bound, f"entries {final} > bound {bound} after the flood"
+    # Counters really were allocated: every unique first miss was a min_uses
+    # skip; the mid-flood hot touches are HITs and add none.
+    skipped = _admin_min_uses_skips(ng, ep) - skips0
+    assert skipped == nflood, f"min_uses skips {skipped} != flood {nflood}"
+    assert mid_evict - evict0 > 0, "flood forced no eviction: reclaim never ran"
+    assert _admin_stat(ng, "evictions", ep) > mid_evict, \
+        "second wave reclaimed nothing: counter metadata is not reclaimed"
+    assert _admin_stat(ng, "alloc_failures", ep) == 0, "slab alloc failure under flood"
+
+    s, _, h = fetch(ng.port, hot)
+    assert s == 200 and h.get("x-ct-status") == "HIT", \
+        f"hot key not retained after the flood: {h.get('x-ct-status')}"
+
+    # An unreadable error log must fail the test, never count as clean.
+    with open(log, "rb") as fh:
+        fh.seek(off0)
+        window = fh.read().decode("latin-1")
+    bad = [ln for ln in window.splitlines()
+           if "[crit]" in ln or "[emerg]" in ln or "alloc" in ln.lower()]
+    assert not bad, f"error log has crit/alloc lines during the flood: {bad[:3]}"
+
+
 def test_min_uses_directive_beats_band(ng: Nginx, origin: Origin) -> None:
     """H3c: an explicit cache_turbo_min_uses overrides the resolved preset band,
     the same raw/effective split as valid/beta/lock_ttl/stale_mult.

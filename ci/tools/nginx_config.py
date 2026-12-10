@@ -1637,6 +1637,12 @@ def _conf_01(dsn_loc, fault_loc, mc_loc, origin_port, port, redis_loc, root, sk_
     # this runs, so a delta-based assert here needs its own zone + admin
     # endpoint for the same reason storefailz does.
     cache_turbo_zone name=mmulockz 16m;
+    # HG-CARD-MINUSES-FLOOD: private 64k (enforced minimum) zone so a
+    # unique-key flood really overflows it.
+    cache_turbo_zone name=mincardz 64k;
+    # HG-CARD-BYPASS-FLOOD: private zone so the bypasses/entries deltas are not
+    # polluted by `main`'s other bypass locations.
+    cache_turbo_zone name=bypcardz 1m;
 
     # Q1 end-to-end: stacked native proxy_cache, one zone per suppress mode, so
     # a test can prove cache_turbo_suppress_native actually keeps the native
@@ -4247,6 +4253,41 @@ def _conf_11(origin_port, sr_directive) -> str:
 
         location = /_cache_mmulock {{
             cache_turbo_admin    mmulockz;
+            allow 127.0.0.1;
+            deny all;
+        }}
+
+        # HG-CARD-MINUSES-FLOOD: min_uses 2 in a 64k zone; every unique cold key
+        # allocates a counter node, so a unique-key flood must stay bounded by
+        # LRU reclaim of counter nodes.
+        location /mincard/ {{
+            cache_turbo               mincardz;
+            cache_turbo_key           $uri;
+            cache_turbo_valid         300s;
+            cache_turbo_min_uses      2;
+            add_header                X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
+        location = /_cache_mincard {{
+            cache_turbo_admin    mincardz;
+            allow 127.0.0.1;
+            deny all;
+        }}
+
+        # HG-CARD-BYPASS-FLOOD: bypass_uri never serves nor stores, so every
+        # bypassed request is exactly one origin request.
+        location /bypcard/ {{
+            cache_turbo               bypcardz;
+            cache_turbo_key           $uri;
+            cache_turbo_valid         30s;
+            cache_turbo_bypass_uri    /bypcard/panel;
+            add_header                X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
+        location = /_cache_bypcard {{
+            cache_turbo_admin    bypcardz;
             allow 127.0.0.1;
             deny all;
         }}

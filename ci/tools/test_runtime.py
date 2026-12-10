@@ -325,6 +325,7 @@ def run_all(ng: Nginx, origin: Origin,
     test_cache_and_purge_respect_access_control(ng)
     test_bypass(ng)
     test_bypass_uri(ng)
+    test_bypass_flood_counts_match_origin(ng, origin)  # HG-CARD-BYPASS-FLOOD
     test_bypass_uri_inert_after_internal_redirect(ng, origin)
     test_ctx_survives_error_page_internal_redirect(ng, origin)
     test_require_header(ng)
@@ -407,6 +408,7 @@ def run_all(ng: Nginx, origin: Origin,
     test_min_uses_off_by_default(ng)
     test_min_uses_band_aggressive(ng, origin)
     test_min_uses_band_balanced_is_1(ng, origin)
+    test_min_uses_unique_key_flood_bounded(ng, origin)  # HG-CARD-MINUSES-FLOOD
     test_min_uses_directive_beats_band(ng, origin)
     test_min_uses_rejects_out_of_range(ng)
     test_stale_if_error(ng, origin)

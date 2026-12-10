@@ -2619,6 +2619,27 @@ http {
 | `cache_turbo_vary_marker_revalidate TIME` | `server`, `location` | `2s` | Revalidate an auto-Vary marker through L2 at most once per interval; no effect without an L2 backend; `0` restores unconditional local-marker trust. |
 | `cache_turbo_vary_ignore HEADER...` | `server`, `location` | off (empty) | Drop the named header(s) from a response's `Vary` line **before** `cache_turbo_auto_vary`'s whitelist/unknown-axis check — the ignored token is treated as if the origin never listed it: it does not contribute to the variant key and is **not** promoted into the safe whitelist. Case-insensitive. Only takes effect when `cache_turbo_auto_vary` is also on. **Cache-correctness override, not a free win** — only ignore an axis you have verified does not select a different body for your traffic; see the warning in [Auto-Vary](#cache_turbo_vary_ignore--opt-out-of-one-axiss-refusal). `*`, `Cookie` and `Authorization` are rejected at config time — their veto cannot be disabled this way. |
 
+> **Bypassed traffic reaches the origin uncached — rate-limit it there.**
+> `cache_turbo_bypass`, `cache_turbo_bypass_uri` and the preset bypass tiers
+> skip the lookup, so no cache entry and no single-flight lock sits between a
+> bypassed request and your origin: every such request is one origin request
+> (`cache_turbo_bypasses_total` counts them). The cache cannot protect the
+> origin from a flood of them, so pair a bypass with `limit_req`/`limit_conn`
+> on the same location (an illustrative template, tune the numbers):
+>
+> ```nginx
+> limit_req_zone  $binary_remote_addr zone=ct_bypass_req:10m rate=10r/s;
+> limit_conn_zone $binary_remote_addr zone=ct_bypass_conn:10m;
+>
+> location /account/ {
+>     cache_turbo            main;
+>     cache_turbo_bypass_uri /account/;
+>     limit_req              zone=ct_bypass_req burst=20 nodelay;
+>     limit_conn             ct_bypass_conn 10;
+>     proxy_pass             http://origin;
+> }
+> ```
+
 > **The breaker is per-ZONE state driven by per-LOCATION policy — so its reopen
 > timing is "last reader decides".** The failure counter, the window anchor and
 > the OPEN/HALF_OPEN state all live in the shared zone
