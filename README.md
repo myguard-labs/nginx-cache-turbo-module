@@ -3035,6 +3035,26 @@ logs in with. Each listed command is used for one job:
 | `EVAL` | Releases the cross-node lock after a failed store (compare-and-delete). Optional: without it the module logs a warning (`redis did not confirm a cross-node lock release`) and the lock simply waits for its `PX` expiry. The script calls `GET` and `DEL` as this user, so both must stay on the list. |
 | `SELECT` | Only needed when `db=` is above `0`; drop it otherwise. |
 
+### Deployment hardening
+
+- **TLS across hosts.** When Redis is not on the same host, use `rediss://`
+  (or `tls=on`) and keep `tls_verify=on`, the default; add `tls_ca=` for a
+  private CA and `tls_name=` when the certificate name differs from the DSN
+  host. Plain `redis://` sends the password and every cached body in clear
+  text.
+- **Isolate the cache from other data.** Do not share the Redis instance or
+  db that holds sessions, queues or other durable data: give the cache a
+  dedicated instance, or at least its own `db=` and `prefix=` with the ACL
+  user above. `db=` only separates keyspaces; it is not an access boundary,
+  so the ACL key pattern is what keeps the module out of other keys. A
+  dedicated cache instance can also run an eviction `maxmemory-policy`
+  (for example `allkeys-lru`) that would be wrong for durable data.
+- **memcached is never public.** Bind it to loopback or a private network
+  only, firewall its port, and turn UDP off (`-U 0`). This module's
+  memcached client speaks plain TCP with no SASL and no TLS, so the network
+  is the only boundary. SASL in memcached authenticates a client but is not
+  transport security, and this module does not speak it.
+
 ### What `keepalive=` buys — and what is not established
 
 The default is `0` (off), which opens **and closes** a Redis connection for
