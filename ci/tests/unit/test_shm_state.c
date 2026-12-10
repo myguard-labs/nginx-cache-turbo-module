@@ -270,6 +270,12 @@ typedef struct {
                                                  * as if TEST_FAULTS */
 } ngx_http_cache_turbo_shctx_t;
 
+/* HG-FOR-HOST-ANOMALY: the one vhost-slot member the sliced creation sites
+ * touch (module.h holds the full shared slot). */
+typedef struct {
+    ngx_atomic_t        key_nodes_created;
+} ngx_http_cache_turbo_vhost_slot_t;
+
 /* P4-2-s3b: the stripe seam, hand-mirrored from module.h like every other
  * struct in this file. The sliced production bodies now reach shm state only
  * through ngx_http_cache_turbo_zone_sh() / _zone_pool(), so the mirror has to
@@ -373,7 +379,8 @@ static u_char *ngx_http_cache_turbo_blob_alloc(
 static void ngx_http_cache_turbo_blob_node_release(
     ngx_http_cache_turbo_zone_t *z, u_char *data);
 static ngx_int_t ngx_http_cache_turbo_shm_store_locked(
-    ngx_http_cache_turbo_zone_t *z, u_char *key_hash, uint32_t hash,
+    ngx_http_cache_turbo_zone_t *z, ngx_http_cache_turbo_vhost_slot_t *vhost,
+    u_char *key_hash, uint32_t hash,
     u_char *data, size_t len, time_t fresh_ttl, time_t stale_ttl,
     ngx_http_cache_turbo_node_t *ctn, ngx_http_cache_turbo_node_t **out_ctn);
 
@@ -394,7 +401,8 @@ static void ngx_http_cache_turbo_lru_link_head(
 static void ngx_http_cache_turbo_lru_unlink(
     ngx_http_cache_turbo_zone_t *z, ngx_http_cache_turbo_node_t *ctn);
 static void ngx_http_cache_turbo_lru_insert_new(
-    ngx_http_cache_turbo_zone_t *z, ngx_http_cache_turbo_node_t *ctn);
+    ngx_http_cache_turbo_zone_t *z, ngx_http_cache_turbo_vhost_slot_t *vhost,
+    ngx_http_cache_turbo_node_t *ctn);
 static void ngx_http_cache_turbo_lru_enforce_cap(
     ngx_http_cache_turbo_zone_t *z, ngx_uint_t protected_pct);
 
@@ -586,7 +594,7 @@ purge_test_fill(ngx_uint_t first, ngx_uint_t count)
 
     for (i = 0; i < count; i++) {
         purge_test_key(first + i, key);
-        (void) ngx_http_cache_turbo_shm_count_miss(&g_zone, key,
+        (void) ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, key,
                     ngx_crc32_short(key, 32), 2, 0);
     }
 }
@@ -882,7 +890,7 @@ test_s8_evict_terminates_on_empty_queues(void)
      * naive port either wedges or refuses to evict a full-but-all-protected
      * zone. Assert it evicts the protected tail instead. */
     zone_reset();
-    ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(0), 4, 0);
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(0), 4, 0);
     REQUIRE(find(0) != NULL, "fixture: count_miss did not create the node");
     find(0)->seg = NGX_HTTP_CACHE_TURBO_SEG_PROTECTED;
     ngx_queue_remove(&find(0)->lru);
@@ -909,7 +917,7 @@ test_s8_evict_terminates_on_empty_queues(void)
     /* (a) The opposite direction: a victim in probation must be found even
      * though a segmented implementation might consult the wrong head. */
     zone_reset();
-    ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(1), 4, 0);
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(1), 4, 0);
     CHECK(ngx_http_cache_turbo_shm_evict_one(&g_zone) == 1,
           "evict_one must evict a probation victim");
     CHECK(find(1) == NULL, "the probation victim was not evicted");
@@ -1070,7 +1078,7 @@ test_lru_insert_new_clears_bitfield_unit(void)
     ngx_rbtree_insert(&g_sh.rbtree, &ctn->node);
 
     ngx_queue_init(&ctn->lru);
-    ngx_http_cache_turbo_lru_insert_new(&g_zone, ctn);
+    ngx_http_cache_turbo_lru_insert_new(&g_zone, NULL, ctn);
 
     CHECK(ctn->varidx_pending == 0,
           "COR-5(b): lru_insert_new() left varidx_pending set on a fresh node "
@@ -1239,7 +1247,7 @@ test_evict_blind_insert_new_zeroes_spared_bit(void)
           "(otherwise this test cannot detect the missing initialisation)");
 
     ngx_rbtree_insert(&g_sh.rbtree, &ctn->node);
-    ngx_http_cache_turbo_lru_insert_new(&g_zone, ctn);
+    ngx_http_cache_turbo_lru_insert_new(&g_zone, NULL, ctn);
 
     CHECK(ctn->sie_spared == 0,
           "S231-EVICT-BLIND: lru_insert_new() left sie_spared set on a node "
@@ -1302,7 +1310,7 @@ test_s8_promote_on_second_hit(void)
     zone_reset();
 
     /* Build a real ENTRY the way store() would leave one: in probation. */
-    ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(0), 1, 0);
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(0), 1, 0);
     ctn = find(0);
     REQUIRE(ctn != NULL, "S8 fixture: count_miss did not create the ENTRY");
     ctn->kind = NGX_HTTP_CACHE_TURBO_NODE_ENTRY;
@@ -1345,7 +1353,7 @@ test_s8_promote_on_second_hit(void)
      * promoted them, an L2 miss storm would evict real bodies to make room
      * for nodes that hold none. */
     zone_reset();
-    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, KEY(1), 600);
+    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, NULL, KEY(1), 600);
     ctn = find(1);
     REQUIRE(ctn != NULL, "S8 fixture: l2_neg_set did not create the COUNTER");
     CHECK(ctn->kind == NGX_HTTP_CACHE_TURBO_NODE_COUNTER, "fixture: COUNTER");
@@ -1492,7 +1500,7 @@ test_s8_off_demotes_inherited_protected_nodes(void)
     zone_reset();
 
     /* Build the post-reload state: an ENTRY promoted while the feature was on. */
-    ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(0), 1, 0);
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(0), 1, 0);
     ctn = find(0);
     REQUIRE(ctn != NULL, "S8-off fixture: count_miss did not create the ENTRY");
     ctn->kind = NGX_HTTP_CACHE_TURBO_NODE_ENTRY;
@@ -1552,7 +1560,7 @@ test_cr_a_memo_survives_claim(void)
 
     /* Request 1: an L2 GET definitively missed, so it arms a 60s memo. This is
      * l2_neg_set() creating the COUNTER node. */
-    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, KEY(0), 60);
+    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, NULL, KEY(0), 60);
     CHECK(ngx_test_lock_balanced(), "l2_neg_set left the zone mutex held");
 
     ctn = find(0);
@@ -1564,7 +1572,7 @@ test_cr_a_memo_survives_claim(void)
     /* Request 1 continues into the cold-miss single-flight and wins, which
      * turns the SAME node into a stub. This is the exact transition CR-A is
      * about: before the fix, claim() cleared l2_neg_until here. */
-    rc = ngx_http_cache_turbo_shm_claim(&g_zone, KEY(0), 5, &g_owner);
+    rc = ngx_http_cache_turbo_shm_claim(&g_zone, NULL, KEY(0), 5, &g_owner);
     CHECK(rc == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER, "first claim should win");
     CHECK(ngx_test_lock_balanced(), "claim left the zone mutex held");
 
@@ -1605,11 +1613,11 @@ test_cr_b_unstub_preserves_counter(void)
     zone_reset();
 
     /* Three cold misses under min_uses 4: the key is at 3/4, not yet cacheable. */
-    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(0), 4, 0) == NGX_DECLINED,
+    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(0), 4, 0) == NGX_DECLINED,
           "miss 1 should be below the min_uses threshold");
-    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(0), 4, 0) == NGX_DECLINED,
+    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(0), 4, 0) == NGX_DECLINED,
           "miss 2 should be below the min_uses threshold");
-    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(0), 4, 0) == NGX_DECLINED,
+    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(0), 4, 0) == NGX_DECLINED,
           "miss 3 should be below the min_uses threshold");
     CHECK(ngx_test_lock_balanced(), "count_miss left the zone mutex held");
 
@@ -1638,12 +1646,12 @@ test_cr_b_unstub_preserves_counter(void)
      * crosses the threshold. If unstub() had freed the node this returns
      * NGX_DECLINED (count restarts at 1) and the key needs 4 more misses. */
     CHECK(ctn->miss_count == 3, "CR-B: unstub() reset min_uses progress");
-    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(0), 4, 0) == NGX_OK,
+    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(0), 4, 0) == NGX_OK,
           "CR-B: 4th miss did not cross the threshold after unstub");
 
     /* Same guard for a live memo on an otherwise-empty counter. */
     zone_reset();
-    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, KEY(1), 60);
+    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, NULL, KEY(1), 60);
     ctn = find(1);
     REQUIRE(ctn != NULL, "l2_neg_set did not create the memo node");
     CHECK(ctn->miss_count == 0, "memo node should have no misses");
@@ -1661,14 +1669,14 @@ test_cr_b_unstub_preserves_counter(void)
     /* The disposable case must still be reclaimed, or unstub() leaks stubs:
      * a bare stub with no miss_count and no live memo goes away entirely. */
     zone_reset();
-    CHECK(ngx_http_cache_turbo_shm_claim(&g_zone, KEY(2), 5, &g_owner)
+    CHECK(ngx_http_cache_turbo_shm_claim(&g_zone, NULL, KEY(2), 5, &g_owner)
               == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER, "claim should win");
     ngx_http_cache_turbo_shm_unstub(&g_zone, KEY(2), g_owner);
     CHECK(find(2) == NULL, "unstub() failed to reclaim a disposable stub");
 
     /* An expired memo does not count as state worth keeping. */
     zone_reset();
-    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, KEY(3), 10);
+    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, NULL, KEY(3), 10);
     ctn = find(3);
     REQUIRE(ctn != NULL, "l2_neg_set did not create the expiring memo node");
     ctn->refreshing         = 1;
@@ -1691,11 +1699,11 @@ test_claim_single_flight(void)
     printf("claim(): single-flight winner/loser/self-heal\n");
     zone_reset();
 
-    rc = ngx_http_cache_turbo_shm_claim(&g_zone, KEY(0), 5, &g_owner);
+    rc = ngx_http_cache_turbo_shm_claim(&g_zone, NULL, KEY(0), 5, &g_owner);
     CHECK(rc == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER, "first claim should win");
 
     /* Second claim while the lock is live: park, do not stampede the origin. */
-    rc = ngx_http_cache_turbo_shm_claim(&g_zone, KEY(0), 5, &g_owner);
+    rc = ngx_http_cache_turbo_shm_claim(&g_zone, NULL, KEY(0), 5, &g_owner);
     CHECK(rc == NGX_HTTP_CACHE_TURBO_CLAIM_LOSER,
           "second claim should lose while the lock is live");
 
@@ -1703,7 +1711,7 @@ test_claim_single_flight(void)
      * next arrival takes over -- otherwise a crashed worker blocks a key
      * forever. */
     ngx_test_advance_time(6);
-    rc = ngx_http_cache_turbo_shm_claim(&g_zone, KEY(0), 5, &g_owner);
+    rc = ngx_http_cache_turbo_shm_claim(&g_zone, NULL, KEY(0), 5, &g_owner);
     CHECK(rc == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER,
           "claim did not self-heal past an expired lock");
     CHECK(ngx_test_lock_balanced(), "claim left the zone mutex held");
@@ -1733,7 +1741,7 @@ test_lease_owner_identity(void)
     zone_reset();
 
     /* A wins the cold-miss lease and is issued a token. */
-    rc = ngx_http_cache_turbo_shm_claim(&g_zone, KEY(0), 5, &owner_a);
+    rc = ngx_http_cache_turbo_shm_claim(&g_zone, NULL, KEY(0), 5, &owner_a);
     REQUIRE(rc == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER, "A should win the claim");
     CHECK(owner_a != 0, "claim() issued no owner token to the winner");
     CHECK(ngx_http_cache_turbo_shm_owns(&g_zone, KEY(0), owner_a) == NGX_OK,
@@ -1742,7 +1750,7 @@ test_lease_owner_identity(void)
     /* A's lease expires; B takes over as the new single regenerator. This is
      * claim()'s deliberate self-heal, and the moment A's token goes stale. */
     ngx_test_advance_time(6);
-    rc = ngx_http_cache_turbo_shm_claim(&g_zone, KEY(0), 5, &owner_b);
+    rc = ngx_http_cache_turbo_shm_claim(&g_zone, NULL, KEY(0), 5, &owner_b);
     REQUIRE(rc == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER, "B should take over");
     CHECK(owner_b != 0 && owner_b != owner_a,
           "takeover reused the previous owner token (ABA: a stale holder would "
@@ -1769,7 +1777,7 @@ test_lease_owner_identity(void)
 
     /* And a third arrival still parks rather than becoming a second
      * regenerator -- the single-flight is genuinely intact, not just flagged. */
-    CHECK(ngx_http_cache_turbo_shm_claim(&g_zone, KEY(0), 5, &g_owner)
+    CHECK(ngx_http_cache_turbo_shm_claim(&g_zone, NULL, KEY(0), 5, &g_owner)
               == NGX_HTTP_CACHE_TURBO_CLAIM_LOSER,
           "a third request won a lease B still holds");
 
@@ -1780,7 +1788,7 @@ test_lease_owner_identity(void)
     /* A zero token is inert: the cross-node winner and the out-of-slab winner
      * both carry 0, and neither may clear a lease it never took. */
     zone_reset();
-    rc = ngx_http_cache_turbo_shm_claim(&g_zone, KEY(1), 5, &owner_a);
+    rc = ngx_http_cache_turbo_shm_claim(&g_zone, NULL, KEY(1), 5, &owner_a);
     REQUIRE(rc == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER, "claim should win");
     ngx_http_cache_turbo_shm_unstub(&g_zone, KEY(1), 0);
     ctn = find(1);
@@ -1809,31 +1817,31 @@ test_count_miss_semantics(void)
     zone_reset();
 
     /* min_uses 1 is the default: never defer. */
-    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(0), 1, 0) == NGX_OK,
+    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(0), 1, 0) == NGX_OK,
           "min_uses 1 should be store-eligible on the first miss");
 
     /* A live stub returns NGX_OK so the caller's claim() makes it a waiter --
      * this is NOT an un-coalesced miss and must not be counted. It is also the
      * reason a park is reachable with no concurrency at all. */
     zone_reset();
-    ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(1), 4, 0);
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(1), 4, 0);
     ctn = find(1);
     REQUIRE(ctn != NULL, "count_miss fixture: live-stub node missing");
     ctn->refreshing         = 1;
     ctn->refresh_lock_until = ngx_test_now + 5;
     ctn->refresh_owner      = ++g_sh.owner_seq;   /* CTXRDR-ADOPT-LEASE */
-    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(1), 4, 0) == NGX_OK,
+    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(1), 4, 0) == NGX_OK,
           "a live stub should pass through as NGX_OK");
     CHECK(ctn->miss_count == 1, "a live stub must not be counted");
 
     /* A proven-cacheable ENTRY is never re-gated. */
     zone_reset();
-    ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(2), 4, 0);
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(2), 4, 0);
     ctn = find(2);
     REQUIRE(ctn != NULL, "count_miss fixture: ENTRY node missing");
     ctn->kind = NGX_HTTP_CACHE_TURBO_NODE_ENTRY;
     ctn->len  = 128;
-    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(2), 4, 0) == NGX_OK,
+    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(2), 4, 0) == NGX_OK,
           "an ENTRY must never be re-gated by min_uses");
     CHECK(ctn->miss_count == 1, "an ENTRY's counter must not be touched");
     ctn->len = 0;   /* keep zone_reset()'s drain off the blob path */
@@ -1876,7 +1884,7 @@ test_hash_crc32_invariant_check(void)
 
     /* min_uses 1: count_miss() creates a fresh COUNTER node and returns
      * NGX_OK on the same call, taking the count_miss_locked() stamp site. */
-    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, mkkey(0), bogus_hash,
+    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, mkkey(0), bogus_hash,
               1, 0) == NGX_OK,
           "min_uses 1 must still be store-eligible on the first miss");
     CHECK(g_sh.test_hash_crc32_mismatch == 1,
@@ -1904,7 +1912,7 @@ test_hash_crc32_invariant_check(void)
      * production caller sends (hash always derived from key_hash via
      * ngx_crc32_short() -- see the C4 comment on shm_touch_lru()), so it
      * computes the real crc32 explicitly instead. */
-    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, mkkey(1),
+    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, mkkey(1),
               ngx_crc32_short(mkkey(1), 32), 1, 0) == NGX_OK,
           "min_uses 1 must still be store-eligible on a distinct key");
     CHECK(g_sh.test_hash_crc32_mismatch == 1,
@@ -1915,7 +1923,7 @@ test_hash_crc32_invariant_check(void)
      * so deleting any one TEST_FAULTS diagnostic makes its assertion red. */
     zone_reset();
     owner = 0;
-    CHECK(ngx_http_cache_turbo_shm_claim(&g_zone, mkkey(3), bogus_hash,
+    CHECK(ngx_http_cache_turbo_shm_claim(&g_zone, NULL, mkkey(3), bogus_hash,
               5, &owner) == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER,
           "claim() must win on a fresh diagnostic fixture");
     CHECK(g_sh.test_hash_crc32_mismatch == 1,
@@ -1927,7 +1935,7 @@ test_hash_crc32_invariant_check(void)
     zone_reset();
     {
         u_char body[] = "hash-diagnostic-store";
-        CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, mkkey(4),
+        CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(4),
                   bogus_hash, body, sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
               "store_locked() must construct a fresh diagnostic fixture");
     }
@@ -1938,7 +1946,7 @@ test_hash_crc32_invariant_check(void)
             "store_locked() diagnostic control did not construct an ENTRY");
 
     zone_reset();
-    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, mkkey(4), bogus_hash, 60);
+    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, NULL, mkkey(4), bogus_hash, 60);
     CHECK(g_sh.test_hash_crc32_mismatch == 1,
           "l2_neg_set() constructor did not report hash mismatch");
 }
@@ -1968,7 +1976,7 @@ test_resolve_miss_merged(void)
     owner = 999;   /* poison: must come back 0 on a DECLINED resolve */
     fresh_data = (u_char *) 0x1;   /* poison: must come back NULL/unset */
     fresh_len = 999;
-    rc = ngx_http_cache_turbo_shm_resolve_miss(&g_zone, KEY(0), 4, 0, 5,
+    rc = ngx_http_cache_turbo_shm_resolve_miss(&g_zone, NULL, KEY(0), 4, 0, 5,
              &owner, &count_miss_rc, &fresh_data, &fresh_len);
     (void) rc;   /* the ngx_int_t return is not meaningful on DECLINED */
     CHECK(count_miss_rc == NGX_DECLINED,
@@ -1985,8 +1993,8 @@ test_resolve_miss_merged(void)
     /* Drive it to 3/4 with plain count_miss(), mirroring how module.c's own
      * gate would have counted the earlier misses via the standalone call
      * (lock-off case, or a resume) before the merged call ever fires. */
-    ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(0), 4, 0);
-    ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(0), 4, 0);
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(0), 4, 0);
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(0), 4, 0);
     ctn = find(0);
     REQUIRE(ctn != NULL, "priming fixture lost the counter node");
     CHECK(ctn->miss_count == 3, "priming fixture: expected 3/4");
@@ -1996,7 +2004,7 @@ test_resolve_miss_merged(void)
      * winning the single-flight stub on the SAME node count_miss just
      * bumped -- not a second, newly-allocated one. */
     owner = 0;
-    rc = ngx_http_cache_turbo_shm_resolve_miss(&g_zone, KEY(0), 4, 0, 5,
+    rc = ngx_http_cache_turbo_shm_resolve_miss(&g_zone, NULL, KEY(0), 4, 0, 5,
              &owner, &count_miss_rc, &fresh_data, &fresh_len);
     CHECK(count_miss_rc == NGX_OK, "the 4th miss must reach min_uses 4");
     CHECK(rc == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER,
@@ -2030,7 +2038,7 @@ test_resolve_miss_merged(void)
         ngx_int_t  cm2;
         u_char    *fd2 = NULL;
         size_t     fl2 = 0;
-        ngx_int_t  rc2 = ngx_http_cache_turbo_shm_resolve_miss(&g_zone,
+        ngx_int_t  rc2 = ngx_http_cache_turbo_shm_resolve_miss(&g_zone, NULL,
                              KEY(0), 4, 0, 5, &owner2, &cm2, &fd2, &fl2);
         CHECK(cm2 == NGX_OK,
               "an ENTRY-less body-less node with refreshing set is a live "
@@ -2094,7 +2102,7 @@ test_resolve_miss_merged(void)
          * len > 0 is exempt anyway -- see count_miss_semantics above); the
          * point of this fixture is claim_locked()'s CLAIM_FRESH branch, not
          * the counting gate. */
-        rc3 = ngx_http_cache_turbo_shm_resolve_miss(&g_zone, KEY(5), 1, 0, 5,
+        rc3 = ngx_http_cache_turbo_shm_resolve_miss(&g_zone, NULL, KEY(5), 1, 0, 5,
                   &owner3, &cm3, &fd3, &fl3);
         CHECK(cm3 == NGX_OK, "an ENTRY must never be re-gated by min_uses");
         CHECK(rc3 == NGX_HTTP_CACHE_TURBO_CLAIM_FRESH,
@@ -2280,8 +2288,8 @@ test_c4_crc32_collision_separates_on_widened_key(void)
     /* l2_neg_set() is one of the four production ctn->node.key = ... sites
      * (shm.c); both calls go through the real insert path, not a hand-built
      * node. */
-    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, key_a, crc, 60);
-    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, key_b, crc, 60);
+    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, NULL, key_a, crc, 60);
+    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, NULL, key_b, crc, 60);
 
     ctn_a = ngx_http_cache_turbo_shm_lookup(&g_zone, key_a, crc);
     ctn_b = ngx_http_cache_turbo_shm_lookup(&g_zone, key_b, crc);
@@ -2308,13 +2316,13 @@ test_l2_neg_never_on_entry(void)
     printf("l2_neg: an ENTRY is never memoed, and never reads one\n");
     zone_reset();
 
-    ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(0), 4, 0);
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(0), 4, 0);
     ctn = find(0);
     REQUIRE(ctn != NULL, "ENTRY-never-memoed fixture: node missing");
     ctn->kind = NGX_HTTP_CACHE_TURBO_NODE_ENTRY;
     ctn->len  = 64;
 
-    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, KEY(0), 60);
+    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, NULL, KEY(0), 60);
     CHECK(ctn->l2_neg_until == 0, "an ENTRY must never be memoed");
     CHECK(ngx_http_cache_turbo_shm_l2_neg_check(&g_zone, KEY(0)) == NGX_OK,
           "an ENTRY must never report a memo hit");
@@ -2332,13 +2340,13 @@ test_out_of_slab_fails_open(void)
     /* No slab left. count_miss() cannot track the count, so it must let the
      * request cache now (less selective, still correct) rather than refuse. */
     ngx_test_slab_fail_after(0);
-    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(0), 4, 0) == NGX_OK,
+    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(0), 4, 0) == NGX_OK,
           "count_miss must fail open when the slab is exhausted");
     CHECK(find(0) == NULL, "no node should exist after a failed alloc");
 
     /* claim() likewise: regenerate without a single-flight marker rather than
      * park a request on a stub that can never be created. */
-    CHECK(ngx_http_cache_turbo_shm_claim(&g_zone, KEY(1), 5, &g_owner)
+    CHECK(ngx_http_cache_turbo_shm_claim(&g_zone, NULL, KEY(1), 5, &g_owner)
               == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER,
           "claim must fail open (winner) when the slab is exhausted");
     CHECK(ngx_test_lock_balanced(), "a failed alloc leaked the zone mutex");
@@ -4506,8 +4514,8 @@ run_negative_controls(void)
 
     /* CR-A restored: clear l2_neg_until at the claim() takeover point. */
     zone_reset();
-    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, KEY(0), 60);
-    ngx_http_cache_turbo_shm_claim(&g_zone, KEY(0), 5, &g_owner);
+    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, NULL, KEY(0), 60);
+    ngx_http_cache_turbo_shm_claim(&g_zone, NULL, KEY(0), 5, &g_owner);
     ctn = find(0);
     REQUIRE(ctn != NULL, "CR-A control fixture: memo node missing after claim");
     ctn->l2_neg_until = 0;                     /* <-- the bug */
@@ -4523,9 +4531,9 @@ run_negative_controls(void)
     /* CR-B restored: free any body-less node with no live memo, ignoring
      * miss_count (the exact predicate that discarded min_uses progress). */
     zone_reset();
-    ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(1), 4, 0);
-    ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(1), 4, 0);
-    ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(1), 4, 0);
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(1), 4, 0);
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(1), 4, 0);
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(1), 4, 0);
     ctn = find(1);
     REQUIRE(ctn != NULL, "CR-B control fixture: COUNTER node missing");
     ctn->refreshing = 1;
@@ -4537,7 +4545,7 @@ run_negative_controls(void)
         ngx_slab_free_locked(&g_pool, ctn);
     }
 
-    caught = (ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(1), 4, 0) != NGX_OK);
+    caught = (ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(1), 4, 0) != NGX_OK);
     tests_run++;
     if (!caught) {
         tests_failed++;
@@ -4554,9 +4562,9 @@ run_negative_controls(void)
     {
         uint64_t  owner_a, owner_b, owner_c;
 
-        ngx_http_cache_turbo_shm_claim(&g_zone, KEY(2), 5, &owner_a);
+        ngx_http_cache_turbo_shm_claim(&g_zone, NULL, KEY(2), 5, &owner_a);
         ngx_test_advance_time(6);                  /* A's lease expires */
-        ngx_http_cache_turbo_shm_claim(&g_zone, KEY(2), 5, &owner_b);
+        ngx_http_cache_turbo_shm_claim(&g_zone, NULL, KEY(2), 5, &owner_b);
         REQUIRE(owner_a != owner_b,
                 "CTXRDR control fixture: takeover did not re-issue the lease");
 
@@ -4575,7 +4583,7 @@ run_negative_controls(void)
 
         /* With the bug, B's lease is gone and the next arrival WINS -- two
          * regenerators on one key. With the fix, it still parks. */
-        caught = (ngx_http_cache_turbo_shm_claim(&g_zone, KEY(2), 5, &owner_c)
+        caught = (ngx_http_cache_turbo_shm_claim(&g_zone, NULL, KEY(2), 5, &owner_c)
                       == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER);
         tests_run++;
         if (!caught) {
@@ -5741,7 +5749,7 @@ admit_seat_victim(int n, ngx_uint_t freq)
      * still looks up via KEY(n), is unaffected by which hash was used here. */
     real_hash = ngx_crc32_short(mkkey(n), 32);
 
-    ngx_http_cache_turbo_shm_count_miss(&g_zone, mkkey(n), real_hash, 4, 0);
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, mkkey(n), real_hash, 4, 0);
     REQUIRE(find(n) != NULL, "fixture: count_miss did not create the victim");
 
     for (i = 0; i < freq; i++) {
@@ -6426,16 +6434,16 @@ test_stats_entries_transitions(void)
     printf("stats entries: insert, replace, free, eviction, failure and reload\n");
     zone_reset();
     CHECK(g_sh.n_entries == 0, "entries: empty zone starts at zero");
-    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, mkkey(0),
+    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(0),
                 ngx_crc32_short(mkkey(0), 32), body, sizeof(body), 60, 0,
                 NULL, NULL) == NGX_OK, "entries: successful insert");
     CHECK(g_sh.n_entries == 1, "entries: successful node insert adds exactly one");
-    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, mkkey(0),
+    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(0),
                 ngx_crc32_short(mkkey(0), 32), body, sizeof(body), 60, 0,
                 NULL, NULL) == NGX_OK, "entries: replacement succeeds");
     CHECK(g_sh.n_entries == 1, "entries: replacement does not add a node");
     ngx_test_slab_fail_after(0);
-    CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, mkkey(0),
+    CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(0),
               ngx_crc32_short(mkkey(0), 32), body, sizeof(body), 60, 0,
               NULL, NULL) == NGX_ERROR, "entries: refresh allocation fails");
     CHECK(g_sh.n_entries == 1 && find(0) != NULL,
@@ -6446,7 +6454,7 @@ test_stats_entries_transitions(void)
     reloaded = g_zone;
     CHECK(ngx_http_cache_turbo_zone_sh(&reloaded)->n_entries == 1,
           "entries: reload retains shared occupancy");
-    ngx_http_cache_turbo_shm_count_miss(&g_zone, mkkey(1),
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, mkkey(1),
         ngx_crc32_short(mkkey(1), 32), 2, 0);
     REQUIRE(find(1) != NULL, "entries: counter node created");
     CHECK(g_sh.n_entries == 2, "entries: counters count as resident nodes");
@@ -6460,7 +6468,7 @@ test_stats_entries_transitions(void)
     ctn->node.key = ngx_http_cache_turbo_shm_key64(mkkey(2));
     memcpy(ctn->key, mkkey(2), 32);
     ngx_rbtree_insert(&g_sh.rbtree, &ctn->node);
-    ngx_http_cache_turbo_lru_insert_new(&g_zone, ctn);
+    ngx_http_cache_turbo_lru_insert_new(&g_zone, NULL, ctn);
     g_sh.markers++;
     CHECK(g_sh.n_entries == 2, "entries: markers count as resident nodes");
     ngx_http_cache_turbo_shm_drop_locked(&g_zone, ctn);
@@ -6481,13 +6489,13 @@ test_stats_entries_transitions(void)
 
     /* Failure after allocating a new node must roll it back before linkage. */
     ngx_test_slab_fail_after(1);
-    CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, mkkey(0),
+    CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(0),
               ngx_crc32_short(mkkey(0), 32), body, sizeof(body), 60, 0,
               NULL, NULL) == NGX_ERROR, "entries: new body allocation fails");
     CHECK(g_sh.n_entries == 0 && g_sh.used_bytes == 0 && find(0) == NULL,
           "entries: failed allocation must not change entries");
     ngx_test_slab_fail_after(0);
-    CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, mkkey(0),
+    CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(0),
               ngx_crc32_short(mkkey(0), 32), body, sizeof(body), 60, 0,
               NULL, NULL) == NGX_ERROR, "entries: new node allocation fails");
     CHECK(g_sh.n_entries == 0,
@@ -6495,18 +6503,18 @@ test_stats_entries_transitions(void)
     ngx_test_slab_fail_after(-1);
 
     /* A failed request can evict existing nodes while trying to allocate. */
-    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, mkkey(0),
+    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(0),
                 ngx_crc32_short(mkkey(0), 32), body, sizeof(body), 60, 0,
                 NULL, NULL) == NGX_OK, "entries: refill before exhausted retry");
     ngx_test_slab_fail_after(0);
-    CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, mkkey(1),
+    CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(1),
               ngx_crc32_short(mkkey(1), 32), body, sizeof(body), 60, 0,
               NULL, NULL) == NGX_ERROR, "entries: eviction cannot rescue allocator");
     CHECK(g_sh.n_entries == 0 && find(0) == NULL && find(1) == NULL,
           "entries: failed retry reports post-eviction occupancy");
     ngx_test_slab_fail_after(-1);
 
-    REQUIRE(ngx_http_cache_turbo_shm_claim(&g_zone, mkkey(0),
+    REQUIRE(ngx_http_cache_turbo_shm_claim(&g_zone, NULL, mkkey(0),
                 ngx_crc32_short(mkkey(0), 32), 5, &owner) == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER,
             "entries: cold stub claim succeeds");
     CHECK(g_sh.n_entries == 1, "entries: single-flight stub is resident");
@@ -6535,7 +6543,7 @@ test_stats_entries_transitions(void)
           "entries: fallback eviction decrements once");
     g_sh.breaker_state = NGX_HTTP_CACHE_TURBO_BREAKER_CLOSED;
 
-    ngx_http_cache_turbo_shm_count_miss(&g_zone, mkkey(0),
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, mkkey(0),
         ngx_crc32_short(mkkey(0), 32), 2, 0);
     CHECK(ngx_http_cache_turbo_shm_purge_all(&g_zone, &purged) == NGX_OK,
           "entries: purge drains resident nodes");
@@ -6577,58 +6585,58 @@ test_stats_key_node_telemetry(void)
     TELE(0, 0, 0, "telemetry: empty zone starts at zero");
 
     /* min_uses counter: created pending, a second miss reuses it. */
-    ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(0), 3, 0);
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(0), 3, 0);
     REQUIRE(find(0) != NULL
             && find(0)->kind == NGX_HTTP_CACHE_TURBO_NODE_COUNTER,
             "telemetry: count_miss creates a COUNTER");
     TELE(1, 1, 1, "telemetry: new counter node is pending and created");
-    ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(0), 3, 0);
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(0), 3, 0);
     TELE(1, 1, 1, "telemetry: second miss reuses the counter node");
 
     /* A failed promotion keeps the node a pending COUNTER. */
     ngx_test_slab_fail_after(0);
-    CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, KEY(0), body,
+    CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(0), body,
               sizeof(body), 60, 0, NULL, NULL) == NGX_ERROR,
           "telemetry: promotion body allocation fails");
     ngx_test_slab_fail_after(-1);
     TELE(1, 1, 1, "telemetry: failed promotion leaves the gauge alone");
 
     /* Promotion to a stored entry: gauge -1, node reused. */
-    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, KEY(0), body,
+    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(0), body,
                 sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
             "telemetry: promotion stores");
     TELE(0, 1, 1, "telemetry: COUNTER->ENTRY promotion leaves the gauge, "
                   "creation does not move");
-    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, KEY(0), body,
+    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(0), body,
                 sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
             "telemetry: entry refresh stores");
     TELE(0, 1, 1, "telemetry: ENTRY refresh moves neither");
 
     /* Plain new entry: created, never pending. */
-    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, KEY(1), body,
+    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(1), body,
                 sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
             "telemetry: plain store");
     TELE(0, 2, 2, "telemetry: plain entry is created but not pending");
 
     /* drop_locked() (purge_key/purge_if_blob's removal) of a pending counter. */
-    ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(2), 3, 0);
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(2), 3, 0);
     TELE(1, 3, 3, "telemetry: second counter is pending");
     REQUIRE(find(2) != NULL, "telemetry: counter to drop is resident");
     ngx_http_cache_turbo_shm_drop_locked(&g_zone, find(2));
     TELE(0, 3, 2, "telemetry: purge of a counter leaves the gauge once");
 
     /* Cold-miss stub: unstub reclaim and stub promotion. */
-    REQUIRE(ngx_http_cache_turbo_shm_claim(&g_zone, KEY(3), 5, &owner)
+    REQUIRE(ngx_http_cache_turbo_shm_claim(&g_zone, NULL, KEY(3), 5, &owner)
                 == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER,
             "telemetry: stub claim wins");
     TELE(1, 4, 3, "telemetry: stub is a resident counter node");
     ngx_http_cache_turbo_shm_unstub(&g_zone, KEY(3), owner);
     REQUIRE(find(3) == NULL, "telemetry: unstub reclaims the bare stub");
     TELE(0, 4, 2, "telemetry: unstub reclaim leaves the gauge once");
-    REQUIRE(ngx_http_cache_turbo_shm_claim(&g_zone, KEY(4), 5, &owner)
+    REQUIRE(ngx_http_cache_turbo_shm_claim(&g_zone, NULL, KEY(4), 5, &owner)
                 == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER,
             "telemetry: second stub claim wins");
-    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, KEY(4), body,
+    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(4), body,
                 sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
             "telemetry: stub promotion stores");
     TELE(0, 5, 3, "telemetry: stub promotion leaves the gauge, reuses node");
@@ -6641,12 +6649,12 @@ test_stats_key_node_telemetry(void)
     ctn->node.key = ngx_http_cache_turbo_shm_key64(mkkey(5));
     memcpy(ctn->key, mkkey(5), 32);
     ngx_rbtree_insert(&g_sh.rbtree, &ctn->node);
-    ngx_http_cache_turbo_lru_insert_new(&g_zone, ctn);
+    ngx_http_cache_turbo_lru_insert_new(&g_zone, NULL, ctn);
     g_sh.markers++;
     TELE(0, 6, 4, "telemetry: marker is created but not pending");
 
     /* L2 negative memo shares the COUNTER kind; eviction leaves the gauge. */
-    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, KEY(6), 600);
+    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, NULL, KEY(6), 600);
     REQUIRE(find(6) != NULL, "telemetry: memo node created");
     TELE(1, 7, 5, "telemetry: memo node is a counter node");
     while (find(6) != NULL) {
@@ -6657,7 +6665,7 @@ test_stats_key_node_telemetry(void)
           "telemetry: evicting the counter leaves the gauge once");
 
     /* purge_all drains every kind. */
-    ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(7), 3, 0);
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(7), 3, 0);
     CHECK(g_sh.metadata_nodes == 1, "telemetry: counter before purge_all");
     CHECK(ngx_http_cache_turbo_shm_purge_all(&g_zone, &purged) == NGX_OK,
           "telemetry: purge_all drains");
@@ -6669,7 +6677,7 @@ test_stats_key_node_telemetry(void)
     /* Underflow guard: an unmatched COUNTER removal on a zeroed gauge must
      * leave it at 0 (not wrap the unsigned value) and raise one ALERT. */
     zone_reset();
-    ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(0), 3, 0);
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(0), 3, 0);
     REQUIRE(find(0) != NULL, "telemetry: guard counter resident");
     g_sh.metadata_nodes = 0;                 /* simulate the pairing bug */
     ngx_http_cache_turbo_shm_drop_locked(&g_zone, find(0));
@@ -6678,16 +6686,129 @@ test_stats_key_node_telemetry(void)
 
     /* Same guard on the COUNTER->ENTRY reuse path of store_locked(). */
     ngx_test_alerts = 0;
-    ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(1), 3, 0);
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(1), 3, 0);
     REQUIRE(find(1) != NULL, "telemetry: promotion-guard counter resident");
     g_sh.metadata_nodes = 0;
-    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, KEY(1), body,
+    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(1), body,
                 sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
             "telemetry: promotion on zeroed gauge stores");
     CHECK(g_sh.metadata_nodes == 0 && ngx_test_alerts == 1,
           "telemetry: unmatched COUNTER->ENTRY does not wrap the gauge");
 }
 #undef TELE
+
+
+/* HG-FOR-HOST-ANOMALY: every node-creating call attributes the new node to the
+ * vhost slot it is handed, beside the zone counter, by exactly one per new
+ * key. A repeat for a resident key, the min_uses COUNTER's later promotion and
+ * a stub promotion move neither; a NULL slot moves the zone counter only and
+ * a second slot never moves. Run alone with CT_STATS_TELEMETRY_ONLY=1. */
+#define ATTR(zone, s, t, what) \
+    CHECK(g_sh.key_nodes_created == (zone) \
+          && slot_s.key_nodes_created == (s) \
+          && slot_t.key_nodes_created == (t), (what))
+
+static void
+test_stats_vhost_key_node_attribution(void)
+{
+    ngx_http_cache_turbo_vhost_slot_t slot_s, slot_t;
+    u_char body[] = "attribution-entry";
+    uint64_t owner;
+    ngx_int_t count_miss_rc;
+    u_char *fresh_data;
+    size_t fresh_len;
+
+    printf("stats telemetry: per-vhost key_nodes_created attribution\n");
+    zone_reset();
+    memset(&slot_s, 0, sizeof(slot_s));
+    memset(&slot_t, 0, sizeof(slot_t));
+    ATTR(0, 0, 0, "attribution: zone and slots start at zero");
+
+    /* min_uses counter: counts once on creation, never on reuse or on the
+     * COUNTER->ENTRY promotion of the same key. */
+    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, &slot_s, KEY(0), 3, 0)
+              == NGX_DECLINED,
+          "attribution: first miss below min_uses 3");
+    ATTR(1, 1, 0, "attribution: count_miss new counter moves zone+slot by 1");
+    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, &slot_s, KEY(0), 3, 0)
+              == NGX_DECLINED,
+          "attribution: second miss still below min_uses 3");
+    ATTR(1, 1, 0, "attribution: count_miss repeat moves neither");
+    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, &slot_s, KEY(0),
+                body, sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
+            "attribution: counter promotion stores");
+    REQUIRE(find(0) != NULL
+            && find(0)->kind == NGX_HTTP_CACHE_TURBO_NODE_ENTRY,
+            "attribution: counter promoted to an entry");
+    ATTR(1, 1, 0, "attribution: counter promotion does not count again");
+
+    /* Cold-miss stub claim: winner creates, loser and stub promotion reuse. */
+    REQUIRE(ngx_http_cache_turbo_shm_claim(&g_zone, &slot_s, KEY(1), 5, &owner)
+                == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER,
+            "attribution: stub claim wins");
+    ATTR(2, 2, 0, "attribution: claim new stub moves zone+slot by 1");
+    CHECK(ngx_http_cache_turbo_shm_claim(&g_zone, &slot_s, KEY(1), 5, &owner)
+              == NGX_HTTP_CACHE_TURBO_CLAIM_LOSER,
+          "attribution: second claim loses");
+    ATTR(2, 2, 0, "attribution: claim repeat moves neither");
+    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, &slot_s, KEY(1),
+                body, sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
+            "attribution: stub promotion stores");
+    ATTR(2, 2, 0, "attribution: stub promotion does not count again");
+
+    /* Plain store: new key counts once, refresh does not. */
+    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, &slot_s, KEY(2),
+                body, sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
+            "attribution: plain store");
+    ATTR(3, 3, 0, "attribution: store new key moves zone+slot by 1");
+    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, &slot_s, KEY(2),
+                body, sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
+            "attribution: entry refresh stores");
+    ATTR(3, 3, 0, "attribution: store repeat moves neither");
+
+    /* L2 negative memo. */
+    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, &slot_s, KEY(3), 600);
+    REQUIRE(find(3) != NULL, "attribution: memo node created");
+    ATTR(4, 4, 0, "attribution: l2_neg_set new memo moves zone+slot by 1");
+    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, &slot_s, KEY(3), 600);
+    ATTR(4, 4, 0, "attribution: l2_neg_set repeat moves neither");
+
+    /* Merged resolve_miss(): the counter it creates counts once. */
+    fresh_data = NULL;
+    fresh_len = 0;
+    owner = 0;
+    (void) ngx_http_cache_turbo_shm_resolve_miss(&g_zone, &slot_s, KEY(4), 3,
+               0, 5, &owner, &count_miss_rc, &fresh_data, &fresh_len);
+    CHECK(count_miss_rc == NGX_DECLINED,
+          "attribution: resolve_miss first miss below min_uses 3");
+    ATTR(5, 5, 0, "attribution: resolve_miss new counter moves zone+slot by 1");
+
+    /* A second slot is attributed only its own creations. */
+    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, &slot_t, KEY(5),
+                body, sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
+            "attribution: store through the second slot");
+    ATTR(6, 5, 1, "attribution: second slot moves alone beside the zone");
+
+    CHECK(ngx_test_lock_balanced(), "attribution: no leaked slab lock");
+
+    /* NULL slot (no binding): every creator moves the zone counter only.
+     * mkkey() has 8 key buffers, so this runs on a fresh zone. */
+    zone_reset();
+    ATTR(0, 5, 1, "attribution: zone reset leaves the slots alone");
+    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(0),
+                body, sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
+            "attribution: unbound store");
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(1), 3, 0);
+    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, NULL, KEY(2), 600);
+    REQUIRE(ngx_http_cache_turbo_shm_claim(&g_zone, NULL, KEY(3), 5, &owner)
+                == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER,
+            "attribution: unbound stub claim wins");
+    (void) ngx_http_cache_turbo_shm_resolve_miss(&g_zone, NULL, KEY(4), 3,
+               0, 5, &owner, &count_miss_rc, &fresh_data, &fresh_len);
+    ATTR(5, 5, 1, "attribution: NULL slot moves the zone counter only");
+    CHECK(ngx_test_lock_balanced(), "attribution: unbound, no leaked lock");
+}
+#undef ATTR
 
 
 /* Calls into the real extracted funnel/caller with its production lock held.
@@ -6719,7 +6840,7 @@ stats_failure_store(int keyn)
     ngx_int_t rc;
 
     ngx_shmtx_lock(&g_pool.mutex);
-    rc = ngx_http_cache_turbo_shm_store_locked(&g_zone, mkkey(keyn),
+    rc = ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(keyn),
              ngx_crc32_short(mkkey(keyn), 32), body, sizeof(body), 60, 0,
              NULL, NULL);
     ngx_shmtx_unlock(&g_pool.mutex);
@@ -6848,7 +6969,7 @@ test_stats_allocation_failures(void)
     zone_reset();
     ngx_test_slab_fail_after(0);
     owner = 123;
-    CHECK(ngx_http_cache_turbo_shm_claim(&g_zone, mkkey(0),
+    CHECK(ngx_http_cache_turbo_shm_claim(&g_zone, NULL, mkkey(0),
               ngx_crc32_short(mkkey(0), 32), 5, &owner)
               == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER && owner == 0,
           "failures: claim still fails open without an owner");
@@ -6857,7 +6978,7 @@ test_stats_allocation_failures(void)
     stats_failure_empty();
     zone_reset();
     ngx_test_slab_fail_after(0);
-    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, mkkey(0),
+    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, mkkey(0),
               ngx_crc32_short(mkkey(0), 32), 2, 0) == NGX_OK,
           "failures: min-uses counter still fails open");
     CHECK(g_sh.alloc_failures == 1 && ngx_test_slab_attempts == 1,
@@ -6865,7 +6986,7 @@ test_stats_allocation_failures(void)
     stats_failure_empty();
     zone_reset();
     ngx_test_slab_fail_after(0);
-    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, mkkey(0),
+    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, NULL, mkkey(0),
         ngx_crc32_short(mkkey(0), 32), 60);
     CHECK(g_sh.alloc_failures == 1 && ngx_test_slab_attempts == 1,
           "failures: fail-open memo counts its failed funnel");
@@ -7029,6 +7150,7 @@ main(void)
     }
     watchdog_arm("telemetry tests must terminate");
     test_stats_key_node_telemetry();
+    test_stats_vhost_key_node_attribution();
     watchdog_disarm();
     if (getenv("CT_STATS_TELEMETRY_ONLY") != NULL) {
         goto finished;

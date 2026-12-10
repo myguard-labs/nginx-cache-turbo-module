@@ -2770,6 +2770,28 @@ http {
 | `cache_turbo_vary_marker_revalidate TIME` | `server`, `location` | `2s` | Revalidate an auto-Vary marker through L2 at most once per interval; no effect without an L2 backend; `0` restores unconditional local-marker trust. |
 | `cache_turbo_vary_ignore HEADER...` | `server`, `location` | off (empty) | Drop the named header(s) from a response's `Vary` line **before** `cache_turbo_auto_vary`'s whitelist/unknown-axis check — the ignored token is treated as if the origin never listed it: it does not contribute to the variant key and is **not** promoted into the safe whitelist. Case-insensitive. Only takes effect when `cache_turbo_auto_vary` is also on. **Cache-correctness override, not a free win** — only ignore an axis you have verified does not select a different body for your traffic; see the warning in [Auto-Vary](#cache_turbo_vary_ignore--opt-out-of-one-axiss-refusal). `*`, `Cookie` and `Authorization` are rejected at config time — their veto cannot be disabled this way. |
 
+**Spotting unknown-Host churn.** Requests whose Host matches no `server_name`
+land on the listener's `default_server`. Give that catch-all its own stats
+identity and alert on its node-creation rate:
+
+```nginx
+server {
+    listen 80 default_server;
+    server_name _;
+    cache_turbo_vhost unknown-host;   # any literal you choose
+    cache_turbo main;
+    location / { proxy_pass http://backend; }
+}
+```
+
+`rate(cache_turbo_vhost_key_nodes_created_total{vhost="unknown-host"}[5m])`
+above zero means unknown hosts are populating the shared zone. Better still,
+reject unknown hosts in that catch-all (`return 444;`) so they never reach the
+cache; the counter then stays at zero. Each vhost's
+`key_nodes_created` counts only the nodes its own requests created; creations
+without a vhost binding count in the zone total only, so the per-vhost sum is
+at most the zone `key_nodes_created`.
+
 > **Bypassed traffic reaches the origin uncached — rate-limit it there.**
 > `cache_turbo_bypass`, `cache_turbo_bypass_uri` and the preset bypass tiers
 > skip the lookup, so no cache entry and no single-flight lock sits between a
@@ -3034,6 +3056,7 @@ Every sample is labelled by `zone`, so one job can scrape many zones. Metrics:
 | `cache_turbo_breaker_state` | gauge | Circuit breaker state (0=closed, 1=open, 2=half-open). |
 | `cache_turbo_metadata_nodes` | gauge | Resident key-metadata nodes holding no stored body (COUNTER-kind nodes): `cache_turbo_min_uses` counters, including keys past the threshold whose store was refused or failed, cold-miss lock stubs and L2 negative memos. A subset of entries; not a count of stores. |
 | `cache_turbo_key_nodes_created_total` | counter | New key nodes inserted into the zone, whether or not a body is ever stored. A rate far above stores means unique-key churn. |
+| `cache_turbo_vhost_key_nodes_created_total` | counter | The same new key nodes per canonical vhost (labels `zone`, `vhost`), attributed to the vhost of the request that created them. Creations without a vhost binding count only in the zone total, so the sum over vhosts is at most `cache_turbo_key_nodes_created_total`. |
 | `cache_turbo_used_bytes` | gauge | Slab bytes currently charged for cached payload and metadata in this zone. Excludes fixed per-zone init overhead (the zone's own control block and the W-TinyLFU sketch), which is allocated once and never freed. This is the **demand** side of the zone's memory: the gap between it and the zone's configured size is slab fragmentation plus allocator bin rounding, so watching the two together tells you whether a zone that is evicting is genuinely full or merely fragmented. |
 
 `prometheus.yml`:

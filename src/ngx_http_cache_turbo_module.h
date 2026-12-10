@@ -864,6 +864,11 @@ typedef struct {
     ngx_http_cache_turbo_vhost_backend_t redis;
     ngx_http_cache_turbo_vhost_backend_t memcached;
     ngx_http_cache_turbo_vhost_reach_t reach[NGX_HTTP_CACHE_TURBO_REACH_BACKENDS];
+    /* HG-FOR-HOST-ANOMALY: lifetime count of new L1 key nodes created by
+     * requests bound to this vhost; moves with the zone key_nodes_created at
+     * the same lru_insert_new() funnel. Creations without a binding move the
+     * zone counter only, so the per-vhost sum is <= the zone counter. */
+    ngx_atomic_t             key_nodes_created;
 } ngx_http_cache_turbo_vhost_slot_t;
 
 
@@ -2756,6 +2761,16 @@ typedef struct {
 } ngx_http_cache_turbo_loc_conf_t;
 
 
+/* HG-FOR-HOST-ANOMALY: the bound vhost slot of a request's location, or NULL
+ * (no cache_turbo_vhost binding, or the registry refused the identity). The
+ * L1 node-creating calls take it to attribute key_nodes_created per vhost. */
+static ngx_inline ngx_http_cache_turbo_vhost_slot_t *
+ngx_http_cache_turbo_clcf_vhost_slot(ngx_http_cache_turbo_loc_conf_t *clcf)
+{
+    return clcf->vhost_binding != NULL ? clcf->vhost_binding->slot : NULL;
+}
+
+
 /* per-request context */
 typedef struct {
     unsigned                 ct_active:1; /* Q1: cache-turbo engaged for this
@@ -3707,7 +3722,8 @@ struct ngx_cache_turbo_l1_backend_s {
      * makes pointer identity ABA-safe: a replacement cannot reuse its slab
      * address while the token is live.  NULL preserves the ordinary store
      * path with no extra refcount operation. */
-    ngx_int_t  (*store)(ngx_http_cache_turbo_zone_t *z, u_char *key_hash,
+    ngx_int_t  (*store)(ngx_http_cache_turbo_zone_t *z,
+        ngx_http_cache_turbo_vhost_slot_t *vhost, u_char *key_hash,
         uint32_t hash, u_char *data, size_t len,
         time_t fresh_ttl, time_t stale_ttl, u_char **stored_data);
 
@@ -3737,7 +3753,8 @@ struct ngx_cache_turbo_l1_backend_s {
      *     within its stale window (stale_until == 0, meaning forever, OR
      *     now < stale_until). Used by the 5xx store path: never let an
      *     error response overwrite a still-servable good body. */
-    ngx_int_t  (*store_if)(ngx_http_cache_turbo_zone_t *z, u_char *key_hash,
+    ngx_int_t  (*store_if)(ngx_http_cache_turbo_zone_t *z,
+        ngx_http_cache_turbo_vhost_slot_t *vhost, u_char *key_hash,
         uint32_t hash, u_char *data, size_t len,
         time_t fresh_ttl, time_t stale_ttl, ngx_uint_t predicate,
         u_char **stored_data);
@@ -3762,7 +3779,8 @@ struct ngx_cache_turbo_l1_backend_s {
      * identifying THIS request as the lease holder; it must be stored in the ctx
      * and handed back to unstub(). Set to 0 on every non-winner return. Callers
      * must not treat a past win as current ownership -- ask shm_owns(). */
-    ngx_int_t  (*claim)(ngx_http_cache_turbo_zone_t *z, u_char *key_hash,
+    ngx_int_t  (*claim)(ngx_http_cache_turbo_zone_t *z,
+        ngx_http_cache_turbo_vhost_slot_t *vhost, u_char *key_hash,
         uint32_t hash, time_t lock_ttl, uint64_t *owner);
 
     /* min_uses miss counter (v15). Atomically (under the zone mutex) count one
@@ -3772,7 +3790,8 @@ struct ngx_cache_turbo_l1_backend_s {
      * store). A node holding a real body (len > 0) or an in-flight stub returns
      * NGX_OK without counting (a refresh of an already-cached key is never
      * re-gated). Only called when min_uses > 1. */
-    ngx_int_t  (*count_miss)(ngx_http_cache_turbo_zone_t *z, u_char *key_hash,
+    ngx_int_t  (*count_miss)(ngx_http_cache_turbo_zone_t *z,
+        ngx_http_cache_turbo_vhost_slot_t *vhost, u_char *key_hash,
         uint32_t hash, ngx_int_t min_uses, time_t min_uses_window);
 
     /* S231-PERF-MISSLOCKS: merged count_miss()+claim() -- see
@@ -3781,7 +3800,9 @@ struct ngx_cache_turbo_l1_backend_s {
      * (the case where count_miss() and claim() would otherwise run
      * back-to-back under two separate mutex holds on the same request pass). */
     ngx_int_t  (*resolve_miss)(ngx_http_cache_turbo_zone_t *z,
-        u_char *key_hash, uint32_t hash, ngx_int_t min_uses, time_t min_uses_window,
+        ngx_http_cache_turbo_vhost_slot_t *vhost, u_char *key_hash,
+        uint32_t hash,
+        ngx_int_t min_uses, time_t min_uses_window,
         time_t lock_ttl, uint64_t *owner, ngx_int_t *count_miss_rc,
         u_char **fresh_data, size_t *fresh_len);
 
@@ -3800,7 +3821,8 @@ struct ngx_cache_turbo_l1_backend_s {
      * Only called when l2_negative_ttl > 0. */
     ngx_int_t  (*l2_neg_check)(ngx_http_cache_turbo_zone_t *z, u_char *key_hash,
         uint32_t hash);
-    void       (*l2_neg_set)(ngx_http_cache_turbo_zone_t *z, u_char *key_hash,
+    void       (*l2_neg_set)(ngx_http_cache_turbo_zone_t *z,
+        ngx_http_cache_turbo_vhost_slot_t *vhost, u_char *key_hash,
         uint32_t hash, time_t ttl);
 
     /* P5-4: 304 freshening. Bump a resident entry's fresh_until/stale_until

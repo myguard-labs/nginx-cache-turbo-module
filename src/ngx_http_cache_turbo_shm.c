@@ -1229,7 +1229,7 @@ ngx_http_cache_turbo_lru_unlink(ngx_http_cache_turbo_zone_t *z,
  * unable to evict the hot set. */
 static void
 ngx_http_cache_turbo_lru_insert_new(ngx_http_cache_turbo_zone_t *z,
-    ngx_http_cache_turbo_node_t *ctn)
+    ngx_http_cache_turbo_vhost_slot_t *vhost, ngx_http_cache_turbo_node_t *ctn)
 {
     ctn->seg = NGX_HTTP_CACHE_TURBO_SEG_PROBATION;
 
@@ -1261,6 +1261,12 @@ ngx_http_cache_turbo_lru_insert_new(ngx_http_cache_turbo_zone_t *z,
      * this is the one funnel for a brand-new node (see the shctx fields). */
     (void) ngx_atomic_fetch_add(
         &ngx_http_cache_turbo_zone_sh(z)->key_nodes_created, 1);
+    /* HG-FOR-HOST-ANOMALY: the same creation, attributed to the creating
+     * request's vhost slot. NULL (no binding, or a non-request caller) moves
+     * the zone counter only, so the per-vhost sum is <= key_nodes_created. */
+    if (vhost != NULL) {
+        (void) ngx_atomic_fetch_add(&vhost->key_nodes_created, 1);
+    }
     if (ctn->kind == NGX_HTTP_CACHE_TURBO_NODE_COUNTER) {
         (void) ngx_atomic_fetch_add(
             &ngx_http_cache_turbo_zone_sh(z)->metadata_nodes, 1);
@@ -2106,6 +2112,7 @@ ngx_http_cache_turbo_shm_purge_all(ngx_http_cache_turbo_zone_t *z,
  * from, and this one extra out-write on the OK paths, changed. */
 static ngx_int_t
 ngx_http_cache_turbo_shm_store_locked(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash, u_char *data, size_t len,
     time_t fresh_ttl, time_t stale_ttl, ngx_http_cache_turbo_node_t *ctn,
     ngx_http_cache_turbo_node_t **out_ctn)
@@ -2282,7 +2289,7 @@ ngx_http_cache_turbo_shm_store_locked(ngx_http_cache_turbo_zone_t *z,
 
     ngx_rbtree_insert(&ngx_http_cache_turbo_zone_sh(z)->rbtree, &ctn->node);
     /* S8: every new node enters PROBATION (see lru_insert_new). */
-    ngx_http_cache_turbo_lru_insert_new(z, ctn);
+    ngx_http_cache_turbo_lru_insert_new(z, vhost, ctn);
 
     if (out_ctn != NULL) {
         *out_ctn = ctn;
@@ -2294,6 +2301,7 @@ ngx_http_cache_turbo_shm_store_locked(ngx_http_cache_turbo_zone_t *z,
 
 ngx_int_t
 ngx_http_cache_turbo_shm_store(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash, u_char *data, size_t len,
     time_t fresh_ttl, time_t stale_ttl, u_char **stored_data)
 {
@@ -2306,7 +2314,8 @@ ngx_http_cache_turbo_shm_store(ngx_http_cache_turbo_zone_t *z,
     }
 
     ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
-    rc = ngx_http_cache_turbo_shm_store_locked(z, key_hash, hash, data, len,
+    rc = ngx_http_cache_turbo_shm_store_locked(z, vhost, key_hash, hash,
+                                                data, len,
                                                 fresh_ttl, stale_ttl, NULL,
                                                 stored_data != NULL
                                                 ? &written : NULL);
@@ -2343,6 +2352,7 @@ ngx_http_cache_turbo_shm_store(ngx_http_cache_turbo_zone_t *z,
  * case, not the exception. */
 ngx_int_t
 ngx_http_cache_turbo_shm_store_marker(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash, u_char *data, size_t len,
     time_t fresh_ttl, time_t stale_ttl)
 {
@@ -2365,7 +2375,8 @@ ngx_http_cache_turbo_shm_store_marker(ngx_http_cache_turbo_zone_t *z,
      * used to sit here as a THIRD post-store lookup for the exact key this
      * function already resolved (or is about to create) under the same
      * lock hold. */
-    rc = ngx_http_cache_turbo_shm_store_locked(z, key_hash, hash, data, len,
+    rc = ngx_http_cache_turbo_shm_store_locked(z, vhost, key_hash, hash,
+                                                data, len,
                                                 fresh_ttl, stale_ttl, ctn,
                                                 &written);
 
@@ -2394,6 +2405,7 @@ ngx_http_cache_turbo_shm_store_marker(ngx_http_cache_turbo_zone_t *z,
  * inside the lock so the decision and the write see the same clock reading. */
 ngx_int_t
 ngx_http_cache_turbo_shm_store_if(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash, u_char *data, size_t len,
     time_t fresh_ttl, time_t stale_ttl, ngx_uint_t predicate,
     u_char **stored_data)
@@ -2461,7 +2473,8 @@ ngx_http_cache_turbo_shm_store_if(ngx_http_cache_turbo_zone_t *z,
     /* PERF-AUD2-09: reuse this function's own predicate-check lookup instead
      * of store_locked() repeating the rbtree descent for the same key under
      * the same lock hold. */
-    rc = ngx_http_cache_turbo_shm_store_locked(z, key_hash, hash, data, len,
+    rc = ngx_http_cache_turbo_shm_store_locked(z, vhost, key_hash, hash,
+                                                data, len,
                                                 fresh_ttl, stale_ttl, ctn,
                                                 stored_data != NULL
                                                 ? &written : NULL);
@@ -3306,6 +3319,7 @@ ngx_http_cache_turbo_shm_stats(ngx_http_cache_turbo_zone_t *z,
  * definition further down the file. */
 static ngx_int_t
 ngx_http_cache_turbo_shm_count_miss_locked(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash, ngx_int_t min_uses, time_t min_uses_window,
     ngx_http_cache_turbo_node_t *ctn, time_t now);
 
@@ -3344,6 +3358,7 @@ ngx_http_cache_turbo_shm_count_miss_locked(ngx_http_cache_turbo_zone_t *z,
  * caller. */
 static ngx_int_t
 ngx_http_cache_turbo_shm_claim_locked(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_vhost_slot_t *vhost,
     uint32_t hash, u_char *key_hash, time_t lock_ttl, uint64_t *owner,
     ngx_http_cache_turbo_node_t *ctn, time_t now,
     u_char **fresh_data, size_t *fresh_len)
@@ -3457,7 +3472,7 @@ ngx_http_cache_turbo_shm_claim_locked(ngx_http_cache_turbo_zone_t *z,
 
     ngx_rbtree_insert(&ngx_http_cache_turbo_zone_sh(z)->rbtree, &ctn->node);
     /* S8: every new node enters PROBATION (see lru_insert_new). */
-    ngx_http_cache_turbo_lru_insert_new(z, ctn);
+    ngx_http_cache_turbo_lru_insert_new(z, vhost, ctn);
 
     *owner = ctn->refresh_owner;
 
@@ -3472,6 +3487,7 @@ ngx_http_cache_turbo_shm_claim_locked(ngx_http_cache_turbo_zone_t *z,
  * count_miss() to merge with). */
 ngx_int_t
 ngx_http_cache_turbo_shm_claim(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash, time_t lock_ttl, uint64_t *owner)
 {
     ngx_int_t                     rc;
@@ -3482,7 +3498,8 @@ ngx_http_cache_turbo_shm_claim(ngx_http_cache_turbo_zone_t *z,
 
     ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
     ctn = ngx_http_cache_turbo_shm_lookup(z, key_hash, hash);
-    rc = ngx_http_cache_turbo_shm_claim_locked(z, hash, key_hash, lock_ttl,
+    rc = ngx_http_cache_turbo_shm_claim_locked(z, vhost, hash, key_hash,
+             lock_ttl,
              owner, ctn, now, NULL, NULL);
     ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
 
@@ -3560,6 +3577,7 @@ ngx_http_cache_turbo_shm_claim(ngx_http_cache_turbo_zone_t *z,
  * those two merge here. */
 ngx_int_t
 ngx_http_cache_turbo_shm_resolve_miss(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash, ngx_int_t min_uses, time_t min_uses_window,
     time_t lock_ttl, uint64_t *owner, ngx_int_t *count_miss_rc,
     u_char **fresh_data, size_t *fresh_len)
@@ -3575,7 +3593,8 @@ ngx_http_cache_turbo_shm_resolve_miss(ngx_http_cache_turbo_zone_t *z,
 
     ctn = ngx_http_cache_turbo_shm_lookup(z, key_hash, hash);
 
-    *count_miss_rc = ngx_http_cache_turbo_shm_count_miss_locked(z, key_hash,
+    *count_miss_rc = ngx_http_cache_turbo_shm_count_miss_locked(z, vhost,
+                          key_hash,
                           hash, min_uses, min_uses_window, ctn, now);
 
     if (*count_miss_rc == NGX_DECLINED) {
@@ -3595,7 +3614,8 @@ ngx_http_cache_turbo_shm_resolve_miss(ngx_http_cache_turbo_zone_t *z,
         ctn = ngx_http_cache_turbo_shm_lookup(z, key_hash, hash);
     }
 
-    rc = ngx_http_cache_turbo_shm_claim_locked(z, hash, key_hash, lock_ttl,
+    rc = ngx_http_cache_turbo_shm_claim_locked(z, vhost, hash, key_hash,
+             lock_ttl,
              owner, ctn, now, fresh_data, fresh_len);
 
     ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
@@ -3746,6 +3766,7 @@ ngx_http_cache_turbo_shm_unstub(ngx_http_cache_turbo_zone_t *z,
  * (lifetime counter, v15 behavior). */
 static ngx_int_t
 ngx_http_cache_turbo_shm_count_miss_locked(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash, ngx_int_t min_uses, time_t min_uses_window,
     ngx_http_cache_turbo_node_t *ctn, time_t now)
 {
@@ -3830,7 +3851,7 @@ ngx_http_cache_turbo_shm_count_miss_locked(ngx_http_cache_turbo_zone_t *z,
 
     ngx_rbtree_insert(&ngx_http_cache_turbo_zone_sh(z)->rbtree, &ctn->node);
     /* S8: every new node enters PROBATION (see lru_insert_new). */
-    ngx_http_cache_turbo_lru_insert_new(z, ctn);
+    ngx_http_cache_turbo_lru_insert_new(z, vhost, ctn);
 
     /* First miss: below threshold unless min_uses == 1 (caller guards that). */
     return (min_uses <= 1) ? NGX_OK : NGX_DECLINED;
@@ -3846,6 +3867,7 @@ ngx_http_cache_turbo_shm_count_miss_locked(ngx_http_cache_turbo_zone_t *z,
  * P3-6: min_uses_window enables windowed resets (see count_miss_locked). */
 ngx_int_t
 ngx_http_cache_turbo_shm_count_miss(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash, ngx_int_t min_uses, time_t min_uses_window)
 {
     ngx_int_t                     rc;
@@ -3856,7 +3878,7 @@ ngx_http_cache_turbo_shm_count_miss(ngx_http_cache_turbo_zone_t *z,
 
     ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
     ctn = ngx_http_cache_turbo_shm_lookup(z, key_hash, hash);
-    rc = ngx_http_cache_turbo_shm_count_miss_locked(z, key_hash, hash,
+    rc = ngx_http_cache_turbo_shm_count_miss_locked(z, vhost, key_hash, hash,
              min_uses, min_uses_window, ctn, now);
     ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
 
@@ -3956,6 +3978,7 @@ ngx_http_cache_turbo_shm_varidx_pending_set(ngx_http_cache_turbo_zone_t *z,
  * See the L1 vtable `l2_neg_set` comment. */
 void
 ngx_http_cache_turbo_shm_l2_neg_set(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash, time_t ttl)
 {
     time_t                        now;
@@ -4050,7 +4073,7 @@ ngx_http_cache_turbo_shm_l2_neg_set(ngx_http_cache_turbo_zone_t *z,
 
     ngx_rbtree_insert(&ngx_http_cache_turbo_zone_sh(z)->rbtree, &ctn->node);
     /* S8: every new node enters PROBATION (see lru_insert_new). */
-    ngx_http_cache_turbo_lru_insert_new(z, ctn);
+    ngx_http_cache_turbo_lru_insert_new(z, vhost, ctn);
 
     ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
 }

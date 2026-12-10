@@ -15,7 +15,7 @@
  * body, registration or request accounting. */
 #define CT_STATS_VHOST_MAX 1024
 #define CT_STATS_VHOST_LABEL_MAX 255
-#define CT_STATS_VHOST_COUNTERS 16
+#define CT_STATS_VHOST_COUNTERS 17
 
 typedef struct {
     const ngx_http_cache_turbo_vhost_slot_t *source;
@@ -284,6 +284,8 @@ ngx_http_cache_turbo_stats_vhost_counters[CT_STATS_VHOST_COUNTERS] = {
     { ngx_string("auth_tls"), offsetof(ngx_http_cache_turbo_vhost_slot_t, memcached.auth_tls) },
     { ngx_string("backoff"), offsetof(ngx_http_cache_turbo_vhost_slot_t, memcached.backoff) },
     { ngx_string("other"), offsetof(ngx_http_cache_turbo_vhost_slot_t, memcached.other) },
+    { ngx_string("key_nodes_created"),
+      offsetof(ngx_http_cache_turbo_vhost_slot_t, key_nodes_created) },
 };
 
 static const struct {
@@ -303,8 +305,16 @@ static const struct {
     { ngx_string("cache_turbo_vhost_requests_total"),
       ngx_string("Cache requests by canonical vhost and result.") },
     { ngx_string("cache_turbo_vhost_backend_errors_total"),
-      ngx_string("Backend errors by canonical vhost, backend and reason.") }
+      ngx_string("Backend errors by canonical vhost, backend and reason.") },
+    { ngx_string("cache_turbo_vhost_key_nodes_created_total"),
+      ngx_string("New L1 key nodes created by requests bound to the canonical vhost; the sum over"
+                 " vhosts is at most cache_turbo_key_nodes_created_total.") }
 };
+
+#define CT_STATS_VHOST_FAMILIES \
+    (sizeof(ngx_http_cache_turbo_stats_vhost_families) \
+     / sizeof(ngx_http_cache_turbo_stats_vhost_families[0]))
+#define CT_STATS_VHOST_KEY_NODES 16
 
 /* Shared count/write primitive: a NULL destination measures the exact bytes.
  * Both paths check size_t arithmetic; short buffers fail without an overrun. */
@@ -485,7 +495,10 @@ ngx_http_cache_turbo_stats_vhosts_json(ngx_http_cache_turbo_stats_writer_t *w,
             }
             CT_STATS_LITERAL(w, "}");
         }
-        CT_STATS_LITERAL(w, "}}");
+        CT_STATS_LITERAL(w, "},");
+        ngx_http_cache_turbo_stats_vhost_json_counter(w, slot,
+            CT_STATS_VHOST_KEY_NODES, measure);
+        CT_STATS_LITERAL(w, "}");
     }
     CT_STATS_LITERAL(w, "]");
 }
@@ -509,11 +522,13 @@ ngx_http_cache_turbo_stats_vhost_sample(ngx_http_cache_turbo_stats_writer_t *w,
             ngx_http_cache_turbo_stats_escape(w,
                 ngx_http_cache_turbo_stats_backends[backend].name, 0);
             CT_STATS_LITERAL(w, "\",reason=\"");
-        } else {
+        } else if (family == 1) {
             CT_STATS_LITERAL(w, "\",result=\"");
         }
-        ngx_http_cache_turbo_stats_escape(w,
-            ngx_http_cache_turbo_stats_vhost_counters[counter].name, 0);
+        if (family == 1 || family == 2) {
+            ngx_http_cache_turbo_stats_escape(w,
+                ngx_http_cache_turbo_stats_vhost_counters[counter].name, 0);
+        }
     }
     CT_STATS_LITERAL(w, "\"} ");
     ngx_http_cache_turbo_stats_vhost_number(w,
@@ -533,7 +548,7 @@ ngx_http_cache_turbo_stats_vhosts_prom(ngx_http_cache_turbo_stats_writer_t *w,
     ngx_uint_t f, i, b, j;
     ngx_str_t name, help;
 
-    for (f = 0; f < 3; f++) {
+    for (f = 0; f < CT_STATS_VHOST_FAMILIES; f++) {
         name = ngx_http_cache_turbo_stats_vhost_families[f].name;
         if (openmetrics) {
             ngx_http_cache_turbo_stats_strip_total(w, &name);
@@ -557,7 +572,11 @@ ngx_http_cache_turbo_stats_vhosts_prom(ngx_http_cache_turbo_stats_writer_t *w,
             continue;
         }
         for (i = 0; i < snapshot->vhost_count; i++) {
-            if (f == 1) {
+            if (f == 3) {
+                ngx_http_cache_turbo_stats_vhost_sample(w, zone,
+                    &snapshot->vhosts[i], f, CT_STATS_VHOST_KEY_NODES, 0, 0,
+                    measure);
+            } else if (f == 1) {
                 for (j = 0; j < 2; j++) {
                     ngx_http_cache_turbo_stats_vhost_sample(w, zone,
                         &snapshot->vhosts[i], f, j, 0, 0, measure);

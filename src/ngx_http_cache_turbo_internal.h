@@ -144,6 +144,7 @@ ngx_http_cache_turbo_node_t *
         u_char *key_hash, uint32_t hash);
 
 ngx_int_t ngx_http_cache_turbo_shm_store(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash, u_char *data, size_t len,
     time_t fresh_ttl, time_t stale_ttl, u_char **stored_data);
 
@@ -156,6 +157,7 @@ ngx_int_t ngx_http_cache_turbo_shm_store(ngx_http_cache_turbo_zone_t *z,
  * purpose -- this bookkeeping is zone-shm-specific, not something a
  * hypothetical alternate L1 backend is asked to implement. */
 ngx_int_t ngx_http_cache_turbo_shm_store_marker(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash, u_char *data, size_t len,
     time_t fresh_ttl, time_t stale_ttl);
 
@@ -163,6 +165,7 @@ ngx_int_t ngx_http_cache_turbo_shm_store_marker(ngx_http_cache_turbo_zone_t *z,
  * the return contract (NGX_OK / NGX_DECLINED / NGX_ERROR) and predicate
  * semantics. */
 ngx_int_t ngx_http_cache_turbo_shm_store_if(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash, u_char *data, size_t len,
     time_t fresh_ttl, time_t stale_ttl, ngx_uint_t predicate,
     u_char **stored_data);
@@ -196,6 +199,7 @@ void ngx_http_cache_turbo_shm_stats(ngx_http_cache_turbo_zone_t *z,
 /* Cold-miss single-flight claim (v10). See the L1 vtable `claim` comment.
  * Returns NGX_HTTP_CACHE_TURBO_CLAIM_{WINNER,LOSER,FRESH}. */
 ngx_int_t ngx_http_cache_turbo_shm_claim(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash, time_t lock_ttl, uint64_t *owner);
 
 /* min_uses miss counter (v15). See the L1 vtable `count_miss` comment. Returns
@@ -204,6 +208,7 @@ ngx_int_t ngx_http_cache_turbo_shm_claim(ngx_http_cache_turbo_zone_t *z,
  * the origin without storing). A real entry (len > 0) or an in-flight stub
  * always returns NGX_OK without counting — refreshes are never re-gated. */
 ngx_int_t ngx_http_cache_turbo_shm_count_miss(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash, ngx_int_t min_uses, time_t min_uses_window);
 
 /* S231-PERF-MISSLOCKS: merged count_miss()+claim() for the min_uses>1 &&
@@ -232,6 +237,7 @@ ngx_int_t ngx_http_cache_turbo_shm_count_miss(ngx_http_cache_turbo_zone_t *z,
  * argument. l2_neg_check is intentionally NOT part of this merge; see the
  * definition's comment for why. */
 ngx_int_t ngx_http_cache_turbo_shm_resolve_miss(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash, ngx_int_t min_uses, time_t min_uses_window,
     time_t lock_ttl, uint64_t *owner, ngx_int_t *count_miss_rc,
     u_char **fresh_data, size_t *fresh_len);
@@ -242,6 +248,7 @@ ngx_int_t ngx_http_cache_turbo_shm_resolve_miss(ngx_http_cache_turbo_zone_t *z,
 ngx_int_t ngx_http_cache_turbo_shm_l2_neg_check(ngx_http_cache_turbo_zone_t *z,
     u_char *key_hash, uint32_t hash);
 void ngx_http_cache_turbo_shm_l2_neg_set(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash, time_t ttl);
 
 /* COR-5(b) variant-index self-heal. Set or clear the varidx_pending bit on the

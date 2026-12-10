@@ -2504,7 +2504,8 @@ ngx_http_cache_turbo_access_l2_marker_consume(ngx_http_request_t *r,
     if (!revalidate && clcf->l2_negative_ttl > 0
         && ctx->l2_result == NGX_DECLINED)
     {
-        clcf->l1->l2_neg_set(z, ctx->vary_marker_key,
+        clcf->l1->l2_neg_set(z, ngx_http_cache_turbo_clcf_vhost_slot(clcf),
+            ctx->vary_marker_key,
             ngx_crc32_short(ctx->vary_marker_key, 32), clcf->l2_negative_ttl);
     }
 
@@ -2803,6 +2804,7 @@ ngx_http_cache_turbo_access_l2_promote_serve(ngx_http_request_t *r,
     }
 #endif
     promote_rc = clcf->l1->store_if(z,
+               ngx_http_cache_turbo_clcf_vhost_slot(clcf),
                ctx->key_hash, hash,
                ctx->l2_blob, ctx->l2_blob_len,
                rem_fresh, rem_stale,
@@ -3006,7 +3008,8 @@ ngx_http_cache_turbo_access_l2_miss_account(ngx_http_request_t *r,
         if (clcf->l2_negative_ttl > 0 && !ctx->l2_neg_skipped
             && ctx->l2_result == NGX_DECLINED)
         {
-            clcf->l1->l2_neg_set(z, ctx->key_hash, hash,
+            clcf->l1->l2_neg_set(z, ngx_http_cache_turbo_clcf_vhost_slot(clcf),
+                                 ctx->key_hash, hash,
                                  clcf->l2_negative_ttl);
         }
     }
@@ -3329,7 +3332,8 @@ ngx_http_cache_turbo_access_min_uses(ngx_http_request_t *r,
     if (clcf->min_uses > 1 && !ctx->min_uses_passed && !ctx->lock_done
         && !clcf->lock)
     {
-        if (clcf->l1->count_miss(z, ctx->key_hash, hash, clcf->min_uses,
+        if (clcf->l1->count_miss(z, ngx_http_cache_turbo_clcf_vhost_slot(clcf),
+                ctx->key_hash, hash, clcf->min_uses,
                 clcf->min_uses_window) == NGX_DECLINED)
         {
             /* Still below the threshold: run to the origin but do NOT store (the
@@ -3482,7 +3486,9 @@ ngx_http_cache_turbo_access_cold(ngx_http_request_t *r,
             u_char    *fresh_data = NULL;
             size_t     fresh_len_out = 0;
 
-            cl = clcf->l1->resolve_miss(z, ctx->key_hash, hash, clcf->min_uses,
+            cl = clcf->l1->resolve_miss(z,
+                     ngx_http_cache_turbo_clcf_vhost_slot(clcf),
+                     ctx->key_hash, hash, clcf->min_uses,
                      clcf->min_uses_window, lock_ttl, &claim_owner, &count_miss_rc,
                      &fresh_data, &fresh_len_out);
 
@@ -3562,7 +3568,8 @@ ngx_http_cache_turbo_access_cold(ngx_http_request_t *r,
 
             }
         } else {
-            cl = clcf->l1->claim(z, ctx->key_hash, hash, lock_ttl, &claim_owner);
+            cl = clcf->l1->claim(z, ngx_http_cache_turbo_clcf_vhost_slot(clcf),
+                     ctx->key_hash, hash, lock_ttl, &claim_owner);
         }
         /* Stash the lease token now: if this claim is a CLAIM_WINNER that
          * goes on to fire the cross-node NX lock below, the request parks
