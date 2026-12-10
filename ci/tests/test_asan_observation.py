@@ -70,9 +70,10 @@ import test_runtime_base as base
 # HG-FOR-CANARY registers test_identity_probe_script: 633 -> 634.
 # HG-FOR-CONTROL-AUDIT registers test_admin_audit_log_lines: 634 -> 635.
 # HG-FOR-CONTROL-AUDIT-L2 registers 5 audit-line walk tests: 635 -> 640.
+# HG-WARM-MAX-POSTED registers test_warm_max_counts_posted_failures: 640 -> 641.
 ROSTER = {
-    "count": 640,
-    "sha256": "ba445b44269be970e1b8bf3686235fb2cebcce9e4a65816335280ad2f4e392da",
+    "count": 641,
+    "sha256": "09d168c35e8e268439a90f4d8c235604584fbfdb7cc3ea5a1cf485c0f49b66ba",
 }
 
 PROBE = r"""

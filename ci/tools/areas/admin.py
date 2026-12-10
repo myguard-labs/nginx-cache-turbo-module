@@ -2834,6 +2834,27 @@ def test_admin_audit_log_lines(ng: Nginx, origin: Origin) -> None:
         "a GET/HEAD stats read wrote an audit line"
 
 
+def test_warm_max_counts_posted_failures(ng: Nginx, origin: Origin) -> None:
+    """HG-WARM-MAX-POSTED (TEST_FAULTS-only): a warm subrequest that posted but
+    failed in later setup still runs, so it consumes the cache_turbo_warm_max
+    budget. /_cache_wmpf (warm_max 2 + post-setup fault) given 4 URLs replies
+    warmed=0, audits count=2 and the origin sees exactly 2 fetches, not 4.
+    Control: /_cache_wmpc (warm_max 2, no fault) gives warmed=2, count=2 and 2
+    origin fetches."""
+    for loc, want_warmed in (("/_cache_wmpc", 2), ("/_cache_wmpf", 0)):
+        tag = f"wmp{loc[-1]}-{time.time_ns()}"
+        uris = [f"/c/{tag}-{i}" for i in range(4)]
+        base = origin.hits_for(tag)
+        s, b = _audit_request(ng, f"{loc}?url={','.join(uris)}&q={tag}",
+                              "POST", tag, {"action": "warm", "count": 2})
+        assert (s, json.loads(b)["warmed"]) == (200, want_warmed), (loc, s, b)
+        assert wait_for(lambda t=tag, b0=base: origin.hits_for(t) >= b0 + 2), \
+            f"{loc}: posted warm subrequests never reached origin"
+        time.sleep(0.5)                 # let any (wrongly) extra posts land
+        assert origin.hits_for(tag) == base + 2, \
+            f"{loc}: origin saw {origin.hits_for(tag) - base} hits, expected 2"
+
+
 def test_warm_url_file_disabled_without_warm_dir(ng: Nginx, origin: Origin) -> None:
     """HG-URLFILE-CONFINE: /_cache sets no cache_turbo_warm_dir, so ?url_file=
     is refused before any filesystem access: 403, the exact disabled body and

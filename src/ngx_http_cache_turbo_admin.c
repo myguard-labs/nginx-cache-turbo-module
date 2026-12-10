@@ -1150,7 +1150,9 @@ ngx_http_cache_turbo_warm_raw_is_safe(ngx_str_t *raw)
  * decoded (so an encoded URL still resolves) and an optional "?query" suffix
  * is passed through as the subrequest args. Only absolute paths ('/'...) are
  * accepted; anything else is skipped. Fires at most warm_max subrequests
- * (cache_turbo_warm_max, config directive, default 32) regardless of how
+ * (cache_turbo_warm_max, config directive, default 32; a subrequest posted
+ * but failed in later setup still runs, so it consumes the budget too;
+ * entries that fail before posting do not) regardless of how
  * many entries the list contains -- P5-2-p0: this is the bound on the
  * operator-supplied origin fan-out one admin call can trigger, so it is
  * enforced here whether the list came from the query string or a file.
@@ -1172,7 +1174,7 @@ ngx_http_cache_turbo_warm(ngx_http_request_t *r, ngx_str_t *urls,
     p = urls->data;
     last = p + urls->len;
 
-    while (p < last && warmed < (ngx_uint_t) warm_max) {
+    while (p < last && posted < (ngx_uint_t) warm_max) {
         sep = ngx_strlchr(p, last, ',');
         q = ngx_strlchr(p, last, '\n');
         if (q != NULL && (sep == NULL || q < sep)) {

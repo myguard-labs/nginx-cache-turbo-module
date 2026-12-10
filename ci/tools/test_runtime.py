@@ -385,6 +385,8 @@ def run_all(ng: Nginx, origin: Origin,
     test_warm_url_file_bound_enforced(ng, origin)
     test_warm_url_file_missing(ng)
     test_admin_audit_log_lines(ng, origin)
+    if ng.fault_injection:
+        test_warm_max_counts_posted_failures(ng, origin)  # HG-WARM-MAX-POSTED
     test_warm_url_file_fifo_does_not_block_worker(ng)
     if ng.fault_injection:
         test_warm_url_file_io_stages_run_off_event_loop(ng)
