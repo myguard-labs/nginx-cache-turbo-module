@@ -1516,6 +1516,7 @@ def _authn_server(ng: Nginx, auth: bool = True) -> collections.abc.Iterator[int]
         htpasswd.write_text(f"{_AUTHN_USER}:{{PLAIN}}{_AUTHN_PASS}\n")
         htpasswd.chmod(0o644)
         port = ng.port + PORT_OFFSETS["admin_authn"]
+        marker = root.name
         auth_lines = (f"auth_basic \"admin\"; auth_basic_user_file {htpasswd}; "
                       if auth else "")
         (root / "nginx.conf").write_text(
@@ -1523,7 +1524,8 @@ def _authn_server(ng: Nginx, auth: bool = True) -> collections.abc.Iterator[int]
             f"error_log {root}/error.log notice;\n"
             "events {}\nhttp { access_log off; cache_turbo_zone name=authn 4m; "
             f"server {{ listen 127.0.0.1:{port}; "
-            f"location = /_cache {{ {auth_lines}cache_turbo_admin authn; }} "
+            f"location = /_cache {{ add_header X-Authn-Probe {marker} always; "
+            f"{auth_lines}cache_turbo_admin authn; }} "
             "location /c/ { cache_turbo authn; cache_turbo_key $uri; "
             "cache_turbo_valid 60s; "
             f"proxy_pass http://127.0.0.1:{ng.origin_port}/; }} "
@@ -1539,10 +1541,17 @@ def _authn_server(ng: Nginx, auth: bool = True) -> collections.abc.Iterator[int]
             for _ in range(100):
                 try:
                     # /c/ proxies to the origin; readiness needs only a reply
-                    fetch(port, "/_cache")
-                    break
+                    _, _, probe = fetch(port, "/_cache")
                 except OSError:
                     time.sleep(0.05)
+                    continue
+                assert process.poll() is None, \
+                    f"isolated admin-authn nginx exited early rc={process.returncode}"
+                # a foreign listener on the port also answers; only the
+                # per-instance marker proves the reply came from our nginx
+                if probe.get("x-authn-probe") == marker:
+                    break
+                time.sleep(0.05)
             else:
                 raise AssertionError("isolated admin-authn nginx did not start")
             yield port
