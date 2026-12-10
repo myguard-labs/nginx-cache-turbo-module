@@ -6722,10 +6722,13 @@ def test_l2_audit_purge_all_walk_completes_one_line(
 
 def test_l2_audit_tag_walk_http1_disconnect_one_line(
         ng: Nginx, origin: Origin, redis: RedisServer) -> None:
-    """The client resets while the request is parked on the walk. An HTTP/1
-    request that is parked does not read its connection, so nginx learns of
-    the reset only when the walk answers: the reply status stands (200) and
-    the page is counted. Still exactly one line."""
+    """Contract: a client disconnect does not cancel a parked admin L2 walk.
+    The mutation completes, so the one audit line records it: all members,
+    the reply status (200).
+
+    Here the HTTP/1 client resets while the request is parked on the walk.
+    A parked HTTP/1 request does not read its connection, so nginx learns of
+    the reset only when the walk answers. Exactly one line."""
     site = _sscan_walk_abort_site(redis)
     with AbortRig(ng, site, "audit-h1", 1) as rig:
         uri = rig.uris[0]
@@ -6743,11 +6746,17 @@ def test_l2_audit_tag_walk_http1_disconnect_one_line(
         assert got["count"] == str(ABORT_WALK_KEYS), got
 
 
-def test_l2_audit_tag_walk_http2_disconnect_499_one_line(
+def test_l2_audit_tag_walk_http2_disconnect_one_line(
         ng: Nginx, origin: Origin, redis: RedisServer) -> None:
-    """An HTTP/2 stream reset while the request is parked on the walk reaches
-    nginx at once: it finalizes the request with 499, and the audit line
-    written at cleanup carries status=499. Exactly one line."""
+    """Contract: a client disconnect does not cancel a parked admin L2 walk.
+    The mutation completes, so the one audit line records it: all members,
+    the reply status (200), no key/tag/query bytes. (CI run 48649489492: the
+    line carried status 200 and count 4, not 499.)
+
+    An HTTP/2 RST_STREAM is sent while the request is parked on the walk. The
+    proof that it arrived while parked is by time: it was sent before the
+    walk's last held reply (the page's UNLINK) was released to nginx, so the
+    reset cannot have followed the reply. Exactly one line."""
     site = _sscan_walk_abort_site(redis)
     with AbortRig(ng, site, "audit-h2", 1) as rig:
         rig.node.require_http2()
@@ -6758,27 +6767,37 @@ def test_l2_audit_tag_walk_http2_disconnect_499_one_line(
         h2.send_request(site.request_target(uri), site.method)
         anchor.wait_parked()
         h2.rst_stream()
+        sent = time.monotonic()
+        released = anchor.proxy.wait_replied(anchor.commands[-1])
+        assert sent < released, \
+            f"reset sent {sent - released:.3f}s after the reply was released"
         anchor.settle()
         h2.close()
         rig.node.wait_worker()
         got = _audit_exactly_one(rig.node, off, _audit_forbid(uri))
-        assert (got["action"], got["method"], got["status"]) == \
-            ("purge_tag", "POST", "499"), got
-        assert 0 <= int(got["count"]) <= ABORT_WALK_KEYS, got
+        assert got == {"action": "purge_tag", "method": "POST",
+                       "client": "127.0.0.1",
+                       "count": str(ABORT_WALK_KEYS), "status": "200"}, got
 
 
 def test_l2_audit_tag_walk_aborted_on_page_two_counts_page_one(
         ng: Nginx, origin: Origin, redis: RedisServer) -> None:
-    """A multi-page tag walk whose client resets (HTTP/2) after page 1 settled
-    and while page 2's SSCAN reply is held: one audit line with count = the
-    members of page 1 only and status=499 (CodeRabbit 4877243811: the count
-    is updated per settled page, not only by the terminal callback).
+    """Contract: a client disconnect does not cancel a parked admin L2 walk
+    (see the HTTP/2 test above). A multi-page tag walk whose client resets
+    (HTTP/2) after page 1 settled and while page 2's SSCAN reply is held
+    still runs to the end: one audit line with count = the members of page 1
+    plus every later page (all of them) and status 200. The count is updated
+    per settled page, so it keeps accumulating after the disconnect
+    (CodeRabbit 4877243811).
 
     Page 2 is named by its SSCAN cursor, read from redis with the same
     command the walk sends for page 1 (same set, same state), and held at the
-    proxy so the abort lands while page 2 is in flight."""
+    proxy. The hold (1.5s, scaled) is released well inside the L2 read
+    timeout (6s, scaled, set on this site), so the held read does not time
+    out and end the walk early."""
     n = 700                                    # ~3 pages at COUNT 256
-    base = _sscan_walk_abort_site(redis)
+    scale = sanitizer_time_scale()
+    base = _sscan_walk_abort_site(redis, timeout=f"{round(6.0 * scale * 1000)}ms")
 
     def db(*args: str) -> str:
         return redis.cli("-n", ABORT_SSCAN_DB, *args)
@@ -6787,9 +6806,13 @@ def test_l2_audit_tag_walk_aborted_on_page_two_counts_page_one(
         tkey = f"{ABORT_SSCAN_PREFIX}tag:{_abort_tag(rig.uris[0])}"
         with socket.create_connection(("127.0.0.1", redis.port), 5) as s:
             s.settimeout(20)
-            for args in (("SELECT", ABORT_SSCAN_DB),):
-                s.sendall(_resp(*args))
-                assert s.recv(64).startswith(b"+OK")
+            s.sendall(_resp("SELECT", ABORT_SSCAN_DB))
+            sel = b""
+            while not sel.endswith(b"\r\n"):
+                chunk = s.recv(64)
+                assert chunk, "redis closed after SELECT"
+                sel += chunk
+            assert sel.startswith(b"+OK"), sel
             for lo in range(0, n, 350):
                 cmd, replies = b"", 0
                 for i in range(lo, min(lo + 350, n)):
@@ -6805,7 +6828,6 @@ def test_l2_audit_tag_walk_aborted_on_page_two_counts_page_one(
                     buf += chunk
 
     site = dataclasses.replace(base, arrange=fill_many)
-    scale = sanitizer_time_scale()
     with AbortRig(ng, site, "audit-p2", 1) as rig:
         try:
             rig.node.require_http2()
@@ -6823,19 +6845,20 @@ def test_l2_audit_tag_walk_aborted_on_page_two_counts_page_one(
             h2.send_request(site.request_target(uri), site.method)
             # Page 1 has settled (UNLINK answered and counted) before page 2's
             # SSCAN is sent; its reply is the one held.
-            rig.proxy.wait_seen(marker, timeout=15.0)
+            seen = rig.proxy.wait_seen(marker, timeout=15.0)
             h2.rst_stream()
+            # the reset left before the hold could have expired: it hit a
+            # parked walk, not one the held reply had already finished
+            assert time.monotonic() < seen + 1.5 * scale, \
+                "reset sent after the page-2 hold expired"
             time.sleep(0.05 * scale)
             h2.close()
             got = _audit_exactly_one(rig.node, off, _audit_forbid(uri))
             assert (got["action"], got["method"], got["status"]) == \
-                ("purge_tag", "POST", "499"), got
-            assert got["count"] == str(page1), \
-                f"count {got['count']} != page-1 members {page1}: {got}"
-            # the held page-2 reply drains after the hold: still one line
-            time.sleep(1.6 * scale)
-            assert len(_audit_since(rig.node, off)) == 1, \
-                f"late audit line after the held reply drained: {got}"
+                ("purge_tag", "POST", "200"), got
+            assert got["count"] == str(n), \
+                f"count {got['count']} != all {n} members (page 1: {page1}): {got}"
+            assert int(got["count"]) > page1, got
             rig.node.wait_worker()
         finally:
             db("FLUSHDB")

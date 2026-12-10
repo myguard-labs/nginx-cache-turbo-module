@@ -644,7 +644,7 @@ def run_all(ng: Nginx, origin: Origin,
         test_l2_audit_tag_walk_completes_one_line(ng, origin, redis)
         test_l2_audit_purge_all_walk_completes_one_line(ng, origin, redis)
         test_l2_audit_tag_walk_http1_disconnect_one_line(ng, origin, redis)
-        test_l2_audit_tag_walk_http2_disconnect_499_one_line(ng, origin, redis)
+        test_l2_audit_tag_walk_http2_disconnect_one_line(ng, origin, redis)
         test_l2_audit_tag_walk_aborted_on_page_two_counts_page_one(ng, origin, redis)
         test_l2_tag_purge_sscan_malformed_member_is_skipped(ng, redis)
         test_l2_tag_purge_sscan_duplicate_member_is_idempotent(ng, redis)

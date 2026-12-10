@@ -72,7 +72,7 @@ import test_runtime_base as base
 # HG-FOR-CONTROL-AUDIT-L2 registers 5 audit-line walk tests: 635 -> 640.
 ROSTER = {
     "count": 640,
-    "sha256": "3a1e642698911d3f49af2d25b430f8da681708797b7ab612111f738836a22497",
+    "sha256": "ba445b44269be970e1b8bf3686235fb2cebcce9e4a65816335280ad2f4e392da",
 }
 
 PROBE = r"""
