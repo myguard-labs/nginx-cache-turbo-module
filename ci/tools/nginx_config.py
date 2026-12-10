@@ -120,6 +120,8 @@ PORT_OFFSETS: dict[str, int] = {
     "admin_capacity": 58,        # test_admin_stats_capacity() stats + cache server
     "admin_capacity_origin": 59,  # test_admin_stats_capacity() static origin
     "admin_authn": 60,           # test_admin_behind_auth_basic() isolated server
+    # test_l2_redis_acl_least_privilege(): private node with a fresh worker.
+    "l2_acl_node": 61,
 }
 
 

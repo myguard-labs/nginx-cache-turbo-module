@@ -4907,15 +4907,24 @@ def test_l2_redis_acl_least_privilege(ng: Nginx, origin: Origin,
     natural trigger; CT-L2-UNLOCK-EVAL-SILENT (test_l2_unlock_refused_is_logged,
     fault injection) covers the refused-EVAL path.
 
+    Everything runs on a private node (_spawn_node, fresh worker), and the
+    node is restarted before the -srem leg. The SREM warn is rate limited to
+    one a minute per worker (redis_srem_done), and `--single-process` runs
+    every request, of every earlier test and leg, in one worker: any SREM
+    Redis did not confirm in the minute before (a tag-purge test, an earlier
+    leg) would hold the -srem leg's warn back and make a working oracle read
+    SILENT. A fresh worker has nothing armed.
+
     Negative control: drop +unlink from the README template; phase A (all
-    operations work) fails."""
+    operations work) fails. Drain callback of the SREM set to NULL in
+    redis_srem_many(): the -srem leg reads SILENT."""
     user, rules = redis_acl_template()
     rules = [r.replace(">CHANGE-ME", ">aclpw").replace("~ct:*", "~ctacl:*")
              for r in rules]
     assert ">aclpw" in rules and "~ctacl:*" in rules, rules
     pfx, tagname = "ctacl:", "aclt"
     tkey = tag_key(tagname, pfx)
-    log = ng.root / "logs" / "error.log"
+    log = ng.root.parent / "server-acl" / "logs" / "error.log"
     cmds = [r[1:] for r in rules if r.startswith("+")]
 
     def db3(*args: str) -> str:
@@ -4925,13 +4934,13 @@ def test_l2_redis_acl_least_privilege(ng: Nginx, origin: Origin,
         return db3("EXISTS", l2_key(uri, pfx)) == "1"
 
     def prime(stem: str) -> str:
-        s, body, _ = fetch(ng.port, "/l2acl/" + stem)
+        s, body, _ = fetch(node.port, "/l2acl/" + stem)
         assert s == 200, f"prime {stem}: {s}"
         wait_for(lambda: key_in("/l2acl/" + stem), timeout=1.0)
         return body
 
     def admin(q: str) -> tuple[int, str]:
-        s, b, _ = fetch(ng.port, "/_cache_acl?" + q, method="POST")
+        s, b, _ = fetch(node.port, "/_cache_acl?" + q, method="POST")
         return s, b
 
     def reply_bad(s: int, b: str) -> bool:
@@ -4944,18 +4953,18 @@ def test_l2_redis_acl_least_privilege(ng: Nginx, origin: Origin,
         # the prime's cross-node lock outlives the store (PX expiry); a
         # refused L2 GET would otherwise park the re-read on our own lock
         db3("DEL", lock_key(f"/l2acl/{n}g", pfx))
-        s, _, _ = fetch(ng.port, "/_cache_aclz?all=1", method="POST")
+        s, _, _ = fetch(node.port, "/_cache_aclz?all=1", method="POST")
         assert s == 200, f"L1 drop: {s}"
-        s, b2, h = fetch(ng.port, f"/l2acl/{n}g")
+        s, b2, h = fetch(node.port, f"/l2acl/{n}g")
         return (s == 200 and b2 == body and h.get("x-cache") == "HIT"), False
 
     def leg_set(n: str):
-        fetch(ng.port, f"/l2acl/{n}s")
+        fetch(node.port, f"/l2acl/{n}s")
         return wait_for(lambda: key_in(f"/l2acl/{n}s"), timeout=0.8), False
 
     def leg_del(n: str):
         prime(f"{n}d")
-        s, _, _ = fetch_raw(ng.port, f"/l2acl/{n}d", method="PURGE")
+        s, _, _ = fetch_raw(node.port, f"/l2acl/{n}d", method="PURGE")
         return (wait_for(lambda: not key_in(f"/l2acl/{n}d"), timeout=0.8),
                 s != 200)
 
@@ -4989,7 +4998,7 @@ def test_l2_redis_acl_least_privilege(ng: Nginx, origin: Origin,
                 reply_bad(s, b))
 
     def leg_select(n: str):
-        fetch(ng.port, f"/l2acl/{n}q")
+        fetch(node.port, f"/l2acl/{n}q")
         return wait_for(lambda: key_in(f"/l2acl/{n}q"), timeout=0.8), False
 
     legs = {"get": leg_get, "set": leg_set, "del": leg_del, "sadd": leg_sadd,
@@ -5003,11 +5012,11 @@ def test_l2_redis_acl_least_privilege(ng: Nginx, origin: Origin,
 
     def run_leg(cmd: str, n: str) -> tuple[bool, bool]:
         """(took_effect, noticed) for one leg."""
-        snap0 = _acl_snapshot(ng)
-        off = _errlog_window_start(ng)
+        snap0 = _acl_snapshot(node)
+        off = _errlog_window_start(node)
         ok, admin_bad = legs[cmd](n)
         time.sleep(0.4)
-        snap1 = _acl_snapshot(ng)
+        snap1 = _acl_snapshot(node)
         with log.open("rb") as f:
             f.seek(off)
             tail = f.read().decode("utf-8", errors="replace")
@@ -5018,6 +5027,7 @@ def test_l2_redis_acl_least_privilege(ng: Nginx, origin: Origin,
 
     redis.cli("ACL", "SETUSER", user, *rules)
     problems: list[str] = []
+    node = _spawn_node(ng, "server-acl", PORT_OFFSETS["l2_acl_node"])
     try:
         # B. key and command isolation (server-side, no nginx involved)
         def dry(*cmd: str) -> bool:
@@ -5046,6 +5056,9 @@ def test_l2_redis_acl_least_privilege(ng: Nginx, origin: Origin,
                 continue
             redis.cli("ACL", "SETUSER", user, "-" + cmd)
             try:
+                if cmd == "srem":
+                    node.stop()       # fresh worker: no armed SREM rate limit
+                    node.start()
                 db3("FLUSHDB")
                 ok, noticed = run_leg(cmd, f"c{cmd}")
             finally:
@@ -5058,9 +5071,12 @@ def test_l2_redis_acl_least_privilege(ng: Nginx, origin: Origin,
                                 f"counter, vhost redis error, admin reply "
                                 f"or error.log line moved)")
     finally:
-        redis.cli("ACL", "DELUSER", user)
-        db3("FLUSHDB")
-        drain_origin(origin)
+        try:
+            node.stop()
+        finally:
+            redis.cli("ACL", "DELUSER", user)
+            db3("FLUSHDB")
+            drain_origin(origin)
     assert not problems, "\n".join(problems)
 
 
