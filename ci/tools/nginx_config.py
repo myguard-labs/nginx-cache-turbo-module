@@ -1813,6 +1813,18 @@ def _conf_01(dsn_loc, fault_loc, mc_loc, origin_port, port, redis_loc, root, sk_
             cache_turbo_admin    main;
             cache_turbo_test_warm_ctx_fail on;
         }}
+        # HG-WARM-MAX-POSTED: warm_max 2 with and without the post-setup
+        # fault. The fault location posts then fails each subrequest; the
+        # bound must still stop the loop at 2 posts, like the control.
+        location = /_cache_wmpf {{
+            cache_turbo_admin    main;
+            cache_turbo_warm_max 2;
+            cache_turbo_test_warm_ctx_fail on;
+        }}
+        location = /_cache_wmpc {{
+            cache_turbo_admin    main;
+            cache_turbo_warm_max 2;
+        }}
 
         # Dedicated long-TTL fixture for the 500-request contention probe.
         # Under ASan on a loaded runner, a 30s entry can expire during the
