@@ -3293,15 +3293,19 @@ HD_URI_KEY_COLLIDES = frozenset({
 })
 
 
-def _hd_get(port: int, target: str) -> tuple[int, str]:
+def _hd_get_full(port: int, target: str, extra: str = "") -> tuple[
+        int, str, dict[str, str]]:
     """GET with the request target sent verbatim (no client normalization).
-    Returns (status, echoed origin target or ''); status 0 = no response."""
+    `extra` is raw header lines (each ending CRLF). Returns (status, echoed
+    origin target or '', lower-cased response headers); status 0 = no
+    response."""
     _bump_conn()
     with socket.create_connection(("127.0.0.1", port),
                                   timeout=HTTP_TIMEOUT) as sock:
         sock.sendall(b"GET " + target.encode("latin-1")
                      + b" HTTP/1.1\r\nHost: localhost\r\n"
-                     b"Connection: close\r\n\r\n")
+                     + extra.encode("latin-1")
+                     + b"Connection: close\r\n\r\n")
         buf = b""
         while True:
             chunk = sock.recv(65536)
@@ -3309,11 +3313,21 @@ def _hd_get(port: int, target: str) -> tuple[int, str]:
                 break
             buf += chunk
     head, _, body = buf.partition(b"\r\n\r\n")
-    first = head.split(b"\r\n", 1)[0].split()
+    lines = head.split(b"\r\n")
+    first = lines[0].split()
     status = int(first[1]) if len(first) > 1 and first[1].isdigit() else 0
+    hdrs = {}
+    for line in lines[1:]:
+        name, _, value = line.decode("latin-1").partition(":")
+        hdrs[name.strip().lower()] = value.strip()
     text = body.decode("latin-1")
     marker = "hd-echo target="
     echo = text.split(marker, 1)[1].rstrip("\n") if marker in text else ""
+    return status, echo, hdrs
+
+
+def _hd_get(port: int, target: str) -> tuple[int, str]:
+    status, echo, _ = _hd_get_full(port, target)
     return status, echo
 
 
@@ -3339,8 +3353,11 @@ def _hd_oracle(ng: Nginx, origin: Origin, loc: str) -> dict[str, list[str]]:
             stem = f"hd{idx:02d}{order}"
             first_status, _ = _hd_get(ng.port, target(tpls[x], stem))
             before = origin.hits_for(f"/{loc}/{stem}/")
-            status, echo = _hd_get(ng.port, target(tpls[y], stem))
+            status, echo, hdrs = _hd_get_full(ng.port, target(tpls[y], stem))
             seen = origin.hits_for(f"/{loc}/{stem}/") - before
+            layer = ("cache-turbo X-Cache=" + hdrs.get("x-cache", "-")
+                     + ", native X-Native-Cache="
+                     + hdrs.get("x-native-cache", "-"))
             ref_status, ref_echo = refs[y]
             bad = []
             if first_status != refs[x][0]:
@@ -3350,7 +3367,7 @@ def _hd_oracle(ng: Nginx, origin: Origin, loc: str) -> dict[str, list[str]]:
             elif ref_status == 200:
                 if norm(echo, stem) != ref_echo:
                     bad.append(f"served echo {norm(echo, stem)!r}, own "
-                               f"target echoes {ref_echo!r}")
+                               f"target echoes {ref_echo!r} ({layer})")
                 if refs[x][1] != ref_echo and seen != 1:
                     bad.append(f"origin saw {seen} contacts for the second "
                                "request, wanted 1")
@@ -3384,3 +3401,58 @@ def test_origin_target_identity_never_cross_served(ng: Nginx,
     status, _ = _hd_get(ng.port, "")
     assert status == 400, f"empty request target answered {status}, not 400"
     assert origin.hits_for("/hd") == base, "empty target reached the origin"
+
+
+def test_native_stack_origin_target_identity(ng: Nginx, origin: Origin) -> None:
+    """HG-DIFF-NATIVE-STACK: the HD_PAIRS corpus (A then B and B then A) through
+    a native `proxy_cache` (default key `$scheme$proxy_host$request_uri`)
+    stacked with cache-turbo on its raw default key: neither layer serves
+    across differing origin targets, in both stack modes (`/hds/` =
+    cache_turbo_suppress_native off, both layers may store; `/hdsn/` = on with
+    `proxy_no_cache`/`proxy_cache_bypass $cache_turbo_active`). A cache-turbo
+    HIT is `X-Cache: HIT` (a MISS carries none); a native HIT is
+    `X-Native-Cache: HIT` with no origin contact. Non-vacuity: (1) native-only
+    `/hdn/` HITs; (2) stacked `/hds/` with the cache-turbo lookup skipped
+    (X-CT-Bypass) shows a native HIT; (3) `/hdsn/` never answers a native HIT;
+    (4) negative control `/hdsk/` (native key `$host$uri`, cache-turbo raw)
+    must show the native layer serving the wrong echoed target for the
+    dot-segment, %2f and query collisions."""
+    for loc in ("hds", "hdsn"):
+        found = _hd_oracle(ng, origin, loc)
+        assert not found, \
+            f"stacked /{loc}/ served another origin target: {found}"
+
+    bypass = "X-CT-Bypass: 1\r\n"
+
+    def native_repeat(loc: str, stem: str, extra: str) -> tuple[
+            dict[str, str], int]:
+        target = f"/{loc}/{stem}/same?k=1"
+        s1, _, h1 = _hd_get_full(ng.port, target)
+        assert s1 == 200, f"/{loc}/ first request answered {s1}"
+        assert h1.get("x-native-cache", "").upper() != "HIT", \
+            f"/{loc}/ first request was already a native HIT"
+        before = origin.hits_for(f"/{loc}/{stem}/")
+        s2, echo, h2 = _hd_get_full(ng.port, target, extra)
+        assert s2 == 200 and echo == target, \
+            f"/{loc}/ repeat answered {s2} echo {echo!r}"
+        return h2, origin.hits_for(f"/{loc}/{stem}/") - before
+
+    h, contacts = native_repeat("hdn", "nat", "")
+    assert h.get("x-native-cache") == "HIT" and contacts == 0, \
+        f"native-only control /hdn/ did not HIT natively: {h} contacts={contacts}"
+    h, contacts = native_repeat("hds", "nat", bypass)
+    assert h.get("x-native-cache") == "HIT" and contacts == 0 \
+        and "x-cache" not in h, \
+        f"stacked /hds/ native layer inert: {h} contacts={contacts}"
+    h, contacts = native_repeat("hds", "ctrep", "")
+    assert h.get("x-cache") == "HIT" and contacts == 0, \
+        f"stacked /hds/ repeat was not a cache-turbo HIT: {h}"
+    h, contacts = native_repeat("hdsn", "sup", "")
+    assert h.get("x-cache") == "HIT" and contacts == 0 \
+        and h.get("x-native-cache") != "HIT", \
+        f"suppress-on /hdsn/ repeat: {h} contacts={contacts}"
+    ctl = _hd_oracle(ng, origin, "hdsk")
+    missing = sorted(HD_URI_KEY_COLLIDES - set(ctl))
+    assert not missing, \
+        f"native `$host$uri` key control did not collide for {missing}: " \
+        "native half of the oracle is vacuous"

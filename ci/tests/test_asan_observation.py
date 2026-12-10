@@ -53,9 +53,11 @@ import test_runtime_base as base
 # HG-ADMIN-AUTHN-TEST registers test_admin_behind_auth_basic: 621 -> 622.
 # HG-DIFF-ORIGIN-IDENTITY registers
 # test_origin_target_identity_never_cross_served: 622 -> 623.
+# HG-DIFF-NATIVE-STACK registers test_native_stack_origin_target_identity:
+# 623 -> 624.
 ROSTER = {
-    "count": 623,
-    "sha256": "d24aff80ca319283aa11dd96be4ab1bb4d1e54690b281eef89fa07fc4b6d4c6b",
+    "count": 624,
+    "sha256": "04b5d4db0a76fbb56659512ee946a12872e596f05d5f7ecc5c57571d224381ae",
 }
 
 PROBE = r"""

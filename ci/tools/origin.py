@@ -1528,7 +1528,8 @@ class Origin:
                 if self.path.startswith("/ha-echo/"):
                     self._ha_echo_response(n)
                     return
-                if self.path.startswith(("/hdr/", "/hdu/")):
+                if self.path.startswith(("/hdr/", "/hdu/", "/hds/", "/hdsn/",
+                                         "/hdsk/", "/hdn/")):
                     self._hd_echo_response()
                     return
                 if self.path.startswith(("/sxdef/", "/sxpos/")):
