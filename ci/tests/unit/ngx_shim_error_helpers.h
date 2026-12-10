@@ -172,6 +172,11 @@ typedef struct {
     ngx_http_cache_turbo_vhost_backend_t redis;
     ngx_http_cache_turbo_vhost_backend_t memcached;
     ngx_http_cache_turbo_vhost_reach_t reach[NGX_HTTP_CACHE_TURBO_REACH_BACKENDS];
+    /* HG-FOR-HOST-ANOMALY: lifetime count of new L1 key nodes created by
+     * requests bound to this vhost; moves with the zone key_nodes_created at
+     * the same lru_insert_new() funnel. Creations without a binding move the
+     * zone counter only, so the per-vhost sum is <= the zone counter. */
+    ngx_atomic_t             key_nodes_created;
 } ngx_http_cache_turbo_vhost_slot_t;
 
 enum {

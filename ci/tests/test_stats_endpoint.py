@@ -86,6 +86,7 @@ def frozen_bodies(values: dict, zone: str) -> dict[str, bytes]:
         for backend, reasons in registry["backend_errors"].items():
             assert list(slot["backend_errors"][backend]) == reasons
             counters.extend(slot["backend_errors"][backend].values())
+        counters.append(slot["key_nodes_created"])
         assert all(type(value) is int and value >= 0 for value in counters)
     label = metric_label(zone)
     lines: list[str] = []
@@ -121,7 +122,9 @@ def frozen_bodies(values: dict, zone: str) -> dict[str, bytes]:
             continue
         for slot in values["vhosts"]:
             tags = f'zone="{label}",vhost="{metric_label(slot["vhost"])}"'
-            if family["labels"][-1] == "result":
+            if family["labels"] == ["zone", "vhost"]:
+                sample(f'{name}{{{tags}}} {slot["key_nodes_created"]}\n')
+            elif family["labels"][-1] == "result":
                 for result, value in slot["requests"].items():
                     sample(f'{name}{{{tags},result="{result}"}} {value}\n')
             else:

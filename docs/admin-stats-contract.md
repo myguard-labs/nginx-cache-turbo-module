@@ -304,10 +304,23 @@ remain independent.
 
 JSON appends `vhost_registry_drops` (unsigned counter) and `vhosts` (array)
 after the legacy scalars. Each retained slot has `vhost` (canonical identity),
-`requests` (`hit`, `miss`) and `backend_errors`. The fixed backend objects are
-`origin` (`transport`, `http_5xx`), `redis` and `memcached` (each `connect`,
-`timeout`, `protocol`, `auth_tls`, `backoff`, `other`). Every counter is emitted,
-including zero; a counter is zero until its failure occurs.
+`requests` (`hit`, `miss`), `backend_errors` and `key_nodes_created`. The fixed
+backend objects are `origin` (`transport`, `http_5xx`), `redis` and `memcached`
+(each `connect`, `timeout`, `protocol`, `auth_tls`, `backoff`, `other`). Every
+counter is emitted, including zero; a counter is zero until its failure occurs.
+
+`key_nodes_created` is a lifetime counter of the brand-new L1 key nodes that
+requests bound to this vhost created. It moves at the same `shm:lru_insert_new`
+funnel as the zone `key_nodes_created`, by exactly one per new node: a min_uses
+counter, a cold-miss lock stub, an L2 negative memo, a Vary marker or a stored
+entry. In-place reuse (a repeat miss, the promotion of a counter or stub to an
+entry, a refresh) does not move it. A creation with no vhost slot (no binding
+or a registry-refused identity) moves only the zone counter, so the sum over
+vhosts is at most the zone `key_nodes_created`. The bound holds only with no
+creation in flight: a scrape reads the zone counter before the vhost slots, so
+creations that land between the two reads can put one scrape's vhost sum ahead
+of its zone value. Label the catch-all `default_server` with its own
+`cache_turbo_vhost` identity to see unknown-Host key churn per vhost.
 
 The request path increments these counters at the terminal site of the
 failing operation, in the slot of the vhost that issued it:
@@ -376,7 +389,7 @@ configuration, until a new mapping replaces the zone (restart, or a reload
 that changes the zone `SIZE`). Disabled registration emits
 an empty array and zero drops. Scrapes never register or rename identities.
 
-The three additional counter families and their exact HELP strings are:
+The four additional counter families and their exact HELP strings are:
 
 <!-- markdownlint-disable MD013 -- fixed public family declarations -->
 
@@ -385,6 +398,7 @@ The three additional counter families and their exact HELP strings are:
 | `cache_turbo_vhost_registry_drops_total` | `zone` | Canonical vhost identities refused by the bounded registry. |
 | `cache_turbo_vhost_requests_total` | `zone`, `vhost`, `result` | Cache requests by canonical vhost and result. |
 | `cache_turbo_vhost_backend_errors_total` | `zone`, `vhost`, `backend`, `reason` | Backend errors by canonical vhost, backend and reason. |
+| `cache_turbo_vhost_key_nodes_created_total` | `zone`, `vhost` | New L1 key nodes created by requests bound to the canonical vhost; the sum over vhosts is at most cache_turbo_key_nodes_created_total, but one scrape can briefly read it higher. |
 
 <!-- markdownlint-enable MD013 -->
 

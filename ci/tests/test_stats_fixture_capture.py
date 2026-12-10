@@ -153,6 +153,9 @@ def agreement_problems(fixture: str, found: dict, values: dict) -> list[str]:
             for reason, value in reasons.items():
                 expected[("cache_turbo_vhost_backend_errors_total",
                           f'{tag},backend="{backend}",reason="{reason}"')] = value
+        if "key_nodes_created" in slot:
+            expected[("cache_turbo_vhost_key_nodes_created_total", tag)] = \
+                slot["key_nodes_created"]
     actual = {k: v for k, v in found.items() if k[0] in VHOST_FAMILIES}
     for key in sorted(expected.keys() | actual.keys()):
         if expected.get(key) != actual.get(key):

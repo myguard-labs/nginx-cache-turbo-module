@@ -40,7 +40,7 @@ HELP_ESCAPED_STRING = re.compile(r'(?:[^\n"\\]|\\[n"\\])*')
 def test_openmetrics_help_is_escaped_string(exposition_binary):
     helps = [line.split(" ", 3)[3] for line in body(exposition_binary, "openmetrics").splitlines()
              if line.startswith("# HELP ")]
-    assert len(helps) == 51
+    assert len(helps) == 52
     bad = [h for h in helps if not HELP_ESCAPED_STRING.fullmatch(h)]
     assert not bad, f"OpenMetrics HELP is not an escaped-string: {bad}"
     # Prometheus 0.0.4 HELP escapes only backslash and LF: '"' stays raw.
@@ -51,13 +51,14 @@ def test_openmetrics_help_is_escaped_string(exposition_binary):
 def test_openmetrics_strict_parser(exposition_binary):
     parser = pytest.importorskip("prometheus_client.openmetrics.parser")
     families = list(parser.text_string_to_metric_families(body(exposition_binary, "openmetrics")))
-    assert len(families) == 49
+    assert len(families) == 52
     by_name = {family.name: family for family in families}
     for name, sample_name in (
         ("cache_turbo_hits", "cache_turbo_hits_total"),
         ("cache_turbo_vhost_registry_drops", "cache_turbo_vhost_registry_drops_total"),
         ("cache_turbo_vhost_requests", "cache_turbo_vhost_requests_total"),
         ("cache_turbo_vhost_backend_errors", "cache_turbo_vhost_backend_errors_total"),
+        ("cache_turbo_vhost_key_nodes_created", "cache_turbo_vhost_key_nodes_created_total"),
     ):
         assert by_name[name].type == "counter"
         assert {sample.name for sample in by_name[name].samples} == {sample_name}

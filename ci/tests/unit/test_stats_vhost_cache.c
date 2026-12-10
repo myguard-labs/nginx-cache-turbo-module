@@ -44,7 +44,8 @@ typedef struct {
 } ngx_http_cache_turbo_ctx_t;
 typedef struct { u_char *data; size_t len; } ngx_http_cache_turbo_node_t;
 typedef struct {
-    ngx_int_t (*count_miss)(ngx_http_cache_turbo_zone_t *, u_char *, uint32_t,
+    ngx_int_t (*count_miss)(ngx_http_cache_turbo_zone_t *,
+                           ngx_http_cache_turbo_vhost_slot_t *, u_char *, uint32_t,
                            ngx_uint_t, time_t);
 } test_l1_t;
 typedef struct {
@@ -81,6 +82,12 @@ struct ngx_http_request_s {
 #define ngx_http_cache_turbo_zone_sh(z) (z)
 #define ngx_http_get_module_loc_conf(r, module) ((r)->conf)
 #define ngx_http_cache_turbo_zone_mutex(z) (z)
+/* module.h's helper, reproduced for the sliced access.c callers. */
+static ngx_inline ngx_http_cache_turbo_vhost_slot_t *
+ngx_http_cache_turbo_clcf_vhost_slot(ngx_http_cache_turbo_loc_conf_t *clcf)
+{
+    return clcf->vhost_binding != NULL ? clcf->vhost_binding->slot : NULL;
+}
 
 static ngx_http_cache_turbo_vhost_slot_t *wrong_slot;
 /* CT-STATS-REACHABILITY-LOG: the origin classifier's hand-off to the shm
@@ -101,6 +108,8 @@ static ngx_http_cache_turbo_ctx_t context;
 static ngx_http_cache_turbo_zone_t zone;
 static ngx_http_cache_turbo_node_t node;
 static ngx_uint_t prologue_calls, count_miss_calls;
+/* HG-FOR-HOST-ANOMALY: the creation-attribution slot count_miss received. */
+static ngx_http_cache_turbo_vhost_slot_t *count_miss_slot;
 static int prologue_no_ctx;
 static ngx_int_t serve_result = NGX_OK;
 static void ngx_http_cache_turbo_vhost_account_serve(ngx_http_cache_turbo_loc_conf_t *,
@@ -133,10 +142,11 @@ static ngx_int_t ngx_http_cache_turbo_cold_wait(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *c, ngx_http_cache_turbo_zone_t *z,
     ngx_http_cache_turbo_ctx_t *x)
 { (void) r; (void) c; (void) z; (void) x; waits++; return NGX_AGAIN; }
-static ngx_int_t count_miss(ngx_http_cache_turbo_zone_t *z, u_char *key,
+static ngx_int_t count_miss(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_vhost_slot_t *slot, u_char *key,
     uint32_t hash, ngx_uint_t min, time_t window)
 { (void) z; (void) key; (void) hash; (void) min; (void) window;
-  count_miss_calls++; return count_result; }
+  count_miss_slot = slot; count_miss_calls++; return count_result; }
 static ngx_int_t ngx_http_cache_turbo_access_prologue(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *c, ngx_http_cache_turbo_ctx_t **x,
     ngx_http_cache_turbo_zone_t **z, uint32_t *h)
@@ -514,7 +524,16 @@ static void gates(void)
               "min-uses-nonterminal-no-double-count");
         CHECK(count_miss_calls == (unsigned long) (site == 3),
               "min-uses-bypass-skips-count-miss");
+        CHECK(site != 3 || count_miss_slot == &slots[0],
+              "min-uses-count-miss-gets-bound-slot");
     }
+    /* No binding: the counter still runs and attributes no vhost. */
+    conf.min_uses = 2; conf.lock = 0; memset(&context, 0, sizeof(context));
+    conf.vhost_binding = NULL; count_miss_slot = &slots[1];
+    count_result = NGX_DECLINED;
+    (void) ngx_http_cache_turbo_access_min_uses(&r, &conf, &context, &zone, 0, &rc);
+    CHECK(count_miss_slot == NULL, "min-uses-unbound-count-miss-gets-null-slot");
+    conf.vhost_binding = &binding;
     /* An error result still calls the counter once and falls through. */
     conf.min_uses = 2; conf.lock = 0; memset(&context, 0, sizeof(context));
     count_result = NGX_ERROR; count_miss_calls = 0;

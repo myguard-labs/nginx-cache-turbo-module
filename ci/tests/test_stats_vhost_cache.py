@@ -212,6 +212,12 @@ class CacheServer(Server):
         self.zone = {"hit": 0, "miss": 0}
         self.witnesses = []
         self.actions = []
+        # HG-FOR-HOST-ANOMALY: label -> exact key_nodes_created, plus the zone
+        # counter; None leaves the per-vhost node oracle to scenarios that set it.
+        self.nodes = None
+        self.zone_nodes = 0
+        # Index of the server block that carries listen ... default_server.
+        self.default_index = None
 
     def configure(self, labels, capacity, extra=None, origin_extra=""):
         extra = extra or {}
@@ -221,7 +227,8 @@ class CacheServer(Server):
             tls = f"listen 127.0.0.1:{self.tls_port} ssl;" if self.tls else ""
             probe = "location = /probe { cache_turbo off; cache_turbo_probe main; } " if index == 0 else ""
             servers.append(
-                f"server {{ listen 127.0.0.1:{self.port}; {tls} "
+                f"server {{ listen 127.0.0.1:{self.port}"
+                f"{' default_server' if index == self.default_index else ''}; {tls} "
                 f"server_name s{index}.test alias{index}.test; "
                 f'cache_turbo_vhost "{literal}"; cache_turbo main; '
                 "add_header X-Fixture-Pid $pid always; "
@@ -280,6 +287,15 @@ class CacheServer(Server):
                 and values["misses"] == self.zone["miss"],
                 "cache-native-legacy-zone-delta", values)
         require(values["vhost_registry_drops"] == drops, "cache-native-exact-drops", values)
+        if self.nodes is not None:
+            nodes = {row["vhost"]: row["key_nodes_created"] for row in values["vhosts"]}
+            require(nodes == self.nodes, "cache-native-exact-vhost-key-nodes",
+                    {"actual": nodes, "expected": self.nodes})
+            require(values["key_nodes_created"] == self.zone_nodes,
+                    "cache-native-exact-zone-key-nodes",
+                    {"actual": values["key_nodes_created"], "expected": self.zone_nodes})
+            require(sum(nodes.values()) <= values["key_nodes_created"],
+                    "cache-native-vhost-key-nodes-at-most-zone", values)
         require(self.backend_errors(values) == self.expected_errors(),
                 "cache-native-exact-backend-errors",
                 {"actual": self.backend_errors(values), "expected": self.expected_errors()})
@@ -332,14 +348,21 @@ class CacheServer(Server):
         self.actions.append(action)
         (self.root / "actions.json").write_text(json.dumps(self.actions, indent=2) + "\n")
 
-    def account(self, label, outcome, drops=0, vhost_outcome=None):
+    def account(self, label, outcome, drops=0, vhost_outcome=None, created=None):
         self.zone[outcome] += 1
         if label in self.expected:
             self.expected[label][vhost_outcome or outcome] += 1
+        if self.nodes is not None:
+            # Default: an ordinary miss stores exactly one new key node.
+            created = (1 if outcome == "miss" else 0) if created is None else created
+            self.zone_nodes += created
+            if label in self.nodes:
+                self.nodes[label] += created
         self.exports(drops)
 
     def request(self, path, label, outcome, *, host="s0.test", route="r0", tls=None,
-                sni=None, drops=0, request_headers=(), status_token=None, vhost_outcome=None):
+                sni=None, drops=0, request_headers=(), status_token=None, vhost_outcome=None,
+                created=None):
         status, body, headers = raw(self.tls_port if tls else self.port, path,
                                     headers=request_headers, host=host, tls=tls, sni=sni)
         require(status == 200, "cache-native-response-status", status)
@@ -350,7 +373,7 @@ class CacheServer(Server):
         self.record_action({"path": path, "host": host, "sni": sni, "tls": bool(tls),
                             "label": label, "outcome": outcome, "status": status,
                             "body": body.decode(), "headers": headers})
-        self.account(label, outcome, drops, vhost_outcome)
+        self.account(label, outcome, drops, vhost_outcome, created)
 
     def complete(self, connection, path, label, outcome, old_pid, held_since):
         elapsed = time.monotonic() - held_since
@@ -406,6 +429,9 @@ def lifecycle(args):
     held = []
     try:
         server.configure(["alpha", "beta"], 4)
+        # Exact key nodes across both reloads: retained slots keep their
+        # count, and old and new workers credit the same slot.
+        server.nodes = {"alpha": 0, "beta": 0}
         initial = server.start()
         server.request("/cache/seed", "alpha", "miss")
         # Warm generation makes master pool retirement observable in debug.
@@ -416,6 +442,7 @@ def lifecycle(args):
         for path in ("/cache/seed", "/cache/old-miss"):
             held.append(server.hold(path))
         new = server.reload(["beta", "alpha", "gamma"], 4)
+        server.nodes["gamma"] = 0
         require(new["pid"] != before["pid"] and before["pid"] in children(server.process.pid),
                 "cache-native-both-generations-live")
         require(new["cycle_pool"] != before["cycle_pool"], "cache-native-new-config-pool")
@@ -477,6 +504,61 @@ def routing(args):
         status, _, _ = raw(server.port, "/cache/invalid", host="invalid host")
         require(status == 400, "cache-native-invalid-host-rejected", status)
         server.exports()
+    finally:
+        server.stop()
+
+
+def unknown_host(args):
+    """HG-FOR-HOST-ANOMALY: a labelled catch-all default_server owns the key
+    nodes its unknown-Host misses create; the named vhost stays at zero."""
+    server = CacheServer(args, "unknown-host")
+    labels = ["named", "unknown-host"]
+
+    def min_uses(route):
+        return ("location /min/ { cache_turbo_key $uri; cache_turbo_valid 600s; "
+                "cache_turbo_lock off; cache_turbo_min_uses 3; "
+                f"add_header X-Fixture-Route {route} always; "
+                "add_header X-CT-Status $cache_turbo_status always; "
+                f"proxy_pass http://127.0.0.1:{server.origin_port}; }}")
+
+    try:
+        server.default_index = 1
+        server.configure(labels, 4, extra={"named": min_uses("r0"),
+                                           "unknown-host": min_uses("r1")})
+        server.nodes = {label: 0 for label in labels}
+        server.start()
+        server.exports()
+        status, body, _ = raw(server.port, "/stats?format=prometheus", host="s0.test")
+        require(status == 200 and b'cache_turbo_vhost_key_nodes_created_total{zone="main",'
+                b'vhost="unknown-host"} 0\n' in body, "cache-native-key-nodes-prom-baseline")
+        unique = 3
+        for index in range(unique):
+            server.request(f"/cache/unknown-{index}", "unknown-host", "miss",
+                           host=f"forged-{index}.invalid", route="r1")
+        require(server.nodes == {"named": 0, "unknown-host": unique}
+                and server.zone_nodes == unique, "cache-native-catch-all-owns-k-nodes",
+                server.nodes)
+        status, body, _ = raw(server.port, "/stats?format=prometheus", host="s0.test")
+        require(status == 200 and b'cache_turbo_vhost_key_nodes_created_total{zone="main",'
+                + f'vhost="unknown-host"}} {unique}\n'.encode() in body
+                and b'cache_turbo_vhost_key_nodes_created_total{zone="main",'
+                b'vhost="named"} 0\n' in body, "cache-native-key-nodes-prom-delta")
+        # A repeat for a resident key creates nothing.
+        server.request("/cache/unknown-0", "unknown-host", "hit", host="forged-0.invalid",
+                       route="r1")
+        # min_uses 3: the first miss creates the counter node; the second miss
+        # reuses it and the third promotes it in place, so neither counts. A
+        # resident bodiless counter node classifies the later misses EXPIRED.
+        for created, token in ((1, "MISS"), (0, "EXPIRED"), (0, "EXPIRED")):
+            server.request("/min/unknown", "unknown-host", "miss", host="forged-m.invalid",
+                           route="r1", created=created, status_token=token)
+        server.request("/min/unknown", "unknown-host", "hit", host="forged-m.invalid",
+                       route="r1")
+        # The named vhost is attributed only its own creation.
+        server.request("/cache/named-0", "named", "miss")
+        require(server.nodes == {"named": 1, "unknown-host": unique + 1}
+                and server.zone_nodes == unique + 2, "cache-native-named-owns-its-node",
+                server.nodes)
     finally:
         server.stop()
 
@@ -760,10 +842,12 @@ def main():
     backend_errors(args)
     lifecycle(args)
     routing(args)
+    unknown_host(args)
     for capacity in (0, 1):
         null_slots(args, capacity)
-    (args.output / "result.json").write_text(json.dumps({"status": "PASS", "cases": 7}) + "\n")
-    print("native cache attribution: exact deltas, declined serve, backend errors, reload, Host/SNI, null slots PASS")
+    (args.output / "result.json").write_text(json.dumps({"status": "PASS", "cases": 8}) + "\n")
+    print("native cache attribution: exact deltas, declined serve, backend errors, "
+          "reload, Host/SNI, unknown-host key nodes, null slots PASS")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,15 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Feature: the stats endpoint now exports key_nodes_created per vhost
+       (Prometheus cache_turbo_vhost_key_nodes_created_total{zone,vhost}):
+       the new L1 key nodes created by requests bound to each
+       cache_turbo_vhost identity. Labelling the catch-all default_server
+       (for example "cache_turbo_vhost unknown-host;") shows how much key
+       churn unknown Host headers cause. Creations without a vhost binding
+       count only in the zone total, so the per-vhost sum is at most
+       key_nodes_created, except that a scrape taken while nodes are being
+       created can read the vhost counters briefly ahead of the zone counter.
+
     *) Feature: every admin request other than GET/HEAD and every location
        PURGE now writes one notice-level "cache_turbo audit:" line with
        the action, method, client address, count and final status. The

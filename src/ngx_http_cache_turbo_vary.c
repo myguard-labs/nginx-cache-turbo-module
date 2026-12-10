@@ -811,7 +811,8 @@ ngx_http_cache_turbo_marker_store_key(ngx_http_request_t *r,
      * folds both into the SAME lock hold (see its own comment in shm.c for why
      * that atomicity is required, not just tidy). The marker object itself is
      * not L1-only: a configured L2 receives the write-through below. */
-    if (ngx_http_cache_turbo_shm_store_marker(z, marker_key,
+    if (ngx_http_cache_turbo_shm_store_marker(z,
+            ngx_http_cache_turbo_clcf_vhost_slot(clcf), marker_key,
             ngx_crc32_short(marker_key, 32), blob, sizeof(blob), ttl,
             retain_ttl) != NGX_OK)
     {

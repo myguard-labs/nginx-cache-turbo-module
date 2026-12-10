@@ -14,11 +14,13 @@ u_char             ngx_test_shm_blob[NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE + 2];
 u_char             ngx_test_l2_blob[NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE + 2];
 time_t             ngx_test_shm_ttl;
 time_t             ngx_test_shm_retain_ttl;
+ngx_http_cache_turbo_vhost_slot_t *ngx_test_shm_vhost;
 
 #define CHECK(cond, msg)                                                     \
     do {                                                                     \
         if (!(cond)) {                                                       \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, msg); \
+            (void) fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__,   \
+                           msg);                                             \
             failures++;                                                      \
         }                                                                    \
     } while (0)
@@ -59,7 +61,8 @@ int
 main(void)
 {
     ngx_cache_turbo_backend_t          backend = { test_l2_set };
-    ngx_http_cache_turbo_loc_conf_t    clcf = { &backend };
+    ngx_http_cache_turbo_vhost_slot_t  slot;
+    ngx_http_cache_turbo_loc_conf_t    clcf = { &backend, &slot };
     ngx_http_cache_turbo_zone_t        zone;
     ngx_http_request_t                 request;
     u_char                             marker_key[32];
@@ -89,6 +92,8 @@ main(void)
     CHECK(rc == NGX_OK, "successful marker persistence must remain NGX_OK");
     CHECK(ngx_test_shm_calls == 1 && ngx_test_l2_calls == 1,
           "successful marker persistence must reach both tiers once");
+    CHECK(ngx_test_shm_vhost == &slot,
+          "marker store must attribute its node to the bound vhost slot");
     CHECK(memcmp(ngx_test_shm_key, marker_key, 32) == 0
           && memcmp(ngx_test_l2_key, marker_key, 32) == 0,
           "successful marker key bytes must remain unchanged in both tiers");
@@ -101,6 +106,6 @@ main(void)
     CHECK(ngx_test_shm_ttl == 37 && ngx_test_shm_retain_ttl == 91,
           "successful L1 marker TTLs must remain unchanged");
 
-    fprintf(stderr, "marker store ordering: %d failures\n", failures);
+    (void) fprintf(stderr, "marker store ordering: %d failures\n", failures);
     return failures ? 1 : 0;
 }

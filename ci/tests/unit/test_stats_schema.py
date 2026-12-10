@@ -99,7 +99,8 @@ typedef struct { size_t len; u_char *data; } ngx_str_t;
                           "size": info.st_size, "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     assert [f["labels"] for f in contract["vhost_registry"]["families"]] == [
-        ["zone"], ["zone", "vhost", "result"], ["zone", "vhost", "backend", "reason"]]
+        ["zone"], ["zone", "vhost", "result"], ["zone", "vhost", "backend", "reason"],
+        ["zone", "vhost"]]
     labels = ("", "main", "a-b.c_1", 'a"b', "a\\b", "a\nb", '"\\\n' * 1024)
     cases = [(mode, label, 0) for mode in
              ("sequence", "max", "min", "state0", "state1", "state2", "state3") for label in labels]
@@ -138,7 +139,7 @@ typedef struct { size_t len; u_char *data; } ngx_str_t;
             assert list(slot) == registry["slot_keys"]
             assert slot["vhost"] == (f"main-{slot_index:04d}" if count > 1 and label == "main" else vlabel)
             expected_values = [0 if mode == "zero" else 2**64 - 1 if mode == "max"
-                               else slot_index * 100 + k + 1 for k in range(16)]
+                               else slot_index * 100 + k + 1 for k in range(17)]
             assert list(slot["requests"]) == registry["requests"]
             assert list(slot["requests"].values()) == expected_values[:2]
             assert list(slot["backend_errors"]) == list(registry["backend_errors"])
@@ -147,6 +148,7 @@ typedef struct { size_t len; u_char *data; } ngx_str_t;
                 assert list(slot["backend_errors"][backend]) == reasons
                 assert list(slot["backend_errors"][backend].values()) == expected_values[offset:offset + len(reasons)]
                 offset += len(reasons)
+            assert slot["key_nodes_created"] == expected_values[16]
         assert body == json.dumps(values, separators=(",", ":")), "JSON bytes changed"
         escaped = label.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
         lines: list[str] = []
@@ -172,7 +174,9 @@ typedef struct { size_t len; u_char *data; } ngx_str_t;
                 continue
             for slot in values["vhosts"]:
                 prefix = f'{name}{{zone="{escaped}",vhost="{esc(slot["vhost"])}"'
-                if f == 1:
+                if f == 3:
+                    lines.append(f'{prefix}}} {slot["key_nodes_created"]}\n')
+                elif f == 1:
                     for result_name, value in slot["requests"].items():
                         lines.append(f'{prefix},result="{result_name}"}} {value}\n')
                 else:
