@@ -388,12 +388,12 @@ class Origin:
                 code is the last dash-separated field of the final path
                 segment (path part only), so both /sxdef/404 and
                 /sxdef/err-<pid>-404 work; a field that is not a 3-digit
-                body-bearing status (1xx, 204, 304 included) answers 400."""
+                body-bearing status (1xx, 204, 205, 304 included) answers 400."""
                 last = self.path.split("?", 1)[0].rsplit("/", 1)[-1]
                 field = last.rsplit("-", 1)[-1]
                 code = int(field) if (len(field) == 3 and field.isascii()
                                       and field.isdigit()) else 400
-                if code < 200 or code in (204, 304) or code > 599:
+                if code < 200 or code in (204, 205, 304) or code > 599:
                     code = 400      # no-body / informational: not this fixture
                 body = f"sx-{code}-{n}\n".encode()
                 self.send_response(code)
