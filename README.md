@@ -3002,6 +3002,64 @@ trailing option, which **overrides** the DSN:
 > package is). Without it, a `rediss://` / `tls=on` config is rejected at start.
 > Passwords sit in your nginx config — keep it `chmod 600` / out of git.
 
+### Least-privilege Redis ACL user
+
+The module needs only the commands below and only keys under its `prefix=`, so
+give it an ACL user that can do nothing else (Redis 6.2+ for `resetchannels`;
+the tag index needs Redis 7.0+). Replace `CHANGE-ME` with a long random
+password and `ct:` with your `prefix=`:
+
+<!-- ct-redis-acl-template:begin -->
+```redis
+ACL SETUSER cacheturbo reset on >CHANGE-ME ~ct:* resetchannels -@all +get +set +del +unlink +sadd +srem +expire +sscan +scan +eval +select
+```
+<!-- ct-redis-acl-template:end -->
+
+```nginx
+cache_turbo_redis 10.0.0.5:6379 prefix=ct: user=cacheturbo password=CHANGE-ME;
+```
+
+Nothing outside `~ct:*` is readable or writable for this user (key names are
+still visible to `SCAN`, see below), no pub/sub channel is reachable
+(`resetchannels`), and every command not listed is refused. `AUTH`
+itself is not on the list: the template is exactly what the integration test
+logs in with. Each listed command is used for one job:
+
+| Command | Used for |
+| --- | --- |
+| `GET` | L2 lookup on an L1 miss (object and Vary marker). |
+| `SET` | Write-through store, the Vary marker, and the cross-node lock (`SET ... NX PX`). |
+| `DEL` | Single-key purge (object key and lock key). |
+| `UNLINK` | Tag purge and `?all=1` purge delete the keys they find. |
+| `SADD`, `EXPIRE` | Tag index: add the object to its tag set and bound the set's lifetime (`EXPIRE ... NX`/`GT`, Redis 7.0+). |
+| `SSCAN`, `SREM` | Tag purge walks the tag set and drops the members it has deleted. |
+| `SCAN` | `?all=1` purge walks the keyspace with `MATCH <prefix>*`. |
+| `EVAL` | Releases the cross-node lock after a failed store (compare-and-delete). Optional: without it the module logs a warning (`redis did not confirm a cross-node lock release`) and the lock simply waits for its `PX` expiry. The script calls `GET` and `DEL` as this user, so both must stay on the list. |
+| `SELECT` | Only needed when `db=` is above `0`; drop it otherwise. |
+
+### Deployment hardening
+
+- **TLS across hosts.** When Redis is not on the same host, use `rediss://`
+  (or `tls=on`) and keep `tls_verify=on`, the default; add `tls_ca=` for a
+  private CA and `tls_name=` when the certificate name differs from the DSN
+  host. Plain `redis://` sends the password and every cached body in clear
+  text.
+- **Isolate the cache from other data.** Do not share the Redis instance or
+  db that holds sessions, queues or other durable data: give the cache a
+  dedicated instance, or at least its own `db=` and `prefix=` with the ACL
+  user above. `db=` only separates keyspaces; it is not an access boundary,
+  so the ACL key pattern is what keeps the module out of other keys' values.
+  It does not hide their names: `SCAN` lists every key of the selected db
+  and `SELECT` reaches every db, so when other key names must stay private,
+  use a dedicated instance. A dedicated cache instance can also run an
+  eviction `maxmemory-policy` (for example `allkeys-lru`) that would be
+  wrong for durable data.
+- **memcached is never public.** Bind it to loopback or a private network
+  only, firewall its port, and turn UDP off (`-U 0`). This module's
+  memcached client speaks plain TCP with no SASL and no TLS, so the network
+  is the only boundary. SASL in memcached authenticates a client but is not
+  transport security, and this module does not speak it.
+
 ### What `keepalive=` buys — and what is not established
 
 The default is `0` (off), which opens **and closes** a Redis connection for
