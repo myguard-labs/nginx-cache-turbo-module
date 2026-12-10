@@ -56,9 +56,12 @@ import test_runtime_base as base
 # HG-DIFF-NATIVE-STACK registers test_native_stack_origin_target_identity:
 # 623 -> 624.
 # HG-AUTHORITY-ZONE-WARN registers test_zone_authority_warning: 624 -> 625.
+# HG-CARD-MINUSES-FLOOD registers test_min_uses_unique_key_flood_bounded and
+# HG-CARD-BYPASS-FLOOD registers test_bypass_flood_counts_match_origin:
+# 625 -> 627.
 ROSTER = {
-    "count": 625,
-    "sha256": "413a2380386f76bebd657b2f5201e73d8601b1ef28b45903ce6c50a0bd5d987b",
+    "count": 627,
+    "sha256": "c07b032466865c22c6e212496b2749c8823a06f2d87f4ab3db36aa0f34be3fba",
 }
 
 PROBE = r"""
