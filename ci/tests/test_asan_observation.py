@@ -55,9 +55,10 @@ import test_runtime_base as base
 # test_origin_target_identity_never_cross_served: 622 -> 623.
 # HG-DIFF-NATIVE-STACK registers test_native_stack_origin_target_identity:
 # 623 -> 624.
+# HG-AUTHORITY-ZONE-WARN registers test_zone_authority_warning: 624 -> 625.
 ROSTER = {
-    "count": 624,
-    "sha256": "04b5d4db0a76fbb56659512ee946a12872e596f05d5f7ecc5c57571d224381ae",
+    "count": 625,
+    "sha256": "413a2380386f76bebd657b2f5201e73d8601b1ef28b45903ce6c50a0bd5d987b",
 }
 
 PROBE = r"""

@@ -5926,6 +5926,9 @@ ngx_http_cache_turbo_init(ngx_conf_t *cf)
         return NGX_ERROR;
     }
 
+    /* HG-AUTHORITY-ZONE-WARN: listeners are final here (cmcf->ports). */
+    ngx_http_cache_turbo_authority_warn(cf);
+
 #ifdef NGX_TEST_HARNESS
     /* Register the zone_render hook with the testkit probe. Done here rather
      * than from the directive handler so the hook is present even in a harness

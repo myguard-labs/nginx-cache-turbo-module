@@ -542,7 +542,9 @@ closer nginx-variable spelling is `$host$request_uri`. Vhosts don't collide,
 but by default tracking params and arg order **do matter**. To enable the
 automatic stripping of tracking params (`utm_*`,
 `fbclid`, …, plus `sid`, `sessionid`, `tmp_*`) and order-insensitive matching,
-you must explicitly set the key:
+you must explicitly set the key (the default key has no scheme or port
+either; see [The cache key](#the-cache-key) for the `nginx -t` warning about
+zones shared across ports or schemes):
 
 ```nginx
 location / {
@@ -1474,6 +1476,19 @@ enable normalized matching (params stripped, args sorted), set
 > multiplex ports within one scheme, `$server_port`) into the key:
 > `cache_turbo_key $scheme$host$request_uri;`. Giving the HTTP and HTTPS
 > `server` blocks separate `cache_turbo_zone`s is an equally valid fix.
+
+`nginx -t` (and every start or reload) warns about this case. When the
+locations that cache into one zone omit `$server_port` from their key and
+those locations' own listeners span more than one port, it prints one
+warning for that zone naming two of the ports. When the listeners of the
+locations whose key omits `$scheme` mix plain and `ssl` (or `quic`)
+listeners, it prints one warning for that zone. The warning says the ports or
+schemes can share entries, not that they do. The raw default key has neither variable. The
+check never rejects a configuration. It looks for the variable names in the
+`cache_turbo_key` text (`$scheme`, `${scheme}`, `$server_port`,
+`${server_port}`). A key that gets the scheme or port only through a `map` or
+`set` variable still warns. A server that binds the zone at `server` level
+counts, even if all its locations turn `cache_turbo off`.
 
 Set your own with `cache_turbo_key` using any nginx variables:
 

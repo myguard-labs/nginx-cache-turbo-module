@@ -1680,6 +1680,11 @@ typedef struct {
     /* Config only: 1 after init_zone accepted a reused mapping whose registry
      * append waits for the cycle commit (init_module). */
     ngx_uint_t               vhost_commit_pending;
+    /* HG-AUTHORITY-ZONE-WARN: config only, cf->pool. Servers whose caching
+     * locations bind this zone with a key lacking $scheme or $server_port
+     * (ngx_http_cache_turbo_authority_user_t, deduplicated). Read once by
+     * ngx_http_cache_turbo_authority_warn() at postconfiguration. */
+    ngx_array_t             *authority_users;
 } ngx_http_cache_turbo_zone_t;
 
 
@@ -3933,6 +3938,7 @@ char *ngx_http_cache_turbo_backend_log_interval(ngx_conf_t *cf,
     ngx_command_t *cmd, void *conf);
 char *ngx_http_cache_turbo_merge_loc_conf(ngx_conf_t *cf, void *parent,
     void *child);
+void ngx_http_cache_turbo_authority_warn(ngx_conf_t *cf);
 char *ngx_http_cache_turbo_redis_conf(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 char *ngx_http_cache_turbo_memcached_conf(ngx_conf_t *cf, ngx_command_t *cmd,

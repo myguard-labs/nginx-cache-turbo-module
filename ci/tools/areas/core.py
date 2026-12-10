@@ -2650,6 +2650,134 @@ def test_breaker_directives_accepted(ng: Nginx) -> None:
                     "            cache_turbo_breaker_retry_after 20s;")
 
 
+_ZW_PORT_WARN = 'serves listeners on different ports'
+_ZW_SCHEME_WARN = 'serves http and https listeners'
+
+
+def _zone_authority_check(ng: Nginx, tag: str, servers: str,
+                          zones: tuple[str, ...] = ("zw",)) -> str:
+    """Write a self-contained config (http{} with `zones` and `servers`) and
+    run `nginx -t`. The authority warning is warn-only, so every case must
+    load (exit 0); returns the combined output. `nginx -t` never binds the
+    listen ports. `{tls}` in `servers` expands to a test certificate pair."""
+    root = ng.root.parent / "zone-authority-warn"
+    (root / "logs").mkdir(parents=True, exist_ok=True)
+    cert, key = root / "cert.pem", root / "key.pem"
+    if not cert.exists():
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048",
+                        "-nodes", "-days", "1", "-subj", "/CN=localhost",
+                        "-keyout", str(key), "-out", str(cert)],
+                       check=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=60)
+    load = f"load_module {ng.module};\n" if ng.module else ""
+    decl = "".join(f"  cache_turbo_zone name={z} 2m;\n" for z in zones)
+    tls = f"ssl_certificate {cert}; ssl_certificate_key {key};"
+    conf = root / f"{tag}.conf"
+    conf.write_text(
+        f"{load}pid {root}/nginx.pid;\n"
+        f"error_log {root}/logs/error.log notice;\nevents {{}}\n"
+        f"http {{\n  access_log off;\n{decl}"
+        + servers.replace("{tls}", tls) + "}\n", encoding="ascii")
+    r = subprocess.run(ng.runner + [str(ng.binary), "-p", str(root),
+                                    "-c", str(conf), "-t"],
+                       text=True, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, timeout=20, check=False,
+                       env=config_check_env())
+    assert r.returncode == 0, \
+        f"{tag}: the zone authority check must never reject:\n{r.stdout}"
+    return r.stdout
+
+
+def _zone_authority_expect(out: str, tag: str, zone: str, port: bool,
+                           scheme: bool) -> None:
+    """Exactly one port / scheme warning naming `zone` when expected, none
+    otherwise (for any zone)."""
+    for want, text, remedy in ((port, _ZW_PORT_WARN, "add $server_port"),
+                               (scheme, _ZW_SCHEME_WARN, "add $scheme")):
+        hits = [ln for ln in out.splitlines() if text in ln]
+        if not want:
+            assert not hits, f"{tag}: unexpected warning:\n{out}"
+            continue
+        assert len(hits) == 1, f"{tag}: want one {text!r} line:\n{out}"
+        assert f'zone "{zone}" {text}' in hits[0] and remedy in hits[0] \
+            and "use separate zones" in hits[0] and "[warn]" in hits[0], \
+            f"{tag}: odd warning text:\n{out}"
+
+
+def test_zone_authority_warning(ng: Nginx) -> None:
+    """HG-AUTHORITY-ZONE-WARN: one zone serving listeners that differ in port
+    or scheme, with a cache key lacking $server_port / $scheme, shares
+    entries across them (test_authority_scheme_port_key proves the port
+    collision at runtime). Config time warns once per (zone, dimension) and
+    never rejects. Covers regex and named locations, which a postconfiguration
+    location-tree walk would miss, and the whole-name variable match."""
+    p1, p2 = ng.port + 1, ng.port + 2   # nginx -t never binds them
+    keyed = "cache_turbo_key $scheme$host$server_port$request_uri;"
+    # (a) two servers on two ports, raw default key (one via a regex location)
+    out = _zone_authority_check(ng, "a-two-ports-default",
+        f"  server {{ listen 127.0.0.1:{p1}; location / {{ cache_turbo zw; }} }}\n"
+        f"  server {{ listen 127.0.0.1:{p2}; "
+        "location ~ ^/r { cache_turbo zw; } }\n")
+    _zone_authority_expect(out, "a", "zw", port=True, scheme=False)
+    assert f"({p1} and {p2})" in out, out
+    # (b) same, README keyed template: no warning
+    out = _zone_authority_check(ng, "b-two-ports-keyed",
+        f"  server {{ listen 127.0.0.1:{p1}; location / {{ cache_turbo zw; {keyed} }} }}\n"
+        f"  server {{ listen 127.0.0.1:{p2}; {keyed} "
+        "location / { cache_turbo zw; } }\n")
+    _zone_authority_expect(out, "b", "zw", port=False, scheme=False)
+    # (c) plain + ssl listener, key with $server_port only: scheme warning only
+    out = _zone_authority_check(ng, "c-plain-ssl-port-key",
+        f"  server {{ listen 127.0.0.1:{p1}; listen 127.0.0.1:{p2} ssl; {{tls}} "
+        "location / { cache_turbo zw; cache_turbo_key $server_port$host$uri; } }\n")
+    _zone_authority_expect(out, "c", "zw", port=False, scheme=True)
+    # (d) separate zones per port, raw default key: no warning
+    out = _zone_authority_check(ng, "d-zone-per-port",
+        f"  server {{ listen 127.0.0.1:{p1}; location / {{ cache_turbo zw; }} }}\n"
+        f"  server {{ listen 127.0.0.1:{p2}; location / {{ cache_turbo zx; }} }}\n",
+        zones=("zw", "zx"))
+    _zone_authority_expect(out, "d", "zw", port=False, scheme=False)
+    # (e) one server, one port: no warning
+    out = _zone_authority_check(ng, "e-one-port",
+        f"  server {{ listen 127.0.0.1:{p1}; location / {{ cache_turbo zw; }} }}\n")
+    _zone_authority_expect(out, "e", "zw", port=False, scheme=False)
+    # (f) boundary: one server listening on two ports
+    out = _zone_authority_check(ng, "f-one-server-two-ports",
+        f"  server {{ listen 127.0.0.1:{p1}; listen 127.0.0.1:{p2}; "
+        "location / { cache_turbo zw; } }\n")
+    _zone_authority_expect(out, "f", "zw", port=True, scheme=False)
+    # (g) a named location with the raw default key on the second port; the
+    # first port's location is keyed, so only the named one omits the port
+    # and its listener set is a single port: no warning. Adding a second
+    # omitting server on the other port then warns.
+    named = (f"  server {{ listen 127.0.0.1:{p1}; location / {{ cache_turbo zw; {keyed} }} }}\n"
+             f"  server {{ listen 127.0.0.1:{p2}; location / {{ return 204; }} "
+             "location @fb { cache_turbo zw; } }\n")
+    out = _zone_authority_check(ng, "g-named-one-port", named)
+    _zone_authority_expect(out, "g", "zw", port=False, scheme=False)
+    out = _zone_authority_check(ng, "g-named-two-ports", named
+        + f"  server {{ listen 127.0.0.2:{p1}; location /n {{ cache_turbo zw; }} }}\n")
+    _zone_authority_expect(out, "g2", "zw", port=True, scheme=False)
+    # (h) whole-name match: ${scheme}/${server_port} count, a longer
+    # variable name that starts with "scheme" does not.
+    out = _zone_authority_check(ng, "h-brace-form",
+        f"  server {{ listen 127.0.0.1:{p1}; listen 127.0.0.1:{p2} ssl; {{tls}} "
+        "location / { cache_turbo zw; cache_turbo_key ${scheme}${server_port}$uri; } }\n")
+    _zone_authority_expect(out, "h", "zw", port=False, scheme=False)
+    out = _zone_authority_check(ng, "h-longer-name",
+        "  map $host $scheme_x { default x; }\n"
+        f"  server {{ listen 127.0.0.1:{p1}; listen 127.0.0.1:{p2} ssl; {{tls}} "
+        "location / { cache_turbo zw; cache_turbo_key $scheme_x$server_port$uri; } }\n")
+    _zone_authority_expect(out, "h2", "zw", port=False, scheme=True)
+    # (i) `cache_turbo off` in the second port's location: it does not cache
+    # into the zone, so no warning
+    out = _zone_authority_check(ng, "i-cache-off",
+        f"  server {{ listen 127.0.0.1:{p1}; location / {{ cache_turbo zw; }} }}\n"
+        f"  server {{ listen 127.0.0.1:{p2}; "
+        "location /off { cache_turbo zw; cache_turbo off; } }\n")
+    _zone_authority_expect(out, "i", "zw", port=False, scheme=False)
+
+
 def test_breaker_open_zero_rejected(ng: Nginx) -> None:
     """O4.3-a / O4.4 regression pin: `cache_turbo_breaker_open 0` MUST be a
     hard config error, not accepted as a disable. Every sibling breaker field

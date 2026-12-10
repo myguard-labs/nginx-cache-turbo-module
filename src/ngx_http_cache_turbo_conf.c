@@ -1720,6 +1720,262 @@ ngx_http_cache_turbo_backend_log_interval(ngx_conf_t *cf, ngx_command_t *cmd,
 }
 
 
+/* HG-AUTHORITY-ZONE-WARN: one zone can be bound by locations whose servers
+ * listen on different ports or with and without TLS. The raw default key
+ * (validated Host + raw unparsed URI) carries neither the scheme nor the
+ * port, so those listeners then share entries (PR #717 showed a port-B HIT
+ * with port A's body). Config time only: merge records, per zone, the servers
+ * whose caching locations use a key lacking $scheme / $server_port; the
+ * postconfiguration pass maps them to their listeners and warns. Nothing is
+ * rejected. Recording at merge reaches named and regex locations, which a
+ * postconfiguration location-tree walk would miss (see O4.4-d above). The
+ * key test is lexical: a variable that reaches the scheme or port through a
+ * map or set is not seen, so the warning can be a false positive there. */
+typedef struct {
+    ngx_http_core_srv_conf_t  *cscf;
+    ngx_uint_t                 key_has_scheme;
+    ngx_uint_t                 key_has_port;
+} ngx_http_cache_turbo_authority_user_t;
+
+
+/* 1 when the `n` bytes at `p` (with `end` bounding the source) spell the
+ * whole variable name `name`: `${name}` or `$name` not followed by another
+ * variable-name character. `p` points just past the '$'. */
+static ngx_uint_t
+ngx_http_cache_turbo_var_at(u_char *p, u_char *end, const char *name,
+    size_t n)
+{
+    u_char  c;
+
+    if ((size_t) (end - p) >= n + 2 && *p == '{'
+        && ngx_strncmp(p + 1, name, n) == 0 && p[n + 1] == '}')
+    {
+        return 1;
+    }
+    if ((size_t) (end - p) < n || ngx_strncmp(p, name, n) != 0) {
+        return 0;
+    }
+    if (p + n == end) {
+        return 1;
+    }
+    c = p[n];
+    return !(c == '_' || (c >= '0' && c <= '9')
+             || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'));
+}
+
+
+/* 1 when the key source references variable `name` (see _var_at). */
+static ngx_uint_t
+ngx_http_cache_turbo_key_has_var(ngx_http_complex_value_t *key,
+    const char *name)
+{
+    size_t   n;
+    u_char  *p, *end;
+
+    if (key == NULL) {
+        return 0;               /* raw default key: neither scheme nor port */
+    }
+    n = ngx_strlen(name);
+    end = key->value.data + key->value.len;
+    for (p = key->value.data; p < end; p++) {
+        if (*p == '$' && ngx_http_cache_turbo_var_at(p + 1, end, name, n)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+
+static char *
+ngx_http_cache_turbo_authority_collect(ngx_conf_t *cf,
+    ngx_http_cache_turbo_loc_conf_t *conf)
+{
+    ngx_uint_t                              i, has_scheme, has_port;
+    ngx_http_core_srv_conf_t               *cscf;
+    ngx_http_cache_turbo_zone_t            *z;
+    ngx_http_cache_turbo_authority_user_t  *u;
+
+    if (!conf->enable || conf->shm_zone == NULL) {
+        return NGX_CONF_OK;
+    }
+    z = conf->shm_zone->data;
+    if (z == NULL) {
+        return NGX_CONF_OK;     /* undeclared zone: reported elsewhere */
+    }
+    has_scheme = ngx_http_cache_turbo_key_has_var(conf->key, "scheme");
+    has_port = ngx_http_cache_turbo_key_has_var(conf->key, "server_port");
+    if (has_scheme && has_port) {
+        return NGX_CONF_OK;
+    }
+    /* merge_servers() points cf->ctx->srv_conf at the server being merged. */
+    cscf = ngx_http_conf_get_module_srv_conf(cf, ngx_http_core_module);
+    if (z->authority_users == NULL) {
+        z->authority_users = ngx_array_create(cf->pool, 4,
+                                 sizeof(ngx_http_cache_turbo_authority_user_t));
+        if (z->authority_users == NULL) {
+            return NGX_CONF_ERROR;
+        }
+    }
+    u = z->authority_users->elts;
+    for (i = 0; i < z->authority_users->nelts; i++) {
+        if (u[i].cscf == cscf && u[i].key_has_scheme == has_scheme
+            && u[i].key_has_port == has_port)
+        {
+            return NGX_CONF_OK;
+        }
+    }
+    u = ngx_array_push(z->authority_users);
+    if (u == NULL) {
+        return NGX_CONF_ERROR;
+    }
+    u->cscf = cscf;
+    u->key_has_scheme = has_scheme;
+    u->key_has_port = has_port;
+    return NGX_CONF_OK;
+}
+
+
+/* 1 when `cscf` is one of the zone's recorded servers whose key omits the
+ * dimension (`port` selects $server_port, else $scheme). */
+static ngx_uint_t
+ngx_http_cache_turbo_authority_omits(ngx_array_t *users,
+    ngx_http_core_srv_conf_t *cscf, ngx_uint_t port)
+{
+    ngx_uint_t                              i;
+    ngx_http_cache_turbo_authority_user_t  *u;
+
+    u = users->elts;
+    for (i = 0; i < users->nelts; i++) {
+        if (u[i].cscf == cscf
+            && !(port ? u[i].key_has_port : u[i].key_has_scheme))
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+
+/* Listener facts for the omitting servers of one zone and one dimension. */
+typedef struct {
+    ngx_uint_t  schemes;        /* bit 0: http, bit 1: https */
+    ngx_uint_t  nports;         /* distinct ports seen, capped at 2 */
+    in_port_t   ports[2];
+} ngx_http_cache_turbo_authority_seen_t;
+
+
+static void
+ngx_http_cache_turbo_authority_note(ngx_http_cache_turbo_authority_seen_t *s,
+    ngx_http_conf_port_t *port, ngx_http_conf_addr_t *addr)
+{
+    ngx_uint_t  tls;
+
+    tls = addr->opt.ssl;
+#if (NGX_HTTP_V3)
+    tls = tls || addr->opt.quic;
+#endif
+    s->schemes |= tls ? 2 : 1;
+    if (s->nports == 0
+        || (s->nports == 1 && s->ports[0] != port->port))
+    {
+        s->ports[s->nports++] = port->port;
+    }
+}
+
+
+static void
+ngx_http_cache_turbo_authority_scan(ngx_http_core_main_conf_t *cmcf,
+    ngx_array_t *users, ngx_uint_t dim,
+    ngx_http_cache_turbo_authority_seen_t *seen)
+{
+    ngx_uint_t                  p, a, s;
+    ngx_http_conf_port_t       *port;
+    ngx_http_conf_addr_t       *addr;
+    ngx_http_core_srv_conf_t  **server;
+
+    ngx_memzero(seen, sizeof(ngx_http_cache_turbo_authority_seen_t));
+    port = cmcf->ports->elts;
+    for (p = 0; p < cmcf->ports->nelts; p++) {
+        addr = port[p].addrs.elts;
+        for (a = 0; a < port[p].addrs.nelts; a++) {
+            server = addr[a].servers.elts;
+            for (s = 0; s < addr[a].servers.nelts; s++) {
+                if (ngx_http_cache_turbo_authority_omits(users, server[s],
+                                                         dim))
+                {
+                    ngx_http_cache_turbo_authority_note(seen, &port[p],
+                                                        &addr[a]);
+                }
+            }
+        }
+    }
+}
+
+
+static void
+ngx_http_cache_turbo_authority_zone(ngx_conf_t *cf,
+    ngx_http_core_main_conf_t *cmcf, ngx_str_t *name, ngx_array_t *users)
+{
+    ngx_http_cache_turbo_authority_seen_t  seen;
+
+    ngx_http_cache_turbo_authority_scan(cmcf, users, 0, &seen);
+    if (seen.schemes == 3) {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+            "cache_turbo: zone \"%V\" serves http and https listeners but "
+            "the cache key of a location using it omits $scheme, so both "
+            "schemes can share entries; add $scheme to cache_turbo_key or use "
+            "separate zones", name);
+    }
+
+    ngx_http_cache_turbo_authority_scan(cmcf, users, 1, &seen);
+    if (seen.nports > 1) {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+            "cache_turbo: zone \"%V\" serves listeners on different ports "
+            "(%ui and %ui) but the cache key of a location using it omits "
+            "$server_port, so those ports can share entries; add $server_port "
+            "to cache_turbo_key or use separate zones", name,
+            (ngx_uint_t) seen.ports[0], (ngx_uint_t) seen.ports[1]);
+    }
+}
+
+
+void
+ngx_http_cache_turbo_authority_warn(ngx_conf_t *cf)
+{
+    ngx_uint_t                    i;
+    ngx_list_part_t              *part;
+    ngx_shm_zone_t               *shm;
+    ngx_http_cache_turbo_zone_t  *z;
+    ngx_http_core_main_conf_t    *cmcf;
+
+    cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
+    if (cmcf->ports == NULL) {
+        return;
+    }
+    part = &cf->cycle->shared_memory.part;
+    shm = part->elts;
+    for (i = 0; /* void */ ; i++) {
+        if (i >= part->nelts) {
+            if (part->next == NULL) {
+                break;
+            }
+            part = part->next;
+            shm = part->elts;
+            i = 0;
+        }
+        if (shm[i].tag != &ngx_http_cache_turbo_module) {
+            continue;
+        }
+        z = shm[i].data;
+        if (z == NULL || z->authority_users == NULL) {
+            continue;
+        }
+        ngx_http_cache_turbo_authority_zone(cf, cmcf, &shm[i].shm.name,
+                                            z->authority_users);
+    }
+}
+
+
 char *
 ngx_http_cache_turbo_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 {
@@ -1748,6 +2004,10 @@ ngx_http_cache_turbo_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     if (ngx_http_cache_turbo_require_auto_vary_for_key_encoded_origin(cf, conf)
         == NGX_CONF_ERROR)
     {
+        return NGX_CONF_ERROR;
+    }
+
+    if (ngx_http_cache_turbo_authority_collect(cf, conf) != NGX_CONF_OK) {
         return NGX_CONF_ERROR;
     }
 
