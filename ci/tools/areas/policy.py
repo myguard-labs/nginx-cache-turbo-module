@@ -3076,6 +3076,59 @@ def test_bypass_uri(ng: Nginx) -> None:
         f"unlisted /bu/public must cache, got {h1.get('x-ct-status')}"
 
 
+def test_bypass_flood_counts_match_origin(ng: Nginx, origin: Origin) -> None:
+    """HG-CARD-BYPASS-FLOOD: N bypassed requests are exactly N origin requests
+    and exactly N `bypasses` counter increments -- the cache neither absorbs
+    nor stores them, which is why the README tells operators to rate-limit
+    bypassed locations (limit_req/limit_conn) at the origin side.
+
+    /bypcard/ (private zone bypcardz, own admin endpoint so the deltas are not
+    polluted by `main`) bypasses /bypcard/panel by URI. N requests go to the
+    SAME bypassed URL (a cache would have absorbed all but the first) plus
+    N unique bypassed URLs. A control URI under the same location is
+    cacheable: it must not move the counter and must reach the origin once.
+    The zone must hold no entry afterwards (bypass never stores).
+
+    NEGATIVE CONTROL: a config where the bypass does not engage (the
+    cache_turbo_bypass_uri prefix dropped) or a counter oracle off by one goes
+    red -- see the PR body for the observed runs."""
+    ep = "/_cache_bypcard"
+    n = 40
+    by0 = _admin_stat(ng, "bypasses", ep)
+    ent0 = _admin_stat(ng, "entries", ep)
+    tag = f"{time.time():.6f}"
+    base = origin.hits_for("/panel/bf-")
+    base_pub = origin.hits_for(f"/public/bf-{tag}")
+
+    for i in range(n):
+        s, _, h = fetch(ng.port, "/bypcard/panel/bf-same")
+        assert s == 200 and h.get("x-ct-status") == "BYPASS", \
+            f"same-URL bypass {i}: {s} {h.get('x-ct-status')}"
+    for i in range(n):
+        s, _, h = fetch(ng.port, f"/bypcard/panel/bf-{tag}-{i}")
+        assert s == 200 and h.get("x-ct-status") == "BYPASS", \
+            f"unique bypass {i}: {s} {h.get('x-ct-status')}"
+
+    assert _admin_stat(ng, "bypasses", ep) - by0 == 2 * n, \
+        f"bypasses delta {_admin_stat(ng, 'bypasses', ep) - by0} != {2 * n}"
+    assert origin.hits_for("/panel/bf-") - base == 2 * n, \
+        f"origin delta {origin.hits_for('/panel/bf-') - base} != {2 * n}"
+    assert _admin_stat(ng, "entries", ep) == ent0, \
+        "a bypassed request left a cache node behind (bypass must never store)"
+
+    # Control: a cacheable URI in the same location is a plain MISS then HIT,
+    # one origin request, and does not touch the bypass counter.
+    pub = f"/bypcard/public/bf-{tag}"
+    _, _, h0 = fetch(ng.port, pub)
+    _, _, h1 = fetch(ng.port, pub)
+    assert h0.get("x-ct-status") == "MISS" and h1.get("x-ct-status") == "HIT", \
+        f"control not cached: {h0.get('x-ct-status')} {h1.get('x-ct-status')}"
+    assert origin.hits_for(f"/public/bf-{tag}") - base_pub == 1, \
+        "control URI should reach the origin exactly once"
+    assert _admin_stat(ng, "bypasses", ep) - by0 == 2 * n, \
+        "a cacheable request moved the bypasses counter"
+
+
 def test_key_cookie(ng: Nginx) -> None:
     """v15: cache_turbo_key_cookie value-keys a cookie into the cache key for a
     DIY user, the same tier-3 engine the magento preset uses. Different values

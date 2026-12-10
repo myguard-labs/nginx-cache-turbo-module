@@ -325,6 +325,7 @@ def run_all(ng: Nginx, origin: Origin,
     test_cache_and_purge_respect_access_control(ng)
     test_bypass(ng)
     test_bypass_uri(ng)
+    test_bypass_flood_counts_match_origin(ng, origin)  # HG-CARD-BYPASS-FLOOD
     test_bypass_uri_inert_after_internal_redirect(ng, origin)
     test_ctx_survives_error_page_internal_redirect(ng, origin)
     test_require_header(ng)
