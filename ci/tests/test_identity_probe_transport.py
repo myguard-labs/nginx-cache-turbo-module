@@ -131,6 +131,59 @@ class NoSecretsInOutput(unittest.TestCase):
         self.assertTrue(out.getvalue().startswith("ERROR"))
         self.assertNotIn(self.TOK_A, out.getvalue())
 
+    def _main(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = probe.main(argv)
+        return rc, out.getvalue() + err.getvalue()
+
+    def test_newline_in_header_value_never_printed(self):
+        for sep in ("\r\n", "\n", "\r", "\x00", "\x07"):
+            rc, out = self._main(["http://127.0.0.1:1/x", "-A",
+                                  f"X-Id: ok{sep}{self.TOK_A}", "-B", "X-Id: b"])
+            self.assertEqual(rc, 2, out)
+            self.assertTrue(out.startswith("ERROR"), out)
+            self.assertNotIn(self.TOK_A, out)
+            self.assertIn("identity A", out)
+            self.assertIn("X-Id", out)
+
+    def test_newline_in_value_past_validation_is_not_echoed(self):
+        # library-built exception text must never reach the output
+        orig = probe.parse_headers
+        probe.parse_headers = lambda items, who: [
+            ("X-Id", f"a\r\n{self.TOK_A}" if who == "A" else "b")]
+        try:
+            rc, out = self._main(["http://127.0.0.1:%d/x" % self._port(),
+                                  "-A", "X: a", "-B", "X: b"])
+        finally:
+            probe.parse_headers = orig
+        self.assertEqual(rc, 2, out)
+        self.assertNotIn(self.TOK_A, out)
+
+    @staticmethod
+    def _port():
+        import socket
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        return port
+
+    def test_url_userinfo_never_printed(self):
+        url = f"http://user:SECRETPW@127.0.0.1:{self._port()}/x"
+        rc, out = self._main([url, "-A", "X: a", "-B", "X: b",
+                              "--timeout", "2"])
+        self.assertEqual(rc, 2, out)
+        self.assertTrue(out.startswith("ERROR"), out)
+        self.assertNotIn("SECRETPW", out)
+        self.assertNotIn("user:", out)
+
+    def test_bad_header_name_not_echoed(self):
+        rc, out = self._main(["http://127.0.0.1:1/x", "-A",
+                              f"Bad Name{self.TOK_A}: v", "-B", "X: b"])
+        self.assertEqual(rc, 2, out)
+        self.assertNotIn(self.TOK_A, out)
+
 
 if __name__ == "__main__":
     unittest.main()

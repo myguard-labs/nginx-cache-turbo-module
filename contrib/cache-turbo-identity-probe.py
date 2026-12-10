@@ -32,11 +32,20 @@ Usage:
 import argparse
 import hashlib
 import http.client
+import re
 import ssl
 import sys
 import urllib.parse
 
 MAX_BODY = 8 * 1024 * 1024
+TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
+BAD_VALUE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+
+
+class ProbeError(Exception):
+    """Message built by the probe from non-secret data only; safe to print.
+    Every other exception (http.client, socket, ssl, urllib.parse, ...) can
+    carry a header value, token or URL userinfo and is reported by type name."""
 
 
 class Resp:
@@ -69,21 +78,29 @@ def cookie_names(values):
     return sorted({v.partition("=")[0].strip() or "?" for v in values})
 
 
-def parse_headers(items):
+def parse_headers(items, who):
     out = []
     for item in items:
         name, sep, value = item.partition(":")
-        if not sep or not name.strip():
-            raise ValueError("bad header (want 'Name: value'); the value is "
-                             "not echoed")
-        out.append((name.strip(), value.strip()))
+        name = name.strip()
+        if not sep or not name:
+            raise ProbeError(f"identity {who}: bad header (want 'Name: value'); "
+                             "the value is not echoed")
+        if not TOKEN.match(name):
+            raise ProbeError(f"identity {who}: invalid header name; the "
+                             "header is not echoed")
+        if BAD_VALUE.search(value):
+            raise ProbeError(f"identity {who}: header {name} has a control "
+                             "character (CR, LF, NUL ...) in its value; the "
+                             "value is not echoed")
+        out.append((name, value.strip()))
     return out
 
 
 def fetch(url, headers, timeout):
     u = urllib.parse.urlsplit(url)
     if u.scheme not in ("http", "https") or not u.hostname:
-        raise ValueError("bad URL (want http:// or https:// with a host)")
+        raise ProbeError("bad URL (want http:// or https:// with a host)")
     if u.scheme == "https":
         conn = http.client.HTTPSConnection(
             u.hostname, u.port, timeout=timeout,
@@ -109,15 +126,15 @@ def fetch(url, headers, timeout):
         try:
             body = resp.read(MAX_BODY + 1)
         except http.client.IncompleteRead as exc:
-            raise ValueError("truncated response body (peer closed early after "
+            raise ProbeError("truncated response body (peer closed early after "
                              f"{len(exc.partial)} bytes)") from exc
         if len(body) > MAX_BODY:
-            raise ValueError(f"response body over {MAX_BODY} bytes; the probe "
+            raise ProbeError(f"response body over {MAX_BODY} bytes; the probe "
                              "hashes the whole body")
         # a bounded read() returns a short body without raising when the peer
         # closes before Content-Length bytes; the unread remainder is in length
         if resp.length:
-            raise ValueError("truncated response body (peer closed early, "
+            raise ProbeError("truncated response body (peer closed early, "
                              f"{resp.length} declared bytes missing)")
         return Resp(resp.status, body, resp.getheaders())
     finally:
@@ -148,7 +165,7 @@ def probe(url, a_headers, b_headers, timeout):
     def get(name):
         r = fetch(url, ids[name], timeout)
         if not 200 <= r.status < 300:
-            raise ValueError(
+            raise ProbeError(
                 f"identity {name} got status {r.status}; the probe needs "
                 "2xx, identity-specific responses (give the final URL)")
         return r
@@ -189,14 +206,19 @@ def main(argv):
         return 2 if exc.code else 0
     try:
         if not args.A or not args.B:
-            raise ValueError("both -A and -B need at least one header")
-        a = parse_headers(args.A)
-        b = parse_headers(args.B)
+            raise ProbeError("both -A and -B need at least one header")
+        a = parse_headers(args.A, "A")
+        b = parse_headers(args.B, "B")
         if a == b:
-            raise ValueError("identity A and B are the same header set")
+            raise ProbeError("identity A and B are the same header set")
         findings, trace = probe(args.url, a, b, args.timeout)
-    except (ValueError, OSError, http.client.HTTPException) as exc:
+    except ProbeError as exc:
         print(f"ERROR {exc}")
+        return 2
+    except (ValueError, OSError, http.client.HTTPException) as exc:
+        # library text can embed header values, tokens or URL userinfo
+        print(f"ERROR request failed ({type(exc).__name__}); details are not "
+              "echoed because they can contain header values or credentials")
         return 2
     if args.verbose:
         for line in trace:
