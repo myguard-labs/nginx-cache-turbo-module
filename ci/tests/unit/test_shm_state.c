@@ -232,6 +232,9 @@ typedef struct {
     ngx_atomic_t        hits, misses, stale_serves, refreshes, evictions;
     /* C3: read/written by the sliced evict_one()'s two take sites. */
     ngx_atomic_t        markers;
+    /* HG-CARD-TELEMETRY: written by lru_insert_new(), entry_removed() and the
+     * COUNTER->ENTRY reuse in store_locked(). */
+    ngx_atomic_t        metadata_nodes, key_nodes_created;
     ngx_atomic_t        l2_hits, l2_misses, lock_waits;
     uint64_t            owner_seq;       /* CTXRDR-ADOPT-LEASE token source */
     ngx_atomic_t        min_uses_skips, l2_neg_skips, bypasses;
@@ -6539,11 +6542,131 @@ test_stats_entries_transitions(void)
     CHECK(purged == 1 && g_sh.n_entries == 0,
           "entries: purge/free pairs restore empty gauge");
     CHECK(ngx_test_alerts == 0, "entries: all real removals stay paired");
-    ngx_http_cache_turbo_shm_entry_removed(&g_zone);
+    {
+        ngx_http_cache_turbo_node_t  unmatched;
+
+        memset(&unmatched, 0, sizeof(unmatched));
+        unmatched.kind = NGX_HTTP_CACHE_TURBO_NODE_ENTRY;
+        ngx_http_cache_turbo_shm_entry_removed(&g_zone, &unmatched);
+    }
     CHECK(g_sh.n_entries == 0 && ngx_test_alerts == 1,
           "entries: unmatched removal logs and cannot wrap below zero");
     CHECK(ngx_test_lock_balanced(), "entries: no leaked slab lock");
 }
+
+
+/* HG-CARD-TELEMETRY: metadata_nodes tracks resident COUNTER nodes through
+ * every kind transition and final removal; key_nodes_created moves once per
+ * brand-new node and never on in-place reuse or removal. Run alone with
+ * CT_STATS_TELEMETRY_ONLY=1. */
+#define TELE(pending, created, entries, what) \
+    CHECK(g_sh.metadata_nodes == (pending) \
+          && g_sh.key_nodes_created == (created) \
+          && g_sh.n_entries == (entries), what)
+
+static void
+test_stats_key_node_telemetry(void)
+{
+    ngx_http_cache_turbo_node_t *ctn;
+    u_char body[] = "telemetry-entry";
+    ngx_uint_t purged;
+    uint64_t owner;
+
+    printf("stats telemetry: metadata_nodes gauge and key_nodes_created\n");
+    zone_reset();
+    TELE(0, 0, 0, "telemetry: empty zone starts at zero");
+
+    /* min_uses counter: created pending, a second miss reuses it. */
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(0), 3, 0);
+    REQUIRE(find(0) != NULL
+            && find(0)->kind == NGX_HTTP_CACHE_TURBO_NODE_COUNTER,
+            "telemetry: count_miss creates a COUNTER");
+    TELE(1, 1, 1, "telemetry: new counter node is pending and created");
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(0), 3, 0);
+    TELE(1, 1, 1, "telemetry: second miss reuses the counter node");
+
+    /* A failed promotion keeps the node a pending COUNTER. */
+    ngx_test_slab_fail_after(0);
+    CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, KEY(0), body,
+              sizeof(body), 60, 0, NULL, NULL) == NGX_ERROR,
+          "telemetry: promotion body allocation fails");
+    ngx_test_slab_fail_after(-1);
+    TELE(1, 1, 1, "telemetry: failed promotion leaves the gauge alone");
+
+    /* Promotion to a stored entry: gauge -1, node reused. */
+    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, KEY(0), body,
+                sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
+            "telemetry: promotion stores");
+    TELE(0, 1, 1, "telemetry: COUNTER->ENTRY promotion leaves the gauge, "
+                  "creation does not move");
+    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, KEY(0), body,
+                sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
+            "telemetry: entry refresh stores");
+    TELE(0, 1, 1, "telemetry: ENTRY refresh moves neither");
+
+    /* Plain new entry: created, never pending. */
+    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, KEY(1), body,
+                sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
+            "telemetry: plain store");
+    TELE(0, 2, 2, "telemetry: plain entry is created but not pending");
+
+    /* drop_locked() (purge_key/purge_if_blob's removal) of a pending counter. */
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(2), 3, 0);
+    TELE(1, 3, 3, "telemetry: second counter is pending");
+    REQUIRE(find(2) != NULL, "telemetry: counter to drop is resident");
+    ngx_http_cache_turbo_shm_drop_locked(&g_zone, find(2));
+    TELE(0, 3, 2, "telemetry: purge of a counter leaves the gauge once");
+
+    /* Cold-miss stub: unstub reclaim and stub promotion. */
+    REQUIRE(ngx_http_cache_turbo_shm_claim(&g_zone, KEY(3), 5, &owner)
+                == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER,
+            "telemetry: stub claim wins");
+    TELE(1, 4, 3, "telemetry: stub is a resident counter node");
+    ngx_http_cache_turbo_shm_unstub(&g_zone, KEY(3), owner);
+    REQUIRE(find(3) == NULL, "telemetry: unstub reclaims the bare stub");
+    TELE(0, 4, 2, "telemetry: unstub reclaim leaves the gauge once");
+    REQUIRE(ngx_http_cache_turbo_shm_claim(&g_zone, KEY(4), 5, &owner)
+                == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER,
+            "telemetry: second stub claim wins");
+    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, KEY(4), body,
+                sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
+            "telemetry: stub promotion stores");
+    TELE(0, 5, 3, "telemetry: stub promotion leaves the gauge, reuses node");
+
+    /* Vary marker: created, not pending. */
+    ctn = ngx_http_cache_turbo_shm_alloc_evict(&g_zone, sizeof(*ctn));
+    REQUIRE(ctn != NULL, "telemetry: marker node allocation");
+    memset(ctn, 0, sizeof(*ctn));
+    ctn->kind = NGX_HTTP_CACHE_TURBO_NODE_MARKER;
+    ctn->node.key = ngx_http_cache_turbo_shm_key64(mkkey(5));
+    memcpy(ctn->key, mkkey(5), 32);
+    ngx_rbtree_insert(&g_sh.rbtree, &ctn->node);
+    ngx_http_cache_turbo_lru_insert_new(&g_zone, ctn);
+    g_sh.markers++;
+    TELE(0, 6, 4, "telemetry: marker is created but not pending");
+
+    /* L2 negative memo shares the COUNTER kind; eviction leaves the gauge. */
+    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, KEY(6), 600);
+    REQUIRE(find(6) != NULL, "telemetry: memo node created");
+    TELE(1, 7, 5, "telemetry: memo node is a counter node");
+    while (find(6) != NULL) {
+        REQUIRE(ngx_http_cache_turbo_shm_evict_one(&g_zone) == 1,
+                "telemetry: eviction makes progress");
+    }
+    CHECK(g_sh.metadata_nodes == 0 && g_sh.key_nodes_created == 7,
+          "telemetry: evicting the counter leaves the gauge once");
+
+    /* purge_all drains every kind. */
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, KEY(7), 3, 0);
+    CHECK(g_sh.metadata_nodes == 1, "telemetry: counter before purge_all");
+    CHECK(ngx_http_cache_turbo_shm_purge_all(&g_zone, &purged) == NGX_OK,
+          "telemetry: purge_all drains");
+    TELE(0, 8, 0, "telemetry: purge_all returns the gauge to zero, "
+                  "creation is lifetime");
+    CHECK(ngx_test_alerts == 0, "telemetry: no unpaired removal");
+    CHECK(ngx_test_lock_balanced(), "telemetry: no leaked slab lock");
+}
+#undef TELE
 
 
 /* Calls into the real extracted funnel/caller with its production lock held.
@@ -6881,6 +7004,12 @@ main(void)
         watchdog_arm("allocation failure tests must terminate");
         test_stats_allocation_failures();
         watchdog_disarm();
+        goto finished;
+    }
+    watchdog_arm("telemetry tests must terminate");
+    test_stats_key_node_telemetry();
+    watchdog_disarm();
+    if (getenv("CT_STATS_TELEMETRY_ONLY") != NULL) {
         goto finished;
     }
     watchdog_arm("occupancy tests must terminate");

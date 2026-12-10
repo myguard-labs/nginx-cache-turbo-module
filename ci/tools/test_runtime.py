@@ -409,6 +409,7 @@ def run_all(ng: Nginx, origin: Origin,
     test_min_uses_band_aggressive(ng, origin)
     test_min_uses_band_balanced_is_1(ng, origin)
     test_min_uses_unique_key_flood_bounded(ng, origin)  # HG-CARD-MINUSES-FLOOD
+    test_metadata_nodes_key_nodes_created(ng, origin)  # HG-CARD-TELEMETRY
     test_min_uses_directive_beats_band(ng, origin)
     test_min_uses_rejects_out_of_range(ng)
     test_stale_if_error(ng, origin)

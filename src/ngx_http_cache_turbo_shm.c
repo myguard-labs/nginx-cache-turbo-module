@@ -566,6 +566,8 @@ ngx_http_cache_turbo_shm_init_zone(ngx_shm_zone_t *shm_zone, void *data)
     st->sh->l2_lookup_errors = 0;
     st->sh->l2_store_errors = 0;
     st->sh->l2_backoff_skips = 0;
+    st->sh->metadata_nodes = 0;
+    st->sh->key_nodes_created = 0;
     st->sh->refuse_set_cookie = 0;
     st->sh->refuse_encoded = 0;
     st->sh->refuse_vary_unsafe = 0;
@@ -1254,15 +1256,32 @@ ngx_http_cache_turbo_lru_insert_new(ngx_http_cache_turbo_zone_t *z,
 
     ngx_queue_insert_head(&ngx_http_cache_turbo_zone_sh(z)->lru, &ctn->lru);
     ngx_http_cache_turbo_zone_sh(z)->n_entries++;
+
+    /* HG-CARD-TELEMETRY: every creation site sets `kind` before linking, and
+     * this is the one funnel for a brand-new node (see the shctx fields). */
+    (void) ngx_atomic_fetch_add(
+        &ngx_http_cache_turbo_zone_sh(z)->key_nodes_created, 1);
+    if (ctn->kind == NGX_HTTP_CACHE_TURBO_NODE_COUNTER) {
+        (void) ngx_atomic_fetch_add(
+            &ngx_http_cache_turbo_zone_sh(z)->metadata_nodes, 1);
+    }
 }
 
 
 /* Remove one resident node from the occupancy tally. Every final node removal
  * calls this while holding the slab mutex; temporary LRU moves do not. A broken
- * insert/remove pair is logged instead of wrapping the exported gauge. */
+ * insert/remove pair is logged instead of wrapping the exported gauge.
+ * HG-CARD-TELEMETRY: `ctn` is the node being removed; a COUNTER also leaves
+ * the metadata_nodes gauge here, once per removal. */
 static void
-ngx_http_cache_turbo_shm_entry_removed(ngx_http_cache_turbo_zone_t *z)
+ngx_http_cache_turbo_shm_entry_removed(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_node_t *ctn)
 {
+    if (ctn->kind == NGX_HTTP_CACHE_TURBO_NODE_COUNTER) {
+        (void) ngx_atomic_fetch_add(
+            &ngx_http_cache_turbo_zone_sh(z)->metadata_nodes, -1);
+    }
+
     if (ngx_http_cache_turbo_zone_sh(z)->n_entries != 0) {
         ngx_http_cache_turbo_zone_sh(z)->n_entries--;
 
@@ -1706,7 +1725,7 @@ ngx_http_cache_turbo_shm_evict_one(ngx_http_cache_turbo_zone_t *z)
             /* Evictable: not SIE-live, breaker CLOSED/HALF_OPEN, or already
              * spared once before. */
             ngx_http_cache_turbo_lru_unlink(z, ctn);
-            ngx_http_cache_turbo_shm_entry_removed(z);
+            ngx_http_cache_turbo_shm_entry_removed(z, ctn);
             ngx_rbtree_delete(&ngx_http_cache_turbo_zone_sh(z)->rbtree, &ctn->node);
 
             /* C3: this generic LRU walk evicts ANY kind, markers included --
@@ -1732,7 +1751,7 @@ ngx_http_cache_turbo_shm_evict_one(ngx_http_cache_turbo_zone_t *z)
         ctn = ngx_queue_data(fallback, ngx_http_cache_turbo_node_t, lru);
 
         ngx_http_cache_turbo_lru_unlink(z, ctn);
-        ngx_http_cache_turbo_shm_entry_removed(z);
+        ngx_http_cache_turbo_shm_entry_removed(z, ctn);
         ngx_rbtree_delete(&ngx_http_cache_turbo_zone_sh(z)->rbtree, &ctn->node);
 
         /* C3: fallback-take arm of the same generic walk -- see the sibling
@@ -1883,7 +1902,7 @@ ngx_http_cache_turbo_shm_drop_locked(ngx_http_cache_turbo_zone_t *z,
     ngx_http_cache_turbo_node_t *ctn)
 {
     ngx_http_cache_turbo_lru_unlink(z, ctn);
-    ngx_http_cache_turbo_shm_entry_removed(z);
+    ngx_http_cache_turbo_shm_entry_removed(z, ctn);
     ngx_rbtree_delete(&ngx_http_cache_turbo_zone_sh(z)->rbtree, &ctn->node);
     /* C3: the shared drop path for purge_key() (a single explicit key,
      * including the vary-marker purge at access.c's PURGE self-heal site) and
@@ -2127,6 +2146,13 @@ ngx_http_cache_turbo_shm_store_locked(ngx_http_cache_turbo_zone_t *z,
              * cleanup frees it). The new blob is independent, so a concurrent
              * serve of the old one is unaffected. */
             ngx_http_cache_turbo_blob_node_release(z, ctn->data);
+        }
+        if (ctn->kind == NGX_HTTP_CACHE_TURBO_NODE_COUNTER) {
+            /* HG-CARD-TELEMETRY: a min_uses counter or stub promoted to a
+             * stored entry leaves the metadata_nodes gauge; the node is reused, so
+             * key_nodes_created does not move. */
+            (void) ngx_atomic_fetch_add(
+                &ngx_http_cache_turbo_zone_sh(z)->metadata_nodes, -1);
         }
         ctn->kind = NGX_HTTP_CACHE_TURBO_NODE_ENTRY;  /* now holds a body */
         ctn->data = body;
@@ -3251,6 +3277,9 @@ ngx_http_cache_turbo_shm_stats(ngx_http_cache_turbo_zone_t *z,
     out->entries = (ngx_atomic_uint_t) ngx_http_cache_turbo_zone_sh(z)->n_entries;
     out->alloc_failures = (ngx_atomic_uint_t)
         ngx_http_cache_turbo_zone_sh(z)->alloc_failures;
+    /* HG-CARD-TELEMETRY: same hold as entries, so pending <= entries. */
+    out->metadata_nodes = ngx_http_cache_turbo_zone_sh(z)->metadata_nodes;
+    out->key_nodes_created = ngx_http_cache_turbo_zone_sh(z)->key_nodes_created;
     ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
     out->markers    = ngx_http_cache_turbo_zone_sh(z)->markers;
 }
@@ -3675,7 +3704,7 @@ ngx_http_cache_turbo_shm_unstub(ngx_http_cache_turbo_zone_t *z,
             && ctn->miss_count == 0 && ctn->l2_neg_until <= ngx_time())
         {
             ngx_http_cache_turbo_lru_unlink(z, ctn);
-            ngx_http_cache_turbo_shm_entry_removed(z);
+            ngx_http_cache_turbo_shm_entry_removed(z, ctn);
             ngx_rbtree_delete(&ngx_http_cache_turbo_zone_sh(z)->rbtree, &ctn->node);
             ngx_http_cache_turbo_shm_free_locked(z, ctn,
                 sizeof(ngx_http_cache_turbo_node_t));

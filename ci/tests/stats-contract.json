@@ -46,6 +46,8 @@
     "l2_lookup_errors",
     "l2_store_errors",
     "l2_backoff_skips",
+    "metadata_nodes",
+    "key_nodes_created",
     "lock_ttl"
   ],
   "prometheus_families": [
@@ -278,6 +280,16 @@
       "name": "cache_turbo_l2_backoff_skips_total",
       "help": "L2 GETs (object or Vary marker, once per request) and SETs (once per op) skipped while the connect backoff window was open; a skipped attempt is never a lookup error, a later failed one can be.",
       "type": "counter"
+    },
+    {
+      "name": "cache_turbo_metadata_nodes",
+      "help": "Resident L1 key-metadata nodes holding no stored body (min_uses admission counters, cold-miss lock stubs, L2 negative memos; Vary markers are in markers); a subset of entries.",
+      "type": "gauge"
+    },
+    {
+      "name": "cache_turbo_key_nodes_created_total",
+      "help": "New L1 key nodes inserted into the zone (entries, min_uses counters, lock stubs, Vary markers), whether or not a body is later stored; entries is the resident set, stores the stored bodies.",
+      "type": "counter"
     }
   ],
   "json_types": {
@@ -327,6 +339,8 @@
     "l2_lookup_errors": "integer",
     "l2_store_errors": "integer",
     "l2_backoff_skips": "integer",
+    "metadata_nodes": "integer",
+    "key_nodes_created": "integer",
     "lock_ttl": "integer"
   },
   "vhost_registry": {
