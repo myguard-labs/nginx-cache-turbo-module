@@ -2787,7 +2787,9 @@ server {
 `rate(cache_turbo_vhost_key_nodes_created_total{vhost="unknown-host"}[5m])`
 above zero means unknown hosts are populating the shared zone. Better still,
 reject unknown hosts in that catch-all (`return 444;`) so they never reach the
-cache; the counter then stays at zero. Each vhost's
+cache; the counter then stops increasing (a reload reuses the slot and does not
+reset it), and the creation rate drops to zero once earlier activity leaves the
+alert window. Each vhost's
 `key_nodes_created` counts only the nodes its own requests created; creations
 without a vhost binding count in the zone total only, so the per-vhost sum is
 at most the zone `key_nodes_created` (a scrape taken while new nodes are being
@@ -3057,7 +3059,7 @@ Every sample is labelled by `zone`, so one job can scrape many zones. Metrics:
 | `cache_turbo_breaker_state` | gauge | Circuit breaker state (0=closed, 1=open, 2=half-open). |
 | `cache_turbo_metadata_nodes` | gauge | Resident key-metadata nodes holding no stored body (COUNTER-kind nodes): `cache_turbo_min_uses` counters, including keys past the threshold whose store was refused or failed, cold-miss lock stubs and L2 negative memos. A subset of entries; not a count of stores. |
 | `cache_turbo_key_nodes_created_total` | counter | New key nodes inserted into the zone, whether or not a body is ever stored. A rate far above stores means unique-key churn. |
-| `cache_turbo_vhost_key_nodes_created_total` | counter | The same new key nodes per canonical vhost (labels `zone`, `vhost`), attributed to the vhost of the request that created them. Creations without a vhost binding count only in the zone total, so the sum over vhosts is at most `cache_turbo_key_nodes_created_total`. |
+| `cache_turbo_vhost_key_nodes_created_total` | counter | The same new key nodes per canonical vhost (labels `zone`, `vhost`), attributed to the vhost of the request that created them. Creations without a vhost binding count only in the zone total, so the sum over vhosts is at most `cache_turbo_key_nodes_created_total`, except that a scrape taken while nodes are being created can read it briefly higher. |
 | `cache_turbo_used_bytes` | gauge | Slab bytes currently charged for cached payload and metadata in this zone. Excludes fixed per-zone init overhead (the zone's own control block and the W-TinyLFU sketch), which is allocated once and never freed. This is the **demand** side of the zone's memory: the gap between it and the zone's configured size is slab fragmentation plus allocator bin rounding, so watching the two together tells you whether a zone that is evicting is genuinely full or merely fragmented. |
 
 `prometheus.yml`:

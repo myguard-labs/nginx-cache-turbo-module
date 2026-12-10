@@ -398,7 +398,7 @@ The four additional counter families and their exact HELP strings are:
 | `cache_turbo_vhost_registry_drops_total` | `zone` | Canonical vhost identities refused by the bounded registry. |
 | `cache_turbo_vhost_requests_total` | `zone`, `vhost`, `result` | Cache requests by canonical vhost and result. |
 | `cache_turbo_vhost_backend_errors_total` | `zone`, `vhost`, `backend`, `reason` | Backend errors by canonical vhost, backend and reason. |
-| `cache_turbo_vhost_key_nodes_created_total` | `zone`, `vhost` | New L1 key nodes created by requests bound to the canonical vhost; the sum over vhosts is at most cache_turbo_key_nodes_created_total. |
+| `cache_turbo_vhost_key_nodes_created_total` | `zone`, `vhost` | New L1 key nodes created by requests bound to the canonical vhost; the sum over vhosts is at most cache_turbo_key_nodes_created_total, but one scrape can briefly read it higher. |
 
 <!-- markdownlint-enable MD013 -->
 
