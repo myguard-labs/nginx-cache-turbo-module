@@ -107,7 +107,7 @@ def test_forced_stop_leaves_no_group_member(tmp_path, wrapped):
         assert _wait_until(lambda: not _group_members(pgid)), (
             f"process group {pgid} survived forced stop: {_group_members(pgid)}")
     finally:
-        for pid in ([worker] if worker else []) + _group_members(pgid):
+        for pid in _group_members(pgid):
             try:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -128,12 +128,24 @@ def test_kill_group_reaped_leader_is_noop(monkeypatch):
     assert calls == []
 
 
-def test_kill_group_tolerates_vanished_group():
+def test_kill_group_tolerates_vanished_group(monkeypatch):
+    """The group can vanish between the returncode check and the signal."""
     process = base.spawn_group([sys.executable, "-c", "import time; time.sleep(30)"])
-    process.kill()                      # leader gone, but not yet reaped
-    assert _wait_until(lambda: not _group_members(process.pid))
-    base.kill_group(process)            # ProcessLookupError is swallowed
-    process.wait()
+    calls = []
+
+    def vanished(pid, sig):
+        calls.append((pid, sig))
+        raise ProcessLookupError
+
+    monkeypatch.setattr(base.os, "killpg", vanished)
+    try:
+        assert process.returncode is None   # unreaped leader: killpg is attempted
+        base.kill_group(process)            # ProcessLookupError must not escape
+        assert calls == [(process.pid, signal.SIGKILL)]
+    finally:
+        monkeypatch.undo()
+        base.kill_group(process)
+        process.wait()
 
 
 def test_kill_group_untracked_process_falls_back_to_kill():
