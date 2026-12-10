@@ -3939,3 +3939,62 @@ def test_default_status_policy_never_stores_redirects(ng: Nginx,
             code, "second Location is a replay", got)
         assert origin.hits_for(path) - base == 2, (
             code, "origin not contacted twice", origin.hits_for(path) - base)
+
+
+# HG-STATUS-REDIRECT-REFLECT: the origin builds an absolute Location from
+# X-Forwarded-Host (else Host). /sxrefl/ opts into redirect caching, keeps the
+# default key and carries the README trusted-hop template. The third field
+# is the victim-first origin contact count: an evil Host fills its own key (2),
+# an evil X-Forwarded-Host is rewritten to $host and joins the victim's key (1).
+SX_REFLECT_ATTACKS = {
+    "evil-xfh": ("evil-x.example", {"X-Forwarded-Host": "evil-x.example"}, 1),
+    "evil-host": ("evil-h.example", {"Host": "evil-h.example"}, 2),
+}
+SX_VICTIM_LOCATION = "http://127.0.0.1/landing"
+
+
+def _sx_assert_victim_clean(label: str, got: tuple, evil: str) -> None:
+    status, body, hdr = got
+    assert status == 301, (label, status)
+    assert evil not in body and evil not in str(hdr), (
+        label, "attacker authority reached the victim", body, hdr)
+    assert hdr.get("location") == SX_VICTIM_LOCATION, (label, hdr)
+
+
+def test_redirect_location_never_reflects_attacker_authority(
+        ng: Nginx, origin: Origin) -> None:
+    """HG-STATUS-REDIRECT-REFLECT: an opt-in redirect route whose origin builds
+    Location from Host / X-Forwarded-Host, with the default key and the README
+    trusted-hop template. An attacker's authority (evil Host, evil
+    X-Forwarded-Host) is never replayed to a victim with the real host, in
+    either order; the redirect is still stored (victim's second read HITs)."""
+    # Control: the origin really reflects both client-chosen authorities.
+    for hdr_name, hdr in (("Host", {"Host": "evil-direct.example"}),
+                          ("X-Forwarded-Host",
+                           {"X-Forwarded-Host": "evil-direct.example"})):
+        _, _, h = fetch_raw(ng.origin_port, "/sxrefl/direct", headers=hdr)
+        assert h.get("location") == "http://evil-direct.example/landing", (
+            hdr_name, "fixture origin does not reflect", h)
+    for name, (evil, attack, contacts) in SX_REFLECT_ATTACKS.items():
+        # attacker first, then the victim.
+        path = f"/sxrefl/af-{name}-{os.getpid()}"
+        a = fetch_raw(ng.port, path, headers=attack)
+        assert a[0] == 301, (name, a)
+        v = fetch_raw(ng.port, path)
+        _sx_assert_victim_clean(f"{name}/attacker-first", v, evil)
+        v2 = fetch_raw(ng.port, path)
+        _sx_assert_victim_clean(f"{name}/attacker-first/again", v2, evil)
+        assert v2[2].get("x-ct-status") == "HIT", (name, v2[2])
+        # victim first, then the attacker, then the victim again.
+        path = f"/sxrefl/vf-{name}-{os.getpid()}"
+        base = origin.hits_for(path)
+        v = fetch_raw(ng.port, path)
+        _sx_assert_victim_clean(f"{name}/victim-first", v, evil)
+        assert v[2].get("x-ct-status") == "MISS", (name, v[2])
+        a = fetch_raw(ng.port, path, headers=attack)
+        assert a[0] == 301, (name, a)
+        v2 = fetch_raw(ng.port, path)
+        _sx_assert_victim_clean(f"{name}/victim-first/again", v2, evil)
+        assert v2[2].get("x-ct-status") == "HIT", (name, v2[2])
+        assert origin.hits_for(path) - base == contacts, (
+            name, origin.hits_for(path) - base, contacts)

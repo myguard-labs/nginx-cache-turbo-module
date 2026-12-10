@@ -4614,6 +4614,18 @@ def _conf_12(origin_port) -> str:
             proxy_pass http://127.0.0.1:{origin_port};
         }}
 
+        # HG-STATUS-REDIRECT-REFLECT: opt-in redirect caching on a route whose
+        # origin builds Location from X-Forwarded-Host / Host. Default key, plus
+        # the README trusted-hop template (extracted verbatim at render time).
+        location /sxrefl/ {{
+            cache_turbo            main;
+            cache_turbo_valid      30s;
+            cache_turbo_valid      301 302 307 308 1m;
+            add_header             X-CT-Status $cache_turbo_status always;
+{trusted_hop_template()}
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+
         # cache_turbo_vary_ignore (P3-3): Accept is dropped from the response
         # Vary header BEFORE the whitelist/unknown-axis check, so a response
         # varying only on Accept (a very common API/image-CDN axis the

@@ -399,6 +399,23 @@ class Origin:
                 except BrokenPipeError:
                     pass
 
+            def _reflect_redirect(self) -> None:
+                """HG-STATUS-REDIRECT-REFLECT: an origin that builds an
+                absolute Location from client-chosen authority: X-Forwarded-Host
+                when present, else Host. Always a cacheable-by-policy 301."""
+                authority = (self.headers.get("X-Forwarded-Host")
+                             or self.headers.get("Host", "-"))
+                body = f"moved to {authority}\n".encode()
+                self.send_response(301)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Location", f"http://{authority}/landing")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except BrokenPipeError:
+                    pass
+
             def do_HEAD(self):
                 # A HEAD must reach the origin (no body); the module must NOT
                 # store it as the GET entry.
@@ -1466,6 +1483,9 @@ class Origin:
                     return
                 if self.path.startswith(("/sxdef/", "/sxpos/")):
                     self._status_response(n)
+                    return
+                if self.path.startswith("/sxrefl/"):
+                    self._reflect_redirect()
                     return
                 body = self._request_gate_observation(n)
                 if body is None:

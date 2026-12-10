@@ -45,9 +45,11 @@ import test_runtime_base as base
 # and test_nginx_generated_errors_never_cached: 615 -> 617.
 # HG-STATUS-3XX-DEFAULT registers
 # test_default_status_policy_never_stores_redirects: 617 -> 618.
+# HG-STATUS-REDIRECT-REFLECT registers
+# test_redirect_location_never_reflects_attacker_authority: 618 -> 619.
 ROSTER = {
-    "count": 618,
-    "sha256": "95e88b242b03c6d20c1e31d469dfc85cd5590f543321c30e1e12897015509e33",
+    "count": 619,
+    "sha256": "9165f5939e3e5b52fbb48d456cea2a199ccbab950c6b07d18a7133e32131f39b",
 }
 
 PROBE = r"""
