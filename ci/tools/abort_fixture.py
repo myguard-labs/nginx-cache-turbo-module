@@ -1343,38 +1343,55 @@ class H2Client:
         the PING (a RST_STREAM) was processed. Other frames are skipped."""
         budget = timeout * sanitizer_time_scale()
         deadline = time.monotonic() + budget
-        while True:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                raise AssertionError(f"h2c: no PING ACK within {budget:.1f}s")
-            self.sock.settimeout(left)       # a deadline, not an idle timeout
-            try:
-                ftype, flags, _sid, data = self._read_frame()
-            except TimeoutError:
-                raise AssertionError(
-                    f"h2c: no PING ACK within {budget:.1f}s") from None
-            if ftype == H2_SETTINGS and not flags & H2_FLAG_ACK:
-                self.sock.sendall(_h2_frame(H2_SETTINGS, H2_FLAG_ACK, 0))
-            elif ftype == H2_GOAWAY:
-                raise AssertionError(f"h2c: GOAWAY before PING ACK: {data!r}")
-            elif ftype == H2_PING and flags & H2_FLAG_ACK:
-                assert data == payload, f"PING ACK payload {data!r} != {payload!r}"
-                return
+        prev = self.sock.gettimeout()
+        try:
+            while True:
+                try:
+                    ftype, flags, _sid, data = self._read_frame(deadline)
+                except TimeoutError:
+                    raise AssertionError(
+                        f"h2c: no PING ACK within {budget:.1f}s") from None
+                if ftype == H2_SETTINGS and not flags & H2_FLAG_ACK:
+                    self.sock.sendall(_h2_frame(H2_SETTINGS, H2_FLAG_ACK, 0))
+                elif ftype == H2_GOAWAY:
+                    raise AssertionError(
+                        f"h2c: GOAWAY before PING ACK: {data!r}")
+                elif ftype == H2_PING and flags & H2_FLAG_ACK and _sid == 0:
+                    assert data == payload, \
+                        f"PING ACK payload {data!r} != {payload!r}"
+                    return
+        finally:
+            self.sock.settimeout(prev)
 
     def close(self) -> None:
         """Close the connection with a FIN, not an RST: see _drain_nonblocking."""
         _drain_nonblocking(self.sock)
         self.sock.close()
 
-    def _read_frame(self) -> tuple[int, int, int, bytes]:
+    def _recv_chunk(self, deadline: float | None) -> bytes:
+        """One recv(); with a monotonic `deadline`, bound it by the time left
+        (TimeoutError once spent), so split frames cannot each get a full
+        timeout. deadline None keeps the socket's own timeout."""
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("h2c: deadline passed mid-frame")
+            self.sock.settimeout(left)
+        return self.sock.recv(65536)
+
+    def _read_frame(self, deadline: float | None = None
+                    ) -> tuple[int, int, int, bytes]:
+        if deadline is not None and time.monotonic() >= deadline:
+            # frames already buffered must not slip past a spent deadline
+            raise TimeoutError("h2c: deadline passed before the frame")
         while len(self.buf) < 9:
-            chunk = self.sock.recv(65536)
+            chunk = self._recv_chunk(deadline)
             if not chunk:
                 raise AssertionError("h2c: connection closed mid-response")
             self.buf += chunk
         length = int.from_bytes(self.buf[:3], "big")
         while len(self.buf) < 9 + length:
-            chunk = self.sock.recv(65536)
+            chunk = self._recv_chunk(deadline)
             if not chunk:
                 raise AssertionError("h2c: connection closed mid-frame")
             self.buf += chunk
