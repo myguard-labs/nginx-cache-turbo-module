@@ -42,11 +42,12 @@ def _group_members(pgid):
         if not entry.isdigit():
             continue
         try:
-            stat = Path("/proc", entry, "stat").read_text()
+            # bytes: a task name may hold invalid UTF-8
+            stat = Path("/proc", entry, "stat").read_bytes()
         except OSError:
             continue
-        fields = stat[stat.rindex(")") + 2:].split()
-        if fields[0] != "Z" and int(fields[2]) == pgid:
+        fields = stat[stat.rindex(b")") + 2:].split()
+        if fields[0] != b"Z" and int(fields[2]) == pgid:
             found.append(int(entry))
     return found
 
@@ -116,11 +117,23 @@ def test_forced_stop_leaves_no_group_member(tmp_path, wrapped):
         process.wait()
 
 
-def test_kill_group_tolerates_vanished_group():
+def test_kill_group_reaped_leader_is_noop(monkeypatch):
+    """A reaped leader's pid may name an unrelated group: never signal it."""
     process = base.spawn_group([sys.executable, "-c", "pass"])
     process.wait()
     assert _wait_until(lambda: not _group_members(process.pid))
+    calls = []
+    monkeypatch.setattr(base.os, "killpg", lambda *args: calls.append(args))
     base.kill_group(process)
+    assert calls == []
+
+
+def test_kill_group_tolerates_vanished_group():
+    process = base.spawn_group([sys.executable, "-c", "import time; time.sleep(30)"])
+    process.kill()                      # leader gone, but not yet reaped
+    assert _wait_until(lambda: not _group_members(process.pid))
+    base.kill_group(process)            # ProcessLookupError is swallowed
+    process.wait()
 
 
 def test_kill_group_untracked_process_falls_back_to_kill():

@@ -88,10 +88,15 @@ def spawn_group(command: list[str], **kwargs) -> subprocess.Popen:
 
 def kill_group(proc: subprocess.Popen) -> None:
     """SIGKILL the whole process group of a spawn_group() child; fall back to
-    the single process for any other child. A vanished group is not an error."""
+    the single process for any other child. A vanished group is not an error.
+
+    The group id is the leader's pid, which is reserved only while the leader
+    is unreaped (or a member lives). Once the harness has reaped the leader
+    the id may belong to an unrelated group, so a reaped leader is a no-op."""
     try:
         if getattr(proc, "ct_group_leader", False):
-            os.killpg(proc.pid, signal.SIGKILL)
+            if proc.returncode is None:
+                os.killpg(proc.pid, signal.SIGKILL)
         else:
             proc.kill()
     except (ProcessLookupError, PermissionError):
