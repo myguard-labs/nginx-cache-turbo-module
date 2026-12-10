@@ -4085,6 +4085,88 @@ def test_authority_scheme_port_key(ng: Nginx, origin: Origin) -> None:
             "each listener's own HIT must not reach the origin"
 
 
+# Key templates of the HG-AUTHORITY-HOST-FORMS locations, both host-bearing as
+# the README recommends.  The config negative control swaps them for
+# host-less keys ($request_uri / $uri$is_args$args).
+_HA_HOST_KEY_REQ = "$scheme$host$request_uri"
+_HA_HOST_KEY_URI = "$scheme$host$uri$is_args$args"
+
+
+def test_authority_host_forms_key_identity(ng: Nginx, origin: Origin) -> None:
+    """HG-AUTHORITY-HOST-FORMS: Host spelling variants and an absolute-form
+    target whose authority differs from Host.  The origin echoes the Host it
+    received and the nginx-resolved $host (X-Resolved-Host).
+    Three locations: the raw default key, and two README templates
+    (`$scheme$host$request_uri`, `$scheme$host$uri$is_args$args`).
+    Oracle: key identity follows `$host` normalization (case folded, trailing
+    dot and port dropped; an absolute-form authority beats Host) and no
+    request is ever served a body the origin produced for a different
+    authority than the one nginx resolved for THAT request."""
+    port = ng.port + PORT_OFFSETS["authority_node_a"]
+    origin_url = f"http://127.0.0.1:{ng.origin_port}"
+    locations = "".join(
+        f"    location /ha-echo/{name}/ {{ cache_turbo haz; {key}"
+        f"proxy_pass {origin_url}/ha-echo/{name}/; }}\n"
+        for name, key in (
+            ("ready", ""),       # the fixture's readiness probe
+            ("raw", ""),
+            ("req", f"cache_turbo_key {_HA_HOST_KEY_REQ}; "),
+            ("uri", f"cache_turbo_key {_HA_HOST_KEY_URI}; ")))
+    # (label, Host header, absolute-form authority or None, resolved $host)
+    forms = (
+        ("lower", "example.test", None, "example.test"),
+        ("upper", "Example.TEST", None, "example.test"),
+        ("dot", "example.test.", None, "example.test"),
+        ("port80", "example.test:80", None, "example.test"),
+        ("listener", f"example.test:{port}", None, "example.test"),
+        ("ipv6", "[::1]", None, "[::1]"),
+        ("abs", "b.test", "a.test", "a.test"),
+        ("plain-b", "b.test", None, "b.test"),
+        ("plain-a", "a.test", None, "a.test"),
+    )
+    # Observed X-CT-Status per form on the shared path.  The five example.test
+    # spellings share ONE entry; [::1], a.test and b.test are their own.  An
+    # absolute-form request keys on the request-line authority, not its Host
+    # header: it shares the entry of a plain `Host: a.test` request (observed
+    # on all three locations: nginx's $request_uri and the raw default URI of
+    # an absolute-form request are the path, without the authority) and never
+    # the entry of `Host: b.test`.  Forms absent from `expect` HIT.
+    expect = {"lower": "MISS", "upper": "HIT", "dot": "HIT", "port80": "HIT",
+              "listener": "HIT", "ipv6": "MISS", "abs": "MISS",
+              "plain-b": "MISS"}
+    tag = f"{os.getpid()}-hf"
+
+    def request(name: str, label: str, host: str, abs_auth: str | None,
+                path: str):
+        target = f"http://{abs_auth}{path}" if abs_auth else path
+        status, body, hdr = fetch_raw(port, target, headers={"Host": host})
+        assert status == 200, (name, label, status, body)
+        return body, hdr.get("x-ct-status")
+
+    def resolved(body: str) -> str:
+        return re.search(r" resolved=(\S+)", body).group(1)
+
+    with _ha_private_nginx(ng, [port], locations):
+        for name in ("raw", "req", "uri"):
+            # Table check: a never-cached nonce path per form shows what
+            # nginx really resolved, independent of any cache entry.
+            for label, host, abs_auth, want in forms:
+                body, status = request(
+                    name, label, host, abs_auth,
+                    f"/ha-echo/{name}/{tag}-nonce-{label}")
+                assert status == "MISS", (name, label, status)
+                assert resolved(body) == want, (name, label, body, want)
+            # Oracle: one shared path under every form, in table order.
+            path = f"/ha-echo/{name}/{tag}-shared"
+            for label, host, abs_auth, want in forms:
+                body, status = request(name, label, host, abs_auth, path)
+                assert resolved(body) == want, (
+                    "served a body the origin produced for another "
+                    "authority", name, label, want, body)
+                want_status = expect.get(label, "HIT")
+                assert status == want_status, (name, label, status, want_status)
+
+
 def test_default_status_policy_never_stores_redirects(ng: Nginx,
                                                       origin: Origin) -> None:
     """HG-STATUS-3XX-DEFAULT: on a location with the default status policy an
