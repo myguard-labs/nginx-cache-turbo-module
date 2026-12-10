@@ -3843,13 +3843,22 @@ def test_nginx_generated_errors_never_cached(ng: Nginx, origin: Origin) -> None:
                                        stderr=stderr)
         holder = None
         try:
+            ready = False
             for _ in range(100):
+                if process.poll() is not None:
+                    break                   # exited (e.g. port already bound)
                 try:
-                    fetch(port, "/gen/ready?k=ready")
-                    break
+                    _, _, ready_hdr = fetch(port, "/gen/ready?k=ready")
                 except OSError:
                     time.sleep(0.05)
-            else:
+                    continue
+                # Only this server adds X-CT-Status; a foreign listener on
+                # the port must not pass as ready.
+                if "x-ct-status" in ready_hdr:
+                    ready = True
+                    break
+                time.sleep(0.05)
+            if not ready:
                 raise AssertionError(
                     "status-error server did not start: rc="
                     f"{process.poll()} "
