@@ -3875,13 +3875,15 @@ def test_nginx_generated_errors_never_cached(ng: Nginx, origin: Origin) -> None:
                 .encode() + host + b"\r\n")
             assert status == 414, (status, head)
             follow_up("414", f"/gen/x?k={tag}", tag)
-            # header line past the header buffer (400 on this nginx; the
-            # packet's 431 class: refuse by size, never store).
+            # header line past the header buffer: nginx maps its internal 494
+            # to a plain 400 on the wire (never 431; observed on 1.31.3, see
+            # hostile_http.py).  The packet's 431 class: refuse by size,
+            # never store.
             tag = f"h431-{os.getpid()}"
             status, head = _sx_raw_exchange(
                 port, f"GET /gen/x?k={tag} HTTP/1.1\r\n".encode() + host
                 + b"X-Pad: " + b"a" * 2000 + b"\r\n\r\n")
-            assert status in (400, 431), (status, head)
+            assert status == 400, (status, head)
             follow_up("431", f"/gen/x?k={tag}", tag)
             # limit_req: drain the X-Lim bucket, then the keyed request is
             # rejected; the unkeyed follow-up is not limited.
