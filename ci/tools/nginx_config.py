@@ -1653,6 +1653,18 @@ def _conf_01(dsn_loc, fault_loc, mc_loc, origin_port, port, redis_loc, root, sk_
     proxy_cache_path {root}/pcache_o45 keys_zone=ctpo45:1m levels=1:2
                      inactive=10m max_size=64m;
 
+    # HG-DIFF-NATIVE-STACK: own native zones (never ctpcon/ctpcoff/ctpo45,
+    # whose tests assert their contents): stacked off mode, stacked suppress-on
+    # mode, the wrong-native-key control, and a native-only control.
+    proxy_cache_path {root}/pcache_hds  keys_zone=ctpstk:1m  levels=1:2
+                     inactive=10m max_size=64m;
+    proxy_cache_path {root}/pcache_hdsn keys_zone=ctpstkn:1m levels=1:2
+                     inactive=10m max_size=64m;
+    proxy_cache_path {root}/pcache_hdsk keys_zone=ctpstkk:1m levels=1:2
+                     inactive=10m max_size=64m;
+    proxy_cache_path {root}/pcache_hdn  keys_zone=ctpnat:1m  levels=1:2
+                     inactive=10m max_size=64m;
+
     server {{
         listen 127.0.0.1:{port};
 {sk_loc}
@@ -4579,6 +4591,71 @@ def _conf_12(origin_port) -> str:
             cache_turbo_key        $request_uri;
             cache_turbo_valid      30s;
             add_header             X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+
+        # HG-DIFF-ORIGIN-IDENTITY: the origin echoes the exact request target
+        # it received. /hdr/ is the raw default key (no cache_turbo_key);
+        # /hdu/ is keyed on `$host$uri`, which normalizes the path and drops
+        # the query: a permanent negative control that must collide. Both
+        # forward the raw target (proxy_pass without a URI part).
+        location /hdr/ {{
+            cache_turbo            main;
+            cache_turbo_valid      30s;
+            add_header             X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+        location /hdu/ {{
+            cache_turbo            main;
+            cache_turbo_key        $host$uri;
+            cache_turbo_valid      30s;
+            add_header             X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+
+        # HG-DIFF-NATIVE-STACK: native proxy_cache (default key
+        # `$scheme$proxy_host$request_uri`) stacked with cache_turbo on its raw
+        # default key. /hds/ = suppress off (both layers may store; the
+        # X-CT-Bypass header skips only the cache-turbo lookup so the native
+        # layer is reachable); /hdsn/ = suppress on + documented wiring, the same
+        # X-CT-Bypass header reaches the content phase so the test can prove
+        # the native layer answers BYPASS, never HIT, and stores nothing;
+        # /hdsk/ = negative control, native key `$host$uri` (collides);
+        # /hdn/ = native-only control (proves the native layer can HIT).
+        location /hds/ {{
+            cache_turbo            main;
+            cache_turbo_valid      30s;
+            cache_turbo_bypass     $http_x_ct_bypass;
+            proxy_cache            ctpstk;
+            proxy_cache_valid      200 1m;
+            add_header             X-Native-Cache $upstream_cache_status always;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+        location /hdsn/ {{
+            cache_turbo                 main;
+            cache_turbo_suppress_native on;
+            cache_turbo_valid           30s;
+            cache_turbo_bypass          $http_x_ct_bypass;
+            proxy_cache                 ctpstkn;
+            proxy_cache_valid           200 1m;
+            proxy_no_cache              $cache_turbo_active;
+            proxy_cache_bypass          $cache_turbo_active;
+            add_header                  X-Native-Cache $upstream_cache_status always;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+        location /hdsk/ {{
+            cache_turbo            main;
+            cache_turbo_valid      30s;
+            proxy_cache            ctpstkk;
+            proxy_cache_valid      200 1m;
+            proxy_cache_key        $host$uri;
+            add_header             X-Native-Cache $upstream_cache_status always;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+        location /hdn/ {{
+            proxy_cache            ctpnat;
+            proxy_cache_valid      200 1m;
+            add_header             X-Native-Cache $upstream_cache_status always;
             proxy_pass http://127.0.0.1:{origin_port};
         }}
 

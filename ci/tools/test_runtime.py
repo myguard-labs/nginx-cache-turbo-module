@@ -75,6 +75,8 @@ def run_all(ng: Nginx, origin: Origin,
     test_get_head_request_body_bypasses_cache(ng, origin)
     test_method_override_headers_bypass_cache(ng, origin)
     test_malformed_get_body_framing_rejected_before_cache(ng, origin)
+    test_origin_target_identity_never_cross_served(ng, origin)  # HG-DIFF-ORIGIN-IDENTITY
+    test_native_stack_origin_target_identity(ng, origin)  # HG-DIFF-NATIVE-STACK
     test_compressed_edge_identity_capture(ng)
     test_header_fidelity(ng)
     test_downstream_charset_conversion_repeats_on_hit(ng)
