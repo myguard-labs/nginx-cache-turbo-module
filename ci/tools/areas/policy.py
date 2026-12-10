@@ -3726,6 +3726,6 @@ def test_original_target_headers_never_cross_served(ng: Nginx,
                 label, origin.hits_for(path) - base)
     # Control: the fixture really routes on the header (a direct hit on the
     # origin with the header gets the admin body), so the oracle can go red.
-    s, b, _h = fetch(origin.port, "/fwd-ot/direct",
-                     headers={"X-Original-URL": "/fwd-ot/admin/panel"})
-    assert s == 200 and b == "ADMIN-SECRET-PANEL\n", (s, b)
+    for hname, hval in attack.items():
+        s, b, _h = fetch(origin.port, "/fwd-ot/direct", headers={hname: hval})
+        assert s == 200 and b == "ADMIN-SECRET-PANEL\n", (hname, s, b)
