@@ -1523,6 +1523,12 @@ your origin does not use; never replace it with `$http_...` of the same header.
   `X-Forwarded-For` chain. It sets no trust: whatever the client put in front
   stays in front, so an origin that reads the first value reads an attacker
   value. Use `$remote_addr` as above unless you have declared the trusted hops.
+- `$host` is the request `Host` header when no `server_name` matches (a
+  default or catch-all `server`), so it is client-chosen there. The template
+  is safe only if `$host` stays in the cache key (the default key has it) or
+  the `server` uses strict `server_name`s and a catch-all that returns 444.
+  A custom `cache_turbo_key` without `$host` on a catch-all `server` would
+  still cache an attacker-chosen host.
 - If the origin must see a header this template removes, either keep it out of
   the cached routes (`cache_turbo_bypass`) or put the trusted value in
   `cache_turbo_key`.
