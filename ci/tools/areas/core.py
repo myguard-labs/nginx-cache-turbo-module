@@ -3352,7 +3352,12 @@ def _hd_oracle(ng: Nginx, origin: Origin, loc: str) -> dict[str, list[str]]:
             stem = f"hd{idx:02d}r{side}"
             sent = target(tpl, stem)
             status, echo = _hd_get(ng.port, sent)
-            if status == 200 and echo != sent:
+            if status != 200:
+                # Every corpus target is valid: a rejected cold reference
+                # would make the comparison below vacuous (503 == 503).
+                found.setdefault(label, []).append(
+                    f"ref: {side}: cold reference answered {status}, not 200")
+            elif echo != sent:
                 # proxy_pass without a URI part forwards the raw target, so
                 # any difference is a rewrite that nginx-vs-nginx hides.
                 found.setdefault(label, []).append(
@@ -3421,10 +3426,10 @@ def test_origin_target_identity_never_cross_served(ng: Nginx,
         f"$host$uri key control did not serve a wrong cache-turbo echo for " \
         f"{missing}: oracle vacuous (found {uri})"
 
-    base = origin.hits_for("/hd")
+    base = origin.hits_for("")  # every path, not only /hd*
     status, _ = _hd_get(ng.port, "")
     assert status == 400, f"empty request target answered {status}, not 400"
-    assert origin.hits_for("/hd") == base, "empty target reached the origin"
+    assert origin.hits_for("") == base, "empty target reached the origin"
 
 
 def test_native_stack_origin_target_identity(ng: Nginx, origin: Origin) -> None:
