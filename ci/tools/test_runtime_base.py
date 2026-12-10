@@ -73,6 +73,33 @@ def _track(proc: subprocess.Popen) -> subprocess.Popen:
     return proc
 
 
+# An nginx master forks workers. SIGKILL on the master alone reparents the
+# worker to init, where it keeps the test port and its cwd. Servers started
+# through spawn_group() lead their own session (pgid == pid), so the forced
+# path can signal the whole tree, runner wrapper (valgrind, rr) included.
+_GROUP_LEADERS: set[int] = set()
+
+
+def spawn_group(command: list[str], **kwargs) -> subprocess.Popen:
+    """Popen `command` as a session/group leader and _track it for reaping."""
+    proc = subprocess.Popen(command, start_new_session=True, **kwargs)
+    _GROUP_LEADERS.add(proc.pid)
+    return _track(proc)
+
+
+def kill_group(proc: subprocess.Popen) -> None:
+    """SIGKILL the whole process group of a spawn_group() child; fall back to
+    the single process for any other child. A vanished group is not an error."""
+    try:
+        pid = getattr(proc, "pid", None)
+        if pid in _GROUP_LEADERS:
+            os.killpg(pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def _reap_spawned() -> None:
     for proc in _SPAWNED:
         try:
@@ -95,7 +122,7 @@ def _reap_spawned() -> None:
         except Exception as exc:  # noqa: BLE001 - still attempt forced cleanup
             print(f"child cleanup: wait failed: {exc}", file=sys.stderr)
         try:
-            proc.kill()
+            kill_group(proc)
         except Exception as exc:  # noqa: BLE001 - still attempt to reap
             print(f"child cleanup: kill failed: {exc}", file=sys.stderr)
         try:
@@ -839,10 +866,10 @@ class Nginx:
     def start(self) -> None:
         self.write_config()
         out = self.output_path.open("a", encoding="utf-8")
-        self.process = _track(subprocess.Popen(self.command(), text=True,
-                                        stdout=out,
-                                        stderr=subprocess.STDOUT,
-                                        env=self.server_env()))
+        self.process = spawn_group(self.command(), text=True,
+                                   stdout=out,
+                                   stderr=subprocess.STDOUT,
+                                   env=self.server_env())
         out.close()
         try:
             wait_port(self.port)
@@ -1029,7 +1056,7 @@ class Nginx:
                     self._capture_shutdown()
                 except Exception:  # noqa: BLE001, S110 -- cleanup must proceed
                     pass
-                self.process.kill()
+                kill_group(self.process)
                 self.process.wait(timeout=5)
         rc = self.process.returncode
         self.process = None

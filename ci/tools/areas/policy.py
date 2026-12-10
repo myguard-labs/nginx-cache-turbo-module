@@ -3842,8 +3842,8 @@ def test_nginx_generated_errors_never_cached(ng: Nginx, origin: Origin) -> None:
             "  }\n}\n")
         command = ng.runner + [str(ng.binary), "-p", directory, "-c", str(config)]
         with (root / "stderr.log").open("w") as stderr:
-            process = subprocess.Popen(command, stdout=subprocess.DEVNULL,
-                                       stderr=stderr)
+            process = spawn_group(command, stdout=subprocess.DEVNULL,
+                                  stderr=stderr)
         holder = None
         try:
             ready = False
@@ -3938,7 +3938,7 @@ def test_nginx_generated_errors_never_cached(ng: Nginx, origin: Origin) -> None:
             try:
                 shutdown_rc = process.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                process.kill()
+                kill_group(process)
                 process.wait()
                 shutdown_rc = None  # a forced kill is a failed shutdown
         if shutdown_rc not in (0, -signal.SIGTERM):
@@ -3982,8 +3982,8 @@ def _ha_private_nginx(ng: Nginx, ports: list[int], locations: str):
             f"{locations}\n  }}\n}}\n")
         command = ng.runner + [str(ng.binary), "-p", directory, "-c", str(config)]
         with (root / "stderr.log").open("w") as stderr:
-            process = subprocess.Popen(command, stdout=subprocess.DEVNULL,
-                                       stderr=stderr)
+            process = spawn_group(command, stdout=subprocess.DEVNULL,
+                                  stderr=stderr)
         try:
             ready = False
             for _ in range(100):
@@ -4011,7 +4011,7 @@ def _ha_private_nginx(ng: Nginx, ports: list[int], locations: str):
             try:
                 shutdown_rc = process.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                process.kill()
+                kill_group(process)
                 process.wait()
                 shutdown_rc = None  # a forced kill is a failed shutdown
         if shutdown_rc not in (0, -signal.SIGTERM):

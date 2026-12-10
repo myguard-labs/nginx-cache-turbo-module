@@ -1535,8 +1535,8 @@ def _authn_server(ng: Nginx, auth: bool = True) -> collections.abc.Iterator[int]
             f"proxy_pass http://127.0.0.1:{ng.origin_port}/; }} }} }}\n")
         command = ng.runner + [str(ng.binary), "-p", directory, "-c",
                                str(root / "nginx.conf")]
-        process = subprocess.Popen(command, stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL)
+        process = spawn_group(command, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL)
         try:
             for _ in range(100):
                 try:
@@ -3080,7 +3080,7 @@ def _stop_admin_server(process, sig=None):
     try:
         return process.wait(timeout=10)
     except subprocess.TimeoutExpired:
-        process.kill()
+        kill_group(process)
         return process.wait()
 
 
@@ -3258,8 +3258,8 @@ def test_admin_raw_zone_labels(ng: Nginx) -> None:
                 assert checked.returncode != 0, "empty zone name accepted"
                 continue
             assert checked.returncode == 0, (token, checked.stderr)
-            process = subprocess.Popen(command, stdout=subprocess.DEVNULL,
-                                       stderr=subprocess.DEVNULL)
+            process = spawn_group(command, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL)
             try:
                 for _ in range(50):
                     try:
@@ -3306,8 +3306,8 @@ def test_admin_stats_reload_restart(ng: Nginx) -> None:
         command = ng.runner + [str(ng.binary), "-p", directory, "-c", str(config)]
 
         def start():
-            process = subprocess.Popen(command, stdout=subprocess.DEVNULL,
-                                       stderr=subprocess.DEVNULL)
+            process = spawn_group(command, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL)
             try:
                 for _ in range(50):
                     try:
@@ -3390,7 +3390,7 @@ def test_admin_stats_capacity(ng: Nginx) -> None:
             f"proxy_pass http://127.0.0.1:{origin_port}/; }} }} }}\n")
         command = ng.runner + [str(ng.binary), "-p", directory, "-c", str(config)]
         with (root / "stderr.log").open("w") as stderr:
-            process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=stderr)
+            process = spawn_group(command, stdout=subprocess.DEVNULL, stderr=stderr)
 
         def stats():
             status, body, _ = fetch(port, "/stats")
