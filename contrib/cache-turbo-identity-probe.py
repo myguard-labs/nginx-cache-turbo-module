@@ -13,13 +13,14 @@ status, Vary and X-CT-Status values are shown by -v. Exit status:
   1  one identity received the other's body or Set-Cookie, or a response that
      declared itself private/no-store was served from the cache
      (verdict line starts with "LEAK")
-  2  usage or transport error, or a 4xx/5xx response (verdict line starts
-     with "ERROR")
+  2  usage or transport error, or a non-2xx response or a body over 8 MiB
+     (verdict line starts with "ERROR")
 
 The URL must be one whose origin response differs per identity. If the origin
 legitimately returns the same body to both identities the probe cannot tell a
 shared body from a leaked one and reports LEAK; point it at an
-identity-specific URL.
+identity-specific URL. The same holds for a Set-Cookie the origin sends to
+everyone (a static locale or consent cookie): it is reported as a leak.
 
 Usage:
   cache-turbo-identity-probe.py URL -A 'Cookie: sid=alice' -B 'Cookie: sid=bob'
@@ -90,14 +91,18 @@ def fetch(url, headers, timeout):
                         skip_accept_encoding=True)
         names = {n.lower() for n, _ in headers}
         if "host" not in names:
-            conn.putheader("Host", u.netloc)
+            host = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
+            conn.putheader("Host", host + (f":{u.port}" if u.port else ""))
         conn.putheader("Accept-Encoding", "identity")
         conn.putheader("Connection", "close")
         for name, value in headers:
             conn.putheader(name, value)
         conn.endheaders()
         resp = conn.getresponse()
-        body = resp.read(MAX_BODY)
+        body = resp.read(MAX_BODY + 1)
+        if len(body) > MAX_BODY:
+            raise ValueError(f"response body over {MAX_BODY} bytes; the probe "
+                             "hashes the whole body")
         return Resp(resp.status, body, resp.getheaders())
     finally:
         conn.close()
@@ -125,10 +130,10 @@ def probe(url, a_headers, b_headers, timeout):
 
     def get(name):
         r = fetch(url, ids[name], timeout)
-        if r.status >= 400:
+        if not 200 <= r.status < 300:
             raise ValueError(
                 f"identity {name} got status {r.status}; the probe needs "
-                "successful, identity-specific responses")
+                "2xx, identity-specific responses (give the final URL)")
         return r
 
     for first, second in (("A", "B"), ("B", "A")):

@@ -134,11 +134,13 @@ the status, `Vary` and `X-CT-Status` per response. Exit status:
 - `1`, line starts with `LEAK`: one identity received the other's body or
   `Set-Cookie`, or a response that declared itself private/no-store was served
   as a cache HIT.
-- `2`, line starts with `ERROR`: bad arguments, a transport failure or a 4xx/5xx
-  response.
+- `2`, line starts with `ERROR`: bad arguments, a transport failure, a response
+  that is not 2xx (give the final URL, not one that redirects) or a body over
+  8 MiB.
 
 Point it at a URL whose origin answers differently per identity. If both
-identities legitimately receive the same body, the probe cannot tell sharing
-from a leak and reports `LEAK`. `-v` prints the per-round trace. https URLs are verified against the system
+identities legitimately receive the same body, or the same `Set-Cookie` (a
+static locale or consent cookie, say), the probe cannot tell sharing from a
+leak and reports `LEAK`. `-v` prints the per-round trace. https URLs are verified against the system
 trust store; there is no option to skip that. The probe sends real requests with the
 headers you give it, so use test accounts.

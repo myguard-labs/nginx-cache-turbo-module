@@ -4406,6 +4406,9 @@ def test_status_vars_carry_only_vocabulary(ng: Nginx) -> None:
         ("control-hit", "/hgfor/plain-HGMKKEY", host),
     ]
     unsafe0 = _admin_stat(ng, "refuse_vary_unsafe")
+    log_path = ng.root / "logs" / "hgfor.log"
+    log_before = len(log_path.read_text().splitlines()) \
+        if log_path.exists() else 0
     seen = []
     for name, path, headers in reqs:
         status, _, h = fetch_raw(ng.port, path, headers=headers)
@@ -4436,6 +4439,7 @@ def test_status_vars_carry_only_vocabulary(ng: Nginx) -> None:
     lines: list[str] = []
     while time.monotonic() < deadline:
         lines = log.read_text().splitlines() if log.exists() else []
+        lines = lines[log_before:]
         if len(lines) >= len(reqs):
             break
         time.sleep(0.05)
@@ -4514,6 +4518,9 @@ def test_identity_probe_script(ng: Nginx) -> None:
     assert rc == 2 and out.startswith("ERROR "), (rc, out)
     rc, out, _ = run("/hgcanary/safe/auth", ["Cookie: a=1"], [])
     assert rc == 2 and out.startswith("ERROR "), (rc, out)
+    rc, out, _ = run("/hgcanary/safe/redir", ["Cookie: a=1"], ["Cookie: b=1"])
+    assert rc == 2 and out.startswith("ERROR ") and "status 301" in out, \
+        f"a redirect must not read as a leak verdict: {rc} {out!r}"
     rc, out, _ = run("/hgcanary-nolocation/x", ["Cookie: a=1"], ["Cookie: b=1"])
     assert rc == 2 and out.startswith("ERROR ") and "status 404" in out, \
         f"an error status must not read as a leak verdict: {rc} {out!r}"
