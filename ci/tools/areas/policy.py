@@ -4450,3 +4450,75 @@ def test_status_vars_carry_only_vocabulary(ng: Nginx) -> None:
         assert lst == (st or "-"), f"{name}: log status {lst} != header {st}"
         for mk in _HGFOR_MARKERS:
             assert mk.lower() not in line.lower(), (name, line)
+
+
+def test_identity_probe_script(ng: Nginx) -> None:
+    """HG-FOR-CANARY: contrib/cache-turbo-identity-probe.py exits 0 on locations
+    that keep two identities apart (Authorization built-in veto; the session
+    cookie bypass + no_store pair) and nonzero with a LEAK verdict on a
+    deliberately leaking fixture whose key omits the identity header (X-User)
+    and which no veto covers. The leaking location is the in-test negative
+    control and must stay red. The leak is also confirmed without the probe
+    (a direct fetch as bob receives alice's body), so the verdict cannot be a
+    probe artifact. Argument and transport errors exit 2.
+
+    Vacuity control: disable the probe's compare logic (for example make
+    check_round return no findings) and the leak case returns 0, turning this
+    test red by exit code."""
+    import pathlib
+    import socket
+    import subprocess
+    import sys
+    probe = pathlib.Path(__file__).resolve().parents[3] / "contrib" \
+        / "cache-turbo-identity-probe.py"
+    assert probe.is_file(), f"probe script missing: {probe}"
+
+    def run(path: str, a: list[str], b: list[str], port: int | None = None):
+        cmd = [sys.executable, "-I", str(probe),
+               f"http://127.0.0.1:{port or ng.port}{path}", "--timeout", "10"]
+        for h in a:
+            cmd += ["-A", h]
+        for h in b:
+            cmd += ["-B", h]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        return p.returncode, p.stdout.strip(), p.stderr.strip()
+
+    for name, path, a, b in (
+        ("auth", "/hgcanary/safe/auth", ["Authorization: Bearer alice"],
+         ["Authorization: Bearer bob"]),
+        ("cookie", "/hgcanary/safe/cookie", ["Cookie: hgsess=alice"],
+         ["Cookie: hgsess=bob"]),
+    ):
+        rc, out, err = run(path, a, b)
+        assert rc == 0 and out.startswith("OK ") and "\n" not in out, \
+            f"{name}: separated identities must exit 0 with one OK line: " \
+            f"rc={rc} out={out!r} err={err!r}"
+        # Identity oracle: the origin really answers per identity here.
+        _, body, _ = fetch_raw(ng.port, path, headers=dict(
+            h.split(": ", 1) for h in b))
+        assert body.strip().startswith("canary") and "bob" in body \
+            and "alice" not in body, f"{name}: bob's body is not bob's: {body!r}"
+
+    rc, out, err = run("/hgcanary/leak/u1", ["X-User: alice"], ["X-User: bob"])
+    assert rc == 1 and out.startswith("LEAK ") and "\n" not in out \
+        and "received" in out and "body" in out, \
+        f"leaking fixture must exit 1 with a LEAK line: rc={rc} out={out!r} " \
+        f"err={err!r}"
+    status, body, hdrs = fetch_raw(ng.port, "/hgcanary/leak/u1",
+                                   headers={"X-User": "bob"})
+    assert status == 200 and "user=[alice]" in body \
+        and hdrs.get("x-ct-status") == "HIT", \
+        f"fixture is not actually leaking: {status} {body!r} {hdrs}"
+
+    rc, out, _ = run("/hgcanary/safe/auth", ["X-User: same"], ["X-User: same"])
+    assert rc == 2 and out.startswith("ERROR "), (rc, out)
+    rc, out, _ = run("/hgcanary/safe/auth", ["Cookie: a=1"], [])
+    assert rc == 2 and out.startswith("ERROR "), (rc, out)
+    rc, out, _ = run("/hgcanary-nolocation/x", ["Cookie: a=1"], ["Cookie: b=1"])
+    assert rc == 2 and out.startswith("ERROR ") and "status 404" in out, \
+        f"an error status must not read as a leak verdict: {rc} {out!r}"
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        dead = s.getsockname()[1]
+    rc, out, _ = run("/x", ["Cookie: a=1"], ["Cookie: b=1"], port=dead)
+    assert rc == 2 and out.startswith("ERROR "), (rc, out)

@@ -5274,6 +5274,29 @@ def _conf_13(origin_port, root) -> str:
             proxy_pass http://127.0.0.1:{origin_port};
         }}
 
+        # HG-FOR-CANARY: identity-specific origin body (see origin.py
+        # _canary_body). /hgcanary/safe/ vetoes both credential kinds the
+        # probe sends (Authorization is a built-in veto; the session cookie
+        # is the README bypass + no_store pair). /hgcanary/leak/ keys on the
+        # URI only and sees identity solely through X-User, which no veto
+        # covers: the deliberate leak the probe must flag.
+        location /hgcanary/safe/ {{
+            cache_turbo          main;
+            cache_turbo_key      $request_uri;
+            cache_turbo_valid    30s;
+            cache_turbo_bypass   $cookie_hgsess;
+            cache_turbo_no_store $cookie_hgsess;
+            add_header           X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+        location /hgcanary/leak/ {{
+            cache_turbo          main;
+            cache_turbo_key      $request_uri;
+            cache_turbo_valid    30s;
+            add_header           X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+
 """
 
 

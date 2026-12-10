@@ -8,6 +8,7 @@ thresholds to your workload.
 | --- | --- |
 | [`grafana-dashboard.json`](grafana-dashboard.json) | Grafana dashboard for the module's Prometheus surface. |
 | [`cache-turbo-alerts.yml`](cache-turbo-alerts.yml) | Prometheus alert rules for the same scrape. |
+| [`cache-turbo-identity-probe.py`](cache-turbo-identity-probe.py) | Two-identity leak probe for one URL (standard-library Python 3). |
 
 ## Verified scrapers
 
@@ -109,3 +110,35 @@ promtool check rules "$rules" &&
 - [Root README](../README.md) — directives, configuration and behaviour.
 
 [monitoring]: ../README.md#monitoring-prometheus--grafana
+
+## Two-identity probe
+
+`cache-turbo-identity-probe.py` checks that a cached URL does not hand one
+user's response to another. Give it a URL and two identities, each a set of
+request headers:
+
+```sh
+python3 contrib/cache-turbo-identity-probe.py https://example.com/account/ \
+    -A 'Cookie: session=alice-token' -B 'Cookie: session=bob-token'
+```
+
+It primes the URL as A, fetches it as B, fetches it as A again, then does the
+same with B first. Per response it records the status, the SHA-256 of the body
+and the privacy headers (`Set-Cookie`, `Cache-Control` `private` / `no-store`,
+`Vary`, and `X-CT-Status` when your location echoes it). The verdict compares
+body hashes and `Set-Cookie` values across the two identities and checks
+private/no-store responses against an `X-CT-Status` of `HIT`; `-v` also shows
+the status, `Vary` and `X-CT-Status` per response. Exit status:
+
+- `0`, line starts with `OK`: the identities stayed separated.
+- `1`, line starts with `LEAK`: one identity received the other's body or
+  `Set-Cookie`, or a response that declared itself private/no-store was served
+  as a cache HIT.
+- `2`, line starts with `ERROR`: bad arguments, a transport failure or a 4xx/5xx
+  response.
+
+Point it at a URL whose origin answers differently per identity. If both
+identities legitimately receive the same body, the probe cannot tell sharing
+from a leak and reports `LEAK`. `-v` prints the per-round trace. https URLs are verified against the system
+trust store; there is no option to skip that. The probe sends real requests with the
+headers you give it, so use test accounts.

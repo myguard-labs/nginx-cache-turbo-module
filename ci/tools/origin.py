@@ -350,6 +350,17 @@ class Origin:
                 return (f"request-gate-{n} body={digest} "
                         f"{' '.join(fields)}\n").encode()
 
+            def _canary_body(self) -> bytes:
+                """HG-FOR-CANARY: a body that names every identity input the
+                request carried and nothing else (no counter), so equal
+                identities get byte-equal bodies and a leaked copy is
+                recognisable byte for byte."""
+                return (
+                    f"canary user=[{self.headers.get('X-User') or 'none'}] "
+                    f"auth=[{self.headers.get('Authorization') or 'none'}] "
+                    f"cookie=[{self.headers.get('Cookie') or 'none'}]\n"
+                ).encode()
+
             def _deception_body(self, n: int) -> bytes:
                 """HG-DECEPT-SUFFIX: a dynamic route whose body is private to
                 the credential. A request carrying Authorization or the
@@ -1573,6 +1584,8 @@ class Origin:
                         return
                 if "/account/profile/" in self.path.split("?", 1)[0]:
                     body = self._deception_body(n)
+                if "/hgcanary/" in self.path.split("?", 1)[0]:
+                    body = self._canary_body()
                 if "charsetconvert" in self.path:
                     # "Привет\n" encoded as windows-1251. The nginx charset
                     # filter must convert these bytes to UTF-8 independently

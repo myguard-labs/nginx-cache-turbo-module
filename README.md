@@ -3210,6 +3210,13 @@ logs in with. Each listed command is used for one job:
   memcached client speaks plain TCP with no SASL and no TLS, so the network
   is the only boundary. SASL in memcached authenticates a client but is not
   transport security, and this module does not speak it.
+- **Check that identities stay separated.** After a config change, run
+  [`contrib/cache-turbo-identity-probe.py`](contrib/README.md#two-identity-probe)
+  against a URL whose origin answers differently per user. It primes as one
+  identity, fetches as another and reverses, and exits nonzero when one
+  identity receives the other's body or `Set-Cookie`. It is a check on your
+  own deployment, not a substitute for the bypass and `cache_turbo_no_store`
+  rules above.
 
 ### What `keepalive=` buys — and what is not established
 
