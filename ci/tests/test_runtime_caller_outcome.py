@@ -39,7 +39,7 @@ class CallerOutcomeTests(unittest.TestCase):
             self.assertEqual(runtime._expected_roots(source, config), seen)
         # These additions extend the current roster; the historical 588-call
         # qualification remains evidence for its original caller only. The
-        # non-stats roster is pinned at 620 (HG-CARD-TELEMETRY adds test_metadata_nodes_key_nodes_created, 619 -> 620): PR #710
+        # non-stats roster is pinned at 622 (HG-HDR-REPLAY-L2 adds test_security_nav_headers_replay_byte_identical_l2, 621 -> 622; HG-HDR-REPLAY-L1 adds test_security_nav_headers_replay_byte_identical_l1, 620 -> 621; HG-CARD-TELEMETRY adds test_metadata_nodes_key_nodes_created, 619 -> 620): PR #710
         # (HG-URLFILE-CONFINE) adds 5 url_file confinement tests to 595, the
         # hg-urlfile follow-up adds test_warm_url_file_rejects_hardlink,
         # HG-EQUIV-BREAKER-AUTH adds test_breaker_open_vetoes_credentialed_stale
@@ -73,7 +73,7 @@ class CallerOutcomeTests(unittest.TestCase):
         )
         for name in stats_roots:
             self.assertEqual(full.count(name), 1, name)
-        self.assertEqual(len([name for name in full if name not in stats_roots]), 620)
+        self.assertEqual(len([name for name in full if name not in stats_roots]), 622)
 
     def test_manifest_rejects_unsupported_inactive_branch(self):
         source = b"def run_all():\n    if redis is not None:\n        arbitrary()\n"

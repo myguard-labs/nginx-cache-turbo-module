@@ -145,6 +145,27 @@ class _OriginHTTPServer(http.server.ThreadingHTTPServer):
     request_queue_size = 128
 
 
+# HG-HDR-REPLAY: the exact header lines the "hdrreplay" path marker emits.
+# Cache-Control: public makes the 200 explicitly shared-cache storable even
+# though it carries WWW-Authenticate; the TTL still comes from the config.
+HDR_REPLAY_HEADERS: tuple[tuple[str, str], ...] = (
+    ("Cache-Control", "public"),
+    ("WWW-Authenticate",
+     'Bearer realm="api, v2", error="invalid_token", '
+     'error_description="the \\"access\\" token expired", '
+     'Basic realm="fallback"'),
+    ("Content-Security-Policy",
+     "default-src 'self'; script-src 'self' https://cdn.example.com; "
+     "report-uri /csp-report; report-to csp-ep"),
+    ("Report-To",
+     '{"group":"csp-ep","max_age":10886400,'
+     '"endpoints":[{"url":"https://r.example.com/csp"}]}'),
+    ("Reporting-Endpoints", 'csp-ep="https://r.example.com/csp", default="/rpt"'),
+    ("Refresh", "5; url=https://example.com/next?a=1&b=2"),
+    ("Link", '</app.css>; rel=preload; as=style, <https://x.example/>; rel="preconnect"'),
+)
+
+
 class Origin:
     def __init__(self, port: int, delay: float = 0.0) -> None:
         self.port = port
@@ -1190,6 +1211,13 @@ class Origin:
                 # RFC 9111 shared-cache floor (these responses must NOT be
                 # stored). The marker is matched in the path so $uri keying still
                 # collapses repeated requests onto one slot.
+                if "hdrreplay" in self.path:
+                    # HG-HDR-REPLAY: security/navigation headers a cached HIT
+                    # must replay exactly once and byte-identical. Values are
+                    # realistic and include commas, quotes and a multi-param
+                    # challenge so a tokenising/folding rebuild is visible.
+                    for _k, _v in HDR_REPLAY_HEADERS:
+                        self.send_header(_k, _v)
                 if "setcookie" in self.path:
                     self.send_header("Set-Cookie", "sess=abc; Path=/")
                 # P5-8 named Set-Cookie ignore-list fixtures. Each emits a

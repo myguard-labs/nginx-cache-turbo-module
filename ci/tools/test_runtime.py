@@ -80,6 +80,7 @@ def run_all(ng: Nginx, origin: Origin,
     test_compressed_edge_identity_capture(ng)
     test_header_fidelity(ng)
     test_downstream_charset_conversion_repeats_on_hit(ng)
+    test_security_nav_headers_replay_byte_identical_l1(ng, origin)  # HG-HDR-REPLAY-L1
     if ng.fault_injection:
         test_restore_allocation_failure_fails_closed(ng, origin)
         test_file_backed_delegate_never_stores(ng, origin)
@@ -620,6 +621,7 @@ def run_all(ng: Nginx, origin: Origin,
         test_sie_ttl_stored_in_blob(ng, origin, redis)      # RFC-2 CTB4 sie_ttl
         test_l2_retain_ttl_covers_sie(ng, origin, redis)    # S1.2 retain_ttl
         test_l2_sie_serve_survives_l1_purge(ng, origin, redis)  # S1.2 e2e serve
+        test_security_nav_headers_replay_byte_identical_l2(ng, origin, redis)  # HG-HDR-REPLAY-L2
         test_l2_stale_refetch_does_not_stall_on_lock(ng, origin, redis)  # V-HANG-2
         test_l2_unserveable_giveup_still_single_flights(ng, origin, redis)
         test_l2_tag_add_on_store(ng, origin, redis)

@@ -60,9 +60,13 @@ import test_runtime_base as base
 # HG-CARD-BYPASS-FLOOD registers test_bypass_flood_counts_match_origin:
 # 625 -> 627.
 # HG-CARD-TELEMETRY registers test_metadata_nodes_key_nodes_created: 627 -> 628.
+# HG-HDR-REPLAY-L1 registers
+# test_security_nav_headers_replay_byte_identical_l1: 628 -> 629.
+# HG-HDR-REPLAY-L2 registers
+# test_security_nav_headers_replay_byte_identical_l2: 629 -> 630.
 ROSTER = {
-    "count": 628,
-    "sha256": "b9488dcbbc570ca6d2ee7979d7ff8f6764dfc02c3985eb37b2167b2d399e6535",
+    "count": 630,
+    "sha256": "86556420c9679e29417ba52f644aeb6c4a281cf3dfdbe67f6ca6acaf31d477c3",
 }
 
 PROBE = r"""
