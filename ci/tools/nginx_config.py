@@ -1403,6 +1403,10 @@ events {{ worker_connections 512; }}
 http {{
     access_log off;
 
+    # HG-FOR-REASON-SAFE: the only log line that carries the two status
+    # variables; /hgfor/ opts in, every other location stays unlogged.
+    log_format hgfor 'hgfor st=[$cache_turbo_status] rs=[$cache_turbo_serve_reason]';
+
     # SWR-LIFECYCLE: throttle only the stale-reading parent so nginx cannot
     # buffer the complete resident body before the test resets that connection.
     map $http_x_swr_lifecycle_slow $swrlc_limit_rate {{
@@ -5023,7 +5027,7 @@ def _conf_12(origin_port) -> str:
 """
 
 
-def _conf_13(origin_port) -> str:
+def _conf_13(origin_port, root) -> str:
     """Literal text of the generated nginx.conf (part 13)."""
     return f"""        # live autotune (v4-3). /at/ + /atc/ share zone "at": a window of slow
         # misses drives the zone's beta verdict up; /at/ is balanced (band
@@ -5252,6 +5256,45 @@ def _conf_13(origin_port) -> str:
         location = /_cache_denied {{
             cache_turbo_admin main;
             deny all;
+        }}
+
+        # HG-FOR-REASON-SAFE: auth / cookie / method-override / Vary-unsafe
+        # bypass and refuse paths with request bytes in the key (host + URI),
+        # echoed through both status variables and the hgfor access log.
+        # test_status_vars_carry_only_vocabulary.
+        location /hgfor/ {{
+            cache_turbo          main;
+            cache_turbo_key      $host$request_uri;
+            cache_turbo_valid    30s;
+            cache_turbo_auto_vary on;
+            cache_turbo_bypass   $cookie_hgforsess;
+            access_log           {root}/logs/hgfor.log hgfor;
+            add_header           X-CT-Status $cache_turbo_status always;
+            add_header           X-CT-Reason $cache_turbo_serve_reason always;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+
+        # HG-FOR-CANARY: identity-specific origin body (see origin.py
+        # _canary_body). /hgcanary/safe/ vetoes both credential kinds the
+        # probe sends (Authorization is a built-in veto; the session cookie
+        # is the README bypass + no_store pair). /hgcanary/leak/ keys on the
+        # URI only and sees identity solely through X-User, which no veto
+        # covers: the deliberate leak the probe must flag.
+        location /hgcanary/safe/ {{
+            cache_turbo          main;
+            cache_turbo_key      $request_uri;
+            cache_turbo_valid    30s;
+            cache_turbo_bypass   $cookie_hgsess;
+            cache_turbo_no_store $cookie_hgsess;
+            add_header           X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+        location /hgcanary/leak/ {{
+            cache_turbo          main;
+            cache_turbo_key      $request_uri;
+            cache_turbo_valid    30s;
+            add_header           X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port};
         }}
 
 """
@@ -5782,7 +5825,7 @@ def nginx_config(root: pathlib.Path, port: int, module: pathlib.Path | None,
         _conf_10(origin_port=origin_port),
         _conf_11(origin_port=origin_port, sr_directive=sr_directive),
         _conf_12(origin_port=origin_port),
-        _conf_13(origin_port=origin_port),
+        _conf_13(origin_port=origin_port, root=root),
         _conf_14(),
     ))
     if not fault_injection:

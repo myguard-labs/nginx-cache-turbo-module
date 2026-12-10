@@ -4360,3 +4360,172 @@ def test_redirect_location_never_reflects_attacker_authority(
         assert v2[2].get("x-ct-status") == "HIT", (name, v2[2])
         assert origin.hits_for(path) - base == contacts, (
             name, origin.hits_for(path) - base, contacts)
+
+
+_HGFOR_STATUS_VOCAB = {"HIT", "STALE", "BYPASS", "EXPIRED", "MISS"}
+_HGFOR_REASON_VOCAB = {"FRESH", "STALE", "STALE-IF-ERROR", "STALE-BREAKER",
+                       "BREAKER-503"}
+_HGFOR_MARKERS = ("HGMKKEY", "HGMKCOOKIE", "HGMKTOKEN", "HGMKHOST")
+
+
+def test_status_vars_carry_only_vocabulary(ng: Nginx) -> None:
+    """HG-FOR-REASON-SAFE: $cache_turbo_status and $cache_turbo_serve_reason
+    (echoed as X-CT-Status / X-CT-Reason and written to the hgfor access log)
+    carry only their fixed vocabulary, or nothing/"-", on the auth, cookie,
+    method-override and Vary-unsafe bypass/refuse paths, with distinctive
+    attacker bytes in the cache key (host + URI), cookie value, token and Host.
+    Each header value and each log line is one vocabulary member and none of
+    the marker bytes; the log's status also equals the header's, so the log
+    check cannot pass on an unrelated line.
+
+    Negative control: put a request byte into the echo (for example
+    `add_header X-CT-Status "$cache_turbo_status$http_cookie"` on /hgfor/) and
+    the cookie requests turn this test red by exit code."""
+    import re
+    host = {"Host": "hgmkhost.example"}
+    tok = {"Authorization": "Bearer HGMKTOKEN"}
+    ck_bypass = {"Cookie": "hgforsess=HGMKCOOKIE"}
+    ck_plain = {"Cookie": "other=HGMKCOOKIE; hgmk=HGMKTOKEN"}
+    reqs = [
+        ("auth", "/hgfor/auth-HGMKKEY?t=HGMKTOKEN", {**host, **tok}),
+        ("cookie-bypass", "/hgfor/ckb-HGMKKEY", {**host, **ck_bypass}),
+        ("cookie-plain", "/hgfor/ckp-HGMKKEY", {**host, **ck_plain}),
+        ("set-cookie", "/hgfor/setcookie-HGMKKEY", {**host, **ck_plain}),
+        ("override-post", "/hgfor/ovr1-HGMKKEY",
+         {**host, "X-HTTP-Method-Override": "POST"}),
+        ("override-marker", "/hgfor/ovr2-HGMKKEY",
+         {**host, "X-Method-Override": "HGMKTOKEN"}),
+        ("override-delete", "/hgfor/ovr3-HGMKKEY",
+         {**host, "X-HTTP-Method": "DELETE", **tok}),
+        ("vary-unsafe", "/hgfor/vary-HGMKKEY?v=cs",
+         {**host, "Accept-Charset": "HGMKTOKEN"}),
+        ("vary-cookie", "/hgfor/varyck-HGMKKEY?v=ck", {**host, **ck_plain}),
+        ("vary-star", "/hgfor/varystar-HGMKKEY?v=star", host),
+        ("vary-mix", "/hgfor/varymix-HGMKKEY?v=mix", {**host, **ck_plain}),
+        ("control-miss", "/hgfor/plain-HGMKKEY", host),
+        ("control-hit", "/hgfor/plain-HGMKKEY", host),
+    ]
+    unsafe0 = _admin_stat(ng, "refuse_vary_unsafe")
+    log_path = ng.root / "logs" / "hgfor.log"
+    log_before = len(log_path.read_text().splitlines()) \
+        if log_path.exists() else 0
+    seen = []
+    for name, path, headers in reqs:
+        status, _, h = fetch_raw(ng.port, path, headers=headers)
+        assert status == 200, f"{name}: unexpected status {status}"
+        st, rs = h.get("x-ct-status"), h.get("x-ct-reason")
+        assert st is None or st in _HGFOR_STATUS_VOCAB, \
+            f"{name}: X-CT-Status outside vocabulary: {st!r}"
+        assert rs is None or rs in _HGFOR_REASON_VOCAB, \
+            f"{name}: X-CT-Reason outside vocabulary: {rs!r}"
+        for field, val in (("X-CT-Status", st), ("X-CT-Reason", rs)):
+            for mk in _HGFOR_MARKERS:
+                assert mk.lower() not in (val or "").lower(), \
+                    f"{name}: {field} leaked request bytes {mk}: {val!r}"
+        seen.append((name, st))
+    states = {st for _, st in seen}
+    # Vacuity: the paths really exercised the bypass, miss and hit arms, and
+    # the Vary-unsafe refusal counter moved (the refuse path was reached).
+    assert {"MISS", "HIT", "BYPASS"} <= states, f"arms not exercised: {seen}"
+    assert dict(seen)["control-miss"] == "MISS" \
+        and dict(seen)["control-hit"] == "HIT", seen
+    assert dict(seen)["cookie-bypass"] == "BYPASS", seen
+    assert _admin_stat(ng, "refuse_vary_unsafe") - unsafe0 >= 1, \
+        "vary-unsafe request did not reach the refuse path"
+
+    # Access log: one vocabulary-only line per request, equal to the header.
+    log = ng.root / "logs" / "hgfor.log"
+    deadline = time.monotonic() + 5.0
+    lines: list[str] = []
+    while time.monotonic() < deadline:
+        lines = log.read_text().splitlines() if log.exists() else []
+        lines = lines[log_before:]
+        if len(lines) >= len(reqs):
+            break
+        time.sleep(0.05)
+    assert len(lines) == len(reqs), f"hgfor log has {len(lines)} lines: {lines}"
+    pat = re.compile(r"^hgfor st=\[([A-Z-]+)\] rs=\[([A-Z0-9-]+)\]$")
+    for (name, st), line in zip(seen, lines, strict=True):
+        m = pat.match(line)
+        assert m, f"{name}: log line is not vocabulary-shaped: {line!r}"
+        lst, lrs = m.groups()
+        assert lst == "-" or lst in _HGFOR_STATUS_VOCAB, (name, line)
+        assert lrs == "-" or lrs in _HGFOR_REASON_VOCAB, (name, line)
+        assert lst == (st or "-"), f"{name}: log status {lst} != header {st}"
+        for mk in _HGFOR_MARKERS:
+            assert mk.lower() not in line.lower(), (name, line)
+
+
+def test_identity_probe_script(ng: Nginx) -> None:
+    """HG-FOR-CANARY: contrib/cache-turbo-identity-probe.py exits 0 on locations
+    that keep two identities apart (Authorization built-in veto; the session
+    cookie bypass + no_store pair) and nonzero with a LEAK verdict on a
+    deliberately leaking fixture whose key omits the identity header (X-User)
+    and which no veto covers. The leaking location is the in-test negative
+    control and must stay red. The leak is also confirmed without the probe
+    (a direct fetch as bob receives alice's body), so the verdict cannot be a
+    probe artifact. Argument and transport errors exit 2.
+
+    Vacuity control: disable the probe's compare logic (for example make
+    check_round return no findings) and the leak case returns 0, turning this
+    test red by exit code."""
+    import pathlib
+    import socket
+    import subprocess
+    import sys
+    probe = pathlib.Path(__file__).resolve().parents[3] / "contrib" \
+        / "cache-turbo-identity-probe.py"
+    assert probe.is_file(), f"probe script missing: {probe}"
+
+    def run(path: str, a: list[str], b: list[str], port: int | None = None):
+        cmd = [sys.executable, "-I", str(probe),
+               f"http://127.0.0.1:{port or ng.port}{path}", "--timeout", "10"]
+        for h in a:
+            cmd += ["-A", h]
+        for h in b:
+            cmd += ["-B", h]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        return p.returncode, p.stdout.strip(), p.stderr.strip()
+
+    for name, path, a, b in (
+        ("auth", "/hgcanary/safe/auth", ["Authorization: Bearer alice"],
+         ["Authorization: Bearer bob"]),
+        ("cookie", "/hgcanary/safe/cookie", ["Cookie: hgsess=alice"],
+         ["Cookie: hgsess=bob"]),
+    ):
+        rc, out, err = run(path, a, b)
+        assert rc == 0 and out.startswith("OK ") and "\n" not in out, \
+            f"{name}: separated identities must exit 0 with one OK line: " \
+            f"rc={rc} out={out!r} err={err!r}"
+        # Identity oracle: the origin really answers per identity here.
+        _, body, _ = fetch_raw(ng.port, path, headers=dict(
+            h.split(": ", 1) for h in b))
+        assert body.strip().startswith("canary") and "bob" in body \
+            and "alice" not in body, f"{name}: bob's body is not bob's: {body!r}"
+
+    rc, out, err = run("/hgcanary/leak/u1", ["X-User: alice"], ["X-User: bob"])
+    assert rc == 1 and out.startswith("LEAK ") and "\n" not in out \
+        and "received" in out and "body" in out, \
+        f"leaking fixture must exit 1 with a LEAK line: rc={rc} out={out!r} " \
+        f"err={err!r}"
+    status, body, hdrs = fetch_raw(ng.port, "/hgcanary/leak/u1",
+                                   headers={"X-User": "bob"})
+    assert status == 200 and "user=[alice]" in body \
+        and hdrs.get("x-ct-status") == "HIT", \
+        f"fixture is not actually leaking: {status} {body!r} {hdrs}"
+
+    rc, out, _ = run("/hgcanary/safe/auth", ["X-User: same"], ["X-User: same"])
+    assert rc == 2 and out.startswith("ERROR "), (rc, out)
+    rc, out, _ = run("/hgcanary/safe/auth", ["Cookie: a=1"], [])
+    assert rc == 2 and out.startswith("ERROR "), (rc, out)
+    rc, out, _ = run("/hgcanary/safe/redir", ["Cookie: a=1"], ["Cookie: b=1"])
+    assert rc == 2 and out.startswith("ERROR ") and "status 301" in out, \
+        f"a redirect must not read as a leak verdict: {rc} {out!r}"
+    rc, out, _ = run("/hgcanary-nolocation/x", ["Cookie: a=1"], ["Cookie: b=1"])
+    assert rc == 2 and out.startswith("ERROR ") and "status 404" in out, \
+        f"an error status must not read as a leak verdict: {rc} {out!r}"
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        dead = s.getsockname()[1]
+    rc, out, _ = run("/x", ["Cookie: a=1"], ["Cookie: b=1"], port=dead)
+    assert rc == 2 and out.startswith("ERROR "), (rc, out)

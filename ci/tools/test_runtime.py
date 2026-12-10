@@ -334,6 +334,8 @@ def run_all(ng: Nginx, origin: Origin,
     test_key_cookie(ng)
     test_dynamic_response_header_not_cached(ng)
     test_status_variable(ng)
+    test_status_vars_carry_only_vocabulary(ng)   # HG-FOR-REASON-SAFE
+    test_identity_probe_script(ng)               # HG-FOR-CANARY
     test_status_stale(ng, origin)
     test_status_expired(ng, origin)
     test_serve_reason_variable(ng, origin)                   # S7.2 unfolded serve reason
