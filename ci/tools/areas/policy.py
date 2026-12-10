@@ -3809,6 +3809,7 @@ def test_nginx_generated_errors_never_cached(ng: Nginx, origin: Origin) -> None:
     one-worker nginx (small header buffers, 1k body cap, request/connection
     limits keyed on X-Lim) in front of the shared origin."""
     import pathlib
+    import signal
     import tempfile
 
     port = ng.port + PORT_OFFSETS["status_err_node"]
@@ -3933,10 +3934,19 @@ def test_nginx_generated_errors_never_cached(ng: Nginx, origin: Origin) -> None:
                 holder.close()
             process.terminate()
             try:
-                process.wait(timeout=10)
+                shutdown_rc = process.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+                shutdown_rc = None  # a forced kill is a failed shutdown
+        if shutdown_rc not in (0, -signal.SIGTERM):
+            error_log = root / "error.log"
+            raise AssertionError(
+                "status-error server shutdown failed: rc="
+                + repr(shutdown_rc) + "\n"
+                + (root / "stderr.log").read_text()[-400:]
+                + (error_log.read_text(errors="replace")[-800:]
+                   if error_log.exists() else ""))
 
 
 def test_default_status_policy_never_stores_redirects(ng: Nginx,
