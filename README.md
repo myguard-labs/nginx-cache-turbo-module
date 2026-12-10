@@ -1532,6 +1532,11 @@ your origin does not use; never replace it with `$http_...` of the same header.
 - If the origin must see a header this template removes, either keep it out of
   the cached routes (`cache_turbo_bypass`) or put the trusted value in
   `cache_turbo_key`.
+- The same applies to the values the template rebuilds: `X-Forwarded-For`
+  (`$remote_addr`) cannot be spoofed, but it still differs per client. If the
+  origin puts any rebuilt value into a response, either keep that route out of
+  the cache (`cache_turbo_bypass`) or key on that value, or one client's
+  response is served to the next.
 
 ### Cache-key normalization
 
