@@ -1868,7 +1868,13 @@ static void
 ngx_http_cache_turbo_authority_note(ngx_http_cache_turbo_authority_seen_t *s,
     ngx_http_conf_port_t *port, ngx_http_conf_addr_t *addr)
 {
-    s->schemes |= (addr->opt.ssl || addr->opt.quic) ? 2 : 1;
+    ngx_uint_t  tls;
+
+    tls = addr->opt.ssl;
+#if (NGX_HTTP_V3)
+    tls = tls || addr->opt.quic;
+#endif
+    s->schemes |= tls ? 2 : 1;
     if (s->nports == 0
         || (s->nports == 1 && s->ports[0] != port->port))
     {
