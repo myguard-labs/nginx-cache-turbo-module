@@ -87,6 +87,182 @@ typedef struct {
 } ngx_http_cache_turbo_allpurge_t;
 
 
+/* HG-FOR-CONTROL-AUDIT: one NOTICE line per admin mutation request and per
+ * location PURGE, written when the request is freed, so the final reply
+ * status is known on every path (synchronous reply, parked L2 completion,
+ * url_file thread-pool completion, error_page, client abort). The record rides
+ * on the request's cleanup chain; the dispatch paths refine its action and
+ * count as they learn them. */
+typedef struct {
+    ngx_http_request_t  *request;
+    ngx_uint_t           action;
+    ngx_uint_t           count;
+} ngx_http_cache_turbo_audit_t;
+
+
+static const char  *ngx_http_cache_turbo_audit_actions[] = {
+    "unknown", "purge_all", "purge_key", "purge_tag", "warm", "warm_file",
+    "autotune", "purge"
+};
+
+
+/* Fixed method vocabulary: r->method_name is client bytes and never printed. */
+static const char *
+ngx_http_cache_turbo_audit_method(ngx_http_request_t *r)
+{
+    static const struct {
+        ngx_uint_t   bit;
+        const char  *name;
+    } methods[] = {
+        { NGX_HTTP_GET, "GET" }, { NGX_HTTP_HEAD, "HEAD" },
+        { NGX_HTTP_POST, "POST" }, { NGX_HTTP_PUT, "PUT" },
+        { NGX_HTTP_DELETE, "DELETE" }
+    };
+    ngx_uint_t  i;
+
+    for (i = 0; i < sizeof(methods) / sizeof(methods[0]); i++) {
+        if (r->method & methods[i].bit) {
+            return methods[i].name;
+        }
+    }
+
+    if (r->method_name.len == sizeof("PURGE") - 1
+        && ngx_strncmp(r->method_name.data, "PURGE", sizeof("PURGE") - 1) == 0)
+    {
+        return "PURGE";
+    }
+
+    return "OTHER";
+}
+
+
+/* The request log's handler (ngx_http_log_error) appends client, server,
+ * the raw request line (query string included), upstream and Host to every
+ * line. The audit line goes through a copy of that log with handler and data
+ * cleared: same file, level and next-chain, but no request context, so no
+ * key, tag, url, url_file path, query, cookie or header byte can reach it. */
+static void
+ngx_http_cache_turbo_audit_write(ngx_http_request_t *r, ngx_uint_t action,
+    ngx_uint_t count, ngx_uint_t status)
+{
+    ngx_log_t  log;
+
+    if (action >= sizeof(ngx_http_cache_turbo_audit_actions)
+                  / sizeof(ngx_http_cache_turbo_audit_actions[0]))
+    {
+        action = NGX_HTTP_CACHE_TURBO_AUDIT_UNKNOWN;
+    }
+
+    log = *r->connection->log;
+    log.handler = NULL;
+    log.data = NULL;
+
+    ngx_log_error(NGX_LOG_NOTICE, &log, 0,
+                  "cache_turbo audit: action=%s method=%s client=%V "
+                  "count=%ui status=%ui",
+                  ngx_http_cache_turbo_audit_actions[action],
+                  ngx_http_cache_turbo_audit_method(r),
+                  &r->connection->addr_text, count, status);
+}
+
+
+static void
+ngx_http_cache_turbo_audit_cleanup(void *data)
+{
+    ngx_http_cache_turbo_audit_t  *a = data;
+    ngx_http_request_t            *r;
+
+    r = a->request;
+    ngx_http_cache_turbo_audit_write(r, a->action, a->count,
+        r->err_status ? (ngx_uint_t) r->err_status : r->headers_out.status);
+}
+
+
+static ngx_http_cache_turbo_audit_t *
+ngx_http_cache_turbo_audit_find(ngx_http_request_t *r)
+{
+    ngx_http_cleanup_t  *cln;
+
+    for (cln = r->main->cleanup; cln != NULL; cln = cln->next) {
+        if (cln->handler == ngx_http_cache_turbo_audit_cleanup) {
+            return cln->data;
+        }
+    }
+
+    return NULL;
+}
+
+
+/* Arm the audit record for this request. Idempotent (an error_page redirect
+ * back into the same handler keeps the one record). If the record cannot be
+ * allocated the line is written at once with status 500, which is the status
+ * every caller then returns. */
+ngx_int_t
+ngx_http_cache_turbo_audit_begin(ngx_http_request_t *r, ngx_uint_t action)
+{
+    ngx_http_cleanup_t            *cln;
+    ngx_http_cache_turbo_audit_t  *a;
+
+    a = ngx_http_cache_turbo_audit_find(r);
+    if (a != NULL) {
+        a->action = action;
+        return NGX_OK;
+    }
+
+    cln = ngx_http_cleanup_add(r, sizeof(ngx_http_cache_turbo_audit_t));
+    if (cln == NULL) {
+        ngx_http_cache_turbo_audit_write(r, action, 0,
+                                         NGX_HTTP_INTERNAL_SERVER_ERROR);
+        return NGX_ERROR;
+    }
+
+    a = cln->data;
+    a->request = r->main;
+    a->action = action;
+    a->count = 0;
+    cln->handler = ngx_http_cache_turbo_audit_cleanup;
+
+    return NGX_OK;
+}
+
+
+void
+ngx_http_cache_turbo_audit_action(ngx_http_request_t *r, ngx_uint_t action)
+{
+    ngx_http_cache_turbo_audit_t  *a;
+
+    a = ngx_http_cache_turbo_audit_find(r);
+    if (a != NULL) {
+        a->action = action;
+    }
+}
+
+
+void
+ngx_http_cache_turbo_audit_count(ngx_http_request_t *r, ngx_uint_t count)
+{
+    ngx_http_cache_turbo_audit_t  *a;
+
+    a = ngx_http_cache_turbo_audit_find(r);
+    if (a != NULL) {
+        a->count = count;
+    }
+}
+
+
+/* Admin entry: GET/HEAD stats reads are not audited; every other method is. */
+static ngx_int_t
+ngx_http_cache_turbo_admin_audit_begin(ngx_http_request_t *r)
+{
+    if (r->method & (NGX_HTTP_GET|NGX_HTTP_HEAD)) {
+        return NGX_OK;
+    }
+
+    return ngx_http_cache_turbo_audit_begin(r,
+                                            NGX_HTTP_CACHE_TURBO_AUDIT_UNKNOWN);
+}
+
+
 /* Emit the combined L1/L2 outcome for ?all=1.  L1 incompleteness and an L2
  * failure are independent: both fields are retained when both tiers were
  * incomplete, so a caller never mistakes a partial purge for success. */
@@ -453,8 +629,13 @@ ngx_http_cache_turbo_admin_purge_dispatch(ngx_http_request_t *r,
         ngx_flag_t  responded;
         ngx_int_t   rc;
 
+        ngx_http_cache_turbo_audit_action(r,
+                                          NGX_HTTP_CACHE_TURBO_AUDIT_PURGE_ALL);
         rc = ngx_http_cache_turbo_admin_purge_all(r, clcf, z, &purged,
                                                    &responded);
+        /* L1 entries dropped, also on the parked/500 paths (the reply's
+         * "purged" reports the same count). */
+        ngx_http_cache_turbo_audit_count(r, purged);
         if (responded || rc != NGX_OK) {
             return rc;
         }
@@ -464,8 +645,11 @@ ngx_http_cache_turbo_admin_purge_dispatch(ngx_http_request_t *r,
     {
         ngx_int_t  rc;
 
+        ngx_http_cache_turbo_audit_action(r,
+                                          NGX_HTTP_CACHE_TURBO_AUDIT_PURGE_KEY);
         rc = ngx_http_cache_turbo_admin_purge_key(r, clcf, z, &arg,
                                                    &purged);
+        ngx_http_cache_turbo_audit_count(r, purged);
         if (rc != NGX_OK) {
             return rc;
         }
@@ -473,6 +657,8 @@ ngx_http_cache_turbo_admin_purge_dispatch(ngx_http_request_t *r,
     } else if (r->args.len
                && ngx_http_arg(r, (u_char *) "tag", 3, &arg) == NGX_OK)
     {
+        ngx_http_cache_turbo_audit_action(r,
+                                          NGX_HTTP_CACHE_TURBO_AUDIT_PURGE_TAG);
         return ngx_http_cache_turbo_admin_purge_tag(r, clcf, z, &arg);
 
     } else if (r->args.len
@@ -483,6 +669,7 @@ ngx_http_cache_turbo_admin_purge_dispatch(ngx_http_request_t *r,
          * origin and store the result. Best-effort/async — the reply reports
          * how many warm subrequests were fired, not how many actually
          * stored. Sends its own JSON, so return its rc directly. */
+        ngx_http_cache_turbo_audit_action(r, NGX_HTTP_CACHE_TURBO_AUDIT_WARM);
         return ngx_http_cache_turbo_warm(r, &arg, clcf->warm_max);
 
     } else if (r->args.len
@@ -493,6 +680,8 @@ ngx_http_cache_turbo_admin_purge_dispatch(ngx_http_request_t *r,
          * operator drive cold-start warming from an external list without a
          * query string long enough to hit URL-length limits. Bounded read;
          * see the FILE_MAX_SIZE/LINE_MAX_LEN comment above. */
+        ngx_http_cache_turbo_audit_action(r,
+                                          NGX_HTTP_CACHE_TURBO_AUDIT_WARM_FILE);
         return ngx_http_cache_turbo_warm_file(r, &arg, clcf->warm_max);
 
     } else {
@@ -779,6 +968,10 @@ ngx_http_cache_turbo_admin_handler(ngx_http_request_t *r)
         return NGX_HTTP_NOT_FOUND;
     }
 
+    if (ngx_http_cache_turbo_admin_audit_begin(r) != NGX_OK) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
     /* Content handler must consume any request body (a purge/warm POST may carry
      * one) or the bytes desync a keepalive connection. */
     drc = ngx_http_discard_request_body(r);
@@ -800,7 +993,14 @@ ngx_http_cache_turbo_admin_handler(ngx_http_request_t *r)
         && ngx_http_arg(r, (u_char *) "value", 5, &arg) == NGX_OK
         && arg.len == 1 && arg.data[0] == '1')
     {
-        return ngx_http_cache_turbo_admin_stats_dispatch(r, clcf, z, 1);
+        ngx_http_cache_turbo_audit_action(r,
+                                          NGX_HTTP_CACHE_TURBO_AUDIT_AUTOTUNE);
+        drc = ngx_http_cache_turbo_admin_stats_dispatch(r, clcf, z, 1);
+        /* stats_dispatch answers 400 only for an invalid stats query, before
+         * it forces the autotune; every other outcome applied it. */
+        ngx_http_cache_turbo_audit_count(r,
+            (ngx_uint_t) (drc != NGX_HTTP_BAD_REQUEST));
+        return drc;
     }
 
     if (r->method & (NGX_HTTP_POST|NGX_HTTP_PUT|NGX_HTTP_DELETE)) {
@@ -993,6 +1193,8 @@ ngx_http_cache_turbo_warm(ngx_http_request_t *r, ngx_str_t *urls,
         }
         p = sep + 1;
     }
+
+    ngx_http_cache_turbo_audit_count(r, warmed);
 
     out = ngx_pnalloc(r->pool, sizeof("{\"warmed\":4294967295}\n"));
     if (out == NULL) {

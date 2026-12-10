@@ -2661,6 +2661,118 @@ def _errlog_since(ng: Nginx, offset: int) -> str:
         return ""
 
 
+_AUDIT_TAG = "cache_turbo audit: "
+_AUDIT_FIELDS = ("action", "method", "client", "count", "status")
+_PURGED_FROM_REPLY = object()      # expected count = the reply's "purged"
+
+
+def _audit_lines(text: str) -> list[str]:
+    return [ln for ln in text.splitlines() if _AUDIT_TAG in ln]
+
+
+def _audit_parse(line: str) -> dict[str, str]:
+    """Split the fixed-order audit payload; anything after `status=` (the
+    request context the default http log handler would append) or a missing
+    or reordered field fails here, before any field is compared."""
+    payload = line.split(_AUDIT_TAG, 1)[1].split(" ")
+    keys = [kv.split("=", 1)[0] for kv in payload]
+    assert tuple(keys) == _AUDIT_FIELDS, f"audit field order/shape: {line!r}"
+    return dict(kv.split("=", 1) for kv in payload)
+
+
+def _audit_request(ng: Nginx, path: str, method: str, marker: str,
+                   want: dict[str, object]) -> tuple[int, str]:
+    """Send one request carrying `marker` in a Cookie, an Authorization and a
+    custom header (the caller also puts it into the query/key/tag/url/path),
+    then require exactly one new audit line with the expected fields and none
+    of the marker bytes."""
+    log0 = _errlog_window_start(ng)
+    s, b, _ = fetch(ng.port, path, method=method, headers={
+        "Cookie": f"sid={marker}-cookie",
+        "Authorization": f"Bearer {marker}-token",
+        "X-Audit-Probe": f"{marker}-header",
+    })
+    assert wait_for(lambda: _audit_lines(_errlog_since(ng, log0))), \
+        f"{method} {path}: no audit line (status {s}, body {b!r})"
+    time.sleep(0.3)        # a duplicate line would land in this window
+    lines = _audit_lines(_errlog_since(ng, log0))
+    assert len(lines) == 1, f"{method} {path}: {len(lines)} audit lines: {lines!r}"
+    assert marker not in lines[0], f"audit line leaks request bytes: {lines[0]!r}"
+    got = _audit_parse(lines[0])
+    expect = {"method": method, "client": "127.0.0.1", "status": str(s),
+              **{k: str(v) for k, v in want.items()}}
+    if want.get("count") is _PURGED_FROM_REPLY:
+        expect["count"] = str(json.loads(b)["purged"])
+    assert got == expect, f"{method} {path}: audit {got} != {expect}"
+    return s, b
+
+
+def test_admin_audit_log_lines(ng: Nginx, origin: Origin) -> None:
+    """HG-FOR-CONTROL-AUDIT: every admin mutation and location PURGE writes
+    exactly one NOTICE `cache_turbo audit:` line with action, method, client,
+    count and the final status, and never the key, tag, url, url_file path,
+    query, cookie, Authorization or any header. GET stats reads write none."""
+    assert _errlog_level() in ("notice", "info", "debug"), \
+        f"audit lines are NOTICE; harness error_log level {_errlog_level()!r}"
+    mk = f"audmk{time.time_ns()}"
+    (ng.root / "warm-lists").mkdir(exist_ok=True)
+    list_name = f"{mk}-list.txt"
+    (ng.root / "warm-lists" / list_name).write_text(
+        f"/wc/{mk}-f1\n/wc/{mk}-f2\n")
+    fetch(ng.port, f"/c/{mk}-key")                     # miss -> stored
+    fetch(ng.port, f"/auditp/{mk}-p")                  # miss -> stored
+
+    s, b = _audit_request(ng, f"/_cache?key=/c/{mk}-key&q={mk}", "POST", mk,
+                          {"action": "purge_key", "count": 1})
+    assert (s, json.loads(b)["purged"]) == (200, 1), b
+    s, _ = _audit_request(ng, f"/_cache?tag={mk}-tag", "POST", mk,
+                          {"action": "purge_tag", "count": 0})
+    assert s == 400, s
+    s, b = _audit_request(ng, f"/_cache?url=/c/{mk}-w1,/c/{mk}-w2&q={mk}",
+                          "PUT", mk, {"action": "warm", "count": 2})
+    assert (s, json.loads(b)["warmed"]) == (200, 2), b
+    s, b = _audit_request(ng, f"/_cache_wc?url_file={list_name}", "POST", mk,
+                          {"action": "warm_file", "count": 2})
+    assert (s, json.loads(b)["warmed"]) == (200, 2), b
+    s, _ = _audit_request(ng, f"/_cache_wc?url_file={mk}-missing", "POST", mk,
+                          {"action": "warm_file", "count": 0})
+    assert s == 500, s
+    s, _ = _audit_request(ng, f"/_cache?action=autotune&value=1&q={mk}",
+                          "POST", mk, {"action": "autotune", "count": 1})
+    assert s == 200, s
+    s, _ = _audit_request(ng, f"/_cache?action=autotune&value=1&format={mk}",
+                          "POST", mk, {"action": "autotune", "count": 0})
+    assert s == 400, s
+    s, _ = _audit_request(ng, f"/_cache?nothing={mk}", "POST", mk,
+                          {"action": "unknown", "count": 0})
+    assert s == 400, s
+    s, _ = _audit_request(ng, f"/_cache?q={mk}", "PATCH", mk,
+                          {"action": "unknown", "count": 0, "method": "OTHER"})
+    assert s == 405, s
+    s, b = _audit_request(ng, f"/auditp/{mk}-p?q={mk}", "PURGE", mk,
+                          {"action": "purge", "count": 1})
+    assert (s, json.loads(b)["purged"]) == (200, 1), b
+    # The zone holds at least this freshly stored entry, so the all-purge
+    # drops >= 1; the audit count must equal the reply's "purged".
+    fetch(ng.port, f"/c/{mk}-all")                     # miss -> stored
+    s, b = _audit_request(ng, f"/_cache?all=1&q={mk}", "DELETE", mk,
+                          {"action": "purge_all", "count": _PURGED_FROM_REPLY})
+    assert s == 200 and json.loads(b)["purged"] >= 1, b
+
+    # Reads are not audited: plain stats, a stats GET that names mutation
+    # arguments, and HEAD.
+    log0 = _errlog_window_start(ng)
+    for path, method in (("/_cache", "GET"), (f"/_cache?key={mk}", "GET"),
+                         (f"/_cache?action=autotune&value=1&q={mk}", "GET"),
+                         ("/_cache", "HEAD")):
+        s, _, _ = fetch(ng.port, path, method=method)
+        assert s == 200, f"{method} {path} -> {s}"
+    fetch(ng.port, f"/c/{mk}-after")                   # a later request
+    time.sleep(0.3)
+    assert _audit_lines(_errlog_since(ng, log0)) == [], \
+        "a GET/HEAD stats read wrote an audit line"
+
+
 def test_warm_url_file_disabled_without_warm_dir(ng: Nginx, origin: Origin) -> None:
     """HG-URLFILE-CONFINE: /_cache sets no cache_turbo_warm_dir, so ?url_file=
     is refused before any filesystem access: 403, the exact disabled body and

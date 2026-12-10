@@ -112,6 +112,12 @@ ngx_http_cache_turbo_precontent_handler(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
+    if (ngx_http_cache_turbo_audit_begin(r, NGX_HTTP_CACHE_TURBO_AUDIT_PURGE)
+        != NGX_OK)
+    {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
     return ngx_http_cache_turbo_purge_request(r, clcf);
 }
 

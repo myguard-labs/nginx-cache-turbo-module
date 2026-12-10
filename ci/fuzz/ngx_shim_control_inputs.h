@@ -372,6 +372,10 @@ ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
            ? NGX_ERROR : NGX_OK;
 }
 
+/* HG-FOR-CONTROL-AUDIT: the audit record lives on the real request's cleanup
+ * chain, which the shim does not model. */
+#define ngx_http_cache_turbo_audit_count(r, n)  ((void) (r), (void) (n))
+
 static int         ngx_fuzz_replies;
 static ngx_int_t   ngx_fuzz_reply_status;
 static char        ngx_fuzz_reply_body[256];
@@ -383,8 +387,8 @@ ngx_http_cache_turbo_send_json(ngx_http_request_t *r, ngx_int_t status,
     (void) r;
     ngx_fuzz_replies++;
     ngx_fuzz_reply_status = status;
-    snprintf(ngx_fuzz_reply_body, sizeof(ngx_fuzz_reply_body), "%.*s",
-             (int) body->len, (char *) body->data);
+    (void) snprintf(ngx_fuzz_reply_body, sizeof(ngx_fuzz_reply_body), "%.*s",
+                    (int) body->len, (char *) body->data);
     return status;
 }
 

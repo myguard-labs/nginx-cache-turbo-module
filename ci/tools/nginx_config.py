@@ -1765,6 +1765,16 @@ def _conf_01(dsn_loc, fault_loc, mc_loc, origin_port, port, redis_loc, root, sk_
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
 
+        # HG-FOR-CONTROL-AUDIT: a location PURGE with no L2 backend, so the
+        # audit-line test drives the synchronous PURGE reply without Redis.
+        location /auditp/ {{
+            cache_turbo          main;
+            cache_turbo_key      $uri;
+            cache_turbo_valid    30s;
+            cache_turbo_purge    on;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
         # Dedicated long-TTL fixture for the 500-request contention probe.
         # Under ASan on a loaded runner, a 30s entry can expire during the
         # hammer and turn a valid no-deadlock run into an unrelated MISS.

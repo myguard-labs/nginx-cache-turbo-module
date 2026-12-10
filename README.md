@@ -2879,6 +2879,33 @@ http {
 | `POST /_cache?url=<path[,path,...]>` | Warm those paths (background prefetch). Each warm subrequest fetches **anonymously** — the admin request's `Cookie` header is stripped, so the entry is stored under the cookieless anonymous key a visitor looks up (and no per-visitor/segment body is pulled from the origin), even if you trigger the warm from a logged-in browser. Fires at most `cache_turbo_warm_max` subrequests (default `32`) regardless of list length. |
 | `POST /_cache?url_file=<path>` | Same as `?url=`, but the list of paths comes from a file on disk (one `path[?query]` per line, CRLF tolerated) instead of the query string. The file must live beneath `cache_turbo_warm_dir` and `<path>` is relative to it (see that directive: absolute paths, `..`, control bytes, malformed `%`-escapes, symlinks and hard-linked files are `403`; unset directive is `403`) — useful when the list is longer than comfortably fits in a URL. Requires nginx built with `--with-threads` and an available/default `thread_pool`; opening, validating, and reading the file are posted through nginx's thread pool, and a missing prerequisite is a clean `500` with a JSON error body plus an error-log entry. A 60-second watchdog logs that an operation is still running but does not unsafely cancel the thread or release its request; completion retains sole ownership of cleanup. Subject to the same `cache_turbo_warm_max` cap, plus its own bounded read: the file must be a regular file no larger than 64 KiB, and no single line may exceed 2048 bytes; either limit, or a missing/unreadable file, is a clean `500` with a JSON error body, never a crash or a silent partial warm. A failed thread-pool post or a dynamic `thread_pool` value that cannot be evaluated for the request produces a separate clean `500` scheduling error rather than being reported as a missing prerequisite. A named pool that does not exist remains a prerequisite error. |
 
+#### Admin audit log
+
+Every admin request other than `GET`/`HEAD` (purge, warm, autotune, and the
+`400`/`405`/`4xx`/`5xx` rejections of those) and every location `PURGE`
+request writes exactly one line to the location's `error_log` at `notice`
+level, once the final status is known (a parked L2 walk or a `url_file`
+thread-pool read logs at completion, not at dispatch). `GET`/`HEAD` stats
+reads are not logged.
+
+```text
+cache_turbo audit: action=<purge_all|purge_key|purge_tag|warm|warm_file|autotune|purge|unknown> method=<GET|HEAD|POST|PUT|DELETE|PURGE|OTHER> client=<address> count=<n> status=<http status>
+```
+
+- `client` is the connection address (after `real_ip`, when configured).
+- `count` is the number of entries purged, the number of warm subrequests
+  fired, `1` for an applied autotune, and `0` otherwise.
+- `action=unknown` is a mutation method without a recognised verb (the
+  no-action `400`, or a `405` method); `method=OTHER` is any method outside
+  the fixed set.
+- Redaction: the line never carries the key, tag, url, `url_file` path,
+  query string, cookies, `Authorization` or any other header. It is written
+  without the request context nginx normally appends to error-log lines
+  (`request: "..."`, `host: "..."`), so those bytes cannot reach it.
+- The line is only written when the level admits `notice`: set
+  `error_log <file> notice;` (or `info`/`debug`) on the admin and `PURGE`
+  locations. At the default `error` level no audit line is written.
+
 #### Purge-by-tag completeness
 
 `POST /_cache?tag=` walks the Redis tag index with `SSCAN`, which is a *cursor*

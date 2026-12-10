@@ -344,6 +344,7 @@ ngx_http_cache_turbo_purge_request(ngx_http_request_t *r,
     hash = ngx_crc32_short(ctx->key_hash, 32);
 
     purged = (ngx_uint_t) clcf->l1->purge_key(z, ctx->key_hash, hash);
+    ngx_http_cache_turbo_audit_count(r, purged);
 
     ngx_log_debug3(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "cache_turbo: PURGE \"%V\" key=%ui purged=%ui",
@@ -986,6 +987,8 @@ ngx_http_cache_turbo_tag_purge_complete(ngx_http_request_t *r, void *data,
      * an abandoned enumeration and takes the same INCOMPLETE reply as an
      * explicitly-abandoned walk. Dereferencing it here would be a NULL-deref on
      * a dead Redis connection. */
+    ngx_http_cache_turbo_audit_count(r, tp->purged);
+
     if (walk == NULL || walk->status != NGX_OK) {
         p = ngx_pnalloc(r->pool,
                 sizeof("{\"purged\":4294967295,\"l2\":\"incomplete\"}\n"));

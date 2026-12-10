@@ -68,9 +68,10 @@ import test_runtime_base as base
 # HG-PHP-TEMPLATE-LINT registers test_php_fpm_template_config: 631 -> 632.
 # HG-FOR-REASON-SAFE registers test_status_vars_carry_only_vocabulary: 632 -> 633.
 # HG-FOR-CANARY registers test_identity_probe_script: 633 -> 634.
+# HG-FOR-CONTROL-AUDIT registers test_admin_audit_log_lines: 634 -> 635.
 ROSTER = {
-    "count": 634,
-    "sha256": "fe4f22858a3f9aa8f4c49d1420b9be94d4de373485ca04831f9f68ae73b36ca6",
+    "count": 635,
+    "sha256": "b35e9b748933544ad699e6b3c79473c0b76b26f60ff808212dc837cc027891e9",
 }
 
 PROBE = r"""

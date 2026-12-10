@@ -29,6 +29,10 @@ typedef unsigned char  u_char;
 #define ngx_memzero(buf, len)  memset((buf), 0, (len))
 #define ngx_log_debug3(...)    ((void) 0)
 
+/* HG-FOR-CONTROL-AUDIT: the audit record lives on the real request's cleanup
+ * chain, which the shim does not model. */
+#define ngx_http_cache_turbo_audit_count(r, n)  ((void) (r), (void) (n))
+
 typedef struct {
     size_t   len;
     u_char  *data;

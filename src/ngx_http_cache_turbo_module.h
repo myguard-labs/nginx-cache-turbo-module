@@ -4166,6 +4166,23 @@ ngx_int_t ngx_http_cache_turbo_warm_one(ngx_http_request_t *r,
 /* ---- admin.c (admin request handler) ---- */
 ngx_int_t ngx_http_cache_turbo_admin_handler(ngx_http_request_t *r);
 
+/* HG-FOR-CONTROL-AUDIT: admin mutation / location PURGE audit line. Indexes
+ * ngx_http_cache_turbo_audit_actions[] in admin.c. */
+#define NGX_HTTP_CACHE_TURBO_AUDIT_UNKNOWN    0
+#define NGX_HTTP_CACHE_TURBO_AUDIT_PURGE_ALL  1
+#define NGX_HTTP_CACHE_TURBO_AUDIT_PURGE_KEY  2
+#define NGX_HTTP_CACHE_TURBO_AUDIT_PURGE_TAG  3
+#define NGX_HTTP_CACHE_TURBO_AUDIT_WARM       4
+#define NGX_HTTP_CACHE_TURBO_AUDIT_WARM_FILE  5
+#define NGX_HTTP_CACHE_TURBO_AUDIT_AUTOTUNE   6
+#define NGX_HTTP_CACHE_TURBO_AUDIT_PURGE      7
+ngx_int_t ngx_http_cache_turbo_audit_begin(ngx_http_request_t *r,
+    ngx_uint_t action);
+void ngx_http_cache_turbo_audit_action(ngx_http_request_t *r,
+    ngx_uint_t action);
+void ngx_http_cache_turbo_audit_count(ngx_http_request_t *r,
+    ngx_uint_t count);
+
 
 
 /* BP-B1: TEST_FAULTS-only allocation funnel. Kept LAST so a release build
