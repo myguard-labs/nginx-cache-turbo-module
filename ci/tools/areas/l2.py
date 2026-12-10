@@ -6689,6 +6689,12 @@ def test_l2_audit_tag_walk_completes_one_line(
     site = _sscan_walk_abort_site(redis)
     with AbortRig(ng, site, "audit-done", 1) as rig:
         uri = rig.uris[0]
+        # entering the rig runs site.arrange (fill), which seeds the set for
+        # every rig uri; no anchor() call is needed. Prove it is nonempty.
+        tkey = f"{ABORT_SSCAN_PREFIX}tag:{_abort_tag(uri)}"
+        members = redis.cli("-n", ABORT_SSCAN_DB, "SCARD", tkey)
+        assert members == str(ABORT_WALK_KEYS) and ABORT_WALK_KEYS > 0, \
+            f"fixture: tag set holds {members} members, wanted {ABORT_WALK_KEYS}"
         off = _errlog_window_start(rig.node)
         status, _, body = Http1Client(
             rig.node.port, site.request_target(uri), site.method).read_response()
@@ -6767,10 +6773,15 @@ def test_l2_audit_tag_walk_http2_disconnect_one_line(
         h2.send_request(site.request_target(uri), site.method)
         anchor.wait_parked()
         h2.rst_stream()
-        sent = time.monotonic()
+        # Barrier: nginx handles the connection's frames in order, so the PING
+        # ACK proves the RST_STREAM was processed. Only then is the hold's
+        # release checked: it must still be in the future.
+        h2.ping(b"auditbar")
+        h2.wait_ping_ack(b"auditbar")
+        acked = time.monotonic()
         released = anchor.proxy.wait_replied(anchor.commands[-1])
-        assert sent < released, \
-            f"reset sent {sent - released:.3f}s after the reply was released"
+        assert acked < released, \
+            f"RST_STREAM processed {acked - released:.3f}s after the reply was released"
         anchor.settle()
         h2.close()
         rig.node.wait_worker()
@@ -6847,11 +6858,13 @@ def test_l2_audit_tag_walk_aborted_on_page_two_counts_page_one(
             # SSCAN is sent; its reply is the one held.
             seen = rig.proxy.wait_seen(marker, timeout=15.0)
             h2.rst_stream()
-            # the reset left before the hold could have expired: it hit a
-            # parked walk, not one the held reply had already finished
+            # Barrier: the PING ACK proves nginx processed the RST_STREAM
+            # (frames of one connection are handled in order). It must arrive
+            # while page 2's SSCAN reply is still held.
+            h2.ping(b"auditbar")
+            h2.wait_ping_ack(b"auditbar")
             assert time.monotonic() < seen + 1.5 * scale, \
-                "reset sent after the page-2 hold expired"
-            time.sleep(0.05 * scale)
+                "RST_STREAM processed after the page-2 hold expired"
             h2.close()
             got = _audit_exactly_one(rig.node, off, _audit_forbid(uri))
             assert (got["action"], got["method"], got["status"]) == \
