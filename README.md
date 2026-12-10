@@ -1764,6 +1764,9 @@ server {
     root  /var/www/app/current/public;
     index index.php;
 
+    # never follow a symlink out of the docroot to a script elsewhere
+    disable_symlinks on;
+
     # front controller: a real file, else the router script
     location / {
         try_files $uri $uri/ /index.php$is_args$args;
@@ -1832,7 +1835,8 @@ pm.status_path = /fpm-status
 
 Two adaptations to check before copying it. The script check runs on nginx's
 own filesystem, so with FPM in another container or host keep a read-only copy
-of the code under `root` (or drop the check and rely on
+of the code under `root` and point `fastcgi_pass` at the pool's TCP address
+(`host:port`) instead of the unix socket (or drop the check and rely on
 `security.limit_extensions`). And `$cookie_PHPSESSID` is PHP's default session
 cookie: replace it with your application's own session or login cookie names
 (for example `$cookie_laravel_session`, or `cache_turbo_backend wordpress;` for

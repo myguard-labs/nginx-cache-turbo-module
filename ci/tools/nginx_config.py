@@ -194,10 +194,15 @@ def php_fpm_template() -> str:
     assert body.isascii(), "README PHP-FPM template must be pure ASCII"
     assert body.startswith("server {") and body.endswith("\n}"), \
         "README PHP-FPM template is not one server block"
+    # a commented-out hardening line must not satisfy the check
+    live = [ln.strip() for ln in body.splitlines()
+            if not ln.strip().startswith("#")]
     for need in ("try_files $fastcgi_script_name =404;",
                  "fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;",
+                 "disable_symlinks on;",
                  "cache_turbo_require_header ", "fastcgi_pass  unix:"):
-        assert need in body, f"README PHP-FPM template lost {need!r}"
+        assert any(ln.startswith(need) for ln in live), \
+            f"README PHP-FPM template lost {need!r}"
     return body
 
 
