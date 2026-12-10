@@ -1577,8 +1577,9 @@ def _admin_authn_oracles(ng: Nginx, origin: Origin, auth: bool) -> None:
         origin hit count unchanged; (d) wrong password, same proof;
     (b) no-credential POST ?url= -> 401, origin never sees the path (no warm);
     (c) no-credential POST ?action=autotune&value=1 -> 401, autotuned_beta and
-        cost_ms unchanged (0 before; an accepted force over the primed slow
-        miss window publishes a verdict > 0);
+        autotuned_load unchanged (an accepted force over the primed slow miss
+        window publishes a verdict > 0); cost_ms is excluded, it is a live
+        average that every origin miss moves;
     (e) authenticated POST purge (entry then a MISS), warm (origin hit, then
         a HIT) and autotune (200, verdict > 0) all succeed;
     (f) CSRF-shaped GET mutations (?key=, ?all=1, ?url=, ?action=autotune&value=1):
@@ -1603,6 +1604,15 @@ def _admin_authn_oracles(ng: Nginx, origin: Origin, auth: bool) -> None:
                 assert s == 200, f"authenticated stats status {s}"
                 st = json.loads(b)
                 return (st["autotuned_beta"], st["cost_ms"])
+
+            def forced() -> tuple:
+                # Only what an accepted ?action=autotune force publishes.
+                # cost_ms is the zone's live average of every origin miss
+                # (shm.c: cost_sum_ms / cost_count), so the (a)/(b) seeds and
+                # any window tick move it without a force; it is no oracle.
+                _, b, _ = fetch(port, "/_cache", headers=good if auth else None)
+                st = json.loads(b)
+                return (st["autotuned_beta"], st["autotuned_load"])
 
             def purge_target(tag: str) -> str:
                 s0, _, _ = fetch(port, f"/c/{tag}")
@@ -1655,12 +1665,14 @@ def _admin_authn_oracles(ng: Nginx, origin: Origin, auth: bool) -> None:
                 "(b) a refused warm still reached the origin"
 
             # (c) no-credential autotune force: tune state unchanged
+            forced_before = forced()    # right before (c): a short window
             s, _, _ = fetch(port, "/_cache?action=autotune&value=1", method="POST")
             assert s == 401, f"(c) unauthenticated autotune status {s}"
             s, _, _ = fetch(port, "/_cache?action=autotune&value=1", method="POST",
                             headers=bad)
             assert s == 401, f"(d) wrong-password autotune status {s}"
-            assert tune() == tune_before, "(c) refused autotune changed the tune state"
+            assert forced() == forced_before, \
+                "(c) refused autotune changed the tune state"
 
             # (f) CSRF-shaped GET mutations, unauthenticated then authenticated
             warm_get = "authn-warm-get"
@@ -1677,7 +1689,8 @@ def _admin_authn_oracles(ng: Nginx, origin: Origin, auth: bool) -> None:
                     f"(f) authenticated GET {query} is not the stats body: {b[:200]}"
             time.sleep(0.5)
             assert origin.hits_for(warm_get) == 0, "(f) a GET ?url= warmed the cache"
-            assert tune() == tune_before, "(f) a GET ?action=autotune changed the tune"
+            assert forced() == forced_before, \
+                "(f) a GET ?action=autotune changed the tune"
             still_hit(uri, base, tag, "(f) GET mutations")
 
             # (e) authenticated mutations succeed
