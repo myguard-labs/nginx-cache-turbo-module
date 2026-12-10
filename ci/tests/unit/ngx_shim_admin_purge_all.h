@@ -137,6 +137,16 @@ ngx_http_cache_turbo_admin_purge_tag(ngx_http_request_t *r,
     abort();
 }
 
+/* HG-FOR-CONTROL-AUDIT: the audit record lives on the real request's cleanup
+ * chain, which the shim does not model. */
+#define NGX_HTTP_CACHE_TURBO_AUDIT_PURGE_ALL  1
+#define NGX_HTTP_CACHE_TURBO_AUDIT_PURGE_KEY  2
+#define NGX_HTTP_CACHE_TURBO_AUDIT_PURGE_TAG  3
+#define NGX_HTTP_CACHE_TURBO_AUDIT_WARM       4
+#define NGX_HTTP_CACHE_TURBO_AUDIT_WARM_FILE  5
+#define ngx_http_cache_turbo_audit_action(r, a)  ((void) (r), (void) (a))
+#define ngx_http_cache_turbo_audit_count(r, n)   ((void) (r), (void) (n))
+
 static ngx_int_t
 ngx_http_cache_turbo_warm(ngx_http_request_t *r, ngx_str_t *urls,
     ngx_int_t warm_max)
@@ -200,7 +210,7 @@ ngx_sprintf(u_char *buf, const char *fmt, ...)
             && j + 3 < sizeof(converted))
         {
             if (nconv == 2) {
-                fprintf(stderr, "shim ngx_sprintf: too many conversions\n");
+                (void) fprintf(stderr, "shim ngx_sprintf: too many conversions\n");
                 abort();
             }
             conversions[nconv++] = CONV_UI;
@@ -210,28 +220,28 @@ ngx_sprintf(u_char *buf, const char *fmt, ...)
             i += 2;
         } else if (fmt[i] == '%' && fmt[i + 1] == 's') {
             if (nconv == 2) {
-                fprintf(stderr, "shim ngx_sprintf: too many conversions\n");
+                (void) fprintf(stderr, "shim ngx_sprintf: too many conversions\n");
                 abort();
             }
             conversions[nconv++] = CONV_STRING;
             converted[j++] = fmt[i];
             converted[j++] = fmt[++i];
         } else if (fmt[i] == '%') {
-            fprintf(stderr, "shim ngx_sprintf: unsupported format \"%s\"\n",
-                    fmt);
+            (void) fprintf(stderr, "shim ngx_sprintf: unsupported format \"%s\"\n",
+                           fmt);
             abort();
         } else {
             converted[j++] = fmt[i];
         }
     }
     if (fmt[i] != '\0') {
-        fprintf(stderr, "shim ngx_sprintf: converted format overflow\n");
+        (void) fprintf(stderr, "shim ngx_sprintf: converted format overflow\n");
         abort();
     }
     converted[j] = '\0';
 
     if (buf < ngx_test_alloc_start || buf >= ngx_test_alloc_end) {
-        fprintf(stderr, "shim ngx_sprintf: destination outside allocation\n");
+        (void) fprintf(stderr, "shim ngx_sprintf: destination outside allocation\n");
         abort();
     }
     available = (size_t) (ngx_test_alloc_end - buf);
@@ -264,13 +274,13 @@ ngx_sprintf(u_char *buf, const char *fmt, ...)
 
         n = snprintf((char *) buf, available, converted, first, second);
     } else {
-        fprintf(stderr, "shim ngx_sprintf: unsupported conversion order\n");
+        (void) fprintf(stderr, "shim ngx_sprintf: unsupported conversion order\n");
         abort();
     }
     va_end(ap);
 
     if (n < 0 || (size_t) n >= available) {
-        fprintf(stderr, "shim ngx_sprintf: destination allocation overflow\n");
+        (void) fprintf(stderr, "shim ngx_sprintf: destination allocation overflow\n");
         abort();
     }
     return buf + n;

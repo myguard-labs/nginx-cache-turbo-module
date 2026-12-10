@@ -1,5 +1,11 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Feature: every admin request other than GET/HEAD and every location
+       PURGE now writes one notice-level "cache_turbo audit:" line with
+       the action, method, client address, count and final status. The
+       line never contains the key, tag, url, url_file path, query string,
+       cookies or request headers; it needs "error_log ... notice;".
+
     *) Bugfix: when Redis refused the SREM that drops purged members from
        a tag set (for example an ACL user without +srem), a purge by tag
        removed the keys but the tag set could keep listing them, and the

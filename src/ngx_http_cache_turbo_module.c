@@ -5126,7 +5126,7 @@ ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
      * touches the counter. */
     wctx = ngx_pcalloc(sr->pool, sizeof(ngx_http_cache_turbo_ctx_t));
     if (wctx == NULL) {
-        return NGX_ERROR;
+        return NGX_HTTP_CACHE_TURBO_WARM_POSTED_ERROR;
     }
     wctx->warm = 1;
     ngx_http_set_ctx(sr, wctx, ngx_http_cache_turbo_module);
@@ -5175,7 +5175,7 @@ ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
     && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
     if (clcf->test_warm_ctx_fail) {
-        return NGX_ERROR;
+        return NGX_HTTP_CACHE_TURBO_WARM_POSTED_ERROR;
     }
 #endif
 
@@ -5273,7 +5273,7 @@ ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
 
         up = ngx_pnalloc(sr->pool, unparsed_uri_src->len);
         if (up == NULL) {
-            return NGX_ERROR;
+            return NGX_HTTP_CACHE_TURBO_WARM_POSTED_ERROR;
         }
         ngx_memcpy(up, unparsed_uri_src->data, unparsed_uri_src->len);
 
@@ -5921,6 +5921,14 @@ ngx_http_cache_turbo_init(ngx_conf_t *cf)
         return NGX_ERROR;
     }
     *h = ngx_http_cache_turbo_precontent_handler;
+
+    /* HG-FOR-CONTROL-AUDIT: arm the admin/PURGE audit record before ACCESS,
+     * so an allow/deny or auth_basic denial is audited too. */
+    h = ngx_array_push(&cmcf->phases[NGX_HTTP_PREACCESS_PHASE].handlers);
+    if (h == NULL) {
+        return NGX_ERROR;
+    }
+    *h = ngx_http_cache_turbo_audit_preaccess_handler;
 
     if (ngx_http_cache_turbo_filter_chain_init() != NGX_OK) {
         return NGX_ERROR;

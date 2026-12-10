@@ -12,6 +12,7 @@ from __future__ import annotations
 import collections
 import collections.abc
 import contextlib
+import pathlib
 
 # Underscore-prefixed names are NOT re-exported by `import *`, so the
 # private helpers this module actually calls are imported explicitly.
@@ -1709,13 +1710,15 @@ def _basic(user: str, password: str) -> dict:
 
 
 @contextlib.contextmanager
-def _authn_server(ng: Nginx, auth: bool = True) -> collections.abc.Iterator[int]:
+def _authn_server(ng: Nginx, auth: bool = True
+                  ) -> collections.abc.Iterator[tuple[int, pathlib.Path]]:
     """Private one-worker nginx on its own port: zone `authn` served by a
     cached location (/c/) and an autotune location (/ats/), administered at
     /_cache. With auth=True the admin location sits behind core auth_basic
     (access phase, before the module's content handler); the htpasswd file is
     written into the run's temp dir with a {PLAIN} entry. auth=False is the
-    negative-control config (HG-ADMIN-AUTHN-TEST). Shutdown rc is checked."""
+    negative-control config (HG-ADMIN-AUTHN-TEST). Yields (port, root); the
+    notice-level error log is root/error.log. Shutdown rc is checked."""
     import pathlib
     import subprocess
     import sys
@@ -1768,7 +1771,7 @@ def _authn_server(ng: Nginx, auth: bool = True) -> collections.abc.Iterator[int]
                 time.sleep(0.05)
             else:
                 raise AssertionError("isolated admin-authn nginx did not start")
-            yield port
+            yield port, root
         finally:
             failed = sys.exc_info()[0] is not None
             returncode = _stop_admin_server(process)
@@ -1808,7 +1811,7 @@ def _admin_authn_oracles(ng: Nginx, origin: Origin, auth: bool) -> None:
     bad = _basic(_AUTHN_USER, "wrong-password")
     origin.delay = 0.04
     try:
-        with _authn_server(ng, auth) as port:
+        with _authn_server(ng, auth) as (port, _root):
             def tune() -> tuple:
                 s, b, _ = fetch(port, "/_cache", headers=good if auth else None)
                 assert s == 200, f"authenticated stats status {s}"
@@ -2659,6 +2662,176 @@ def _errlog_since(ng: Nginx, offset: int) -> str:
             return fh.read().decode("utf-8", "replace")
     except OSError:
         return ""
+
+
+_AUDIT_TAG = "cache_turbo audit: "
+_AUDIT_FIELDS = ("action", "method", "client", "count", "status")
+_PURGED_FROM_REPLY = object()      # expected count = the reply's "purged"
+
+
+def _audit_lines(text: str) -> list[str]:
+    return [ln for ln in text.splitlines() if _AUDIT_TAG in ln]
+
+
+def _audit_parse(line: str) -> dict[str, str]:
+    """Split the fixed-order audit payload; anything after `status=` (the
+    request context the default http log handler would append) or a missing
+    or reordered field fails here, before any field is compared."""
+    payload = line.split(_AUDIT_TAG, 1)[1].split(" ")
+    keys = [kv.split("=", 1)[0] for kv in payload]
+    assert tuple(keys) == _AUDIT_FIELDS, f"audit field order/shape: {line!r}"
+    return dict(kv.split("=", 1) for kv in payload)
+
+
+def _audit_request(ng: Nginx, path: str, method: str, marker: str,
+                   want: dict[str, object], port: int | None = None,
+                   log: pathlib.Path | None = None) -> tuple[int, str]:
+    """Send one request carrying `marker` in a Cookie, an Authorization and a
+    custom header (the caller also puts it into the query/key/tag/url/path),
+    then require exactly one new audit line with the expected fields and none
+    of the marker bytes. `port`/`log` select another server and its error log
+    (default: the harness server and root/logs/error.log)."""
+    log = log or ng.root / "logs" / "error.log"
+    log0 = log.stat().st_size if log.exists() else 0
+
+    def since() -> str:
+        with log.open("rb") as fh:
+            fh.seek(log0)
+            return fh.read().decode("utf-8", "replace")
+
+    s, b, _ = fetch(port or ng.port, path, method=method, headers={
+        "Cookie": f"sid={marker}-cookie",
+        "Authorization": f"Bearer {marker}-token",
+        "X-Audit-Probe": f"{marker}-header",
+    })
+    assert wait_for(lambda: _audit_lines(since())), \
+        f"{method} {path}: no audit line (status {s}, body {b!r})"
+    time.sleep(0.3)        # a duplicate line would land in this window
+    lines = _audit_lines(since())
+    assert len(lines) == 1, f"{method} {path}: {len(lines)} audit lines: {lines!r}"
+    assert marker not in lines[0], f"audit line leaks request bytes: {lines[0]!r}"
+    got = _audit_parse(lines[0])
+    expect = {"method": method, "client": "127.0.0.1", "status": str(s),
+              **{k: str(v) for k, v in want.items()}}
+    if want.get("count") is _PURGED_FROM_REPLY:
+        expect["count"] = str(json.loads(b)["purged"])
+    assert got == expect, f"{method} {path}: audit {got} != {expect}"
+    return s, b
+
+
+def test_admin_audit_log_lines(ng: Nginx, origin: Origin) -> None:
+    """HG-FOR-CONTROL-AUDIT: every admin mutation and location PURGE writes
+    exactly one NOTICE `cache_turbo audit:` line with action, method, client,
+    count and the final status, and never the key, tag, url, url_file path,
+    query, cookie, Authorization or any header. GET stats reads write none."""
+    assert _errlog_level() in ("notice", "info", "debug"), \
+        f"audit lines are NOTICE; harness error_log level {_errlog_level()!r}"
+    mk = f"audmk{time.time_ns()}"
+    (ng.root / "warm-lists").mkdir(exist_ok=True)
+    list_name = f"{mk}-list.txt"
+    (ng.root / "warm-lists" / list_name).write_text(
+        f"/wc/{mk}-f1\n/wc/{mk}-f2\n")
+    fetch(ng.port, f"/c/{mk}-key")                     # miss -> stored
+    fetch(ng.port, f"/auditp/{mk}-p")                  # miss -> stored
+
+    s, b = _audit_request(ng, f"/_cache?key=/c/{mk}-key&q={mk}", "POST", mk,
+                          {"action": "purge_key", "count": 1})
+    assert (s, json.loads(b)["purged"]) == (200, 1), b
+    s, _ = _audit_request(ng, f"/_cache?tag={mk}-tag", "POST", mk,
+                          {"action": "purge_tag", "count": 0})
+    assert s == 400, s
+    s, b = _audit_request(ng, f"/_cache?url=/c/{mk}-w1,/c/{mk}-w2&q={mk}",
+                          "PUT", mk, {"action": "warm", "count": 2})
+    assert (s, json.loads(b)["warmed"]) == (200, 2), b
+    s, b = _audit_request(ng, f"/_cache_wc?url_file={list_name}", "POST", mk,
+                          {"action": "warm_file", "count": 2})
+    assert (s, json.loads(b)["warmed"]) == (200, 2), b
+    s, _ = _audit_request(ng, f"/_cache_wc?url_file={mk}-missing", "POST", mk,
+                          {"action": "warm_file", "count": 0})
+    assert s == 500, s
+    s, _ = _audit_request(ng, f"/_cache?action=autotune&value=1&q={mk}",
+                          "POST", mk, {"action": "autotune", "count": 1})
+    assert s == 200, s
+    s, _ = _audit_request(ng, f"/_cache?action=autotune&value=1&format={mk}",
+                          "POST", mk, {"action": "autotune", "count": 0})
+    assert s == 400, s
+    s, _ = _audit_request(ng, f"/_cache?nothing={mk}", "POST", mk,
+                          {"action": "unknown", "count": 0})
+    assert s == 400, s
+    s, _ = _audit_request(ng, f"/_cache?q={mk}", "PATCH", mk,
+                          {"action": "unknown", "count": 0, "method": "OTHER"})
+    assert s == 405, s
+    s, b = _audit_request(ng, f"/auditp/{mk}-p?q={mk}", "PURGE", mk,
+                          {"action": "purge", "count": 1})
+    assert (s, json.loads(b)["purged"]) == (200, 1), b
+    # The zone holds at least this freshly stored entry, so the all-purge
+    # drops >= 1; the audit count must equal the reply's "purged".
+    fetch(ng.port, f"/c/{mk}-all")                     # miss -> stored
+    s, b = _audit_request(ng, f"/_cache?all=1&q={mk}", "DELETE", mk,
+                          {"action": "purge_all", "count": _PURGED_FROM_REPLY})
+    assert s == 200 and json.loads(b)["purged"] >= 1, b
+
+    # error_page rewrites r->method to GET before the request is freed; the
+    # line keeps the method the client sent, with the final (400) status.
+    s, b = _audit_request(ng, f"/_cache_auditep?action=autotune&value=1&format={mk}",
+                          "POST", mk, {"action": "autotune", "count": 0})
+    assert (s, b) == (400, "audit-error-page\n"), (s, b)
+    # ACCESS-phase denials run before the admin content handler and the
+    # PURGE precontent: armed in PREACCESS, logged as action=unknown.
+    with _authn_server(ng, True) as (port, root):
+        s, _ = _audit_request(ng, f"/_cache?key=/c/{mk}-k&q={mk}", "POST", mk,
+                              {"action": "unknown", "count": 0},
+                              port=port, log=root / "error.log")
+        assert s == 401, s
+    s, _ = _audit_request(ng, f"/auditpd/{mk}-d?q={mk}", "PURGE", mk,
+                          {"action": "unknown", "count": 0})
+    assert s == 403, s
+
+    # The destination is fixed when the record is armed: the admin location
+    # logs NOTICE to its own file, its error_page target logs only `error`
+    # to another one. The line lands once in the admin file, nowhere else.
+    logs = ng.root / "logs"
+    other0 = {f: (logs / f).stat().st_size if (logs / f).exists() else 0
+              for f in ("audit-other.log", "error.log")}
+    s, b = _audit_request(ng, f"/_cache_auditlog?action=autotune&value=1&format={mk}",
+                          "POST", mk, {"action": "autotune", "count": 0},
+                          log=logs / "audit-admin.log")
+    assert (s, b) == (400, "audit-error-page\n"), (s, b)
+    for f, off in other0.items():
+        with (logs / f).open("rb") as fh:
+            fh.seek(off)
+            moved = _audit_lines(fh.read().decode("utf-8", "replace"))
+        assert moved == [], f"audit line also written to {f}: {moved!r}"
+
+    # Synchronous auto-Vary invalidation: the base key holds nothing (the
+    # entry lives under its variant key), the marker generation bump is the
+    # one purged item, and the audit count equals the reply's.
+    s, _, h = fetch(ng.port, f"/auditp/{mk}-v?v=al",
+                    headers={"Accept-Language": "nl"})
+    assert s == 200, (s, h)
+    s, b = _audit_request(ng, f"/auditp/{mk}-v?q={mk}", "PURGE", mk,
+                          {"action": "purge", "count": 1})
+    assert (s, json.loads(b)["purged"]) == (200, 1), b
+
+    # A warm subrequest that posted but whose later setup failed still runs:
+    # the audit counts it, the reply's "warmed" does not (TEST_FAULTS-only).
+    if ng.fault_injection:
+        s, b = _audit_request(ng, f"/_cache_auditwf?url=/c/{mk}-wf1,/c/{mk}-wf2&q={mk}",
+                              "POST", mk, {"action": "warm", "count": 2})
+        assert (s, json.loads(b)["warmed"]) == (200, 0), b
+
+    # Reads are not audited: plain stats, a stats GET that names mutation
+    # arguments, and HEAD.
+    log0 = _errlog_window_start(ng)
+    for path, method in (("/_cache", "GET"), (f"/_cache?key={mk}", "GET"),
+                         (f"/_cache?action=autotune&value=1&q={mk}", "GET"),
+                         ("/_cache", "HEAD")):
+        s, _, _ = fetch(ng.port, path, method=method)
+        assert s == 200, f"{method} {path} -> {s}"
+    fetch(ng.port, f"/c/{mk}-after")                   # a later request
+    time.sleep(0.3)
+    assert _audit_lines(_errlog_since(ng, log0)) == [], \
+        "a GET/HEAD stats read wrote an audit line"
 
 
 def test_warm_url_file_disabled_without_warm_dir(ng: Nginx, origin: Origin) -> None:
