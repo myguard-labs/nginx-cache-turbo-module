@@ -199,7 +199,7 @@ def php_fpm_template() -> str:
             if not ln.strip().startswith("#")]
     for need in ("try_files $fastcgi_script_name =404;",
                  "fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;",
-                 "disable_symlinks on;",
+                 "disable_symlinks on from=$document_root;",
                  "cache_turbo_require_header ", "fastcgi_pass  unix:"):
         assert any(ln.startswith(need) for ln in live), \
             f"README PHP-FPM template lost {need!r}"
