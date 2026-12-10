@@ -4617,7 +4617,9 @@ def _conf_12(origin_port) -> str:
         # `$scheme$proxy_host$request_uri`) stacked with cache_turbo on its raw
         # default key. /hds/ = suppress off (both layers may store; the
         # X-CT-Bypass header skips only the cache-turbo lookup so the native
-        # layer is reachable); /hdsn/ = suppress on + documented wiring;
+        # layer is reachable); /hdsn/ = suppress on + documented wiring, the same
+        # X-CT-Bypass header reaches the content phase so the test can prove
+        # the native layer answers BYPASS, never HIT, and stores nothing;
         # /hdsk/ = negative control, native key `$host$uri` (collides);
         # /hdn/ = native-only control (proves the native layer can HIT).
         location /hds/ {{
@@ -4633,6 +4635,7 @@ def _conf_12(origin_port) -> str:
             cache_turbo                 main;
             cache_turbo_suppress_native on;
             cache_turbo_valid           30s;
+            cache_turbo_bypass          $http_x_ct_bypass;
             proxy_cache                 ctpstkn;
             proxy_cache_valid           200 1m;
             proxy_no_cache              $cache_turbo_active;

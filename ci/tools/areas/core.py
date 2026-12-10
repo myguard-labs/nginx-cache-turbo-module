@@ -3334,7 +3334,11 @@ def _hd_get(port: int, target: str) -> tuple[int, str]:
 def _hd_oracle(ng: Nginx, origin: Origin, loc: str) -> dict[str, list[str]]:
     """Run every HD_PAIRS pair on `/<loc>/` in both orders. Returns
     {label: [violation, ...]} for pairs where the second request was served
-    another target's entry or the origin did not see it."""
+    another target's entry or the origin did not see it. Each violation
+    starts with its kind: `ref` (origin echo differs from the target sent),
+    `first`/`status`/`contacts`/`rejected`, or `served:<layer>` (wrong echo;
+    layer `native` = X-Native-Cache HIT without X-Cache, `ct` = X-Cache HIT,
+    else `other`)."""
     found: dict[str, list[str]] = {}
     for idx, (label, a_tpl, b_tpl) in enumerate(HD_PAIRS):
         def target(tpl: str, stem: str) -> str:
@@ -3346,7 +3350,13 @@ def _hd_oracle(ng: Nginx, origin: Origin, loc: str) -> dict[str, list[str]]:
         refs = {}
         for side, tpl in (("a", a_tpl), ("b", b_tpl)):
             stem = f"hd{idx:02d}r{side}"
-            status, echo = _hd_get(ng.port, target(tpl, stem))
+            sent = target(tpl, stem)
+            status, echo = _hd_get(ng.port, sent)
+            if status == 200 and echo != sent:
+                # proxy_pass without a URI part forwards the raw target, so
+                # any difference is a rewrite that nginx-vs-nginx hides.
+                found.setdefault(label, []).append(
+                    f"ref: {side}: origin saw {echo!r}, sent {sent!r}")
             refs[side] = (status, norm(echo, stem))
         for order, (x, y) in (("ab", ("a", "b")), ("ba", ("b", "a"))):
             tpls = {"a": a_tpl, "b": b_tpl}
@@ -3359,23 +3369,36 @@ def _hd_oracle(ng: Nginx, origin: Origin, loc: str) -> dict[str, list[str]]:
                      + ", native X-Native-Cache="
                      + hdrs.get("x-native-cache", "-"))
             ref_status, ref_echo = refs[y]
+            if hdrs.get("x-native-cache", "").upper() == "HIT" \
+                    and "x-cache" not in hdrs:
+                kind = "native"
+            elif hdrs.get("x-cache", "").upper() == "HIT":
+                kind = "ct"
+            else:
+                kind = "other"
             bad = []
             if first_status != refs[x][0]:
-                bad.append(f"first {first_status} != reference {refs[x][0]}")
+                bad.append(f"first: {first_status} != reference {refs[x][0]}")
             if status != ref_status:
-                bad.append(f"second status {status} != reference {ref_status}")
+                bad.append(f"status: second {status} != reference {ref_status}")
             elif ref_status == 200:
                 if norm(echo, stem) != ref_echo:
-                    bad.append(f"served echo {norm(echo, stem)!r}, own "
+                    bad.append(f"served:{kind}: echo {norm(echo, stem)!r}, own "
                                f"target echoes {ref_echo!r} ({layer})")
                 if refs[x][1] != ref_echo and seen != 1:
-                    bad.append(f"origin saw {seen} contacts for the second "
+                    bad.append(f"contacts: origin saw {seen} for the second "
                                "request, wanted 1")
             elif seen != 0:
-                bad.append(f"rejected request ({status}) reached the origin")
+                bad.append(f"rejected: request ({status}) reached the origin")
             if bad:
-                found.setdefault(label, []).extend(f"{order}: {m}" for m in bad)
+                found.setdefault(label, []).extend(f"{m} [{order}]" for m in bad)
     return found
+
+
+def _hd_served(found: dict[str, list[str]], layer: str) -> set[str]:
+    """Labels whose violations include a wrong echo served by `layer`."""
+    return {k for k, v in found.items()
+            if any(m.startswith(f"served:{layer}:") for m in v)}
 
 
 def test_origin_target_identity_never_cross_served(ng: Nginx,
@@ -3393,9 +3416,10 @@ def test_origin_target_identity_never_cross_served(ng: Nginx,
     assert not raw, \
         f"raw default key served another origin target: {raw}"
     uri = _hd_oracle(ng, origin, "hdu")
-    missing = sorted(HD_URI_KEY_COLLIDES - set(uri))
+    missing = sorted(HD_URI_KEY_COLLIDES - _hd_served(uri, "ct"))
     assert not missing, \
-        f"$host$uri key control did not collide for {missing}: oracle vacuous"
+        f"$host$uri key control did not serve a wrong cache-turbo echo for " \
+        f"{missing}: oracle vacuous (found {uri})"
 
     base = origin.hits_for("/hd")
     status, _ = _hd_get(ng.port, "")
@@ -3413,7 +3437,8 @@ def test_native_stack_origin_target_identity(ng: Nginx, origin: Origin) -> None:
     HIT is `X-Cache: HIT` (a MISS carries none); a native HIT is
     `X-Native-Cache: HIT` with no origin contact. Non-vacuity: (1) native-only
     `/hdn/` HITs; (2) stacked `/hds/` with the cache-turbo lookup skipped
-    (X-CT-Bypass) shows a native HIT; (3) `/hdsn/` never answers a native HIT;
+    (X-CT-Bypass) shows a native HIT; (3) `/hdsn/` bypassed repeats (X-CT-Bypass, content phase reached) answer
+    native BYPASS/MISS, never HIT, and its native zone stays empty;
     (4) negative control `/hdsk/` (native key `$host$uri`, cache-turbo raw)
     must show the native layer serving the wrong echoed target for the
     dot-segment, %2f and query collisions."""
@@ -3448,11 +3473,21 @@ def test_native_stack_origin_target_identity(ng: Nginx, origin: Origin) -> None:
     assert h.get("x-cache") == "HIT" and contacts == 0, \
         f"stacked /hds/ repeat was not a cache-turbo HIT: {h}"
     h, contacts = native_repeat("hdsn", "sup", "")
-    assert h.get("x-cache") == "HIT" and contacts == 0 \
-        and h.get("x-native-cache") != "HIT", \
-        f"suppress-on /hdsn/ repeat: {h} contacts={contacts}"
+    assert h.get("x-cache") == "HIT" and contacts == 0, \
+        f"suppress-on /hdsn/ repeat was not a cache-turbo HIT: {h}"
+    # A cache-turbo HIT skips the content phase, so the repeat above cannot
+    # show native suppression. A bypassed repeat reaches the content phase
+    # with $cache_turbo_active still 1: native must BYPASS (never HIT).
+    for n in range(3):
+        h, _ = native_repeat("hdsn", f"supb{n}", bypass)
+        assert h.get("x-native-cache") in ("BYPASS", "MISS") \
+            and "x-cache" not in h, \
+            f"suppress-on /hdsn/ bypassed repeat reached native: {h}"
+    stored = [f for f in (ng.root / "pcache_hdsn").rglob("*") if f.is_file()]
+    assert not stored, \
+        f"suppress-on /hdsn/ stored in the native zone: {stored[:3]}"
     ctl = _hd_oracle(ng, origin, "hdsk")
-    missing = sorted(HD_URI_KEY_COLLIDES - set(ctl))
+    missing = sorted(HD_URI_KEY_COLLIDES - _hd_served(ctl, "native"))
     assert not missing, \
-        f"native `$host$uri` key control did not collide for {missing}: " \
-        "native half of the oracle is vacuous"
+        f"native `$host$uri` key control did not serve a wrong native echo " \
+        f"for {missing}: native half of the oracle is vacuous (found {ctl})"
