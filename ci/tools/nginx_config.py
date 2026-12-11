@@ -147,6 +147,10 @@ def trusted_hop_template(indent: str = " " * 12) -> str:
     return "\n".join(indent + ln for ln in lines)
 
 
+# The Redis user the L2 ACL fixture locations (`user=` on cache_turbo_redis)
+# authenticate as; it must equal the user of the README ACL SETUSER template.
+REDIS_ACL_FIXTURE_USER = "cacheturbo"
+
 _REDIS_ACL_BEGIN = "<!-- ct-redis-acl-template:begin -->"
 _REDIS_ACL_END = "<!-- ct-redis-acl-template:end -->"
 
@@ -5474,14 +5478,14 @@ def nginx_config(root: pathlib.Path, port: int, module: pathlib.Path | None,
             cache_turbo_lock_ttl 5s;
             cache_turbo_purge    on;
             cache_turbo_tag      "aclt";
-            cache_turbo_redis    127.0.0.1:{redis_port} prefix=ctacl: db=3 timeout=250ms user=cacheturbo password=aclpw;
+            cache_turbo_redis    127.0.0.1:{redis_port} prefix=ctacl: db=3 timeout=250ms user={REDIS_ACL_FIXTURE_USER} password=aclpw;
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
 
         # Purge/tag-purge/all-purge through the same ACL user.
         location = /_cache_acl {{
             cache_turbo_admin    aclz;
-            cache_turbo_redis    127.0.0.1:{redis_port} prefix=ctacl: db=3 timeout=250ms user=cacheturbo password=aclpw;
+            cache_turbo_redis    127.0.0.1:{redis_port} prefix=ctacl: db=3 timeout=250ms user={REDIS_ACL_FIXTURE_USER} password=aclpw;
             allow 127.0.0.1;
             deny all;
         }}
