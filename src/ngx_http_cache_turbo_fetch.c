@@ -30,12 +30,26 @@ typedef struct {
 } ngx_http_cache_turbo_warm_addr_t;
 
 struct ngx_http_cache_turbo_warm_listen_s {
-    ngx_array_t              addrs;      /* ngx_http_cache_turbo_warm_addr_t */
-    unsigned                 tls:1;      /* a TLS/QUIC listener was skipped */
+    ngx_array_t              addrs;      /* plain listeners:
+                                          * ngx_http_cache_turbo_warm_addr_t */
+#if (NGX_HTTP_SSL)
+    ngx_array_t              tls_addrs;  /* "ssl" listeners, same type */
+    ngx_ssl_t               *ssl;        /* the http{} warm client context */
+#endif
 };
 
 typedef struct ngx_http_cache_turbo_warm_listen_s
     ngx_http_cache_turbo_warm_listen_t;
+
+#if (NGX_HTTP_SSL)
+typedef ngx_ssl_t  ngx_http_cache_turbo_fetch_ssl_t;
+
+/* The warm client's protocols; the peer is this nginx itself. */
+#define NGX_HTTP_CACHE_TURBO_FETCH_PROTOCOLS                                  \
+    (NGX_SSL_TLSv1_2|NGX_SSL_TLSv1_3)
+#else
+typedef void       ngx_http_cache_turbo_fetch_ssl_t;
+#endif
 
 
 #define NGX_HTTP_CACHE_TURBO_FETCH_PHASE_STATUS   0
@@ -64,6 +78,11 @@ typedef struct {
 
     ngx_peer_connection_t                peer;
     ngx_connection_t                    *c;
+#if (NGX_HTTP_SSL)
+    ngx_ssl_t                           *ssl;       /* https only */
+    ngx_str_t                            sni;       /* NUL-terminated; empty
+                                                     * = none (IP literal) */
+#endif
 
     u_char                              *out_pos;   /* request bytes */
     u_char                              *out_last;
@@ -92,12 +111,15 @@ typedef struct {
     unsigned                             collect:1;
     unsigned                             received:1;
     unsigned                             te_chunked:1;
+#if (NGX_HTTP_SSL)
+    unsigned                             tls:1;
+#endif
 } ngx_http_cache_turbo_fetch_t;
 
 
 static const char *ngx_http_cache_turbo_fetch_outcomes[] = {
     "ok", "no_listener", "tls", "invalid", "connect", "malformed", "status",
-    "too_large", "timeout", "aborted", "nomem"
+    "too_large", "timeout", "aborted", "nomem", "handshake"
 };
 
 
@@ -116,29 +138,14 @@ ngx_http_cache_turbo_fetch_outcome_name(ngx_uint_t outcome)
 
 /* ---- listener resolution (postconfiguration) ---- */
 
+/* A listener this HTTP/1.1 client can talk to: plain for an http URL, an
+ * "ssl" one for an https URL. PROXY protocol expects a header this client
+ * does not send; QUIC is UDP. Before nginx 1.25.1 "listen ... http2" on a
+ * plain port meant HTTP/2 prior knowledge only; from 1.25.1 such a port
+ * sniffs the HTTP/2 preface and serves HTTP/1.1 otherwise. An "ssl http2"
+ * port is usable on every version: without ALPN "h2" it serves HTTP/1.1. */
 static ngx_uint_t
-ngx_http_cache_turbo_fetch_listen_tls(ngx_http_listen_opt_t *opt)
-{
-#if (NGX_HTTP_SSL)
-    if (opt->ssl) {
-        return 1;
-    }
-#endif
-#if (NGX_HTTP_V3)
-    if (opt->quic) {
-        return 1;
-    }
-#endif
-    return 0;
-}
-
-
-/* A listener a plain HTTP/1.1 client can talk to. PROXY protocol expects a
- * header this client does not send. Before nginx 1.25.1 "listen ... http2"
- * on a plain port meant HTTP/2 prior knowledge only; from 1.25.1 such a port
- * sniffs the HTTP/2 preface and serves HTTP/1.1 otherwise. */
-static ngx_uint_t
-ngx_http_cache_turbo_fetch_listen_plain(ngx_http_listen_opt_t *opt)
+ngx_http_cache_turbo_fetch_listen_usable(ngx_http_listen_opt_t *opt)
 {
     if (opt->proxy_protocol) {
         return 0;
@@ -148,13 +155,62 @@ ngx_http_cache_turbo_fetch_listen_plain(ngx_http_listen_opt_t *opt)
         return 0;
     }
 #endif
+#if (NGX_HTTP_V3)
+    if (opt->quic) {
+        return 0;
+    }
+#endif
 #if (NGX_HTTP_V2 && nginx_version < 1025001)
-    if (opt->http2) {
+    if (opt->http2
+#if (NGX_HTTP_SSL)
+        && !opt->ssl
+#endif
+       )
+    {
         return 0;
     }
 #endif
     return 1;
 }
+
+
+#if (NGX_HTTP_SSL)
+
+/* One client context per http{} (per configuration cycle): it holds no
+ * per-server state (SNI is per connection, no certificate, no verify). It
+ * lives on cf->pool; OpenSSL's default ciphers, as proxy_ssl_ciphers. */
+static ngx_ssl_t *
+ngx_http_cache_turbo_fetch_ssl_ctx(ngx_conf_t *cf)
+{
+    ngx_ssl_t           *ssl;
+    ngx_pool_cleanup_t  *cln;
+
+    ssl = ngx_pcalloc(cf->pool, sizeof(ngx_ssl_t));
+    if (ssl == NULL) {
+        return NULL;
+    }
+
+    ssl->log = cf->log;
+
+    if (ngx_ssl_create(ssl, NGX_HTTP_CACHE_TURBO_FETCH_PROTOCOLS, NULL)
+        != NGX_OK)
+    {
+        return NULL;
+    }
+
+    cln = ngx_pool_cleanup_add(cf->pool, 0);
+    if (cln == NULL) {
+        ngx_ssl_cleanup_ctx(ssl);
+        return NULL;
+    }
+
+    cln->handler = ngx_ssl_cleanup_ctx;
+    cln->data = ssl;
+
+    return ssl;
+}
+
+#endif
 
 
 /* A wildcard listener is reached on the loopback address of its family.
@@ -192,40 +248,71 @@ ngx_http_cache_turbo_fetch_listen_loopback(ngx_http_conf_port_t *port,
 }
 
 
+static ngx_http_cache_turbo_warm_listen_t *
+ngx_http_cache_turbo_fetch_listen_get(ngx_conf_t *cf,
+    ngx_http_cache_turbo_srv_conf_t *scf)
+{
+    ngx_http_cache_turbo_warm_listen_t  *wl = scf->warm_listen;
+
+    if (wl != NULL) {
+        return wl;
+    }
+
+    wl = ngx_pcalloc(cf->pool, sizeof(ngx_http_cache_turbo_warm_listen_t));
+    if (wl == NULL
+        || ngx_array_init(&wl->addrs, cf->pool, 2,
+                          sizeof(ngx_http_cache_turbo_warm_addr_t))
+           != NGX_OK)
+    {
+        return NULL;
+    }
+
+#if (NGX_HTTP_SSL)
+    if (ngx_array_init(&wl->tls_addrs, cf->pool, 1,
+                       sizeof(ngx_http_cache_turbo_warm_addr_t))
+        != NGX_OK)
+    {
+        return NULL;
+    }
+#endif
+
+    scf->warm_listen = wl;
+
+    return wl;
+}
+
+
+/* *ssl is the http{} context, created by the first "ssl" address. */
 static ngx_int_t
 ngx_http_cache_turbo_fetch_listen_add(ngx_conf_t *cf,
     ngx_http_cache_turbo_srv_conf_t *scf, ngx_http_conf_port_t *port,
-    ngx_http_conf_addr_t *addr)
+    ngx_http_conf_addr_t *addr, ngx_http_cache_turbo_fetch_ssl_t **ssl)
 {
     u_char                              *text;
+    ngx_array_t                         *target;
     ngx_http_listen_opt_t               *opt = &addr->opt;
     ngx_http_cache_turbo_warm_addr_t    *e;
-    ngx_http_cache_turbo_warm_listen_t  *wl = scf->warm_listen;
+    ngx_http_cache_turbo_warm_listen_t  *wl;
 
+    wl = ngx_http_cache_turbo_fetch_listen_get(cf, scf);
     if (wl == NULL) {
-        wl = ngx_pcalloc(cf->pool, sizeof(ngx_http_cache_turbo_warm_listen_t));
-        if (wl == NULL
-            || ngx_array_init(&wl->addrs, cf->pool, 2,
-                              sizeof(ngx_http_cache_turbo_warm_addr_t))
-               != NGX_OK)
-        {
-            return NGX_ERROR;
-        }
-        scf->warm_listen = wl;
+        return NGX_ERROR;
     }
 
-    if (ngx_http_cache_turbo_fetch_listen_tls(opt)) {
-        wl->tls = 1;
-        return NGX_OK;
-    }
-
-    if (!ngx_http_cache_turbo_fetch_listen_plain(opt)
+    if (!ngx_http_cache_turbo_fetch_listen_usable(opt)
         || opt->socklen > (socklen_t) sizeof(ngx_sockaddr_t))
     {
         return NGX_OK;
     }
 
-    e = ngx_array_push(&wl->addrs);
+#if (NGX_HTTP_SSL)
+    target = opt->ssl ? &wl->tls_addrs : &wl->addrs;
+#else
+    (void) ssl;
+    target = &wl->addrs;
+#endif
+
+    e = ngx_array_push(target);
     text = ngx_pnalloc(cf->pool, NGX_SOCKADDR_STRLEN);
     if (e == NULL || text == NULL) {
         return NGX_ERROR;
@@ -237,7 +324,7 @@ ngx_http_cache_turbo_fetch_listen_add(ngx_conf_t *cf,
     if (opt->wildcard
         && !ngx_http_cache_turbo_fetch_listen_loopback(port, e))
     {
-        wl->addrs.nelts--;
+        target->nelts--;
         return NGX_OK;
     }
 
@@ -245,6 +332,18 @@ ngx_http_cache_turbo_fetch_listen_add(ngx_conf_t *cf,
     e->text.data = text;
     e->text.len = ngx_sock_ntop(&e->sockaddr.sockaddr, e->socklen, text,
                                 NGX_SOCKADDR_STRLEN, 1);
+
+#if (NGX_HTTP_SSL)
+    if (opt->ssl && wl->ssl == NULL) {
+        if (*ssl == NULL) {
+            *ssl = ngx_http_cache_turbo_fetch_ssl_ctx(cf);
+            if (*ssl == NULL) {
+                return NGX_ERROR;
+            }
+        }
+        wl->ssl = *ssl;
+    }
+#endif
 
     return NGX_OK;
 }
@@ -273,11 +372,12 @@ ngx_http_cache_turbo_fetch_wanted(ngx_http_core_srv_conf_t *cscf)
 ngx_int_t
 ngx_http_cache_turbo_fetch_listen_init(ngx_conf_t *cf)
 {
-    ngx_uint_t                  p, a, s;
-    ngx_http_conf_port_t       *port;
-    ngx_http_conf_addr_t       *addr;
-    ngx_http_core_srv_conf_t  **server;
-    ngx_http_core_main_conf_t  *cmcf;
+    ngx_uint_t                         p, a, s;
+    ngx_http_conf_port_t              *port;
+    ngx_http_conf_addr_t              *addr;
+    ngx_http_core_srv_conf_t         **server;
+    ngx_http_core_main_conf_t         *cmcf;
+    ngx_http_cache_turbo_fetch_ssl_t  *ssl = NULL;
 
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
     if (cmcf->ports == NULL) {
@@ -294,7 +394,7 @@ ngx_http_cache_turbo_fetch_listen_init(ngx_conf_t *cf)
                     && ngx_http_cache_turbo_fetch_listen_add(cf,
                            server[s]->ctx->srv_conf[
                                ngx_http_cache_turbo_module.ctx_index],
-                           &port[p], &addr[a])
+                           &port[p], &addr[a], &ssl)
                        != NGX_OK)
                 {
                     return NGX_ERROR;
@@ -355,33 +455,113 @@ ngx_http_cache_turbo_fetch_uri_ok(ngx_str_t *uri)
 }
 
 
+/* 1 when one literal server_name of cscf equals host, ASCII
+ * case-insensitively (WS-DIRECTIVES SSRF guard, shared by the merge-time
+ * check in ngx_http_cache_turbo_conf.c and the runtime gate in prepare).
+ * Regex (`~`), wildcard (`*`) and leading-dot names never match; neither
+ * does the implicit "" name, as an empty host never matches. */
+ngx_uint_t
+ngx_http_cache_turbo_warm_host_literal(ngx_http_core_srv_conf_t *cscf,
+    ngx_str_t *host)
+{
+    ngx_str_t               *name;
+    ngx_uint_t               i;
+    ngx_http_server_name_t  *sn;
+
+    sn = cscf->server_names.elts;
+
+    for (i = 0; i < cscf->server_names.nelts; i++) {
+#if (NGX_PCRE)
+        if (sn[i].regex != NULL) {
+            continue;
+        }
+#endif
+        name = &sn[i].name;
+
+        if (name->len != host->len || name->len == 0
+            || name->data[0] == '.' || name->data[0] == '~'
+            || ngx_strlchr(name->data, name->data + name->len, '*') != NULL)
+        {
+            continue;
+        }
+
+        if (ngx_strncasecmp(name->data, host->data, host->len) == 0) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+/* The Host value without its port, bracket-aware for an IPv6 literal (the
+ * ngx_http_upstream_ssl_name() algorithm). name points into host. */
+static void
+ngx_http_cache_turbo_fetch_host_name(ngx_str_t *host, ngx_str_t *name)
+{
+    u_char  *p, *last;
+
+    *name = *host;
+
+    if (name->len == 0) {
+        return;
+    }
+
+    p = name->data;
+    last = name->data + name->len;
+
+    if (*p == '[') {
+        p = ngx_strlchr(p, last, ']');
+        if (p == NULL) {
+            p = name->data;
+        }
+    }
+
+    p = ngx_strlchr(p, last, ':');
+    if (p != NULL) {
+        name->len = p - name->data;
+    }
+}
+
+
+/* The scheme decides the listener: an http URL uses the block's plain
+ * listeners only, an https URL its "ssl" listeners only (no downgrade, no
+ * upgrade). The URL's port is preferred, else the first such listener. */
 static ngx_http_cache_turbo_warm_addr_t *
 ngx_http_cache_turbo_fetch_pick(ngx_http_cache_turbo_fetch_t *f,
-    in_port_t wanted)
+    in_port_t wanted, ngx_uint_t https)
 {
     ngx_uint_t                           i;
+    ngx_array_t                         *a;
     ngx_http_cache_turbo_srv_conf_t     *scf;
     ngx_http_cache_turbo_warm_addr_t    *e;
     ngx_http_cache_turbo_warm_listen_t  *wl;
 
     scf = f->cscf->ctx->srv_conf[ngx_http_cache_turbo_module.ctx_index];
     wl = scf->warm_listen;
+    a = NULL;
 
-    if (wl == NULL || wl->addrs.nelts == 0) {
-        if (wl != NULL && wl->tls) {
-            f->outcome = NGX_HTTP_CACHE_TURBO_FETCH_TLS;
-            f->reason = "the server has only TLS listeners";
+    if (wl != NULL) {
+#if (NGX_HTTP_SSL)
+        a = https ? &wl->tls_addrs : &wl->addrs;
+        f->tls = https ? 1 : 0;
+        f->ssl = wl->ssl;
+#else
+        a = &wl->addrs;
+#endif
+    }
 
-        } else {
-            f->outcome = NGX_HTTP_CACHE_TURBO_FETCH_NO_LISTENER;
-            f->reason = "the server has no plain HTTP listener without "
-                        "proxy_protocol";
-        }
+    if (a == NULL || a->nelts == 0) {
+        f->outcome = NGX_HTTP_CACHE_TURBO_FETCH_NO_LISTENER;
+        f->reason = https ? "the server has no TLS listener without "
+                            "proxy_protocol"
+                          : "the server has no plain HTTP listener without "
+                            "proxy_protocol";
         return NULL;
     }
 
-    e = wl->addrs.elts;
-    for (i = 0; i < wl->addrs.nelts; i++) {
+    e = a->elts;
+    for (i = 0; i < a->nelts; i++) {
         if (e[i].port == wanted) {
             return &e[i];
         }
@@ -428,11 +608,42 @@ ngx_http_cache_turbo_fetch_build(ngx_http_cache_turbo_fetch_t *f,
 }
 
 
+#if (NGX_HTTP_SSL)
+
+/* The TLS server name: name NUL-terminated on the fetch pool, or empty for
+ * an IP literal (RFC 6066 permits no literal IPv4/IPv6 address). */
+static ngx_int_t
+ngx_http_cache_turbo_fetch_sni(ngx_http_cache_turbo_fetch_t *f,
+    ngx_str_t *name)
+{
+    ngx_str_null(&f->sni);
+
+    if (name->len == 0 || name->data[0] == '['
+        || ngx_inet_addr(name->data, name->len) != INADDR_NONE)
+    {
+        return NGX_OK;
+    }
+
+    f->sni.data = ngx_pnalloc(f->pool, name->len + 1);
+    if (f->sni.data == NULL) {
+        return NGX_ERROR;
+    }
+
+    (void) ngx_cpystrn(f->sni.data, name->data, name->len + 1);
+    f->sni.len = name->len;
+
+    return NGX_OK;
+}
+
+#endif
+
+
 /* Everything that can fail before connect(): outcome and reason in f. */
 static ngx_http_cache_turbo_warm_addr_t *
 ngx_http_cache_turbo_fetch_prepare(ngx_http_cache_turbo_fetch_t *f,
     ngx_http_cache_turbo_fetch_req_t *req)
 {
+    ngx_str_t                          name;
     ngx_http_cache_turbo_warm_addr_t  *e;
 
     if (!ngx_http_cache_turbo_fetch_host_ok(&req->host)) {
@@ -449,13 +660,27 @@ ngx_http_cache_turbo_fetch_prepare(ngx_http_cache_turbo_fetch_t *f,
         return NULL;
     }
 
-    if (req->https) {
-        f->outcome = NGX_HTTP_CACHE_TURBO_FETCH_TLS;
-        f->reason = "an https URL is not fetched (no TLS warm client)";
+    /* Runtime SSRF gate: no Host (or TLS server name) byte for a name that
+     * is not a literal server_name of this block is ever sent. */
+    ngx_http_cache_turbo_fetch_host_name(&req->host, &name);
+
+    if (!ngx_http_cache_turbo_warm_host_literal(f->cscf, &name)) {
+        f->outcome = NGX_HTTP_CACHE_TURBO_FETCH_INVALID;
+        f->reason = "the Host is not a literal server_name of this server";
         return NULL;
     }
 
-    e = ngx_http_cache_turbo_fetch_pick(f, req->port ? req->port : 80);
+#if !(NGX_HTTP_SSL)
+    if (req->https) {
+        f->outcome = NGX_HTTP_CACHE_TURBO_FETCH_TLS;
+        f->reason = "this nginx is built without the http_ssl_module";
+        return NULL;
+    }
+#endif
+
+    e = ngx_http_cache_turbo_fetch_pick(f, req->port ? req->port
+                                                     : (req->https ? 443 : 80),
+                                        req->https);
     if (e == NULL) {
         return NULL;
     }
@@ -464,6 +689,9 @@ ngx_http_cache_turbo_fetch_prepare(ngx_http_cache_turbo_fetch_t *f,
                              NGX_HTTP_CACHE_TURBO_WARM_FETCH_HEADER_MAX);
     f->r = ngx_pcalloc(f->pool, sizeof(ngx_http_request_t));
     if (f->in.start == NULL || f->r == NULL
+#if (NGX_HTTP_SSL)
+        || (req->https && ngx_http_cache_turbo_fetch_sni(f, &name) != NGX_OK)
+#endif
         || ngx_http_cache_turbo_fetch_build(f, req) != NGX_OK)
     {
         f->outcome = NGX_HTTP_CACHE_TURBO_FETCH_NOMEM;
@@ -502,6 +730,36 @@ ngx_http_cache_turbo_fetch_log(ngx_http_cache_turbo_fetch_t *f)
 }
 
 
+#if (NGX_HTTP_SSL)
+
+/* Frees the SSL object exactly once, right before the socket closes, on
+ * every path (success, error, deadline, worker exit, mid-handshake).
+ * ngx_ssl_shutdown() skips SSL_shutdown() during a handshake and calls
+ * SSL_free() unless it returns NGX_AGAIN (close_notify could not be sent
+ * yet); the second call is a quiet shutdown and always frees. Its timer
+ * and handlers on c->read go with ngx_close_connection(). */
+static void
+ngx_http_cache_turbo_fetch_tls_close(ngx_connection_t *c, ngx_uint_t ok)
+{
+    if (c->ssl == NULL) {
+        return;
+    }
+
+    c->ssl->no_wait_shutdown = 1;
+
+    if (!ok) {
+        c->ssl->no_send_shutdown = 1;
+    }
+
+    if (ngx_ssl_shutdown(c) == NGX_AGAIN) {
+        c->ssl->no_send_shutdown = 1;
+        (void) ngx_ssl_shutdown(c);
+    }
+}
+
+#endif
+
+
 /* The single exit of a started fetch: releases every resource, then calls
  * the handler, then frees the pool (the handler's result included). Every
  * caller returns right after it. */
@@ -517,6 +775,10 @@ ngx_http_cache_turbo_fetch_finish(ngx_http_cache_turbo_fetch_t *f)
     }
 
     if (f->c != NULL) {
+#if (NGX_HTTP_SSL)
+        ngx_http_cache_turbo_fetch_tls_close(f->c,
+            f->outcome == NGX_HTTP_CACHE_TURBO_FETCH_OK);
+#endif
         ngx_close_connection(f->c);
         f->c = NULL;
     }
@@ -1020,6 +1282,109 @@ ngx_http_cache_turbo_fetch_write(ngx_event_t *wev)
 }
 
 
+#if (NGX_HTTP_SSL)
+
+/* First run of the handshake handler: the TCP connect completed or failed.
+ * Creates the SSL object and sets the server name. */
+static ngx_int_t
+ngx_http_cache_turbo_fetch_tls_start(ngx_http_cache_turbo_fetch_t *f,
+    ngx_connection_t *c)
+{
+    int        err;
+    socklen_t  len;
+
+    err = 0;
+    len = sizeof(int);
+
+    if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, (void *) &err, &len) == -1) {
+        err = ngx_socket_errno;
+    }
+
+    if (err) {
+        (void) ngx_connection_error(c, err, "connect() failed");
+        return ngx_http_cache_turbo_fetch_fail(f,
+                   NGX_HTTP_CACHE_TURBO_FETCH_CONNECT, "connect() failed");
+    }
+
+    if (ngx_ssl_create_connection(f->ssl, c, NGX_SSL_CLIENT) != NGX_OK) {
+        return ngx_http_cache_turbo_fetch_fail(f,
+                   NGX_HTTP_CACHE_TURBO_FETCH_NOMEM,
+                   "the TLS connection could not be created");
+    }
+
+#ifdef SSL_CTRL_SET_TLSEXT_HOSTNAME
+    if (f->sni.len
+        && SSL_set_tlsext_host_name(c->ssl->connection, (char *) f->sni.data)
+           == 0)
+    {
+        ngx_ssl_error(NGX_LOG_ERR, c->log, 0,
+                      "SSL_set_tlsext_host_name(\"%s\") failed", f->sni.data);
+        return ngx_http_cache_turbo_fetch_fail(f,
+                   NGX_HTTP_CACHE_TURBO_FETCH_NOMEM,
+                   "the TLS server name could not be set");
+    }
+#endif
+
+    f->log->action = "SSL handshaking to the warm listener";
+
+    return NGX_OK;
+}
+
+
+/* Read and write handler until the handshake is done. Ours, not nginx's
+ * ngx_ssl_handshake_handler (which ngx_ssl_handshake() installs on
+ * NGX_AGAIN): a graceful worker exit calls the read handler with c->close
+ * set, and only this handler ends the fetch then. */
+static void
+ngx_http_cache_turbo_fetch_handshake(ngx_event_t *ev)
+{
+    ngx_int_t                      rc;
+    ngx_connection_t              *c = ev->data;
+    ngx_http_cache_turbo_fetch_t  *f = c->data;
+
+    if (c->close) {
+        ngx_http_cache_turbo_fetch_end(f, NGX_HTTP_CACHE_TURBO_FETCH_ABORTED,
+                                       "the worker is shutting down");
+        return;
+    }
+
+    if (c->ssl == NULL && ngx_http_cache_turbo_fetch_tls_start(f, c) != NGX_OK)
+    {
+        ngx_http_cache_turbo_fetch_finish(f);
+        return;
+    }
+
+    rc = ngx_ssl_handshake(c);
+
+    if (rc == NGX_AGAIN) {
+        c->read->handler = ngx_http_cache_turbo_fetch_handshake;
+        c->write->handler = ngx_http_cache_turbo_fetch_handshake;
+        return;
+    }
+
+    if (rc != NGX_OK) {
+        ngx_http_cache_turbo_fetch_end(f,
+                                       NGX_HTTP_CACHE_TURBO_FETCH_HANDSHAKE,
+                                       "the TLS handshake failed");
+        return;
+    }
+
+    /* c->recv and c->send are ngx_ssl_recv and ngx_ssl_write now. A posted
+     * event is removed by ngx_close_connection() if the fetch ends first. */
+    f->log->action = NULL;
+    c->read->handler = ngx_http_cache_turbo_fetch_read;
+    c->write->handler = ngx_http_cache_turbo_fetch_write;
+
+    ngx_post_event(c->write, &ngx_posted_events);
+
+    if (c->read->ready) {
+        ngx_post_event(c->read, &ngx_posted_events);
+    }
+}
+
+#endif
+
+
 static void
 ngx_http_cache_turbo_fetch_connect(ngx_http_cache_turbo_fetch_t *f,
     ngx_http_cache_turbo_warm_addr_t *e)
@@ -1055,6 +1420,12 @@ ngx_http_cache_turbo_fetch_connect(ngx_http_cache_turbo_fetch_t *f,
     c->idle = 1;
     c->read->handler = ngx_http_cache_turbo_fetch_read;
     c->write->handler = ngx_http_cache_turbo_fetch_write;
+#if (NGX_HTTP_SSL)
+    if (f->tls) {
+        c->read->handler = ngx_http_cache_turbo_fetch_handshake;
+        c->write->handler = ngx_http_cache_turbo_fetch_handshake;
+    }
+#endif
     f->r->connection = c;
 
     if (rc == NGX_OK) {
@@ -1132,18 +1503,23 @@ ngx_http_cache_turbo_fetch_start(ngx_http_core_srv_conf_t *cscf,
 /* ---- cache_turbo_test_warm_fetch (TEST_FAULTS builds only) ----
  *
  *   cache_turbo_test_warm_fetch sitemap [timeout=<ms>];
- *   cache_turbo_test_warm_fetch page <uri> [timeout=<ms>];
+ *   cache_turbo_test_warm_fetch page <uri> [https] [host=<name>]
+ *                                   [timeout=<ms>];
  *
  * Worker 0 (or the single process) fetches once, 1 ms after start, and logs
  * one notice line with the outcome. "sitemap" fetches this server block's
  * cache_turbo_warm_sitemap URL and collects the body; "page" fetches <uri>
- * with Host = the first server_name and drops the body. */
+ * with Host = the first server_name (or host=, which exists only to drive
+ * the runtime server_name gate) over the block's plain listener, or its
+ * "ssl" listener with "https", and drops the body. */
 
 struct ngx_http_cache_turbo_test_fetch_s {
     ngx_http_core_srv_conf_t  *cscf;
     ngx_str_t                  uri;
+    ngx_str_t                  host;
     ngx_msec_t                 timeout;
     unsigned                   page:1;
+    unsigned                   https:1;
 };
 
 typedef struct ngx_http_cache_turbo_test_fetch_s
@@ -1182,6 +1558,17 @@ ngx_http_cache_turbo_test_warm_fetch(ngx_conf_t *cf, ngx_command_t *cmd,
     }
 
     for ( /* void */ ; i < cf->args->nelts; i++) {
+        if (tf->page && ngx_strcmp(value[i].data, "https") == 0) {
+            tf->https = 1;
+            continue;
+        }
+
+        if (tf->page && ngx_strncmp(value[i].data, "host=", 5) == 0) {
+            tf->host.data = value[i].data + 5;
+            tf->host.len = value[i].len - 5;
+            continue;
+        }
+
         if (ngx_strncmp(value[i].data, "timeout=", 8) != 0) {
             return "has an invalid parameter";
         }
@@ -1273,8 +1660,9 @@ ngx_http_cache_turbo_test_fetch_fire(ngx_event_t *ev)
     req.timeout = tf->timeout;
 
     if (tf->page) {
-        req.host = tf->cscf->server_name;
+        req.host = tf->host.len ? tf->host : tf->cscf->server_name;
         req.uri = tf->uri;
+        req.https = tf->https;
     }
 
     if ((!tf->page

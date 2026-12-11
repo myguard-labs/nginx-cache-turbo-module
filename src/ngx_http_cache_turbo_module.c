@@ -745,7 +745,7 @@ static ngx_command_t  ngx_http_cache_turbo_commands[] = {
     /* WS-FETCH: one loopback warm fetch from worker 0 at start; see
      * ngx_http_cache_turbo_fetch.c. */
     { ngx_string("cache_turbo_test_warm_fetch"),
-      NGX_HTTP_SRV_CONF|NGX_CONF_TAKE123,
+      NGX_HTTP_SRV_CONF|NGX_CONF_1MORE,
       ngx_http_cache_turbo_test_warm_fetch,
       NGX_HTTP_SRV_CONF_OFFSET,
       0,

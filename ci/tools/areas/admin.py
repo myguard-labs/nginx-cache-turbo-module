@@ -3450,7 +3450,8 @@ class _WfOrigin:
             def _route(self):
                 path = self.path
                 if path in ("/ok", "/page-ok", "/wild", "/anon-fetch",
-                            "/client", "/probe"):
+                            "/client", "/probe", "/page-tls", "/ip", "/gate",
+                            "/rej"):
                     self._send(200, _wf_body(4000))
                 elif path in ("/chunked", "/eof"):
                     self.send_response(200)
@@ -3549,6 +3550,30 @@ def _wf_start(ng: Nginx, root: pathlib.Path, conf: str, probe_port: int):
                          + (root / "stderr.log").read_text())
 
 
+def _wf_start_tls(ng: Nginx, root: pathlib.Path, conf: str, probe_port: int):
+    """Like _wf_start, but the listener is ssl: ready = a TCP connect works."""
+    import socket
+    import subprocess
+
+    (root / "logs").mkdir(exist_ok=True)
+    cfg = root / "nginx.conf"
+    cfg.write_text(conf)
+    command = ng.runner + [str(ng.binary), "-p", str(root), "-c", str(cfg)]
+    with (root / "stderr.log").open("w") as stderr:
+        process = spawn_group(command, stdout=subprocess.DEVNULL, stderr=stderr)
+    for _ in range(100):
+        try:
+            socket.create_connection(("127.0.0.1", probe_port), 1).close()
+            return process
+        except OSError:
+            time.sleep(0.05)
+        if process.poll() is not None:
+            break
+    _stop_admin_server(process)
+    raise AssertionError("warm fetch tls nginx did not start:\n"
+                         + (root / "stderr.log").read_text())
+
+
 def _wf_notices(root: pathlib.Path) -> dict:
     found = {}
     path = root / "error.log"
@@ -3566,8 +3591,9 @@ def test_warm_fetch_loopback_outcomes(ng: Nginx) -> None:
     body of exactly 10 MiB is ok, 10 MiB+1 (declared or streamed) is
     too_large, a 301 is a status failure that never follows Location, a 404
     logs [error] and skips the crawl, a held response times out at the
-    configured timeout, an https URL on a plain listener and an ssl-only
-    listener are refused as tls, a proxy_protocol-only listener is
+    configured timeout, an https URL on a plain-only block and an http URL
+    on an ssl-only block are no_listener (the scheme decides the listener,
+    WS-FETCH-TLS), a proxy_protocol-only listener is
     no_listener, a wildcard listener is reached on 127.0.0.1 at the URL's
     port, page mode succeeds, and a graceful SIGQUIT aborts a held fetch
     with exit 0 and no [alert]/[crit]/[emerg]."""
@@ -3679,12 +3705,14 @@ def test_warm_fetch_loopback_outcomes(ng: Nginx) -> None:
             case("wf-clover.test", "sitemap", "too_large", None, "skipped")
             case("wf-streamover.test", "sitemap", "too_large", None, "skipped")
             case("wf-timeout.test", "sitemap", "timeout", None, "skipped")
-            case("wf-https.test", "sitemap", "tls", None, "skipped")
-            assert re.search(r"\[error\].*for server \"wf-https.test\".*failed: tls",
-                             log), "case https-on-plain: no [error] tls line"
-            case("wf-tls.test", "sitemap", "tls", None, "skipped")
-            assert re.search(r"\[error\].*for server \"wf-tls.test\".*failed: tls",
-                             log), "case ssl-only listener: no [error] tls line"
+            case("wf-https.test", "sitemap", "no_listener", None, "skipped")
+            assert re.search(r"\[error\].*for server \"wf-https.test\".*failed: "
+                             r"no_listener", log), \
+                "case https-on-plain: no [error] no_listener line"
+            case("wf-tls.test", "sitemap", "no_listener", None, "skipped")
+            assert re.search(r"\[error\].*for server \"wf-tls.test\".*failed: "
+                             r"no_listener", log), \
+                "case ssl-only listener: no [error] no_listener line"
             case("wf-pp.test", "sitemap", "no_listener", None, "skipped")
             assert re.search(r"\[error\].*for server \"wf-pp.test\".*failed: "
                              r"no_listener", log), \
@@ -3734,6 +3762,187 @@ def test_warm_fetch_loopback_outcomes(ng: Nginx) -> None:
             if failed:
                 log = root / "error.log"
                 print("warm fetch error.log tail:\n"
+                      + (log.read_text(errors="replace")[-3000:]
+                         if log.exists() else "<none>"))
+
+
+def _wft_server(names: str, port: int, origin: int, certs: dict, body: str,
+                extra: str = "") -> str:
+    """WS-FETCH-TLS: one ssl server block proxying to the recording origin,
+    reporting the SNI name and TLS version it saw as X-WF-* headers (an
+    empty value is not sent, so a missing SNI shows as no header)."""
+    return (
+        f"    server {{\n        listen 127.0.0.1:{port} ssl;\n"
+        f"        ssl_certificate {certs['cert']};\n"
+        f"        ssl_certificate_key {certs['key']};\n"
+        f"        server_name {names};\n{extra}{body}\n"
+        "        location / {\n"
+        f"            proxy_pass http://127.0.0.1:{origin};\n"
+        "            proxy_buffering off;\n"
+        "            proxy_set_header Host $http_host;\n"
+        "            proxy_set_header X-WF-Conn $http_connection;\n"
+        "            proxy_set_header X-WF-SNI $ssl_server_name;\n"
+        "            proxy_set_header X-WF-Proto $ssl_protocol;\n"
+        "        }\n    }\n")
+
+
+# nginx 1.22.1 core logs the client-side unrecognized-name alert (112) of an
+# ssl_reject_handshake server at [crit]; 1.31.10 logs it at [error]. This one
+# exact line is the only tolerated [crit] and only in test_warm_fetch_tls.
+_WFT_REJECT_CRIT = "SSL_do_handshake() failed (SSL: error:0A000458:SSL routines"
+
+
+def test_warm_fetch_tls(ng: Nginx) -> None:
+    """WS-FETCH-TLS: the warm fetch client speaks TLS to the block's own ssl
+    listener over loopback. One nginx, one ssl server block per case: a
+    sitemap https URL is ok (crc32 matches) and the origin sees exactly one
+    anonymous GET with Host name:port, SNI = the configured host, TLS 1.2 or
+    1.3, the fixed User-Agent and Connection close; page mode over https is
+    ok with SNI = the server_name; an IP-literal server_name sends no SNI;
+    a page host= that is not a literal server_name is invalid and never
+    reaches the origin; a server that rejects the handshake (unrecognized
+    name) is a handshake failure that never reaches the origin; and a
+    graceful SIGQUIT aborts a held TLS fetch with exit 0, no open socket
+    left and no [alert]/[emerg] (and no [crit] but the one core
+    ssl_reject_handshake line on nginx < 1.31)."""
+    import signal
+    import tempfile
+    import zlib
+
+    load = f"load_module {ng.module};\n" if ng.module else ""
+    node = ng.port + PORT_OFFSETS["warm_fetch_tls_node"]
+    org = ng.port + PORT_OFFSETS["warm_fetch_tls_origin"]
+
+    def sm(name: str, path: str) -> str:
+        return (f"        cache_turbo_warm_sitemap https://{name}:{node}{path};\n"
+                "        cache_turbo_test_warm_fetch sitemap;")
+
+    with tempfile.TemporaryDirectory(prefix="wsf-tls-") as directory:
+        root = pathlib.Path(directory)
+        root.chmod(0o755)
+        certs = gen_tls_certs(root / "certs")
+        servers = [
+            # First block = default server for the SNI-less (IP) fetch.
+            _wft_server("wft-default.test", node, org, certs, ""),
+            _wft_server("wft-ok.test", node, org, certs, sm("wft-ok.test", "/ok")),
+            _wft_server("wft-page.test", node, org, certs,
+                        "        cache_turbo_test_warm_fetch page /page-tls https;"),
+            _wft_server("127.0.0.1", node, org, certs,
+                        "        cache_turbo_test_warm_fetch page /ip https;"),
+            _wft_server("wft-gate.test", node, org, certs,
+                        "        cache_turbo_test_warm_fetch page /gate https "
+                        "host=evil.example;"),
+            _wft_server("wft-rej.test", node, org, certs,
+                        "        cache_turbo_test_warm_fetch page /rej https;",
+                        extra="        ssl_reject_handshake on;\n"),
+            _wft_server("wft-abort.test", node, org, certs,
+                        sm("wft-abort.test", "/abort")),
+        ]
+        conf = (f"{load}pid {root}/nginx.pid;\ndaemon off;\n"
+                f"worker_processes 1;\nerror_log {root}/error.log notice;\n"
+                "events {}\nhttp {\n    access_log off;\n"
+                + "".join(servers) + "}\n")
+        origin = _WfOrigin(org)
+        process = None
+        failed = True
+        try:
+            process = _wf_start_tls(ng, root, conf, node)
+            want = {"wft-ok.test", "wft-page.test", "127.0.0.1",
+                    "wft-gate.test", "wft-rej.test"}
+            deadline = time.time() + 30
+            while time.time() < deadline and not want <= set(_wf_notices(root)):
+                time.sleep(0.1)
+            got = _wf_notices(root)
+            assert want <= set(got), \
+                f"missing warm fetch notices: {sorted(want - set(got))}"
+            log = (root / "error.log").read_text(errors="replace")
+
+            def case(name, mode, outcome, status=None, crawl=None):
+                g = got[name]
+                assert g[0] == mode and g[1] == outcome, \
+                    f"case {name}: want {mode}/{outcome}, got {g}"
+                if status is not None:
+                    assert int(g[2]) == status, f"case {name}: status {g[2]}"
+                if crawl is not None:
+                    assert g[5] == crawl, f"case {name}: crawl {g[5]}"
+                return g
+
+            # T1: sitemap over https.
+            g = case("wft-ok.test", "sitemap", "ok", 200, "ok")
+            assert int(g[3]) == 4000 and g[4] == "%08x" % zlib.crc32(_wf_body(4000)), \
+                f"T1: bytes/crc32 mismatch {g}"
+            seen = origin.seen("/ok")
+            assert len(seen) == 1, f"T1: origin saw {len(seen)} GET /ok"
+            h = seen[0]
+            assert h.get("host") == f"wft-ok.test:{node}", f"T1: Host {h.get('host')!r}"
+            assert h.get("x-wf-sni") == "wft-ok.test", f"T1: SNI {h.get('x-wf-sni')!r}"
+            assert h.get("x-wf-proto") in ("TLSv1.2", "TLSv1.3"), \
+                f"T1: protocol {h.get('x-wf-proto')!r}"
+            assert "cookie" not in h and "authorization" not in h, f"T1: credentials {h}"
+            assert h.get("user-agent") == _WF_UA, f"T1: UA {h.get('user-agent')!r}"
+            assert h.get("x-wf-conn") == "close", f"T1: Connection {h.get('x-wf-conn')!r}"
+
+            # T2: page mode over https.
+            case("wft-page.test", "page", "ok", 200, "-")
+            seen = origin.seen("/page-tls")
+            assert seen, "T2: origin saw no /page-tls"
+            assert seen[0].get("x-wf-sni") == "wft-page.test", \
+                f"T2: SNI {seen[0].get('x-wf-sni')!r}"
+            assert seen[0].get("host") == "wft-page.test", f"T2: Host {seen[0].get('host')!r}"
+
+            # T3: IP-literal server_name sends no SNI.
+            case("127.0.0.1", "page", "ok", 200, "-")
+            seen = origin.seen("/ip")
+            assert seen, "T3: origin saw no /ip"
+            assert not seen[0].get("x-wf-sni"), f"T3: SNI {seen[0].get('x-wf-sni')!r}"
+
+            # T4: a host that is not a literal server_name is refused.
+            case("wft-gate.test", "page", "invalid", None, "-")
+            assert re.search(r"\[warn\].*for server \"wft-gate.test\".*failed: invalid",
+                             log), "T4: no [warn] invalid line"
+            assert not origin.seen("/gate"), "T4: /gate reached the origin"
+
+            # T5: handshake rejected by the server.
+            case("wft-rej.test", "page", "handshake", None, "-")
+            assert re.search(r"\[warn\].*for server \"wft-rej.test\".*failed: handshake",
+                             log), "T5: no [warn] handshake line"
+            assert not origin.seen("/rej"), "T5: /rej reached the origin"
+
+            # T6: SIGQUIT aborts a held TLS fetch.
+            for name, event in origin.holds.items():
+                if name != "abort":
+                    event.set()
+            assert "wft-abort.test" not in got, "T6: abort case finished before SIGQUIT"
+            deadline = time.time() + 10
+            while time.time() < deadline and not origin.seen("/abort"):
+                time.sleep(0.05)
+            assert origin.seen("/abort"), "T6: fetch never reached origin"
+            process.send_signal(signal.SIGQUIT)
+            deadline = time.time() + 10
+            while time.time() < deadline and "wft-abort.test" not in _wf_notices(root):
+                time.sleep(0.05)
+            aborted = _wf_notices(root).get("wft-abort.test")
+            origin.holds["abort"].set()
+            assert aborted and aborted[1] == "aborted", f"T6: got {aborted}"
+            returncode = process.wait(timeout=15)
+            assert returncode == 0, f"T6: exit {returncode}"
+
+            log = (root / "error.log").read_text(errors="replace")
+            for line in log.splitlines():
+                for level in ("[alert]", "[emerg]"):
+                    assert level not in line, f"{level} in error.log:\n{line}"
+                if "[crit]" in line:
+                    assert _WFT_REJECT_CRIT in line and "alert number 112" in line, \
+                        f"unexpected [crit] in error.log:\n{line}"
+            assert "open socket" not in log, f"open socket left:\n{log[-2000:]}"
+            failed = False
+        finally:
+            origin.stop()
+            if process is not None:
+                _stop_admin_server(process)
+            if failed:
+                log = root / "error.log"
+                print("warm fetch tls error.log tail:\n"
                       + (log.read_text(errors="replace")[-3000:]
                          if log.exists() else "<none>"))
 

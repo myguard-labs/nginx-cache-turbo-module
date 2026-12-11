@@ -15,6 +15,7 @@
 
 #include "ngx_http_cache_turbo_module.h"
 #include "ngx_http_cache_turbo_internal.h"
+#include "ngx_http_cache_turbo_fetch.h"
 
 /* R5-1 (perf-microtier-hitpath): default-hide every symbol this TU defines
  * so a module-internal call becomes a direct call instead of a PLT-indirect
@@ -2020,44 +2021,20 @@ ngx_http_cache_turbo_authority_warn(ngx_conf_t *cf)
 
 
 /* WS-DIRECTIVES (SSRF guard): 1 when one literal server_name of the server
- * block being merged equals the sitemap URL host, ASCII case-insensitively.
- * cf->ctx->srv_conf is that server's during every merge_loc_conf call
- * (ngx_http_merge_servers sets it before the server-level merge and
- * ngx_http_merge_locations keeps it), so a location sees its own server.
- * Regex (`~`), wildcard (`*`) and leading-dot names never match; neither
- * does the implicit "" name, since the parsed host is never empty. */
+ * block being merged equals the sitemap URL host, ASCII case-insensitively
+ * (ngx_http_cache_turbo_warm_host_literal(), the predicate the warm fetch
+ * also applies at runtime). cf->ctx->srv_conf is that server's during every
+ * merge_loc_conf call (ngx_http_merge_servers sets it before the
+ * server-level merge and ngx_http_merge_locations keeps it), so a location
+ * sees its own server. Regex (`~`), wildcard (`*`) and leading-dot names
+ * never match; neither does the implicit "" name, since the parsed host is
+ * never empty. */
 static ngx_uint_t
 ngx_http_cache_turbo_warm_sitemap_host_ok(ngx_conf_t *cf, ngx_str_t *host)
 {
-    ngx_str_t                 *name;
-    ngx_uint_t                 i;
-    ngx_http_server_name_t    *sn;
-    ngx_http_core_srv_conf_t  *cscf;
-
-    cscf = ngx_http_conf_get_module_srv_conf(cf, ngx_http_core_module);
-    sn = cscf->server_names.elts;
-
-    for (i = 0; i < cscf->server_names.nelts; i++) {
-#if (NGX_PCRE)
-        if (sn[i].regex != NULL) {
-            continue;
-        }
-#endif
-        name = &sn[i].name;
-
-        if (name->len != host->len || name->len == 0
-            || name->data[0] == '.' || name->data[0] == '~'
-            || ngx_strlchr(name->data, name->data + name->len, '*') != NULL)
-        {
-            continue;
-        }
-
-        if (ngx_strncasecmp(name->data, host->data, host->len) == 0) {
-            return 1;
-        }
-    }
-
-    return 0;
+    return ngx_http_cache_turbo_warm_host_literal(
+               ngx_http_conf_get_module_srv_conf(cf, ngx_http_core_module),
+               host);
 }
 
 

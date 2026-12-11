@@ -77,9 +77,10 @@ import test_runtime_base as base
 # HG-CARD-BYPASS-STORE-FLOOD registers test_bypass_store_flood_bounded: 644 -> 645.
 # WS-DIRECTIVES registers 4 warm_sitemap/_interval/_rate config tests: 645 -> 649.
 # WS-FETCH registers 2 TEST_FAULTS warm fetch client tests: 649 -> 651.
+# WS-FETCH-TLS registers test_warm_fetch_tls: 651 -> 652.
 ROSTER = {
-    "count": 651,
-    "sha256": "98a4bea25f7f0e84cae1db31e1496c934ad614b24dff9a2ac7946a06e50b9d77",
+    "count": 652,
+    "sha256": "3a8db3dc9694d9406803aa09a184c15e0935f0dd74bef2846ea1ec673244f6c1",
 }
 
 PROBE = r"""

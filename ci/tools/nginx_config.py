@@ -126,6 +126,8 @@ PORT_OFFSETS: dict[str, int] = {
     "warm_fetch_tls": 48,
     "warm_fetch_pp": 49,
     "warm_fetch_origin": 50,
+    "warm_fetch_tls_node": 51,    # WS-FETCH-TLS test_warm_fetch_tls()
+    "warm_fetch_tls_origin": 52,
     "admin_authn": 60,           # test_admin_behind_auth_basic() isolated server
     # test_l2_redis_acl_least_privilege(): private node with a fresh worker.
     "l2_acl_node": 61,

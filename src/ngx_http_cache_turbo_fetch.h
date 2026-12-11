@@ -4,11 +4,13 @@
  *
  * Loopback warm fetch (WARM-SITEMAP, row WS-FETCH).
  *
- * Fetches one URL of a server block from that server's own plain-HTTP
- * listener, as an anonymous client: "GET <uri> HTTP/1.1" with only Host,
- * a fixed User-Agent and "Connection: close". No cookie, authorization,
- * Accept-Encoding or forwarded header is ever sent, and no redirect is
- * followed. Include it after ngx_http_cache_turbo_module.h.
+ * Fetches one URL of a server block from that server's own listener, as an
+ * anonymous client: "GET <uri> HTTP/1.1" with only Host, a fixed User-Agent
+ * and "Connection: close". No cookie, authorization, Accept-Encoding or
+ * forwarded header is ever sent, and no redirect is followed. An http URL
+ * uses the block's plain listeners only, an https URL its own "ssl"
+ * listeners only (row WS-FETCH-TLS). Include it after
+ * ngx_http_cache_turbo_module.h.
  *
  * Contract:
  *   - ngx_http_cache_turbo_fetch_start() returns NGX_OK when the handler
@@ -21,11 +23,20 @@
  *     sitemap), WARM_PAGE_MAX bytes otherwise (a page, read and dropped).
  *     A body of exactly the cap is accepted; one byte more is TOO_LARGE.
  *   - One deadline (req->timeout, 0 = WARM_FETCH_TIMEOUT) covers connect,
- *     send and the whole response.
+ *     the TLS handshake, send and the whole response.
  *   - A collected body (result->body) lives in the fetch pool and is freed
  *     when the handler returns: copy it to keep it.
  *   - A failure is logged once, naming the server: at [error] for a
  *     collected fetch and for NO_LISTENER / TLS, at [warn] for a page.
+ *   - req->host must come from configuration (a validated
+ *     cache_turbo_warm_sitemap host or the block's server_name), never from
+ *     a fetched document. Its name without the port must also be a literal
+ *     server_name of cscf, else the fetch ends INVALID before any socket
+ *     exists, so no Host or TLS server name for a foreign name is ever sent.
+ *   - https: TLS 1.2/1.3 client, SNI = the Host name without the port (none
+ *     for an IP literal), no ALPN, no session reuse and no peer
+ *     verification: the peer is always this nginx's own listener, resolved
+ *     at postconfiguration, never an address taken from a URL.
  */
 
 #ifndef NGX_HTTP_CACHE_TURBO_FETCH_H
@@ -34,8 +45,8 @@
 /* result->outcome */
 #define NGX_HTTP_CACHE_TURBO_FETCH_OK            0
 #define NGX_HTTP_CACHE_TURBO_FETCH_NO_LISTENER   1  /* no usable listener */
-#define NGX_HTTP_CACHE_TURBO_FETCH_TLS           2  /* https URL or TLS-only
-                                                     * listeners: refused */
+#define NGX_HTTP_CACHE_TURBO_FETCH_TLS           2  /* https URL but no
+                                                     * http_ssl_module */
 #define NGX_HTTP_CACHE_TURBO_FETCH_INVALID       3  /* bad host or uri */
 #define NGX_HTTP_CACHE_TURBO_FETCH_CONNECT       4  /* connect/send failed or
                                                      * reset before a byte */
@@ -46,6 +57,7 @@
 #define NGX_HTTP_CACHE_TURBO_FETCH_TIMEOUT       8  /* deadline passed */
 #define NGX_HTTP_CACHE_TURBO_FETCH_ABORTED       9  /* worker shutting down */
 #define NGX_HTTP_CACHE_TURBO_FETCH_NOMEM        10
+#define NGX_HTTP_CACHE_TURBO_FETCH_HANDSHAKE    11  /* TLS handshake failed */
 
 typedef struct {
     ngx_str_t                host;       /* literal Host value: host or
@@ -54,7 +66,7 @@ typedef struct {
     in_port_t                port;       /* preferred listener port; 0 =
                                           * scheme default */
     ngx_msec_t               timeout;    /* 0 = WARM_FETCH_TIMEOUT */
-    unsigned                 https:1;    /* refused: TLS */
+    unsigned                 https:1;    /* own ssl listener, TLS */
     unsigned                 collect:1;  /* keep the body (sitemap) */
 } ngx_http_cache_turbo_fetch_req_t;
 
@@ -73,6 +85,8 @@ ngx_int_t ngx_http_cache_turbo_fetch_start(ngx_http_core_srv_conf_t *cscf,
     ngx_http_cache_turbo_fetch_req_t *req,
     ngx_http_cache_turbo_fetch_pt handler, void *data);
 const char *ngx_http_cache_turbo_fetch_outcome_name(ngx_uint_t outcome);
+ngx_uint_t ngx_http_cache_turbo_warm_host_literal(
+    ngx_http_core_srv_conf_t *cscf, ngx_str_t *host);
 
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
     && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
