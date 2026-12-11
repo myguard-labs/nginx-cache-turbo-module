@@ -16,8 +16,9 @@
  * regained during the fetch re-arms as a takeover and the next crawl runs),
  * boundary (interval 0 never re-arms), negative (lost and not regained, lost
  * again after the regain, a newer generation, a worker that is exiting, a
- * stale owner flag while another worker holds the lease: never re-armed, and
- * a stopped crawl never fetches again).
+ * stale owner flag while another worker holds the lease, a record whose
+ * generation or owner_gen alone no longer matches while owner is still ours:
+ * never re-armed, and a stopped crawl never fetches again).
  *
  *   make -C ci/tests/unit check-crawl-lease   (needs a configured nginx tree)
  */
@@ -570,6 +571,51 @@ test_stale_owner_flag(void)
 }
 
 
+/* The lease record still names this worker, but one of its generation
+ * fields no longer matches: lease_check requires all three of owner,
+ * owner_gen and generation, so each field alone must disarm the re-arm. The
+ * owner flag stays set and the record's owner stays ours, so only the
+ * generation checks can refuse. */
+static void
+test_stale_record_generation(void)
+{
+    setup("stale_record_generation", 60);
+
+    ngx_http_cache_turbo_crawl_unit_stop(&test_unit, "superseded");
+    test_rec.generation = TEST_GEN + 1;
+    CHECK(test_crawler.owner == 1, "precondition: owner flag still set");
+    CHECK(test_rec.owner == TEST_PID, "precondition: record owner is ours");
+    CHECK(test_rec.owner_gen == TEST_GEN, "precondition: owner_gen intact");
+
+    complete_fetch(NGX_HTTP_CACHE_TURBO_FETCH_OK);
+
+    CHECK(test_unit.crawl == NULL, "stopped crawl did not end");
+    CHECK(!test_unit.timer.timer_set,
+          "re-armed against a record of another generation");
+    teardown();
+}
+
+
+static void
+test_stale_owner_gen(void)
+{
+    setup("stale_owner_gen", 60);
+
+    ngx_http_cache_turbo_crawl_unit_stop(&test_unit, "superseded");
+    test_rec.owner_gen = TEST_GEN - 1;
+    CHECK(test_crawler.owner == 1, "precondition: owner flag still set");
+    CHECK(test_rec.owner == TEST_PID, "precondition: record owner is ours");
+    CHECK(test_rec.generation == TEST_GEN, "precondition: generation intact");
+
+    complete_fetch(NGX_HTTP_CACHE_TURBO_FETCH_OK);
+
+    CHECK(test_unit.crawl == NULL, "stopped crawl did not end");
+    CHECK(!test_unit.timer.timer_set,
+          "re-armed against a lease taken in another generation");
+    teardown();
+}
+
+
 int
 main(void)
 {
@@ -586,6 +632,8 @@ main(void)
     test_superseded_generation();
     test_regained_but_exiting();
     test_stale_owner_flag();
+    test_stale_record_generation();
+    test_stale_owner_gen();
 
     if (failures != 0) {
         (void) fprintf(stderr, "test_crawl_lease: %d of %d checks FAILED\n",

@@ -4286,7 +4286,7 @@ def test_warm_crawl_pipeline(ng: Nginx) -> None:
     gzip sitemaps: T10 URL form .xml.gz, T11 path form, T12 bomb (one
     GZIP_TOO_LARGE, never the plain TOO_LARGE), T13 index with one corrupt
     gzip child (GZIP_CORRUPT, failed=1), T14 name/body mismatch both ways.
-    WS-PATH-HOST-LITERAL T15-T16: a path-form <loc> host is any literal
+    WS-PATH-HOST-LITERAL T18-T19: a path-form <loc> host is any literal
     server_name of the block (_wc_path_hosts)."""
     import gzip
     import tempfile
@@ -4407,20 +4407,20 @@ def test_warm_crawl_pipeline(ng: Nginx) -> None:
         finally:
             node.close(failed)
 
-    # WS-PATH-HOST-LITERAL T15: any literal server_name of the block is a
+    # WS-PATH-HOST-LITERAL T18: any literal server_name of the block is a
     # path-form <loc> host, the second one included; foreign, prefix and
     # extension hosts stay dropped.
     _wc_path_hosts(
-        ng, "T15", "warm.test alias.test",
+        ng, "T18", "warm.test alias.test",
         [("warm.test", "/p/w1"), ("alias.test", "/p/a1"),
          ("ALIAS.Test", "/p/a2"), ("foreign.test", "/p/f1"),
          ("alias.test.evil", "/p/f2"), ("alias.tes", "/p/f3")],
         [("warm.test", "/p/w1"), ("alias.test", "/p/a1"),
          ("alias.test", "/p/a2")], 3)
-    # T16: regex, wildcard and leading-dot names (one first in the list) are
+    # T19: regex, wildcard and leading-dot names (one first in the list) are
     # never a crawl host; the literal names still are.
     _wc_path_hosts(
-        ng, "T16", "~^re[0-9]+\\.test$ *.wild.test warm.test .dot.test "
+        ng, "T19", "~^re[0-9]+\\.test$ *.wild.test warm.test .dot.test "
         "alias.test",
         [("re1.test", "/p/r1"), ("x.wild.test", "/p/x1"),
          ("y.dot.test", "/p/d1"), ("dot.test", "/p/d2"),
