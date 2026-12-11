@@ -1360,7 +1360,8 @@ ngx_http_cache_turbo_fetch_read(ngx_event_t *rev)
         }
     }
 
-    ngx_post_event(rev, &ngx_posted_events);
+    /* next loop pass: epoll and timers run before the next burst */
+    ngx_post_event(rev, &ngx_posted_next_events);
 }
 
 
