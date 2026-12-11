@@ -2840,7 +2840,12 @@ def test_warm_max_counts_posted_failures(ng: Nginx, origin: Origin) -> None:
     budget. /_cache_wmpf (warm_max 2 + post-setup fault) given 4 URLs replies
     warmed=0, audits count=2 and the origin sees exactly 2 fetches, not 4.
     Control: /_cache_wmpc (warm_max 2, no fault) gives warmed=2, count=2 and 2
-    origin fetches."""
+    origin fetches.
+    HG-WARM-MAX-POSTED-MIXED-URLFILE: the same bound through ?url_file= with a
+    list that interleaves pre-post rejects (relative, no leading '/', '..'
+    segment, decoded NUL, raw space) BEFORE and BETWEEN valid URIs: the rejects
+    never consume the budget, so the first two valid URIs (and only those) are
+    posted: action=warm_file count=2, origin hits 2, warmed 0 (fault) / 2 (control)."""
     for loc, want_warmed in (("/_cache_wmpc", 2), ("/_cache_wmpf", 0)):
         tag = f"wmp{loc[-1]}-{time.time_ns()}"
         uris = [f"/c/{tag}-{i}" for i in range(4)]
@@ -2853,6 +2858,29 @@ def test_warm_max_counts_posted_failures(ng: Nginx, origin: Origin) -> None:
         time.sleep(0.5)                 # let any (wrongly) extra posts land
         assert origin.hits_for(tag) == base + 2, \
             f"{loc}: origin saw {origin.hits_for(tag) - base} hits, expected 2"
+
+    lists = ng.root / "warm-lists"
+    lists.mkdir(exist_ok=True)
+    for loc, want_warmed in (("/_cache_wmpc", 2), ("/_cache_wmpf", 0)):
+        tag = f"wmu{loc[-1]}-{time.time_ns()}"
+        entries = [f"rel-{tag}", f"/c/{tag}-0", "not/abs",
+                   f"/c/{tag}/../x", f"/c/{tag}%00x", f"/c/{tag}-bad y",
+                   f"/c/{tag}-1", f"/c/{tag}-2", f"/c/{tag}-3"]
+        (lists / f"{tag}.txt").write_text("\n".join(entries) + "\n")
+        base = origin.hits_for(tag)
+        s, b = _audit_request(ng, f"{loc}?url_file={tag}.txt&q={tag}",
+                              "POST", tag, {"action": "warm_file", "count": 2})
+        assert (s, json.loads(b)["warmed"]) == (200, want_warmed), \
+            (loc, "url_file", s, b)
+        assert wait_for(lambda t=tag, b0=base: origin.hits_for(t) >= b0 + 2), \
+            f"{loc} url_file: posted warm subrequests never reached origin"
+        time.sleep(0.5)
+        assert origin.hits_for(tag) == base + 2, \
+            f"{loc} url_file: origin saw {origin.hits_for(tag) - base} hits, expected 2"
+        for i, want in enumerate((1, 1, 0, 0)):
+            got = origin.hits_for(f"{tag}-{i}")
+            assert got == want, \
+                f"{loc} url_file: {tag}-{i} fetched {got}x, expected {want}"
 
 
 def test_warm_url_file_disabled_without_warm_dir(ng: Nginx, origin: Origin) -> None:
