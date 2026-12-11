@@ -767,7 +767,8 @@ class RealMap(unittest.TestCase):
             self.assertNotIn("warning_baseline", "\n".join(self.plan(f)), f)
 
     def test_docs_only_selects_nothing(self):
-        r = sh("--dry-run", "--files", "README.md", "docs/anything.md", "CHANGES")
+        # README.md is mapped (ci/tools/lint-readme-metrics.py), so it is not docs-only.
+        r = sh("--dry-run", "--files", "docs/anything.md", "CHANGES")
         self.assertIn("nothing to run", r.stdout)
         self.assertNotIn("PLAN", r.stdout)
 
