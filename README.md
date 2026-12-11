@@ -228,6 +228,7 @@ a no-op prints exactly the same clean line as one that passes.
     established](#what-keepalive-buys--and-what-is-not-established)
   - [memcached L2 (alternative backend)](#memcached-l2-alternative-backend)
 - [Building & the stack](#building--the-stack)
+  - [Memory ordering and `--with-libatomic`](#memory-ordering-and---with-libatomic)
 - [Benchmarking](#benchmarking)
 - [License](#license)
 
@@ -3392,6 +3393,22 @@ $ apt install angie-module-http-cache-turbo
   http-cache-turbo](https://deb.myguard.nl/nginx/modules-synopsis/http-cache-turbo/)
 - **Writeup:** [nginx-cache-turbo — a built-in page
   cache](https://deb.myguard.nl/articles/nginx-cache-turbo/)
+
+### Memory ordering and `--with-libatomic`
+
+The zone mutex (`ngx_shmtx`) and the counters the module reads under it
+(breaker publish order, the per-scrape vhost <= zone bound in the stats
+output) rely on nginx's atomic compare-and-swap acting as a full barrier. A
+default nginx/Angie build gets that on every architecture, from GCC `__sync`
+builtins or nginx's native atomics.
+
+`./configure --with-libatomic` replaces them with libatomic_ops: plain
+`AO_compare_and_swap` and an empty `AO_nop()` for `ngx_memory_barrier()`. On
+x86/amd64 the plain CAS is still a locked `cmpxchg` (a full barrier), so that
+combination is fine. On weakly ordered CPUs such as aarch64 it is a relaxed
+CAS with no acquire/release, so zone-mutex protected state and the
+guarantees above are not backed. `--with-libatomic` on such CPUs is
+**unsupported**; build without it.
 
 ## Benchmarking
 
