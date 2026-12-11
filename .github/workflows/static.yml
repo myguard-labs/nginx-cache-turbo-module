@@ -1,4 +1,4 @@
-# sync-sha: 230a7219fb59dabb097eca4914094909ee105bfb105b5790b39df855527909c3
+# sync-sha: 780ef8eb7d433de1d7648cbd29298155f326c1365df9f4f0770cfdff4559858f
 name: Static
 
 # Lane L-static (CI-L5): lint, validation, security scanners, fuzz regression
@@ -316,6 +316,7 @@ jobs:
           bash ci/tools/lint-ci-ports.sh
           python3 ci/tools/lint-orphan-tests.py
           python3 ci/tools/lint-doc-preset-count.py
+          python3 ci/tools/lint-readme-metrics.py
           # P4-2-s3a: the admin reply buffers size themselves from a
           # hand-maintained fixed term that had drifted 237 bytes BELOW the
           # prose it must render. Measures it against the format string instead.

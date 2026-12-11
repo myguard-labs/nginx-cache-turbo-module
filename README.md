@@ -3064,6 +3064,27 @@ Every sample is labelled by `zone`, so one job can scrape many zones. Metrics:
 | `cache_turbo_key_nodes_created_total` | counter | New key nodes inserted into the zone, whether or not a body is ever stored. A rate far above stores means unique-key churn. |
 | `cache_turbo_vhost_key_nodes_created_total` | counter | The same new key nodes per canonical vhost (labels `zone`, `vhost`), attributed to the vhost of the request that created them. Creations without a vhost binding count only in the zone total, so in every scrape the sum over vhosts is at most `cache_turbo_key_nodes_created_total` until a counter wraps (32-bit builds only). |
 | `cache_turbo_used_bytes` | gauge | Slab bytes currently charged for cached payload and metadata in this zone. Excludes fixed per-zone init overhead (the zone's own control block and the W-TinyLFU sketch), which is allocated once and never freed. This is the **demand** side of the zone's memory: the gap between it and the zone's configured size is slab fragmentation plus allocator bin rounding, so watching the two together tells you whether a zone that is evicting is genuinely full or merely fragmented. |
+| `cache_turbo_zone_size_bytes` | gauge | Configured shared-memory zone size in bytes. |
+| `cache_turbo_zone_reserved_bytes` | gauge | Zone bytes reserved by slab pages and allocator metadata (includes fixed zone overhead and bin slack). |
+| `cache_turbo_entries` | gauge | Resident L1 nodes in this zone, including entries, counters and Vary markers. |
+| `cache_turbo_markers` | gauge | Live count of L1 auto-Vary marker nodes resident in this zone (0 gates the vary-marker probe off). |
+| `cache_turbo_zone_alloc_failures_total` | counter | Payload and metadata allocations that failed after eviction retries were exhausted. |
+| `cache_turbo_stores_total` | counter | Cache objects stored in L1 after a complete response was captured (excludes Vary markers, refused and rolled-back stores). |
+| `cache_turbo_refresh_successes_total` | counter | Background refresh subrequests (non-5xx) that ended with the entry stored or freshened (admin warm excluded). |
+| `cache_turbo_refresh_failures_total` | counter | Background refresh subrequests that ended with a 5xx or without storing or freshening the entry (admin warm excluded). |
+| `cache_turbo_bg_inflight` | gauge | Background-refresh subrequests currently in flight for this zone (`cache_turbo_background_update_max` cap). |
+| `cache_turbo_admission_refused_total` | counter | New entries refused by W-TinyLFU admission control (`cache_turbo_zone ... admission=on`). |
+| `cache_turbo_sketch_gen` | gauge | W-TinyLFU sketch aging generation (full incremental halving laps completed so far; 0 = never aged or no sketch). |
+| `cache_turbo_sketch_bumps_total` | counter | Lifetime W-TinyLFU sketch increments (0 on a live zone means the sketch was never allocated). |
+| `cache_turbo_varidx_drops_total` | counter | Auto-Vary variant-index writes dropped before reaching the transport at store time (self-heals on the next hit). |
+| `cache_turbo_tag_index_drops_total` | counter | Purge-by-tag index writes dropped before reaching the transport at store time (no self-heal; a later purge of the tag will not invalidate the affected object until its own TTL). |
+| `cache_turbo_tag_cap_drops_total` | counter | Tags silently dropped from the purge-by-tag index because a response named more than the per-object tag cap of distinct tags (no self-heal; a later purge of a dropped tag will not invalidate the affected object until its own TTL). |
+| `cache_turbo_l2_lookup_errors_total` | counter | Requests where any L2 object or Vary marker `GET` (lookup or cold-wait re-poll) failed or could not be launched (connect, timeout, protocol or other error); counted once per request, whatever serves the response. |
+| `cache_turbo_l2_store_errors_total` | counter | L2 object and Vary marker `SET`s that failed after the write-through was issued. |
+| `cache_turbo_l2_backoff_skips_total` | counter | L2 `GET`s (object or Vary marker, once per request) and `SET`s (once per op) skipped while the connect backoff window was open; a skipped attempt is never a lookup error, a later failed one can be. |
+| `cache_turbo_vhost_registry_drops_total` | counter | Canonical vhost identities refused by the bounded vhost registry (label `zone`). |
+| `cache_turbo_vhost_requests_total` | counter | Cache requests by canonical vhost and result (labels `zone`, `vhost`, `result`). |
+| `cache_turbo_vhost_backend_errors_total` | counter | Backend errors by canonical vhost, backend and reason (labels `zone`, `vhost`, `backend`, `reason`). |
 
 `prometheus.yml`:
 
