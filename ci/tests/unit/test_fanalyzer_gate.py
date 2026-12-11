@@ -104,7 +104,7 @@ class GateTests(unittest.TestCase):
     def test_workflow_wiring(self):
         static = (ROOT / ".github/workflows/static.yml").read_text()
         deep = (ROOT / ".github/workflows/ci-deep.yml").read_text()
-        self.assertEqual(len(list((ROOT / "src").glob("*.c"))), 16)
+        self.assertEqual(len(list((ROOT / "src").glob("*.c"))), 20)
         self.assertIn("python3 ci/tools/fanalyzer_gate.py", static)
         self.assertIn("python3 ci/tests/unit/test_fanalyzer_gate.py", static)
         self.assertNotIn("gcc -fanalyzer (advisory)", static)
