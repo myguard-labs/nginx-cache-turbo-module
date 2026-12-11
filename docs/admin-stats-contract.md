@@ -316,11 +316,12 @@ counter, a cold-miss lock stub, an L2 negative memo, a Vary marker or a stored
 entry. In-place reuse (a repeat miss, the promotion of a counter or stub to an
 entry, a refresh) does not move it. A creation with no vhost slot (no binding
 or a registry-refused identity) moves only the zone counter, so the sum over
-vhosts is at most the zone `key_nodes_created`. The bound holds only with no
-creation in flight: a scrape reads the zone counter before the vhost slots, so
-creations that land between the two reads can put one scrape's vhost sum ahead
-of its zone value. Label the catch-all `default_server` with its own
-`cache_turbo_vhost` identity to see unknown-Host key churn per vhost.
+vhosts is at most the zone `key_nodes_created`. The bound holds within every
+scrape, also while creations are in flight: a creation moves the zone counter
+before the vhost slot, and a scrape reads the vhost slots before the zone
+counter, so every slot creation it sees is already in its zone value. Label
+the catch-all `default_server` with its own `cache_turbo_vhost` identity to
+see unknown-Host key churn per vhost.
 
 The request path increments these counters at the terminal site of the
 failing operation, in the slot of the vhost that issued it:
@@ -398,7 +399,7 @@ The four additional counter families and their exact HELP strings are:
 | `cache_turbo_vhost_registry_drops_total` | `zone` | Canonical vhost identities refused by the bounded registry. |
 | `cache_turbo_vhost_requests_total` | `zone`, `vhost`, `result` | Cache requests by canonical vhost and result. |
 | `cache_turbo_vhost_backend_errors_total` | `zone`, `vhost`, `backend`, `reason` | Backend errors by canonical vhost, backend and reason. |
-| `cache_turbo_vhost_key_nodes_created_total` | `zone`, `vhost` | New L1 key nodes created by requests bound to the canonical vhost; the sum over vhosts is at most cache_turbo_key_nodes_created_total, but one scrape can briefly read it higher. |
+| `cache_turbo_vhost_key_nodes_created_total` | `zone`, `vhost` | New L1 key nodes created by requests bound to the canonical vhost; in every scrape the sum over vhosts is at most cache_turbo_key_nodes_created_total. |
 
 <!-- markdownlint-enable MD013 -->
 

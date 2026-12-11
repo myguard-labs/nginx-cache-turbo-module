@@ -440,6 +440,36 @@ def test_metadata_nodes_key_nodes_created(ng: Nginx, origin: Origin) -> None:
         "purge-all must not move the key_nodes_created counter"
 
 
+def test_admin_stats_scrape_vhost_le_zone(ng: Nginx) -> None:
+    """STATS-SCRAPE-ORDER: in one scrape the vhost key_nodes_created sum is at
+    most the zone key_nodes_created, even with a creation in flight.
+
+    Zone scrz has one vhost slot (/scrz/, never requested), so both counters
+    move only through /_cache_scrz's TEST_FAULTS hook: it bumps the zone then
+    the slot counter (lru_insert_new()'s order) between the scrape's vhost and
+    zone samples. Reading the slots first, each reply shows the zone one ahead
+    of the vhost sum, and the next scrape shows both moved by one.
+
+    NEGATIVE CONTROL (observed red, see the PR body): sampling the zone
+    counters before the vhost slots puts the vhost sum one above the zone in
+    the same reply.
+    """
+    def scrape() -> tuple[int, int]:
+        s, b, _ = fetch(ng.port, "/_cache_scrz")
+        assert s == 200, f"/_cache_scrz: {s} {b}"
+        d = json.loads(b)
+        assert len(d["vhosts"]) == 1, f"scrz must keep exactly one vhost slot: {d['vhosts']}"
+        return d["key_nodes_created"], sum(v["key_nodes_created"] for v in d["vhosts"])
+
+    zone1, vhost1 = scrape()
+    assert vhost1 <= zone1, f"one scrape read vhost sum {vhost1} > zone {zone1}"
+    assert zone1 - vhost1 == 1, f"in-scrape creation: zone {zone1} vhost sum {vhost1}"
+    zone2, vhost2 = scrape()
+    assert vhost2 <= zone2, f"one scrape read vhost sum {vhost2} > zone {zone2}"
+    assert (zone2 - zone1, vhost2 - vhost1) == (1, 1), \
+        f"the fault must move zone and vhost by one each: {(zone1, vhost1, zone2, vhost2)}"
+
+
 def test_min_uses_directive_beats_band(ng: Nginx, origin: Origin) -> None:
     """H3c: an explicit cache_turbo_min_uses overrides the resolved preset band,
     the same raw/effective split as valid/beta/lock_ttl/stale_mult.

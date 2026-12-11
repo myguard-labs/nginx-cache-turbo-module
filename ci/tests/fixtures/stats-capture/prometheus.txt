@@ -165,6 +165,6 @@ cache_turbo_vhost_backend_errors_total{zone="zone",vhost="example.test",backend=
 cache_turbo_vhost_backend_errors_total{zone="zone",vhost="example.test",backend="memcached",reason="auth_tls"} 0
 cache_turbo_vhost_backend_errors_total{zone="zone",vhost="example.test",backend="memcached",reason="backoff"} 0
 cache_turbo_vhost_backend_errors_total{zone="zone",vhost="example.test",backend="memcached",reason="other"} 0
-# HELP cache_turbo_vhost_key_nodes_created_total New L1 key nodes created by requests bound to the canonical vhost; the sum over vhosts is at most cache_turbo_key_nodes_created_total, but one scrape can briefly read it higher.
+# HELP cache_turbo_vhost_key_nodes_created_total New L1 key nodes created by requests bound to the canonical vhost; in every scrape the sum over vhosts is at most cache_turbo_key_nodes_created_total.
 # TYPE cache_turbo_vhost_key_nodes_created_total counter
 cache_turbo_vhost_key_nodes_created_total{zone="zone",vhost="example.test"} 2

@@ -2748,6 +2748,11 @@ typedef struct {
      * forces one specific transport write to fail without taking the peer
      * down. 0/unset = no override (real del_many return value is used). */
     ngx_flag_t               test_scan_del_fail;
+    /* STATS-SCRAPE-ORDER: on an admin location, move the zone and the first
+     * vhost slot's key_nodes_created (zone first, as lru_insert_new() does)
+     * between the stats scrape's vhost and zone samples, so a test can check
+     * the per-scrape vhost sum <= zone bound deterministically. */
+    ngx_flag_t               test_stats_mid_create;
 #endif
 
 

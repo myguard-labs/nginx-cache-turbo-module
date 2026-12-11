@@ -362,6 +362,8 @@ def run_all(ng: Nginx, origin: Origin,
     test_s8_reload_on_to_off_drains_protected(ng, origin)
     test_s8_scan_still_stores_and_evicts(ng, origin)
     test_admin_wire_contract(ng)
+    if ng.fault_injection:
+        test_admin_stats_scrape_vhost_le_zone(ng)  # STATS-SCRAPE-ORDER
     test_admin_stats_capacity(ng)
     test_admin_raw_zone_labels(ng)
     test_admin_stats_reload_restart(ng)

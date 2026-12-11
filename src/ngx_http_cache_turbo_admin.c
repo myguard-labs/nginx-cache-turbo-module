@@ -988,6 +988,34 @@ ngx_http_cache_turbo_admin_stats_reply(ngx_http_request_t *r,
 }
 
 
+#if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
+    && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
+/* STATS-SCRAPE-ORDER: one key node creation landing between the vhost and
+ * the zone samples, in lru_insert_new()'s order and under its mutex: zone
+ * key_nodes_created first, then the first registry slot. No node is linked;
+ * only the two counters move, as a creation in flight would move them. */
+static void
+ngx_http_cache_turbo_admin_stats_test_mid_create(
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *z)
+{
+    ngx_http_cache_turbo_shctx_t *sh;
+
+    if (!clcf->test_stats_mid_create) {
+        return;
+    }
+    sh = ngx_http_cache_turbo_zone_sh(z);
+    ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
+    if (sh->vhost_count > 0 && sh->vhost_slots != NULL
+        && sh->vhost_slots[0] != NULL)
+    {
+        (void) ngx_atomic_fetch_add(&sh->key_nodes_created, 1);
+        (void) ngx_atomic_fetch_add(&sh->vhost_slots[0]->key_nodes_created, 1);
+    }
+    ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
+}
+#endif
+
+
 /* Stats dispatch. Validate the complete query before snapshot/autotune work.
  * Only admin_handler's existing unsafe-method action can force autotune;
  * GET/HEAD remain read-only, including the legacy ?autotune=1 query. */
@@ -1008,11 +1036,23 @@ ngx_http_cache_turbo_admin_stats_dispatch(ngx_http_request_t *r,
         ngx_http_cache_turbo_autotune_force(z);
     }
 
-    clcf->l1->stats(z, &snapshot.stats);
-    snapshot.lock_ttl = clcf->lock_ttl;
+    /* STATS-SCRAPE-ORDER: sample the vhost slots before the zone counters.
+     * lru_insert_new() bumps the zone key_nodes_created, then the slot's,
+     * inside one zone-mutex section; the registry sample and stats()'s
+     * key_nodes_created read each hold the same mutex. A creation the
+     * vhost sample sees therefore completed before the zone sample starts,
+     * and the per-scrape vhost sum stays <= the zone value. The mutex is
+     * the only ordering used: no hand-rolled barrier (the
+     * CI-ARM64-NO-LIVE-LANE tripwire). */
     if (ngx_http_cache_turbo_admin_stats_registry(r, z, &snapshot) != NGX_OK) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
+#if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
+    && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
+    ngx_http_cache_turbo_admin_stats_test_mid_create(clcf, z);
+#endif
+    clcf->l1->stats(z, &snapshot.stats);
+    snapshot.lock_ttl = clcf->lock_ttl;
     return ngx_http_cache_turbo_admin_stats_reply(r, clcf, &snapshot, format, escaping);
 }
 
