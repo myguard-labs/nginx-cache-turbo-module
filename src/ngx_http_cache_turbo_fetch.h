@@ -93,6 +93,7 @@ ngx_int_t ngx_http_cache_turbo_fetch_start(ngx_http_core_srv_conf_t *cscf,
 const char *ngx_http_cache_turbo_fetch_outcome_name(ngx_uint_t outcome);
 ngx_uint_t ngx_http_cache_turbo_warm_host_literal(
     ngx_http_core_srv_conf_t *cscf, ngx_str_t *host);
+ngx_uint_t ngx_http_cache_turbo_fetch_uri_ok(ngx_str_t *uri);
 
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
     && NGX_HTTP_CACHE_TURBO_TEST_FAULTS

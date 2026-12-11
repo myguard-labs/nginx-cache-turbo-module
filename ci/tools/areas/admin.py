@@ -3323,7 +3323,9 @@ def test_warm_sitemap_url_syntax_refused(ng: Nginx) -> None:
     """WS-DIRECTIVES: malformed or smuggling URLs are refused by the directive
     handler with a diagnostic naming the value and the reason, even when the
     smuggled host is a declared server_name (userinfo, fragment and
-    port tricks must never reach the host comparison)."""
+    port tricks must never reach the host comparison), and a path the warm
+    fetch would refuse at every crawl (over 2048 bytes, a byte outside
+    0x21..0x7e) fails nginx -t too."""
     for value, why in _WS_URL_REFUSALS:
         _ws_refuses(ng, f"sitemap {value!r}",
                     _WS_URL_ERR.format(v=value, why=why),
@@ -3334,6 +3336,32 @@ def test_warm_sitemap_url_syntax_refused(ng: Nginx) -> None:
                 _WS_URL_ERR.format(v="http://good.example/a b.xml",
                                    why="backslash, whitespace or control byte"),
                 _WS_SN, _ws_line("cache_turbo_warm_sitemap", quoted))
+
+    # WS-SITEMAP-URL-CONF-PARITY: nginx -t refuses exactly the paths the warm
+    # fetch would refuse at every crawl (fetch_uri_ok): over 2048 bytes or a
+    # byte outside 0x21..0x7e. Exactly 2048 bytes from "!" to "~" loads.
+    sm = "cache_turbo_warm_sitemap"
+    edge = "/!" + "a" * 2045 + "~"
+    assert len(edge) == 2048
+    _ws_accepts(ng, "2048-byte sitemap URL path from 0x21 to 0x7e", _WS_SN,
+                _ws_line(sm, f"http://good.example{edge}"))
+    # The whole message is cut at nginx's 1024-byte conf error buffer, so
+    # only the start of the value is visible for an overlong path.
+    _ws_refuses(ng, "2049-byte sitemap URL path",
+                'cache_turbo_warm_sitemap: bad URL "http://good.example/!aaaa',
+                _WS_SN, _ws_line(sm, f"http://good.example{edge}x"))
+    # nginx.conf is written as ASCII; the raw UTF-8 bytes go in an include.
+    why = "path is over 2048 bytes or has a byte outside 0x21..0x7e"
+    raw = ng.root.parent / "ws-url-parity.conf"
+    try:
+        for value in ("http://good.example/\u00e9t\u00e9.xml",
+                      "http://good.example/s.xml?q=\u00e9"):
+            raw.write_bytes(f"{sm} {value};\n".encode("utf-8"))
+            _ws_refuses(ng, f"non-ASCII sitemap URL {value!r}",
+                        _WS_URL_ERR.format(v=value, why=why),
+                        _WS_SN, f"        include {raw};")
+    finally:
+        raw.unlink(missing_ok=True)
 
     _ws_refuses(ng, "duplicate cache_turbo_warm_sitemap",
                 '"cache_turbo_warm_sitemap" directive is duplicate',

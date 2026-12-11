@@ -3486,6 +3486,15 @@ ngx_http_cache_turbo_warm_sitemap_parse_url(
     sm->uri.data = p;
     sm->uri.len = last - p;
 
+    /* WS-SITEMAP-URL-CONF-PARITY: the warm fetch's own predicate, so a path
+     * every crawl would refuse fails nginx -t instead. */
+#if (NGX_HTTP_CACHE_TURBO_SITEMAP_MAX_URL != 2048)
+#error "update the sitemap URL path reason below"
+#endif
+    if (!ngx_http_cache_turbo_fetch_uri_ok(&sm->uri)) {
+        return "path is over 2048 bytes or has a byte outside 0x21..0x7e";
+    }
+
     return NULL;
 }
 

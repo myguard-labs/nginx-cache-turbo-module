@@ -519,7 +519,11 @@ ngx_http_cache_turbo_fetch_host_ok(ngx_str_t *host)
 }
 
 
-static ngx_uint_t
+/* 1 when uri can be sent: "/" first, at most SITEMAP_MAX_URL bytes, every
+ * byte in 0x21..0x7e. Also the config-time check of a sitemap URL's path
+ * (ngx_http_cache_turbo_conf.c), so nginx -t refuses exactly the sitemap
+ * paths every crawl would refuse. */
+ngx_uint_t
 ngx_http_cache_turbo_fetch_uri_ok(ngx_str_t *uri)
 {
     ngx_uint_t  i;
