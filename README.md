@@ -1488,7 +1488,8 @@ check never rejects a configuration. It looks for the variable names in the
 `cache_turbo_key` text (`$scheme`, `${scheme}`, `$server_port`,
 `${server_port}`). A key that gets the scheme or port only through a `map` or
 `set` variable still warns. A server that binds the zone at `server` level
-counts, even if all its locations turn `cache_turbo off`.
+counts only when it has no `location /` (or `location ^~ /`), because only then
+can a request fall through to the server-level settings.
 
 Set your own with `cache_turbo_key` using any nginx variables:
 

@@ -2800,6 +2800,37 @@ def test_zone_authority_warning(ng: Nginx) -> None:
         f"  server {{ listen 127.0.0.1:{p2}; "
         "location /off { cache_turbo zw; cache_turbo off; } }\n")
     _zone_authority_expect(out, "i", "zw", port=False, scheme=False)
+    # (j)-(m) HG-ZONE-WARN-PRECISION: a server-level binding counts only when
+    # unmatched URIs can fall back to the server conf, i.e. no `location /`
+    # (or `location ^~ /`). The key is the raw default one.
+    def _srv_bound(loc: str) -> str:
+        return (f"  server {{ listen 127.0.0.1:{p1}; cache_turbo zw; {loc} }}\n"
+                f"  server {{ listen 127.0.0.1:{p2}; cache_turbo zw; {loc} }}\n")
+    # (j) catch-all `location /` turns caching off: the binding serves nothing
+    out = _zone_authority_check(ng, "j-srv-bound-catch-all-off",
+        _srv_bound("location / { cache_turbo off; }"))
+    _zone_authority_expect(out, "j", "zw", port=False, scheme=False)
+    # (k) boundary: a narrower prefix leaves unmatched URIs on the server conf
+    out = _zone_authority_check(ng, "k-srv-bound-narrow-prefix",
+        _srv_bound("location /api { cache_turbo off; }"))
+    _zone_authority_expect(out, "k", "zw", port=True, scheme=False)
+    # (l) `location = /` is exact, not a catch-all
+    out = _zone_authority_check(ng, "l-srv-bound-exact-root",
+        _srv_bound("location = / { cache_turbo off; }"))
+    _zone_authority_expect(out, "l", "zw", port=True, scheme=False)
+    # (m) `location ^~ /` is a catch-all prefix
+    out = _zone_authority_check(ng, "m-srv-bound-caret-tilde-root",
+        _srv_bound("location ^~ / { cache_turbo off; }"))
+    _zone_authority_expect(out, "m", "zw", port=False, scheme=False)
+    # (n) documented limit: the key test is lexical, so a variable that
+    # reaches $server_port only through a map still warns (keep-documented).
+    out = _zone_authority_check(ng, "n-map-port-still-warns",
+        "  map $server_port $ctk_port { default $server_port; }\n"
+        f"  server {{ listen 127.0.0.1:{p1}; location / {{ cache_turbo zw; "
+        "cache_turbo_key $ctk_port$host$uri; } }\n"
+        f"  server {{ listen 127.0.0.1:{p2}; location / {{ cache_turbo zw; "
+        "cache_turbo_key $ctk_port$host$uri; } }\n")
+    _zone_authority_expect(out, "n", "zw", port=True, scheme=False)
 
 
 def test_breaker_open_zero_rejected(ng: Nginx) -> None:
