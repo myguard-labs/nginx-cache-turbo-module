@@ -1,4 +1,4 @@
-# sync-sha: af35dace1f9e21812f551b70c8ecf23698e9289d7c5d0408332f21073fb6c753
+# sync-sha: 5cf5e3db434559a43284a6b17359de0c814cea68094992d67a431f975a0eb8c4
 name: Static
 
 # Lane L-static (CI-L5): lint, validation, security scanners, fuzz regression
@@ -230,9 +230,10 @@ jobs:
         # own imports available. test_coverage_consumer.py runs the vendored
         # ci/coverage/gate/vendor/changed-coverage, so it never skips here; its
         # only skip is the host-only drift test against /opt/myguard.
+        # prometheus_client is pinned so test_openmetrics_strict_parser runs here.
         run: |
           python3 -m venv --system-site-packages "$RUNNER_TEMP/pytest-venv"
-          "$RUNNER_TEMP/pytest-venv/bin/python" -m pip install --quiet pytest==9.1.0
+          "$RUNNER_TEMP/pytest-venv/bin/python" -m pip install --quiet pytest==9.1.0 prometheus_client==0.26.0
           "$RUNNER_TEMP/pytest-venv/bin/python" -m pytest -q -p no:cacheprovider ci/tests/*.py
 
       # === validation (was build-test.yml `validation`) ======================
