@@ -2802,9 +2802,12 @@ counter wraps the bound no longer holds; 64-bit counters do not wrap in practice
 > `cache_turbo_bypass`, `cache_turbo_bypass_uri` and the preset bypass tiers
 > skip the lookup, so no cache entry and no single-flight lock sits between a
 > bypassed request and your origin: every such request is one origin request
-> (`cache_turbo_bypasses_total` counts them). The cache cannot protect the
-> origin from a flood of them, so pair a bypass with `limit_req`/`limit_conn`
-> on the same location (an illustrative template, tune the numbers):
+> (`cache_turbo_bypasses_total` counts them). Plain `cache_turbo_bypass`
+> still stores/refreshes one entry per key (zone growth is bounded by distinct
+> keys), while `cache_turbo_bypass_uri` and the preset tiers store nothing.
+> The cache cannot protect the origin from a flood of them, so pair a bypass
+> with `limit_req`/`limit_conn` on the same location (an illustrative
+> template, tune the numbers):
 >
 > ```nginx
 > limit_req_zone  $binary_remote_addr zone=ct_bypass_req:10m rate=10r/s;

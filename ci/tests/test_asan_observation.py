@@ -74,9 +74,10 @@ import test_runtime_base as base
 # HG-URLFILE-WARMDIR-LOOP-RUNTIME registers test_warm_url_file_warm_dir_loop_runtime: 641 -> 642.
 # STATS-SCRAPE-ORDER registers test_admin_stats_scrape_vhost_le_zone: 642 -> 643.
 # HG-MINUSES-STATUS-EXPIRED registers test_min_uses_status_is_miss: 643 -> 644.
+# HG-CARD-BYPASS-STORE-FLOOD registers test_bypass_store_flood_bounded: 644 -> 645.
 ROSTER = {
-    "count": 644,
-    "sha256": "cdd0e7473aaa44a0a3b0d77bf608bfe2e8a7eccdfb1f3d18a4d475c266f016d1",
+    "count": 645,
+    "sha256": "898743dd20a86c96acdb38ce9375ded8156e9190a0156c79932efdf30ac511ad",
 }
 
 PROBE = r"""
