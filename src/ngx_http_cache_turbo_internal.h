@@ -55,8 +55,9 @@ extern EVP_MD  *ngx_http_cache_turbo_worker_sha256;
 #endif
 #endif
 
-/* Registered in module.c's ngx_module_t (ngx_http_cache_turbo_module), which
- * keeps its own forward declaration of this prototype; defined in blob.c. */
+/* Defined in blob.c. module.c's ngx_module_t registers
+ * ngx_http_cache_turbo_process_exit (crawl.c), which stops the warm crawler
+ * and then calls this. */
 void ngx_http_cache_turbo_exit_process(ngx_cycle_t *cycle);
 
 /* module.c's variant_hash()/varymark/varidx sites stream digests directly

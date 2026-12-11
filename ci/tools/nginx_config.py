@@ -128,6 +128,12 @@ PORT_OFFSETS: dict[str, int] = {
     "warm_fetch_origin": 50,
     "warm_fetch_tls_node": 51,    # WS-FETCH-TLS test_warm_fetch_tls()
     "warm_fetch_tls_origin": 52,
+    # WS-SCHEDULER: test_warm_crawl_* private four-worker nginx (unit server,
+    # origin server in the same nginx), a held page socket and a held reload port.
+    "warm_crawl_front": 62,
+    "warm_crawl_origin": 63,
+    "warm_crawl_hold": 53,
+    "warm_crawl_reload_hold": 54,
     "admin_authn": 60,           # test_admin_behind_auth_basic() isolated server
     # test_l2_redis_acl_least_privilege(): private node with a fresh worker.
     "l2_acl_node": 61,

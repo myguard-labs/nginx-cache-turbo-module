@@ -10,9 +10,9 @@
  * `extern` there too (this file's exit_process() frees it, same as before
  * the split) and ngx_http_cache_turbo_test_cookie_scans is declared there
  * for presets.c/module.c, unrelated to this file.
- * ngx_http_cache_turbo_exit_process() keeps its module.c forward
- * declaration (registered in ngx_http_cache_turbo_module's ngx_module_t),
- * now non-static so this TU can define it.
+ * ngx_http_cache_turbo_exit_process() is now non-static so this TU can
+ * define it; ngx_http_cache_turbo_module's ngx_module_t registers
+ * ngx_http_cache_turbo_process_exit (crawl.c), which chains to it.
  * ngx_http_cache_turbo_digest() itself was already non-static (admin.c calls
  * it) and its prototype already lives in ngx_http_cache_turbo_module.h.
  */
@@ -314,7 +314,8 @@ ngx_http_cache_turbo_digest(const void *data, size_t len, u_char out[32])
 
 
 /* P6: release the worker-persistent digest ctx (see digest_init). Non-static:
- * module.c's ngx_module_t struct registers it via a forward declaration. */
+ * ngx_http_cache_turbo_process_exit (crawl.c), the exit-process hook in
+ * module.c's ngx_module_t, calls it. */
 void
 ngx_http_cache_turbo_exit_process(ngx_cycle_t *cycle)
 {

@@ -78,9 +78,11 @@ import test_runtime_base as base
 # WS-DIRECTIVES registers 4 warm_sitemap/_interval/_rate config tests: 645 -> 649.
 # WS-FETCH registers 2 TEST_FAULTS warm fetch client tests: 649 -> 651.
 # WS-FETCH-TLS registers test_warm_fetch_tls: 651 -> 652.
+# WS-SCHEDULER registers test_warm_crawl_pipeline and
+# test_warm_crawl_lifecycle: 652 -> 654.
 ROSTER = {
-    "count": 652,
-    "sha256": "3a8db3dc9694d9406803aa09a184c15e0935f0dd74bef2846ea1ec673244f6c1",
+    "count": 654,
+    "sha256": "bb5ae91f5f7bec7549576c561633ab71d2e76d11269bb1885313772c47f48672",
 }
 
 PROBE = r"""

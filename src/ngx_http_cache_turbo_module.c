@@ -20,6 +20,7 @@
 #include "ngx_http_cache_turbo_module.h"
 #include "ngx_http_cache_turbo_internal.h"
 #include "ngx_http_cache_turbo_fetch.h"
+#include "ngx_http_cache_turbo_crawl.h"
 
 /* R5-1 (perf-microtier-hitpath): default-hide every symbol this TU defines
  * so a module-internal call becomes a direct call instead of a PLT-indirect
@@ -774,8 +775,11 @@ static ngx_command_t  ngx_http_cache_turbo_commands[] = {
 };
 
 
-/* ngx_http_cache_turbo_exit_process() is declared in
- * ngx_http_cache_turbo_internal.h and defined in blob.c. */
+/* The init module / init process / exit process slots live in
+ * ngx_http_cache_turbo_crawl.c (WS-SCHEDULER): each runs the warm crawl
+ * scheduler's step and chains to the existing per-file step
+ * (shm_init_module, the TEST_FAULTS test fetch, blob.c's
+ * ngx_http_cache_turbo_exit_process). */
 
 
 static ngx_http_module_t  ngx_http_cache_turbo_module_ctx = {
@@ -799,16 +803,11 @@ ngx_module_t  ngx_http_cache_turbo_module __attribute__((visibility("default")))
     ngx_http_cache_turbo_commands,         /* module directives */
     NGX_HTTP_MODULE,                       /* module type */
     NULL,                                  /* init master */
-    ngx_http_cache_turbo_shm_init_module,  /* init module */
-#if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
-    && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
-    ngx_http_cache_turbo_test_fetch_init_process, /* init process */
-#else
-    NULL,                                  /* init process */
-#endif
+    ngx_http_cache_turbo_init_module,      /* init module */
+    ngx_http_cache_turbo_init_process,     /* init process */
     NULL,                                  /* init thread */
     NULL,                                  /* exit thread */
-    ngx_http_cache_turbo_exit_process,     /* exit process */
+    ngx_http_cache_turbo_process_exit,     /* exit process */
     NULL,                                  /* exit master */
     NGX_MODULE_V1_PADDING
 };
@@ -5992,6 +5991,11 @@ ngx_http_cache_turbo_init(ngx_conf_t *cf)
 
     /* WS-FETCH: same final listener set, resolved per warm server. */
     if (ngx_http_cache_turbo_fetch_listen_init(cf) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    /* WS-SCHEDULER: the crawler lease zone, only when a warm unit exists. */
+    if (ngx_http_cache_turbo_crawl_conf_init(cf) != NGX_OK) {
         return NGX_ERROR;
     }
 

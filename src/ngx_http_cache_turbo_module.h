@@ -624,6 +624,19 @@ typedef char ngx_http_cache_turbo_brk_probe_layout_assert
 #define NGX_HTTP_CACHE_TURBO_WARM_RATE_DEFAULT       1
 #define NGX_HTTP_CACHE_TURBO_WARM_RATE_CEILING    1000
 
+/* Warm crawl scheduler (WS-SCHEDULER, ngx_http_cache_turbo_crawl.c). One
+ * small dedicated shm zone (no directive) holds the crawler lease: exactly
+ * one worker per cycle owns it and crawls every warm unit. The first
+ * heartbeat fires FIRST_DELAY ms after a worker starts (lets a reload's new
+ * workers settle and the master QUIT the old ones), then every HEARTBEAT ms;
+ * the owner renews the lease each beat and a follower may take it once it
+ * is LEASE_TTL s old (three missed beats). */
+#define NGX_HTTP_CACHE_TURBO_WARM_CRAWL_ZONE_NAME   "cache_turbo_warm_crawl"
+#define NGX_HTTP_CACHE_TURBO_WARM_CRAWL_ZONE_PAGES  8
+#define NGX_HTTP_CACHE_TURBO_WARM_CRAWL_FIRST_DELAY 1000   /* ms */
+#define NGX_HTTP_CACHE_TURBO_WARM_CRAWL_HEARTBEAT   10000  /* ms */
+#define NGX_HTTP_CACHE_TURBO_WARM_CRAWL_LEASE_TTL   30     /* s, 3 beats */
+
 /* Loopback warm fetch (WS-FETCH, ngx_http_cache_turbo_fetch.c). One deadline
  * covers connect + read: 60 s is nginx's own proxy_read_timeout default. A
  * page past PAGE_MAX could never be stored (the cache_turbo_max_size
@@ -651,6 +664,15 @@ typedef struct {
     unsigned                 url:1;      /* 1 = URL form, 0 = path form */
     unsigned                 https:1;
 } ngx_http_cache_turbo_warm_sitemap_t;
+
+/* Open rel beneath dir without following any symlink (admin.c,
+ * HG-URLFILE-CONFINE): ?url_file= and the path-form warm sitemap. rel is a
+ * private NUL-terminated copy (modified and restored during the walk),
+ * already accepted by ngx_http_cache_turbo_warm_file_rel_check(). On
+ * failure: NGX_INVALID_FILE, *err = errno, *symlink = 1 for a symlink in
+ * rel. */
+ngx_fd_t ngx_http_cache_turbo_warm_open_beneath(const u_char *dir, u_char *rel,
+    ngx_err_t *err, ngx_uint_t *symlink);
 
 typedef struct {
     ngx_rbtree_node_t        node;       /* node.key = first 8 bytes of the
@@ -1704,6 +1726,12 @@ typedef struct {
      * server with warm_fetch set (any of its locations has a
      * cache_turbo_warm_sitemap). NULL = no listener was collected. */
     struct ngx_http_cache_turbo_warm_listen_s  *warm_listen;
+
+    /* WS-SCHEDULER: one ngx_http_cache_turbo_crawl_decl_t per block of this
+     * server that sets cache_turbo_warm_sitemap itself (inherited copies
+     * never register). Created lazily on cf->pool at merge time; NULL = no
+     * warm unit in this server. */
+    ngx_array_t             *warm_units;
     unsigned                 warm_fetch:1;
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
     && NGX_HTTP_CACHE_TURBO_TEST_FAULTS

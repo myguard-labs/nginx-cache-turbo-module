@@ -3947,6 +3947,408 @@ def test_warm_fetch_tls(ng: Nginx) -> None:
                          if log.exists() else "<none>"))
 
 
+class _WcNode:
+    """WS-SCHEDULER: one private four-worker nginx for a crawl scenario. The
+    "warm.test" server carries the unit; a second server in the same nginx is
+    the origin and logs "$msec $request_uri" per request, so a test can count
+    page hits and read their spacing."""
+
+    def __init__(self, ng: Nginx, root: pathlib.Path, unit: str, *,
+                 http_extra: str = "", front_extra: str = "",
+                 origin_extra: str = "") -> None:
+        self.ng = ng
+        self.root = root
+        self.front = ng.port + PORT_OFFSETS["warm_crawl_front"]
+        self.origin = ng.port + PORT_OFFSETS["warm_crawl_origin"]
+        self.hold = ng.port + PORT_OFFSETS["warm_crawl_hold"]
+        self.host = f"http://warm.test:{self.front}"
+        self.process = None
+        self.master = 0
+        load = f"load_module {ng.module};\n" if ng.module else ""
+        (root / "www").mkdir()
+        (root / "warm").mkdir()
+        self.conf_text = (
+            f"{load}pid {root}/nginx.pid;\ndaemon off;\n"
+            f"worker_processes 4;\nerror_log {root}/error.log notice;\n"
+            "events { worker_connections 256; }\nhttp {\n"
+            "    access_log off;\n    log_format o '$msec $request_uri';\n"
+            f"{http_extra}\n"
+            f"    server {{\n        listen 127.0.0.1:{self.origin};\n"
+            "        server_name origin.test;\n"
+            f"        access_log {root}/origin.log o;\n"
+            f"        location ~ \\.xml$ {{ root {root}/www; "
+            "default_type application/xml; }\n"
+            "        location / { return 200 \"page $uri\\n\"; }\n"
+            f"{origin_extra}    }}\n"
+            f"    server {{\n        listen 127.0.0.1:{self.front};\n"
+            f"        server_name warm.test;\n        {unit}\n"
+            f"        location / {{ proxy_pass http://127.0.0.1:{self.origin}; }}\n"
+            f"{front_extra}    }}\n}}\n")
+
+    def urlset(self, paths) -> str:
+        return ('<?xml version="1.0" encoding="UTF-8"?><urlset xmlns='
+                '"http://www.sitemaps.org/schemas/sitemap/0.9">'
+                + "".join(f"<url><loc>{self.host}{p}</loc></url>" for p in paths)
+                + "</urlset>")
+
+    def index(self, paths) -> str:
+        return ('<?xml version="1.0" encoding="UTF-8"?><sitemapindex xmlns='
+                '"http://www.sitemaps.org/schemas/sitemap/0.9">'
+                + "".join(f"<sitemap><loc>{self.host}{p}</loc></sitemap>"
+                          for p in paths) + "</sitemapindex>")
+
+    def start(self) -> None:
+        import subprocess
+
+        (self.root / "logs").mkdir(exist_ok=True)
+        cfg = self.root / "nginx.conf"
+        cfg.write_text(self.conf_text)
+        command = self.ng.runner + [str(self.ng.binary), "-p", str(self.root),
+                                    "-c", str(cfg)]
+        with (self.root / "stderr.log").open("w") as stderr:
+            self.process = spawn_group(command, stdout=subprocess.DEVNULL,
+                                       stderr=stderr)
+        for _ in range(100):
+            try:
+                fetch(self.origin, "/probe")
+                break
+            except OSError:
+                time.sleep(0.05)
+            if self.process.poll() is not None:
+                break
+        else:
+            raise AssertionError("warm crawl nginx did not start")
+        if self.process.poll() is not None:
+            raise AssertionError("warm crawl nginx did not start:\n"
+                                 + (self.root / "stderr.log").read_text())
+        self.master = int((self.root / "nginx.pid").read_text())
+
+    def log(self) -> str:
+        path = self.root / "error.log"
+        return path.read_text(errors="replace") if path.exists() else ""
+
+    def ends(self) -> list[str]:
+        return re.findall(r"warm crawl of .* ended: (.*)", self.log())
+
+    def starts(self) -> list[tuple[str, str]]:
+        """(pid, "reason=... gen=N") of every "started" notice."""
+        return re.findall(
+            r"\[notice\] (\d+)#\d+: cache_turbo: warm crawl of .* started "
+            r"\((reason=\S+ gen=\d+)\)", self.log())
+
+    def elected(self) -> list[tuple[str, str]]:
+        return re.findall(
+            r"\[notice\] (\d+)#\d+: cache_turbo: warm crawler elected "
+            r"\(gen=(\d+)\)", self.log())
+
+    def hits(self) -> list[tuple[float, str]]:
+        path = self.root / "origin.log"
+        if not path.exists():
+            return []
+        return [(float(line.split()[0]), line.split()[1])
+                for line in path.read_text().splitlines()
+                if line.strip() and line.split()[1] != "/probe"]
+
+    def pages(self) -> list[str]:
+        return [uri for _, uri in self.hits() if uri.startswith("/p/")]
+
+    def wait(self, pred, limit: float) -> bool:
+        deadline = time.monotonic() + limit
+        while time.monotonic() < deadline:
+            if pred():
+                return True
+            time.sleep(0.1)
+        return bool(pred())
+
+    def gone(self, pid: int) -> bool:
+        try:
+            stat = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        except OSError:
+            return True
+        return stat.rsplit(") ", 1)[1].split()[0] == "Z"
+
+    def quit(self) -> float:
+        """SIGQUIT the master (pid file + /proc, never pgrep); seconds to gone."""
+        began = time.monotonic()
+        os.kill(self.master, signal.SIGQUIT)
+        while not self.gone(self.master) and time.monotonic() - began < 15:
+            time.sleep(0.05)
+        elapsed = time.monotonic() - began
+        assert self.gone(self.master), "master survived SIGQUIT for 15 s"
+        return elapsed
+
+    def no_alert(self) -> None:
+        bad = [line for line in self.log().splitlines()
+               if re.search(r"\[(alert|crit)\]", line)]
+        assert not bad, "alert/crit in error.log:\n" + "\n".join(bad[:5])
+
+    def close(self, failed: bool) -> None:
+        if self.process is not None:
+            if self.process.poll() is None:
+                kill_group(self.process)
+            self.process.wait()
+        if failed:
+            print("warm crawl error.log tail:\n" + self.log()[-3000:])
+
+
+def _wc_run(ng: Nginx, unit: str, files: dict, body, **kwargs) -> None:
+    """Run body(node) against a started _WcNode; files are written to its www
+    directory first (a callable value gets the node and returns the text)."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="wsc-") as directory:
+        root = pathlib.Path(directory)
+        root.chmod(0o755)
+        node = _WcNode(ng, root, unit, **kwargs)
+        for name, text in files.items():
+            (root / "www" / name).write_text(text(node) if callable(text) else text)
+        failed = True
+        try:
+            node.start()
+            body(node)
+            failed = False
+        finally:
+            node.close(failed)
+
+
+def test_warm_crawl_pipeline(ng: Nginx) -> None:
+    """WS-SCHEDULER: the real warm_sitemap crawl (no fault gate) against a
+    recording origin in the same four-worker nginx. T1 once: each of 5 URLs is
+    fetched once, one elected line and one started line from one pid. T2 rate:
+    warm_rate 2 spaces every origin request, sitemap included, >= 0.45 s apart.
+    T3 max: warm_max 3 of 10 URLs fetches 3 pages and ends result=cap
+    dropped_cap=7. T4 index: only the urlset children's pages are fetched, a
+    nested index is an [error] and never followed. T9 path form: a sitemap
+    under warm_dir is read from disk and its pages crawled; a final-component
+    symlink is refused with its [error] and no page is fetched."""
+    front = ng.port + PORT_OFFSETS["warm_crawl_front"]
+
+    def unit(rest: str) -> str:
+        return (f"cache_turbo_warm_sitemap http://warm.test:{front}/sitemap.xml; "
+                + rest)
+
+    def t1(node):
+        assert node.wait(lambda: len(node.ends()) >= 1, 12), "T1: no end line"
+        time.sleep(0.5)
+        assert sorted(node.pages()) == [f"/p/{i}" for i in range(1, 6)], \
+            f"T1: origin pages {node.pages()}"
+        starts = node.starts()
+        assert len(starts) == 1, f"T1: start lines {starts}"
+        assert len(node.elected()) == 1, f"T1: elected {node.elected()}"
+        assert len(node.ends()) == 1, f"T1: ends {node.ends()}"
+        assert "result=done" in node.ends()[0] and "fetched=5 " in node.ends()[0], \
+            f"T1: end {node.ends()}"
+        assert "sitemaps=1 " in node.ends()[0], f"T1: end {node.ends()}"
+
+    _wc_run(ng, unit("cache_turbo_warm_rate 50;"),
+            {"sitemap.xml": lambda n: n.urlset([f"/p/{i}" for i in range(1, 6)])}, t1)
+
+    def t2(node):
+        assert node.wait(lambda: len(node.ends()) >= 1, 15), "T2: no end line"
+        times = [t for t, _ in node.hits()]
+        assert len(node.pages()) == 6, f"T2: pages {node.pages()}"
+        gaps = [round(times[i + 1] - times[i], 3)
+                for i in range(len(times) - 1)]
+        assert len(gaps) == 6 and min(gaps) >= 0.45, f"T2: gaps {gaps}"
+
+    _wc_run(ng, unit("cache_turbo_warm_rate 2;"),
+            {"sitemap.xml": lambda n: n.urlset([f"/p/{i}" for i in range(1, 7)])}, t2)
+
+    def t3(node):
+        assert node.wait(lambda: len(node.ends()) >= 1, 12), "T3: no end line"
+        time.sleep(0.5)
+        assert len(node.pages()) == 3, f"T3: pages {node.pages()}"
+        end = node.ends()
+        assert len(end) == 1 and "result=cap" in end[0] \
+            and "dropped_cap=7 " in end[0], f"T3: end {end}"
+
+    _wc_run(ng, unit("cache_turbo_warm_rate 50; cache_turbo_warm_max 3;"),
+            {"sitemap.xml": lambda n: n.urlset([f"/p/{i}" for i in range(1, 11)])}, t3)
+
+    def t4(node):
+        assert node.wait(lambda: len(node.ends()) >= 1, 12), "T4: no end line"
+        time.sleep(0.5)
+        xml = [uri for _, uri in node.hits() if uri.endswith(".xml")]
+        assert sorted(node.pages()) == ["/p/c1a", "/p/c1b", "/p/c2a"], \
+            f"T4: pages {node.pages()}"
+        assert "/c3.xml" not in xml, f"T4: nested child fetched {xml}"
+        assert "nested sitemap index not followed" in node.log(), "T4: no [error]"
+        end = node.ends()
+        assert len(end) == 1 and "result=done" in end[0] \
+            and "sitemaps=4 " in end[0], f"T4: end {end}"
+
+    _wc_run(ng, unit("cache_turbo_warm_rate 50;"),
+            {"sitemap.xml": lambda n: n.index(["/c1.xml", "/nested.xml", "/c2.xml"]),
+             "c1.xml": lambda n: n.urlset(["/p/c1a", "/p/c1b"]),
+             "c2.xml": lambda n: n.urlset(["/p/c2a"]),
+             "nested.xml": lambda n: n.index(["/c3.xml"]),
+             "c3.xml": lambda n: n.urlset(["/p/c3a"])}, t4)
+
+    import tempfile
+
+    for case in ("path", "symlink"):
+        with tempfile.TemporaryDirectory(prefix="wsc-") as directory:
+            root = pathlib.Path(directory)
+            root.chmod(0o755)
+            rel = "sitemap.xml" if case == "path" else "link.xml"
+            node = _WcNode(ng, root,
+                           f"cache_turbo_warm_sitemap {rel}; "
+                           f"cache_turbo_warm_dir {root}/warm; "
+                           "cache_turbo_warm_rate 50;")
+            body = node.urlset([f"/p/{i}" for i in range(1, 4)])
+            (root / "warm" / "sitemap.xml").write_text(body)
+            (root / "outside.xml").write_text(body)
+            (root / "warm" / "link.xml").symlink_to("../outside.xml")
+            failed = True
+            try:
+                node.start()
+                assert node.wait(lambda n=node: len(n.ends()) >= 1, 12), \
+                    f"T9 {case}: no end line"
+                time.sleep(0.5)
+                end = node.ends()
+                if case == "path":
+                    assert sorted(node.pages()) == [f"/p/{i}" for i in range(1, 4)], \
+                        f"T9 path: pages {node.pages()}"
+                    assert len(end) == 1 and "result=done" in end[0] \
+                        and "sitemaps=1 " in end[0], f"T9 path: end {end}"
+                    assert not [u for _, u in node.hits() if u.endswith(".xml")], \
+                        "T9 path: the origin was asked for a sitemap"
+                else:
+                    errors = [line for line in node.log().splitlines()
+                              if "[error]" in line and "symlink in path" in line]
+                    assert len(errors) == 1, f"T9 symlink: [error] lines {errors}"
+                    assert not node.pages(), f"T9 symlink: pages {node.pages()}"
+                    assert len(end) == 1 and "result=sitemap_failed" in end[0], \
+                        f"T9 symlink: end {end}"
+                node.no_alert()
+                failed = False
+            finally:
+                node.close(failed)
+
+
+def test_warm_crawl_lifecycle(ng: Nginx) -> None:
+    """WS-SCHEDULER: the crawl across time and process lifecycle. T5 interval
+    + fresh: warm_interval 2s re-crawls, the second crawl finds every page
+    already cached (fresh=3) and the origin sees no new page hit. T6 reload:
+    one more crawl after SIGHUP (reason=start, new generation, new elected
+    line), each page hit twice. T7 aborted reload: a reload that fails to bind
+    a held loopback port leaves the running cycle current, so interval crawls
+    continue from the same owner at the same generation (no superseded). T8
+    quit with a page in flight: SIGQUIT is honoured within 3 s, the crawl ends
+    result=aborted, no [alert]/[crit]."""
+    import socket
+
+    front = ng.port + PORT_OFFSETS["warm_crawl_front"]
+    hold_port = ng.port + PORT_OFFSETS["warm_crawl_hold"]
+    reload_port = ng.port + PORT_OFFSETS["warm_crawl_reload_hold"]
+    unit = (f"cache_turbo_warm_sitemap http://warm.test:{front}/sitemap.xml; "
+            "cache_turbo_warm_rate 50;")
+    sitemap = {"sitemap.xml": lambda n: n.urlset([f"/p/{i}" for i in range(1, 4)])}
+
+    def t5(node):
+        assert node.wait(lambda: len(node.ends()) >= 2, 12), \
+            f"T5: ends {node.ends()}"
+        end = node.ends()
+        assert "fresh=0 " in end[0] and "fetched=3 " in end[0], f"T5: first {end[0]}"
+        assert "fresh=3 " in end[1], f"T5: second {end[1]}"
+        assert "reason=interval" in node.log(), "T5: no interval start"
+        assert sorted(node.pages()) == [f"/p/{i}" for i in range(1, 4)], \
+            f"T5: pages {node.pages()}"
+        node.no_alert()
+
+    _wc_run(ng, unit + " cache_turbo_warm_interval 2s;", sitemap, t5,
+            http_extra="    cache_turbo_zone name=wz 4m;\n",
+            front_extra="        location /p/ { cache_turbo wz; "
+            "cache_turbo_key $uri; cache_turbo_valid 60s; "
+            f"proxy_pass http://127.0.0.1:{ng.port + PORT_OFFSETS['warm_crawl_origin']}; }}\n")
+
+    def t6(node):
+        assert node.wait(lambda: len(node.ends()) >= 1, 12), "T6: no first crawl"
+        before = len(node.ends())
+        os.kill(node.master, signal.SIGHUP)
+        assert node.wait(lambda: len(node.ends()) >= before + 1, 12), \
+            "T6: no crawl after reload"
+        time.sleep(0.5)
+        starts = node.starts()
+        assert len(starts) == 2, f"T6: starts {starts}"
+        assert [s[1] for s in starts] == ["reason=start gen=1", "reason=start gen=2"], \
+            f"T6: starts {starts}"
+        assert len(node.elected()) == 2 and node.elected()[1][1] == "2", \
+            f"T6: elected {node.elected()}"
+        pages = node.pages()
+        assert all(pages.count(f"/p/{i}") == 2 for i in range(1, 4)) \
+            and len(pages) == 6, f"T6: pages {pages}"
+        node.no_alert()
+
+    _wc_run(ng, unit, sitemap, t6)
+
+    def t7(node):
+        assert node.wait(lambda: len(node.ends()) >= 1, 12), "T7: no first crawl"
+        blocker = socket.socket()
+        blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        blocker.bind(("127.0.0.1", reload_port))
+        blocker.listen(1)
+        try:
+            node.root.joinpath("nginx.conf").write_text(node.conf_text.replace(
+                f"listen 127.0.0.1:{node.front};",
+                f"listen 127.0.0.1:{node.front};\n"
+                f"        listen 127.0.0.1:{reload_port};"))
+            os.kill(node.master, signal.SIGHUP)
+            assert node.wait(lambda: "still could not bind" in node.log(), 20), \
+                "T7: the reload did not fail on the held port"
+            mark = len(node.ends())
+            assert node.wait(lambda: len(node.ends()) >= mark + 2, 12), \
+                f"T7: interval crawls stopped after the failed reload: {node.ends()}"
+        finally:
+            blocker.close()
+        starts = node.starts()
+        assert {s[1].split()[1] for s in starts} == {"gen=1"}, f"T7: starts {starts}"
+        assert len(node.elected()) == 1, f"T7: elected {node.elected()}"
+        assert len({s[0] for s in starts}) == 1, f"T7: pids {starts}"
+        assert "superseded" not in node.log(), "T7: a crawl was superseded"
+        assert not [e for e in node.ends() if "result=done" not in e], \
+            f"T7: ends {node.ends()}"
+        node.no_alert()
+
+    _wc_run(ng, unit + " cache_turbo_warm_interval 2s;", sitemap, t7)
+
+    import threading
+
+    held: list = []
+    server = socket.socket()
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", hold_port))
+    server.listen(8)
+
+    def accept():
+        while True:
+            try:
+                held.append(server.accept()[0])
+            except OSError:
+                return
+
+    threading.Thread(target=accept, daemon=True).start()
+
+    def t8(node):
+        assert node.wait(lambda: len(held) == 1, 10), "T8: page never in flight"
+        time.sleep(0.3)
+        assert node.ends() == [], f"T8: crawl ended early {node.ends()}"
+        elapsed = node.quit()
+        assert elapsed <= 3.0, f"T8: master needed {elapsed:.2f}s to quit"
+        end = node.ends()
+        assert len(end) == 1 and "result=aborted" in end[0], f"T8: ends {end}"
+        node.no_alert()
+
+    try:
+        _wc_run(ng, unit, {"sitemap.xml": lambda n: n.urlset(["/p/1", "/p/slow", "/p/3"])},
+                t8, front_extra="        location = /p/slow "
+                f"{{ proxy_pass http://127.0.0.1:{hold_port}; }}\n")
+    finally:
+        server.close()
+        for conn in held:
+            conn.close()
+
+
 def test_warm_fetch_anonymous_after_client_cookie(ng: Nginx) -> None:
     """WS-FETCH: the warm fetch is anonymous. Generation 1 has no trigger;
     a client GET with Cookie and Authorization reaches the origin carrying

@@ -16,6 +16,7 @@
 #include "ngx_http_cache_turbo_module.h"
 #include "ngx_http_cache_turbo_internal.h"
 #include "ngx_http_cache_turbo_fetch.h"
+#include "ngx_http_cache_turbo_crawl.h"
 
 /* R5-1 (perf-microtier-hitpath): default-hide every symbol this TU defines
  * so a module-internal call becomes a direct call instead of a PLT-indirect
@@ -2038,6 +2039,42 @@ ngx_http_cache_turbo_warm_sitemap_host_ok(ngx_conf_t *cf, ngx_str_t *host)
 }
 
 
+/* WS-SCHEDULER: register the block that sets cache_turbo_warm_sitemap
+ * itself as one warm crawl unit of its server. The location queues live on
+ * cf->temp_pool, so the crawler finds its units at runtime through this
+ * srv-conf array (cf->pool, cycle lifetime) instead. The block supplies
+ * rate, interval, warm_max and warm_dir; the crawled pages still go through
+ * normal location matching on the same server. */
+static ngx_int_t
+ngx_http_cache_turbo_warm_unit_add(ngx_conf_t *cf,
+    ngx_http_cache_turbo_loc_conf_t *conf,
+    ngx_http_cache_turbo_warm_sitemap_t *sm)
+{
+    ngx_http_cache_turbo_srv_conf_t   *scf;
+    ngx_http_cache_turbo_crawl_decl_t *decl;
+
+    scf = ngx_http_conf_get_module_srv_conf(cf, ngx_http_cache_turbo_module);
+    if (scf->warm_units == NULL) {
+        scf->warm_units = ngx_array_create(cf->pool, 1,
+                              sizeof(ngx_http_cache_turbo_crawl_decl_t));
+        if (scf->warm_units == NULL) {
+            return NGX_ERROR;
+        }
+    }
+
+    decl = ngx_array_push(scf->warm_units);
+    if (decl == NULL) {
+        return NGX_ERROR;
+    }
+
+    decl->cscf = ngx_http_conf_get_module_srv_conf(cf, ngx_http_core_module);
+    decl->lcf = conf;
+    decl->sm = sm;
+
+    return NGX_OK;
+}
+
+
 /* WS-DIRECTIVES: judge a cache_turbo_warm_sitemap set in THIS block now
  * that the whole server block (server_name, cache_turbo_warm_dir) has been
  * parsed, then inherit. An inherited value was already judged at the
@@ -2068,6 +2105,10 @@ ngx_http_cache_turbo_merge_warm_sitemap(ngx_conf_t *cf,
                 "cache_turbo_warm_sitemap: path \"%V\" is relative to "
                 "cache_turbo_warm_dir, which is not set here in %V:%ui",
                 &sm->value, &sm->file, sm->line);
+            return NGX_CONF_ERROR;
+        }
+
+        if (ngx_http_cache_turbo_warm_unit_add(cf, conf, sm) != NGX_OK) {
             return NGX_CONF_ERROR;
         }
     }

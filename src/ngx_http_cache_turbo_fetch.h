@@ -26,6 +26,9 @@
  *     the TLS handshake, send and the whole response.
  *   - A collected body (result->body) lives in the fetch pool and is freed
  *     when the handler returns: copy it to keep it.
+ *   - result->hit is set when a response header "X-Cache" (name matched
+ *     case-insensitively) has the exact value "HIT". It never shortens the
+ *     read: the body is still read to the end.
  *   - A failure is logged once, naming the server: at [error] for a
  *     collected fetch and for NO_LISTENER / TLS, at [warn] for a page.
  *   - req->host must come from configuration (a validated
@@ -75,6 +78,9 @@ typedef struct {
     ngx_uint_t               status;     /* 0 = no status line parsed */
     off_t                    bytes;      /* body bytes received */
     ngx_str_t                body;       /* collect only */
+    unsigned                 hit:1;      /* "X-Cache: HIT" was received
+                                          * (advisory: an upstream may set
+                                          * it too) */
 } ngx_http_cache_turbo_fetch_result_t;
 
 typedef void (*ngx_http_cache_turbo_fetch_pt)(

@@ -1045,6 +1045,17 @@ ngx_http_cache_turbo_fetch_header(ngx_http_cache_turbo_fetch_t *f)
         }
 
         f->te_chunked = 1;
+
+    } else if (nlen == sizeof("X-Cache") - 1
+               && ngx_strncasecmp(name, (u_char *) "X-Cache", nlen) == 0)
+    {
+        /* The warm crawler counts a cache-served page as fresh. Only the
+         * exact value "HIT" counts; the body is still read to the end. */
+        if (vlen == sizeof("HIT") - 1
+            && ngx_strncmp(value, "HIT", sizeof("HIT") - 1) == 0)
+        {
+            f->res.hit = 1;
+        }
     }
 
     return NGX_OK;
