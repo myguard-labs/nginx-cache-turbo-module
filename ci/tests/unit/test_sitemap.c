@@ -106,6 +106,26 @@ run(const char *doc, size_t len, const char *host, sink_t *s,
     return rc;
 }
 
+/* run() over several allowed hosts (sitemap_parse_hosts). */
+static ngx_int_t
+run_hosts(const char *doc, size_t len, const ngx_str_t *hosts,
+    ngx_uint_t nhosts, sink_t *s, ngx_http_cache_turbo_sitemap_res_t *res)
+{
+    u_char     *buf = malloc(len ? len : 1);
+    ngx_int_t   rc;
+
+    if (buf == NULL) {
+        abort();
+    }
+    if (len) {
+        memcpy(buf, doc, len);
+    }
+    rc = ngx_http_cache_turbo_sitemap_parse_hosts(buf, len, hosts, nhosts,
+                                                  sink, s, res);
+    free(buf);
+    return rc;
+}
+
 /* want: NULL-terminated list of the exact URLs, in order. */
 static void
 expect(int line, const char *doc, size_t len, const char *host,
@@ -601,6 +621,77 @@ test_foreign(void)
            K_URLSET, URLS("http://good/ok"));
 }
 
+/* ---- several allowed hosts (WS-PATH-HOST-LITERAL) ---------------------- */
+
+#define HOST(i, lit)                                                         \
+    do {                                                                     \
+        hosts[i].data = (u_char *) (lit);                                    \
+        hosts[i].len = sizeof(lit) - 1;                                      \
+    } while (0)
+
+static void
+test_hosts(void)
+{
+    static const char  doc[] = US(U("http://warm/a") U("http://ALIAS:8080/b")
+                                  U("https://alias/c") U("http://evil/d")
+                                  U("http://alia/e") U("http://aliasx/f")
+                                  U("http://xalias/g") U("http:///h"));
+    static const char  only2[] = US(U("http://alias/x"));
+    ngx_str_t                           hosts[3];
+    static sink_t                       s;
+    ngx_http_cache_turbo_sitemap_res_t  res;
+    ngx_int_t                           rc;
+
+    /* Any entry matches, case-insensitive and port ignored; an empty entry
+     * never matches, not even the empty host of "http:///h"; a prefix or
+     * an extension of an entry is not that entry. */
+    HOST(0, "warm");
+    HOST(1, "");
+    HOST(2, "alias");
+    memset(&s, 0, sizeof(s));
+    rc = run_hosts(LIT(doc), hosts, 3, &s, &res);
+    CHECK(rc == SM_OK && s.n == 3 && res.kept == 3 && res.drop_host == 5,
+          __LINE__, "three hosts: kept/dropped");
+    CHECK(strcmp(s.url[0], "http://warm/a") == 0
+          && strcmp(s.url[1], "http://ALIAS:8080/b") == 0
+          && strcmp(s.url[2], "https://alias/c") == 0, __LINE__,
+          "three hosts: kept URLs");
+
+    /* A <loc> on the second entry alone is kept. */
+    HOST(1, "alias");
+    memset(&s, 0, sizeof(s));
+    rc = run_hosts(LIT(only2), hosts, 2, &s, &res);
+    CHECK(rc == SM_OK && s.n == 1 && res.drop_host == 0, __LINE__,
+          "second host kept");
+
+    /* The first entry alone does not reach the second. */
+    memset(&s, 0, sizeof(s));
+    rc = run_hosts(LIT(only2), hosts, 1, &s, &res);
+    CHECK(rc == SM_OK && s.n == 0 && res.drop_host == 1, __LINE__,
+          "nhosts bounds the entries read");
+
+    /* No entry, only empty entries, or a NULL single host keep nothing. */
+    memset(&s, 0, sizeof(s));
+    rc = run_hosts(LIT(doc), hosts, 0, &s, &res);
+    CHECK(rc == SM_OK && s.n == 0 && res.drop_host == 8, __LINE__,
+          "nhosts 0 keeps nothing");
+    HOST(0, "");
+    HOST(1, "");
+    memset(&s, 0, sizeof(s));
+    rc = run_hosts(LIT(doc), hosts, 2, &s, &res);
+    CHECK(rc == SM_OK && s.n == 0 && res.drop_host == 8, __LINE__,
+          "empty entries keep nothing");
+    memset(&s, 0, sizeof(s));
+    rc = run_hosts(LIT(doc), NULL, 3, &s, &res);
+    CHECK(rc == SM_OK && s.n == 0, __LINE__, "NULL hosts keep nothing");
+    memset(&s, 0, sizeof(s));
+    rc = ngx_http_cache_turbo_sitemap_parse((const u_char *) doc,
+                                            sizeof(doc) - 1, NULL, sink, &s,
+                                            &res);
+    CHECK(rc == SM_OK && s.n == 0 && res.drop_host == 8, __LINE__,
+          "NULL single host keeps nothing");
+}
+
 int
 main(void)
 {
@@ -614,6 +705,7 @@ main(void)
     test_truncation();
     test_malformed();
     test_foreign();
+    test_hosts();
     if (failures) {
         (void) fprintf(stderr, "test_sitemap: %d of %d checks FAILED\n",
                        failures, checks);

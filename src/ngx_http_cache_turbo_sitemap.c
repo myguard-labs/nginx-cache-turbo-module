@@ -29,7 +29,8 @@
 
 
 typedef struct {
-    const ngx_str_t                       *host;
+    const ngx_str_t                       *hosts;
+    ngx_uint_t                             nhosts;
     ngx_http_cache_turbo_sitemap_loc_pt    handler;
     void                                  *data;
     ngx_http_cache_turbo_sitemap_res_t    *res;
@@ -64,7 +65,9 @@ static void ngx_http_cache_turbo_sitemap_put(
 static const u_char *ngx_http_cache_turbo_sitemap_entity(const u_char *p,
     const u_char *last, u_char *c);
 static ngx_uint_t ngx_http_cache_turbo_sitemap_host_ok(const u_char *url,
-    size_t len, const ngx_str_t *host);
+    size_t len, const ngx_str_t *hosts, ngx_uint_t nhosts);
+static ngx_uint_t ngx_http_cache_turbo_sitemap_host_in(const u_char *h,
+    size_t len, const ngx_str_t *hosts, ngx_uint_t nhosts);
 static ngx_uint_t ngx_http_cache_turbo_sitemap_dtd(const u_char *p,
     const u_char *last);
 static const u_char *ngx_http_cache_turbo_sitemap_find(const u_char *p,
@@ -81,6 +84,18 @@ ngx_int_t
 ngx_http_cache_turbo_sitemap_parse(const u_char *buf, size_t len,
     const ngx_str_t *host, ngx_http_cache_turbo_sitemap_loc_pt handler,
     void *ctx, ngx_http_cache_turbo_sitemap_res_t *res)
+{
+    return ngx_http_cache_turbo_sitemap_parse_hosts(buf, len, host,
+                                                    host != NULL, handler,
+                                                    ctx, res);
+}
+
+
+ngx_int_t
+ngx_http_cache_turbo_sitemap_parse_hosts(const u_char *buf, size_t len,
+    const ngx_str_t *hosts, ngx_uint_t nhosts,
+    ngx_http_cache_turbo_sitemap_loc_pt handler, void *ctx,
+    ngx_http_cache_turbo_sitemap_res_t *res)
 {
     ngx_int_t                           rc;
     const u_char                       *last;
@@ -109,7 +124,8 @@ ngx_http_cache_turbo_sitemap_parse(const u_char *buf, size_t len,
         return NGX_HTTP_CACHE_TURBO_SITEMAP_DTD;
     }
 
-    sc.host = host;
+    sc.hosts = hosts;
+    sc.nhosts = nhosts;
     sc.handler = handler;
     sc.data = ctx;
     sc.res = res;
@@ -456,7 +472,9 @@ ngx_http_cache_turbo_sitemap_finish(ngx_http_cache_turbo_sitemap_ctx_t *ctx)
         return NGX_OK;
     }
 
-    if (!ngx_http_cache_turbo_sitemap_host_ok(ctx->url, ctx->end, ctx->host)) {
+    if (!ngx_http_cache_turbo_sitemap_host_ok(ctx->url, ctx->end, ctx->hosts,
+                                              ctx->nhosts))
+    {
         res->drop_host++;
         return NGX_OK;
     }
@@ -606,18 +624,18 @@ ngx_http_cache_turbo_sitemap_entity(const u_char *p, const u_char *last,
  * The host rule of the contract: http:// or https:// (case-insensitive), no
  * '@' or '\' before the first '/' after "//", the authority ends at the first
  * '/', '?' or '#' and is the host (a bracketed IPv6 literal as a whole) with
- * an optional ':' and 1..5 digits <= 65535; the host equals the allowed one,
- * ASCII case-insensitive. An empty allowed host keeps nothing.
+ * an optional ':' and 1..5 digits <= 65535; the host equals one of the
+ * allowed ones, ASCII case-insensitive. No allowed host keeps nothing.
  */
 static ngx_uint_t
 ngx_http_cache_turbo_sitemap_host_ok(const u_char *url, size_t len,
-    const ngx_str_t *host)
+    const ngx_str_t *hosts, ngx_uint_t nhosts)
 {
-    size_t         i, nd;
+    size_t         nd;
     ngx_uint_t     port;
     const u_char  *p, *last, *a, *h, *he;
 
-    if (host == NULL || host->len == 0) {
+    if (hosts == NULL || nhosts == 0) {
         return 0;
     }
 
@@ -684,19 +702,40 @@ ngx_http_cache_turbo_sitemap_host_ok(const u_char *url, size_t len,
         }
     }
 
-    if ((size_t) (he - h) != host->len) {
-        return 0;
-    }
+    return ngx_http_cache_turbo_sitemap_host_in(h, (size_t) (he - h), hosts,
+                                                nhosts);
+}
 
-    for (i = 0; i < host->len; i++) {
-        if (NGX_HTTP_CACHE_TURBO_SM_LC(h[i])
-            != NGX_HTTP_CACHE_TURBO_SM_LC(host->data[i]))
-        {
-            return 0;
+
+/* 1 when the URL host [h, h + len) equals one of the allowed hosts as a
+ * whole, ASCII case-insensitive (length first, so never a prefix). An empty
+ * allowed host never matches, not even an empty URL host. */
+static ngx_uint_t
+ngx_http_cache_turbo_sitemap_host_in(const u_char *h, size_t len,
+    const ngx_str_t *hosts, ngx_uint_t nhosts)
+{
+    size_t      i;
+    ngx_uint_t  n;
+
+    for (n = 0; n < nhosts; n++) {
+        if (hosts[n].len == 0 || hosts[n].len != len) {
+            continue;
+        }
+
+        for (i = 0; i < len; i++) {
+            if (NGX_HTTP_CACHE_TURBO_SM_LC(h[i])
+                != NGX_HTTP_CACHE_TURBO_SM_LC(hosts[n].data[i]))
+            {
+                break;
+            }
+        }
+
+        if (i == len) {
+            return 1;
         }
     }
 
-    return 1;
+    return 0;
 }
 
 

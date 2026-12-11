@@ -68,6 +68,7 @@ SITEMAP_GZ_GEN = $(FUZZ_DIR)/generated_sitemap_gz.inc
 .PHONY: all test check run clean
 .PHONY: check-shm check-shm-rbtree check-shm-obj check-shm-link
 .PHONY: check-frame-scan check-mc-parse check-ae-class-guard check-sitemap
+.PHONY: check-crawl-lease check-fetch-burst check-fetch-head
 .PHONY: run-shm run-shm-rbtree run-shm-obj run-shm-link
 .PHONY: run-frame-scan run-mc-parse run-ae-class-guard
 .PHONY: tsan tsan-rbtree tsan-obj tsan-link
@@ -77,7 +78,8 @@ all: check
 
 test: check
 
-check: check-shm check-frame-scan check-mc-parse check-ae-class-guard check-sitemap
+check: check-shm check-frame-scan check-mc-parse check-ae-class-guard check-sitemap \
+       check-crawl-lease check-fetch-burst check-fetch-head
 
 check-shm: check-shm-rbtree check-shm-obj check-shm-link
 	@ASAN_OPTIONS=detect_leaks=1 $(HERE)/test_shm_state.san
@@ -117,6 +119,47 @@ check-sitemap: extract-sitemap
 	@$(CC) $(CFLAGS) $(SAN) -I$(FUZZ_DIR) \
 	    -o $(HERE)/test_sitemap_gz.san $(HERE)/test_sitemap_gz.c -lz
 	@ASAN_OPTIONS=detect_leaks=1 $(HERE)/test_sitemap_gz.san
+
+# WS-CRAWL-REELECT-INFLIGHT-REARM / WS-FETCH-BURST-YIELD: test_crawl_lease.c
+# and test_fetch_burst.c include src/ngx_http_cache_turbo_crawl.c and _fetch.c
+# whole (their static code is under test) and compile against the configured
+# tree's real headers: the include list is objs/Makefile's own ALL_INCS,
+# relative to the nginx root (the parent of NGINX_OBJS). The tree's
+# ngx_rbtree.c (timers), ngx_palloc.c, ngx_alloc.c and ngx_array.c (pools)
+# and, for the burst test, ngx_event_posted.c (the posted queues the event
+# loop drains) are linked in, never faked.
+UNIT_NGX_ROOT = $(abspath $(NGINX_OBJS)/..)
+UNIT_NGX_INCS = $(shell sed -n '/^ALL_INCS/,/^$$/p' $(NGINX_OBJS)/Makefile \
+                    | tr -d '\\' | sed 's/^ALL_INCS *=//')
+UNIT_NGX_CORE = $(addprefix $(NGINX_SRC)/,core/ngx_rbtree.c \
+                    core/ngx_palloc.c core/ngx_array.c os/unix/ngx_alloc.c)
+UNIT_NGX_CC   = cd $(UNIT_NGX_ROOT) && $(CC) -O1 -g -Wall -Wextra -Werror \
+                    -Wno-unused-parameter $(SAN) $(UNIT_NGX_INCS)
+
+.PHONY: unit-ngx-tree
+unit-ngx-tree:
+	@test -f $(NGINX_OBJS)/Makefile || { \
+	    echo "no configured nginx tree at $(NGINX_OBJS)" >&2; exit 1; }
+
+check-crawl-lease: unit-ngx-tree
+	@$(UNIT_NGX_CC) -o $(HERE)/test_crawl_lease.san \
+	    $(HERE)/test_crawl_lease.c $(UNIT_NGX_CORE)
+	@ASAN_OPTIONS=detect_leaks=1 $(HERE)/test_crawl_lease.san
+
+check-fetch-burst: unit-ngx-tree
+	@$(UNIT_NGX_CC) -o $(HERE)/test_fetch_burst.san \
+	    $(HERE)/test_fetch_burst.c $(HERE)/test_fetch_burst_stubs.c \
+	    $(UNIT_NGX_CORE) $(NGINX_SRC)/event/ngx_event_posted.c
+	@ASAN_OPTIONS=detect_leaks=1 $(HERE)/test_fetch_burst.san
+
+# WS-FETCH-1XX: the response head phases run the tree's real
+# ngx_http_parse.c and ngx_string.c; the stubs file drops their stubs.
+check-fetch-head: unit-ngx-tree
+	@$(UNIT_NGX_CC) -DTEST_FETCH_LINK_PARSERS -o $(HERE)/test_fetch_head.san \
+	    $(HERE)/test_fetch_head.c $(HERE)/test_fetch_burst_stubs.c \
+	    $(UNIT_NGX_CORE) $(NGINX_SRC)/event/ngx_event_posted.c \
+	    $(NGINX_SRC)/http/ngx_http_parse.c $(NGINX_SRC)/core/ngx_string.c
+	@ASAN_OPTIONS=detect_leaks=1 $(HERE)/test_fetch_head.san
 
 check-ae-class-guard:
 	@$(CC) $(CFLAGS) $(SAN) -o $(HERE)/test_ae_class_guard.san \
@@ -226,6 +269,6 @@ endif
 clean:
 	@rm -f $(HERE)/test_shm_state $(HERE)/test_shm_state.san $(HERE)/*.o $(GEN) $(SHM_SKIP_STAMP)
 	@rm -f $(HERE)/test_shm_state.tsan
-	@rm -f $(HERE)/test_frame_scan $(HERE)/test_frame_scan.san
-	@rm -f $(HERE)/test_mc_parse $(HERE)/test_mc_parse.san
+	@rm -f $(HERE)/test_frame_scan $(HERE)/test_frame_scan.san $(HERE)/test_fetch_burst.san $(HERE)/test_fetch_head.san
+	@rm -f $(HERE)/test_mc_parse $(HERE)/test_mc_parse.san $(HERE)/test_crawl_lease.san
 	@rm -f $(HERE)/test_sitemap.san $(HERE)/test_sitemap_gz.san $(SITEMAP_GEN) $(SITEMAP_GZ_GEN)

@@ -111,6 +111,7 @@ typedef struct {
     unsigned                             collect:1;
     unsigned                             received:1;
     unsigned                             te_chunked:1;
+    unsigned                             interim:1; /* in a 1xx head */
 #if (NGX_HTTP_SSL)
     unsigned                             tls:1;
 #endif
@@ -518,7 +519,11 @@ ngx_http_cache_turbo_fetch_host_ok(ngx_str_t *host)
 }
 
 
-static ngx_uint_t
+/* 1 when uri can be sent: "/" first, at most SITEMAP_MAX_URL bytes, every
+ * byte in 0x21..0x7e. Also the config-time check of a sitemap URL's path
+ * (ngx_http_cache_turbo_conf.c), so nginx -t refuses exactly the sitemap
+ * paths every crawl would refuse. */
+ngx_uint_t
 ngx_http_cache_turbo_fetch_uri_ok(ngx_str_t *uri)
 {
     ngx_uint_t  i;
@@ -557,6 +562,27 @@ ngx_http_cache_turbo_warm_host_literal(ngx_http_core_srv_conf_t *cscf,
         if (ngx_http_cache_turbo_warm_name_literal(&sn[i])
             && ngx_http_cache_turbo_warm_name_eq(&sn[i].name, host))
         {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+/* Merge time only, like ngx_http_cache_turbo_warm_host_literal(): 1 when
+ * cscf has at least one literal server_name, the <loc> hosts of a path-form
+ * cache_turbo_warm_sitemap (WS-PATH-HOST-LITERAL). */
+ngx_uint_t
+ngx_http_cache_turbo_warm_has_literal(ngx_http_core_srv_conf_t *cscf)
+{
+    ngx_uint_t               i;
+    ngx_http_server_name_t  *sn;
+
+    sn = cscf->server_names.elts;
+
+    for (i = 0; i < cscf->server_names.nelts; i++) {
+        if (ngx_http_cache_turbo_warm_name_literal(&sn[i])) {
             return 1;
         }
     }
@@ -693,8 +719,6 @@ ngx_http_cache_turbo_fetch_build(ngx_http_cache_turbo_fetch_t *f,
 
     f->out_pos = p;
     p = ngx_cpymem(p, "GET ", sizeof("GET ") - 1);
-    f->uri.data = p;
-    f->uri.len = req->uri.len;
     p = ngx_cpymem(p, req->uri.data, req->uri.len);
     p = ngx_cpymem(p, " HTTP/1.1\r\nHost: ",
                    sizeof(" HTTP/1.1\r\nHost: ") - 1);
@@ -736,6 +760,34 @@ ngx_http_cache_turbo_fetch_sni(ngx_http_cache_turbo_fetch_t *f,
 #endif
 
 
+/* Checks uri and copies it to f->uri, so every later failure names it; a
+ * uri that fails the check leaves f->uri empty. A copy, not an alias: an
+ * early failure logs from f->post after fetch_start() returns, and req->uri
+ * lives no longer than that call. */
+static ngx_int_t
+ngx_http_cache_turbo_fetch_set_uri(ngx_http_cache_turbo_fetch_t *f,
+    ngx_str_t *uri)
+{
+    if (!ngx_http_cache_turbo_fetch_uri_ok(uri)) {
+        f->outcome = NGX_HTTP_CACHE_TURBO_FETCH_INVALID;
+        f->reason = "the uri does not start with \"/\", is too long or "
+                    "has a byte outside 0x21..0x7e";
+        return NGX_DECLINED;
+    }
+
+    f->uri.data = ngx_pnalloc(f->pool, uri->len);
+    if (f->uri.data == NULL) {
+        f->outcome = NGX_HTTP_CACHE_TURBO_FETCH_NOMEM;
+        return NGX_ERROR;
+    }
+
+    ngx_memcpy(f->uri.data, uri->data, uri->len);
+    f->uri.len = uri->len;
+
+    return NGX_OK;
+}
+
+
 /* Everything that can fail before connect(): outcome and reason in f. */
 static ngx_http_cache_turbo_warm_addr_t *
 ngx_http_cache_turbo_fetch_prepare(ngx_http_cache_turbo_fetch_t *f,
@@ -751,10 +803,7 @@ ngx_http_cache_turbo_fetch_prepare(ngx_http_cache_turbo_fetch_t *f,
         return NULL;
     }
 
-    if (!ngx_http_cache_turbo_fetch_uri_ok(&req->uri)) {
-        f->outcome = NGX_HTTP_CACHE_TURBO_FETCH_INVALID;
-        f->reason = "the uri does not start with \"/\", is too long or "
-                    "has a byte outside 0x21..0x7e";
+    if (ngx_http_cache_turbo_fetch_set_uri(f, &req->uri) != NGX_OK) {
         return NULL;
     }
 
@@ -1212,6 +1261,17 @@ ngx_http_cache_turbo_fetch_status(ngx_http_cache_turbo_fetch_t *f)
 
     f->res.status = f->st.code;
 
+    /* An interim head (100 Continue, 103 Early Hints, ...) precedes the
+     * final one; its fields are skipped. 101 is never one: no upgrade was
+     * asked for. */
+    if (f->st.code >= 100 && f->st.code < 200
+        && f->st.code != NGX_HTTP_SWITCHING_PROTOCOLS)
+    {
+        f->interim = 1;
+        f->phase = NGX_HTTP_CACHE_TURBO_FETCH_PHASE_HEADERS;
+        return NGX_OK;
+    }
+
     /* Never follow: a 3xx Location is not even read. */
     if (f->st.code != NGX_HTTP_OK) {
         return ngx_http_cache_turbo_fetch_fail(f,
@@ -1233,7 +1293,7 @@ ngx_http_cache_turbo_fetch_headers(ngx_http_cache_turbo_fetch_t *f)
         rc = ngx_http_parse_header_line(f->r, &f->in, 1);
 
         if (rc == NGX_OK) {
-            if (f->r->invalid_header) {
+            if (f->interim || f->r->invalid_header) {
                 /* A name nginx calls invalid (e.g. holding '.') is passed
                  * through by its proxy; framing never depends on one, so
                  * skip it as ignore_invalid_headers does. */
@@ -1247,6 +1307,16 @@ ngx_http_cache_turbo_fetch_headers(ngx_http_cache_turbo_fetch_t *f)
         }
 
         if (rc == NGX_HTTP_PARSE_HEADER_DONE) {
+            if (f->interim) {
+                /* Parse the next status line after this head, in the same
+                 * buffer: never compacted, so every head byte, interim ones
+                 * included, counts against WARM_FETCH_HEADER_MAX. */
+                f->interim = 0;
+                ngx_memzero(&f->st, sizeof(ngx_http_status_t));
+                f->phase = NGX_HTTP_CACHE_TURBO_FETCH_PHASE_STATUS;
+                return NGX_OK;
+            }
+
             return ngx_http_cache_turbo_fetch_body_start(f);
         }
 
@@ -1268,14 +1338,17 @@ ngx_http_cache_turbo_fetch_process(ngx_http_cache_turbo_fetch_t *f)
 {
     ngx_int_t  rc;
 
-    if (f->phase == NGX_HTTP_CACHE_TURBO_FETCH_PHASE_STATUS) {
-        rc = ngx_http_cache_turbo_fetch_status(f);
-        if (rc != NGX_OK) {
-            return rc;
-        }
-    }
+    /* Each pass past an interim head consumed that whole head from the
+     * fixed head buffer, so the loop ends. */
+    while (f->phase != NGX_HTTP_CACHE_TURBO_FETCH_PHASE_BODY) {
 
-    if (f->phase == NGX_HTTP_CACHE_TURBO_FETCH_PHASE_HEADERS) {
+        if (f->phase == NGX_HTTP_CACHE_TURBO_FETCH_PHASE_STATUS) {
+            rc = ngx_http_cache_turbo_fetch_status(f);
+            if (rc != NGX_OK) {
+                return rc;
+            }
+        }
+
         rc = ngx_http_cache_turbo_fetch_headers(f);
         if (rc != NGX_OK) {
             return rc;
@@ -1360,7 +1433,8 @@ ngx_http_cache_turbo_fetch_read(ngx_event_t *rev)
         }
     }
 
-    ngx_post_event(rev, &ngx_posted_events);
+    /* next loop pass: epoll and timers run before the next burst */
+    ngx_post_event(rev, &ngx_posted_next_events);
 }
 
 

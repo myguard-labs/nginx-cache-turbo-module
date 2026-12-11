@@ -3195,6 +3195,9 @@ _WS_PATH_ERR = ('cache_turbo_warm_sitemap: bad path "{v}": {why}; expected a '
                 'http:// or https:// URL')
 _WS_NODIR_ERR = ('cache_turbo_warm_sitemap: path "{v}" is relative to '
                  'cache_turbo_warm_dir, which is not set here')
+_WS_NOLIT_ERR = ('cache_turbo_warm_sitemap: path "{v}" needs a literal '
+                 'server_name in this server block (wildcard, regex and empty '
+                 'names are never a crawl host)')
 
 
 def _ws_servers(ng: Nginx, *inners: str):
@@ -3323,7 +3326,9 @@ def test_warm_sitemap_url_syntax_refused(ng: Nginx) -> None:
     """WS-DIRECTIVES: malformed or smuggling URLs are refused by the directive
     handler with a diagnostic naming the value and the reason, even when the
     smuggled host is a declared server_name (userinfo, fragment and
-    port tricks must never reach the host comparison)."""
+    port tricks must never reach the host comparison), and a path the warm
+    fetch would refuse at every crawl (over 2048 bytes, a byte outside
+    0x21..0x7e) fails nginx -t too."""
     for value, why in _WS_URL_REFUSALS:
         _ws_refuses(ng, f"sitemap {value!r}",
                     _WS_URL_ERR.format(v=value, why=why),
@@ -3334,6 +3339,32 @@ def test_warm_sitemap_url_syntax_refused(ng: Nginx) -> None:
                 _WS_URL_ERR.format(v="http://good.example/a b.xml",
                                    why="backslash, whitespace or control byte"),
                 _WS_SN, _ws_line("cache_turbo_warm_sitemap", quoted))
+
+    # WS-SITEMAP-URL-CONF-PARITY: nginx -t refuses exactly the paths the warm
+    # fetch would refuse at every crawl (fetch_uri_ok): over 2048 bytes or a
+    # byte outside 0x21..0x7e. Exactly 2048 bytes from "!" to "~" loads.
+    sm = "cache_turbo_warm_sitemap"
+    edge = "/!" + "a" * 2045 + "~"
+    assert len(edge) == 2048
+    _ws_accepts(ng, "2048-byte sitemap URL path from 0x21 to 0x7e", _WS_SN,
+                _ws_line(sm, f"http://good.example{edge}"))
+    # The whole message is cut at nginx's 1024-byte conf error buffer, so
+    # only the start of the value is visible for an overlong path.
+    _ws_refuses(ng, "2049-byte sitemap URL path",
+                'cache_turbo_warm_sitemap: bad URL "http://good.example/!aaaa',
+                _WS_SN, _ws_line(sm, f"http://good.example{edge}x"))
+    # nginx.conf is written as ASCII; the raw UTF-8 bytes go in an include.
+    why = "path is over 2048 bytes or has a byte outside 0x21..0x7e"
+    raw = ng.root.parent / "ws-url-parity.conf"
+    try:
+        for value in ("http://good.example/\u00e9t\u00e9.xml",
+                      "http://good.example/s.xml?q=\u00e9"):
+            raw.write_bytes(f"{sm} {value};\n".encode("utf-8"))
+            _ws_refuses(ng, f"non-ASCII sitemap URL {value!r}",
+                        _WS_URL_ERR.format(v=value, why=why),
+                        _WS_SN, f"        include {raw};")
+    finally:
+        raw.unlink(missing_ok=True)
 
     _ws_refuses(ng, "duplicate cache_turbo_warm_sitemap",
                 '"cache_turbo_warm_sitemap" directive is duplicate',
@@ -3348,13 +3379,38 @@ def test_warm_sitemap_path_config(ng: Nginx) -> None:
     confined like ?url_file=: relative to the effective cache_turbo_warm_dir
     (which may be declared after the directive, but must be set), judged by
     the same lexical check. An absolute value tells the user both accepted
-    forms, since /sitemap.xml is the likely mistake."""
+    forms, since /sitemap.xml is the likely mistake. WS-PATH-HOST-LITERAL:
+    its <loc> hosts are the block's literal server_names, so a block with
+    none (only regex, wildcard, leading-dot or empty names, or no
+    server_name at all) fails nginx -t; non-literal names next to a literal
+    one are ignored."""
     sm, wd = "cache_turbo_warm_sitemap", "cache_turbo_warm_dir"
     _ws_accepts(ng, "relative path with warm_dir set after the directive",
-                _ws_line(sm, "sitemap.xml"), _ws_line(wd, "warm-lists"))
+                _ws_line(sm, "sitemap.xml"), _ws_line(wd, "warm-lists"),
+                _WS_SN)
     _ws_accepts(ng, "nested relative path, location inherits warm_dir",
-                _ws_line(wd, "warm-lists"), "        location /ws {\n    "
+                _WS_SN, _ws_line(wd, "warm-lists"), "        location /ws {\n    "
                 + _ws_line(sm, "maps/sitemap.xml") + "\n        }")
+    _ws_accepts(ng, "one literal name after regex, wildcard and dot names",
+                "        server_name ~^re[0-9]+$ *.wild.example "
+                ".dot.example good.example;",
+                _ws_line(wd, "warm-lists"), _ws_line(sm, "sitemap.xml"))
+    nolit = (
+        ("regex-only server_name", "        server_name ~^re[0-9]+$ ~good;"),
+        ("wildcard and leading-dot only server_name",
+         "        server_name *.wild.example .dot.example;"),
+        ("empty server_name", '        server_name "";'),
+        ("no server_name", ""),
+    )
+    for what, names in nolit:
+        _ws_refuses(ng, f"path form, {what}",
+                    _WS_NOLIT_ERR.format(v="sitemap.xml"), names,
+                    _ws_line(wd, "warm-lists"), _ws_line(sm, "sitemap.xml"))
+    _ws_refuses(ng, "location-level path form, regex-only server_name",
+                _WS_NOLIT_ERR.format(v="maps/s.xml"),
+                "        server_name ~^re[0-9]+$;", _ws_line(wd, "warm-lists"),
+                "        location /ws {\n    "
+                + _ws_line(sm, "maps/s.xml") + "\n        }")
 
     _ws_refuses(ng, "path form without warm_dir",
                 _WS_NODIR_ERR.format(v="sitemap.xml"),
@@ -3600,8 +3656,10 @@ def test_warm_fetch_loopback_outcomes(ng: Nginx) -> None:
     configured timeout, an https URL on a plain-only block and an http URL
     on an ssl-only block are no_listener (the scheme decides the listener,
     WS-FETCH-TLS), a proxy_protocol-only listener is
-    no_listener, a wildcard listener is reached on 127.0.0.1 at the URL's
-    port, page mode succeeds, and a graceful SIGQUIT aborts a held fetch
+    no_listener, every failure after the uri check names the uri while a
+    uri that fails it logs as "" (WS-WARMFETCH-LOG-URI), a wildcard
+    listener is reached on 127.0.0.1 at the URL's port, page mode
+    succeeds, and a graceful SIGQUIT aborts a held fetch
     with exit 0 and no [alert]/[crit]/[emerg]."""
     import signal
     import tempfile
@@ -3646,6 +3704,8 @@ def test_warm_fetch_loopback_outcomes(ng: Nginx) -> None:
                        sm("wf-https.test", "/ok", scheme="https")),
             _wf_server("wf-page.test", node, org,
                        "        cache_turbo_test_warm_fetch page /page-ok;"),
+            _wf_server("wf-nouri.test", node, org,
+                       "        cache_turbo_test_warm_fetch page nouri;"),
             _wf_server("wf-badhdr.test", node, org,
                        sm("wf-badhdr.test", "/badhdr")),
             _wf_server("wf-wild.test", node, org,
@@ -3676,7 +3736,7 @@ def test_warm_fetch_loopback_outcomes(ng: Nginx) -> None:
                 "wf-redir.test", "wf-404.test", "wf-clover.test",
                 "wf-streamover.test", "wf-timeout.test", "wf-https.test",
                 "wf-page.test", "wf-badhdr.test", "wf-wild.test",
-                "wf-tls.test", "wf-pp.test")}
+                "wf-tls.test", "wf-pp.test", "wf-nouri.test")}
             deadline = time.time() + 30
             while time.time() < deadline and not want <= set(_wf_notices(root)):
                 time.sleep(0.1)
@@ -3722,17 +3782,23 @@ def test_warm_fetch_loopback_outcomes(ng: Nginx) -> None:
             case("wf-streamover.test", "sitemap", "too_large", None, "skipped")
             case("wf-timeout.test", "sitemap", "timeout", None, "skipped")
             case("wf-https.test", "sitemap", "no_listener", None, "skipped")
-            assert re.search(r"\[error\].*for server \"wf-https.test\".*failed: "
-                             r"no_listener", log), \
+            assert re.search(r"\[error\].*warm fetch of \"/ok\" for server "
+                             r"\"wf-https.test\".*failed: no_listener", log), \
                 "case https-on-plain: no [error] no_listener line"
             case("wf-tls.test", "sitemap", "no_listener", None, "skipped")
-            assert re.search(r"\[error\].*for server \"wf-tls.test\".*failed: "
-                             r"no_listener", log), \
+            assert re.search(r"\[error\].*warm fetch of \"/ok\" for server "
+                             r"\"wf-tls.test\".*failed: no_listener", log), \
                 "case ssl-only listener: no [error] no_listener line"
             case("wf-pp.test", "sitemap", "no_listener", None, "skipped")
-            assert re.search(r"\[error\].*for server \"wf-pp.test\".*failed: "
-                             r"no_listener", log), \
+            assert re.search(r"\[error\].*warm fetch of \"/ok\" for server "
+                             r"\"wf-pp.test\".*failed: no_listener", log), \
                 "case proxy_protocol-only: no [error] no_listener line"
+            # WS-WARMFETCH-LOG-URI: a uri that fails uri_ok is never named.
+            case("wf-nouri.test", "page", "invalid", None, "-")
+            assert re.search(r"\[warn\].*warm fetch of \"\" for server "
+                             r"\"wf-nouri.test\".*failed: invalid \(the uri does "
+                             r"not start", log), \
+                "case invalid uri: no [warn] invalid line with an empty uri"
             g = case("wf-page.test", "page", "ok", 200, "-")
             assert origin.seen("/page-ok"), "case page mode: origin saw no request"
             wild_seen = origin.seen("/wild")
@@ -3816,7 +3882,8 @@ def test_warm_fetch_tls(ng: Nginx) -> None:
     the test awaits), each with Host name:port, SNI = the configured host,
     TLS 1.2 or 1.3, the fixed User-Agent and Connection close; page mode over https is
     ok with SNI = the server_name; an IP-literal server_name sends no SNI;
-    a page host= that is not a literal server_name is invalid and never
+    a page host= that is not a literal server_name is invalid, names its
+    uri in the failure line and never
     reaches the origin; a server that rejects the handshake (unrecognized
     name) is a handshake failure that never reaches the origin; and a
     graceful SIGQUIT aborts a held TLS fetch with exit 0, no open socket
@@ -3934,8 +4001,9 @@ def test_warm_fetch_tls(ng: Nginx) -> None:
 
             # T4: a host that is not a literal server_name is refused.
             case("wft-gate.test", "page", "invalid", None, "-")
-            assert re.search(r"\[warn\].*for server \"wft-gate.test\".*failed: invalid",
-                             log), "T4: no [warn] invalid line"
+            assert re.search(r"\[warn\].*warm fetch of \"/gate\" for server "
+                             r"\"wft-gate.test\".*failed: invalid", log), \
+                "T4: no [warn] invalid line naming /gate"
             assert not origin.seen("/gate"), "T4: /gate reached the origin"
 
             # T5: handshake rejected by the server.
@@ -3991,7 +4059,8 @@ class _WcNode:
 
     def __init__(self, ng: Nginx, root: pathlib.Path, unit: str, *,
                  http_extra: str = "", front_extra: str = "",
-                 origin_extra: str = "", worker_connections: int = 256) -> None:
+                 origin_extra: str = "", worker_connections: int = 256,
+                 server_name: str = "warm.test") -> None:
         self.ng = ng
         self.root = root
         self.front = ng.port + PORT_OFFSETS["warm_crawl_front"]
@@ -4017,7 +4086,7 @@ class _WcNode:
             "        location / { return 200 \"page $uri\\n\"; }\n"
             f"{origin_extra}    }}\n"
             f"    server {{\n        listen 127.0.0.1:{self.front};\n"
-            f"        server_name warm.test;\n        {unit}\n"
+            f"        server_name {server_name};\n        {unit}\n"
             f"        location / {{ proxy_pass http://127.0.0.1:{self.origin}; }}\n"
             f"{front_extra}    }}\n}}\n")
 
@@ -4151,6 +4220,59 @@ def _wc_run(ng: Nginx, unit: str, files: dict, body, **kwargs) -> None:
             node.close(failed)
 
 
+def _wc_path_hosts(ng: Nginx, label: str, server_name: str,
+                   locs: list[tuple[str, str]],
+                   want: list[tuple[str, str]], dropped: int) -> None:
+    """WS-PATH-HOST-LITERAL: a path-form sitemap in a block whose
+    server_name list is `server_name`. Every <loc> on any LITERAL name of
+    the block is crawled, exact and ASCII case-insensitive, with that
+    configured name (never the document's spelling) plus the <loc>'s port
+    as Host; a <loc> on a foreign host, a prefix or extension of a literal
+    name, or a host only a regex, wildcard or leading-dot name would match
+    is dropped and counted. `locs` are (host, path) pairs, `want` the
+    (Host header, path) pairs the front listener must see, `dropped` the
+    end line's dropped_doc."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="wsc-") as directory:
+        root = pathlib.Path(directory)
+        root.chmod(0o755)
+        node = _WcNode(ng, root,
+                       "cache_turbo_warm_sitemap sitemap.xml; "
+                       f"cache_turbo_warm_dir {root}/warm; "
+                       "cache_turbo_warm_rate 50;",
+                       server_name=server_name,
+                       http_extra="    log_format h '$http_host $request_uri';",
+                       front_extra=f"        access_log {root}/front.log h;\n")
+        (root / "warm" / "sitemap.xml").write_text(
+            '<?xml version="1.0" encoding="UTF-8"?><urlset xmlns='
+            '"http://www.sitemaps.org/schemas/sitemap/0.9">'
+            + "".join(f"<url><loc>http://{host}:{node.front}{path}</loc></url>"
+                      for host, path in locs) + "</urlset>")
+        failed = True
+        try:
+            node.start()
+            assert node.wait(lambda: len(node.ends()) >= 1, 15), \
+                f"{label}: no end line"
+            time.sleep(0.5)
+            end = node.ends()
+            assert len(end) == 1 and "result=done" in end[0] \
+                and f"fetched={len(want)} " in end[0] \
+                and f"dropped_doc={dropped} " in end[0], f"{label}: end {end}"
+            front = root / "front.log"
+            seen = sorted(tuple(line.split()) for line in
+                          (front.read_text().splitlines()
+                           if front.exists() else []))
+            assert seen == sorted((f"{h}:{node.front}", p) for h, p in want), \
+                f"{label}: front saw {seen}"
+            assert sorted(node.pages()) == sorted(p for _, p in want), \
+                f"{label}: origin pages {node.pages()}"
+            node.no_alert()
+            failed = False
+        finally:
+            node.close(failed)
+
+
 def test_warm_crawl_pipeline(ng: Nginx) -> None:
     """WS-SCHEDULER: the real warm_sitemap crawl (no fault gate) against a
     recording origin in the same four-worker nginx. T1 once: each of 5 URLs is
@@ -4163,7 +4285,9 @@ def test_warm_crawl_pipeline(ng: Nginx) -> None:
     symlink is refused with its [error] and no page is fetched. WS-GZIP T10-T14
     gzip sitemaps: T10 URL form .xml.gz, T11 path form, T12 bomb (one
     GZIP_TOO_LARGE, never the plain TOO_LARGE), T13 index with one corrupt
-    gzip child (GZIP_CORRUPT, failed=1), T14 name/body mismatch both ways."""
+    gzip child (GZIP_CORRUPT, failed=1), T14 name/body mismatch both ways.
+    WS-PATH-HOST-LITERAL T18-T19: a path-form <loc> host is any literal
+    server_name of the block (_wc_path_hosts)."""
     import gzip
     import tempfile
 
@@ -4282,6 +4406,26 @@ def test_warm_crawl_pipeline(ng: Nginx) -> None:
             failed = False
         finally:
             node.close(failed)
+
+    # WS-PATH-HOST-LITERAL T18: any literal server_name of the block is a
+    # path-form <loc> host, the second one included; foreign, prefix and
+    # extension hosts stay dropped.
+    _wc_path_hosts(
+        ng, "T18", "warm.test alias.test",
+        [("warm.test", "/p/w1"), ("alias.test", "/p/a1"),
+         ("ALIAS.Test", "/p/a2"), ("foreign.test", "/p/f1"),
+         ("alias.test.evil", "/p/f2"), ("alias.tes", "/p/f3")],
+        [("warm.test", "/p/w1"), ("alias.test", "/p/a1"),
+         ("alias.test", "/p/a2")], 3)
+    # T19: regex, wildcard and leading-dot names (one first in the list) are
+    # never a crawl host; the literal names still are.
+    _wc_path_hosts(
+        ng, "T19", "~^re[0-9]+\\.test$ *.wild.test warm.test .dot.test "
+        "alias.test",
+        [("re1.test", "/p/r1"), ("x.wild.test", "/p/x1"),
+         ("y.dot.test", "/p/d1"), ("dot.test", "/p/d2"),
+         ("warm.test", "/p/w1"), ("alias.test", "/p/a1")],
+        [("warm.test", "/p/w1"), ("alias.test", "/p/a1")], 4)
 
     def t12(node):
         gz_end(node, "T12", "sitemap_failed")

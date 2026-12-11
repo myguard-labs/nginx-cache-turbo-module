@@ -32,10 +32,11 @@
  *   - A failure is logged once, naming the server: at [error] for a
  *     collected fetch and for NO_LISTENER / TLS, at [warn] for a page.
  *   - req->host must come from configuration (a validated
- *     cache_turbo_warm_sitemap host or the block's server_name), never from
- *     a fetched document. Its name without the port must also be a literal
- *     server_name of cscf, else the fetch ends INVALID before any socket
- *     exists, so no Host or TLS server name for a foreign name is ever sent.
+ *     cache_turbo_warm_sitemap host or a literal server_name of the
+ *     block), never from a fetched document. Its name without the port
+ *     must also be a literal server_name of cscf, else the fetch ends
+ *     INVALID before any socket exists, so no Host or TLS server name for
+ *     a foreign name is ever sent.
  *   - https: TLS 1.2/1.3 client, SNI = the Host name without the port (none
  *     for an IP literal), no ALPN, no session reuse and no peer
  *     verification: the peer is always this nginx's own listener, resolved
@@ -93,6 +94,9 @@ ngx_int_t ngx_http_cache_turbo_fetch_start(ngx_http_core_srv_conf_t *cscf,
 const char *ngx_http_cache_turbo_fetch_outcome_name(ngx_uint_t outcome);
 ngx_uint_t ngx_http_cache_turbo_warm_host_literal(
     ngx_http_core_srv_conf_t *cscf, ngx_str_t *host);
+ngx_uint_t ngx_http_cache_turbo_warm_has_literal(
+    ngx_http_core_srv_conf_t *cscf);
+ngx_uint_t ngx_http_cache_turbo_fetch_uri_ok(ngx_str_t *uri);
 
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
     && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
