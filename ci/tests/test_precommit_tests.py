@@ -724,6 +724,19 @@ class RealMap(unittest.TestCase):
             self.assertTrue(any("PLAN [build] run_named.py ci/tools/areas/admin.py"
                                 in ln for ln in self.plan(path)), path)
 
+    def test_status_stats_sources_select_runtime_vhost_cache_test(self):
+        # c1242 (PR #742 regression): a request-status change left main red
+        # because the commit hook never ran the runtime stats test.
+        runtime = 'test_stats_vhost_cache.py" --nginx-binary'
+        for path in ("src/ngx_http_cache_turbo_access.c",
+                     "src/ngx_http_cache_turbo_filters.c",
+                     "src/ngx_http_cache_turbo_module.c",
+                     "src/ngx_http_cache_turbo_module.h",
+                     "src/ngx_http_cache_turbo_internal.h"):
+            plan = self.plan(path)
+            self.assertTrue(any(ln.startswith("PLAN [testkit]") and runtime in ln
+                                for ln in plan), (path, plan))
+
     def test_make_check_arm_opts_in_to_old_pahole_skip(self):
         # Only the hook opts in; CI workflows must stay strict (c1075).
         text = SELECTOR.read_text(encoding="utf-8")
