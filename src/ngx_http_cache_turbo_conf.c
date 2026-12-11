@@ -1732,7 +1732,11 @@ ngx_http_cache_turbo_backend_log_interval(ngx_conf_t *cf, ngx_command_t *cmd,
  * rejected. Recording at merge reaches named and regex locations, which a
  * postconfiguration location-tree walk would miss (see O4.4-d above). The
  * key test is lexical: a variable that reaches the scheme or port through a
- * map or set is not seen, so the warning can be a false positive there. */
+ * map or set is not seen, so the warning can be a false positive there.
+ * The server's own (server-level) loc conf is recorded too, but only when
+ * the server has no top-level `location /` or `location ^~ /`: with one,
+ * every request matches a location, so the server-level settings serve no
+ * request and only the locations count. */
 typedef struct {
     ngx_http_core_srv_conf_t  *cscf;
     ngx_uint_t                 key_has_scheme;
@@ -1788,6 +1792,40 @@ ngx_http_cache_turbo_key_has_var(ngx_http_complex_value_t *key,
 }
 
 
+/* 1 when this merge is the server-level one and that server has a top-level
+ * catch-all prefix location (`location /` or `location ^~ /`). At merge time
+ * the server's location queue is still unsorted: plain and `^~` prefixes
+ * have `inclusive` set, exact/regex/named ones do not. */
+static ngx_uint_t
+ngx_http_cache_turbo_srv_catch_all(ngx_conf_t *cf,
+    ngx_http_core_srv_conf_t *cscf)
+{
+    ngx_queue_t                *q, *locations;
+    ngx_http_core_loc_conf_t   *clcf;
+    ngx_http_location_queue_t  *lq;
+
+    if (((ngx_http_conf_ctx_t *) cf->ctx)->loc_conf != cscf->ctx->loc_conf) {
+        return 0;               /* a location's own merge */
+    }
+    clcf = cscf->ctx->loc_conf[ngx_http_core_module.ctx_index];
+    locations = clcf->locations;
+    if (locations == NULL) {
+        return 0;
+    }
+    for (q = ngx_queue_head(locations); q != ngx_queue_sentinel(locations);
+         q = ngx_queue_next(q))
+    {
+        lq = (ngx_http_location_queue_t *) q;
+        if (lq->inclusive != NULL && lq->name->len == 1
+            && lq->name->data[0] == '/')
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+
 static char *
 ngx_http_cache_turbo_authority_collect(ngx_conf_t *cf,
     ngx_http_cache_turbo_loc_conf_t *conf)
@@ -1811,6 +1849,9 @@ ngx_http_cache_turbo_authority_collect(ngx_conf_t *cf,
     }
     /* merge_servers() points cf->ctx->srv_conf at the server being merged. */
     cscf = ngx_http_conf_get_module_srv_conf(cf, ngx_http_core_module);
+    if (ngx_http_cache_turbo_srv_catch_all(cf, cscf)) {
+        return NGX_CONF_OK;     /* the server's own settings serve nothing */
+    }
     if (z->authority_users == NULL) {
         z->authority_users = ngx_array_create(cf->pool, 4,
                                  sizeof(ngx_http_cache_turbo_authority_user_t));
