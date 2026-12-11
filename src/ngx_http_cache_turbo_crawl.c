@@ -112,6 +112,7 @@ struct ngx_http_cache_turbo_crawl_s {
     ngx_uint_t                            dropped_doc;
     const char                           *result;   /* set with stop */
     unsigned                              fetching:1;
+    unsigned                              paced:1;  /* last_start is set */
     unsigned                              stop:1;
     unsigned                              source_done:1;
     unsigned                              in_child:1;  /* parsing a child */
@@ -829,6 +830,7 @@ ngx_http_cache_turbo_crawl_fetch(ngx_http_cache_turbo_crawl_t *crawl,
 
     crawl->fetching = 1;
     crawl->last_start = ngx_current_msec;
+    crawl->paced = 1;
 }
 
 
@@ -864,7 +866,11 @@ ngx_http_cache_turbo_crawl_next(ngx_http_cache_turbo_crawl_t *crawl)
     }
 
     spacing = (ngx_msec_t) (1000 / crawl->unit->lcf->warm_rate);
-    wait = (ngx_msec_int_t) (crawl->last_start + spacing - ngx_current_msec);
+    /* Nothing fetched yet: last_start is unset (0), and against a 32-bit
+     * ngx_current_msec past 2^31 the signed difference would be a long wait. */
+    wait = crawl->paced
+           ? (ngx_msec_int_t) (crawl->last_start + spacing - ngx_current_msec)
+           : 0;
 
     if (wait > 0) {
         ngx_add_timer(&crawl->pace, (ngx_msec_t) wait);
