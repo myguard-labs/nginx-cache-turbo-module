@@ -11,15 +11,17 @@
  * inflate state (zalloc/zfree are Z_NULL: plain malloc; its 32 KiB window
  * is only allocated when the single Z_FINISH call does not reach the stream
  * end), and inflateEnd() runs on every path after inflateInit2() succeeded.
- * Without zlib (NGX_ZLIB unset) this file is an empty translation unit and
- * the crawler refuses gzip bodies itself.
+ * Without zlib inflate support (NGX_HTTP_CACHE_TURBO_GUNZIP false: no zlib,
+ * or a dynamic module for a --with-zlib=<source> build without
+ * http_gunzip_module) this file is an empty translation unit and the
+ * crawler refuses gzip bodies itself.
  */
 
 #include <ngx_config.h>
 #include <ngx_core.h>
 #include "ngx_http_cache_turbo_sitemap.h"
 
-#if (NGX_ZLIB)
+#if (NGX_HTTP_CACHE_TURBO_GUNZIP)
 
 #include <zlib.h>
 
@@ -107,4 +109,4 @@ ngx_http_cache_turbo_sitemap_gunzip(const u_char *in, size_t len,
     return rc;
 }
 
-#endif /* NGX_ZLIB */
+#endif /* NGX_HTTP_CACHE_TURBO_GUNZIP */

@@ -17,6 +17,7 @@
 #include "ngx_http_cache_turbo_internal.h"
 #include "ngx_http_cache_turbo_fetch.h"
 #include "ngx_http_cache_turbo_crawl.h"
+#include "ngx_http_cache_turbo_sitemap.h"
 
 /* R5-1 (perf-microtier-hitpath): default-hide every symbol this TU defines
  * so a module-internal call becomes a direct call instead of a PLT-indirect
@@ -3506,7 +3507,7 @@ ngx_http_cache_turbo_warm_sitemap(ngx_conf_t *cf, ngx_command_t *cmd,
     const char                           *why;
     ngx_str_t                            *value;
     ngx_http_cache_turbo_warm_sitemap_t  *sm;
-#if !(NGX_ZLIB)
+#if !(NGX_HTTP_CACHE_TURBO_GUNZIP)
     u_char                               *q;
     ngx_str_t                             gzp;
 #endif
@@ -3550,11 +3551,11 @@ ngx_http_cache_turbo_warm_sitemap(ngx_conf_t *cf, ngx_command_t *cmd,
         }
     }
 
-#if !(NGX_ZLIB)
+#if !(NGX_HTTP_CACHE_TURBO_GUNZIP)
 
     /* WS-GZIP: a statically named gzip sitemap cannot be inflated without
-     * zlib. Only the name is known here (a URL's query is ignored); a gzip
-     * body under another name is refused at crawl time. */
+     * zlib inflate support. Only the name is known here (a URL's query is
+     * ignored); a gzip body under another name is refused at crawl time. */
     gzp = sm->url ? sm->uri : sm->value;
 
     if (sm->url) {
@@ -3570,8 +3571,9 @@ ngx_http_cache_turbo_warm_sitemap(ngx_conf_t *cf, ngx_command_t *cmd,
     {
         return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
             "cache_turbo_warm_sitemap: \"%V\" is a gzip sitemap, but this "
-            "nginx was built without zlib (the default http_gzip_module "
-            "brings it); use an uncompressed sitemap", &value[1]);
+            "module was built without zlib inflate support (no zlib, or "
+            "--with-zlib=<source> without http_gunzip_module, for a dynamic "
+            "module); use an uncompressed sitemap", &value[1]);
     }
 
 #endif

@@ -661,7 +661,7 @@ ngx_http_cache_turbo_crawl_gunzip(ngx_http_cache_turbo_crawl_t *crawl,
 {
     ngx_http_cache_turbo_crawl_unit_t  *unit;
 
-#if (NGX_ZLIB)
+#if (NGX_HTTP_CACHE_TURBO_GUNZIP)
     u_char      *out;
     size_t       out_len;
     ngx_int_t    rc;
@@ -670,7 +670,7 @@ ngx_http_cache_turbo_crawl_gunzip(ngx_http_cache_turbo_crawl_t *crawl,
 
     unit = crawl->unit;
 
-#if (NGX_ZLIB)
+#if (NGX_HTTP_CACHE_TURBO_GUNZIP)
 
     out = ngx_pnalloc(crawl->pool, NGX_HTTP_CACHE_TURBO_SITEMAP_MAX_INPUT + 1);
     if (out == NULL) {
@@ -715,7 +715,9 @@ ngx_http_cache_turbo_crawl_gunzip(ngx_http_cache_turbo_crawl_t *crawl,
 
     ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
                   "cache_turbo: warm sitemap \"%V\" of server \"%V\" "
-                  "refused: %s (nginx was built without zlib)", name,
+                  "refused: %s (built without zlib inflate support: no "
+                  "zlib, or --with-zlib=<source> without http_gunzip_module, "
+                  "for a dynamic module)", name,
                   &unit->cscf->server_name,
                   ngx_http_cache_turbo_crawl_refusal(
                       NGX_HTTP_CACHE_TURBO_SITEMAP_GZ_NO_ZLIB));

@@ -7,7 +7,8 @@
 # gzip inflate helper out of ../../src/ngx_http_cache_turbo_sitemap_gz.c into
 # generated_sitemap_gz.inc (WS-GZIP; one script because targets.tsv has one
 # extract column per fuzz target). The consumer defines NGX_ZLIB and includes
-# <zlib.h> itself; the slice keeps the `#if (NGX_ZLIB)` guard.
+# <zlib.h> itself; the slice keeps the `#if (NGX_HTTP_CACHE_TURBO_GUNZIP)`
+# guard, which the shipped header expands from NGX_ZLIB at that #if.
 #
 # The file is self-contained by design (WS-EXTRACTOR: no nginx runtime, only
 # core types), so the slice is the WHOLE file minus its three #include lines;

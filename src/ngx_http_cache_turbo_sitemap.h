@@ -95,8 +95,8 @@
  * index child, whatever its name) and inflates a gzip body before parsing it.
  *
  * ngx_http_cache_turbo_sitemap_gunzip() (ngx_http_cache_turbo_sitemap_gz.c,
- * compiled only when nginx was built with zlib, NGX_ZLIB) inflates exactly
- * one gzip member from in/len into out, which must hold cap + 1 bytes
+ * compiled only when NGX_HTTP_CACHE_TURBO_GUNZIP below holds) inflates
+ * exactly one gzip member from in/len into out, which must hold cap + 1 bytes
  * (cap <= 0xfffffffe). It never allocates the output; zlib allocates its own
  * state with malloc and inflateEnd() releases it on every path. Results:
  *   OK           one complete member, CRC and length checked, *out_len <= cap;
@@ -110,12 +110,26 @@
  *                second member);
  *   ABORTED      zlib could not allocate its state.
  * *why is a static reason for the log (never NULL on a refusal).
- * GZ_NO_ZLIB is the crawler's refusal of a gzip body when nginx was built
- * without zlib; the helper itself never returns it.
+ * GZ_NO_ZLIB is the crawler's refusal of a gzip body when the module was
+ * built without zlib inflate support; the helper itself never returns it.
  */
 #define NGX_HTTP_CACHE_TURBO_SITEMAP_GZ_TOO_LARGE 6
 #define NGX_HTTP_CACHE_TURBO_SITEMAP_GZ_BAD       7
 #define NGX_HTTP_CACHE_TURBO_SITEMAP_GZ_NO_ZLIB   8
+
+/*
+ * NGX_HTTP_CACHE_TURBO_GUNZIP (for #if only): gzip sitemap support is
+ * compiled in. It needs zlib (NGX_ZLIB) and is off when config defined
+ * NGX_HTTP_CACHE_TURBO_NO_GUNZIP: a dynamic module for an nginx built with
+ * --with-zlib=<source> and without http_gunzip_module. That binary links
+ * only the zlib objects it calls, so it has no inflate* for the module to
+ * bind to, and load_module would fail with an undefined symbol. The
+ * expression is expanded where #if tests it, not here, so a consumer that
+ * defines NGX_ZLIB after including this header (the unit and fuzz harnesses
+ * do) still compiles gzip in.
+ */
+#define NGX_HTTP_CACHE_TURBO_GUNZIP                                          \
+    ((NGX_ZLIB) && !(NGX_HTTP_CACHE_TURBO_NO_GUNZIP))
 
 #define ngx_http_cache_turbo_sitemap_is_gzip(buf, len)                       \
     ((len) >= 2 && (buf)[0] == 0x1f && (buf)[1] == 0x8b)
