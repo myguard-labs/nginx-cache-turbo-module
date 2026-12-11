@@ -1,5 +1,17 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Feature: sitemap warm crawler. cache_turbo_warm_sitemap (a same-host
+       URL or a path under cache_turbo_warm_dir), cache_turbo_warm_interval
+       and cache_turbo_warm_rate make one worker pre-warm the sitemap's
+       pages after start/reload and every interval, over loopback to the
+       server block's own http or https listener, anonymously and through
+       the normal cache path (paced, capped by cache_turbo_warm_max,
+       redirects never followed). Only the <loc> text is read, a DOCTYPE
+       refuses the document, and a <loc> of any other host is dropped, so a
+       sitemap can never steer a fetch to a foreign host. Gzip sitemaps are
+       inflated under the same 10 MiB cap. The README also shows a systemd
+       timer as a zero-code alternative.
+
     *) Feature: the stats endpoint now exports key_nodes_created per vhost
        (Prometheus cache_turbo_vhost_key_nodes_created_total{zone,vhost}):
        the new L1 key nodes created by requests bound to each
