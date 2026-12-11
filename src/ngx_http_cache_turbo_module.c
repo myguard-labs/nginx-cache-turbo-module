@@ -338,6 +338,31 @@ static ngx_command_t  ngx_http_cache_turbo_commands[] = {
       0,
       NULL },
 
+    /* WS-DIRECTIVES: sitemap warm-crawl settings. Parsed and validated
+     * here; a URL host must be a literal server_name of the same server
+     * block (SSRF guard, checked at merge time), a path is confined under
+     * cache_turbo_warm_dir. See ngx_http_cache_turbo_warm_sitemap(). */
+    { ngx_string("cache_turbo_warm_sitemap"),
+      NGX_HTTP_LOC_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_TAKE1,
+      ngx_http_cache_turbo_warm_sitemap,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      0,
+      NULL },
+
+    { ngx_string("cache_turbo_warm_interval"),
+      NGX_HTTP_LOC_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_TAKE1,
+      ngx_http_cache_turbo_warm_interval,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      0,
+      NULL },
+
+    { ngx_string("cache_turbo_warm_rate"),
+      NGX_HTTP_LOC_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_TAKE1,
+      ngx_http_cache_turbo_warm_rate,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      0,
+      NULL },
+
     { ngx_string("cache_turbo_lock"),
       NGX_HTTP_LOC_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_FLAG,
       ngx_conf_set_flag_slot,
@@ -5838,6 +5863,9 @@ ngx_http_cache_turbo_create_loc_conf(ngx_conf_t *cf)
     conf->background_update = NGX_CONF_UNSET;
     conf->background_update_max = NGX_CONF_UNSET;  /* P3-7; merges to 0 = unlimited */
     conf->warm_max = NGX_CONF_UNSET;  /* P5-2-p0; merges to WARM_MAX_DEFAULT (32) */
+    conf->warm_sitemap = NGX_CONF_UNSET_PTR;  /* WS-DIRECTIVES; merges to NULL */
+    conf->warm_interval = NGX_CONF_UNSET;
+    conf->warm_rate = NGX_CONF_UNSET;
     conf->surrogate_key = NGX_CONF_UNSET;
     conf->lock = NGX_CONF_UNSET;
     conf->lock_timeout = NGX_CONF_UNSET_MSEC;

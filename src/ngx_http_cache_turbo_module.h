@@ -613,6 +613,32 @@ typedef char ngx_http_cache_turbo_brk_probe_layout_assert
 #define NGX_HTTP_CACHE_TURBO_WARM_MAX_DEFAULT   32
 #define NGX_HTTP_CACHE_TURBO_WARM_MAX_CEILING  4096
 
+/* cache_turbo_warm_interval / cache_turbo_warm_rate (WS-DIRECTIVES). The
+ * operator contract fixes only the meaning of interval 0 ("crawl only after
+ * start/reload"); the defaults and the rate ceiling below are supervisor
+ * choices, kept here so a later operator answer is a one-line change.
+ * Interval default 0: no periodic re-crawl unless asked for. Rate default 1
+ * request/s: the gentlest useful crawl (protects PHP-FPM). Rate ceiling 1000:
+ * a warm crawl is background work, never a load generator. */
+#define NGX_HTTP_CACHE_TURBO_WARM_INTERVAL_DEFAULT   0
+#define NGX_HTTP_CACHE_TURBO_WARM_RATE_DEFAULT       1
+#define NGX_HTTP_CACHE_TURBO_WARM_RATE_CEILING    1000
+
+/* cache_turbo_warm_sitemap <path | same-host URL> (WS-DIRECTIVES), parsed by
+ * ngx_http_cache_turbo_warm_sitemap() and judged against this server block's
+ * server_name list / cache_turbo_warm_dir at merge time. */
+typedef struct {
+    ngx_str_t                value;      /* as configured; path form: the
+                                          * path relative to warm_dir */
+    ngx_str_t                host;       /* URL form: host as written */
+    ngx_str_t                uri;        /* URL form: path[?query] */
+    ngx_str_t                file;       /* directive's config file and */
+    ngx_uint_t               line;       /* line, for merge-time errors */
+    in_port_t                port;       /* URL form: 0 = scheme default */
+    unsigned                 url:1;      /* 1 = URL form, 0 = path form */
+    unsigned                 https:1;
+} ngx_http_cache_turbo_warm_sitemap_t;
+
 typedef struct {
     ngx_rbtree_node_t        node;       /* node.key = first 8 bytes of the
                                           * 32-byte key hash (C4); NOT the
@@ -2192,6 +2218,15 @@ typedef struct {
      * (len 0 after merge) refuses ?url_file= outright. Absolute after
      * ngx_conf_full_name() against the nginx prefix; NUL-terminated. */
     ngx_str_t                warm_dir;
+
+    /* cache_turbo_warm_sitemap / _interval / _rate (WS-DIRECTIVES). Parsed
+     * and validated only; the crawler rows consume them. warm_sitemap is
+     * NULL after merge when unset; NGX_CONF_UNSET_PTR before merge marks
+     * "not set in this block". warm_interval in seconds, 0 = crawl only
+     * after start/reload; warm_rate in requests/s, 1..WARM_RATE_CEILING. */
+    ngx_http_cache_turbo_warm_sitemap_t  *warm_sitemap;
+    time_t                   warm_interval;
+    ngx_int_t                warm_rate;
 
     /* Cold-miss single-flight (v10). When on (default), the FIRST request to
      * cold-miss a key (no L1 node, L2 also misses) becomes the single

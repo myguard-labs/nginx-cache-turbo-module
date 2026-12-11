@@ -1416,6 +1416,17 @@ char *ngx_http_cache_turbo_warm_max(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 char *ngx_http_cache_turbo_warm_dir(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
+char *ngx_http_cache_turbo_warm_sitemap(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
+char *ngx_http_cache_turbo_warm_interval(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
+char *ngx_http_cache_turbo_warm_rate(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
+/* Lexical confinement of a path relative to cache_turbo_warm_dir (admin.c),
+ * shared by ?url_file= and the cache_turbo_warm_sitemap path form. NULL when
+ * acceptable, else the reason. */
+const char *ngx_http_cache_turbo_warm_file_rel_check(const u_char *p,
+    size_t len);
 char *ngx_http_cache_turbo_use_stale(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 char *ngx_http_cache_turbo_preset(ngx_conf_t *cf, ngx_command_t *cmd,

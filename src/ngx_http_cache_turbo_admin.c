@@ -1476,8 +1476,10 @@ ngx_http_cache_turbo_warm_file_pct_check(const u_char *p, size_t len)
 /* HG-URLFILE-CONFINE: purely lexical check of the decoded ?url_file= path,
  * done on the event loop before any filesystem access. Returns NULL when
  * the path may be opened beneath cache_turbo_warm_dir, else the reason for
- * the error log. Symlinks are refused later by the O_NOFOLLOW walk. */
-static const char *
+ * the error log. Symlinks are refused later by the O_NOFOLLOW walk.
+ * WS-DIRECTIVES: also judges the cache_turbo_warm_sitemap path form at
+ * config time (conf.c), so both entry points share one rule set. */
+const char *
 ngx_http_cache_turbo_warm_file_rel_check(const u_char *p, size_t len)
 {
     const u_char  *q, *last, *start;

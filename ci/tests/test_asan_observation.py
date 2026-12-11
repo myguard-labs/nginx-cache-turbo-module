@@ -75,9 +75,10 @@ import test_runtime_base as base
 # STATS-SCRAPE-ORDER registers test_admin_stats_scrape_vhost_le_zone: 642 -> 643.
 # HG-MINUSES-STATUS-EXPIRED registers test_min_uses_status_is_miss: 643 -> 644.
 # HG-CARD-BYPASS-STORE-FLOOD registers test_bypass_store_flood_bounded: 644 -> 645.
+# WS-DIRECTIVES registers 4 warm_sitemap/_interval/_rate config tests: 645 -> 649.
 ROSTER = {
-    "count": 645,
-    "sha256": "898743dd20a86c96acdb38ce9375ded8156e9190a0156c79932efdf30ac511ad",
+    "count": 649,
+    "sha256": "9cfa5081928b4b5b8de325230b392f9e27098e1c60750859153b2acb63773163",
 }
 
 PROBE = r"""

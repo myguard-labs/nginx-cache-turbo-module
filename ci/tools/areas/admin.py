@@ -3186,6 +3186,222 @@ def test_warm_dir_config_check(ng: Nginx) -> None:
     assert r.returncode == 0, f"symlink-loop warm_dir rejected:\n{r.stdout}"
 
 
+_WS_URL_ERR = 'cache_turbo_warm_sitemap: bad URL "{v}": {why}'
+_WS_HOST_ERR = ('cache_turbo_warm_sitemap: host "{h}" is not a server_name of '
+                'this server block; only a literal server_name of this server '
+                'block is allowed (wildcard and regex names never match)')
+_WS_PATH_ERR = ('cache_turbo_warm_sitemap: bad path "{v}": {why}; expected a '
+                'file path relative to cache_turbo_warm_dir or a same-host '
+                'http:// or https:// URL')
+_WS_NODIR_ERR = ('cache_turbo_warm_sitemap: path "{v}" is relative to '
+                 'cache_turbo_warm_dir, which is not set here')
+
+
+def _ws_servers(ng: Nginx, *inners: str):
+    """WS-DIRECTIVES: a mutator that inserts one extra server block per inner
+    body (same listen as the fixture server; nginx -t binds nothing) ahead of
+    the fixture server, so each case owns its server_name list."""
+    anchor = f"    server {{\n        listen 127.0.0.1:{ng.port};"
+    blocks = "".join(
+        f"    server {{\n        listen 127.0.0.1:{ng.port};\n{inner}\n"
+        f"        location / {{ return 204; }}\n    }}\n"
+        for inner in inners)
+
+    def mutate(cfg: str) -> str:
+        assert anchor in cfg, f"test fixture missing anchor {anchor!r}"
+        return cfg.replace(anchor, blocks + anchor, 1)
+    return mutate
+
+
+def _ws_accepts(ng: Nginx, what: str, *lines: str) -> None:
+    """nginx -t passes with one extra server block holding `lines`."""
+    r = _config_test_result(ng, _ws_servers(ng, "\n".join(lines)))
+    assert r.returncode == 0, f"{what} was rejected:\n{r.stdout}"
+
+
+def _ws_refuses(ng: Nginx, what: str, needle: str, *lines: str,
+                servers: tuple[str, ...] = ()) -> None:
+    """nginx -t fails with `needle` in its output; `lines` form one extra
+    server block, `servers` (when given) one block per entry instead."""
+    r = _config_test_result(
+        ng, _ws_servers(ng, *(servers or ("\n".join(lines),))))
+    assert r.returncode != 0, f"{what} was accepted by nginx -t:\n{r.stdout}"
+    assert needle in r.stdout, \
+        f"missing/odd diagnostic for {what}; want {needle!r}:\n{r.stdout}"
+
+
+def _ws_line(directive: str, value: str) -> str:
+    return f"        {directive} {value};"
+
+
+_WS_SN = "        server_name good.example www.good.example;"
+
+
+def test_warm_sitemap_url_host_config(ng: Nginx) -> None:
+    """WS-DIRECTIVES (SSRF guard): a cache_turbo_warm_sitemap URL is accepted
+    only when its host equals, ASCII case-insensitively, one literal
+    server_name of the SAME server block, judged after the whole block is
+    parsed (server_name may follow the directive). Wildcard, leading-dot and
+    regex server_names never match; an IP host needs a literal IP
+    server_name; another server block's names never count. Each refusal
+    asserts the exact diagnostic."""
+    sm = "cache_turbo_warm_sitemap"
+    r = _config_test_result(ng, lambda c: c, expect_unchanged=True)
+    assert r.returncode == 0, f"pristine config fails nginx -t:\n{r.stdout}"
+
+    _ws_accepts(ng, "same-host URL with server_name after the directive",
+                _ws_line(sm, "http://good.example/sitemap.xml"), _WS_SN)
+    _ws_accepts(ng, "https URL with explicit port and query",
+                _WS_SN, _ws_line(
+                    sm, "https://www.good.example:8443/sitemap.xml?page=1"))
+    _ws_accepts(ng, "mixed-case scheme and host vs mixed-case server_name",
+                "        server_name Good.Example;",
+                _ws_line(sm, "HTTPS://GOOD.example/s.xml"))
+    _ws_accepts(ng, "location-level URL inheriting the server_name",
+                _WS_SN, "        location /ws {\n    "
+                + _ws_line(sm, "http://good.example/s.xml") + "\n        }")
+    _ws_accepts(ng, "IP host equal to a literal IP server_name",
+                "        server_name 127.0.0.1;",
+                _ws_line(sm, "http://127.0.0.1:1/s.xml"))
+    _ws_accepts(ng, "port 65535 boundary",
+                _WS_SN, _ws_line(sm, "http://good.example:65535/s.xml"))
+
+    cases = (
+        ("foreign host", "evil.example", (_WS_SN,
+         _ws_line(sm, "http://evil.example/sitemap.xml"))),
+        ("IP host not in server_name", "127.0.0.1", (_WS_SN,
+         _ws_line(sm, "http://127.0.0.1/sitemap.xml"))),
+        ("host matching only a wildcard server_name", "www.good.example", (
+         "        server_name *.good.example .good.example;",
+         _ws_line(sm, "http://www.good.example/s.xml"))),
+        ("leading-dot host vs a leading-dot server_name", ".good.example", (
+         "        server_name .good.example;",
+         _ws_line(sm, "http://.good.example/s.xml"))),
+        ("host matching only a regex server_name", "good", (
+         "        server_name ~good ~^good$;",
+         _ws_line(sm, "http://good/s.xml"))),
+        ("location-level foreign host", "evil.example", (_WS_SN,
+         "        location /ws {\n    "
+         + _ws_line(sm, "http://evil.example/s.xml") + "\n        }")),
+    )
+    for what, host, lines in cases:
+        _ws_refuses(ng, what, _WS_HOST_ERR.format(h=host), *lines)
+
+    _ws_refuses(ng, "host that is only another server block's server_name",
+                _WS_HOST_ERR.format(h="other.example"), servers=(
+                    "        server_name other.example;",
+                    _WS_SN + "\n" + _ws_line(sm, "http://other.example/s.xml")))
+
+
+_WS_URL_REFUSALS = (
+    ("http://good.example@evil.example/", 'userinfo ("@") is not allowed'),
+    ("http://good.example:80@evil.example/", 'userinfo ("@") is not allowed'),
+    ("http://evil.example#good.example", 'fragment ("#") is not allowed'),
+    ("http://evil.example/#@good.example", 'fragment ("#") is not allowed'),
+    ("ftp://good.example/", "only http:// and https:// URLs are allowed"),
+    ("http:/good.example/x", "only http:// and https:// URLs are allowed"),
+    ("file:sitemap.xml", "only http:// and https:// URLs are allowed"),
+    ("//good.example/x",
+     "scheme-relative URL is not allowed; use http:// or https://"),
+    ("http://good.example", 'path must start with "/" after the host'),
+    ("http://good.example?x=1", 'path must start with "/" after the host'),
+    ("http://good.example:0/", "port must be 1-65535"),
+    ("http://good.example:65536/", "port must be 1-65535"),
+    ("http://good.example:80x/", "port must be 1-65535"),
+    ("http://good.example:/x", "port must be 1-65535"),
+    ("http://[::1]/", "IP literals in brackets are not allowed"),
+    ("http://go%6fd.example/", '"%" in the host is not allowed'),
+    ("http://good.example./x", 'trailing "." in host'),
+    ("http:///x", "empty host"),
+    ("http://go_od.example/x",
+     'host may contain only letters, digits, "." and "-"'),
+    (r"http://good.example\evil/x", "backslash, whitespace or control byte"),
+)
+
+
+def test_warm_sitemap_url_syntax_refused(ng: Nginx) -> None:
+    """WS-DIRECTIVES: malformed or smuggling URLs are refused by the directive
+    handler with a diagnostic naming the value and the reason, even when the
+    smuggled host is a declared server_name (userinfo, fragment and
+    port tricks must never reach the host comparison)."""
+    for value, why in _WS_URL_REFUSALS:
+        _ws_refuses(ng, f"sitemap {value!r}",
+                    _WS_URL_ERR.format(v=value, why=why),
+                    _WS_SN, _ws_line("cache_turbo_warm_sitemap", value))
+
+    quoted = '"http://good.example/a b.xml"'
+    _ws_refuses(ng, "URL with whitespace",
+                _WS_URL_ERR.format(v="http://good.example/a b.xml",
+                                   why="backslash, whitespace or control byte"),
+                _WS_SN, _ws_line("cache_turbo_warm_sitemap", quoted))
+
+    _ws_refuses(ng, "duplicate cache_turbo_warm_sitemap",
+                '"cache_turbo_warm_sitemap" directive is duplicate',
+                _WS_SN, _ws_line("cache_turbo_warm_sitemap",
+                                 "http://good.example/a.xml"),
+                _ws_line("cache_turbo_warm_sitemap",
+                         "http://good.example/b.xml"))
+
+
+def test_warm_sitemap_path_config(ng: Nginx) -> None:
+    """WS-DIRECTIVES: a non-URL cache_turbo_warm_sitemap value is a file path
+    confined like ?url_file=: relative to the effective cache_turbo_warm_dir
+    (which may be declared after the directive, but must be set), judged by
+    the same lexical check. An absolute value tells the user both accepted
+    forms, since /sitemap.xml is the likely mistake."""
+    sm, wd = "cache_turbo_warm_sitemap", "cache_turbo_warm_dir"
+    _ws_accepts(ng, "relative path with warm_dir set after the directive",
+                _ws_line(sm, "sitemap.xml"), _ws_line(wd, "warm-lists"))
+    _ws_accepts(ng, "nested relative path, location inherits warm_dir",
+                _ws_line(wd, "warm-lists"), "        location /ws {\n    "
+                + _ws_line(sm, "maps/sitemap.xml") + "\n        }")
+
+    _ws_refuses(ng, "path form without warm_dir",
+                _WS_NODIR_ERR.format(v="sitemap.xml"),
+                _ws_line(sm, "sitemap.xml"))
+    cases = (
+        ("/sitemap.xml", "/sitemap.xml", "absolute path"),
+        ("../x.xml", "../x.xml", '".." path component'),
+        ("maps/../../x.xml", "maps/../../x.xml", '".." path component'),
+        ("maps//x.xml", "maps//x.xml", "empty path component"),
+        ('"maps\\tx.xml"', "maps\tx.xml", "control byte in path"),
+    )
+    for raw, shown, why in cases:
+        _ws_refuses(ng, f"sitemap path {raw!r}",
+                    _WS_PATH_ERR.format(v=shown, why=why),
+                    _ws_line(wd, "warm-lists"), _ws_line(sm, raw))
+
+
+def test_warm_interval_rate_config(ng: Nginx) -> None:
+    """WS-DIRECTIVES: cache_turbo_warm_interval takes an nginx time (0 = crawl
+    only after start/reload); cache_turbo_warm_rate a positive request/s cap
+    up to the ceiling. Both are accepted without a sitemap. Bad values,
+    negatives, 0 rate, over-ceiling and duplicates fail nginx -t naming the
+    value."""
+    iv, rt = "cache_turbo_warm_interval", "cache_turbo_warm_rate"
+    for good in ("0", "1h", "90"):
+        _ws_accepts(ng, f"{iv} {good}", _ws_line(iv, good))
+    for good in ("1", "1000"):
+        _ws_accepts(ng, f"{rt} {good}", _ws_line(rt, good))
+    _ws_accepts(ng, "interval and rate in a location",
+                "        location /ws {\n    " + _ws_line(iv, "10m")
+                + "\n    " + _ws_line(rt, "5") + "\n        }")
+
+    for bad in ("-1", "abc"):
+        _ws_refuses(ng, f"{iv} {bad}",
+                    f'{iv}: bad value "{bad}": expected a time such as 0, '
+                    '30m or 1h', _ws_line(iv, bad))
+    for bad in ("0", "-1", "abc"):
+        _ws_refuses(ng, f"{rt} {bad}",
+                    f'{rt}: bad value "{bad}": expected a positive integer',
+                    _ws_line(rt, bad))
+    _ws_refuses(ng, f"{rt} 1001", f'{rt}: "1001" exceeds the maximum of 1000',
+                _ws_line(rt, "1001"))
+    for name, a, b in ((iv, "1h", "2h"), (rt, "1", "2")):
+        _ws_refuses(ng, f"duplicate {name}", f'"{name}" directive is duplicate',
+                    _ws_line(name, a), _ws_line(name, b))
+
+
 def test_warm_strips_key_cookie(ng: Nginx, origin: Origin) -> None:
     """B-S4: a warm subrequest fetches ANONYMOUSLY even when the admin POST
     carries a segment/key cookie.
