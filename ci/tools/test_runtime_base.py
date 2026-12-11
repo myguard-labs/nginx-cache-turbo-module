@@ -103,15 +103,85 @@ def kill_group(proc: subprocess.Popen) -> None:
         pass
 
 
+# Seconds a graceful SIGTERM shutdown may take before the forced path runs.
+STOP_GRACE_S = 15
+
+
+def _live_group_leader(proc: subprocess.Popen) -> bool:
+    """True for an unreaped spawn_group() leader (its pgid is still reserved)."""
+    return getattr(proc, "ct_group_leader", False) is True and proc.returncode is None
+
+
+def wait_sweep_group(proc: subprocess.Popen, timeout: float) -> int:
+    """Wait up to `timeout` for `proc` to exit, SIGKILL the survivors of a
+    spawn_group() leader's group, then reap the leader. Raises
+    subprocess.TimeoutExpired like proc.wait() when the leader never exits.
+
+    The exit is observed with WNOWAIT, so the leader stays an unreaped zombie
+    and keeps its pgid reserved while the group is signalled: a wrapper that
+    dies on SIGTERM, or a master that died under a live worker, cannot leave
+    orphans, and the pgid cannot belong to an unrelated group. Only after the
+    sweep is the leader reaped. A leader that is already reaped, or a plain
+    child, is waited on as before and never group-signalled."""
+    if not _live_group_leader(proc):
+        return proc.wait(timeout=timeout)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            seen = os.waitid(os.P_PID, proc.pid,
+                             os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:  # reaped behind our back: pgid not reserved
+            return proc.wait(timeout=0)
+        if seen is not None:
+            break
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        time.sleep(0.01)
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    return proc.wait()
+
+
 def _reap_spawned() -> None:
     for proc in _SPAWNED:
         try:
-            if proc.poll() is None:
+            # An unreaped spawn_group() leader is signalled by pid and never
+            # polled here: poll() would reap it and release its pgid before
+            # the sweep below. Self-contained, see the sweep.
+            import os
+            import signal
+            if getattr(proc, "ct_group_leader", False) is True and proc.returncode is None:
+                try:
+                    os.kill(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            elif proc.poll() is None:
                 proc.terminate()
         except Exception as exc:  # noqa: BLE001 - continue reaping other children
             print(f"child cleanup: terminate/poll failed: {exc}", file=sys.stderr)
     deadline = time.monotonic() + 5
     for proc in _SPAWNED:
+        try:
+            # Self-contained (see below): a group leader that exits on SIGTERM
+            # is observed unreaped (WNOWAIT) so its pgid stays reserved while
+            # surviving group members are killed; reaped afterwards.
+            import os
+            import signal
+            if getattr(proc, "ct_group_leader", False) is True and proc.returncode is None:
+                while os.waitid(os.P_PID, proc.pid,
+                                os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.01)
+                else:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+        except Exception as exc:  # noqa: BLE001 - fall through to wait/kill
+            print(f"child cleanup: group sweep failed: {exc}", file=sys.stderr)
         try:
             if proc.poll() is not None:
                 continue
@@ -1108,10 +1178,24 @@ class Nginx:
     def stop(self) -> None:
         if self.process is None:
             return
-        if self.process.poll() is None:
-            self.process.terminate()
+        # Popen.poll()/terminate() reap an already-exited leader, which would
+        # release its pgid before the survivors are swept: a spawn_group()
+        # leader is signalled by pid and always goes through wait_sweep_group().
+        if _live_group_leader(self.process):
+            # SIGTERM by pid, never Popen.terminate(): that polls (reaps) first.
+            # The unreaped leader keeps its pid, so the signal cannot misfire.
             try:
-                self.process.wait(timeout=15)
+                os.kill(self.process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            live = True
+        else:
+            live = self.process.poll() is None
+            if live:
+                self.process.terminate()
+        if live:
+            try:
+                wait_sweep_group(self.process, STOP_GRACE_S)
             except subprocess.TimeoutExpired:
                 try:
                     self._capture_shutdown()

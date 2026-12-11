@@ -61,26 +61,9 @@ def _wait_until(predicate, budget=5.0):
     return predicate()
 
 
-class QuickTimeout:
-    """Real child whose first graceful wait times out at once, so the forced
-    path runs without the production 15s grace."""
-
-    def __init__(self, process):
-        self._process = process
-        self._expired = False
-
-    def __getattr__(self, name):
-        return getattr(self._process, name)
-
-    def wait(self, timeout=None):
-        if timeout == 15 and not self._expired:
-            self._expired = True
-            raise subprocess.TimeoutExpired("master", timeout)
-        return self._process.wait(timeout=timeout)
-
-
 @pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "runner-wrapper"])
-def test_forced_stop_leaves_no_group_member(tmp_path, wrapped):
+def test_forced_stop_leaves_no_group_member(tmp_path, monkeypatch, wrapped):
+    monkeypatch.setattr(base, "STOP_GRACE_S", 0.3)  # force the SIGKILL path quickly
     pidfile = tmp_path / "worker.pid"
     command = [sys.executable, "-c", MASTER, str(pidfile)]
     if wrapped:
@@ -97,7 +80,7 @@ def test_forced_stop_leaves_no_group_member(tmp_path, wrapped):
         worker = int(pidfile.read_text())
         assert os.getpgid(worker) == pgid
         nginx = object.__new__(base.Nginx)
-        nginx.process = QuickTimeout(process)
+        nginx.process = process
         nginx._capture_shutdown = lambda: None
         nginx.diagnostics = lambda: ""
         # a forced kill is a failed shutdown: rc -SIGKILL still raises
@@ -157,3 +140,136 @@ def test_kill_group_untracked_process_falls_back_to_kill():
         if process.poll() is None:
             process.kill()
         process.wait()
+
+
+# Wrapper leader that dies on SIGTERM and leaves a worker in its group.
+WRAPPER = (
+    "import os, sys, time\n"
+    "pid = os.fork()\n"
+    "if pid == 0:\n"
+    "    while True:\n"
+    "        time.sleep(1)\n"
+    "open(sys.argv[1], 'w').write(str(pid))\n"
+    "while True:\n"
+    "    time.sleep(1)\n"
+)
+# Master that records its worker and exits at once (worker outlives it).
+DYING_MASTER = (
+    "import os, sys, time\n"
+    "pid = os.fork()\n"
+    "if pid == 0:\n"
+    "    while True:\n"
+    "        time.sleep(1)\n"
+    "open(sys.argv[1], 'w').write(str(pid))\n"
+)
+
+
+def _stop_stand_in(process):
+    nginx = object.__new__(base.Nginx)
+    nginx.process = process
+    nginx._capture_shutdown = lambda: None
+    nginx.diagnostics = lambda: ""
+    return nginx
+
+
+def _cleanup(process, pgid):
+    for pid in _group_members(pgid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    if process.poll() is None:
+        process.kill()
+    process.wait()
+
+
+def test_graceful_leader_exit_still_sweeps_survivors(tmp_path):
+    """A wrapper that exits on SIGTERM must not leave its worker behind."""
+    pidfile = tmp_path / "worker.pid"
+    process = base.spawn_group([sys.executable, "-c", WRAPPER, str(pidfile)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pgid = process.pid
+    try:
+        assert _wait_until(lambda: pidfile.exists() and pidfile.read_text() != "")
+        worker = int(pidfile.read_text())
+        assert os.getpgid(worker) == pgid
+        nginx = _stop_stand_in(process)
+        base.Nginx.stop(nginx)   # leader dies of SIGTERM: rc -15 is a clean stop
+        assert nginx.process is None
+        assert _wait_until(lambda: not _group_members(pgid)), (
+            f"worker survived the leader's graceful exit: {_group_members(pgid)}")
+    finally:
+        _cleanup(process, pgid)
+
+
+def test_stop_sweeps_worker_of_already_exited_unreaped_master(tmp_path):
+    """Master exited (zombie, unreaped) while its worker lives: stop() must
+    still kill the worker, which needs the pgid kept reserved until then."""
+    pidfile = tmp_path / "worker.pid"
+    process = base.spawn_group([sys.executable, "-c", DYING_MASTER, str(pidfile)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pgid = process.pid
+    try:
+        assert _wait_until(lambda: pidfile.exists() and pidfile.read_text() != "")
+        worker = int(pidfile.read_text())
+        # zombie observed without reaping it (process.poll() would reap)
+        assert _wait_until(lambda: os.waitid(
+            os.P_PID, pgid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None)
+        assert process.returncode is None
+        assert _group_members(pgid) == [worker]
+        nginx = _stop_stand_in(process)
+        base.Nginx.stop(nginx)   # master rc 0
+        assert _wait_until(lambda: not _group_members(pgid)), (
+            f"worker of exited master survived stop: {_group_members(pgid)}")
+    finally:
+        _cleanup(process, pgid)
+
+
+def test_stop_reaped_leader_sends_no_group_signal(monkeypatch):
+    """Preserve: a leader already reaped never routes to killpg on stop."""
+    process = base.spawn_group([sys.executable, "-c", "pass"])
+    process.wait()
+    calls = []
+    monkeypatch.setattr(base.os, "killpg", lambda *args: calls.append(args))
+    nginx = _stop_stand_in(process)
+    base.Nginx.stop(nginx)
+    assert calls == []
+    assert base.wait_sweep_group(process, 1) == 0
+    assert calls == []
+
+
+def test_reap_spawned_sweeps_survivors_of_sigterm_leader(tmp_path, monkeypatch):
+    """The atexit fallback reaper has the same gap as stop()."""
+    pidfile = tmp_path / "worker.pid"
+    process = base.spawn_group([sys.executable, "-c", WRAPPER, str(pidfile)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pgid = process.pid
+    try:
+        assert _wait_until(lambda: pidfile.exists() and pidfile.read_text() != "")
+        monkeypatch.setattr(base, "_SPAWNED", [process])
+        base._reap_spawned()
+        assert process.returncode is not None
+        assert _wait_until(lambda: not _group_members(pgid)), (
+            f"worker survived _reap_spawned: {_group_members(pgid)}")
+    finally:
+        _cleanup(process, pgid)
+
+
+def test_reap_spawned_sweeps_worker_of_exited_unreaped_master(tmp_path, monkeypatch):
+    """_reap_spawned() must not poll() an exited leader before the sweep."""
+    pidfile = tmp_path / "worker.pid"
+    process = base.spawn_group([sys.executable, "-c", DYING_MASTER, str(pidfile)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pgid = process.pid
+    try:
+        assert _wait_until(lambda: pidfile.exists() and pidfile.read_text() != "")
+        assert _wait_until(lambda: os.waitid(
+            os.P_PID, pgid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None)
+        assert process.returncode is None
+        monkeypatch.setattr(base, "_SPAWNED", [process])
+        base._reap_spawned()
+        assert process.returncode is not None
+        assert _wait_until(lambda: not _group_members(pgid)), (
+            f"worker of exited master survived _reap_spawned: {_group_members(pgid)}")
+    finally:
+        _cleanup(process, pgid)
