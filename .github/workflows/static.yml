@@ -1,4 +1,4 @@
-# sync-sha: 780ef8eb7d433de1d7648cbd29298155f326c1365df9f4f0770cfdff4559858f
+# sync-sha: fa3e956e58513576cb63b4a3a036ccefdbfd83ac11c010593f21eeb582e49983
 name: Static
 
 # Lane L-static (CI-L5): lint, validation, security scanners, fuzz regression
@@ -237,6 +237,12 @@ jobs:
           "$RUNNER_TEMP/pytest-venv/bin/python" -m pip install --quiet pytest==9.1.0 prometheus_client==0.26.0
           "$RUNNER_TEMP/pytest-venv/bin/python" -m pytest -q -p no:cacheprovider ci/tests/*.py
 
+      - name: README metrics table matches the stats contract
+        # Ungated on purpose: README.md selects no CI flags in ci_impact.py
+        # (docs-only), so a README-only PR has code=false and a lint inside an
+        # inputs.code block would never run on the one change it exists for.
+        run: python3 ci/tools/lint-readme-metrics.py
+
       # === validation (was build-test.yml `validation`) ======================
       - name: Install validation tools
         if: ${{ inputs.code }}
@@ -316,7 +322,6 @@ jobs:
           bash ci/tools/lint-ci-ports.sh
           python3 ci/tools/lint-orphan-tests.py
           python3 ci/tools/lint-doc-preset-count.py
-          python3 ci/tools/lint-readme-metrics.py
           # P4-2-s3a: the admin reply buffers size themselves from a
           # hand-maintained fixed term that had drifted 237 bytes BELOW the
           # prose it must render. Measures it against the format string instead.

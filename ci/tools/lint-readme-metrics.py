@@ -34,8 +34,8 @@ import sys
 from pathlib import Path
 
 HEADER = re.compile(r"^\|\s*Metric\s*\|\s*Type\s*\|\s*Meaning\s*\|\s*$")
-DELIM = re.compile(r"^\|[\s:|-]+\|?\s*$")
-FENCE = re.compile(r"^\s*(```|~~~)")
+DELIM = re.compile(r"^\|\s*:?-{3,}:?\s*\|\s*:?-{3,}:?\s*\|\s*:?-{3,}:?\s*\|\s*$")
+FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 
 
 def contract_families(root):
@@ -49,27 +49,38 @@ def contract_families(root):
 def readme_rows(text):
     """Return (rows, found): rows is a list of (name, type) for every data row
     of the metrics table, whatever its first cell holds (backticks optional);
-    found is False when no rendered metrics table header exists. Lines inside a
-    fenced code block are literal text, not a table, and are ignored."""
+    found is False when no rendered metrics table (header plus GFM delimiter
+    row) exists. Lines inside a fenced code block are literal text, not a
+    table, and are ignored."""
     rows = []
     in_table = False
     found = False
-    fenced = False
+    fence = None  # (char, length) of the open fence, or None
+    pending = False  # header seen, GFM delimiter row not yet confirmed
     for line in text.splitlines():
-        if FENCE.match(line):
-            fenced = not fenced
-            in_table = False
+        m = FENCE.match(line)
+        if fence:
+            # Close only on the opener's char, at least as long, nothing after.
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= fence[1] \
+                    and not m.group(2).strip():
+                fence = None
             continue
-        if fenced:
+        if m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
+            fence = (m.group(1)[0], len(m.group(1)))
+            in_table = pending = False
+            continue
+        if pending:
+            # A rendered table needs the delimiter row right after the header.
+            pending = False
+            if DELIM.match(line):
+                in_table = found = True
             continue
         if not in_table:
             if HEADER.match(line):
-                in_table = found = True
+                pending = True
             continue
         if not line.startswith("|"):
             in_table = False
-            continue
-        if DELIM.match(line):
             continue
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
         rows.append((cells[0].strip("`").strip(), cells[1] if len(cells) > 1 else ""))

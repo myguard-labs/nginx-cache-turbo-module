@@ -100,5 +100,44 @@ def test_missing_table_is_red(tmp_path):
     assert "no '| Metric | Type | Meaning |' table" in r.stdout
 
 
+def test_longer_opener_not_closed_by_shorter_fence(tmp_path):
+    # A 3-backtick line inside a 4-backtick fence does not close it: the table
+    # after it is still literal text.
+    r = run(tmp_path, "````\n```\n" + readme(ROWS.values()) + "````\n")
+    assert r.returncode == 1
+    assert "no '| Metric | Type | Meaning |' table" in r.stdout
+
+
+def test_tilde_fence_not_closed_by_backticks(tmp_path):
+    r = run(tmp_path, "~~~\n```\n" + readme(ROWS.values()) + "~~~\n")
+    assert r.returncode == 1
+    assert "no '| Metric | Type | Meaning |' table" in r.stdout
+
+
+def test_fence_closed_by_longer_same_char_then_table_is_found(tmp_path):
+    text = "```\ncode\n`````\n" + readme(ROWS.values())
+    r = run(tmp_path, text)
+    assert r.returncode == 0, r.stdout
+
+
+def test_missing_delimiter_row_is_red(tmp_path):
+    text = readme(ROWS.values()).replace("| --- | --- | --- |\n", "")
+    r = run(tmp_path, text)
+    assert r.returncode == 1
+    assert "no '| Metric | Type | Meaning |' table" in r.stdout
+
+
+def test_aligned_delimiter_row_is_green(tmp_path):
+    text = readme(ROWS.values()).replace("| --- | --- | --- |", "|:---|---:|:---:|")
+    r = run(tmp_path, text)
+    assert r.returncode == 0, r.stdout
+
+
+def test_two_cell_delimiter_row_is_red(tmp_path):
+    text = readme(ROWS.values()).replace("| --- | --- | --- |", "| --- | --- |")
+    r = run(tmp_path, text)
+    assert r.returncode == 1
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
