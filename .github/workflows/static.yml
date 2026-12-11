@@ -1,4 +1,4 @@
-# sync-sha: 5cf5e3db434559a43284a6b17359de0c814cea68094992d67a431f975a0eb8c4
+# sync-sha: 230a7219fb59dabb097eca4914094909ee105bfb105b5790b39df855527909c3
 name: Static
 
 # Lane L-static (CI-L5): lint, validation, security scanners, fuzz regression
@@ -17,8 +17,9 @@ name: Static
 # .build/<flavor>-<version>-testkit directory. Steps are sequential and
 # fail-fast on purpose (no continue-on-error): the first red step stops the lane.
 #
-# Port band: only the testkit prober binds ports here; it keeps band 19456 as
-# STEP-level TEST_BASE_PORT (ci/tools/lint-ci-ports.sh scans step-level too).
+# Port band: the testkit prober and the runtime stats tests bind ports here; both
+# keep band 19456 as STEP-level TEST_BASE_PORT (ci/tools/lint-ci-ports.sh scans
+# step-level too).
 #
 # LINT_ONLY below is read by ci/linter/selftest.sh, which asserts it equals the
 # lint-*.sh glob minus "c" -- keep it on ONE line.
@@ -778,6 +779,34 @@ jobs:
           source ci/tools/testkit-scenarios.sh
           ci/tools/testkit-run.sh --version "$NGINX_VERSION" \
             -- "${TESTKIT_SCENARIOS_PLAIN[@]}"
+      # The three stats runtime tests need the testkit ref module, so they run
+      # here against the tree the prober just used. Before this step only the
+      # commit hook ran them (PR #742 went red on main). Only test_stats_endpoint
+      # binds fixed ports (--port and --port+1); the others reserve ephemeral
+      # ports. The band is the prober's 19456, and the steps are sequential.
+      - name: Runtime stats tests on the testkit tree
+        if: ${{ inputs.testkit && inputs.code }}
+        env:
+          TEST_BASE_PORT: 19456
+        run: |
+          set -euo pipefail
+          ci/tools/max-port.sh "$TEST_BASE_PORT"
+          objs="$GITHUB_WORKSPACE/.build/nginx-${NGINX_VERSION}-testkit/objs"
+          out="$RUNNER_TEMP/runtime-stats"
+          mkdir -p "$out"
+          for t in test_stats_vhost_registry test_stats_vhost_cache; do
+            python3 "ci/tests/$t.py" \
+              --nginx-binary "$objs/nginx" \
+              --module "$objs/ngx_http_cache_turbo_module.so" \
+              --testkit-module "$objs/ngx_http_test_ref_module.so" \
+              --output "$out/$t"
+          done
+          python3 ci/tests/test_stats_endpoint.py \
+            --nginx-binary "$objs/nginx" \
+            --module "$objs/ngx_http_cache_turbo_module.so" \
+            --testkit-module "$objs/ngx_http_test_ref_module.so" \
+            --port "$TEST_BASE_PORT" \
+            --output "$out/test_stats_endpoint"
       - name: Scenario SKIPs cleanly on an unstaged tree
         if: ${{ inputs.testkit && inputs.code }}
         env:
