@@ -38,3 +38,7 @@ unparseable
 #     The GnuPG --with-colons record type for a key fingerprint, matched
 #     literally by .github/workflows/bump.yml. Not a misspelling of "for".
 fpr
+# nd
+#     A digit-count variable ("nd") in the sitemap numeric character
+#     reference parser (ngx_http_cache_turbo_sitemap.c), not "and"/"2nd".
+nd

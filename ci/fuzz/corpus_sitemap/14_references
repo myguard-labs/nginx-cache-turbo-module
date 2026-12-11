@@ -1,0 +1,1 @@
+@<urlset><url><loc>http://example.com/?a=&lt;&gt;&quot;&apos;&#65;&#x7e;&#0;&#128;&bogus;&amp</loc></url><url><loc><![CDATA[http://example.com/&amp;]]></loc></url></urlset>

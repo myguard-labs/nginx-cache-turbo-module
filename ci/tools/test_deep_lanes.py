@@ -44,6 +44,7 @@ LANES = {
         "testkit-angie",
         "scanners",
     ],
+    "D-fuzz-d": ["fuzz-d"],
 }
 PARSER = argparse.ArgumentParser(description=__doc__)
 PARSER.add_argument(
@@ -83,6 +84,9 @@ MEASURED = {
     "testkit-angie": 97,
     "scanners": 156,
 }
+# Not yet measured: fuzz-d runs one wave of at most three targets, the same
+# fuzz_seconds-bound work as fuzz-a's wave, so fuzz-a's wall bounds it.
+MEASURED["fuzz-d"] = MEASURED["fuzz-a"]
 SOAK_REPEAT = 9242 / 8
 SOAK_SETUP = {"asan-soak": 59 + 102, "asan-tail": 300}
 JOB_FIXED = 10  # set up job, checkout, verdict, complete
@@ -96,6 +100,10 @@ LANE_SAMPLES = {
     "D-fuzz-b": {47519320963: 6452, 47338317924: 6863, 48038465302: 6063},
     "D-compat": {47519320963: 6887, 47338317924: 7682, 48038465302: 6290},
 }
+# D-fuzz-d has no green Deep run yet: it runs D-fuzz-a's single fuzz wave
+# without coverage, so D-fuzz-a's job times bound it. Replace with measured
+# job times once Deep has run it.
+LANE_SAMPLES["D-fuzz-d"] = dict(LANE_SAMPLES["D-fuzz-a"])
 # Timeout = estimate +50%, whole minutes up: ceil(1.5 * s / 60) = ceil(s / 40).
 TIMEOUT_DIVISOR = 40
 DEFAULT_FUZZ = 3600
@@ -108,7 +116,7 @@ FUZZ_MAX = 14400  # "Select fuzz duration" rejects larger inputs.
 SOAK_CHECKED = (0, 1, SOAK_HEAD, SOAK_HEAD + 1, DEFAULT_SOAK, DEFAULT_SOAK + 1, 12)
 SOAK_MAX = max(SOAK_CHECKED)
 FUZZ_CHECKED = (0, 1, DEFAULT_FUZZ - 1, DEFAULT_FUZZ, DEFAULT_FUZZ + 1, FUZZ_MAX)
-FUZZ_LANES = {"D-fuzz-a": "a", "D-fuzz-b": "b", "D-compat": "c"}
+FUZZ_LANES = {"D-fuzz-a": "a", "D-fuzz-b": "b", "D-compat": "c", "D-fuzz-d": "d"}
 # Comparison operators GitHub expressions allow between an input and a number.
 COMPARE = {
     ">": lambda a, b: a > b,
@@ -721,7 +729,7 @@ class DeepLanes(unittest.TestCase):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 timeout_minutes(bad, {})
 
-    def test_four_lanes_and_budgets(self):
+    def test_lanes_and_budgets(self):
         self.assertEqual(list(WORKFLOW["jobs"]), list(LANES))
         dispatch = WORKFLOW[True]["workflow_dispatch"]["inputs"]
         self.assertEqual(dispatch["soak_iterations"]["default"], DEFAULT_SOAK)
@@ -746,11 +754,12 @@ class DeepLanes(unittest.TestCase):
             ).stdout.split()
 
         registry = specs("all")
-        k = -(-len(registry) // 3)
+        k = -(-len(registry) // 4)
         expected = {
             "a": registry[:k],
             "b": registry[k : 2 * k],
-            "c": registry[2 * k :],
+            "c": registry[2 * k : 3 * k],
+            "d": registry[3 * k :],
         }
         parts = {}
         waves = {"D-soak": 0}
@@ -779,7 +788,7 @@ class DeepLanes(unittest.TestCase):
             )
             waves[lane] = -(-len(parts[part]) // jobs)
             self.assert_fuzz_input(job)
-        flat = parts["a"] + parts["b"] + parts["c"]
+        flat = parts["a"] + parts["b"] + parts["c"] + parts["d"]
         self.assertEqual(len(flat), len(set(flat)), "a target is doubled")
         self.assertEqual(
             sorted(flat), sorted(registry), "a target is dropped from the union"
@@ -922,7 +931,7 @@ class DeepLanes(unittest.TestCase):
         arguments it receives with the registry partition."""
         env = {k: v for k, v in os.environ.items() if k != "FUZZ_TARGETS_TSV"}
         fuzz = ROOT / "ci/fuzz"
-        for lane, part in {"D-fuzz-a": "a", "D-fuzz-b": "b", "D-compat": "c"}.items():
+        for lane, part in FUZZ_LANES.items():
             step = next(
                 s
                 for s in WORKFLOW["jobs"][lane]["steps"]
@@ -981,10 +990,11 @@ class DeepLanes(unittest.TestCase):
                 for r in manifest[g]
                 if r["name"] == "Fuzz targets concurrently"
             )
-            for g in ("fuzz-a", "fuzz-b", "fuzz-c")
+            for g in ("fuzz-a", "fuzz-b", "fuzz-c", "fuzz-d")
         }
         self.assertEqual(digest["fuzz-a"], digest["fuzz-b"])
         self.assertEqual(digest["fuzz-a"], digest["fuzz-c"])
+        self.assertEqual(digest["fuzz-a"], digest["fuzz-d"])
 
     def test_fuzz_replay_precedes_fuzz_and_is_required(self):
         """Each fuzz lane replays recorded regressions between build and fuzz."""
@@ -992,6 +1002,7 @@ class DeepLanes(unittest.TestCase):
             "D-fuzz-a": "fuzz-a",
             "D-fuzz-b": "fuzz-b",
             "D-compat": "fuzz-c",
+            "D-fuzz-d": "fuzz-d",
         }.items():
             job = WORKFLOW["jobs"][lane]
             steps = job["steps"]

