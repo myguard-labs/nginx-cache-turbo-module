@@ -1,6 +1,8 @@
 """Frozen exposition bytes plus an independent OpenMetrics 1.0 parser."""
 
+import importlib
 import importlib.util
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -48,8 +50,16 @@ def test_openmetrics_help_is_escaped_string(exposition_binary):
                if line.startswith("# HELP cache_turbo_refuse_vary_unsafe_total "))
 
 
+def strict_parser():
+    """Skip locally without prometheus_client; fail (never skip) under CI."""
+    name = "prometheus_client.openmetrics.parser"
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        return importlib.import_module(name)
+    return pytest.importorskip(name)
+
+
 def test_openmetrics_strict_parser(exposition_binary):
-    parser = pytest.importorskip("prometheus_client.openmetrics.parser")
+    parser = strict_parser()
     families = list(parser.text_string_to_metric_families(body(exposition_binary, "openmetrics")))
     assert len(families) == 52
     by_name = {family.name: family for family in families}
