@@ -712,6 +712,18 @@ class RealMap(unittest.TestCase):
             self.assertIn("python3 -m pytest -q ci/tests/test_hostile_peer.py",
                           plan[0])
 
+    def test_identity_probe_and_stats_contract_select_their_tests(self):
+        # Probe edits must run its pytest; a stats contract/schema edit must
+        # select @area admin (test_admin_wire_contract reads the contract).
+        probe = "python3 -m pytest -q ci/tests/test_identity_probe_transport.py"
+        for path in ("contrib/cache-turbo-identity-probe.py",
+                     "ci/tests/test_identity_probe_transport.py"):
+            self.assertTrue(any(probe in ln for ln in self.plan(path)), path)
+        for path in ("ci/tests/stats-contract.json",
+                     "src/ngx_http_cache_turbo_stats_schema.h"):
+            self.assertTrue(any("PLAN [build] run_named.py ci/tools/areas/admin.py"
+                                in ln for ln in self.plan(path)), path)
+
     def test_make_check_arm_opts_in_to_old_pahole_skip(self):
         # Only the hook opts in; CI workflows must stay strict (c1075).
         text = SELECTOR.read_text(encoding="utf-8")
