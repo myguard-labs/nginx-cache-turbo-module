@@ -36,7 +36,7 @@ from abort_fixture import (
     run_walk_timeout_test,
     walk_timeout_ms,
 )
-from nginx_config import redis_acl_template
+from nginx_config import REDIS_ACL_FIXTURE_USER, redis_acl_template
 
 # Underscore-prefixed names are NOT re-exported by `import *`, so the
 # private helpers this module actually calls are imported explicitly.
@@ -4920,8 +4920,15 @@ def test_l2_redis_acl_least_privilege(ng: Nginx, origin: Origin,
 
     Negative control: drop +unlink from the README template; phase A (all
     operations work) fails. Drain callback of the SREM set to NULL in
-    redis_srem_many(): the -srem leg reads SILENT."""
+    redis_srem_many(): the -srem leg reads SILENT. Rename only the README
+    template user (or only the fixture `user=`): the test fails first with a
+    message naming both users, not with an opaque AUTH error."""
     user, rules = redis_acl_template()
+    assert user == REDIS_ACL_FIXTURE_USER, (
+        f"README ACL template user {user!r} != fixture user "
+        f"{REDIS_ACL_FIXTURE_USER!r} (nginx_config.REDIS_ACL_FIXTURE_USER): "
+        "the README ACL template and the fixture user= must be renamed "
+        "together")
     rules = [r.replace(">CHANGE-ME", ">aclpw").replace("~ct:*", "~ctacl:*")
              for r in rules]
     assert ">aclpw" in rules and "~ctacl:*" in rules, rules
