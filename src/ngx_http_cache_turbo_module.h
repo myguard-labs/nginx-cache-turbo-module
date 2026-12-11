@@ -613,6 +613,67 @@ typedef char ngx_http_cache_turbo_brk_probe_layout_assert
 #define NGX_HTTP_CACHE_TURBO_WARM_MAX_DEFAULT   32
 #define NGX_HTTP_CACHE_TURBO_WARM_MAX_CEILING  4096
 
+/* cache_turbo_warm_interval / cache_turbo_warm_rate (WS-DIRECTIVES). The
+ * operator contract fixes only the meaning of interval 0 ("crawl only after
+ * start/reload"); the defaults and the rate ceiling below are supervisor
+ * choices, kept here so a later operator answer is a one-line change.
+ * Interval default 0: no periodic re-crawl unless asked for. Rate default 1
+ * request/s: the gentlest useful crawl (protects PHP-FPM). Rate ceiling 1000:
+ * a warm crawl is background work, never a load generator. */
+#define NGX_HTTP_CACHE_TURBO_WARM_INTERVAL_DEFAULT   0
+#define NGX_HTTP_CACHE_TURBO_WARM_RATE_DEFAULT       1
+#define NGX_HTTP_CACHE_TURBO_WARM_RATE_CEILING    1000
+
+/* Warm crawl scheduler (WS-SCHEDULER, ngx_http_cache_turbo_crawl.c). One
+ * small dedicated shm zone (no directive) holds the crawler lease: exactly
+ * one worker per cycle owns it and crawls every warm unit. The first
+ * heartbeat fires FIRST_DELAY ms after a worker starts (lets a reload's new
+ * workers settle and the master QUIT the old ones), then every HEARTBEAT ms;
+ * the owner renews the lease each beat and a follower may take it once it
+ * is LEASE_TTL s old (three missed beats). */
+#define NGX_HTTP_CACHE_TURBO_WARM_CRAWL_ZONE_NAME   "cache_turbo_warm_crawl"
+#define NGX_HTTP_CACHE_TURBO_WARM_CRAWL_ZONE_PAGES  8
+#define NGX_HTTP_CACHE_TURBO_WARM_CRAWL_FIRST_DELAY 1000   /* ms */
+#define NGX_HTTP_CACHE_TURBO_WARM_CRAWL_HEARTBEAT   10000  /* ms */
+#define NGX_HTTP_CACHE_TURBO_WARM_CRAWL_LEASE_TTL   30     /* s, 3 beats */
+
+/* Loopback warm fetch (WS-FETCH, ngx_http_cache_turbo_fetch.c). One deadline
+ * covers connect + read: 60 s is nginx's own proxy_read_timeout default. A
+ * page past PAGE_MAX could never be stored (the cache_turbo_max_size
+ * ceiling), so the fetch stops reading there. The response head (status line
+ * + headers) must fit HEADER_MAX bytes. The User-Agent is fixed so an origin
+ * can recognise (and log) the crawler. A sitemap is capped by
+ * NGX_HTTP_CACHE_TURBO_SITEMAP_MAX_INPUT (ngx_http_cache_turbo_sitemap.h). */
+#define NGX_HTTP_CACHE_TURBO_WARM_FETCH_TIMEOUT      60000
+#define NGX_HTTP_CACHE_TURBO_WARM_PAGE_MAX  NGX_HTTP_CACHE_TURBO_REDIS_MAX_VALUE
+#define NGX_HTTP_CACHE_TURBO_WARM_FETCH_HEADER_MAX   16384
+#define NGX_HTTP_CACHE_TURBO_WARM_USER_AGENT                                   \
+    "cache-turbo-warm (ngx_http_cache_turbo_module)"
+
+/* cache_turbo_warm_sitemap <path | same-host URL> (WS-DIRECTIVES), parsed by
+ * ngx_http_cache_turbo_warm_sitemap() and judged against this server block's
+ * server_name list / cache_turbo_warm_dir at merge time. */
+typedef struct {
+    ngx_str_t                value;      /* as configured; path form: the
+                                          * path relative to warm_dir */
+    ngx_str_t                host;       /* URL form: host as written */
+    ngx_str_t                uri;        /* URL form: path[?query] */
+    ngx_str_t                file;       /* directive's config file and */
+    ngx_uint_t               line;       /* line, for merge-time errors */
+    in_port_t                port;       /* URL form: 0 = scheme default */
+    unsigned                 url:1;      /* 1 = URL form, 0 = path form */
+    unsigned                 https:1;
+} ngx_http_cache_turbo_warm_sitemap_t;
+
+/* Open rel beneath dir without following any symlink (admin.c,
+ * HG-URLFILE-CONFINE): ?url_file= and the path-form warm sitemap. rel is a
+ * private NUL-terminated copy (modified and restored during the walk),
+ * already accepted by ngx_http_cache_turbo_warm_file_rel_check(). On
+ * failure: NGX_INVALID_FILE, *err = errno, *symlink = 1 for a symlink in
+ * rel. */
+ngx_fd_t ngx_http_cache_turbo_warm_open_beneath(const u_char *dir, u_char *rel,
+    ngx_err_t *err, ngx_uint_t *symlink);
+
 typedef struct {
     ngx_rbtree_node_t        node;       /* node.key = first 8 bytes of the
                                           * 32-byte key hash (C4); NOT the
@@ -1659,6 +1720,31 @@ typedef struct {
 
 typedef struct {
     ngx_str_t                vhost_override;
+
+    /* WS-FETCH: this server's usable loopback listeners, resolved once at
+     * postconfiguration by ngx_http_cache_turbo_fetch_listen_init() for a
+     * server with warm_fetch set (any of its locations has a
+     * cache_turbo_warm_sitemap). NULL = no listener was collected. */
+    struct ngx_http_cache_turbo_warm_listen_s  *warm_listen;
+
+    /* WS-FETCH: ngx_str_t copies of this server's literal server_names,
+     * taken at postconfiguration by ngx_http_cache_turbo_fetch_listen_init()
+     * on cf->pool for a warm-fetch server. The runtime Host gate reads only
+     * this: nginx keeps cscf->server_names on cf->temp_pool, freed before
+     * the workers run. NULL or empty = every Host is rejected. */
+    ngx_array_t             *warm_names;
+
+    /* WS-SCHEDULER: one ngx_http_cache_turbo_crawl_decl_t per block of this
+     * server that sets cache_turbo_warm_sitemap itself (inherited copies
+     * never register). Created lazily on cf->pool at merge time; NULL = no
+     * warm unit in this server. */
+    ngx_array_t             *warm_units;
+    unsigned                 warm_fetch:1;
+#if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
+    && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
+    /* cache_turbo_test_warm_fetch: one fetch from worker 0 at start. */
+    struct ngx_http_cache_turbo_test_fetch_s   *test_fetch;
+#endif
 } ngx_http_cache_turbo_srv_conf_t;
 
 
@@ -2192,6 +2278,15 @@ typedef struct {
      * (len 0 after merge) refuses ?url_file= outright. Absolute after
      * ngx_conf_full_name() against the nginx prefix; NUL-terminated. */
     ngx_str_t                warm_dir;
+
+    /* cache_turbo_warm_sitemap / _interval / _rate (WS-DIRECTIVES). Parsed
+     * and validated only; the crawler rows consume them. warm_sitemap is
+     * NULL after merge when unset; NGX_CONF_UNSET_PTR before merge marks
+     * "not set in this block". warm_interval in seconds, 0 = crawl only
+     * after start/reload; warm_rate in requests/s, 1..WARM_RATE_CEILING. */
+    ngx_http_cache_turbo_warm_sitemap_t  *warm_sitemap;
+    time_t                   warm_interval;
+    ngx_int_t                warm_rate;
 
     /* Cold-miss single-flight (v10). When on (default), the FIRST request to
      * cold-miss a key (no L1 node, L2 also misses) becomes the single

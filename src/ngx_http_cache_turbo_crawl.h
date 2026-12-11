@@ -1,0 +1,51 @@
+/*
+ * Copyright (C) 2026 Thijs Eilander
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Warm crawl scheduler (WARM-SITEMAP, row WS-SCHEDULER). Include it after
+ * ngx_http_cache_turbo_module.h.
+ *
+ * Contract:
+ *   - Every server block (or location) that sets cache_turbo_warm_sitemap
+ *     itself is one warm unit (registered at merge time into its server's
+ *     srv-conf warm_units array). With no unit there is no lease zone and no
+ *     crawler at all.
+ *   - Exactly one worker per cycle holds the crawler lease (a small private
+ *     shm zone, no directive) and crawls every unit. The cycle generation is
+ *     bumped at init_module, the reload commit point, so a reload that aborts
+ *     never supersedes the running workers.
+ *   - Each unit gets one start crawl per generation (after start/reload) and
+ *     then one crawl per cache_turbo_warm_interval, counted from the END of
+ *     the previous crawl, so the crawls of one unit never overlap.
+ *   - A crawl reads the unit's sitemap (a loopback fetch, or a confined
+ *     read beneath cache_turbo_warm_dir for the path form), then fetches its
+ *     pages one at a time. A sitemap index is followed one level deep (a
+ *     nested index is logged and not followed). Every loopback request
+ *     starts at least 1000 / cache_turbo_warm_rate ms after the previous
+ *     one. cache_turbo_warm_max bounds the pages plus child sitemaps of one
+ *     crawl; the rest is counted as dropped_cap in the end line. A page
+ *     answered from the cache (X-Cache: HIT) is counted as fresh: it costs
+ *     one loopback request, never an origin request.
+ *   - No crawl starts once the worker is exiting; every scheduler timer is
+ *     cancelable, so a crawler never delays a graceful quit or reload.
+ *   - master_process off: no crawler (one [notice] at process start).
+ */
+
+#ifndef NGX_HTTP_CACHE_TURBO_CRAWL_H
+#define NGX_HTTP_CACHE_TURBO_CRAWL_H
+
+/* One element of ngx_http_cache_turbo_srv_conf_t.warm_units. */
+typedef struct {
+    ngx_http_core_srv_conf_t             *cscf;
+    ngx_http_cache_turbo_loc_conf_t      *lcf;   /* the declaring block */
+    ngx_http_cache_turbo_warm_sitemap_t  *sm;
+} ngx_http_cache_turbo_crawl_decl_t;
+
+ngx_int_t ngx_http_cache_turbo_crawl_conf_init(ngx_conf_t *cf);
+
+/* ngx_module_t slots of ngx_http_cache_turbo_module. */
+ngx_int_t ngx_http_cache_turbo_init_module(ngx_cycle_t *cycle);
+ngx_int_t ngx_http_cache_turbo_init_process(ngx_cycle_t *cycle);
+void ngx_http_cache_turbo_process_exit(ngx_cycle_t *cycle);
+
+#endif /* NGX_HTTP_CACHE_TURBO_CRAWL_H */

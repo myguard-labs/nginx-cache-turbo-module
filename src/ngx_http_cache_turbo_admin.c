@@ -1476,8 +1476,10 @@ ngx_http_cache_turbo_warm_file_pct_check(const u_char *p, size_t len)
 /* HG-URLFILE-CONFINE: purely lexical check of the decoded ?url_file= path,
  * done on the event loop before any filesystem access. Returns NULL when
  * the path may be opened beneath cache_turbo_warm_dir, else the reason for
- * the error log. Symlinks are refused later by the O_NOFOLLOW walk. */
-static const char *
+ * the error log. Symlinks are refused later by the O_NOFOLLOW walk.
+ * WS-DIRECTIVES: also judges the cache_turbo_warm_sitemap path form at
+ * config time (conf.c), so both entry points share one rule set. */
+const char *
 ngx_http_cache_turbo_warm_file_rel_check(const u_char *p, size_t len)
 {
     const u_char  *q, *last, *start;
@@ -1681,6 +1683,88 @@ ngx_http_cache_turbo_warm_file(ngx_http_request_t *r, ngx_str_t *path,
 }
 
 
+/* HG-URLFILE-CONFINE: open rel beneath dir one component at a time with
+ * O_NOFOLLOW, so a symlink anywhere in rel (intermediate or final) fails
+ * (reported as ELOOP, *symlink = 1) instead of being followed out of the
+ * directory. rel must already be refused if absolute or holding a ".." or
+ * empty component (ngx_http_cache_turbo_warm_file_rel_check), so the walk
+ * cannot climb above the directory fd. The configured directory itself is
+ * operator-trusted and opened normally. rel is NUL-terminated and is
+ * modified during the walk (each '/' is NUL'd and restored), so it must be
+ * a private copy. Shared by ?url_file= (a thread-pool thread) and the warm
+ * crawler's path-form sitemap (the event loop). */
+ngx_fd_t
+ngx_http_cache_turbo_warm_open_beneath(const u_char *dir, u_char *rel,
+    ngx_err_t *err, ngx_uint_t *symlink)
+{
+    int          dfd, fd;
+    u_char      *p, *slash;
+    struct stat  st;
+
+    *err = 0;
+    *symlink = 0;
+
+    dfd = open((const char *) dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd == -1) {
+        *err = ngx_errno;
+        return NGX_INVALID_FILE;
+    }
+
+    p = rel;
+
+    for ( ;; ) {
+        for (slash = p; *slash != '\0' && *slash != '/'; slash++) {
+            /* void */
+        }
+
+        if (*slash == '\0') {
+            break;
+        }
+
+        *slash = '\0';
+        fd = openat(dfd, (const char *) p,
+                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK
+                    | O_CLOEXEC);
+        *err = ngx_errno;
+
+        /* Linux reports a symlinked intermediate directory opened with
+         * O_DIRECTORY|O_NOFOLLOW as ENOTDIR, not ELOOP: tell it apart from
+         * a regular file in the path with an lstat-style fstatat. */
+        if (fd == -1 && *err == NGX_ENOTDIR
+            && fstatat(dfd, (const char *) p, &st, AT_SYMLINK_NOFOLLOW) == 0
+            && S_ISLNK(st.st_mode))
+        {
+            *err = NGX_ELOOP;
+        }
+
+        *slash = '/';
+        (void) close(dfd);
+
+        if (fd == -1) {
+            goto failed;
+        }
+
+        dfd = fd;
+        p = slash + 1;
+    }
+
+    fd = openat(dfd, (const char *) p,
+                O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    *err = ngx_errno;
+    (void) close(dfd);
+
+    if (fd != -1) {
+        *err = 0;
+        return fd;
+    }
+
+failed:
+
+    *symlink = (*err == NGX_ELOOP);
+    return NGX_INVALID_FILE;
+}
+
+
 #if (NGX_THREADS)
 
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
@@ -1746,79 +1830,23 @@ ngx_http_cache_turbo_warm_file_test_delay(
 #define ngx_http_cache_turbo_warm_file_test_delay(ctx, stage)
 #endif
 
-/* HG-URLFILE-CONFINE: open ctx->rel beneath ctx->dir one component at a
- * time with O_NOFOLLOW, so a symlink anywhere in rel (intermediate or final)
- * fails (reported as ELOOP) instead of being followed out of the directory.
- * rel was already refused if absolute or holding a ".." or empty component,
- * so the walk cannot climb above the directory fd. The configured directory
- * itself is operator-trusted and opened normally. Runs on a thread-pool
- * thread. */
 static ngx_fd_t
 ngx_http_cache_turbo_warm_file_open_beneath(
     ngx_http_cache_turbo_warm_file_ctx_t *ctx)
 {
-    int          dfd, fd;
-    u_char      *p, *slash;
-    ngx_err_t    err = 0;
-    struct stat  st;
+    ngx_fd_t    fd;
+    ngx_err_t   err;
+    ngx_uint_t  symlink;
 
-    dfd = open((const char *) ctx->dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dfd == -1) {
-        ctx->file_errno = ngx_errno;
+    fd = ngx_http_cache_turbo_warm_open_beneath(ctx->dir, ctx->rel, &err,
+                                                &symlink);
+    if (fd == NGX_INVALID_FILE) {
+        ctx->file_errno = err;
         ctx->file_error = "open";
-        return NGX_INVALID_FILE;
+        ctx->symlink = (symlink != 0);
     }
 
-    p = ctx->rel;
-
-    for ( ;; ) {
-        slash = ngx_strlchr(p, p + ngx_strlen(p), '/');
-        if (slash == NULL) {
-            break;
-        }
-
-        *slash = '\0';
-        fd = openat(dfd, (const char *) p,
-                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK
-                    | O_CLOEXEC);
-        err = ngx_errno;
-
-        /* Linux reports a symlinked intermediate directory opened with
-         * O_DIRECTORY|O_NOFOLLOW as ENOTDIR, not ELOOP: tell it apart from
-         * a regular file in the path with an lstat-style fstatat. */
-        if (fd == -1 && err == NGX_ENOTDIR
-            && fstatat(dfd, (const char *) p, &st, AT_SYMLINK_NOFOLLOW) == 0
-            && S_ISLNK(st.st_mode))
-        {
-            err = NGX_ELOOP;
-        }
-
-        *slash = '/';
-        (void) close(dfd);
-
-        if (fd == -1) {
-            goto failed;
-        }
-
-        dfd = fd;
-        p = slash + 1;
-    }
-
-    fd = openat(dfd, (const char *) p,
-                O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    err = ngx_errno;
-    (void) close(dfd);
-
-    if (fd != -1) {
-        return fd;
-    }
-
-failed:
-
-    ctx->file_errno = err;
-    ctx->file_error = "open";
-    ctx->symlink = (err == NGX_ELOOP);
-    return NGX_INVALID_FILE;
+    return fd;
 }
 
 

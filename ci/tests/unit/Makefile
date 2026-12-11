@@ -62,20 +62,22 @@ SHM_SKIP_STAMP = $(HERE)/generated_shm.skip
 FUZZ_DIR    = $(HERE)/../../fuzz
 FRAME_GEN   = $(FUZZ_DIR)/generated_parser.inc
 MC_GEN      = $(FUZZ_DIR)/generated_mc_parser.inc
+SITEMAP_GEN = $(FUZZ_DIR)/generated_sitemap.inc
+SITEMAP_GZ_GEN = $(FUZZ_DIR)/generated_sitemap_gz.inc
 
 .PHONY: all test check run clean
 .PHONY: check-shm check-shm-rbtree check-shm-obj check-shm-link
-.PHONY: check-frame-scan check-mc-parse check-ae-class-guard
+.PHONY: check-frame-scan check-mc-parse check-ae-class-guard check-sitemap
 .PHONY: run-shm run-shm-rbtree run-shm-obj run-shm-link
 .PHONY: run-frame-scan run-mc-parse run-ae-class-guard
 .PHONY: tsan tsan-rbtree tsan-obj tsan-link
-.PHONY: extract layout-check extract-frame-scan extract-mc-parse
+.PHONY: extract layout-check extract-frame-scan extract-mc-parse extract-sitemap
 
 all: check
 
 test: check
 
-check: check-shm check-frame-scan check-mc-parse check-ae-class-guard
+check: check-shm check-frame-scan check-mc-parse check-ae-class-guard check-sitemap
 
 check-shm: check-shm-rbtree check-shm-obj check-shm-link
 	@ASAN_OPTIONS=detect_leaks=1 $(HERE)/test_shm_state.san
@@ -100,6 +102,21 @@ check-mc-parse: extract-mc-parse
 	@$(CC) $(CFLAGS) -Wno-unused-function $(SAN) -I$(FUZZ_DIR) \
 	    -o $(HERE)/test_mc_parse.san $(HERE)/test_mc_parse.c
 	@ASAN_OPTIONS=detect_leaks=1 $(HERE)/test_mc_parse.san
+
+# WS-EXTRACTOR: the sitemap <loc> extractor is sliced whole (minus its three
+# #include lines) from src/ngx_http_cache_turbo_sitemap.c by
+# ci/fuzz/extract_sitemap.sh and compiled against ci/fuzz/ngx_shim_sitemap.h,
+# which includes the shipped header, so the caps and codes cannot drift.
+# WS-GZIP: the same script slices the gzip helper (sitemap_gz.c) into
+# generated_sitemap_gz.inc; test_sitemap_gz.c links -lz, the helper's only
+# dependency.
+check-sitemap: extract-sitemap
+	@$(CC) $(CFLAGS) $(SAN) -I$(FUZZ_DIR) \
+	    -o $(HERE)/test_sitemap.san $(HERE)/test_sitemap.c
+	@ASAN_OPTIONS=detect_leaks=1 $(HERE)/test_sitemap.san
+	@$(CC) $(CFLAGS) $(SAN) -I$(FUZZ_DIR) \
+	    -o $(HERE)/test_sitemap_gz.san $(HERE)/test_sitemap_gz.c -lz
+	@ASAN_OPTIONS=detect_leaks=1 $(HERE)/test_sitemap_gz.san
 
 check-ae-class-guard:
 	@$(CC) $(CFLAGS) $(SAN) -o $(HERE)/test_ae_class_guard.san \
@@ -164,6 +181,14 @@ extract-mc-parse: $(MC_GEN)
 $(MC_GEN): $(REPO)/src/ngx_http_cache_turbo_memcached.c $(FUZZ_DIR)/ngx_shim_mc.h $(FUZZ_DIR)/extract_mc_parser.sh
 	@$(FUZZ_DIR)/extract_mc_parser.sh
 
+extract-sitemap: $(SITEMAP_GEN) $(SITEMAP_GZ_GEN)
+
+$(SITEMAP_GEN): $(REPO)/src/ngx_http_cache_turbo_sitemap.c $(REPO)/src/ngx_http_cache_turbo_sitemap_gz.c $(REPO)/src/ngx_http_cache_turbo_sitemap.h $(FUZZ_DIR)/ngx_shim_sitemap.h $(FUZZ_DIR)/extract_sitemap.sh
+	@$(FUZZ_DIR)/extract_sitemap.sh
+
+$(SITEMAP_GZ_GEN): $(SITEMAP_GEN)
+	@test -f $@ || $(FUZZ_DIR)/extract_sitemap.sh
+
 # Static-asserts the mirrored structs against the real nginx headers. Drift here
 # would otherwise be silent memory corruption at run time, not a build error.
 layout-check:
@@ -203,3 +228,4 @@ clean:
 	@rm -f $(HERE)/test_shm_state.tsan
 	@rm -f $(HERE)/test_frame_scan $(HERE)/test_frame_scan.san
 	@rm -f $(HERE)/test_mc_parse $(HERE)/test_mc_parse.san
+	@rm -f $(HERE)/test_sitemap.san $(HERE)/test_sitemap_gz.san $(SITEMAP_GEN) $(SITEMAP_GZ_GEN)

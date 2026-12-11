@@ -1,0 +1,1 @@
+@<urlset><url><loc>http://evil.test/</loc></url><url><loc>http://example.com.evil/</loc></url><url><loc>http://example.comevil/</loc></url><url><loc>http://EXAMPLE.com:8080/ok</loc></url></urlset>

@@ -15,6 +15,9 @@
 
 #include "ngx_http_cache_turbo_module.h"
 #include "ngx_http_cache_turbo_internal.h"
+#include "ngx_http_cache_turbo_fetch.h"
+#include "ngx_http_cache_turbo_crawl.h"
+#include "ngx_http_cache_turbo_sitemap.h"
 
 /* R5-1 (perf-microtier-hitpath): default-hide every symbol this TU defines
  * so a module-internal call becomes a direct call instead of a PLT-indirect
@@ -2019,6 +2022,116 @@ ngx_http_cache_turbo_authority_warn(ngx_conf_t *cf)
 }
 
 
+/* WS-DIRECTIVES (SSRF guard): 1 when one literal server_name of the server
+ * block being merged equals the sitemap URL host, ASCII case-insensitively
+ * (ngx_http_cache_turbo_warm_host_literal(), on the live server_names; its
+ * per-name filter also builds the scf->warm_names snapshot the warm fetch
+ * checks at runtime). cf->ctx->srv_conf is that server's during every
+ * merge_loc_conf call (ngx_http_merge_servers sets it before the
+ * server-level merge and ngx_http_merge_locations keeps it), so a location
+ * sees its own server. Regex (`~`), wildcard (`*`) and leading-dot names
+ * never match; neither does the implicit "" name, since the parsed host is
+ * never empty. */
+static ngx_uint_t
+ngx_http_cache_turbo_warm_sitemap_host_ok(ngx_conf_t *cf, ngx_str_t *host)
+{
+    return ngx_http_cache_turbo_warm_host_literal(
+               ngx_http_conf_get_module_srv_conf(cf, ngx_http_core_module),
+               host);
+}
+
+
+/* WS-SCHEDULER: register the block that sets cache_turbo_warm_sitemap
+ * itself as one warm crawl unit of its server. The location queues live on
+ * cf->temp_pool, so the crawler finds its units at runtime through this
+ * srv-conf array (cf->pool, cycle lifetime) instead. The block supplies
+ * rate, interval, warm_max and warm_dir; the crawled pages still go through
+ * normal location matching on the same server. */
+static ngx_int_t
+ngx_http_cache_turbo_warm_unit_add(ngx_conf_t *cf,
+    ngx_http_cache_turbo_loc_conf_t *conf,
+    ngx_http_cache_turbo_warm_sitemap_t *sm)
+{
+    ngx_http_cache_turbo_srv_conf_t   *scf;
+    ngx_http_cache_turbo_crawl_decl_t *decl;
+
+    scf = ngx_http_conf_get_module_srv_conf(cf, ngx_http_cache_turbo_module);
+    if (scf->warm_units == NULL) {
+        scf->warm_units = ngx_array_create(cf->pool, 1,
+                              sizeof(ngx_http_cache_turbo_crawl_decl_t));
+        if (scf->warm_units == NULL) {
+            return NGX_ERROR;
+        }
+    }
+
+    decl = ngx_array_push(scf->warm_units);
+    if (decl == NULL) {
+        return NGX_ERROR;
+    }
+
+    decl->cscf = ngx_http_conf_get_module_srv_conf(cf, ngx_http_core_module);
+    decl->lcf = conf;
+    decl->sm = sm;
+
+    return NGX_OK;
+}
+
+
+/* WS-DIRECTIVES: judge a cache_turbo_warm_sitemap set in THIS block now
+ * that the whole server block (server_name, cache_turbo_warm_dir) has been
+ * parsed, then inherit. An inherited value was already judged at the
+ * enclosing level of the same server, against the same server_name list
+ * and a warm_dir that a nested block can only replace by another non-empty
+ * one. Errors name the directive's own file:line, not the end of http{}. */
+static char *
+ngx_http_cache_turbo_merge_warm_sitemap(ngx_conf_t *cf,
+    ngx_http_cache_turbo_loc_conf_t *conf,
+    ngx_http_cache_turbo_loc_conf_t *prev)
+{
+    ngx_http_cache_turbo_warm_sitemap_t  *sm = conf->warm_sitemap;
+
+    if (sm != NGX_CONF_UNSET_PTR && sm != NULL) {
+        if (sm->url && !ngx_http_cache_turbo_warm_sitemap_host_ok(cf,
+                                                                  &sm->host))
+        {
+            ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                "cache_turbo_warm_sitemap: host \"%V\" is not a server_name "
+                "of this server block; only a literal server_name of this "
+                "server block is allowed (wildcard and regex names never "
+                "match) in %V:%ui", &sm->host, &sm->file, sm->line);
+            return NGX_CONF_ERROR;
+        }
+
+        if (!sm->url && conf->warm_dir.len == 0) {
+            ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                "cache_turbo_warm_sitemap: path \"%V\" is relative to "
+                "cache_turbo_warm_dir, which is not set here in %V:%ui",
+                &sm->value, &sm->file, sm->line);
+            return NGX_CONF_ERROR;
+        }
+
+        if (ngx_http_cache_turbo_warm_unit_add(cf, conf, sm) != NGX_OK) {
+            return NGX_CONF_ERROR;
+        }
+    }
+
+    ngx_conf_merge_ptr_value(conf->warm_sitemap, prev->warm_sitemap, NULL);
+
+    /* WS-FETCH: cf->ctx->srv_conf is the server being merged, for its
+     * server-level and every nested location conf alike. */
+    if (conf->warm_sitemap != NULL) {
+        ((ngx_http_cache_turbo_srv_conf_t *) ngx_http_conf_get_module_srv_conf(
+            cf, ngx_http_cache_turbo_module))->warm_fetch = 1;
+    }
+    ngx_conf_merge_sec_value(conf->warm_interval, prev->warm_interval,
+                             NGX_HTTP_CACHE_TURBO_WARM_INTERVAL_DEFAULT);
+    ngx_conf_merge_value(conf->warm_rate, prev->warm_rate,
+                         NGX_HTTP_CACHE_TURBO_WARM_RATE_DEFAULT);
+
+    return NGX_CONF_OK;
+}
+
+
 char *
 ngx_http_cache_turbo_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 {
@@ -2033,6 +2146,11 @@ ngx_http_cache_turbo_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_http_cache_turbo_merge_breaker(conf, prev);
     ngx_http_cache_turbo_merge_cc_and_bypass(conf, prev);
     ngx_http_cache_turbo_merge_zone_and_lock(conf, prev);
+    if (ngx_http_cache_turbo_merge_warm_sitemap(cf, conf, prev)
+        != NGX_CONF_OK)
+    {
+        return NGX_CONF_ERROR;
+    }
     ngx_http_cache_turbo_merge_breaker_policy_warn(cf, conf);
 
     ngx_http_cache_turbo_merge_tag_and_require_header(conf, prev);
@@ -3214,6 +3332,322 @@ ngx_http_cache_turbo_warm_dir(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     }
 
     clcf->warm_dir = name;
+
+    (void) cmd;
+
+    return NGX_CONF_OK;
+}
+
+
+/* WS-DIRECTIVES: ASCII-only character classes (no locale-dependent
+ * <ctype.h>); kind 0 = letter, 1 = letter or digit. */
+static ngx_uint_t
+ngx_http_cache_turbo_warm_ascii(u_char c, ngx_uint_t kind)
+{
+    u_char  l = (u_char) (c | 0x20);
+
+    return (l >= 'a' && l <= 'z') || (kind && c >= '0' && c <= '9');
+}
+
+
+/* WS-DIRECTIVES: the single place that decides the sitemap value's form.
+ * A value with a URI scheme prefix (ALPHA *(ALPHA / DIGIT / "+" / "-" /
+ * ".") ":") or a leading "//" is a URL, and only http:// and https:// are
+ * then accepted; anything else is a path relative to cache_turbo_warm_dir
+ * (supervisor reading of "<path>", recorded in the plan). */
+static ngx_uint_t
+ngx_http_cache_turbo_warm_sitemap_is_url(ngx_str_t *v)
+{
+    u_char  c;
+    size_t  i;
+
+    if (v->len >= 2 && v->data[0] == '/' && v->data[1] == '/') {
+        return 1;
+    }
+
+    if (v->len == 0 || !ngx_http_cache_turbo_warm_ascii(v->data[0], 0)) {
+        return 0;
+    }
+
+    for (i = 1; i < v->len; i++) {
+        c = v->data[i];
+
+        if (c == ':') {
+            return 1;
+        }
+
+        if (!ngx_http_cache_turbo_warm_ascii(c, 1)
+            && c != '+' && c != '-' && c != '.')
+        {
+            return 0;
+        }
+    }
+
+    return 0;
+}
+
+
+/* WS-DIRECTIVES: purely lexical URL-form parse. Byte and fragment checks
+ * cover the whole value, authority checks run before the host:port split,
+ * so a userinfo, fragment or port trick never reaches the server_name
+ * comparison with a host other than the one a client would connect to.
+ * Fills host, port, uri and https; NULL on success, else the reason. */
+static const char *
+ngx_http_cache_turbo_warm_sitemap_parse_url(
+    ngx_http_cache_turbo_warm_sitemap_t *sm)
+{
+    u_char     *p, *last, *auth, *host_end, *q;
+    ngx_int_t   port;
+
+    p = sm->value.data;
+    last = p + sm->value.len;
+
+    for (q = p; q < last; q++) {
+        if (*q <= ' ' || *q == 0x7f || *q == '\\') {
+            return "backslash, whitespace or control byte";
+        }
+    }
+
+    if (ngx_strlchr(p, last, '#') != NULL) {
+        return "fragment (\"#\") is not allowed";
+    }
+
+    if (p[0] == '/') {
+        return "scheme-relative URL is not allowed; use http:// or https://";
+    }
+
+    if (sm->value.len >= 7 && ngx_strncasecmp(p, (u_char *) "http://", 7) == 0)
+    {
+        p += 7;
+
+    } else if (sm->value.len >= 8
+               && ngx_strncasecmp(p, (u_char *) "https://", 8) == 0)
+    {
+        p += 8;
+        sm->https = 1;
+
+    } else {
+        return "only http:// and https:// URLs are allowed";
+    }
+
+    auth = p;
+    while (p < last && *p != '/' && *p != '?') {
+        p++;
+    }
+
+    if (ngx_strlchr(auth, p, '@') != NULL) {
+        return "userinfo (\"@\") is not allowed";
+    }
+
+    if (ngx_strlchr(auth, p, '%') != NULL) {
+        return "\"%\" in the host is not allowed";
+    }
+
+    if (ngx_strlchr(auth, p, '[') != NULL
+        || ngx_strlchr(auth, p, ']') != NULL)
+    {
+        return "IP literals in brackets are not allowed";
+    }
+
+    host_end = ngx_strlchr(auth, p, ':');
+    if (host_end == NULL) {
+        host_end = p;
+    }
+
+    if (host_end == auth) {
+        return "empty host";
+    }
+
+    for (q = auth; q < host_end; q++) {
+        if (!ngx_http_cache_turbo_warm_ascii(*q, 1) && *q != '.' && *q != '-')
+        {
+            return "host may contain only letters, digits, \".\" and \"-\"";
+        }
+    }
+
+    if (host_end[-1] == '.') {
+        return "trailing \".\" in host";
+    }
+
+    if (host_end < p) {
+        port = ngx_atoi(host_end + 1, p - host_end - 1);
+        if (port == NGX_ERROR || port < 1 || port > 65535) {
+            return "port must be 1-65535";
+        }
+        sm->port = (in_port_t) port;
+    }
+
+    if (p == last || *p != '/') {
+        return "path must start with \"/\" after the host";
+    }
+
+    sm->host.data = auth;
+    sm->host.len = host_end - auth;
+    sm->uri.data = p;
+    sm->uri.len = last - p;
+
+    return NULL;
+}
+
+
+/* cache_turbo_warm_sitemap <path | same-host URL> (WS-DIRECTIVES). The
+ * operator contract: a URL whose host is not this vhost's server_name fails
+ * nginx -t (no external fetch, SSRF). Lexical checks run here; the
+ * server_name match and the cache_turbo_warm_dir requirement run in
+ * ngx_http_cache_turbo_merge_warm_sitemap(), because server_name and
+ * cache_turbo_warm_dir may follow this directive in the block. The path
+ * form is judged by the same ngx_http_cache_turbo_warm_file_rel_check()
+ * as ?url_file=, without percent-decoding (a config value is literal). */
+char *
+ngx_http_cache_turbo_warm_sitemap(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf)
+{
+    ngx_http_cache_turbo_loc_conf_t  *clcf = conf;
+
+    const char                           *why;
+    ngx_str_t                            *value;
+    ngx_http_cache_turbo_warm_sitemap_t  *sm;
+#if !(NGX_HTTP_CACHE_TURBO_GUNZIP)
+    u_char                               *q;
+    ngx_str_t                             gzp;
+#endif
+
+    if (clcf->warm_sitemap != NGX_CONF_UNSET_PTR) {
+        return "is duplicate";
+    }
+
+    value = cf->args->elts;
+
+    sm = ngx_pcalloc(cf->pool, sizeof(ngx_http_cache_turbo_warm_sitemap_t));
+    if (sm == NULL) {
+        return NGX_CONF_ERROR;
+    }
+
+    sm->value = value[1];
+    sm->line = cf->conf_file->line;
+    sm->file.len = cf->conf_file->file.name.len;
+    sm->file.data = ngx_pstrdup(cf->pool, &cf->conf_file->file.name);
+    if (sm->file.data == NULL) {
+        return NGX_CONF_ERROR;
+    }
+
+    if (ngx_http_cache_turbo_warm_sitemap_is_url(&sm->value)) {
+        sm->url = 1;
+        why = ngx_http_cache_turbo_warm_sitemap_parse_url(sm);
+        if (why != NULL) {
+            return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
+                "cache_turbo_warm_sitemap: bad URL \"%V\": %s",
+                &value[1], why);
+        }
+
+    } else {
+        why = ngx_http_cache_turbo_warm_file_rel_check(sm->value.data,
+                                                       sm->value.len);
+        if (why != NULL) {
+            return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
+                "cache_turbo_warm_sitemap: bad path \"%V\": %s; expected a "
+                "file path relative to cache_turbo_warm_dir or a same-host "
+                "http:// or https:// URL", &value[1], why);
+        }
+    }
+
+#if !(NGX_HTTP_CACHE_TURBO_GUNZIP)
+
+    /* WS-GZIP: a statically named gzip sitemap cannot be inflated without
+     * zlib inflate support. Only the name is known here (a URL's query is
+     * ignored); a gzip body under another name is refused at crawl time. */
+    gzp = sm->url ? sm->uri : sm->value;
+
+    if (sm->url) {
+        q = ngx_strlchr(gzp.data, gzp.data + gzp.len, '?');
+        if (q != NULL) {
+            gzp.len = q - gzp.data;
+        }
+    }
+
+    if (gzp.len >= sizeof(".gz") - 1
+        && ngx_strncasecmp(gzp.data + gzp.len - (sizeof(".gz") - 1),
+                           (u_char *) ".gz", sizeof(".gz") - 1) == 0)
+    {
+        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
+            "cache_turbo_warm_sitemap: \"%V\" is a gzip sitemap, but this "
+            "module was built without zlib inflate support (no zlib, or "
+            "--with-zlib=<source> without http_gunzip_module, for a dynamic "
+            "module); use an uncompressed sitemap", &value[1]);
+    }
+
+#endif
+
+    clcf->warm_sitemap = sm;
+
+    (void) cmd;
+
+    return NGX_CONF_OK;
+}
+
+
+/* cache_turbo_warm_interval <time> (WS-DIRECTIVES). Re-crawl period in
+ * seconds; 0 = crawl only after start/reload. Hand-parsed (not
+ * ngx_conf_set_sec_slot) so a bad value names itself in the error. */
+char *
+ngx_http_cache_turbo_warm_interval(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf)
+{
+    ngx_http_cache_turbo_loc_conf_t  *clcf = conf;
+
+    ngx_str_t  *value = cf->args->elts;
+    time_t      t;
+
+    if (clcf->warm_interval != NGX_CONF_UNSET) {
+        return "is duplicate";
+    }
+
+    t = ngx_parse_time(&value[1], 1);
+    if (t == (time_t) NGX_ERROR) {
+        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
+            "cache_turbo_warm_interval: bad value \"%V\": expected a time "
+            "such as 0, 30m or 1h", &value[1]);
+    }
+
+    clcf->warm_interval = t;
+
+    (void) cmd;
+
+    return NGX_CONF_OK;
+}
+
+
+/* cache_turbo_warm_rate <n> (WS-DIRECTIVES). Warm-crawl requests/s cap,
+ * 1..NGX_HTTP_CACHE_TURBO_WARM_RATE_CEILING. Range-checked by hand like
+ * cache_turbo_warm_max: 0 or a negative value is a config error, never a
+ * silently coerced default. */
+char *
+ngx_http_cache_turbo_warm_rate(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf)
+{
+    ngx_http_cache_turbo_loc_conf_t  *clcf = conf;
+
+    ngx_str_t  *value = cf->args->elts;
+    ngx_int_t   n;
+
+    if (clcf->warm_rate != NGX_CONF_UNSET) {
+        return "is duplicate";
+    }
+
+    n = ngx_atoi(value[1].data, value[1].len);
+    if (n == NGX_ERROR || n < 1) {
+        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
+            "cache_turbo_warm_rate: bad value \"%V\": expected a positive "
+            "integer", &value[1]);
+    }
+
+    if (n > NGX_HTTP_CACHE_TURBO_WARM_RATE_CEILING) {
+        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
+            "cache_turbo_warm_rate: \"%V\" exceeds the maximum of %d",
+            &value[1], NGX_HTTP_CACHE_TURBO_WARM_RATE_CEILING);
+    }
+
+    clcf->warm_rate = n;
 
     (void) cmd;
 

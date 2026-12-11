@@ -14,9 +14,12 @@
 #   validate        check every row; exit 1 naming the first bad row
 #   names           one target name per line
 #   specs [part]    name:corpus:dict lines (run-concurrent.sh spec); part is
-#                   all (default), a (first k = ceil(n/3) rows), b (the next k)
-#                   or c (the rest). Three parts of at most 3 targets run as one
-#                   FUZZ_JOBS=3 wave each, so every part fits one fuzz_seconds.
+#                   all (default), a (first k = ceil(n/4) rows), b (the next k),
+#                   c (the k after that) or d (the rest). Four parts of at most
+#                   3 targets (up to 12 registry rows) run as one FUZZ_JOBS=3
+#                   wave each, so every part fits one fuzz_seconds;
+#                   ci/tools/test_deep_lanes.py fails a part that needs a
+#                   second wave.
 #   rows            name<TAB>source<TAB>corpus<TAB>dict<TAB>extract (dict "-" if none;
 #                   a tab-IFS read would collapse an empty field)
 # Env: FUZZ_TARGETS_TSV overrides the registry path (tests).
@@ -119,17 +122,18 @@ targets_specs() {
     local part="${1:-all}" rows total i=0 k name _s corpus dict _e
     rows="$(targets_rows)" || return 1
     total="$(printf '%s\n' "$rows" | wc -l)"
-    k=$(((total + 2) / 3))
+    k=$(((total + 3) / 4))
     while IFS=$'\t' read -r name _s corpus dict _e; do
         i=$((i + 1))
         [ "$dict" = "-" ] && dict=""
         case "$part" in
         a) [ "$i" -le "$k" ] || continue ;;
         b) { [ "$i" -gt "$k" ] && [ "$i" -le $((2 * k)) ]; } || continue ;;
-        c) [ "$i" -gt $((2 * k)) ] || continue ;;
+        c) { [ "$i" -gt $((2 * k)) ] && [ "$i" -le $((3 * k)) ]; } || continue ;;
+        d) [ "$i" -gt $((3 * k)) ] || continue ;;
         all) ;;
         *)
-            echo "targets: unknown part '$part' (all|a|b|c)" >&2
+            echo "targets: unknown part '$part' (all|a|b|c|d)" >&2
             return 2
             ;;
         esac
@@ -144,7 +148,7 @@ targets_main() {
     specs) targets_specs "${2:-all}" ;;
     rows) targets_rows ;;
     *)
-        echo "usage: targets.sh validate|names|specs [all|a|b|c]|rows" >&2
+        echo "usage: targets.sh validate|names|specs [all|a|b|c|d]|rows" >&2
         return 2
         ;;
     esac

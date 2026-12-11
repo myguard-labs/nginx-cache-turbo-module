@@ -30,12 +30,15 @@ fi
 # OSS-Fuzz sets $LIB_FUZZING_ENGINE and its own $CFLAGS; honour them.
 ENGINE="${LIB_FUZZING_ENGINE:--fsanitize=fuzzer}"
 CFLAGS="${CFLAGS:--g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined}"
+# Libraries appended to every target link line (fuzz_sitemap's gzip helper
+# needs zlib; OSS-Fuzz images ship it). Override to point at a static libz.
+FUZZ_LIBS="${FUZZ_LIBS:--lz}"
 
 build_one() {
     local src="$1" out="$2"
     # CC may be "ccache clang" and CFLAGS/ENGINE are flag lists: all must word-split.
     # shellcheck disable=SC2086
-    $CC $CFLAGS $ENGINE -I"$FUZZ_DIR" "$FUZZ_DIR/$src" -o "$out"
+    $CC $CFLAGS $ENGINE -I"$FUZZ_DIR" "$FUZZ_DIR/$src" -o "$out" $FUZZ_LIBS
     echo "✓ built fuzz target: $out"
 }
 

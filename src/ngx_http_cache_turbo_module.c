@@ -19,6 +19,8 @@
 
 #include "ngx_http_cache_turbo_module.h"
 #include "ngx_http_cache_turbo_internal.h"
+#include "ngx_http_cache_turbo_fetch.h"
+#include "ngx_http_cache_turbo_crawl.h"
 
 /* R5-1 (perf-microtier-hitpath): default-hide every symbol this TU defines
  * so a module-internal call becomes a direct call instead of a PLT-indirect
@@ -334,6 +336,31 @@ static ngx_command_t  ngx_http_cache_turbo_commands[] = {
     { ngx_string("cache_turbo_warm_dir"),
       NGX_HTTP_LOC_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_TAKE1,
       ngx_http_cache_turbo_warm_dir,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      0,
+      NULL },
+
+    /* WS-DIRECTIVES: sitemap warm-crawl settings. Parsed and validated
+     * here; a URL host must be a literal server_name of the same server
+     * block (SSRF guard, checked at merge time), a path is confined under
+     * cache_turbo_warm_dir. See ngx_http_cache_turbo_warm_sitemap(). */
+    { ngx_string("cache_turbo_warm_sitemap"),
+      NGX_HTTP_LOC_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_TAKE1,
+      ngx_http_cache_turbo_warm_sitemap,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      0,
+      NULL },
+
+    { ngx_string("cache_turbo_warm_interval"),
+      NGX_HTTP_LOC_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_TAKE1,
+      ngx_http_cache_turbo_warm_interval,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      0,
+      NULL },
+
+    { ngx_string("cache_turbo_warm_rate"),
+      NGX_HTTP_LOC_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_TAKE1,
+      ngx_http_cache_turbo_warm_rate,
       NGX_HTTP_LOC_CONF_OFFSET,
       0,
       NULL },
@@ -715,6 +742,15 @@ static ngx_command_t  ngx_http_cache_turbo_commands[] = {
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_cache_turbo_loc_conf_t, test_midbody_abort),
       NULL },
+
+    /* WS-FETCH: one loopback warm fetch from worker 0 at start; see
+     * ngx_http_cache_turbo_fetch.c. */
+    { ngx_string("cache_turbo_test_warm_fetch"),
+      NGX_HTTP_SRV_CONF|NGX_CONF_1MORE,
+      ngx_http_cache_turbo_test_warm_fetch,
+      NGX_HTTP_SRV_CONF_OFFSET,
+      0,
+      NULL },
 #endif
 
 /* testkit probe. Guarded by the same macro as its implementation file: in a
@@ -739,8 +775,11 @@ static ngx_command_t  ngx_http_cache_turbo_commands[] = {
 };
 
 
-/* ngx_http_cache_turbo_exit_process() is declared in
- * ngx_http_cache_turbo_internal.h and defined in blob.c. */
+/* The init module / init process / exit process slots live in
+ * ngx_http_cache_turbo_crawl.c (WS-SCHEDULER): each runs the warm crawl
+ * scheduler's step and chains to the existing per-file step
+ * (shm_init_module, the TEST_FAULTS test fetch, blob.c's
+ * ngx_http_cache_turbo_exit_process). */
 
 
 static ngx_http_module_t  ngx_http_cache_turbo_module_ctx = {
@@ -764,11 +803,11 @@ ngx_module_t  ngx_http_cache_turbo_module __attribute__((visibility("default")))
     ngx_http_cache_turbo_commands,         /* module directives */
     NGX_HTTP_MODULE,                       /* module type */
     NULL,                                  /* init master */
-    ngx_http_cache_turbo_shm_init_module,  /* init module */
-    NULL,                                  /* init process */
+    ngx_http_cache_turbo_init_module,      /* init module */
+    ngx_http_cache_turbo_init_process,     /* init process */
     NULL,                                  /* init thread */
     NULL,                                  /* exit thread */
-    ngx_http_cache_turbo_exit_process,     /* exit process */
+    ngx_http_cache_turbo_process_exit,     /* exit process */
     NULL,                                  /* exit master */
     NGX_MODULE_V1_PADDING
 };
@@ -5838,6 +5877,9 @@ ngx_http_cache_turbo_create_loc_conf(ngx_conf_t *cf)
     conf->background_update = NGX_CONF_UNSET;
     conf->background_update_max = NGX_CONF_UNSET;  /* P3-7; merges to 0 = unlimited */
     conf->warm_max = NGX_CONF_UNSET;  /* P5-2-p0; merges to WARM_MAX_DEFAULT (32) */
+    conf->warm_sitemap = NGX_CONF_UNSET_PTR;  /* WS-DIRECTIVES; merges to NULL */
+    conf->warm_interval = NGX_CONF_UNSET;
+    conf->warm_rate = NGX_CONF_UNSET;
     conf->surrogate_key = NGX_CONF_UNSET;
     conf->lock = NGX_CONF_UNSET;
     conf->lock_timeout = NGX_CONF_UNSET_MSEC;
@@ -5946,6 +5988,16 @@ ngx_http_cache_turbo_init(ngx_conf_t *cf)
 
     /* HG-AUTHORITY-ZONE-WARN: listeners are final here (cmcf->ports). */
     ngx_http_cache_turbo_authority_warn(cf);
+
+    /* WS-FETCH: same final listener set, resolved per warm server. */
+    if (ngx_http_cache_turbo_fetch_listen_init(cf) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    /* WS-SCHEDULER: the crawler lease zone, only when a warm unit exists. */
+    if (ngx_http_cache_turbo_crawl_conf_init(cf) != NGX_OK) {
+        return NGX_ERROR;
+    }
 
 #ifdef NGX_TEST_HARNESS
     /* Register the zone_render hook with the testkit probe. Done here rather

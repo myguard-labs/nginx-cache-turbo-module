@@ -1,0 +1,1631 @@
+/*
+ * Copyright (C) 2026 Thijs Eilander
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Warm crawl scheduler (WARM-SITEMAP, row WS-SCHEDULER); the contract is in
+ * ngx_http_cache_turbo_crawl.h.
+ *
+ * Election: one lease record in a private 8-page shm zone. Its mutex is the
+ * slab pool's own, held only for plain field updates (never I/O, logging or
+ * allocation). A worker that dies holding it is covered by the master's
+ * ngx_unlock_mutexes(), so a crash cannot wedge the lock; the dead owner's
+ * lease then expires after LEASE_TTL and a follower takes it over.
+ *
+ * Lifetime: the crawler, its units and their events live on cycle->pool
+ * (process lifetime); each crawl has its own pool, freed only by
+ * ngx_http_cache_turbo_crawl_end(), which never runs while a fetch of that
+ * crawl is in flight (the fetch handler runs exactly once and ends it).
+ */
+
+#include "ngx_http_cache_turbo_module.h"
+#include "ngx_http_cache_turbo_internal.h"
+#include "ngx_http_cache_turbo_sitemap.h"
+#include "ngx_http_cache_turbo_fetch.h"
+#include "ngx_http_cache_turbo_crawl.h"
+
+/* Same per-file default-hidden visibility as ngx_http_cache_turbo_swr.c. */
+#pragma GCC visibility push(hidden)
+
+
+/* ngx_http_cache_turbo_crawl_lease_step() results */
+#define NGX_HTTP_CACHE_TURBO_CRAWL_SUPERSEDED  0  /* an older cycle: stop */
+#define NGX_HTTP_CACHE_TURBO_CRAWL_FOLLOWER    1  /* another worker owns it */
+#define NGX_HTTP_CACHE_TURBO_CRAWL_OWNER       2  /* renewed */
+#define NGX_HTTP_CACHE_TURBO_CRAWL_OWNER_NEW   3  /* taken just now */
+
+/* Timers compare as a signed ngx_msec_int_t: keep an interval timer within
+ * 32 bits on every platform (an interval longer than ~24.8 days re-crawls
+ * every ~24.8 days). */
+#define NGX_HTTP_CACHE_TURBO_CRAWL_INTERVAL_MAX                                \
+    ((time_t) (NGX_MAX_INT32_VALUE / 1000))
+
+
+/* The shared lease record, slab-allocated once per fresh mapping. */
+typedef struct {
+    ngx_uint_t                generation;  /* committed cycle; bumped in
+                                            * init_module */
+    ngx_pid_t                 owner;       /* 0 = free */
+    ngx_uint_t                owner_gen;   /* generation of the owner */
+    time_t                    expires;     /* renewed by every beat */
+    ngx_uint_t                start_gen;   /* generation whose start crawl
+                                            * has begun */
+} ngx_http_cache_turbo_crawl_sh_t;
+
+
+/* Cycle-local zone ctx (cf->pool, shm_zone->data). Workers fork after
+ * init_module, so they inherit this cycle's generation. */
+typedef struct {
+    ngx_http_cache_turbo_crawl_sh_t  *rec;    /* the shared record */
+    ngx_slab_pool_t                  *slab;
+    ngx_uint_t                        generation;
+} ngx_http_cache_turbo_crawl_zone_t;
+
+
+typedef struct ngx_http_cache_turbo_crawl_s  ngx_http_cache_turbo_crawl_t;
+
+typedef struct {
+    ngx_http_core_srv_conf_t             *cscf;
+    ngx_http_cache_turbo_loc_conf_t      *lcf;   /* rate, interval, max, dir */
+    ngx_http_cache_turbo_warm_sitemap_t  *sm;
+    ngx_str_t                             host;  /* allowed <loc> host:
+                                                  * sm->host or the
+                                                  * server_name */
+    ngx_str_t                             sitemap_host;  /* Host value of the
+                                                          * sitemap fetch */
+    ngx_event_t                           timer; /* start/interval crawl */
+    const char                           *reason;  /* of the armed timer */
+    ngx_http_cache_turbo_crawl_t         *crawl;   /* NULL = idle */
+} ngx_http_cache_turbo_crawl_unit_t;
+
+
+/* One queued <loc>: a page (urlset) or a child sitemap (index). uri is a
+ * crawl-pool copy that starts with '/'; port 0 = none in the URL. */
+typedef struct {
+    ngx_str_t                             uri;
+    in_port_t                             port;
+    unsigned                              https:1;
+} ngx_http_cache_turbo_crawl_url_t;
+
+
+/* One crawl of one unit, on its own pool. */
+struct ngx_http_cache_turbo_crawl_s {
+    ngx_pool_t                           *pool;
+    ngx_http_cache_turbo_crawl_unit_t    *unit;
+    ngx_event_t                           pace;   /* next step (rate) */
+    ngx_msec_t                            started;
+    ngx_msec_t                            last_start;  /* last fetch_start */
+    ngx_int_t                             budget;  /* warm_max left */
+    ngx_array_t                           children;  /* of crawl_url_t */
+    ngx_array_t                           pages;     /* of crawl_url_t */
+    ngx_uint_t                            next_child;
+    ngx_uint_t                            next_page;
+    ngx_str_t                             doc;   /* sitemap being fetched,
+                                                  * for logs */
+    u_char                               *host;  /* Host buffer: unit host
+                                                  * plus ":65535" */
+    const ngx_http_cache_turbo_sitemap_res_t  *res;  /* during a parse */
+    ngx_uint_t                            sitemaps;
+    ngx_uint_t                            fetched;
+    ngx_uint_t                            fresh;
+    ngx_uint_t                            failed;
+    ngx_uint_t                            dropped_cap;
+    ngx_uint_t                            dropped_doc;
+    const char                           *result;   /* set with stop */
+    unsigned                              fetching:1;
+    unsigned                              paced:1;  /* last_start is set */
+    unsigned                              stop:1;
+    unsigned                              source_done:1;
+    unsigned                              in_child:1;  /* parsing a child */
+};
+
+
+typedef struct {
+    ngx_http_cache_turbo_crawl_zone_t    *zone;
+    ngx_event_t                           beat;
+    ngx_uint_t                            nunits;
+    ngx_http_cache_turbo_crawl_unit_t    *units;
+    unsigned                              owner:1;
+} ngx_http_cache_turbo_crawler_t;
+
+
+static ngx_int_t ngx_http_cache_turbo_crawl_init_zone(ngx_shm_zone_t *shm_zone,
+    void *data);
+static void ngx_http_cache_turbo_crawl_end(ngx_http_cache_turbo_crawl_t *crawl,
+    const char *result);
+
+
+/* The private zone tag: its address, never a value. */
+static ngx_uint_t                       ngx_http_cache_turbo_crawl_tag;
+
+/* This worker's crawler (NULL in the master, helpers and a worker without
+ * units). Also keeps the cycle->pool objects reachable for LSan. */
+static ngx_http_cache_turbo_crawler_t  *ngx_http_cache_turbo_crawler;
+
+
+static ngx_uint_t
+ngx_http_cache_turbo_crawl_exiting(void)
+{
+    /* ngx_quit is cleared once ngx_exiting is set: check all three. */
+    return ngx_exiting || ngx_quit || ngx_terminate;
+}
+
+
+static ngx_uint_t
+ngx_http_cache_turbo_crawl_units_count(ngx_http_core_main_conf_t *cmcf)
+{
+    ngx_uint_t                        i, n;
+    ngx_http_core_srv_conf_t        **cscfp;
+    ngx_http_cache_turbo_srv_conf_t  *scf;
+
+    n = 0;
+    cscfp = cmcf->servers.elts;
+    for (i = 0; i < cmcf->servers.nelts; i++) {
+        scf = cscfp[i]->ctx->srv_conf[ngx_http_cache_turbo_module.ctx_index];
+        if (scf != NULL && scf->warm_units != NULL) {
+            n += scf->warm_units->nelts;
+        }
+    }
+
+    return n;
+}
+
+
+static ngx_shm_zone_t *
+ngx_http_cache_turbo_crawl_zone_find(ngx_cycle_t *cycle)
+{
+    ngx_uint_t        i;
+    ngx_list_part_t  *part;
+    ngx_shm_zone_t   *shm_zone;
+
+    part = &cycle->shared_memory.part;
+    shm_zone = part->elts;
+    for (i = 0; /* void */ ; i++) {
+        if (i >= part->nelts) {
+            if (part->next == NULL) {
+                break;
+            }
+            part = part->next;
+            shm_zone = part->elts;
+            i = 0;
+        }
+        if (shm_zone[i].tag == &ngx_http_cache_turbo_crawl_tag
+            && shm_zone[i].data != NULL)
+        {
+            return &shm_zone[i];
+        }
+    }
+
+    return NULL;
+}
+
+
+/* Postconfiguration: add the lease zone only when a warm unit exists. The
+ * core itself rejects a user zone of the same name ("already declared for
+ * a different use"). */
+ngx_int_t
+ngx_http_cache_turbo_crawl_conf_init(ngx_conf_t *cf)
+{
+    static ngx_str_t  name =
+        ngx_string(NGX_HTTP_CACHE_TURBO_WARM_CRAWL_ZONE_NAME);
+
+    ngx_shm_zone_t                     *shm_zone;
+    ngx_http_core_main_conf_t          *cmcf;
+    ngx_http_cache_turbo_crawl_zone_t  *ctx;
+
+    cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
+    if (ngx_http_cache_turbo_crawl_units_count(cmcf) == 0) {
+        return NGX_OK;
+    }
+
+    ctx = ngx_pcalloc(cf->pool, sizeof(ngx_http_cache_turbo_crawl_zone_t));
+    if (ctx == NULL) {
+        return NGX_ERROR;
+    }
+
+    shm_zone = ngx_shared_memory_add(cf, &name,
+                   NGX_HTTP_CACHE_TURBO_WARM_CRAWL_ZONE_PAGES * ngx_pagesize,
+                   &ngx_http_cache_turbo_crawl_tag);
+    if (shm_zone == NULL) {
+        return NGX_ERROR;
+    }
+
+    shm_zone->init = ngx_http_cache_turbo_crawl_init_zone;
+    shm_zone->data = ctx;
+
+    return NGX_OK;
+}
+
+
+/* A reused mapping is live (the running workers use it): copy the pointers
+ * and publish nothing; the generation moves only at init_module. A fresh
+ * mapping is not live yet, so zeroing the record is safe. */
+static ngx_int_t
+ngx_http_cache_turbo_crawl_init_zone(ngx_shm_zone_t *shm_zone, void *data)
+{
+    ngx_http_cache_turbo_crawl_zone_t  *octx = data;
+    ngx_http_cache_turbo_crawl_zone_t  *ctx;
+    ngx_slab_pool_t                    *shpool;
+
+    ctx = shm_zone->data;
+
+    if (octx != NULL) {
+        ctx->rec = octx->rec;
+        ctx->slab = octx->slab;
+        return NGX_OK;
+    }
+
+    /* A mapping that outlives its cycle always comes with the old zone
+     * data (octx above); shm.exists is only set by non-mmap allocators. */
+    shpool = (ngx_slab_pool_t *) shm_zone->shm.addr;
+    ctx->slab = shpool;
+
+    ctx->rec = ngx_slab_calloc(shpool, sizeof(ngx_http_cache_turbo_crawl_sh_t));
+    if (ctx->rec == NULL) {
+        return NGX_ERROR;
+    }
+    shpool->data = ctx->rec;
+
+    return NGX_OK;
+}
+
+
+/* init_module runs after the last step that can abort a new cycle (listen
+ * bind included), so it is the reload commit point: bumping here makes the
+ * old workers SUPERSEDED only when the new cycle really replaces them. An
+ * aborted reload leaves the generation, and the running crawler, alone. */
+static ngx_int_t
+ngx_http_cache_turbo_crawl_init_module(ngx_cycle_t *cycle)
+{
+    ngx_shm_zone_t                     *shm_zone;
+    ngx_http_cache_turbo_crawl_zone_t  *ctx;
+
+    shm_zone = ngx_http_cache_turbo_crawl_zone_find(cycle);
+    if (shm_zone == NULL) {
+        return NGX_OK;
+    }
+
+    ctx = shm_zone->data;
+
+    ngx_shmtx_lock(&ctx->slab->mutex);
+    ctx->generation = ++ctx->rec->generation;
+    ngx_shmtx_unlock(&ctx->slab->mutex);
+
+    return NGX_OK;
+}
+
+
+ngx_int_t
+ngx_http_cache_turbo_init_module(ngx_cycle_t *cycle)
+{
+    if (ngx_http_cache_turbo_shm_init_module(cycle) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    return ngx_http_cache_turbo_crawl_init_module(cycle);
+}
+
+
+/* One heartbeat's lease decision. *start is set when this owner must run
+ * the generation's start crawl; the start is marked when it BEGINS, so a
+ * generation gets at most one. *prev is the live-expired owner taken over
+ * from (0 = none). */
+static ngx_uint_t
+ngx_http_cache_turbo_crawl_lease_step(ngx_http_cache_turbo_crawl_zone_t *zone,
+    ngx_uint_t *start, ngx_pid_t *prev)
+{
+    time_t                            now;
+    ngx_uint_t                        gen, rc;
+    ngx_http_cache_turbo_crawl_sh_t  *sh;
+
+    sh = zone->rec;
+    gen = zone->generation;
+    now = ngx_time();
+    *start = 0;
+    *prev = 0;
+
+    ngx_shmtx_lock(&zone->slab->mutex);
+
+    if (gen != sh->generation) {
+        rc = NGX_HTTP_CACHE_TURBO_CRAWL_SUPERSEDED;
+
+    } else if (sh->owner == ngx_pid && sh->owner_gen == gen) {
+        sh->expires = now + NGX_HTTP_CACHE_TURBO_WARM_CRAWL_LEASE_TTL;
+        rc = NGX_HTTP_CACHE_TURBO_CRAWL_OWNER;
+
+    } else if (sh->owner == 0 || sh->owner_gen != gen || sh->expires < now) {
+        if (sh->owner != 0 && sh->owner_gen == gen) {
+            *prev = sh->owner;
+        }
+        sh->owner = ngx_pid;
+        sh->owner_gen = gen;
+        sh->expires = now + NGX_HTTP_CACHE_TURBO_WARM_CRAWL_LEASE_TTL;
+        rc = NGX_HTTP_CACHE_TURBO_CRAWL_OWNER_NEW;
+
+    } else {
+        rc = NGX_HTTP_CACHE_TURBO_CRAWL_FOLLOWER;
+    }
+
+    if (rc >= NGX_HTTP_CACHE_TURBO_CRAWL_OWNER && sh->start_gen != gen) {
+        sh->start_gen = gen;
+        *start = 1;
+    }
+
+    ngx_shmtx_unlock(&zone->slab->mutex);
+
+    return rc;
+}
+
+
+/* Locked read before every fetch: still this generation's owner? */
+static ngx_uint_t
+ngx_http_cache_turbo_crawl_lease_check(ngx_http_cache_turbo_crawl_zone_t *zone)
+{
+    ngx_uint_t                        ok;
+    ngx_http_cache_turbo_crawl_sh_t  *sh;
+
+    sh = zone->rec;
+
+    ngx_shmtx_lock(&zone->slab->mutex);
+    ok = sh->owner == ngx_pid
+         && sh->owner_gen == zone->generation
+         && sh->generation == zone->generation;
+    ngx_shmtx_unlock(&zone->slab->mutex);
+
+    return ok;
+}
+
+
+/* An exiting owner frees the lease, so a successor needs no TTL wait. */
+static void
+ngx_http_cache_turbo_crawl_lease_release(ngx_http_cache_turbo_crawl_zone_t *zone)
+{
+    ngx_shmtx_lock(&zone->slab->mutex);
+    if (zone->rec->owner == ngx_pid) {
+        zone->rec->owner = 0;
+    }
+    ngx_shmtx_unlock(&zone->slab->mutex);
+}
+
+
+static ngx_msec_t
+ngx_http_cache_turbo_crawl_interval_msec(ngx_http_cache_turbo_crawl_unit_t *unit)
+{
+    time_t  t;
+
+    t = unit->lcf->warm_interval;
+    if (t > NGX_HTTP_CACHE_TURBO_CRAWL_INTERVAL_MAX) {
+        t = NGX_HTTP_CACHE_TURBO_CRAWL_INTERVAL_MAX;
+    }
+
+    return (ngx_msec_t) t * 1000;
+}
+
+
+/* Arm the unit's next interval crawl (none for interval 0, an exiting
+ * worker or a worker that no longer owns the lease). */
+static void
+ngx_http_cache_turbo_crawl_rearm(ngx_http_cache_turbo_crawl_unit_t *unit,
+    const char *reason)
+{
+    if (unit->lcf->warm_interval <= 0
+        || ngx_http_cache_turbo_crawl_exiting()
+        || ngx_http_cache_turbo_crawler == NULL
+        || !ngx_http_cache_turbo_crawler->owner
+        || unit->timer.timer_set || unit->timer.posted)
+    {
+        return;
+    }
+
+    unit->reason = reason;
+    ngx_add_timer(&unit->timer, ngx_http_cache_turbo_crawl_interval_msec(unit));
+}
+
+
+static const char *
+ngx_http_cache_turbo_crawl_refusal(ngx_int_t rc)
+{
+    switch (rc) {
+    case NGX_HTTP_CACHE_TURBO_SITEMAP_TOO_LARGE:
+        return "TOO_LARGE";
+    case NGX_HTTP_CACHE_TURBO_SITEMAP_DTD:
+        return "DTD";
+    case NGX_HTTP_CACHE_TURBO_SITEMAP_ROOT:
+        return "ROOT";
+    case NGX_HTTP_CACHE_TURBO_SITEMAP_GZ_TOO_LARGE:
+        return "GZIP_TOO_LARGE";
+    case NGX_HTTP_CACHE_TURBO_SITEMAP_GZ_BAD:
+        return "GZIP_CORRUPT";
+    case NGX_HTTP_CACHE_TURBO_SITEMAP_GZ_NO_ZLIB:
+        return "GZIP_NO_ZLIB";
+    default:
+        return "MALFORMED";
+    }
+}
+
+
+/* The scheme prefix of an extractor-kept <loc>: its length (and *https),
+ * or 0 for any other scheme. */
+static size_t
+ngx_http_cache_turbo_crawl_url_scheme(const u_char *url, size_t len,
+    ngx_uint_t *https)
+{
+    if (len >= sizeof("https://") - 1
+        && ngx_strncasecmp((u_char *) url, (u_char *) "https://",
+                           sizeof("https://") - 1) == 0)
+    {
+        *https = 1;
+        return sizeof("https://") - 1;
+    }
+
+    if (len >= sizeof("http://") - 1
+        && ngx_strncasecmp((u_char *) url, (u_char *) "http://",
+                           sizeof("http://") - 1) == 0)
+    {
+        *https = 0;
+        return sizeof("http://") - 1;
+    }
+
+    return 0;
+}
+
+
+/* The authority [a, p) as host[:port], host possibly a bracketed IPv6
+ * literal. *host points into [a, p): the host, brackets included. *port is
+ * 0 without an explicit port. NGX_DECLINED for an empty host, a stray byte
+ * after ']' or a port outside 1..65535. */
+static ngx_int_t
+ngx_http_cache_turbo_crawl_url_authority(u_char *a, u_char *p, ngx_str_t *host,
+    in_port_t *port)
+{
+    u_char      *colon, *rb;
+    size_t       n;
+    ngx_int_t    v;
+
+    if (a < p && *a == '[') {
+        rb = ngx_strlchr(a, p, ']');
+        if (rb == NULL) {
+            return NGX_DECLINED;
+        }
+        colon = rb + 1;
+        if (colon == p) {
+            colon = NULL;
+
+        } else if (*colon != ':') {
+            return NGX_DECLINED;
+        }
+
+    } else {
+        colon = ngx_strlchr(a, p, ':');
+    }
+
+    if ((colon != NULL ? colon : p) == a) {
+        return NGX_DECLINED;   /* empty host */
+    }
+
+    host->data = a;
+    host->len = (size_t) ((colon != NULL ? colon : p) - a);
+
+    *port = 0;
+
+    if (colon != NULL) {
+        n = (size_t) (p - colon - 1);
+        if (n < 1 || n > 5) {
+            return NGX_DECLINED;
+        }
+        v = ngx_atoi(colon + 1, n);
+        if (v < 1 || v > 65535) {
+            return NGX_DECLINED;
+        }
+        *port = (in_port_t) v;
+    }
+
+    return NGX_OK;
+}
+
+
+/* Pure split of an extractor-kept <loc> (scheme http/https, authority
+ * host[:port] ending at '/', '?' or '#'). *uri points into url: the path
+ * and query up to a '#' (the fragment is dropped), possibly empty or
+ * starting with '?'; the caller adds the leading '/'. The host must equal
+ * the allowed one, ASCII case-insensitive, a bracketed IPv6 literal as a
+ * whole and the port ignored, exactly as the extractor's host rule: a
+ * regressed extractor then cannot turn a foreign <loc> into a fetch of its
+ * path on this vhost. NGX_DECLINED for anything else. */
+static ngx_int_t
+ngx_http_cache_turbo_crawl_url_split(const u_char *url, size_t len,
+    const ngx_str_t *allowed, ngx_str_t *uri, in_port_t *port,
+    ngx_uint_t *https)
+{
+    u_char      *p, *a, *last, *hash;
+    size_t       skip;
+    ngx_str_t    host;
+
+    skip = ngx_http_cache_turbo_crawl_url_scheme(url, len, https);
+    if (skip == 0) {
+        return NGX_DECLINED;
+    }
+
+    p = (u_char *) url + skip;
+    last = (u_char *) url + len;
+
+    a = p;
+    while (p < last && *p != '/' && *p != '?' && *p != '#') {
+        p++;
+    }
+
+    if (ngx_http_cache_turbo_crawl_url_authority(a, p, &host, port) != NGX_OK
+        || allowed->len == 0
+        || host.len != allowed->len
+        || ngx_strncasecmp(host.data, allowed->data, host.len) != 0)
+    {
+        return NGX_DECLINED;
+    }
+
+    hash = ngx_strlchr(p, last, '#');
+    uri->data = p;
+    uri->len = (size_t) (((hash != NULL) ? hash : last) - p);
+
+    return NGX_OK;
+}
+
+
+/* The extractor's handler: queue a kept <loc> as a page (urlset root) or a
+ * child sitemap (index root of the top sitemap). A page costs one warm_max
+ * unit when queued, a child when fetched; at most budget children are
+ * queued, so the crawl holds at most 2 * warm_max URIs. Over the budget the
+ * <loc> is counted (dropped_cap) and the parse goes on, so the counts stay
+ * complete. NGX_ERROR (out of memory) aborts the parse. */
+static ngx_int_t
+ngx_http_cache_turbo_crawl_loc(void *ctx, const u_char *url, size_t len)
+{
+    ngx_http_cache_turbo_crawl_t  *crawl = ctx;
+
+    u_char                            *d;
+    size_t                             slash;
+    in_port_t                          port;
+    ngx_str_t                          uri;
+    ngx_uint_t                         https, child;
+    ngx_array_t                       *queue;
+    ngx_http_cache_turbo_crawl_url_t  *u;
+
+    child = (crawl->res->kind == NGX_HTTP_CACHE_TURBO_SITEMAP_INDEX);
+
+    if (child && crawl->in_child) {
+        /* A nested index: not followed (logged once after the parse). */
+        return NGX_OK;
+    }
+
+    if (ngx_http_cache_turbo_crawl_url_split(url, len, &crawl->unit->host,
+                                             &uri, &port, &https)
+        != NGX_OK)
+    {
+        crawl->dropped_doc++;
+        return NGX_OK;
+    }
+
+    if (child) {
+        if (crawl->budget <= 0
+            || crawl->children.nelts >= (ngx_uint_t) crawl->budget)
+        {
+            crawl->dropped_cap++;
+            return NGX_OK;
+        }
+        queue = &crawl->children;
+
+    } else {
+        if (crawl->budget <= 0) {
+            crawl->dropped_cap++;
+            return NGX_OK;
+        }
+        queue = &crawl->pages;
+    }
+
+    slash = (uri.len == 0 || uri.data[0] != '/');
+
+    d = ngx_pnalloc(crawl->pool, uri.len + slash);
+    if (d == NULL) {
+        return NGX_ERROR;
+    }
+
+    u = ngx_array_push(queue);
+    if (u == NULL) {
+        return NGX_ERROR;
+    }
+
+    if (slash) {
+        d[0] = '/';
+    }
+    ngx_memcpy(d + slash, uri.data, uri.len);
+
+    u->uri.data = d;
+    u->uri.len = uri.len + slash;
+    u->port = port;
+    u->https = https;
+
+    if (!child) {
+        crawl->budget--;
+    }
+
+    return NGX_OK;
+}
+
+
+/* Inflate a gzip sitemap body (WS-GZIP) into a crawl-pool buffer of
+ * SITEMAP_MAX_INPUT + 1 bytes: the inflated document gets the extractor's
+ * own 10 MiB cap, and a bomb stops at the first byte over it. On OK, *buf
+ * and *len are the inflated document (a large pool allocation the caller
+ * frees with ngx_pfree()); on any refusal the reason is logged here. */
+static ngx_int_t
+ngx_http_cache_turbo_crawl_gunzip(ngx_http_cache_turbo_crawl_t *crawl,
+    ngx_str_t *name, u_char **buf, size_t *len)
+{
+    ngx_http_cache_turbo_crawl_unit_t  *unit;
+
+#if (NGX_HTTP_CACHE_TURBO_GUNZIP)
+    u_char      *out;
+    size_t       out_len;
+    ngx_int_t    rc;
+    const char  *why;
+#endif
+
+    unit = crawl->unit;
+
+#if (NGX_HTTP_CACHE_TURBO_GUNZIP)
+
+    out = ngx_pnalloc(crawl->pool, NGX_HTTP_CACHE_TURBO_SITEMAP_MAX_INPUT + 1);
+    if (out == NULL) {
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                      "cache_turbo: warm crawl of \"%V\" for server \"%V\": "
+                      "out of memory", &unit->sm->value,
+                      &unit->cscf->server_name);
+        return NGX_HTTP_CACHE_TURBO_SITEMAP_ABORTED;
+    }
+
+    rc = ngx_http_cache_turbo_sitemap_gunzip(
+             *buf, *len, out, NGX_HTTP_CACHE_TURBO_SITEMAP_MAX_INPUT,
+             &out_len, &why);
+
+    if (rc != NGX_HTTP_CACHE_TURBO_SITEMAP_OK) {
+        (void) ngx_pfree(crawl->pool, out);
+
+        if (rc == NGX_HTTP_CACHE_TURBO_SITEMAP_ABORTED) {
+            ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                          "cache_turbo: warm crawl of \"%V\" for server "
+                          "\"%V\": gunzip failed: %s", &unit->sm->value,
+                          &unit->cscf->server_name, why);
+            return rc;
+        }
+
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                      "cache_turbo: warm sitemap \"%V\" of server \"%V\" "
+                      "refused: %s (%s)", name, &unit->cscf->server_name,
+                      ngx_http_cache_turbo_crawl_refusal(rc), why);
+        return rc;
+    }
+
+    *buf = out;
+    *len = out_len;
+
+    return NGX_HTTP_CACHE_TURBO_SITEMAP_OK;
+
+#else
+
+    (void) buf;
+    (void) len;
+
+    ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                  "cache_turbo: warm sitemap \"%V\" of server \"%V\" "
+                  "refused: %s (built without zlib inflate support: no "
+                  "zlib, or --with-zlib=<source> without http_gunzip_module, "
+                  "for a dynamic module)", name,
+                  &unit->cscf->server_name,
+                  ngx_http_cache_turbo_crawl_refusal(
+                      NGX_HTTP_CACHE_TURBO_SITEMAP_GZ_NO_ZLIB));
+
+    return NGX_HTTP_CACHE_TURBO_SITEMAP_GZ_NO_ZLIB;
+
+#endif
+}
+
+
+/* The single parse entry point. Runs inside the fetch handler: the
+ * collected body dies when that handler returns. name is the document, for
+ * logs. A body that starts with the gzip magic is inflated first, whatever
+ * its name (WS-GZIP); the inflated copy is freed once the kept URLs have
+ * been copied into the crawl pool. */
+static ngx_int_t
+ngx_http_cache_turbo_crawl_parse(ngx_http_cache_turbo_crawl_t *crawl,
+    ngx_str_t *name, u_char *buf, size_t len)
+{
+    u_char                              *gz;
+    ngx_int_t                            rc;
+    ngx_http_cache_turbo_crawl_unit_t   *unit;
+    ngx_http_cache_turbo_sitemap_res_t   res;
+
+    unit = crawl->unit;
+    ngx_memzero(&res, sizeof(ngx_http_cache_turbo_sitemap_res_t));
+
+    gz = NULL;
+
+    if (ngx_http_cache_turbo_sitemap_is_gzip(buf, len)) {
+        rc = ngx_http_cache_turbo_crawl_gunzip(crawl, name, &buf, &len);
+        if (rc != NGX_HTTP_CACHE_TURBO_SITEMAP_OK) {
+            return rc;  /* already logged */
+        }
+        gz = buf;
+    }
+
+    crawl->res = &res;
+    rc = ngx_http_cache_turbo_sitemap_parse(buf, len, &unit->host,
+                                            ngx_http_cache_turbo_crawl_loc,
+                                            crawl, &res);
+    crawl->res = NULL;
+
+    if (gz != NULL) {
+        /* the kept URLs are already copied into the crawl pool */
+        (void) ngx_pfree(crawl->pool, gz);
+    }
+
+    if (rc == NGX_HTTP_CACHE_TURBO_SITEMAP_ABORTED) {
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                      "cache_turbo: warm crawl of \"%V\" for server \"%V\": "
+                      "out of memory", &unit->sm->value,
+                      &unit->cscf->server_name);
+        return rc;
+    }
+
+    if (rc != NGX_HTTP_CACHE_TURBO_SITEMAP_OK) {
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                      "cache_turbo: warm sitemap \"%V\" of server \"%V\" "
+                      "refused: %s", name, &unit->cscf->server_name,
+                      ngx_http_cache_turbo_crawl_refusal(rc));
+        return rc;
+    }
+
+    crawl->dropped_doc += res.drop_host + res.drop_entity + res.drop_bytes
+                          + res.drop_long + res.drop_cap;
+
+    if (crawl->in_child && res.kind == NGX_HTTP_CACHE_TURBO_SITEMAP_INDEX) {
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                      "cache_turbo: warm sitemap \"%V\" of server \"%V\": "
+                      "nested sitemap index not followed (%ui <loc>s "
+                      "ignored)", name, &unit->cscf->server_name, res.kept);
+    }
+
+    return NGX_OK;
+}
+
+
+/* Every loopback fetch of a crawl goes through here: one in flight per
+ * crawl, and only while this worker still owns the current lease. */
+static void
+ngx_http_cache_turbo_crawl_fetch(ngx_http_cache_turbo_crawl_t *crawl,
+    ngx_http_cache_turbo_fetch_req_t *req,
+    ngx_http_cache_turbo_fetch_pt handler)
+{
+    ngx_http_cache_turbo_crawl_unit_t  *unit;
+
+    unit = crawl->unit;
+
+    if (!ngx_http_cache_turbo_crawl_lease_check(
+             ngx_http_cache_turbo_crawler->zone))
+    {
+        crawl->stop = 1;
+        ngx_http_cache_turbo_crawl_end(crawl, "superseded");
+        return;
+    }
+
+    if (ngx_http_cache_turbo_fetch_start(unit->cscf, req, handler, crawl)
+        != NGX_OK)
+    {
+        if (ngx_http_cache_turbo_crawl_exiting()) {
+            ngx_http_cache_turbo_crawl_end(crawl, "aborted");
+            return;
+        }
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                      "cache_turbo: warm crawl of \"%V\" for server \"%V\": "
+                      "out of memory", &unit->sm->value,
+                      &unit->cscf->server_name);
+        ngx_http_cache_turbo_crawl_end(crawl, "nomem");
+        return;
+    }
+
+    crawl->fetching = 1;
+    crawl->last_start = ngx_current_msec;
+    crawl->paced = 1;
+}
+
+
+/* After every step: end the crawl when nothing is left, else schedule the
+ * next fetch no sooner than 1000 / warm_rate ms after the previous
+ * fetch_start (posted, never recursive). Pending pages go before the next
+ * child; children left once the budget is spent are counted as dropped. */
+static void
+ngx_http_cache_turbo_crawl_next(ngx_http_cache_turbo_crawl_t *crawl)
+{
+    ngx_msec_t      spacing;
+    ngx_msec_int_t  wait;
+
+    if (ngx_http_cache_turbo_crawl_exiting()) {
+        ngx_http_cache_turbo_crawl_end(crawl, "aborted");
+        return;
+    }
+
+    if (crawl->next_page >= crawl->pages.nelts
+        && crawl->next_child < crawl->children.nelts
+        && crawl->budget <= 0)
+    {
+        crawl->dropped_cap += crawl->children.nelts - crawl->next_child;
+        crawl->next_child = crawl->children.nelts;
+    }
+
+    if (crawl->next_page >= crawl->pages.nelts
+        && crawl->next_child >= crawl->children.nelts)
+    {
+        ngx_http_cache_turbo_crawl_end(crawl,
+                                       crawl->dropped_cap ? "cap" : "done");
+        return;
+    }
+
+    spacing = (ngx_msec_t) (1000 / crawl->unit->lcf->warm_rate);
+    /* Nothing fetched yet: last_start is unset (0), and against a 32-bit
+     * ngx_current_msec past 2^31 the signed difference would be a long wait. */
+    wait = crawl->paced
+           ? (ngx_msec_int_t) (crawl->last_start + spacing - ngx_current_msec)
+           : 0;
+
+    if (wait > 0) {
+        ngx_add_timer(&crawl->pace, (ngx_msec_t) wait);
+
+    } else {
+        ngx_post_event(&crawl->pace, &ngx_posted_events);
+    }
+}
+
+
+/* After a sitemap parse. The top sitemap failing ends the crawl; a failed
+ * child is counted and the crawl goes on. */
+static void
+ngx_http_cache_turbo_crawl_parsed(ngx_http_cache_turbo_crawl_t *crawl,
+    ngx_int_t rc)
+{
+    if (rc == NGX_HTTP_CACHE_TURBO_SITEMAP_ABORTED) {
+        ngx_http_cache_turbo_crawl_end(crawl, "nomem");
+        return;
+    }
+
+    if (rc != NGX_HTTP_CACHE_TURBO_SITEMAP_OK) {
+        if (!crawl->in_child) {
+            ngx_http_cache_turbo_crawl_end(crawl, "sitemap_failed");
+            return;
+        }
+        crawl->failed++;
+    }
+
+    ngx_http_cache_turbo_crawl_next(crawl);
+}
+
+
+/* The fetch handler of the top sitemap and of every child sitemap. */
+static void
+ngx_http_cache_turbo_crawl_sitemap_done(
+    ngx_http_cache_turbo_fetch_result_t *result, void *data)
+{
+    ngx_http_cache_turbo_crawl_t  *crawl = data;
+
+    ngx_int_t  rc;
+
+    crawl->fetching = 0;
+
+    if (crawl->stop) {
+        ngx_http_cache_turbo_crawl_end(crawl,
+            (crawl->result != NULL) ? crawl->result : "aborted");
+        return;
+    }
+
+    if (result->outcome == NGX_HTTP_CACHE_TURBO_FETCH_ABORTED) {
+        ngx_http_cache_turbo_crawl_end(crawl, "aborted");
+        return;
+    }
+
+    if (result->outcome != NGX_HTTP_CACHE_TURBO_FETCH_OK) {
+        /* fetch.c has logged it at [error] (a collected fetch). */
+        if (!crawl->in_child) {
+            ngx_http_cache_turbo_crawl_end(crawl, "sitemap_failed");
+            return;
+        }
+        crawl->failed++;
+        ngx_http_cache_turbo_crawl_next(crawl);
+        return;
+    }
+
+    crawl->sitemaps++;
+
+    rc = ngx_http_cache_turbo_crawl_parse(crawl, &crawl->doc,
+                                          result->body.data,
+                                          result->body.len);
+    ngx_http_cache_turbo_crawl_parsed(crawl, rc);
+}
+
+
+static void
+ngx_http_cache_turbo_crawl_page_done(
+    ngx_http_cache_turbo_fetch_result_t *result, void *data)
+{
+    ngx_http_cache_turbo_crawl_t  *crawl = data;
+
+    crawl->fetching = 0;
+
+    if (crawl->stop) {
+        ngx_http_cache_turbo_crawl_end(crawl,
+            (crawl->result != NULL) ? crawl->result : "aborted");
+        return;
+    }
+
+    switch (result->outcome) {
+
+    case NGX_HTTP_CACHE_TURBO_FETCH_ABORTED:
+        ngx_http_cache_turbo_crawl_end(crawl, "aborted");
+        return;
+
+    case NGX_HTTP_CACHE_TURBO_FETCH_OK:
+        crawl->fetched++;
+        if (result->hit) {
+            crawl->fresh++;
+        }
+        break;
+
+    default:
+        /* fetch.c has logged it at [warn]. */
+        crawl->failed++;
+        break;
+    }
+
+    ngx_http_cache_turbo_crawl_next(crawl);
+}
+
+
+/* Path form: a confined blocking read of warm_dir/<path> in the event loop
+ * (one read of at most SITEMAP_MAX_INPUT per crawl), with the same open
+ * walk, regular-file and single-link checks as ?url_file=. */
+static void
+ngx_http_cache_turbo_crawl_read(ngx_http_cache_turbo_crawl_t *crawl)
+{
+    off_t                                size;
+    u_char                              *dir, *rel, *buf;
+    ssize_t                              n;
+    ngx_fd_t                             fd;
+    ngx_err_t                            err;
+    ngx_int_t                            rc;
+    ngx_uint_t                           symlink;
+    const char                          *why;
+    ngx_file_info_t                      fi;
+    ngx_http_cache_turbo_crawl_unit_t   *unit;
+    ngx_http_cache_turbo_warm_sitemap_t *sm;
+
+    unit = crawl->unit;
+    sm = unit->sm;
+    dir = unit->lcf->warm_dir.data;
+
+    /* the walk writes into rel: a private copy, never the conf string */
+    rel = ngx_pnalloc(crawl->pool, sm->value.len + 1);
+    if (rel == NULL) {
+        goto nomem;
+    }
+    ngx_memcpy(rel, sm->value.data, sm->value.len);
+    rel[sm->value.len] = '\0';
+
+    fd = ngx_http_cache_turbo_warm_open_beneath(dir, rel, &err, &symlink);
+    if (fd == NGX_INVALID_FILE) {
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, symlink ? 0 : err,
+                      "cache_turbo: warm sitemap \"%s/%V\" of server \"%V\" "
+                      "refused: %s", dir, &sm->value,
+                      &unit->cscf->server_name,
+                      symlink ? "symlink in path" : "open failed");
+        ngx_http_cache_turbo_crawl_end(crawl, "sitemap_failed");
+        return;
+    }
+
+    buf = NULL;
+    err = 0;
+    size = 0;
+
+    if (ngx_fd_info(fd, &fi) == NGX_FILE_ERROR) {
+        err = ngx_errno;
+        why = "fstat failed";
+
+    } else if (!ngx_is_file(&fi)) {
+        why = "not a regular file";
+
+    } else if (fi.st_nlink != 1) {
+        /* HG-URLFILE-HARDLINK-OWNER, as for ?url_file= */
+        why = "file link count is not 1 (hard link)";
+
+    } else if (ngx_file_size(&fi) < 0
+               || ngx_file_size(&fi) > NGX_HTTP_CACHE_TURBO_SITEMAP_MAX_INPUT)
+    {
+        why = "over the size limit";
+
+    } else {
+        size = ngx_file_size(&fi);
+        buf = ngx_pnalloc(crawl->pool, (size_t) size + 1);
+        if (buf == NULL) {
+            (void) ngx_close_file(fd);
+            goto nomem;
+        }
+
+        n = ngx_read_fd(fd, buf, (size_t) size);
+        if (n == -1) {
+            err = ngx_errno;
+            why = "read failed";
+
+        } else if ((off_t) n != size) {
+            why = "short read";
+
+        } else {
+            why = NULL;
+        }
+    }
+
+    (void) ngx_close_file(fd);
+
+    if (why != NULL) {
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, err,
+                      "cache_turbo: warm sitemap \"%s/%V\" of server \"%V\" "
+                      "refused: %s", dir, &sm->value,
+                      &unit->cscf->server_name, why);
+        ngx_http_cache_turbo_crawl_end(crawl, "sitemap_failed");
+        return;
+    }
+
+    crawl->sitemaps++;
+
+    rc = ngx_http_cache_turbo_crawl_parse(crawl, &sm->value, buf,
+                                          (size_t) size);
+
+    /* a large allocation: give it back before the pages are fetched */
+    (void) ngx_pfree(crawl->pool, buf);
+
+    ngx_http_cache_turbo_crawl_parsed(crawl, rc);
+    return;
+
+nomem:
+
+    ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                  "cache_turbo: warm crawl of \"%V\" for server \"%V\": "
+                  "out of memory", &sm->value, &unit->cscf->server_name);
+    ngx_http_cache_turbo_crawl_end(crawl, "nomem");
+}
+
+
+/* The first step: the top sitemap, fetched (URL form) or read (path form). */
+static void
+ngx_http_cache_turbo_crawl_source(ngx_http_cache_turbo_crawl_t *crawl)
+{
+    ngx_http_cache_turbo_crawl_unit_t    *unit;
+    ngx_http_cache_turbo_fetch_req_t      req;
+    ngx_http_cache_turbo_warm_sitemap_t  *sm;
+
+    unit = crawl->unit;
+    sm = unit->sm;
+
+    if (!sm->url) {
+        ngx_http_cache_turbo_crawl_read(crawl);
+        return;
+    }
+
+    ngx_memzero(&req, sizeof(ngx_http_cache_turbo_fetch_req_t));
+    req.host = unit->sitemap_host;
+    req.uri = sm->uri;
+    req.port = sm->port;
+    req.https = sm->https;
+    req.collect = 1;
+
+    crawl->doc = sm->value;
+
+    ngx_http_cache_turbo_crawl_fetch(crawl, &req,
+                                     ngx_http_cache_turbo_crawl_sitemap_done);
+}
+
+
+/* One queued fetch: the next page, else the next child sitemap. The Host
+ * value is the configured host (never the document's), with the <loc>'s
+ * port when it had one (fetch.h contract). */
+static void
+ngx_http_cache_turbo_crawl_work(ngx_http_cache_turbo_crawl_t *crawl)
+{
+    ngx_http_cache_turbo_crawl_url_t   *u;
+    ngx_http_cache_turbo_crawl_unit_t  *unit;
+    ngx_http_cache_turbo_fetch_req_t    req;
+    ngx_http_cache_turbo_fetch_pt       handler;
+
+    unit = crawl->unit;
+
+    if (crawl->next_page < crawl->pages.nelts) {
+        u = (ngx_http_cache_turbo_crawl_url_t *) crawl->pages.elts
+            + crawl->next_page++;
+        handler = ngx_http_cache_turbo_crawl_page_done;
+
+    } else if (crawl->next_child < crawl->children.nelts
+               && crawl->budget > 0)
+    {
+        u = (ngx_http_cache_turbo_crawl_url_t *) crawl->children.elts
+            + crawl->next_child++;
+        crawl->budget--;
+        crawl->in_child = 1;
+        crawl->doc = u->uri;
+        handler = ngx_http_cache_turbo_crawl_sitemap_done;
+
+    } else {
+        /* crawl_next() schedules a step only when work is left */
+        ngx_http_cache_turbo_crawl_next(crawl);
+        return;
+    }
+
+    ngx_memzero(&req, sizeof(ngx_http_cache_turbo_fetch_req_t));
+    req.host.data = crawl->host;
+    if (u->port != 0) {
+        req.host.len = (size_t) (ngx_sprintf(crawl->host, "%V:%ui",
+                                             &unit->host,
+                                             (ngx_uint_t) u->port)
+                                 - crawl->host);
+    } else {
+        req.host = unit->host;
+    }
+    req.uri = u->uri;
+    req.port = u->port;
+    req.https = u->https;
+    req.collect = (handler == ngx_http_cache_turbo_crawl_sitemap_done);
+
+    ngx_http_cache_turbo_crawl_fetch(crawl, &req, handler);
+}
+
+
+/* crawl->pace: the posted first step and every paced step after it. */
+static void
+ngx_http_cache_turbo_crawl_step(ngx_event_t *ev)
+{
+    ngx_http_cache_turbo_crawl_t  *crawl = ev->data;
+
+    if (ngx_http_cache_turbo_crawl_exiting()) {
+        ngx_http_cache_turbo_crawl_end(crawl, "aborted");
+        return;
+    }
+
+    if (crawl->stop) {
+        ngx_http_cache_turbo_crawl_end(crawl,
+            (crawl->result != NULL) ? crawl->result : "aborted");
+        return;
+    }
+
+    if (!crawl->source_done) {
+        crawl->source_done = 1;
+        ngx_http_cache_turbo_crawl_source(crawl);
+        return;
+    }
+
+    ngx_http_cache_turbo_crawl_work(crawl);
+}
+
+
+static void
+ngx_http_cache_turbo_crawl_start(ngx_http_cache_turbo_crawl_unit_t *unit,
+    const char *reason)
+{
+    ngx_pool_t                    *pool;
+    ngx_http_cache_turbo_crawl_t  *crawl;
+
+    if (unit->crawl != NULL) {
+        return;
+    }
+
+    pool = ngx_create_pool(NGX_DEFAULT_POOL_SIZE, ngx_cycle->log);
+    if (pool == NULL) {
+        goto nomem;
+    }
+
+    crawl = ngx_pcalloc(pool, sizeof(ngx_http_cache_turbo_crawl_t));
+    if (crawl == NULL
+        || ngx_array_init(&crawl->pages, pool, 8,
+                          sizeof(ngx_http_cache_turbo_crawl_url_t)) != NGX_OK
+        || ngx_array_init(&crawl->children, pool, 4,
+                          sizeof(ngx_http_cache_turbo_crawl_url_t)) != NGX_OK
+        || (crawl->host = ngx_pnalloc(pool, unit->host.len
+                                            + sizeof(":65535") - 1))
+           == NULL)
+    {
+        ngx_destroy_pool(pool);
+        goto nomem;
+    }
+
+    crawl->pool = pool;
+    crawl->unit = unit;
+    crawl->started = ngx_current_msec;
+    crawl->budget = unit->lcf->warm_max;
+    crawl->doc = unit->sm->value;
+
+    crawl->pace.handler = ngx_http_cache_turbo_crawl_step;
+    crawl->pace.data = crawl;
+    crawl->pace.log = ngx_cycle->log;
+    crawl->pace.cancelable = 1;
+
+    unit->crawl = crawl;
+
+    ngx_log_error(NGX_LOG_NOTICE, ngx_cycle->log, 0,
+                  "cache_turbo: warm crawl of \"%V\" for server \"%V\" "
+                  "started (reason=%s gen=%ui)", &unit->sm->value,
+                  &unit->cscf->server_name, reason,
+                  ngx_http_cache_turbo_crawler->zone->generation);
+
+    /* posted: the source step never runs inside the timer that started it */
+    ngx_post_event(&crawl->pace, &ngx_posted_events);
+
+    return;
+
+nomem:
+
+    ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                  "cache_turbo: warm crawl of \"%V\" for server \"%V\": "
+                  "out of memory", &unit->sm->value,
+                  &unit->cscf->server_name);
+    ngx_http_cache_turbo_crawl_rearm(unit, "interval");
+}
+
+
+/* The ONLY place a crawl is freed. Never called while a fetch of it is in
+ * flight: a stop then only marks it and the fetch handler ends it. */
+static void
+ngx_http_cache_turbo_crawl_end(ngx_http_cache_turbo_crawl_t *crawl,
+    const char *result)
+{
+    unsigned                            stop;
+    ngx_http_cache_turbo_crawl_unit_t  *unit;
+
+    unit = crawl->unit;
+    unit->crawl = NULL;
+
+    if (crawl->pace.timer_set) {
+        ngx_del_timer(&crawl->pace);
+    }
+    if (crawl->pace.posted) {
+        ngx_delete_posted_event(&crawl->pace);
+    }
+
+    ngx_log_error(NGX_LOG_NOTICE, ngx_cycle->log, 0,
+                  "cache_turbo: warm crawl of \"%V\" for server \"%V\" "
+                  "ended: result=%s sitemaps=%ui fetched=%ui fresh=%ui "
+                  "failed=%ui dropped_cap=%ui dropped_doc=%ui time=%Mms",
+                  &unit->sm->value, &unit->cscf->server_name, result,
+                  crawl->sitemaps, crawl->fetched, crawl->fresh,
+                  crawl->failed, crawl->dropped_cap, crawl->dropped_doc,
+                  (ngx_msec_t) (ngx_current_msec - crawl->started));
+
+    stop = crawl->stop;
+    ngx_destroy_pool(crawl->pool);
+
+    /* The interval runs from the END of a crawl: crawls never overlap. */
+    if (!stop) {
+        ngx_http_cache_turbo_crawl_rearm(unit, "interval");
+    }
+}
+
+
+static void
+ngx_http_cache_turbo_crawl_unit_stop(ngx_http_cache_turbo_crawl_unit_t *unit,
+    const char *result)
+{
+    ngx_http_cache_turbo_crawl_t  *crawl;
+
+    if (unit->timer.timer_set) {
+        ngx_del_timer(&unit->timer);
+    }
+    if (unit->timer.posted) {
+        ngx_delete_posted_event(&unit->timer);
+    }
+
+    crawl = unit->crawl;
+    if (crawl == NULL) {
+        return;
+    }
+
+    crawl->stop = 1;
+    if (crawl->result == NULL) {
+        crawl->result = result;
+    }
+    if (!crawl->fetching) {
+        ngx_http_cache_turbo_crawl_end(crawl, crawl->result);
+    }
+}
+
+
+static void
+ngx_http_cache_turbo_crawl_stop_all(ngx_http_cache_turbo_crawler_t *crawler,
+    const char *result)
+{
+    ngx_uint_t  i;
+
+    for (i = 0; i < crawler->nunits; i++) {
+        ngx_http_cache_turbo_crawl_unit_stop(&crawler->units[i], result);
+    }
+}
+
+
+static void
+ngx_http_cache_turbo_crawl_unit_fire(ngx_event_t *ev)
+{
+    ngx_http_cache_turbo_crawl_unit_t  *unit = ev->data;
+
+    if (ngx_http_cache_turbo_crawl_exiting()
+        || !ngx_http_cache_turbo_crawler->owner)
+    {
+        return;
+    }
+
+    ngx_http_cache_turbo_crawl_start(unit, unit->reason);
+}
+
+
+/* A new owner's unit timers: the start crawl now (posted, no recursion),
+ * else (a takeover) the first crawl one interval from now. */
+static void
+ngx_http_cache_turbo_crawl_arm_all(ngx_http_cache_turbo_crawler_t *crawler,
+    ngx_uint_t start)
+{
+    ngx_uint_t                          i;
+    ngx_http_cache_turbo_crawl_unit_t  *unit;
+
+    for (i = 0; i < crawler->nunits; i++) {
+        unit = &crawler->units[i];
+
+        if (unit->crawl != NULL) {
+            continue;
+        }
+
+        if (!start) {
+            ngx_http_cache_turbo_crawl_rearm(unit, "takeover");
+            continue;
+        }
+
+        if (unit->timer.timer_set) {
+            ngx_del_timer(&unit->timer);
+        }
+        unit->reason = "start";
+        ngx_post_event(&unit->timer, &ngx_posted_events);
+    }
+}
+
+
+static void
+ngx_http_cache_turbo_crawl_beat(ngx_event_t *ev)
+{
+    ngx_http_cache_turbo_crawler_t  *crawler = ev->data;
+
+    ngx_pid_t   prev;
+    ngx_uint_t  rc, start;
+
+    if (ngx_http_cache_turbo_crawl_exiting()) {
+        ngx_http_cache_turbo_crawl_stop_all(crawler, "aborted");
+        return;
+    }
+
+    rc = ngx_http_cache_turbo_crawl_lease_step(crawler->zone, &start, &prev);
+
+    switch (rc) {
+
+    case NGX_HTTP_CACHE_TURBO_CRAWL_OWNER_NEW:
+        crawler->owner = 1;
+        if (prev != 0) {
+            ngx_log_error(NGX_LOG_NOTICE, ev->log, 0,
+                          "cache_turbo: warm crawler elected (gen=%ui) "
+                          "(took over from pid %P)",
+                          crawler->zone->generation, prev);
+        } else {
+            ngx_log_error(NGX_LOG_NOTICE, ev->log, 0,
+                          "cache_turbo: warm crawler elected (gen=%ui)",
+                          crawler->zone->generation);
+        }
+        ngx_http_cache_turbo_crawl_arm_all(crawler, start);
+        break;
+
+    case NGX_HTTP_CACHE_TURBO_CRAWL_OWNER:
+        crawler->owner = 1;
+        if (start) {
+            ngx_http_cache_turbo_crawl_arm_all(crawler, 1);
+        }
+        break;
+
+    default:
+        /* FOLLOWER: another worker took it (this loop stalled past the
+         * TTL); SUPERSEDED: a newer cycle committed. Stop after the fetch
+         * in flight. */
+        if (crawler->owner) {
+            crawler->owner = 0;
+            ngx_http_cache_turbo_crawl_stop_all(crawler, "superseded");
+        }
+        if (rc == NGX_HTTP_CACHE_TURBO_CRAWL_SUPERSEDED) {
+            return;
+        }
+        break;
+    }
+
+    ngx_add_timer(ev, NGX_HTTP_CACHE_TURBO_WARM_CRAWL_HEARTBEAT);
+}
+
+
+/* Fill the unit table from the per-server declarations, in the order
+ * crawl_units_count counted them. Every string a unit keeps comes from
+ * configuration only (fetch.h contract). */
+static ngx_int_t
+ngx_http_cache_turbo_crawl_units_fill(ngx_cycle_t *cycle,
+    ngx_http_core_main_conf_t *cmcf, ngx_http_cache_turbo_crawl_unit_t *unit)
+{
+    u_char                              *p;
+    ngx_uint_t                           i, j;
+    ngx_http_core_srv_conf_t           **cscfp;
+    ngx_http_cache_turbo_srv_conf_t     *scf;
+    ngx_http_cache_turbo_crawl_decl_t   *decl;
+
+    cscfp = cmcf->servers.elts;
+    for (i = 0; i < cmcf->servers.nelts; i++) {
+        scf = cscfp[i]->ctx->srv_conf[ngx_http_cache_turbo_module.ctx_index];
+        if (scf == NULL || scf->warm_units == NULL) {
+            continue;
+        }
+
+        decl = scf->warm_units->elts;
+        for (j = 0; j < scf->warm_units->nelts; j++, unit++) {
+            unit->cscf = decl[j].cscf;
+            unit->lcf = decl[j].lcf;
+            unit->sm = decl[j].sm;
+
+            /* The allowed host and every Host value come from
+             * configuration only. */
+            unit->host = unit->sm->url ? unit->sm->host
+                                       : unit->cscf->server_name;
+            unit->sitemap_host = unit->host;
+
+            if (unit->sm->url && unit->sm->port) {
+                p = ngx_pnalloc(cycle->pool, unit->host.len + 1
+                                             + NGX_INT_T_LEN);
+                if (p == NULL) {
+                    return NGX_ERROR;
+                }
+                unit->sitemap_host.data = p;
+                unit->sitemap_host.len = ngx_sprintf(p, "%V:%ui", &unit->host,
+                                             (ngx_uint_t) unit->sm->port)
+                                         - p;
+            }
+
+            unit->timer.handler = ngx_http_cache_turbo_crawl_unit_fire;
+            unit->timer.data = unit;
+            unit->timer.log = cycle->log;
+            unit->timer.cancelable = 1;
+        }
+    }
+
+    return NGX_OK;
+}
+
+
+static void
+ngx_http_cache_turbo_crawl_init_process(ngx_cycle_t *cycle)
+{
+    size_t                               size;
+    ngx_uint_t                           n;
+    ngx_shm_zone_t                      *shm_zone;
+    ngx_http_core_main_conf_t           *cmcf;
+    ngx_http_cache_turbo_crawler_t      *crawler;
+    ngx_http_cache_turbo_crawl_unit_t   *unit;
+
+    shm_zone = ngx_http_cache_turbo_crawl_zone_find(cycle);
+    if (shm_zone == NULL) {
+        return;
+    }
+
+    /* A single-process reconfigure never re-runs init_process and frees the
+     * old cycle (conf, cscf) under live timers: no scheduler there. */
+    if (ngx_process == NGX_PROCESS_SINGLE) {
+        ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
+                      "cache_turbo: warm crawl needs master_process on");
+        return;
+    }
+
+    if (ngx_process != NGX_PROCESS_WORKER) {
+        return;
+    }
+
+    cmcf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_core_module);
+    if (cmcf == NULL) {
+        return;
+    }
+
+    n = ngx_http_cache_turbo_crawl_units_count(cmcf);
+    if (n == 0) {
+        return;
+    }
+
+    crawler = ngx_pcalloc(cycle->pool, sizeof(ngx_http_cache_turbo_crawler_t));
+    if (crawler == NULL
+        || n > NGX_MAX_SIZE_T_VALUE
+                / sizeof(ngx_http_cache_turbo_crawl_unit_t))
+    {
+        goto nomem;
+    }
+
+    /* n is bounded above, so the product cannot wrap */
+    size = n * sizeof(ngx_http_cache_turbo_crawl_unit_t);
+    unit = ngx_pcalloc(cycle->pool, size);
+    if (unit == NULL
+        || ngx_http_cache_turbo_crawl_units_fill(cycle, cmcf, unit) != NGX_OK)
+    {
+        goto nomem;
+    }
+
+    crawler->zone = shm_zone->data;
+    crawler->units = unit;
+    crawler->nunits = n;
+
+    crawler->beat.handler = ngx_http_cache_turbo_crawl_beat;
+    crawler->beat.data = crawler;
+    crawler->beat.log = cycle->log;
+    crawler->beat.cancelable = 1;
+
+    ngx_http_cache_turbo_crawler = crawler;
+    ngx_add_timer(&crawler->beat, NGX_HTTP_CACHE_TURBO_WARM_CRAWL_FIRST_DELAY);
+
+    return;
+
+nomem:
+
+    /* The worker serves on, without a crawler. */
+    ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
+                  "cache_turbo: warm crawler setup failed: out of memory");
+}
+
+
+ngx_int_t
+ngx_http_cache_turbo_init_process(ngx_cycle_t *cycle)
+{
+#if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
+    && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
+    if (ngx_http_cache_turbo_test_fetch_init_process(cycle) != NGX_OK) {
+        return NGX_ERROR;
+    }
+#endif
+
+    ngx_http_cache_turbo_crawl_init_process(cycle);
+
+    return NGX_OK;
+}
+
+
+/* Release the lease, drop the timers and end every crawl that is not
+ * fetching. A crawl still fetching (SIGTERM: idle connections are never
+ * closed) is left to process exit, like the WS-FETCH test fetch. */
+static void
+ngx_http_cache_turbo_crawl_exit_process(void)
+{
+    ngx_http_cache_turbo_crawler_t  *crawler;
+
+    crawler = ngx_http_cache_turbo_crawler;
+    if (crawler == NULL) {
+        return;
+    }
+
+    ngx_http_cache_turbo_crawl_lease_release(crawler->zone);
+    crawler->owner = 0;
+
+    if (crawler->beat.timer_set) {
+        ngx_del_timer(&crawler->beat);
+    }
+
+    ngx_http_cache_turbo_crawl_stop_all(crawler, "aborted");
+}
+
+
+void
+ngx_http_cache_turbo_process_exit(ngx_cycle_t *cycle)
+{
+    ngx_http_cache_turbo_crawl_exit_process();
+    ngx_http_cache_turbo_exit_process(cycle);
+}

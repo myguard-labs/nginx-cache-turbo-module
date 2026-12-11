@@ -17,6 +17,10 @@ CACHE_TURBO_SRCS="                                                       \
                   $ngx_addon_dir/src/ngx_http_cache_turbo_access.c      \
                   $ngx_addon_dir/src/ngx_http_cache_turbo_purge.c       \
                   $ngx_addon_dir/src/ngx_http_cache_turbo_probe.c       \
+                  $ngx_addon_dir/src/ngx_http_cache_turbo_sitemap.c     \
+                  $ngx_addon_dir/src/ngx_http_cache_turbo_sitemap_gz.c  \
+                  $ngx_addon_dir/src/ngx_http_cache_turbo_fetch.c       \
+                  $ngx_addon_dir/src/ngx_http_cache_turbo_crawl.c       \
                   "
 
 # nginx-module-testkit probe integration.
@@ -46,11 +50,24 @@ else
     CACHE_TURBO_INCS=""
 fi
 
+# WS-GZIP: nginx built with --with-zlib=<source> links zlib statically and
+# keeps only the objects it calls, so without http_gunzip_module its binary
+# has no inflate*. A dynamic module referring to them could not be loaded at
+# all; build it without gzip sitemap support instead (as if without zlib).
+if [ "$ngx_module_link" = DYNAMIC ] && [ "${ZLIB:-NONE}" != NONE ] \
+   && [ "$HTTP_GUNZIP" != YES ]
+then
+    have=NGX_HTTP_CACHE_TURBO_NO_GUNZIP . auto/have
+fi
+
 CACHE_TURBO_DEPS="                                                      \
                   $ngx_addon_dir/src/ngx_http_cache_turbo_module.h      \
                   $ngx_addon_dir/src/ngx_http_cache_turbo_testalloc.h   \
                   $ngx_addon_dir/src/ngx_http_cache_turbo_stats_schema.h \
                   $ngx_addon_dir/src/ngx_http_cache_turbo_negotiate.h  \
+                  $ngx_addon_dir/src/ngx_http_cache_turbo_sitemap.h    \
+                  $ngx_addon_dir/src/ngx_http_cache_turbo_fetch.h      \
+                  $ngx_addon_dir/src/ngx_http_cache_turbo_crawl.h      \
                   "
 
 # This module captures the upstream response body, so it depends on the

@@ -25,6 +25,7 @@ regressions/
   fuzz_vary/
   fuzz_cookie_args/
   fuzz_control_inputs/
+  fuzz_sitemap/
 ```
 
 Every target must hold at least one unit; the replay step FAILS on an empty

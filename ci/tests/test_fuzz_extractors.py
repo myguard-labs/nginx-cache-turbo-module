@@ -37,6 +37,7 @@ SLICERS = {
     "extract_norm_args.sh": "generated_norm_args.inc",
     "extract_parser.sh": "generated_parser.inc",
     "extract_redis_readers.sh": "generated_redis_readers.inc",
+    "extract_sitemap.sh": "generated_sitemap.inc",
     "extract_vary.sh": "generated_vary.inc",
 }
 # Set to a git ref to populate the scratch scripts from that ref instead of the
@@ -293,6 +294,8 @@ class ExtractorTest(unittest.TestCase):
              "ngx_http_cache_turbo_redis_frame_scan_prologue("),
             ("extract_redis_readers.sh", "ngx_http_cache_turbo_redis.c",
              "ngx_http_cache_turbo_redis_read_lock("),
+            ("extract_sitemap.sh", "ngx_http_cache_turbo_sitemap.c",
+             "ngx_http_cache_turbo_sitemap_parse("),
             ("extract_vary.sh", "ngx_http_cache_turbo_vary.c",
              "ngx_http_cache_turbo_vary_ignore_match("),
         )

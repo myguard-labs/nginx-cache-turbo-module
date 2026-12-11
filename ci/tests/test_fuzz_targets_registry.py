@@ -63,19 +63,21 @@ class TargetsRegistryTest(unittest.TestCase):
 
     def test_real_lane_partition_covers_every_target_once(self):
         parts = {}
-        for part in ("a", "b", "c"):
+        for part in ("a", "b", "c", "d"):
             r = run(["specs", part])
             self.assertEqual(r.returncode, 0, r.stderr)
             parts[part] = [x.split(":")[0] for x in r.stdout.split()]
-        a, b, c = parts["a"], parts["b"], parts["c"]
-        self.assertTrue(a and b and c)
+        a, b, c, d = parts["a"], parts["b"], parts["c"], parts["d"]
+        self.assertTrue(a and b and c and d)
         all_specs = [x.split(":")[0] for x in run(["specs", "all"]).stdout.split()]
-        self.assertEqual(a + b + c, all_specs)
-        self.assertEqual(len(set(a + b + c)), len(a) + len(b) + len(c))
-        self.assertEqual(sorted(a + b + c), sorted(real_names()))
-        self.assertIn("fuzz_vary", c)
-        self.assertIn("fuzz_cookie_args", c)
-        self.assertIn("fuzz_control_inputs", c)
+        self.assertEqual(a + b + c + d, all_specs)
+        self.assertEqual(len(set(a + b + c + d)), len(a) + len(b) + len(c) + len(d))
+        self.assertEqual(sorted(a + b + c + d), sorted(real_names()))
+        # n=10: k=ceil(10/4)=3, so a=rows 1-3, b=rows 4-6, c=rows 7-9, d=row 10;
+        # every part is at most one FUZZ_JOBS=3 wave.
+        self.assertEqual(c, ["fuzz_vary", "fuzz_cookie_args", "fuzz_control_inputs"])
+        self.assertEqual(d, ["fuzz_sitemap"])
+        self.assertTrue(all(len(p) <= 3 for p in parts.values()), parts)
 
     def test_fixture_exact_specs_and_split(self):
         names = ["fuzz_one", "fuzz_two", "fuzz_three", "fuzz_four",
@@ -83,21 +85,32 @@ class TargetsRegistryTest(unittest.TestCase):
         reg = self.scratch(fixture(names))
         line = "{}:corpus_norm_args:"
         want = [line.format(n) for n in names]
-        # n=7: k=ceil(7/3)=3, so a=rows 1-3, b=rows 4-6, c=row 7 (the last part is short).
+        # n=7: k=ceil(7/4)=2, so a=rows 1-2, b=rows 3-4, c=rows 5-6, d=row 7
+        # (the last part is short).
         self.assertEqual(run(["specs", "all"], reg).stdout.split(), want)
-        self.assertEqual(run(["specs", "a"], reg).stdout.split(), want[0:3])
-        self.assertEqual(run(["specs", "b"], reg).stdout.split(), want[3:6])
-        self.assertEqual(run(["specs", "c"], reg).stdout.split(), want[6:7])
+        self.assertEqual(run(["specs", "a"], reg).stdout.split(), want[0:2])
+        self.assertEqual(run(["specs", "b"], reg).stdout.split(), want[2:4])
+        self.assertEqual(run(["specs", "c"], reg).stdout.split(), want[4:6])
+        self.assertEqual(run(["specs", "d"], reg).stdout.split(), want[6:7])
 
     def test_fixture_empty_part_prints_nothing(self):
-        # n=1: k=ceil(1/3)=1, so a=row 1 and b and c are empty; an empty part
-        # prints nothing and still exits 0.
+        # n=1: k=ceil(1/4)=1, so a=row 1 and b, c and d are empty; an empty
+        # part prints nothing and still exits 0.
         reg = self.scratch(fixture(["fuzz_only"]))
         only = "fuzz_only:corpus_norm_args:"
         self.assertEqual(run(["specs", "a"], reg).stdout.split(), [only])
-        for part in ("b", "c"):
+        for part in ("b", "c", "d"):
             r = run(["specs", part], reg)
             self.assertEqual((r.returncode, r.stdout), (0, ""), part)
+
+    def test_unknown_part_is_refused(self):
+        # d is the last part; any other name is a usage error (exit 2).
+        reg = self.scratch(fixture(["fuzz_only"]))
+        for part in ("e", "A", "dd"):
+            r = run(["specs", part], reg)
+            self.assertEqual(r.returncode, 2, part)
+            self.assertIn("unknown part", r.stderr)
+            self.assertEqual(r.stdout, "")
 
     def test_inherited_override_does_not_leak_into_real_calls(self):
         reg = self.scratch(fixture(["fuzz_only"]))
