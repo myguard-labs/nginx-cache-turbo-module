@@ -399,6 +399,7 @@ def run_all(ng: Nginx, origin: Origin,
     test_warm_url_file_rejects_traversal(ng, origin)
     test_warm_url_file_rejects_symlinks(ng, origin)
     test_warm_url_file_rejects_hardlink(ng, origin)
+    test_warm_url_file_warm_dir_loop_runtime(ng, origin)
     test_warm_dir_config_check(ng)
     test_warm_strips_key_cookie(ng, origin)
     test_admin_warm_rebuilds_headers_from_allowlist(ng, origin)

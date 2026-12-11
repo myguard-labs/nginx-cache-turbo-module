@@ -5280,6 +5280,17 @@ def _conf_13(origin_port, root) -> str:
             deny all;
         }}
 
+        location = /_cache_wloop {{
+            cache_turbo_admin    warmcapz;
+            cache_turbo_warm_max 3;
+            # HG-URLFILE-WARMDIR-LOOP-RUNTIME: own dir (root/warm-loop,
+            # initially absent) the test turns into a symlink loop and back.
+            cache_turbo_warm_dir warm-loop;
+            aio threads=cache_turbo_warm;
+            allow 127.0.0.1;
+            deny all;
+        }}
+
         # admin endpoint for the "main" zone, localhost-only
         location = /_cache {{
             cache_turbo_admin main;
