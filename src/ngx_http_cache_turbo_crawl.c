@@ -1303,9 +1303,19 @@ ngx_http_cache_turbo_crawl_end(ngx_http_cache_turbo_crawl_t *crawl,
     stop = crawl->stop;
     ngx_destroy_pool(crawl->pool);
 
-    /* The interval runs from the END of a crawl: crawls never overlap. */
+    /* The interval runs from the END of a crawl: crawls never overlap. A
+     * crawl stopped by a lost lease that this worker has taken back while
+     * the fetch was in flight (arm_all skips a busy unit) re-arms like an
+     * idle takeover; the shm record, not the owner flag, decides. */
     if (!stop) {
         ngx_http_cache_turbo_crawl_rearm(unit, "interval");
+
+    } else if (ngx_http_cache_turbo_crawler != NULL
+               && ngx_http_cache_turbo_crawler->owner
+               && ngx_http_cache_turbo_crawl_lease_check(
+                      ngx_http_cache_turbo_crawler->zone))
+    {
+        ngx_http_cache_turbo_crawl_rearm(unit, "takeover");
     }
 }
 

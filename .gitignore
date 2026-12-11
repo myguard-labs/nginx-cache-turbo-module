@@ -98,6 +98,7 @@ ci/tests/unit/test_mc_parse.san
 ci/tests/unit/test_sitemap
 ci/tests/unit/test_sitemap.san
 ci/tests/unit/test_sitemap_gz.san
+ci/tests/unit/test_crawl_lease.san
 
 # Fuzzing build artifacts (seed corpus IS tracked; everything else is not)
 ci/fuzz/fuzz_resp_parser
