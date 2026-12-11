@@ -60,18 +60,28 @@ class ShutdownCapture(unittest.TestCase):
             process.returncode = None
             events = []
             process.poll.return_value = None
-            process.terminate.side_effect = lambda: events.append("term")
-            process.wait.side_effect = [subprocess.TimeoutExpired("nginx", 15), None]
+            process.wait.side_effect = [None]
+
+            def grace(proc, timeout):
+                assert proc is process and timeout == base.STOP_GRACE_S
+                raise subprocess.TimeoutExpired("nginx", timeout)
+
             server._capture_shutdown = lambda: events.append("capture")
             server.diagnostics = lambda: ""
-            with mock.patch.object(base.os, "killpg",
+            # a leader is SIGTERMed by pid (Popen.terminate() would reap it)
+            with mock.patch.object(base.os, "kill",
+                                   side_effect=lambda *a: events.append(("term", a))), \
+                 mock.patch.object(base, "wait_sweep_group", side_effect=grace), \
+                 mock.patch.object(base.os, "killpg",
                                    side_effect=lambda *a: events.append(("killpg", a))):
                 with self.assertRaises(RuntimeError):
                     server.stop()
             process.kill.assert_not_called()
-            self.assertEqual(events[:2], ["term", "capture"])
+            process.terminate.assert_not_called()
+            self.assertEqual(events[0], ("term", (123, signal.SIGTERM)))
+            self.assertEqual(events[1], "capture")
             self.assertEqual(events[2], ("killpg", (123, signal.SIGKILL)))
-            self.assertEqual(process.wait.call_count, 2)
+            self.assertEqual(process.wait.call_count, 1)
 
     def test_normal_shutdown_does_not_capture(self):
         with tempfile.TemporaryDirectory() as tmp:
