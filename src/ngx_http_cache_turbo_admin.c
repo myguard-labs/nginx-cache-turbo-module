@@ -1713,8 +1713,11 @@ ngx_http_cache_turbo_warm_open_beneath(const u_char *dir, u_char *rel,
     p = rel;
 
     for ( ;; ) {
-        slash = (u_char *) ngx_strchr(p, '/');
-        if (slash == NULL) {
+        for (slash = p; *slash != '\0' && *slash != '/'; slash++) {
+            /* void */
+        }
+
+        if (*slash == '\0') {
             break;
         }
 
@@ -1840,7 +1843,7 @@ ngx_http_cache_turbo_warm_file_open_beneath(
     if (fd == NGX_INVALID_FILE) {
         ctx->file_errno = err;
         ctx->file_error = "open";
-        ctx->symlink = symlink;
+        ctx->symlink = (symlink != 0);
     }
 
     return fd;
