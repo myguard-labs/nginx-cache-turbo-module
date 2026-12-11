@@ -548,8 +548,9 @@ def unknown_host(args):
                        route="r1")
         # min_uses 3: the first miss creates the counter node; the second miss
         # reuses it and the third promotes it in place, so neither counts. A
-        # resident bodiless counter node classifies the later misses EXPIRED.
-        for created, token in ((1, "MISS"), (0, "EXPIRED"), (0, "EXPIRED")):
+        # below-threshold miss on a resident body-less counter node reads MISS
+        # (PR #742 restored the documented contract).
+        for created, token in ((1, "MISS"), (0, "MISS"), (0, "MISS")):
             server.request("/min/unknown", "unknown-host", "miss", host="forged-m.invalid",
                            route="r1", created=created, status_token=token)
         server.request("/min/unknown", "unknown-host", "hit", host="forged-m.invalid",
