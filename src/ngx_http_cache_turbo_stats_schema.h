@@ -308,7 +308,9 @@ static const struct {
       ngx_string("Backend errors by canonical vhost, backend and reason.") },
     { ngx_string("cache_turbo_vhost_key_nodes_created_total"),
       ngx_string("New L1 key nodes created by requests bound to the canonical vhost; in every"
-                 " scrape the sum over vhosts is at most cache_turbo_key_nodes_created_total.") }
+                 " scrape the sum over vhosts is at most cache_turbo_key_nodes_created_total"
+                 " until a counter wraps (32-bit builds only; 64-bit counters do not wrap in"
+                 " practice).") }
 };
 
 #define CT_STATS_VHOST_FAMILIES \
