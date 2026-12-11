@@ -13,9 +13,11 @@ import json
 import os
 import re
 import signal
+import socket
 import struct
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -281,6 +283,92 @@ def test_negotiation_requires_openmetrics_to_be_preferred():
     wrong = [dict(r) for r in seen]
     wrong[0]["content_type"] = "text/plain"
     assert ss.negotiation_failures(leg, wrong) == ["/good answered 200 text/plain"]
+
+
+OM_ACCEPT = "application/openmetrics-text;version=1.0.0;q=0.6,text/plain;version=0.0.4;q=0.3"
+
+
+def closed(path, accept=OM_ACCEPT):
+    return {"path": path, "status": "client_closed", "accept": accept,
+            "content_type": ss.CONTENT_TYPES[ss.OPENMETRICS], "error": "BrokenPipeError"}
+
+
+def test_client_closed_records_are_judged_explicitly():
+    leg = next(x for x in ss.LEGS if x.name == "prometheus-openmetrics")
+    om = ss.CONTENT_TYPES[ss.OPENMETRICS]
+    paths = ("/good", "/bad")
+    done = [request(p, OM_ACCEPT, om) for p in paths for _ in range(4)]
+    assert ss.negotiation_failures(leg, done + [closed(p) for p in paths]) == []
+    # Closed records never count toward the three-scrape minimum.
+    two = [request(p, OM_ACCEPT, om) for p in paths for _ in range(2)]
+    assert ss.negotiation_failures(leg, two + [closed(p) for p in paths for _ in range(2)])
+    # Closed must stay below completed.
+    three = [request(p, OM_ACCEPT, om) for p in paths for _ in range(3)]
+    assert ss.negotiation_failures(leg, three + [closed("/good") for _ in range(3)]) == [
+        "/good client closed 3 of 6 requests"]
+    # A closed record still has its Accept checked.
+    flipped = "text/plain;version=0.0.4;q=0.6,application/openmetrics-text;version=1.0.0;q=0.3"
+    assert ss.negotiation_failures(leg, done + [closed("/good", flipped)]) == [
+        f"/good Accept did not prefer OpenMetrics: {flipped}"]
+    # Any other non-200 status stays red; no closed records gives today's result.
+    assert ss.negotiation_failures(leg, done + [request("/bad", "x", om, status=500)])
+    assert ss.negotiation_failures(leg, done) == []
+
+
+class _Peer:
+    """Handler server stub: BaseRequestHandler runs the whole request in __init__."""
+
+
+def _drive(body, read_response):
+    bodies = {"good": body, "bad": body}
+    handler = ss.make_handler("openmetrics", "negotiate", bodies, {ss.OPENMETRICS, ss.TEXT})
+    near, far = socket.socketpair()
+    far.sendall(f"GET /good HTTP/1.1\r\nHost: x\r\nAccept: {OM_ACCEPT}\r\n\r\n".encode())
+    received = b""
+    if read_response:
+        far.settimeout(10)
+        chunks = []
+
+        def pull():
+            while True:
+                data = far.recv(65536)
+                if not data:
+                    return
+                chunks.append(data)
+
+        reader = threading.Thread(target=pull)
+        reader.start()
+    else:
+        far.close()
+    try:
+        handler(near, ("peer", 0), _Peer())
+    finally:
+        near.close()
+    if read_response:
+        reader.join(10)
+        far.close()
+        received = b"".join(chunks)
+    return received
+
+
+def test_handler_records_a_client_close_without_a_traceback(monkeypatch, capfd):
+    records = []
+    monkeypatch.setattr(ss, "emit", records.append)
+    _drive(b"x" * (4 << 20), read_response=False)
+    assert [(r["path"], r["status"]) for r in records] == [("/good", "client_closed")]
+    assert records[0]["error"] in ("BrokenPipeError", "ConnectionResetError")
+    assert capfd.readouterr().err == ""
+
+
+def test_handler_serves_a_complete_200_to_a_reading_peer(monkeypatch):
+    records = []
+    monkeypatch.setattr(ss, "emit", records.append)
+    body = b"metric 1\n" * 1000
+    raw = _drive(body, read_response=True)
+    head, _, got = raw.partition(b"\r\n\r\n")
+    assert head.startswith(b"HTTP/1.0 200") or head.startswith(b"HTTP/1.1 200")
+    assert got == body
+    assert [(r["path"], r["status"]) for r in records] == [("/good", 200)]
 
 
 def test_negotiate_picks_the_highest_weighted_offer():

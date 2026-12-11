@@ -414,10 +414,14 @@ def negotiation_failures(leg, requests):
         want_type = "application/json"
     for path in ("/good", "/bad"):
         seen = [r for r in requests if r.get("path") == path]
-        if len(seen) < 3:
-            failures.append(f"{path} scraped {len(seen)} times, want at least 3")
+        closed = [r for r in seen if r.get("status") == "client_closed"]
+        completed = len(seen) - len(closed)
+        if completed < 3:
+            failures.append(f"{path} scraped {completed} times, want at least 3")
+        if closed and len(closed) >= completed:
+            failures.append(f"{path} client closed {len(closed)} of {len(seen)} requests")
         for r in seen:
-            if r.get("status") != 200 or r.get("content_type") != want_type:
+            if r.get("status") not in (200, "client_closed") or r.get("content_type") != want_type:
                 failures.append(f"{path} answered {r.get('status')} {r.get('content_type')}")
                 break
             if leg.mode == "negotiate":
@@ -628,10 +632,8 @@ def emit(record):
     print(json.dumps(record, allow_nan=False), flush=True)
 
 
-def serve(fmt, mode, control):
-    bodies = build_bodies(fmt, control)
-    assert {name for _, name in socket.if_nameindex()} == {"lo"}, "fixture server is not isolated"
-    offered = {OPENMETRICS, TEXT} if fmt == "openmetrics" else {TEXT}
+def make_handler(fmt, mode, bodies, offered):
+    """Build the fixture's request handler class (module level so tests can drive it)."""
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):  # pylint: disable=invalid-name
@@ -650,11 +652,18 @@ def serve(fmt, mode, control):
                     return
                 content_type = CONTENT_TYPES[choice]
             body = bodies["good" if self.path == "/good" else "bad"]
-            self.send_response(200)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError) as exc:
+                # The collector dropped the connection: record it, never as a scrape.
+                self.close_connection = True
+                emit({"path": self.path, "status": "client_closed", "accept": accept,
+                      "content_type": content_type, "error": type(exc).__name__})
+                return
             emit({"path": self.path, "status": 200, "accept": accept,
                   "content_type": content_type, "sha256": hashlib.sha256(body).hexdigest()})
 
@@ -676,7 +685,15 @@ def serve(fmt, mode, control):
         def log_message(self, *_args):
             pass
 
-    httpd = HTTPServer(SERVER, Handler)
+    return Handler
+
+
+def serve(fmt, mode, control):
+    bodies = build_bodies(fmt, control)
+    assert {name for _, name in socket.if_nameindex()} == {"lo"}, "fixture server is not isolated"
+    offered = {OPENMETRICS, TEXT} if fmt == "openmetrics" else {TEXT}
+
+    httpd = HTTPServer(SERVER, make_handler(fmt, mode, bodies, offered))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     emit({"event": "ready", "ifaces": sorted(name for _, name in socket.if_nameindex()),
           "fmt": fmt, "mode": mode, "control": control})
@@ -900,6 +917,9 @@ def run_leg(leg, control, run, images):
         (out_dir / f"{leg.name}.observed.json").write_text(json.dumps({
             "good_series": len(obs.series[GOOD]), "bad_series": len(obs.series[BAD]),
             "up": {job: sorted(set(v)) for job, v in obs.up.items()},
+            "client_closed": {path: sum(1 for r in records if r.get("path") == path
+                                        and r.get("status") == "client_closed")
+                              for path in ("/good", "/bad")},
             "log_errors": sorted(obs.log_errors), "failures": failures}, sort_keys=True, indent=1))
     return failures, obs
 
