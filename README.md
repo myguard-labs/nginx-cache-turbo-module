@@ -3396,9 +3396,9 @@ $ apt install angie-module-http-cache-turbo
 
 ### Memory ordering and `--with-libatomic`
 
-The zone mutex (`ngx_shmtx`) and the counters the module reads under it
-(breaker publish order, the per-scrape vhost <= zone bound in the stats
-output) rely on nginx's atomic compare-and-swap acting as a full barrier. A
+The zone mutex (`ngx_shmtx`), the circuit breaker's publish order and the
+per-scrape vhost <= zone bound in the stats output all rely on nginx's
+atomic compare-and-swap acting as a full barrier. A
 default nginx/Angie build gets that on every architecture, from GCC `__sync`
 builtins or nginx's native atomics.
 
