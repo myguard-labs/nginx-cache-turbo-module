@@ -469,10 +469,12 @@ ngx_http_cache_turbo_crawl_url_scheme(const u_char *url, size_t len,
 
 
 /* The authority [a, p) as host[:port], host possibly a bracketed IPv6
- * literal. *port is 0 without an explicit port. NGX_DECLINED for an empty
- * host, a stray byte after ']' or a port outside 1..65535. */
+ * literal. *host points into [a, p): the host, brackets included. *port is
+ * 0 without an explicit port. NGX_DECLINED for an empty host, a stray byte
+ * after ']' or a port outside 1..65535. */
 static ngx_int_t
-ngx_http_cache_turbo_crawl_url_authority(u_char *a, u_char *p, in_port_t *port)
+ngx_http_cache_turbo_crawl_url_authority(u_char *a, u_char *p, ngx_str_t *host,
+    in_port_t *port)
 {
     u_char      *colon, *rb;
     size_t       n;
@@ -499,6 +501,9 @@ ngx_http_cache_turbo_crawl_url_authority(u_char *a, u_char *p, in_port_t *port)
         return NGX_DECLINED;   /* empty host */
     }
 
+    host->data = a;
+    host->len = (size_t) ((colon != NULL ? colon : p) - a);
+
     *port = 0;
 
     if (colon != NULL) {
@@ -520,14 +525,19 @@ ngx_http_cache_turbo_crawl_url_authority(u_char *a, u_char *p, in_port_t *port)
 /* Pure split of an extractor-kept <loc> (scheme http/https, authority
  * host[:port] ending at '/', '?' or '#'). *uri points into url: the path
  * and query up to a '#' (the fragment is dropped), possibly empty or
- * starting with '?'; the caller adds the leading '/'. NGX_DECLINED for
- * anything else (the extractor's host rule makes that unreachable). */
+ * starting with '?'; the caller adds the leading '/'. The host must equal
+ * the allowed one, ASCII case-insensitive, a bracketed IPv6 literal as a
+ * whole and the port ignored, exactly as the extractor's host rule: a
+ * regressed extractor then cannot turn a foreign <loc> into a fetch of its
+ * path on this vhost. NGX_DECLINED for anything else. */
 static ngx_int_t
 ngx_http_cache_turbo_crawl_url_split(const u_char *url, size_t len,
-    ngx_str_t *uri, in_port_t *port, ngx_uint_t *https)
+    const ngx_str_t *allowed, ngx_str_t *uri, in_port_t *port,
+    ngx_uint_t *https)
 {
     u_char      *p, *a, *last, *hash;
     size_t       skip;
+    ngx_str_t    host;
 
     skip = ngx_http_cache_turbo_crawl_url_scheme(url, len, https);
     if (skip == 0) {
@@ -542,7 +552,11 @@ ngx_http_cache_turbo_crawl_url_split(const u_char *url, size_t len,
         p++;
     }
 
-    if (ngx_http_cache_turbo_crawl_url_authority(a, p, port) != NGX_OK) {
+    if (ngx_http_cache_turbo_crawl_url_authority(a, p, &host, port) != NGX_OK
+        || allowed->len == 0
+        || host.len != allowed->len
+        || ngx_strncasecmp(host.data, allowed->data, host.len) != 0)
+    {
         return NGX_DECLINED;
     }
 
@@ -580,7 +594,8 @@ ngx_http_cache_turbo_crawl_loc(void *ctx, const u_char *url, size_t len)
         return NGX_OK;
     }
 
-    if (ngx_http_cache_turbo_crawl_url_split(url, len, &uri, &port, &https)
+    if (ngx_http_cache_turbo_crawl_url_split(url, len, &crawl->unit->host,
+                                             &uri, &port, &https)
         != NGX_OK)
     {
         crawl->dropped_doc++;

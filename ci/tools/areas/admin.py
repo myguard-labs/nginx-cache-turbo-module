@@ -4325,15 +4325,17 @@ def test_warm_crawl_pipeline(ng: Nginx) -> None:
 
     # T16 (WS-IT a, b): same-host warm then a client HIT; foreign hosts never
     # fetched. The warm fetch goes through the caching front; the origin log
-    # is the proof of what was (not) requested.
+    # is the proof of what was (not) requested. The extractor and the crawl
+    # both match the host ASCII case-insensitively, so WARM.Test is fetched.
     def t16(node):
         end = gz_end(node, "T16", "done")
-        assert "fetched=2 " in end and "dropped_doc=2 " in end, f"T16: end {end}"
-        assert sorted(node.pages()) == ["/p/1", "/p/2"], f"T16: pages {node.pages()}"
+        assert "fetched=3 " in end and "dropped_doc=2 " in end, f"T16: end {end}"
+        assert sorted(node.pages()) == ["/p/1", "/p/2", "/p/3"], \
+            f"T16: pages {node.pages()}"
         assert not [u for _, u in node.hits() if "foreign" in u], \
             f"T16: a foreign-host loc was requested {node.hits()}"
         before = len(node.hits())
-        for path in ("/p/1", "/p/2"):
+        for path in ("/p/1", "/p/2", "/p/3"):
             status, _, headers = fetch(node.front, path,
                                        headers={"Host": "warm.test"})
             assert status == 200 and headers.get("x-cache") == "HIT", \
@@ -4344,7 +4346,8 @@ def test_warm_crawl_pipeline(ng: Nginx) -> None:
 
     def t16_files(n):
         text = n.urlset(["/p/1", "/p/2"])
-        foreign = (f"<url><loc>http://evil.example:{n.front}/p/foreign1</loc></url>"
+        foreign = (f"<url><loc>http://WARM.Test:{n.front}/p/3</loc></url>"
+                   f"<url><loc>http://evil.example:{n.front}/p/foreign1</loc></url>"
                    f"<url><loc>http://origin.test:{n.origin}/p/foreign2</loc></url>")
         return text.replace("</urlset>", foreign + "</urlset>")
 
