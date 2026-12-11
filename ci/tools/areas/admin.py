@@ -3811,9 +3811,10 @@ _WFT_REJECT_CRIT = "SSL_do_handshake() failed (SSL: error:0A000458:SSL routines"
 def test_warm_fetch_tls(ng: Nginx) -> None:
     """WS-FETCH-TLS: the warm fetch client speaks TLS to the block's own ssl
     listener over loopback. One nginx, one ssl server block per case: a
-    sitemap https URL is ok (crc32 matches) and the origin sees exactly one
-    anonymous GET with Host name:port, SNI = the configured host, TLS 1.2 or
-    1.3, the fixed User-Agent and Connection close; page mode over https is
+    sitemap https URL is ok (crc32 matches) and the origin sees exactly two
+    anonymous GETs (the test fetch and the block's own crawl, whose end line
+    the test awaits), each with Host name:port, SNI = the configured host,
+    TLS 1.2 or 1.3, the fixed User-Agent and Connection close; page mode over https is
     ok with SNI = the server_name; an IP-literal server_name sends no SNI;
     a page host= that is not a literal server_name is invalid and never
     reaches the origin; a server that rejects the handshake (unrecognized
@@ -3887,16 +3888,35 @@ def test_warm_fetch_tls(ng: Nginx) -> None:
             g = case("wft-ok.test", "sitemap", "ok", 200, "ok")
             assert int(g[3]) == 4000 and g[4] == "%08x" % zlib.crc32(_wf_body(4000)), \
                 f"T1: bytes/crc32 mismatch {g}"
+            # The wft-ok.test block also registers a crawl unit (the crawler
+            # is live for every block that sets warm_sitemap), which GETs the
+            # same /ok about a second after start; /ok is not XML, so that
+            # crawl ends sitemap_failed. Wait for its end line, then the count
+            # is exact: the test fetch plus the crawl, never a duplicate send.
+            end = re.compile(r"warm crawl of \"https://wft-ok\.test:\d+/ok\" "
+                             r"for server \"wft-ok\.test\" ended: "
+                             r"result=sitemap_failed")
+            deadline = time.time() + 30
+            while time.time() < deadline and not end.search(
+                    (root / "error.log").read_text(errors="replace")):
+                time.sleep(0.1)
+            assert end.search((root / "error.log").read_text(errors="replace")), \
+                "T1: the wft-ok.test crawl never ended"
             seen = origin.seen("/ok")
-            assert len(seen) == 1, f"T1: origin saw {len(seen)} GET /ok"
-            h = seen[0]
-            assert h.get("host") == f"wft-ok.test:{node}", f"T1: Host {h.get('host')!r}"
-            assert h.get("x-wf-sni") == "wft-ok.test", f"T1: SNI {h.get('x-wf-sni')!r}"
-            assert h.get("x-wf-proto") in ("TLSv1.2", "TLSv1.3"), \
-                f"T1: protocol {h.get('x-wf-proto')!r}"
-            assert "cookie" not in h and "authorization" not in h, f"T1: credentials {h}"
-            assert h.get("user-agent") == _WF_UA, f"T1: UA {h.get('user-agent')!r}"
-            assert h.get("x-wf-conn") == "close", f"T1: Connection {h.get('x-wf-conn')!r}"
+            assert len(seen) == 2, f"T1: origin saw {len(seen)} GET /ok, want 2"
+            for h in seen:
+                assert h.get("host") == f"wft-ok.test:{node}", \
+                    f"T1: Host {h.get('host')!r}"
+                assert h.get("x-wf-sni") == "wft-ok.test", \
+                    f"T1: SNI {h.get('x-wf-sni')!r}"
+                assert h.get("x-wf-proto") in ("TLSv1.2", "TLSv1.3"), \
+                    f"T1: protocol {h.get('x-wf-proto')!r}"
+                assert "cookie" not in h and "authorization" not in h, \
+                    f"T1: credentials {h}"
+                assert h.get("user-agent") == _WF_UA, \
+                    f"T1: UA {h.get('user-agent')!r}"
+                assert h.get("x-wf-conn") == "close", \
+                    f"T1: Connection {h.get('x-wf-conn')!r}"
 
             # T2: page mode over https.
             case("wft-page.test", "page", "ok", 200, "-")
