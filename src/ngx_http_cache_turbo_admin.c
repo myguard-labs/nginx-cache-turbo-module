@@ -1038,12 +1038,13 @@ ngx_http_cache_turbo_admin_stats_dispatch(ngx_http_request_t *r,
 
     /* STATS-SCRAPE-ORDER: sample the vhost slots before the zone counters.
      * lru_insert_new() bumps the zone key_nodes_created, then the slot's,
-     * inside one zone-mutex section; the registry sample and stats()'s
-     * key_nodes_created read each hold the same mutex. A creation the
-     * vhost sample sees therefore completed before the zone sample starts,
-     * and the per-scrape vhost sum stays <= the zone value. The mutex is
-     * the only ordering used: no hand-rolled barrier (the
-     * CI-ARM64-NO-LIVE-LANE tripwire). */
+     * inside one zone-mutex section. The slot values are read lock-free
+     * after the registry unlocks; stats() then takes the zone mutex before
+     * it reads key_nodes_created. A creation whose slot bump the vhost
+     * sample saw released the mutex before stats() acquired it, so its zone
+     * bump is visible and the per-scrape vhost sum stays <= the zone value.
+     * The mutex acquire in stats() is the only ordering used: no
+     * hand-rolled barrier (the CI-ARM64-NO-LIVE-LANE tripwire). */
     if (ngx_http_cache_turbo_admin_stats_registry(r, z, &snapshot) != NGX_OK) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
