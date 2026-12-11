@@ -1232,7 +1232,14 @@ ngx_http_cache_turbo_fetch_headers(ngx_http_cache_turbo_fetch_t *f)
     for ( ;; ) {
         rc = ngx_http_parse_header_line(f->r, &f->in, 1);
 
-        if (rc == NGX_OK && !f->r->invalid_header) {
+        if (rc == NGX_OK) {
+            if (f->r->invalid_header) {
+                /* A name nginx calls invalid (e.g. holding '.') is passed
+                 * through by its proxy; framing never depends on one, so
+                 * skip it as ignore_invalid_headers does. */
+                continue;
+            }
+
             if (ngx_http_cache_turbo_fetch_header(f) != NGX_OK) {
                 return NGX_ERROR;
             }

@@ -3453,6 +3453,11 @@ class _WfOrigin:
                             "/client", "/probe", "/page-tls", "/ip", "/gate",
                             "/rej"):
                     self._send(200, _wf_body(4000))
+                elif path == "/badhdr":
+                    # nginx parses this name ('.' is outside its table) with
+                    # invalid_header set; its proxy forwards the line.
+                    self._send(200, _wf_body(4000),
+                               extra=(("X-App.Version", "3"),))
                 elif path in ("/chunked", "/eof"):
                     self.send_response(200)
                     self.end_headers()           # no Content-Length: close-delimited
@@ -3589,8 +3594,9 @@ def test_warm_fetch_loopback_outcomes(ng: Nginx) -> None:
     reaches every documented outcome. One nginx, one server block per case:
     content-length and chunked and EOF-delimited bodies (crc32 matches), a
     body of exactly 10 MiB is ok, 10 MiB+1 (declared or streamed) is
-    too_large, a 301 is a status failure that never follows Location, a 404
-    logs [error] and skips the crawl, a held response times out at the
+    too_large, a response header line nginx calls invalid (X-App.Version) is
+    skipped and the fetch is ok, a 301 is a status failure that never follows
+    Location, a 404 logs [error] and skips the crawl, a held response times out at the
     configured timeout, an https URL on a plain-only block and an http URL
     on an ssl-only block are no_listener (the scheme decides the listener,
     WS-FETCH-TLS), a proxy_protocol-only listener is
@@ -3640,6 +3646,8 @@ def test_warm_fetch_loopback_outcomes(ng: Nginx) -> None:
                        sm("wf-https.test", "/ok", scheme="https")),
             _wf_server("wf-page.test", node, org,
                        "        cache_turbo_test_warm_fetch page /page-ok;"),
+            _wf_server("wf-badhdr.test", node, org,
+                       sm("wf-badhdr.test", "/badhdr")),
             _wf_server("wf-wild.test", node, org,
                        sm("wf-wild.test", "/wild", port=wild),
                        extra_listen=f"\n        listen 0.0.0.0:{wild};"),
@@ -3667,7 +3675,8 @@ def test_warm_fetch_loopback_outcomes(ng: Nginx) -> None:
                 "wf-ok.test", "wf-chunked.test", "wf-eof.test", "wf-max.test",
                 "wf-redir.test", "wf-404.test", "wf-clover.test",
                 "wf-streamover.test", "wf-timeout.test", "wf-https.test",
-                "wf-page.test", "wf-wild.test", "wf-tls.test", "wf-pp.test")}
+                "wf-page.test", "wf-badhdr.test", "wf-wild.test",
+                "wf-tls.test", "wf-pp.test")}
             deadline = time.time() + 30
             while time.time() < deadline and not want <= set(_wf_notices(root)):
                 time.sleep(0.1)
@@ -3695,6 +3704,13 @@ def test_warm_fetch_loopback_outcomes(ng: Nginx) -> None:
                     f"case {name}: bytes/crc32 mismatch {g}"
             g = case("wf-max.test", "sitemap", "ok", 200, "ok")
             assert int(g[3]) == _WF_CAP, f"case exactly 10 MiB: bytes {g[3]}"
+            # PR750-CR10: a header line nginx parsed with invalid_header (name
+            # holds '.') is skipped, not a malformed response.
+            g = case("wf-badhdr.test", "sitemap", "ok", 200, "ok")
+            assert int(g[3]) == 4000 and g[4] == "%08x" % zlib.crc32(_wf_body(4000)), \
+                f"case invalid header name: bytes/crc32 mismatch {g}"
+            assert "invalid header line" not in log, \
+                "case invalid header name: reported a malformed header line"
             case("wf-redir.test", "sitemap", "status", 301, "skipped")
             assert not origin.seen("/target"), \
                 "case 301: the client followed Location to /target"
