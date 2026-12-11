@@ -1,4 +1,4 @@
-# sync-sha: ea22743a5821c33a78f27d8da352fa6522aec353b9319d38acfccdadfa8abf73
+# sync-sha: d3c1c5a980cdd4614f38c00b23dc116df6ec359cad9128991f7bfe2953f5d8f9
 name: Build & Test
 
 # Lane L-build (CI-L3). One job, sequential, no artifact hop: build, unit
@@ -237,6 +237,17 @@ jobs:
 
       - name: Assert the requested fixture set actually came up (AUD-TESTFIX1)
         run: bash ci/tools/assert-fixtures.sh runtime-suite.log
+
+      # Outage-log runtime test: before this step only the commit hook ran it.
+      # It binds no fixed port (reserve_ports takes ephemeral ones), so it
+      # needs no band. It runs after the runtime suite, like the suite itself
+      # with no step condition.
+      - name: Run backend outage-log runtime test
+        run: |
+          python3 ci/tests/test_backend_outage_log.py \
+            --nginx-binary "$GITHUB_WORKSPACE/.build/nginx-${NGINX_VERSION}/objs/nginx" \
+            --module "$GITHUB_WORKSPACE/.build/nginx-${NGINX_VERSION}/objs/ngx_http_cache_turbo_module.so" \
+            --output "$RUNNER_TEMP/backend-outage-log"
 
       # --- preset suite (was job `prove`) -----------------------------------------
       # Runs AFTER the runtime suite on purpose (see the header). `!cancelled()`
