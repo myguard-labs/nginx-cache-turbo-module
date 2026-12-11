@@ -570,6 +570,27 @@ ngx_http_cache_turbo_warm_host_literal(ngx_http_core_srv_conf_t *cscf,
 }
 
 
+/* Merge time only, like ngx_http_cache_turbo_warm_host_literal(): 1 when
+ * cscf has at least one literal server_name, the <loc> hosts of a path-form
+ * cache_turbo_warm_sitemap (WS-PATH-HOST-LITERAL). */
+ngx_uint_t
+ngx_http_cache_turbo_warm_has_literal(ngx_http_core_srv_conf_t *cscf)
+{
+    ngx_uint_t               i;
+    ngx_http_server_name_t  *sn;
+
+    sn = cscf->server_names.elts;
+
+    for (i = 0; i < cscf->server_names.nelts; i++) {
+        if (ngx_http_cache_turbo_warm_name_literal(&sn[i])) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
 /* Runtime SSRF gate: 1 when host equals one entry of the server's
  * postconfiguration snapshot (scf->warm_names, already filtered by
  * ngx_http_cache_turbo_warm_name_literal()). Fail-closed: no snapshot or

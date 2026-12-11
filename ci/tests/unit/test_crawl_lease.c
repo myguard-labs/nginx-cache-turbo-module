@@ -126,11 +126,12 @@ ngx_http_cache_turbo_exit_process(ngx_cycle_t *cycle)
 
 
 ngx_int_t
-ngx_http_cache_turbo_sitemap_parse(const u_char *buf, size_t len,
-    const ngx_str_t *host, ngx_http_cache_turbo_sitemap_loc_pt handler,
-    void *ctx, ngx_http_cache_turbo_sitemap_res_t *res)
+ngx_http_cache_turbo_sitemap_parse_hosts(const u_char *buf, size_t len,
+    const ngx_str_t *hosts, ngx_uint_t nhosts,
+    ngx_http_cache_turbo_sitemap_loc_pt handler, void *ctx,
+    ngx_http_cache_turbo_sitemap_res_t *res)
 {
-    TEST_UNREACHED("sitemap_parse");
+    TEST_UNREACHED("sitemap_parse_hosts");
 }
 
 
@@ -332,7 +333,9 @@ setup(const char *name, time_t interval)
     test_unit.cscf = &test_cscf;
     test_unit.lcf = &test_lcf;
     test_unit.sm = &test_sm;
-    test_unit.host = test_sm.host;
+    test_unit.hosts = &test_sm.host;
+    test_unit.nhosts = 1;
+    test_unit.host_max = test_sm.host.len;
     test_unit.sitemap_host = test_sm.host;
     test_unit.timer.handler = ngx_http_cache_turbo_crawl_unit_fire;
     test_unit.timer.data = &test_unit;

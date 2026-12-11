@@ -2110,6 +2110,21 @@ ngx_http_cache_turbo_merge_warm_sitemap(ngx_conf_t *cf,
             return NGX_CONF_ERROR;
         }
 
+        /* WS-PATH-HOST-LITERAL: a path form crawls the <loc>s on any
+         * literal server_name of this block; without one it would crawl
+         * nothing. */
+        if (!sm->url && !ngx_http_cache_turbo_warm_has_literal(
+                             ngx_http_conf_get_module_srv_conf(
+                                 cf, ngx_http_core_module)))
+        {
+            ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                "cache_turbo_warm_sitemap: path \"%V\" needs a literal "
+                "server_name in this server block (wildcard, regex and empty "
+                "names are never a crawl host) in %V:%ui",
+                &sm->value, &sm->file, sm->line);
+            return NGX_CONF_ERROR;
+        }
+
         if (ngx_http_cache_turbo_warm_unit_add(cf, conf, sm) != NGX_OK) {
             return NGX_CONF_ERROR;
         }

@@ -3195,6 +3195,9 @@ _WS_PATH_ERR = ('cache_turbo_warm_sitemap: bad path "{v}": {why}; expected a '
                 'http:// or https:// URL')
 _WS_NODIR_ERR = ('cache_turbo_warm_sitemap: path "{v}" is relative to '
                  'cache_turbo_warm_dir, which is not set here')
+_WS_NOLIT_ERR = ('cache_turbo_warm_sitemap: path "{v}" needs a literal '
+                 'server_name in this server block (wildcard, regex and empty '
+                 'names are never a crawl host)')
 
 
 def _ws_servers(ng: Nginx, *inners: str):
@@ -3376,13 +3379,38 @@ def test_warm_sitemap_path_config(ng: Nginx) -> None:
     confined like ?url_file=: relative to the effective cache_turbo_warm_dir
     (which may be declared after the directive, but must be set), judged by
     the same lexical check. An absolute value tells the user both accepted
-    forms, since /sitemap.xml is the likely mistake."""
+    forms, since /sitemap.xml is the likely mistake. WS-PATH-HOST-LITERAL:
+    its <loc> hosts are the block's literal server_names, so a block with
+    none (only regex, wildcard, leading-dot or empty names, or no
+    server_name at all) fails nginx -t; non-literal names next to a literal
+    one are ignored."""
     sm, wd = "cache_turbo_warm_sitemap", "cache_turbo_warm_dir"
     _ws_accepts(ng, "relative path with warm_dir set after the directive",
-                _ws_line(sm, "sitemap.xml"), _ws_line(wd, "warm-lists"))
+                _ws_line(sm, "sitemap.xml"), _ws_line(wd, "warm-lists"),
+                _WS_SN)
     _ws_accepts(ng, "nested relative path, location inherits warm_dir",
-                _ws_line(wd, "warm-lists"), "        location /ws {\n    "
+                _WS_SN, _ws_line(wd, "warm-lists"), "        location /ws {\n    "
                 + _ws_line(sm, "maps/sitemap.xml") + "\n        }")
+    _ws_accepts(ng, "one literal name after regex, wildcard and dot names",
+                "        server_name ~^re[0-9]+$ *.wild.example "
+                ".dot.example good.example;",
+                _ws_line(wd, "warm-lists"), _ws_line(sm, "sitemap.xml"))
+    nolit = (
+        ("regex-only server_name", "        server_name ~^re[0-9]+$ ~good;"),
+        ("wildcard and leading-dot only server_name",
+         "        server_name *.wild.example .dot.example;"),
+        ("empty server_name", '        server_name "";'),
+        ("no server_name", ""),
+    )
+    for what, names in nolit:
+        _ws_refuses(ng, f"path form, {what}",
+                    _WS_NOLIT_ERR.format(v="sitemap.xml"), names,
+                    _ws_line(wd, "warm-lists"), _ws_line(sm, "sitemap.xml"))
+    _ws_refuses(ng, "location-level path form, regex-only server_name",
+                _WS_NOLIT_ERR.format(v="maps/s.xml"),
+                "        server_name ~^re[0-9]+$;", _ws_line(wd, "warm-lists"),
+                "        location /ws {\n    "
+                + _ws_line(sm, "maps/s.xml") + "\n        }")
 
     _ws_refuses(ng, "path form without warm_dir",
                 _WS_NODIR_ERR.format(v="sitemap.xml"),
@@ -4031,7 +4059,8 @@ class _WcNode:
 
     def __init__(self, ng: Nginx, root: pathlib.Path, unit: str, *,
                  http_extra: str = "", front_extra: str = "",
-                 origin_extra: str = "", worker_connections: int = 256) -> None:
+                 origin_extra: str = "", worker_connections: int = 256,
+                 server_name: str = "warm.test") -> None:
         self.ng = ng
         self.root = root
         self.front = ng.port + PORT_OFFSETS["warm_crawl_front"]
@@ -4057,7 +4086,7 @@ class _WcNode:
             "        location / { return 200 \"page $uri\\n\"; }\n"
             f"{origin_extra}    }}\n"
             f"    server {{\n        listen 127.0.0.1:{self.front};\n"
-            f"        server_name warm.test;\n        {unit}\n"
+            f"        server_name {server_name};\n        {unit}\n"
             f"        location / {{ proxy_pass http://127.0.0.1:{self.origin}; }}\n"
             f"{front_extra}    }}\n}}\n")
 
@@ -4191,6 +4220,59 @@ def _wc_run(ng: Nginx, unit: str, files: dict, body, **kwargs) -> None:
             node.close(failed)
 
 
+def _wc_path_hosts(ng: Nginx, label: str, server_name: str,
+                   locs: list[tuple[str, str]],
+                   want: list[tuple[str, str]], dropped: int) -> None:
+    """WS-PATH-HOST-LITERAL: a path-form sitemap in a block whose
+    server_name list is `server_name`. Every <loc> on any LITERAL name of
+    the block is crawled, exact and ASCII case-insensitive, with that
+    configured name (never the document's spelling) plus the <loc>'s port
+    as Host; a <loc> on a foreign host, a prefix or extension of a literal
+    name, or a host only a regex, wildcard or leading-dot name would match
+    is dropped and counted. `locs` are (host, path) pairs, `want` the
+    (Host header, path) pairs the front listener must see, `dropped` the
+    end line's dropped_doc."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="wsc-") as directory:
+        root = pathlib.Path(directory)
+        root.chmod(0o755)
+        node = _WcNode(ng, root,
+                       "cache_turbo_warm_sitemap sitemap.xml; "
+                       f"cache_turbo_warm_dir {root}/warm; "
+                       "cache_turbo_warm_rate 50;",
+                       server_name=server_name,
+                       http_extra="    log_format h '$http_host $request_uri';",
+                       front_extra=f"        access_log {root}/front.log h;\n")
+        (root / "warm" / "sitemap.xml").write_text(
+            '<?xml version="1.0" encoding="UTF-8"?><urlset xmlns='
+            '"http://www.sitemaps.org/schemas/sitemap/0.9">'
+            + "".join(f"<url><loc>http://{host}:{node.front}{path}</loc></url>"
+                      for host, path in locs) + "</urlset>")
+        failed = True
+        try:
+            node.start()
+            assert node.wait(lambda: len(node.ends()) >= 1, 15), \
+                f"{label}: no end line"
+            time.sleep(0.5)
+            end = node.ends()
+            assert len(end) == 1 and "result=done" in end[0] \
+                and f"fetched={len(want)} " in end[0] \
+                and f"dropped_doc={dropped} " in end[0], f"{label}: end {end}"
+            front = root / "front.log"
+            seen = sorted(tuple(line.split()) for line in
+                          (front.read_text().splitlines()
+                           if front.exists() else []))
+            assert seen == sorted((f"{h}:{node.front}", p) for h, p in want), \
+                f"{label}: front saw {seen}"
+            assert sorted(node.pages()) == sorted(p for _, p in want), \
+                f"{label}: origin pages {node.pages()}"
+            node.no_alert()
+            failed = False
+        finally:
+            node.close(failed)
+
+
 def test_warm_crawl_pipeline(ng: Nginx) -> None:
     """WS-SCHEDULER: the real warm_sitemap crawl (no fault gate) against a
     recording origin in the same four-worker nginx. T1 once: each of 5 URLs is
@@ -4203,7 +4285,9 @@ def test_warm_crawl_pipeline(ng: Nginx) -> None:
     symlink is refused with its [error] and no page is fetched. WS-GZIP T10-T14
     gzip sitemaps: T10 URL form .xml.gz, T11 path form, T12 bomb (one
     GZIP_TOO_LARGE, never the plain TOO_LARGE), T13 index with one corrupt
-    gzip child (GZIP_CORRUPT, failed=1), T14 name/body mismatch both ways."""
+    gzip child (GZIP_CORRUPT, failed=1), T14 name/body mismatch both ways.
+    WS-PATH-HOST-LITERAL T15-T16: a path-form <loc> host is any literal
+    server_name of the block (_wc_path_hosts)."""
     import gzip
     import tempfile
 
@@ -4322,6 +4406,26 @@ def test_warm_crawl_pipeline(ng: Nginx) -> None:
             failed = False
         finally:
             node.close(failed)
+
+    # WS-PATH-HOST-LITERAL T15: any literal server_name of the block is a
+    # path-form <loc> host, the second one included; foreign, prefix and
+    # extension hosts stay dropped.
+    _wc_path_hosts(
+        ng, "T15", "warm.test alias.test",
+        [("warm.test", "/p/w1"), ("alias.test", "/p/a1"),
+         ("ALIAS.Test", "/p/a2"), ("foreign.test", "/p/f1"),
+         ("alias.test.evil", "/p/f2"), ("alias.tes", "/p/f3")],
+        [("warm.test", "/p/w1"), ("alias.test", "/p/a1"),
+         ("alias.test", "/p/a2")], 3)
+    # T16: regex, wildcard and leading-dot names (one first in the list) are
+    # never a crawl host; the literal names still are.
+    _wc_path_hosts(
+        ng, "T16", "~^re[0-9]+\\.test$ *.wild.test warm.test .dot.test "
+        "alias.test",
+        [("re1.test", "/p/r1"), ("x.wild.test", "/p/x1"),
+         ("y.dot.test", "/p/d1"), ("dot.test", "/p/d2"),
+         ("warm.test", "/p/w1"), ("alias.test", "/p/a1")],
+        [("warm.test", "/p/w1"), ("alias.test", "/p/a1")], 4)
 
     def t12(node):
         gz_end(node, "T12", "sitemap_failed")

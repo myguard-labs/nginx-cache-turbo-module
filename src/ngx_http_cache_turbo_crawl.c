@@ -67,9 +67,14 @@ typedef struct {
     ngx_http_core_srv_conf_t             *cscf;
     ngx_http_cache_turbo_loc_conf_t      *lcf;   /* rate, interval, max, dir */
     ngx_http_cache_turbo_warm_sitemap_t  *sm;
-    ngx_str_t                             host;  /* allowed <loc> host:
-                                                  * sm->host or the
-                                                  * server_name */
+    ngx_str_t                            *hosts;  /* allowed <loc> hosts:
+                                                   * &sm->host (URL form)
+                                                   * or every literal
+                                                   * server_name of the
+                                                   * block (path form,
+                                                   * scf->warm_names) */
+    ngx_uint_t                            nhosts;
+    size_t                                host_max;  /* longest of hosts */
     ngx_str_t                             sitemap_host;  /* Host value of the
                                                           * sitemap fetch */
     ngx_event_t                           timer; /* start/interval crawl */
@@ -79,9 +84,11 @@ typedef struct {
 
 
 /* One queued <loc>: a page (urlset) or a child sitemap (index). uri is a
- * crawl-pool copy that starts with '/'; port 0 = none in the URL. */
+ * crawl-pool copy that starts with '/'; port 0 = none in the URL; host is
+ * the configured allowed host the <loc> matched (its Host value). */
 typedef struct {
     ngx_str_t                             uri;
+    const ngx_str_t                      *host;
     in_port_t                             port;
     unsigned                              https:1;
 } ngx_http_cache_turbo_crawl_url_t;
@@ -101,8 +108,9 @@ struct ngx_http_cache_turbo_crawl_s {
     ngx_uint_t                            next_page;
     ngx_str_t                             doc;   /* sitemap being fetched,
                                                   * for logs */
-    u_char                               *host;  /* Host buffer: unit host
-                                                  * plus ":65535" */
+    u_char                               *host;  /* Host buffer: longest
+                                                  * unit host plus
+                                                  * ":65535" */
     const ngx_http_cache_turbo_sitemap_res_t  *res;  /* during a parse */
     ngx_uint_t                            sitemaps;
     ngx_uint_t                            fetched;
@@ -527,18 +535,20 @@ ngx_http_cache_turbo_crawl_url_authority(u_char *a, u_char *p, ngx_str_t *host,
  * host[:port] ending at '/', '?' or '#'). *uri points into url: the path
  * and query up to a '#' (the fragment is dropped), possibly empty or
  * starting with '?'; the caller adds the leading '/'. The host must equal
- * the allowed one, ASCII case-insensitive, a bracketed IPv6 literal as a
- * whole and the port ignored, exactly as the extractor's host rule: a
- * regressed extractor then cannot turn a foreign <loc> into a fetch of its
- * path on this vhost. NGX_DECLINED for anything else. */
+ * one of the allowed ones (*matched on OK), ASCII case-insensitive, a
+ * bracketed IPv6 literal as a whole and the port ignored, exactly as the
+ * extractor's host rule: a regressed extractor then cannot turn a foreign
+ * <loc> into a fetch of its path on this vhost. NGX_DECLINED for anything
+ * else. */
 static ngx_int_t
 ngx_http_cache_turbo_crawl_url_split(const u_char *url, size_t len,
-    const ngx_str_t *allowed, ngx_str_t *uri, in_port_t *port,
-    ngx_uint_t *https)
+    const ngx_str_t *allowed, ngx_uint_t nallowed, const ngx_str_t **matched,
+    ngx_str_t *uri, in_port_t *port, ngx_uint_t *https)
 {
     u_char      *p, *a, *last, *hash;
     size_t       skip;
     ngx_str_t    host;
+    ngx_uint_t   i;
 
     skip = ngx_http_cache_turbo_crawl_url_scheme(url, len, https);
     if (skip == 0) {
@@ -553,13 +563,25 @@ ngx_http_cache_turbo_crawl_url_split(const u_char *url, size_t len,
         p++;
     }
 
-    if (ngx_http_cache_turbo_crawl_url_authority(a, p, &host, port) != NGX_OK
-        || allowed->len == 0
-        || host.len != allowed->len
-        || ngx_strncasecmp(host.data, allowed->data, host.len) != 0)
+    if (ngx_http_cache_turbo_crawl_url_authority(a, p, &host, port)
+        != NGX_OK)
     {
         return NGX_DECLINED;
     }
+
+    for (i = 0; i < nallowed; i++) {
+        if (allowed[i].len != 0 && host.len == allowed[i].len
+            && ngx_strncasecmp(host.data, allowed[i].data, host.len) == 0)
+        {
+            break;
+        }
+    }
+
+    if (i == nallowed) {
+        return NGX_DECLINED;
+    }
+
+    *matched = &allowed[i];
 
     hash = ngx_strlchr(p, last, '#');
     uri->data = p;
@@ -585,6 +607,7 @@ ngx_http_cache_turbo_crawl_loc(void *ctx, const u_char *url, size_t len)
     in_port_t                          port;
     ngx_str_t                          uri;
     ngx_uint_t                         https, child;
+    const ngx_str_t                   *host;
     ngx_array_t                       *queue;
     ngx_http_cache_turbo_crawl_url_t  *u;
 
@@ -595,7 +618,8 @@ ngx_http_cache_turbo_crawl_loc(void *ctx, const u_char *url, size_t len)
         return NGX_OK;
     }
 
-    if (ngx_http_cache_turbo_crawl_url_split(url, len, &crawl->unit->host,
+    if (ngx_http_cache_turbo_crawl_url_split(url, len, crawl->unit->hosts,
+                                             crawl->unit->nhosts, &host,
                                              &uri, &port, &https)
         != NGX_OK)
     {
@@ -639,6 +663,7 @@ ngx_http_cache_turbo_crawl_loc(void *ctx, const u_char *url, size_t len)
 
     u->uri.data = d;
     u->uri.len = uri.len + slash;
+    u->host = host;
     u->port = port;
     u->https = https;
 
@@ -756,9 +781,10 @@ ngx_http_cache_turbo_crawl_parse(ngx_http_cache_turbo_crawl_t *crawl,
     }
 
     crawl->res = &res;
-    rc = ngx_http_cache_turbo_sitemap_parse(buf, len, &unit->host,
-                                            ngx_http_cache_turbo_crawl_loc,
-                                            crawl, &res);
+    rc = ngx_http_cache_turbo_sitemap_parse_hosts(buf, len, unit->hosts,
+                                                  unit->nhosts,
+                                                  ngx_http_cache_turbo_crawl_loc,
+                                                  crawl, &res);
     crawl->res = NULL;
 
     if (gz != NULL) {
@@ -1129,17 +1155,14 @@ ngx_http_cache_turbo_crawl_source(ngx_http_cache_turbo_crawl_t *crawl)
 
 
 /* One queued fetch: the next page, else the next child sitemap. The Host
- * value is the configured host (never the document's), with the <loc>'s
- * port when it had one (fetch.h contract). */
+ * value is the configured host the <loc> matched (never the document's
+ * spelling), with the <loc>'s port when it had one (fetch.h contract). */
 static void
 ngx_http_cache_turbo_crawl_work(ngx_http_cache_turbo_crawl_t *crawl)
 {
-    ngx_http_cache_turbo_crawl_url_t   *u;
-    ngx_http_cache_turbo_crawl_unit_t  *unit;
-    ngx_http_cache_turbo_fetch_req_t    req;
-    ngx_http_cache_turbo_fetch_pt       handler;
-
-    unit = crawl->unit;
+    ngx_http_cache_turbo_crawl_url_t  *u;
+    ngx_http_cache_turbo_fetch_req_t   req;
+    ngx_http_cache_turbo_fetch_pt      handler;
 
     if (crawl->next_page < crawl->pages.nelts) {
         u = (ngx_http_cache_turbo_crawl_url_t *) crawl->pages.elts
@@ -1166,11 +1189,10 @@ ngx_http_cache_turbo_crawl_work(ngx_http_cache_turbo_crawl_t *crawl)
     req.host.data = crawl->host;
     if (u->port != 0) {
         req.host.len = (size_t) (ngx_sprintf(crawl->host, "%V:%ui",
-                                             &unit->host,
-                                             (ngx_uint_t) u->port)
+                                             u->host, (ngx_uint_t) u->port)
                                  - crawl->host);
     } else {
-        req.host = unit->host;
+        req.host = *u->host;
     }
     req.uri = u->uri;
     req.port = u->port;
@@ -1230,7 +1252,7 @@ ngx_http_cache_turbo_crawl_start(ngx_http_cache_turbo_crawl_unit_t *unit,
                           sizeof(ngx_http_cache_turbo_crawl_url_t)) != NGX_OK
         || ngx_array_init(&crawl->children, pool, 4,
                           sizeof(ngx_http_cache_turbo_crawl_url_t)) != NGX_OK
-        || (crawl->host = ngx_pnalloc(pool, unit->host.len
+        || (crawl->host = ngx_pnalloc(pool, unit->host_max
                                             + sizeof(":65535") - 1))
            == NULL)
     {
@@ -1470,7 +1492,7 @@ ngx_http_cache_turbo_crawl_units_fill(ngx_cycle_t *cycle,
     ngx_http_core_main_conf_t *cmcf, ngx_http_cache_turbo_crawl_unit_t *unit)
 {
     u_char                              *p;
-    ngx_uint_t                           i, j;
+    ngx_uint_t                           i, j, k;
     ngx_http_core_srv_conf_t           **cscfp;
     ngx_http_cache_turbo_srv_conf_t     *scf;
     ngx_http_cache_turbo_crawl_decl_t   *decl;
@@ -1488,20 +1510,35 @@ ngx_http_cache_turbo_crawl_units_fill(ngx_cycle_t *cycle,
             unit->lcf = decl[j].lcf;
             unit->sm = decl[j].sm;
 
-            /* The allowed host and every Host value come from
-             * configuration only. */
-            unit->host = unit->sm->url ? unit->sm->host
-                                       : unit->cscf->server_name;
-            unit->sitemap_host = unit->host;
+            /* The allowed hosts and every Host value come from
+             * configuration only: a URL's own host, or every literal
+             * server_name of the block for a path form (WS-PATH-HOST-
+             * LITERAL; nginx -t refused a block without one, and none
+             * left keeps nothing). */
+            if (unit->sm->url) {
+                unit->hosts = &unit->sm->host;
+                unit->nhosts = 1;
+
+            } else if (scf->warm_names != NULL) {
+                unit->hosts = scf->warm_names->elts;
+                unit->nhosts = scf->warm_names->nelts;
+            }
+
+            for (k = 0; k < unit->nhosts; k++) {
+                unit->host_max = ngx_max(unit->host_max, unit->hosts[k].len);
+            }
+
+            unit->sitemap_host = unit->sm->host;
 
             if (unit->sm->url && unit->sm->port) {
-                p = ngx_pnalloc(cycle->pool, unit->host.len + 1
+                p = ngx_pnalloc(cycle->pool, unit->sm->host.len + 1
                                              + NGX_INT_T_LEN);
                 if (p == NULL) {
                     return NGX_ERROR;
                 }
                 unit->sitemap_host.data = p;
-                unit->sitemap_host.len = ngx_sprintf(p, "%V:%ui", &unit->host,
+                unit->sitemap_host.len = ngx_sprintf(p, "%V:%ui",
+                                             &unit->sm->host,
                                              (ngx_uint_t) unit->sm->port)
                                          - p;
             }

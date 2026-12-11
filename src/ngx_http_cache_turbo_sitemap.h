@@ -15,6 +15,10 @@
  *   - Input: buf/len (not NUL-terminated) and the allowed host (the vhost the
  *     sitemap belongs to, compared as it appears in a URL authority: an IPv6
  *     literal must be given with its brackets). An empty host keeps nothing.
+ *     sitemap_parse_hosts() takes several allowed hosts instead (a path-form
+ *     sitemap: every literal server_name of its block); a <loc> is kept when
+ *     its host equals one of them, an empty entry never matches, and no
+ *     entry at all keeps nothing.
  *   - Output: each kept URL is passed to the handler; res->kind says whether
  *     the root was <urlset> or <sitemapindex>. The extractor never fetches or
  *     recurses: the caller applies the one-level sitemap-index rule.
@@ -55,7 +59,7 @@
  *         or '\' before the first '/' after "//"; the authority ends at the
  *         first '/', '?' or '#'; it is the host, optionally followed by
  *         ':' and 1..5 digits <= 65535; the host (a bracketed IPv6 literal
- *         as a whole) must equal the allowed host exactly, ASCII
+ *         as a whole) must equal an allowed host exactly, ASCII
  *         case-insensitive;
  *       * once SITEMAP_MAX_ENTRIES URLs were kept, every later <loc> is
  *         dropped.
@@ -153,5 +157,9 @@ typedef struct {
 ngx_int_t ngx_http_cache_turbo_sitemap_parse(const u_char *buf, size_t len,
     const ngx_str_t *host, ngx_http_cache_turbo_sitemap_loc_pt handler,
     void *ctx, ngx_http_cache_turbo_sitemap_res_t *res);
+ngx_int_t ngx_http_cache_turbo_sitemap_parse_hosts(const u_char *buf,
+    size_t len, const ngx_str_t *hosts, ngx_uint_t nhosts,
+    ngx_http_cache_turbo_sitemap_loc_pt handler, void *ctx,
+    ngx_http_cache_turbo_sitemap_res_t *res);
 
 #endif /* NGX_HTTP_CACHE_TURBO_SITEMAP_H */
