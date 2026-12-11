@@ -133,6 +133,13 @@ def test_aligned_delimiter_row_is_green(tmp_path):
     assert r.returncode == 0, r.stdout
 
 
+def test_minimal_hyphen_delimiter_row_is_green(tmp_path):
+    # GFM needs only one hyphen per delimiter cell.
+    text = readme(ROWS.values()).replace("| --- | --- | --- |", "| - | - | - |")
+    r = run(tmp_path, text)
+    assert r.returncode == 0, r.stdout
+
+
 def test_two_cell_delimiter_row_is_red(tmp_path):
     text = readme(ROWS.values()).replace("| --- | --- | --- |", "| --- | --- |")
     r = run(tmp_path, text)

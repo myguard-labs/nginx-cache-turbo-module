@@ -34,7 +34,7 @@ import sys
 from pathlib import Path
 
 HEADER = re.compile(r"^\|\s*Metric\s*\|\s*Type\s*\|\s*Meaning\s*\|\s*$")
-DELIM = re.compile(r"^\|\s*:?-{3,}:?\s*\|\s*:?-{3,}:?\s*\|\s*:?-{3,}:?\s*\|\s*$")
+DELIM = re.compile(r"^\|\s*:?-+:?\s*\|\s*:?-+:?\s*\|\s*:?-+:?\s*\|\s*$")
 FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 
 
