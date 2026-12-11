@@ -120,7 +120,9 @@ its own `extract_*.sh` slicer (no hand-maintained copy):
   input-supplied and IPv6 hosts). The URL-length and entry caps (2048/2049,
   50000/50001) and the 10 MiB input cap stay in `ci/tests/unit/test_sitemap.c`.
   Layout: byte 0 selector (bits 0-1 a fixed allowed host, bits 2-3 the handler
-  mode: continue, `NGX_DONE` or `NGX_ERROR` on the first URL; bit 7 takes the
+  mode: continue, `NGX_DONE` or `NGX_ERROR` on the first URL; bits 4-5 the
+  gzip inflate cap, used only when the document starts with `1f 8b`:
+  `SITEMAP_MAX_INPUT`, 64, 4096 or 65536 bytes; bit 7 takes the
   host from the input: byte 1 its length, then the host bytes), then the
   document. Oracle (independent of the extractor's code): every kept URL is
   1..`MAX_URL` bytes with no CTL, `0x7F` or space, is `http(s)://` and its

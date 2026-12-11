@@ -64,9 +64,11 @@
  *       stops after one URL; OK has kind urlset or sitemapindex;
  *     - a NULL handler (mode 0/3) gives the same rc and counters.
  *
- * Build (see ci/fuzz/build.sh):
+ * Build (see ci/fuzz/build.sh, which first generates the two .inc files
+ * below with extract_sitemap.sh; the command needs them in this directory,
+ * and -lz for the gzip helper):
  *   clang -g -O1 -fsanitize=fuzzer,address,undefined \
- *       fuzz_sitemap.c -o fuzz_sitemap
+ *       fuzz_sitemap.c -o fuzz_sitemap -lz
  */
 
 #include <stddef.h>
