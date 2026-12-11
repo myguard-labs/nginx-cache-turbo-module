@@ -68,7 +68,7 @@ SITEMAP_GZ_GEN = $(FUZZ_DIR)/generated_sitemap_gz.inc
 .PHONY: all test check run clean
 .PHONY: check-shm check-shm-rbtree check-shm-obj check-shm-link
 .PHONY: check-frame-scan check-mc-parse check-ae-class-guard check-sitemap
-.PHONY: check-crawl-lease check-fetch-burst
+.PHONY: check-crawl-lease check-fetch-burst check-fetch-head
 .PHONY: run-shm run-shm-rbtree run-shm-obj run-shm-link
 .PHONY: run-frame-scan run-mc-parse run-ae-class-guard
 .PHONY: tsan tsan-rbtree tsan-obj tsan-link
@@ -79,7 +79,7 @@ all: check
 test: check
 
 check: check-shm check-frame-scan check-mc-parse check-ae-class-guard check-sitemap \
-       check-crawl-lease check-fetch-burst
+       check-crawl-lease check-fetch-burst check-fetch-head
 
 check-shm: check-shm-rbtree check-shm-obj check-shm-link
 	@ASAN_OPTIONS=detect_leaks=1 $(HERE)/test_shm_state.san
@@ -151,6 +151,15 @@ check-fetch-burst: unit-ngx-tree
 	    $(HERE)/test_fetch_burst.c $(HERE)/test_fetch_burst_stubs.c \
 	    $(UNIT_NGX_CORE) $(NGINX_SRC)/event/ngx_event_posted.c
 	@ASAN_OPTIONS=detect_leaks=1 $(HERE)/test_fetch_burst.san
+
+# WS-FETCH-1XX: the response head phases run the tree's real
+# ngx_http_parse.c and ngx_string.c; the stubs file drops their stubs.
+check-fetch-head: unit-ngx-tree
+	@$(UNIT_NGX_CC) -DTEST_FETCH_LINK_PARSERS -o $(HERE)/test_fetch_head.san \
+	    $(HERE)/test_fetch_head.c $(HERE)/test_fetch_burst_stubs.c \
+	    $(UNIT_NGX_CORE) $(NGINX_SRC)/event/ngx_event_posted.c \
+	    $(NGINX_SRC)/http/ngx_http_parse.c $(NGINX_SRC)/core/ngx_string.c
+	@ASAN_OPTIONS=detect_leaks=1 $(HERE)/test_fetch_head.san
 
 check-ae-class-guard:
 	@$(CC) $(CFLAGS) $(SAN) -o $(HERE)/test_ae_class_guard.san \
@@ -260,6 +269,6 @@ endif
 clean:
 	@rm -f $(HERE)/test_shm_state $(HERE)/test_shm_state.san $(HERE)/*.o $(GEN) $(SHM_SKIP_STAMP)
 	@rm -f $(HERE)/test_shm_state.tsan
-	@rm -f $(HERE)/test_frame_scan $(HERE)/test_frame_scan.san $(HERE)/test_fetch_burst.san
+	@rm -f $(HERE)/test_frame_scan $(HERE)/test_frame_scan.san $(HERE)/test_fetch_burst.san $(HERE)/test_fetch_head.san
 	@rm -f $(HERE)/test_mc_parse $(HERE)/test_mc_parse.san $(HERE)/test_crawl_lease.san
 	@rm -f $(HERE)/test_sitemap.san $(HERE)/test_sitemap_gz.san $(SITEMAP_GEN) $(SITEMAP_GZ_GEN)

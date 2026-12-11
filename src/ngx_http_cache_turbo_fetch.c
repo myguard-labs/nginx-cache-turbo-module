@@ -111,6 +111,7 @@ typedef struct {
     unsigned                             collect:1;
     unsigned                             received:1;
     unsigned                             te_chunked:1;
+    unsigned                             interim:1; /* in a 1xx head */
 #if (NGX_HTTP_SSL)
     unsigned                             tls:1;
 #endif
@@ -1212,6 +1213,17 @@ ngx_http_cache_turbo_fetch_status(ngx_http_cache_turbo_fetch_t *f)
 
     f->res.status = f->st.code;
 
+    /* An interim head (100 Continue, 103 Early Hints, ...) precedes the
+     * final one; its fields are skipped. 101 is never one: no upgrade was
+     * asked for. */
+    if (f->st.code >= 100 && f->st.code < 200
+        && f->st.code != NGX_HTTP_SWITCHING_PROTOCOLS)
+    {
+        f->interim = 1;
+        f->phase = NGX_HTTP_CACHE_TURBO_FETCH_PHASE_HEADERS;
+        return NGX_OK;
+    }
+
     /* Never follow: a 3xx Location is not even read. */
     if (f->st.code != NGX_HTTP_OK) {
         return ngx_http_cache_turbo_fetch_fail(f,
@@ -1233,7 +1245,7 @@ ngx_http_cache_turbo_fetch_headers(ngx_http_cache_turbo_fetch_t *f)
         rc = ngx_http_parse_header_line(f->r, &f->in, 1);
 
         if (rc == NGX_OK) {
-            if (f->r->invalid_header) {
+            if (f->interim || f->r->invalid_header) {
                 /* A name nginx calls invalid (e.g. holding '.') is passed
                  * through by its proxy; framing never depends on one, so
                  * skip it as ignore_invalid_headers does. */
@@ -1247,6 +1259,16 @@ ngx_http_cache_turbo_fetch_headers(ngx_http_cache_turbo_fetch_t *f)
         }
 
         if (rc == NGX_HTTP_PARSE_HEADER_DONE) {
+            if (f->interim) {
+                /* Parse the next status line after this head, in the same
+                 * buffer: never compacted, so every head byte, interim ones
+                 * included, counts against WARM_FETCH_HEADER_MAX. */
+                f->interim = 0;
+                ngx_memzero(&f->st, sizeof(ngx_http_status_t));
+                f->phase = NGX_HTTP_CACHE_TURBO_FETCH_PHASE_STATUS;
+                return NGX_OK;
+            }
+
             return ngx_http_cache_turbo_fetch_body_start(f);
         }
 
@@ -1268,14 +1290,17 @@ ngx_http_cache_turbo_fetch_process(ngx_http_cache_turbo_fetch_t *f)
 {
     ngx_int_t  rc;
 
-    if (f->phase == NGX_HTTP_CACHE_TURBO_FETCH_PHASE_STATUS) {
-        rc = ngx_http_cache_turbo_fetch_status(f);
-        if (rc != NGX_OK) {
-            return rc;
-        }
-    }
+    /* Each pass past an interim head consumed that whole head from the
+     * fixed head buffer, so the loop ends. */
+    while (f->phase != NGX_HTTP_CACHE_TURBO_FETCH_PHASE_BODY) {
 
-    if (f->phase == NGX_HTTP_CACHE_TURBO_FETCH_PHASE_HEADERS) {
+        if (f->phase == NGX_HTTP_CACHE_TURBO_FETCH_PHASE_STATUS) {
+            rc = ngx_http_cache_turbo_fetch_status(f);
+            if (rc != NGX_OK) {
+                return rc;
+            }
+        }
+
         rc = ngx_http_cache_turbo_fetch_headers(f);
         if (rc != NGX_OK) {
             return rc;
