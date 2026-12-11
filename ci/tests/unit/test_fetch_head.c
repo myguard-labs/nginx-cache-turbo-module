@@ -81,6 +81,7 @@ static int checks = 0;
 static const char                    *test_name;
 static ngx_log_t                      test_log;
 static ngx_http_request_t             test_r;
+static ngx_connection_t               test_c;
 static ngx_http_cache_turbo_fetch_t   test_f;
 static u_char                         test_in[HEAD_MAX];
 static u_char                         test_wire[4 * HEAD_MAX];
@@ -101,6 +102,7 @@ setup(const char *name)
 
     ngx_memzero(&test_f, sizeof(test_f));
     ngx_memzero(&test_r, sizeof(test_r));
+    ngx_memzero(&test_c, sizeof(test_c));
 
     test_f.pool = ngx_create_pool(4096, &test_log);
     if (test_f.pool == NULL) {
@@ -109,6 +111,10 @@ setup(const char *name)
     }
 
     test_f.log = &test_log;
+    /* --with-debug parsers log through r->connection->log, as fetch.c sets
+     * f->r->connection = c. */
+    test_c.log = &test_log;
+    test_r.connection = &test_c;
     test_f.r = &test_r;
     test_f.in.start = test_in;
     test_f.in.pos = test_in;
