@@ -13,6 +13,7 @@ import collections
 import collections.abc
 import contextlib
 import pathlib
+import shutil
 
 # Underscore-prefixed names are NOT re-exported by `import *`, so the
 # private helpers this module actually calls are imported explicitly.
@@ -3033,6 +3034,49 @@ def test_warm_url_file_rejects_hardlink(ng: Nginx, origin: Origin) -> None:
     assert s == 200 and json.loads(b)["warmed"] == 1, f"control: {s} {b!r}"
     assert wait_for(lambda: origin.hits_for(tag) == base + 1), \
         "single-link url_file never reached origin"
+
+
+def test_warm_url_file_warm_dir_loop_runtime(ng: Nginx, origin: Origin) -> None:
+    """HG-URLFILE-WARMDIR-LOOP-RUNTIME: nginx -t accepts a cache_turbo_warm_dir
+    that is a symlink loop (repairable on disk); at request time the dir open
+    fails, so ?url_file= answers a JSON 500, logs `failed at open` and fires
+    no warm fetch. Without a reload, replacing the loop by a real dir makes the
+    same call warm (control: the loop, not the location, caused the 500)."""
+    tag = f"wcf-loop-{time.time()}"
+    loop = ng.root / "warm-loop"
+    shutil.rmtree(loop, ignore_errors=True)
+    loop.unlink(missing_ok=True)
+    try:
+        loop.symlink_to(loop.name)
+        base = origin.hits_for(tag)
+        log0 = _errlog_window_start(ng)
+        s, b, h = fetch(ng.port, "/_cache_wloop?url_file=list.txt",
+                        method="POST")
+        assert s == 500, f"looped warm_dir returned {s}, expected 500: {b!r}"
+        assert "application/json" in h.get("content-type", ""), \
+            h.get("content-type")
+        assert "error" in json.loads(b), f"expected an error body, got {b!r}"
+        assert wait_for(lambda: "failed at open" in _errlog_since(ng, log0)), \
+            "no `failed at open` error-log line for the looped warm_dir"
+        time.sleep(0.2)
+        assert origin.hits_for(tag) == base, "looped warm_dir still warmed"
+
+        # control: repair on disk, no reload -> the same request warms.
+        loop.unlink()
+        loop.mkdir()
+        (loop / "list.txt").write_text(f"/wc/{tag}\n")
+        s, b, _ = fetch(ng.port, "/_cache_wloop?url_file=list.txt",
+                        method="POST")
+        assert s == 200 and json.loads(b)["warmed"] == 1, f"control: {s} {b!r}"
+        assert wait_for(lambda: origin.hits_for(tag) == base + 1), \
+            "repaired warm_dir url_file never reached origin"
+        time.sleep(0.2)
+        assert origin.hits_for(tag) == base + 1, "repaired warm fetched twice"
+    finally:
+        if loop.is_symlink():
+            loop.unlink()
+        else:
+            shutil.rmtree(loop, ignore_errors=True)
 
 
 def test_warm_dir_config_check(ng: Nginx) -> None:
