@@ -119,6 +119,13 @@ PORT_OFFSETS: dict[str, int] = {
     "admin_reload": 56,          # test_admin_stats_reload_restart() isolated server
     "admin_capacity": 58,        # test_admin_stats_capacity() stats + cache server
     "admin_capacity_origin": 59,  # test_admin_stats_capacity() static origin
+    # WS-FETCH: test_warm_fetch_* private nginx, wildcard/ssl/proxy_protocol
+    # listeners and the recording origin.
+    "warm_fetch_node": 46,
+    "warm_fetch_wild": 47,
+    "warm_fetch_tls": 48,
+    "warm_fetch_pp": 49,
+    "warm_fetch_origin": 50,
     "admin_authn": 60,           # test_admin_behind_auth_basic() isolated server
     # test_l2_redis_acl_least_privilege(): private node with a fresh worker.
     "l2_acl_node": 61,

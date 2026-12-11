@@ -2096,6 +2096,13 @@ ngx_http_cache_turbo_merge_warm_sitemap(ngx_conf_t *cf,
     }
 
     ngx_conf_merge_ptr_value(conf->warm_sitemap, prev->warm_sitemap, NULL);
+
+    /* WS-FETCH: cf->ctx->srv_conf is the server being merged, for its
+     * server-level and every nested location conf alike. */
+    if (conf->warm_sitemap != NULL) {
+        ((ngx_http_cache_turbo_srv_conf_t *) ngx_http_conf_get_module_srv_conf(
+            cf, ngx_http_cache_turbo_module))->warm_fetch = 1;
+    }
     ngx_conf_merge_sec_value(conf->warm_interval, prev->warm_interval,
                              NGX_HTTP_CACHE_TURBO_WARM_INTERVAL_DEFAULT);
     ngx_conf_merge_value(conf->warm_rate, prev->warm_rate,

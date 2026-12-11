@@ -3402,6 +3402,406 @@ def test_warm_interval_rate_config(ng: Nginx) -> None:
                     _ws_line(name, a), _ws_line(name, b))
 
 
+_WF_UA = "cache-turbo-warm (ngx_http_cache_turbo_module)"
+_WF_NOTICE = re.compile(
+    r"cache_turbo test warm fetch: server=(\S+) mode=(sitemap|page) "
+    r"outcome=(\S+) status=(\d+) bytes=(\d+) crc32=([0-9a-f]{8}|-) "
+    r"crawl=(ok|skipped|-)")
+_WF_CAP = 10 * 1024 * 1024
+
+
+class _WfOrigin:
+    """WS-FETCH: recording origin for the warm fetch client tests. Routes by
+    path; a path with a hold event parks its handler until the test sets it."""
+
+    def __init__(self, port: int) -> None:
+        import http.server
+
+        self.records: list[tuple[str, dict]] = []
+        self.holds = {name: threading.Event() for name in
+                      ("cl-over", "timeout", "abort")}
+        self.lock = threading.Lock()
+        owner = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def log_message(self, *args):
+                pass
+
+            def _send(self, status, body, length=True, extra=()):
+                self.send_response(status)
+                if length:
+                    self.send_header("Content-Length", str(len(body)))
+                for key, value in extra:
+                    self.send_header(key, value)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                with owner.lock:
+                    owner.records.append(
+                        (self.path, {k.lower(): v for k, v in self.headers.items()}))
+                try:
+                    self._route()
+                except OSError:
+                    pass
+
+            def _route(self):
+                path = self.path
+                if path in ("/ok", "/page-ok", "/wild", "/anon-fetch",
+                            "/client", "/probe"):
+                    self._send(200, _wf_body(4000))
+                elif path in ("/chunked", "/eof"):
+                    self.send_response(200)
+                    self.end_headers()           # no Content-Length: close-delimited
+                    body = _wf_body(9000)
+                    for i in range(0, len(body), 1500):
+                        self.wfile.write(body[i:i + 1500])
+                        self.wfile.flush()
+                elif path == "/max":
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(_WF_CAP))
+                    self.end_headers()
+                    for _ in range(_WF_CAP // 65536):
+                        self.wfile.write(b"m" * 65536)
+                elif path == "/redir":
+                    self._send(301, b"", extra=(("Location", "/target"),))
+                elif path == "/target":
+                    self._send(200, b"target")
+                elif path == "/404":
+                    self._send(404, b"nope")
+                elif path == "/cl-over":
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(_WF_CAP + 1))
+                    self.end_headers()
+                    self.wfile.flush()
+                    owner.holds["cl-over"].wait(30)
+                elif path == "/stream-over":
+                    self.send_response(200)
+                    self.end_headers()
+                    for _ in range(_WF_CAP // 65536):
+                        self.wfile.write(b"s" * 65536)
+                    self.wfile.write(b"s" * 65536)
+                elif path in ("/timeout", "/abort"):
+                    owner.holds[path[1:]].wait(30)
+                    self._send(200, b"late")
+                else:
+                    self._send(500, b"unrouted")
+
+        class Server(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+            request_queue_size = 64
+
+        self.server = Server(("127.0.0.1", port), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever,
+                                       daemon=True)
+        self.thread.start()
+
+    def seen(self, path: str) -> list[dict]:
+        with self.lock:
+            return [h for p, h in self.records if p == path]
+
+    def stop(self) -> None:
+        for event in self.holds.values():
+            event.set()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _wf_body(n: int) -> bytes:
+    return bytes((i * 7 + 3) % 251 for i in range(n))
+
+
+def _wf_server(names: str, node: int, origin: int, body: str,
+               extra_listen: str = "", location: str = "") -> str:
+    return (
+        f"    server {{\n        listen 127.0.0.1:{node};{extra_listen}\n"
+        f"        server_name {names};\n{body}\n"
+        "        location / {\n"
+        f"            proxy_pass http://127.0.0.1:{origin};\n"
+        "            proxy_buffering off;\n"
+        "            proxy_set_header Host $http_host;\n"
+        "            proxy_set_header X-WF-Addr $server_addr:$server_port;\n"
+        "            proxy_set_header X-WF-Conn $http_connection;\n"
+        f"{location}        }}\n    }}\n")
+
+
+def _wf_start(ng: Nginx, root: pathlib.Path, conf: str, probe_port: int):
+    import subprocess
+
+    (root / "logs").mkdir(exist_ok=True)
+    cfg = root / "nginx.conf"
+    cfg.write_text(conf)
+    command = ng.runner + [str(ng.binary), "-p", str(root), "-c", str(cfg)]
+    with (root / "stderr.log").open("w") as stderr:
+        process = spawn_group(command, stdout=subprocess.DEVNULL, stderr=stderr)
+    for _ in range(100):
+        try:
+            fetch(probe_port, "/probe")
+            return process
+        except OSError:
+            time.sleep(0.05)
+        if process.poll() is not None:
+            break
+    _stop_admin_server(process)
+    raise AssertionError("warm fetch nginx did not start:\n"
+                         + (root / "stderr.log").read_text())
+
+
+def _wf_notices(root: pathlib.Path) -> dict:
+    found = {}
+    path = root / "error.log"
+    if path.exists():
+        for m in _WF_NOTICE.finditer(path.read_text(errors="replace")):
+            found[m.group(1)] = m.groups()[1:]
+    return found
+
+
+def test_warm_fetch_loopback_outcomes(ng: Nginx) -> None:
+    """WS-FETCH: the warm fetch client, driven by the TEST_FAULTS trigger
+    cache_turbo_test_warm_fetch against a recording origin behind proxy_pass,
+    reaches every documented outcome. One nginx, one server block per case:
+    content-length and chunked and EOF-delimited bodies (crc32 matches), a
+    body of exactly 10 MiB is ok, 10 MiB+1 (declared or streamed) is
+    too_large, a 301 is a status failure that never follows Location, a 404
+    logs [error] and skips the crawl, a held response times out at the
+    configured timeout, an https URL on a plain listener and an ssl-only
+    listener are refused as tls, a proxy_protocol-only listener is
+    no_listener, a wildcard listener is reached on 127.0.0.1 at the URL's
+    port, page mode succeeds, and a graceful SIGQUIT aborts a held fetch
+    with exit 0 and no [alert]/[crit]/[emerg]."""
+    import signal
+    import tempfile
+    import zlib
+
+    load = f"load_module {ng.module};\n" if ng.module else ""
+    node = ng.port + PORT_OFFSETS["warm_fetch_node"]
+    wild = ng.port + PORT_OFFSETS["warm_fetch_wild"]
+    tls = ng.port + PORT_OFFSETS["warm_fetch_tls"]
+    pp = ng.port + PORT_OFFSETS["warm_fetch_pp"]
+    org = ng.port + PORT_OFFSETS["warm_fetch_origin"]
+
+    def sm(name: str, path: str, port: int = node, scheme: str = "http",
+           timeout: str = "") -> str:
+        return (f"        cache_turbo_warm_sitemap {scheme}://{name}:{port}{path};\n"
+                f"        cache_turbo_test_warm_fetch sitemap{timeout};")
+
+    with tempfile.TemporaryDirectory(prefix="wsf-loop-") as directory:
+        root = pathlib.Path(directory)
+        root.chmod(0o755)
+        certs = gen_tls_certs(root / "certs")
+        servers = [
+            _wf_server("wf-ok.test", node, org, sm("wf-ok.test", "/ok")),
+            _wf_server("wf-chunked.test", node, org,
+                       sm("wf-chunked.test", "/chunked")),
+            _wf_server("wf-eof.test", node, org, sm("wf-eof.test", "/eof"),
+                       location="            chunked_transfer_encoding off;\n"),
+            _wf_server("wf-max.test", node, org, sm("wf-max.test", "/max")),
+            _wf_server("wf-redir.test", node, org,
+                       sm("wf-redir.test", "/redir"),
+                       location="            proxy_redirect off;\n"),
+            _wf_server("wf-404.test", node, org, sm("wf-404.test", "/404")),
+            _wf_server("wf-clover.test", node, org,
+                       sm("wf-clover.test", "/cl-over")),
+            _wf_server("wf-streamover.test", node, org,
+                       sm("wf-streamover.test", "/stream-over")),
+            _wf_server("wf-timeout.test", node, org,
+                       sm("wf-timeout.test", "/timeout", timeout=" timeout=1000ms")),
+            _wf_server("wf-abort.test", node, org,
+                       sm("wf-abort.test", "/abort")),
+            _wf_server("wf-https.test", node, org,
+                       sm("wf-https.test", "/ok", scheme="https")),
+            _wf_server("wf-page.test", node, org,
+                       "        cache_turbo_test_warm_fetch page /page-ok;"),
+            _wf_server("wf-wild.test", node, org,
+                       sm("wf-wild.test", "/wild", port=wild),
+                       extra_listen=f"\n        listen 0.0.0.0:{wild};"),
+            f"    server {{\n        listen 127.0.0.1:{tls} ssl;\n"
+            f"        ssl_certificate {certs['cert']};\n"
+            f"        ssl_certificate_key {certs['key']};\n"
+            "        server_name wf-tls.test;\n"
+            + sm("wf-tls.test", "/ok", port=tls) + "\n"
+            "        location / { return 204; }\n    }\n",
+            f"    server {{\n        listen 127.0.0.1:{pp} proxy_protocol;\n"
+            "        server_name wf-pp.test;\n"
+            + sm("wf-pp.test", "/ok", port=pp) + "\n"
+            "        location / { return 204; }\n    }\n",
+        ]
+        conf = (f"{load}pid {root}/nginx.pid;\ndaemon off;\n"
+                f"worker_processes 1;\nerror_log {root}/error.log notice;\n"
+                "events {}\nhttp {\n    access_log off;\n"
+                + "".join(servers) + "}\n")
+        origin = _WfOrigin(org)
+        process = None
+        failed = True
+        try:
+            process = _wf_start(ng, root, conf, node)
+            want = {s for s in (
+                "wf-ok.test", "wf-chunked.test", "wf-eof.test", "wf-max.test",
+                "wf-redir.test", "wf-404.test", "wf-clover.test",
+                "wf-streamover.test", "wf-timeout.test", "wf-https.test",
+                "wf-page.test", "wf-wild.test", "wf-tls.test", "wf-pp.test")}
+            deadline = time.time() + 30
+            while time.time() < deadline and not want <= set(_wf_notices(root)):
+                time.sleep(0.1)
+            got = _wf_notices(root)
+            assert want <= set(got), \
+                f"missing warm fetch notices: {sorted(want - set(got))}"
+            log = (root / "error.log").read_text(errors="replace")
+
+            def case(name, mode, outcome, status=None, crawl=None):
+                g = got[name]
+                assert g[0] == mode and g[1] == outcome, \
+                    f"case {name}: want {mode}/{outcome}, got {g}"
+                if status is not None:
+                    assert int(g[2]) == status, f"case {name}: status {g[2]}"
+                if crawl is not None:
+                    assert g[5] == crawl, f"case {name}: crawl {g[5]}"
+                return g
+
+            g = case("wf-ok.test", "sitemap", "ok", 200, "ok")
+            assert int(g[3]) == 4000 and g[4] == "%08x" % zlib.crc32(_wf_body(4000)), \
+                f"case ok CL: bytes/crc32 mismatch {g}"
+            for name, size in (("wf-chunked.test", 9000), ("wf-eof.test", 9000)):
+                g = case(name, "sitemap", "ok", 200, "ok")
+                assert int(g[3]) == size and g[4] == "%08x" % zlib.crc32(_wf_body(size)), \
+                    f"case {name}: bytes/crc32 mismatch {g}"
+            g = case("wf-max.test", "sitemap", "ok", 200, "ok")
+            assert int(g[3]) == _WF_CAP, f"case exactly 10 MiB: bytes {g[3]}"
+            case("wf-redir.test", "sitemap", "status", 301, "skipped")
+            assert not origin.seen("/target"), \
+                "case 301: the client followed Location to /target"
+            case("wf-404.test", "sitemap", "status", 404, "skipped")
+            assert re.search(r"\[error\].*warm fetch of \"/404\" for server "
+                             r"\"wf-404.test\".*failed: status", log), \
+                "case 404: no [error] failure line"
+            case("wf-clover.test", "sitemap", "too_large", None, "skipped")
+            case("wf-streamover.test", "sitemap", "too_large", None, "skipped")
+            case("wf-timeout.test", "sitemap", "timeout", None, "skipped")
+            case("wf-https.test", "sitemap", "tls", None, "skipped")
+            assert re.search(r"\[error\].*for server \"wf-https.test\".*failed: tls",
+                             log), "case https-on-plain: no [error] tls line"
+            case("wf-tls.test", "sitemap", "tls", None, "skipped")
+            assert re.search(r"\[error\].*for server \"wf-tls.test\".*failed: tls",
+                             log), "case ssl-only listener: no [error] tls line"
+            case("wf-pp.test", "sitemap", "no_listener", None, "skipped")
+            assert re.search(r"\[error\].*for server \"wf-pp.test\".*failed: "
+                             r"no_listener", log), \
+                "case proxy_protocol-only: no [error] no_listener line"
+            g = case("wf-page.test", "page", "ok", 200, "-")
+            assert origin.seen("/page-ok"), "case page mode: origin saw no request"
+            wild_seen = origin.seen("/wild")
+            case("wf-wild.test", "sitemap", "ok", 200, "ok")
+            assert wild_seen and wild_seen[0]["x-wf-addr"] == f"127.0.0.1:{wild}", \
+                f"case wildcard: arrived at {wild_seen[:1]}"
+            assert wild_seen[0]["host"] == f"wf-wild.test:{wild}", \
+                f"case wildcard: Host {wild_seen[0]['host']!r}"
+            ok_seen = origin.seen("/ok")
+            assert ok_seen and ok_seen[0]["user-agent"] == _WF_UA \
+                and ok_seen[0]["x-wf-conn"] == "close", \
+                f"case ok CL: request headers {ok_seen[:1]}"
+
+            # Graceful quit: the held fetch is aborted. Every other hold is
+            # released first; the abort hold only after the notice, since
+            # nginx waits for the proxied in-flight request.
+            for name, event in origin.holds.items():
+                if name != "abort":
+                    event.set()
+            assert "wf-abort.test" not in got, "abort case finished before SIGQUIT"
+            deadline = time.time() + 10
+            while time.time() < deadline and not origin.seen("/abort"):
+                time.sleep(0.05)
+            assert origin.seen("/abort"), "case abort: fetch never reached origin"
+            process.send_signal(signal.SIGQUIT)
+            deadline = time.time() + 10
+            while time.time() < deadline and "wf-abort.test" not in _wf_notices(root):
+                time.sleep(0.05)
+            aborted = _wf_notices(root).get("wf-abort.test")
+            origin.holds["abort"].set()
+            assert aborted and aborted[1] == "aborted", \
+                f"case SIGQUIT abort: got {aborted}"
+            returncode = process.wait(timeout=15)
+            assert returncode == 0, f"case SIGQUIT abort: exit {returncode}"
+            log = (root / "error.log").read_text(errors="replace")
+            for level in ("[alert]", "[crit]", "[emerg]"):
+                assert level not in log, f"{level} in error.log:\n{log[-2000:]}"
+            failed = False
+        finally:
+            origin.stop()
+            if process is not None:
+                _stop_admin_server(process)
+            if failed:
+                log = root / "error.log"
+                print("warm fetch error.log tail:\n"
+                      + (log.read_text(errors="replace")[-3000:]
+                         if log.exists() else "<none>"))
+
+
+def test_warm_fetch_anonymous_after_client_cookie(ng: Nginx) -> None:
+    """WS-FETCH: the warm fetch is anonymous. Generation 1 has no trigger;
+    a client GET with Cookie and Authorization reaches the origin carrying
+    both. After a SIGHUP generation 2 adds the page trigger: the fetch the
+    origin then sees has no Cookie or Authorization, Host is the
+    server_name, the User-Agent is the fixed warm agent and the connection
+    is closed."""
+    import signal
+    import tempfile
+
+    load = f"load_module {ng.module};\n" if ng.module else ""
+    node = ng.port + PORT_OFFSETS["warm_fetch_node"]
+    org = ng.port + PORT_OFFSETS["warm_fetch_origin"]
+
+    def config(root: pathlib.Path, trigger: str) -> str:
+        return (f"{load}pid {root}/nginx.pid;\ndaemon off;\n"
+                f"worker_processes 1;\nerror_log {root}/error.log notice;\n"
+                "events {}\nhttp {\n    access_log off;\n"
+                + _wf_server("wf-anon.test", node, org, trigger) + "}\n")
+
+    with tempfile.TemporaryDirectory(prefix="wsf-anon-") as directory:
+        root = pathlib.Path(directory)
+        root.chmod(0o755)
+        origin = _WfOrigin(org)
+        process = None
+        failed = True
+        try:
+            process = _wf_start(ng, root, config(root, ""), node)
+            status, _, _ = fetch(node, "/client", {
+                "Host": "wf-anon.test", "Cookie": "session=secret",
+                "Authorization": "Bearer secret"})
+            assert status == 200, f"client request status {status}"
+            seen = origin.seen("/client")
+            assert seen and seen[0].get("cookie") == "session=secret" \
+                and seen[0].get("authorization") == "Bearer secret", \
+                f"client credentials did not reach the origin: {seen}"
+            assert not origin.seen("/anon-fetch"), "fetch ran without a trigger"
+
+            (root / "nginx.conf").write_text(config(
+                root, "        cache_turbo_test_warm_fetch page /anon-fetch;"))
+            process.send_signal(signal.SIGHUP)
+            deadline = time.time() + 15
+            while time.time() < deadline and not origin.seen("/anon-fetch"):
+                time.sleep(0.05)
+            fetched = origin.seen("/anon-fetch")
+            assert fetched, "generation 2 never fetched /anon-fetch"
+            h = fetched[0]
+            assert "cookie" not in h, f"warm fetch carried Cookie: {h}"
+            assert "authorization" not in h, f"warm fetch carried Authorization: {h}"
+            assert h["host"] == "wf-anon.test", f"Host {h['host']!r}"
+            assert h["user-agent"] == _WF_UA, f"User-Agent {h['user-agent']!r}"
+            assert h["x-wf-conn"] == "close", f"Connection {h['x-wf-conn']!r}"
+            failed = False
+        finally:
+            origin.stop()
+            if process is not None:
+                _stop_admin_server(process)
+            if failed:
+                log = root / "error.log"
+                print("warm fetch anon error.log tail:\n"
+                      + (log.read_text(errors="replace")[-3000:]
+                         if log.exists() else "<none>"))
+
+
 def test_warm_strips_key_cookie(ng: Nginx, origin: Origin) -> None:
     """B-S4: a warm subrequest fetches ANONYMOUSLY even when the admin POST
     carries a segment/key cookie.

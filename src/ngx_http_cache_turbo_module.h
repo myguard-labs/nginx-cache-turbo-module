@@ -624,6 +624,19 @@ typedef char ngx_http_cache_turbo_brk_probe_layout_assert
 #define NGX_HTTP_CACHE_TURBO_WARM_RATE_DEFAULT       1
 #define NGX_HTTP_CACHE_TURBO_WARM_RATE_CEILING    1000
 
+/* Loopback warm fetch (WS-FETCH, ngx_http_cache_turbo_fetch.c). One deadline
+ * covers connect + read: 60 s is nginx's own proxy_read_timeout default. A
+ * page past PAGE_MAX could never be stored (the cache_turbo_max_size
+ * ceiling), so the fetch stops reading there. The response head (status line
+ * + headers) must fit HEADER_MAX bytes. The User-Agent is fixed so an origin
+ * can recognise (and log) the crawler. A sitemap is capped by
+ * NGX_HTTP_CACHE_TURBO_SITEMAP_MAX_INPUT (ngx_http_cache_turbo_sitemap.h). */
+#define NGX_HTTP_CACHE_TURBO_WARM_FETCH_TIMEOUT      60000
+#define NGX_HTTP_CACHE_TURBO_WARM_PAGE_MAX  NGX_HTTP_CACHE_TURBO_REDIS_MAX_VALUE
+#define NGX_HTTP_CACHE_TURBO_WARM_FETCH_HEADER_MAX   16384
+#define NGX_HTTP_CACHE_TURBO_WARM_USER_AGENT                                   \
+    "cache-turbo-warm (ngx_http_cache_turbo_module)"
+
 /* cache_turbo_warm_sitemap <path | same-host URL> (WS-DIRECTIVES), parsed by
  * ngx_http_cache_turbo_warm_sitemap() and judged against this server block's
  * server_name list / cache_turbo_warm_dir at merge time. */
@@ -1685,6 +1698,18 @@ typedef struct {
 
 typedef struct {
     ngx_str_t                vhost_override;
+
+    /* WS-FETCH: this server's usable loopback listeners, resolved once at
+     * postconfiguration by ngx_http_cache_turbo_fetch_listen_init() for a
+     * server with warm_fetch set (any of its locations has a
+     * cache_turbo_warm_sitemap). NULL = no listener was collected. */
+    struct ngx_http_cache_turbo_warm_listen_s  *warm_listen;
+    unsigned                 warm_fetch:1;
+#if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
+    && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
+    /* cache_turbo_test_warm_fetch: one fetch from worker 0 at start. */
+    struct ngx_http_cache_turbo_test_fetch_s   *test_fetch;
+#endif
 } ngx_http_cache_turbo_srv_conf_t;
 
 

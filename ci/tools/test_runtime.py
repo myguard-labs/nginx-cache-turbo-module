@@ -408,6 +408,9 @@ def run_all(ng: Nginx, origin: Origin,
     test_warm_sitemap_url_syntax_refused(ng)
     test_warm_sitemap_path_config(ng)
     test_warm_interval_rate_config(ng)
+    if ng.fault_injection:  # WS-FETCH: the trigger is a TEST_FAULTS directive
+        test_warm_fetch_loopback_outcomes(ng)
+        test_warm_fetch_anonymous_after_client_cookie(ng)
     test_warm_strips_key_cookie(ng, origin)
     test_admin_warm_rebuilds_headers_from_allowlist(ng, origin)
     test_warm_rejects_traversal(ng, origin)

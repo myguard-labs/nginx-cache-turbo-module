@@ -18,6 +18,7 @@ CACHE_TURBO_SRCS="                                                       \
                   $ngx_addon_dir/src/ngx_http_cache_turbo_purge.c       \
                   $ngx_addon_dir/src/ngx_http_cache_turbo_probe.c       \
                   $ngx_addon_dir/src/ngx_http_cache_turbo_sitemap.c     \
+                  $ngx_addon_dir/src/ngx_http_cache_turbo_fetch.c       \
                   "
 
 # nginx-module-testkit probe integration.
@@ -53,6 +54,7 @@ CACHE_TURBO_DEPS="                                                      \
                   $ngx_addon_dir/src/ngx_http_cache_turbo_stats_schema.h \
                   $ngx_addon_dir/src/ngx_http_cache_turbo_negotiate.h  \
                   $ngx_addon_dir/src/ngx_http_cache_turbo_sitemap.h    \
+                  $ngx_addon_dir/src/ngx_http_cache_turbo_fetch.h      \
                   "
 
 # This module captures the upstream response body, so it depends on the

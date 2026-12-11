@@ -76,9 +76,10 @@ import test_runtime_base as base
 # HG-MINUSES-STATUS-EXPIRED registers test_min_uses_status_is_miss: 643 -> 644.
 # HG-CARD-BYPASS-STORE-FLOOD registers test_bypass_store_flood_bounded: 644 -> 645.
 # WS-DIRECTIVES registers 4 warm_sitemap/_interval/_rate config tests: 645 -> 649.
+# WS-FETCH registers 2 TEST_FAULTS warm fetch client tests: 649 -> 651.
 ROSTER = {
-    "count": 649,
-    "sha256": "9cfa5081928b4b5b8de325230b392f9e27098e1c60750859153b2acb63773163",
+    "count": 651,
+    "sha256": "98a4bea25f7f0e84cae1db31e1496c934ad614b24dff9a2ac7946a06e50b9d77",
 }
 
 PROBE = r"""

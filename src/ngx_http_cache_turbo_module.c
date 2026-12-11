@@ -19,6 +19,7 @@
 
 #include "ngx_http_cache_turbo_module.h"
 #include "ngx_http_cache_turbo_internal.h"
+#include "ngx_http_cache_turbo_fetch.h"
 
 /* R5-1 (perf-microtier-hitpath): default-hide every symbol this TU defines
  * so a module-internal call becomes a direct call instead of a PLT-indirect
@@ -740,6 +741,15 @@ static ngx_command_t  ngx_http_cache_turbo_commands[] = {
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_cache_turbo_loc_conf_t, test_midbody_abort),
       NULL },
+
+    /* WS-FETCH: one loopback warm fetch from worker 0 at start; see
+     * ngx_http_cache_turbo_fetch.c. */
+    { ngx_string("cache_turbo_test_warm_fetch"),
+      NGX_HTTP_SRV_CONF|NGX_CONF_TAKE123,
+      ngx_http_cache_turbo_test_warm_fetch,
+      NGX_HTTP_SRV_CONF_OFFSET,
+      0,
+      NULL },
 #endif
 
 /* testkit probe. Guarded by the same macro as its implementation file: in a
@@ -790,7 +800,12 @@ ngx_module_t  ngx_http_cache_turbo_module __attribute__((visibility("default")))
     NGX_HTTP_MODULE,                       /* module type */
     NULL,                                  /* init master */
     ngx_http_cache_turbo_shm_init_module,  /* init module */
+#if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
+    && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
+    ngx_http_cache_turbo_test_fetch_init_process, /* init process */
+#else
     NULL,                                  /* init process */
+#endif
     NULL,                                  /* init thread */
     NULL,                                  /* exit thread */
     ngx_http_cache_turbo_exit_process,     /* exit process */
@@ -5974,6 +5989,11 @@ ngx_http_cache_turbo_init(ngx_conf_t *cf)
 
     /* HG-AUTHORITY-ZONE-WARN: listeners are final here (cmcf->ports). */
     ngx_http_cache_turbo_authority_warn(cf);
+
+    /* WS-FETCH: same final listener set, resolved per warm server. */
+    if (ngx_http_cache_turbo_fetch_listen_init(cf) != NGX_OK) {
+        return NGX_ERROR;
+    }
 
 #ifdef NGX_TEST_HARNESS
     /* Register the zone_render hook with the testkit probe. Done here rather
