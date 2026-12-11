@@ -4323,6 +4323,59 @@ def test_warm_crawl_pipeline(ng: Nginx) -> None:
             {"sitemap.xml": lambda n: n.urlset(pages3)}, t15,
             worker_connections=64)
 
+    # T16 (WS-IT a, b): same-host warm then a client HIT; foreign hosts never
+    # fetched. The warm fetch goes through the caching front; the origin log
+    # is the proof of what was (not) requested.
+    def t16(node):
+        end = gz_end(node, "T16", "done")
+        assert "fetched=2 " in end and "dropped_doc=2 " in end, f"T16: end {end}"
+        assert sorted(node.pages()) == ["/p/1", "/p/2"], f"T16: pages {node.pages()}"
+        assert not [u for _, u in node.hits() if "foreign" in u], \
+            f"T16: a foreign-host loc was requested {node.hits()}"
+        before = len(node.hits())
+        for path in ("/p/1", "/p/2"):
+            status, _, headers = fetch(node.front, path,
+                                       headers={"Host": "warm.test"})
+            assert status == 200 and headers.get("x-cache") == "HIT", \
+                f"T16: client {path} not a HIT: {status} {headers}"
+        assert len(node.hits()) == before, \
+            f"T16: HITs reached the origin {node.hits()[before:]}"
+        node.no_alert()
+
+    def t16_files(n):
+        text = n.urlset(["/p/1", "/p/2"])
+        foreign = (f"<url><loc>http://evil.example:{n.front}/p/foreign1</loc></url>"
+                   f"<url><loc>http://origin.test:{n.origin}/p/foreign2</loc></url>")
+        return text.replace("</urlset>", foreign + "</urlset>")
+
+    _wc_run(ng, unit("cache_turbo_warm_rate 50;"), {"sitemap.xml": t16_files}, t16,
+            http_extra="    cache_turbo_zone name=wz 4m;\n",
+            front_extra="        location /p/ { cache_turbo wz; "
+            "cache_turbo_key $uri; cache_turbo_valid 60s; "
+            f"proxy_pass http://127.0.0.1:{ng.port + PORT_OFFSETS['warm_crawl_origin']}; }}\n")
+
+    # T17 (WS-IT g): hostile plain sitemaps refuse once and fetch no page.
+    def t17(label: str, why: str):
+        def body(node):
+            gz_end(node, label, "sitemap_failed")
+            assert not node.pages(), f"{label}: pages {node.pages()}"
+            refusals = gz_errors(node, why)
+            assert len(refusals) == 1, f"{label}: {why!r} lines {refusals}"
+            assert len([x for x in node.log().splitlines() if "[error]" in x]) == 1, \
+                f"{label}: more than one [error] line"
+            node.no_alert()
+        return body
+
+    _wc_run(ng, unit("cache_turbo_warm_rate 50;"),
+            {"sitemap.xml": lambda n: n.urlset(["/p/1"]).replace(
+                "</urlset>", " " * (11 * 1024 * 1024) + "</urlset>")},
+            t17("T17 oversize", "failed: too_large (Content-Length is larger than the cap"))
+
+    _wc_run(ng, unit("cache_turbo_warm_rate 50;"),
+            {"sitemap.xml": lambda n: n.urlset(["/p/1"]).replace(
+                "<urlset", '<!DOCTYPE urlset [<!ENTITY x "y">]><urlset', 1)},
+            t17("T17 doctype", "refused: DTD"))
+
     for case in ("path", "symlink"):
         with tempfile.TemporaryDirectory(prefix="wsc-") as directory:
             root = pathlib.Path(directory)
