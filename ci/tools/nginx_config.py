@@ -1718,6 +1718,10 @@ def _conf_01(dsn_loc, fault_loc, mc_loc, origin_port, port, redis_loc, root, sk_
     # HG-CARD-BYPASS-FLOOD: private zone so the bypasses/entries deltas are not
     # polluted by `main`'s other bypass locations.
     cache_turbo_zone name=bypcardz 1m;
+    # HG-CARD-BYPASS-STORE-FLOOD: private zone for plain cache_turbo_bypass
+    # (skips the lookup but still stores), so its entries/bypasses deltas are
+    # not polluted by `main`.
+    cache_turbo_zone name=bypstorez 1m;
     # HG-CARD-TELEMETRY: private zone so the metadata_nodes gauge and the
     # key_nodes_created counter deltas see only this test's traffic.
     cache_turbo_zone name=hgtelez 1m;
@@ -4460,6 +4464,24 @@ def _conf_11(origin_port, sr_directive) -> str:
 
         location = /_cache_bypcard {{
             cache_turbo_admin    bypcardz;
+            allow 127.0.0.1;
+            deny all;
+        }}
+
+        # HG-CARD-BYPASS-STORE-FLOOD: plain cache_turbo_bypass skips the
+        # lookup (every request reaches the origin) but still stores/refreshes
+        # one entry per key.
+        location /bypstore/ {{
+            cache_turbo               bypstorez;
+            cache_turbo_key           $uri;
+            cache_turbo_valid         30s;
+            cache_turbo_bypass        $arg_nocache;
+            add_header                X-CT-Status $cache_turbo_status always;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
+        location = /_cache_bypstore {{
+            cache_turbo_admin    bypstorez;
             allow 127.0.0.1;
             deny all;
         }}

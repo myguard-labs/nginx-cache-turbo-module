@@ -3178,6 +3178,71 @@ def test_bypass_flood_counts_match_origin(ng: Nginx, origin: Origin) -> None:
         "a cacheable request moved the bypasses counter"
 
 
+def test_bypass_store_flood_bounded(ng: Nginx, origin: Origin) -> None:
+    """HG-CARD-BYPASS-STORE-FLOOD: plain `cache_turbo_bypass` (predicate form)
+    skips the lookup but still stores/refreshes the entry, unlike
+    cache_turbo_bypass_uri. So N bypassed requests are exactly N origin
+    requests and N `bypasses` increments, while zone growth is bounded by the
+    number of DISTINCT keys, never by the request count.
+
+    /bypstore/ (private zone bypstorez, own admin endpoint) bypasses on
+    ?nocache=1. (a) N requests to ONE URL: all BYPASS, bypasses +N, origin +N,
+    entries +1. (b) a plain read of that URL is a HIT carrying the last bypass
+    body (the bypass refreshed the entry). (c) N unique bypassed URLs:
+    bypasses +N, origin +N, entries grow by exactly N more (one per distinct
+    key), not by 2N or the request count.
+
+    NEGATIVE CONTROL: dropping the cache_turbo_bypass line (nothing bypasses)
+    or swapping it for cache_turbo_bypass_uri (bypass never stores) goes red --
+    see the PR body for the observed runs."""
+    ep = "/_cache_bypstore"
+    n = 40
+    tag = f"{time.time():.6f}"
+    by0 = _admin_stat(ng, "bypasses", ep)
+    ent0 = _admin_stat(ng, "entries", ep)
+    base = origin.hits_for(f"/bs-{tag}")
+
+    same = f"/bypstore/bs-{tag}-same"
+    last = b""
+    for i in range(n):
+        s, last, h = fetch(ng.port, same + "?nocache=1")
+        assert s == 200 and h.get("x-ct-status") == "BYPASS", \
+            f"same-URL bypass {i}: {s} {h.get('x-ct-status')}"
+    assert _admin_stat(ng, "bypasses", ep) - by0 == n, \
+        f"bypasses delta {_admin_stat(ng, 'bypasses', ep) - by0} != {n}"
+    assert origin.hits_for(f"/bs-{tag}-same") == n and \
+        origin.hits_for(f"/bs-{tag}") - base == n, \
+        f"origin delta {origin.hits_for(f'/bs-{tag}') - base} != {n}"
+    # the store may land after the response is read: wait on the counter
+    assert wait_for(lambda: _admin_stat(ng, "entries", ep) - ent0 == 1), \
+        (f"one distinct key must hold exactly one entry, got delta "
+         f"{_admin_stat(ng, 'entries', ep) - ent0}")
+
+    # (b) the bypass refreshed the entry: plain read is a HIT with that body
+    s, body, h = fetch(ng.port, same)
+    assert s == 200 and h.get("x-ct-status") == "HIT", \
+        f"plain read after bypass flood: {s} {h.get('x-ct-status')}"
+    assert body == last, "bypass did not refresh the cached body"
+    assert origin.hits_for(f"/bs-{tag}") - base == n, \
+        "the plain HIT reached the origin"
+
+    # (c) N unique bypassed URLs: origin +N, entries bounded by distinct keys
+    for i in range(n):
+        s, _, h = fetch(ng.port, f"/bypstore/bs-{tag}-u{i}?nocache=1")
+        assert s == 200 and h.get("x-ct-status") == "BYPASS", \
+            f"unique bypass {i}: {s} {h.get('x-ct-status')}"
+    assert _admin_stat(ng, "bypasses", ep) - by0 == 2 * n, \
+        f"bypasses delta {_admin_stat(ng, 'bypasses', ep) - by0} != {2 * n}"
+    assert origin.hits_for(f"/bs-{tag}") - base == 2 * n, \
+        f"origin delta {origin.hits_for(f'/bs-{tag}') - base} != {2 * n}"
+    distinct = 1 + n
+    assert wait_for(lambda: _admin_stat(ng, "entries", ep) - ent0 == distinct), \
+        (f"entries delta {_admin_stat(ng, 'entries', ep) - ent0} != "
+         f"{distinct} distinct keys")
+    assert 1 <= _admin_stat(ng, "entries", ep) - ent0 <= distinct, \
+        "zone growth exceeded the number of distinct keys"
+
+
 def test_key_cookie(ng: Nginx) -> None:
     """v15: cache_turbo_key_cookie value-keys a cookie into the cache key for a
     DIY user, the same tier-3 engine the magento preset uses. Different values
