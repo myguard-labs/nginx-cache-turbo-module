@@ -1713,7 +1713,7 @@ ngx_http_cache_turbo_warm_open_beneath(const u_char *dir, u_char *rel,
     p = rel;
 
     for ( ;; ) {
-        slash = ngx_strlchr(p, p + ngx_strlen(p), '/');
+        slash = (u_char *) ngx_strchr(p, '/');
         if (slash == NULL) {
             break;
         }
