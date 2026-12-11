@@ -415,6 +415,7 @@ def run_all(ng: Nginx, origin: Origin,
     test_cold_lock_off_stampedes(ng, origin)
     test_min_uses_lock_merged_concurrent_claim(ng, origin)
     test_min_uses(ng, origin)
+    test_min_uses_status_is_miss(ng, origin)
     test_min_uses_off_by_default(ng)
     test_min_uses_band_aggressive(ng, origin)
     test_min_uses_band_balanced_is_1(ng, origin)

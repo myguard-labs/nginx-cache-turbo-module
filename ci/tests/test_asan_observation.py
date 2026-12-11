@@ -73,9 +73,10 @@ import test_runtime_base as base
 # HG-WARM-MAX-POSTED registers test_warm_max_counts_posted_failures: 640 -> 641.
 # HG-URLFILE-WARMDIR-LOOP-RUNTIME registers test_warm_url_file_warm_dir_loop_runtime: 641 -> 642.
 # STATS-SCRAPE-ORDER registers test_admin_stats_scrape_vhost_le_zone: 642 -> 643.
+# HG-MINUSES-STATUS-EXPIRED registers test_min_uses_status_is_miss: 643 -> 644.
 ROSTER = {
-    "count": 643,
-    "sha256": "76daafad1077847e0ee127d279e6bfc0c3b008ecd3bb6a81113ffa9395052927",
+    "count": 644,
+    "sha256": "cdd0e7473aaa44a0a3b0d77bf608bfe2e8a7eccdfb1f3d18a4d475c266f016d1",
 }
 
 PROBE = r"""

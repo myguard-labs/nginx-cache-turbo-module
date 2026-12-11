@@ -1960,6 +1960,7 @@ def _conf_01(dsn_loc, fault_loc, mc_loc, origin_port, port, redis_loc, root, sk_
             cache_turbo_key      $uri;
             cache_turbo_valid    30s;
             cache_turbo_min_uses 3;
+            add_header           X-CT-Status $cache_turbo_status always;
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
 
@@ -4393,6 +4394,7 @@ def _conf_11(origin_port, sr_directive) -> str:
             cache_turbo_lock          on;
             cache_turbo_lock_ttl      2s;
             cache_turbo_lock_timeout  5s;
+            add_header                X-CT-Status $cache_turbo_status always;
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
 
