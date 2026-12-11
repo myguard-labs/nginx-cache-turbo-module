@@ -319,7 +319,9 @@ or a registry-refused identity) moves only the zone counter, so the sum over
 vhosts is at most the zone `key_nodes_created`. The bound holds within every
 scrape, also while creations are in flight: a creation moves the zone counter
 before the vhost slot, and a scrape reads the vhost slots before the zone
-counter, so every slot creation it sees is already in its zone value. Label
+counter, so every slot creation it sees is already in its zone value. On 32-bit
+builds the counters are 32 bits wide and wrap, and once a counter wraps
+the bound no longer holds; 64-bit counters do not wrap in practice. Label
 the catch-all `default_server` with its own `cache_turbo_vhost` identity to
 see unknown-Host key churn per vhost.
 
@@ -399,7 +401,7 @@ The four additional counter families and their exact HELP strings are:
 | `cache_turbo_vhost_registry_drops_total` | `zone` | Canonical vhost identities refused by the bounded registry. |
 | `cache_turbo_vhost_requests_total` | `zone`, `vhost`, `result` | Cache requests by canonical vhost and result. |
 | `cache_turbo_vhost_backend_errors_total` | `zone`, `vhost`, `backend`, `reason` | Backend errors by canonical vhost, backend and reason. |
-| `cache_turbo_vhost_key_nodes_created_total` | `zone`, `vhost` | New L1 key nodes created by requests bound to the canonical vhost; in every scrape the sum over vhosts is at most cache_turbo_key_nodes_created_total. |
+| `cache_turbo_vhost_key_nodes_created_total` | `zone`, `vhost` | New L1 key nodes created by requests bound to the canonical vhost; in every scrape the sum over vhosts is at most cache_turbo_key_nodes_created_total until a counter wraps (32-bit builds only; 64-bit counters do not wrap in practice). |
 
 <!-- markdownlint-enable MD013 -->
 
