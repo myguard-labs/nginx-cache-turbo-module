@@ -59,6 +59,7 @@ ci/tools/areas/hostile_bounds.py|ci/tests/test_hostile_bounds.py	none	python3 -m
 ci/tools/areas/hostile_origin.py	build	@area hostile_origin
 ci/tools/areas/hostile_origin.py|ci/tests/test_hostile_origin.py	none	python3 -m pytest -q ci/tests/test_hostile_origin.py
 ci/tools/hostile_peer.py|ci/tests/test_hostile_peer.py	none	python3 -m pytest -q ci/tests/test_hostile_peer.py
+contrib/cache-turbo-identity-probe.py|ci/tests/test_identity_probe_transport.py	none	python3 -m pytest -q ci/tests/test_identity_probe_transport.py
 ci/tools/areas/l2.py	build	@area l2
 ci/tools/areas/policy.py	build	@area policy
 ci/tools/areas/tune.py	build	@area tune
@@ -127,6 +128,7 @@ ci/tools/check-hardening.sh|ci/tests/test_check_hardening.py	none	python3 ci/tes
 ci/tools/ci_guard_lifecycle.py|ci/tools/ci_child_observer.py|ci/tools/ci_hang_capture.py|ci/tools/ci-hang-guard.sh|ci/tests/test_guard_lifecycle.py|ci/tests/test_child_termination.py|ci/tests/test_hang_guard_capture.py|ci/tests/test_workflow_outcome.py	none	python3 -m unittest ci.tests.test_guard_lifecycle ci.tests.test_child_termination ci.tests.test_hang_guard_capture ci.tests.test_workflow_outcome
 src/ngx_http_cache_turbo_stats_schema.h|ci/tests/unit/test_stats_schema.c|ci/tests/unit/test_stats_schema.py|ci/tests/stats-contract.json	none	python3 ci/tests/unit/test_stats_schema.py
 ci/tools/areas/admin.py|ci/tests/test_admin_stats_config.py	none	python3 ci/tests/test_admin_stats_config.py
+ci/tests/stats-contract.json|src/ngx_http_cache_turbo_stats_schema.h	build	@area admin
 ci/tests/unit/test_stats_capacity.c|ci/tests/unit/test_stats_capacity.py	none	python3 ci/tests/unit/test_stats_capacity.py
 src/ngx_http_cache_turbo_negotiate.h|ci/tests/unit/test_stats_negotiate.c|ci/tests/unit/test_stats_negotiate.py	none	python3 ci/tests/unit/test_stats_negotiate.py
 src/ngx_http_cache_turbo_admin.c|src/ngx_http_cache_turbo_module.c|src/ngx_http_cache_turbo_module.h|src/ngx_http_cache_turbo_stats_schema.h|src/ngx_http_cache_turbo_negotiate.h|ci/tests/unit/test_stats_adapter.c|ci/tests/unit/test_stats_adapter.py	none	python3 ci/tests/unit/test_stats_adapter.py
