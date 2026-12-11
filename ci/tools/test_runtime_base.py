@@ -175,11 +175,13 @@ def _reap_spawned() -> None:
                     if time.monotonic() >= deadline:
                         break
                     time.sleep(0.01)
-                else:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError):
-                        pass
+                # Exit observed or deadline hit: either way the leader is
+                # still unreaped here (pgid reserved), so sweep now, before
+                # any poll()/wait() below can reap it and skip the sweep.
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
         except Exception as exc:  # noqa: BLE001 - fall through to wait/kill
             print(f"child cleanup: group sweep failed: {exc}", file=sys.stderr)
         try:

@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -271,5 +272,42 @@ def test_reap_spawned_sweeps_worker_of_exited_unreaped_master(tmp_path, monkeypa
         assert process.returncode is not None
         assert _wait_until(lambda: not _group_members(pgid)), (
             f"worker of exited master survived _reap_spawned: {_group_members(pgid)}")
+    finally:
+        _cleanup(process, pgid)
+
+
+def test_reap_spawned_sweeps_when_observe_deadline_hits_before_leader_exit(
+        tmp_path, monkeypatch):
+    """Race: the observe loop times out with the leader still alive, then the
+    leader dies before the poll()/wait() below. The sweep must already have
+    happened while the leader was unreaped, not be skipped by the reap."""
+    pidfile = tmp_path / "worker.pid"
+    process = base.spawn_group([sys.executable, "-c", MASTER, str(pidfile)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pgid = process.pid
+    try:
+        assert _wait_until(lambda: pidfile.exists() and pidfile.read_text() != "")
+        ticks = iter(range(0, 10_000_000, 1000))
+        monkeypatch.setattr(base, "time", types.SimpleNamespace(
+            monotonic=lambda: next(ticks), sleep=time.sleep))
+        real_poll = process.poll
+        state = {"first": True}
+
+        def racing_poll():
+            if state["first"]:
+                state["first"] = False
+                # leader alone dies now and becomes an unreaped zombie
+                os.kill(process.pid, signal.SIGKILL)
+                assert _wait_until(lambda: os.waitid(
+                    os.P_PID, process.pid,
+                    os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None)
+            return real_poll()
+
+        monkeypatch.setattr(process, "poll", racing_poll)
+        monkeypatch.setattr(base, "_SPAWNED", [process])
+        base._reap_spawned()
+        assert process.returncode is not None
+        assert _wait_until(lambda: not _group_members(pgid)), (
+            f"worker survived the deadline/exit race: {_group_members(pgid)}")
     finally:
         _cleanup(process, pgid)
