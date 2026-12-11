@@ -3600,8 +3600,10 @@ def test_warm_fetch_loopback_outcomes(ng: Nginx) -> None:
     configured timeout, an https URL on a plain-only block and an http URL
     on an ssl-only block are no_listener (the scheme decides the listener,
     WS-FETCH-TLS), a proxy_protocol-only listener is
-    no_listener, a wildcard listener is reached on 127.0.0.1 at the URL's
-    port, page mode succeeds, and a graceful SIGQUIT aborts a held fetch
+    no_listener, every failure after the uri check names the uri while a
+    uri that fails it logs as "" (WS-WARMFETCH-LOG-URI), a wildcard
+    listener is reached on 127.0.0.1 at the URL's port, page mode
+    succeeds, and a graceful SIGQUIT aborts a held fetch
     with exit 0 and no [alert]/[crit]/[emerg]."""
     import signal
     import tempfile
@@ -3646,6 +3648,8 @@ def test_warm_fetch_loopback_outcomes(ng: Nginx) -> None:
                        sm("wf-https.test", "/ok", scheme="https")),
             _wf_server("wf-page.test", node, org,
                        "        cache_turbo_test_warm_fetch page /page-ok;"),
+            _wf_server("wf-nouri.test", node, org,
+                       "        cache_turbo_test_warm_fetch page nouri;"),
             _wf_server("wf-badhdr.test", node, org,
                        sm("wf-badhdr.test", "/badhdr")),
             _wf_server("wf-wild.test", node, org,
@@ -3676,7 +3680,7 @@ def test_warm_fetch_loopback_outcomes(ng: Nginx) -> None:
                 "wf-redir.test", "wf-404.test", "wf-clover.test",
                 "wf-streamover.test", "wf-timeout.test", "wf-https.test",
                 "wf-page.test", "wf-badhdr.test", "wf-wild.test",
-                "wf-tls.test", "wf-pp.test")}
+                "wf-tls.test", "wf-pp.test", "wf-nouri.test")}
             deadline = time.time() + 30
             while time.time() < deadline and not want <= set(_wf_notices(root)):
                 time.sleep(0.1)
@@ -3722,17 +3726,23 @@ def test_warm_fetch_loopback_outcomes(ng: Nginx) -> None:
             case("wf-streamover.test", "sitemap", "too_large", None, "skipped")
             case("wf-timeout.test", "sitemap", "timeout", None, "skipped")
             case("wf-https.test", "sitemap", "no_listener", None, "skipped")
-            assert re.search(r"\[error\].*for server \"wf-https.test\".*failed: "
-                             r"no_listener", log), \
+            assert re.search(r"\[error\].*warm fetch of \"/ok\" for server "
+                             r"\"wf-https.test\".*failed: no_listener", log), \
                 "case https-on-plain: no [error] no_listener line"
             case("wf-tls.test", "sitemap", "no_listener", None, "skipped")
-            assert re.search(r"\[error\].*for server \"wf-tls.test\".*failed: "
-                             r"no_listener", log), \
+            assert re.search(r"\[error\].*warm fetch of \"/ok\" for server "
+                             r"\"wf-tls.test\".*failed: no_listener", log), \
                 "case ssl-only listener: no [error] no_listener line"
             case("wf-pp.test", "sitemap", "no_listener", None, "skipped")
-            assert re.search(r"\[error\].*for server \"wf-pp.test\".*failed: "
-                             r"no_listener", log), \
+            assert re.search(r"\[error\].*warm fetch of \"/ok\" for server "
+                             r"\"wf-pp.test\".*failed: no_listener", log), \
                 "case proxy_protocol-only: no [error] no_listener line"
+            # WS-WARMFETCH-LOG-URI: a uri that fails uri_ok is never named.
+            case("wf-nouri.test", "page", "invalid", None, "-")
+            assert re.search(r"\[warn\].*warm fetch of \"\" for server "
+                             r"\"wf-nouri.test\".*failed: invalid \(the uri does "
+                             r"not start", log), \
+                "case invalid uri: no [warn] invalid line with an empty uri"
             g = case("wf-page.test", "page", "ok", 200, "-")
             assert origin.seen("/page-ok"), "case page mode: origin saw no request"
             wild_seen = origin.seen("/wild")
@@ -3816,7 +3826,8 @@ def test_warm_fetch_tls(ng: Nginx) -> None:
     the test awaits), each with Host name:port, SNI = the configured host,
     TLS 1.2 or 1.3, the fixed User-Agent and Connection close; page mode over https is
     ok with SNI = the server_name; an IP-literal server_name sends no SNI;
-    a page host= that is not a literal server_name is invalid and never
+    a page host= that is not a literal server_name is invalid, names its
+    uri in the failure line and never
     reaches the origin; a server that rejects the handshake (unrecognized
     name) is a handshake failure that never reaches the origin; and a
     graceful SIGQUIT aborts a held TLS fetch with exit 0, no open socket
@@ -3934,8 +3945,9 @@ def test_warm_fetch_tls(ng: Nginx) -> None:
 
             # T4: a host that is not a literal server_name is refused.
             case("wft-gate.test", "page", "invalid", None, "-")
-            assert re.search(r"\[warn\].*for server \"wft-gate.test\".*failed: invalid",
-                             log), "T4: no [warn] invalid line"
+            assert re.search(r"\[warn\].*warm fetch of \"/gate\" for server "
+                             r"\"wft-gate.test\".*failed: invalid", log), \
+                "T4: no [warn] invalid line naming /gate"
             assert not origin.seen("/gate"), "T4: /gate reached the origin"
 
             # T5: handshake rejected by the server.

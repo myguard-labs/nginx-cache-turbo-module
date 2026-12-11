@@ -694,8 +694,6 @@ ngx_http_cache_turbo_fetch_build(ngx_http_cache_turbo_fetch_t *f,
 
     f->out_pos = p;
     p = ngx_cpymem(p, "GET ", sizeof("GET ") - 1);
-    f->uri.data = p;
-    f->uri.len = req->uri.len;
     p = ngx_cpymem(p, req->uri.data, req->uri.len);
     p = ngx_cpymem(p, " HTTP/1.1\r\nHost: ",
                    sizeof(" HTTP/1.1\r\nHost: ") - 1);
@@ -737,6 +735,34 @@ ngx_http_cache_turbo_fetch_sni(ngx_http_cache_turbo_fetch_t *f,
 #endif
 
 
+/* Checks uri and copies it to f->uri, so every later failure names it; a
+ * uri that fails the check leaves f->uri empty. A copy, not an alias: an
+ * early failure logs from f->post after fetch_start() returns, and req->uri
+ * lives no longer than that call. */
+static ngx_int_t
+ngx_http_cache_turbo_fetch_set_uri(ngx_http_cache_turbo_fetch_t *f,
+    ngx_str_t *uri)
+{
+    if (!ngx_http_cache_turbo_fetch_uri_ok(uri)) {
+        f->outcome = NGX_HTTP_CACHE_TURBO_FETCH_INVALID;
+        f->reason = "the uri does not start with \"/\", is too long or "
+                    "has a byte outside 0x21..0x7e";
+        return NGX_DECLINED;
+    }
+
+    f->uri.data = ngx_pnalloc(f->pool, uri->len);
+    if (f->uri.data == NULL) {
+        f->outcome = NGX_HTTP_CACHE_TURBO_FETCH_NOMEM;
+        return NGX_ERROR;
+    }
+
+    ngx_memcpy(f->uri.data, uri->data, uri->len);
+    f->uri.len = uri->len;
+
+    return NGX_OK;
+}
+
+
 /* Everything that can fail before connect(): outcome and reason in f. */
 static ngx_http_cache_turbo_warm_addr_t *
 ngx_http_cache_turbo_fetch_prepare(ngx_http_cache_turbo_fetch_t *f,
@@ -752,10 +778,7 @@ ngx_http_cache_turbo_fetch_prepare(ngx_http_cache_turbo_fetch_t *f,
         return NULL;
     }
 
-    if (!ngx_http_cache_turbo_fetch_uri_ok(&req->uri)) {
-        f->outcome = NGX_HTTP_CACHE_TURBO_FETCH_INVALID;
-        f->reason = "the uri does not start with \"/\", is too long or "
-                    "has a byte outside 0x21..0x7e";
+    if (ngx_http_cache_turbo_fetch_set_uri(f, &req->uri) != NGX_OK) {
         return NULL;
     }
 
