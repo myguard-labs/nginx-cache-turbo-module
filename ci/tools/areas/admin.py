@@ -152,6 +152,28 @@ def test_min_uses(ng: Nginx, origin: Origin) -> None:
         f"min_uses_skips delta {_admin_min_uses_skips(ng) - skips0} != 2"
 
 
+def test_min_uses_status_is_miss(ng: Nginx, origin: Origin) -> None:
+    """HG-MINUSES-STATUS-EXPIRED: $cache_turbo_status is MISS on every
+    below-threshold min_uses miss. The documented contract is EXPIRED = a
+    cached entry found past its serveable window, MISS = no serveable entry;
+    a body-less min_uses COUNTER node is not a cached entry, so the 2nd
+    sub-threshold miss (which finds the counter the 1st created) must not read
+    EXPIRED. Covers both the plain /minuses/ path and the lock-on merged
+    resolve_miss() path (/mmulock/). The threshold-reaching (storing) miss is
+    MISS too; the next request is the HIT. serve_reason stays '-' throughout.
+    A genuinely expired object keeps reading EXPIRED (test_status_expired)."""
+    for prefix in ("/minuses/", "/mmulock/"):
+        uri = f"{prefix}st-{time.time()}"
+        legs = []
+        for _ in range(4):
+            s, _, h = fetch(ng.port, uri)
+            assert s == 200, f"{prefix} status {s}"
+            legs.append(h.get("x-ct-status"))
+        assert legs == ["MISS", "MISS", "MISS", "HIT"], \
+            f"{prefix} X-CT-Status per leg {legs}"
+    drain_origin(origin)
+
+
 def test_min_uses_off_by_default(ng: Nginx) -> None:
     """A location with no cache_turbo_min_uses stores on the first miss (the
     feature is off by default) — proving min_uses doesn't change the baseline."""

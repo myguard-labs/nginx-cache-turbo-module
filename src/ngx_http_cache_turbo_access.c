@@ -1847,7 +1847,10 @@ ngx_http_cache_turbo_access_l1(ngx_http_request_t *r,
          * copy in Redis, so we must check L2 before the origin (issue P6).
          *
          * $cache_turbo_status: a cached entry WAS found but is past its
-         * serveable window -> EXPIRED (matches nginx $upstream_cache_status:
+         * serveable window -> EXPIRED. A body-less COUNTER node (min_uses
+         * counter / negative memo / cold-miss stub) is not a cached entry, so
+         * it leaves the status at MISS (kind, not len: see internal.h NODE_*).
+         * (matches nginx $upstream_cache_status:
          * expired-and-refetched, distinct from a true cold MISS). Overwritten
          * to HIT/STALE below if L2 holds a serveable copy.
          *
@@ -1879,7 +1882,9 @@ ngx_http_cache_turbo_access_l1(ngx_http_request_t *r,
          * this module exists to smooth over. A possibly-stale cached variant
          * must always beat a 503; revalidation is a correctness improvement
          * on the healthy path only, never a reason to fail closed. */
-        ctx->status = NGX_HTTP_CACHE_TURBO_ST_EXPIRED;
+        if (ctn->kind != NGX_HTTP_CACHE_TURBO_NODE_COUNTER) {
+            ctx->status = NGX_HTTP_CACHE_TURBO_ST_EXPIRED;
+        }
 
         ngx_http_cache_turbo_access_l1_breaker_arm(r, clcf, z, ctx, ctn,
             hash);
