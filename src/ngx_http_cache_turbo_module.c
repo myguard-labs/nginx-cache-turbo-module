@@ -628,6 +628,15 @@ static ngx_command_t  ngx_http_cache_turbo_commands[] = {
       offsetof(ngx_http_cache_turbo_loc_conf_t, test_scan_del_fail),
       NULL },
 
+    /* STATS-SCRAPE-ORDER: land one key node creation between the stats
+     * scrape's vhost and zone samples (see the loc_conf field comment). */
+    { ngx_string("cache_turbo_test_stats_mid_create"),
+      NGX_HTTP_LOC_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_FLAG,
+      ngx_conf_set_flag_slot,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      offsetof(ngx_http_cache_turbo_loc_conf_t, test_stats_mid_create),
+      NULL },
+
     /* AUD-SCAN1: lower the SCAN-del page cap so the "abandon the walk and
      * report INCOMPLETE" branch is reachable without a 268M-key keyspace. */
     { ngx_string("cache_turbo_test_scan_max_pages"),
@@ -5892,6 +5901,7 @@ ngx_http_cache_turbo_create_loc_conf(ngx_conf_t *cf)
     conf->test_midbody_abort = NGX_CONF_UNSET;
     conf->test_warm_ctx_fail = NGX_CONF_UNSET;
     conf->test_scan_del_fail = NGX_CONF_UNSET;
+    conf->test_stats_mid_create = NGX_CONF_UNSET;
 #endif
     /* shm_zone, key, redis_addr, redis_prefix default NULL via pcalloc */
 

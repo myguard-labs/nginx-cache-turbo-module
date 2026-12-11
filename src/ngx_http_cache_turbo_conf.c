@@ -1045,6 +1045,8 @@ ngx_http_cache_turbo_merge_cc_and_bypass(
                          prev->test_warm_ctx_fail, 0);
     ngx_conf_merge_value(conf->test_scan_del_fail,
                          prev->test_scan_del_fail, 0);
+    ngx_conf_merge_value(conf->test_stats_mid_create,
+                         prev->test_stats_mid_create, 0);
 #endif
 }
 

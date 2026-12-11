@@ -147,9 +147,12 @@ static void ngx_http_cache_turbo_autotune_force(ngx_http_cache_turbo_zone_t *z)
 {
     (void) z; forces++;
 }
+/* STATS-SCRAPE-ORDER: the zone sample follows the vhost sample, after the
+ * registry's zone-mutex section has been released. */
 static void snapshot(ngx_http_cache_turbo_zone_t *z, ngx_http_cache_turbo_stats_t *stats)
 {
-    (void) z; memset(stats, 0, sizeof(*stats)); snapshots++;
+    CHECK("zone-sample-after-vhost-sample", z->sh == NULL || (locks == 1 && unlocks == 1));
+    memset(stats, 0, sizeof(*stats)); snapshots++;
 }
 #include "stats_adapter_impl.h"
 

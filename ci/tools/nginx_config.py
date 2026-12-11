@@ -1464,6 +1464,9 @@ http {{
     # coverage. 4m holds both 320 KB keys plus old/new refresh generations and
     # slab overhead without turning this lifecycle test into an eviction test.
     cache_turbo_zone name=swrlcz 4m;
+    # STATS-SCRAPE-ORDER: one vhost binding (/scrz/) and no traffic, so the
+    # zone and vhost key_nodes_created only move through the scrape fault.
+    cache_turbo_zone name=scrz 64k;
     cache_turbo_zone name=at 16m;    # autotune raise/clamp/off (v4-3)
     cache_turbo_zone name=ats 16m;   # autotune safe-method isolation (ADMIN-AUTOTUNE-SAFE-METHOD)
     cache_turbo_zone name=atl 16m;   # autotune load-adaptive stale widen (v4-4)
@@ -5304,6 +5307,20 @@ def _conf_13(origin_port, root) -> str:
         }}
         location = /_cache_swrlc {{
             cache_turbo_admin swrlcz;
+            allow 127.0.0.1;
+            deny all;
+        }}
+        # STATS-SCRAPE-ORDER: /scrz/ registers the zone's only vhost slot and
+        # is never requested. /_cache_scrz lands one key node creation between
+        # the scrape's vhost and zone samples (TEST_FAULTS-only; stripped on
+        # other builds). See test_admin_stats_scrape_vhost_le_zone.
+        location /scrz/ {{
+            cache_turbo          scrz;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+        location = /_cache_scrz {{
+            cache_turbo_admin scrz;
+            cache_turbo_test_stats_mid_create on;
             allow 127.0.0.1;
             deny all;
         }}

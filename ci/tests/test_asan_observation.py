@@ -72,9 +72,10 @@ import test_runtime_base as base
 # HG-FOR-CONTROL-AUDIT-L2 registers 5 audit-line walk tests: 635 -> 640.
 # HG-WARM-MAX-POSTED registers test_warm_max_counts_posted_failures: 640 -> 641.
 # HG-URLFILE-WARMDIR-LOOP-RUNTIME registers test_warm_url_file_warm_dir_loop_runtime: 641 -> 642.
+# STATS-SCRAPE-ORDER registers test_admin_stats_scrape_vhost_le_zone: 642 -> 643.
 ROSTER = {
-    "count": 642,
-    "sha256": "cf3f9c4304a0554d11bca6630b4c4588d503d0bd66b7be4277dd1179732a1fe4",
+    "count": 643,
+    "sha256": "76daafad1077847e0ee127d279e6bfc0c3b008ecd3bb6a81113ffa9395052927",
 }
 
 PROBE = r"""
