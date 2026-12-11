@@ -4101,7 +4101,11 @@ def _wc_run(ng: Nginx, unit: str, files: dict, body, **kwargs) -> None:
         root.chmod(0o755)
         node = _WcNode(ng, root, unit, **kwargs)
         for name, text in files.items():
-            (root / "www" / name).write_text(text(node) if callable(text) else text)
+            content = text(node) if callable(text) else text
+            if isinstance(content, bytes):
+                (root / "www" / name).write_bytes(content)
+            else:
+                (root / "www" / name).write_text(content)
         failed = True
         try:
             node.start()
@@ -4120,7 +4124,13 @@ def test_warm_crawl_pipeline(ng: Nginx) -> None:
     dropped_cap=7. T4 index: only the urlset children's pages are fetched, a
     nested index is an [error] and never followed. T9 path form: a sitemap
     under warm_dir is read from disk and its pages crawled; a final-component
-    symlink is refused with its [error] and no page is fetched."""
+    symlink is refused with its [error] and no page is fetched. WS-GZIP T10-T14
+    gzip sitemaps: T10 URL form .xml.gz, T11 path form, T12 bomb (one
+    GZIP_TOO_LARGE, never the plain TOO_LARGE), T13 index with one corrupt
+    gzip child (GZIP_CORRUPT, failed=1), T14 name/body mismatch both ways."""
+    import gzip
+    import tempfile
+
     front = ng.port + PORT_OFFSETS["warm_crawl_front"]
 
     def unit(rest: str) -> str:
@@ -4184,7 +4194,116 @@ def test_warm_crawl_pipeline(ng: Nginx) -> None:
              "nested.xml": lambda n: n.index(["/c3.xml"]),
              "c3.xml": lambda n: n.urlset(["/p/c3a"])}, t4)
 
-    import tempfile
+    # WS-GZIP. The origin serves www/*.gz as stored bytes (no gzip filter).
+    gz_origin = "        location ~ \\.gz$ { root www; default_type application/gzip; }\n"
+
+    def gz_end(node, label: str, result: str) -> str:
+        assert node.wait(lambda: len(node.ends()) >= 1, 15), f"{label}: no end line"
+        time.sleep(0.5)
+        end = node.ends()
+        assert len(end) == 1 and f"result={result}" in end[0], f"{label}: end {end}"
+        return end[0]
+
+    def gz_errors(node, text: str) -> list[str]:
+        return [line for line in node.log().splitlines()
+                if "[error]" in line and text in line]
+
+    pages3 = [f"/p/{i}" for i in range(1, 4)]
+
+    def t10(node):
+        end = gz_end(node, "T10", "done")
+        assert sorted(node.pages()) == pages3, f"T10: pages {node.pages()}"
+        assert "sitemaps=1 " in end and "fetched=3 " in end, f"T10: end {end}"
+        assert not gz_errors(node, "refused"), "T10: a refusal was logged"
+        node.no_alert()
+
+    _wc_run(ng, f"cache_turbo_warm_sitemap http://warm.test:{front}/sitemap.xml.gz; "
+            "cache_turbo_warm_rate 50;",
+            {"sitemap.xml.gz":
+                lambda n: gzip.compress(n.urlset(pages3).encode(), mtime=0)},
+            t10, origin_extra=gz_origin)
+
+    # T11 path form: read from warm_dir, inflated, crawled; never fetched.
+    with tempfile.TemporaryDirectory(prefix="wsc-") as directory:
+        root = pathlib.Path(directory)
+        root.chmod(0o755)
+        node = _WcNode(ng, root,
+                       "cache_turbo_warm_sitemap sitemap.xml.gz; "
+                       f"cache_turbo_warm_dir {root}/warm; "
+                       "cache_turbo_warm_rate 50;")
+        (root / "warm" / "sitemap.xml.gz").write_bytes(
+            gzip.compress(node.urlset(pages3).encode(), mtime=0))
+        failed = True
+        try:
+            node.start()
+            end = gz_end(node, "T11", "done")
+            assert sorted(node.pages()) == pages3, f"T11: pages {node.pages()}"
+            assert "sitemaps=1 " in end, f"T11: end {end}"
+            assert not [u for _, u in node.hits()
+                        if u.endswith((".xml", ".gz"))], \
+                "T11: the origin was asked for the sitemap"
+            node.no_alert()
+            failed = False
+        finally:
+            node.close(failed)
+
+    def t12(node):
+        gz_end(node, "T12", "sitemap_failed")
+        assert not node.pages(), f"T12: pages {node.pages()}"
+        assert len(gz_errors(node, "refused: GZIP_TOO_LARGE")) == 1, \
+            f"T12: GZIP_TOO_LARGE lines {gz_errors(node, 'refused')}"
+        assert "refused: TOO_LARGE" not in node.log(), "T12: plain TOO_LARGE"
+        node.no_alert()
+
+    _wc_run(ng, f"cache_turbo_warm_sitemap http://warm.test:{front}/sitemap.xml.gz; "
+            "cache_turbo_warm_rate 50;",
+            {"sitemap.xml.gz": lambda n: gzip.compress(
+                n.urlset(["/p/1"]).replace(
+                    "</urlset>", " " * (12 * 1024 * 1024) + "</urlset>").encode(),
+                mtime=0)},
+            t12, origin_extra=gz_origin)
+
+    def bad_crc(n) -> bytes:
+        blob = bytearray(gzip.compress(n.urlset(["/p/c2a"]).encode(), mtime=0))
+        blob[-8] ^= 0xFF
+        return bytes(blob)
+
+    def t13(node):
+        end = gz_end(node, "T13", "done")
+        assert sorted(node.pages()) == ["/p/c1a", "/p/c3a"], \
+            f"T13: pages {node.pages()}"
+        assert "failed=1 " in end and "sitemaps=4 " in end, f"T13: end {end}"
+        bad = gz_errors(node, "refused: GZIP_CORRUPT (incorrect data check)")
+        assert len(bad) == 1 and len(gz_errors(node, "refused")) == 1, \
+            f"T13: refusals {gz_errors(node, 'refused')}"
+        node.no_alert()
+
+    _wc_run(ng, f"cache_turbo_warm_sitemap http://warm.test:{front}/sitemap.xml; "
+            "cache_turbo_warm_rate 50;",
+            {"sitemap.xml": lambda n: n.index(
+                ["/c1.xml.gz", "/c2.xml.gz", "/c3.xml"]),
+             "c1.xml.gz": lambda n: gzip.compress(
+                 n.urlset(["/p/c1a"]).encode(), mtime=0),
+             "c2.xml.gz": bad_crc,
+             "c3.xml": lambda n: n.urlset(["/p/c3a"])},
+            t13, origin_extra=gz_origin)
+
+    # T14: the body decides, not the name.
+    def t14(node):
+        end = gz_end(node, "T14", "done")
+        assert sorted(node.pages()) == pages3, f"T14: pages {node.pages()}"
+        assert "fetched=3 " in end, f"T14: end {end}"
+        assert not gz_errors(node, "refused"), "T14: a refusal was logged"
+        node.no_alert()
+
+    _wc_run(ng, f"cache_turbo_warm_sitemap http://warm.test:{front}/sitemap.xml; "
+            "cache_turbo_warm_rate 50;",
+            {"sitemap.xml":
+                lambda n: gzip.compress(n.urlset(pages3).encode(), mtime=0)}, t14)
+    _wc_run(ng, f"cache_turbo_warm_sitemap http://warm.test:{front}/sitemap.xml.gz; "
+            "cache_turbo_warm_rate 50;",
+            {"sitemap.xml.gz": lambda n: n.urlset(pages3)}, t14,
+            origin_extra=gz_origin)
 
     for case in ("path", "symlink"):
         with tempfile.TemporaryDirectory(prefix="wsc-") as directory:

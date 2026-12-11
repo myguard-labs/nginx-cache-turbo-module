@@ -3505,6 +3505,10 @@ ngx_http_cache_turbo_warm_sitemap(ngx_conf_t *cf, ngx_command_t *cmd,
     const char                           *why;
     ngx_str_t                            *value;
     ngx_http_cache_turbo_warm_sitemap_t  *sm;
+#if !(NGX_ZLIB)
+    u_char                               *q;
+    ngx_str_t                             gzp;
+#endif
 
     if (clcf->warm_sitemap != NGX_CONF_UNSET_PTR) {
         return "is duplicate";
@@ -3544,6 +3548,32 @@ ngx_http_cache_turbo_warm_sitemap(ngx_conf_t *cf, ngx_command_t *cmd,
                 "http:// or https:// URL", &value[1], why);
         }
     }
+
+#if !(NGX_ZLIB)
+
+    /* WS-GZIP: a statically named gzip sitemap cannot be inflated without
+     * zlib. Only the name is known here (a URL's query is ignored); a gzip
+     * body under another name is refused at crawl time. */
+    gzp = sm->url ? sm->uri : sm->value;
+
+    if (sm->url) {
+        q = ngx_strlchr(gzp.data, gzp.data + gzp.len, '?');
+        if (q != NULL) {
+            gzp.len = q - gzp.data;
+        }
+    }
+
+    if (gzp.len >= sizeof(".gz") - 1
+        && ngx_strncasecmp(gzp.data + gzp.len - (sizeof(".gz") - 1),
+                           (u_char *) ".gz", sizeof(".gz") - 1) == 0)
+    {
+        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
+            "cache_turbo_warm_sitemap: \"%V\" is a gzip sitemap, but this "
+            "nginx was built without zlib (the default http_gzip_module "
+            "brings it); use an uncompressed sitemap", &value[1]);
+    }
+
+#endif
 
     clcf->warm_sitemap = sm;
 

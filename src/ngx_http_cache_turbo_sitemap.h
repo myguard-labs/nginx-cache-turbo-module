@@ -89,6 +89,40 @@
 #define NGX_HTTP_CACHE_TURBO_SITEMAP_MALFORMED    4
 #define NGX_HTTP_CACHE_TURBO_SITEMAP_ABORTED      5
 
+/*
+ * gzip sitemaps (WS-GZIP). The extractor above never sees compressed bytes:
+ * the crawler checks the first two bytes of every sitemap body (top level and
+ * index child, whatever its name) and inflates a gzip body before parsing it.
+ *
+ * ngx_http_cache_turbo_sitemap_gunzip() (ngx_http_cache_turbo_sitemap_gz.c,
+ * compiled only when nginx was built with zlib, NGX_ZLIB) inflates exactly
+ * one gzip member from in/len into out, which must hold cap + 1 bytes
+ * (cap <= 0xfffffffe). It never allocates the output; zlib allocates its own
+ * state with malloc and inflateEnd() releases it on every path. Results:
+ *   OK           one complete member, CRC and length checked, *out_len <= cap;
+ *   TOO_LARGE    len > SITEMAP_MAX_INPUT or cap too large (input refused);
+ *   GZ_TOO_LARGE the inflated size is over cap: inflation stops at the first
+ *                byte over it (*out_len == cap + 1), a gzip bomb never
+ *                inflates further;
+ *   GZ_BAD       not a valid gzip stream: a bad header, a corrupt deflate
+ *                stream, a CRC or length mismatch, a truncated stream, or any
+ *                byte after the first member (trailing data, padding or a
+ *                second member);
+ *   ABORTED      zlib could not allocate its state.
+ * *why is a static reason for the log (never NULL on a refusal).
+ * GZ_NO_ZLIB is the crawler's refusal of a gzip body when nginx was built
+ * without zlib; the helper itself never returns it.
+ */
+#define NGX_HTTP_CACHE_TURBO_SITEMAP_GZ_TOO_LARGE 6
+#define NGX_HTTP_CACHE_TURBO_SITEMAP_GZ_BAD       7
+#define NGX_HTTP_CACHE_TURBO_SITEMAP_GZ_NO_ZLIB   8
+
+#define ngx_http_cache_turbo_sitemap_is_gzip(buf, len)                       \
+    ((len) >= 2 && (buf)[0] == 0x1f && (buf)[1] == 0x8b)
+
+ngx_int_t ngx_http_cache_turbo_sitemap_gunzip(const u_char *in, size_t len,
+    u_char *out, size_t cap, size_t *out_len, const char **why);
+
 typedef ngx_int_t (*ngx_http_cache_turbo_sitemap_loc_pt)(void *ctx,
     const u_char *url, size_t len);
 

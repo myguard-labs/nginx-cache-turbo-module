@@ -97,6 +97,7 @@ ci/tests/unit/test_mc_parse
 ci/tests/unit/test_mc_parse.san
 ci/tests/unit/test_sitemap
 ci/tests/unit/test_sitemap.san
+ci/tests/unit/test_sitemap_gz.san
 
 # Fuzzing build artifacts (seed corpus IS tracked; everything else is not)
 ci/fuzz/fuzz_resp_parser
@@ -125,6 +126,7 @@ ci/fuzz/generated_mc_parser.inc
 ci/fuzz/generated_auto_classify.inc
 ci/fuzz/generated_blob.inc
 ci/fuzz/generated_sitemap.inc
+ci/fuzz/generated_sitemap_gz.inc
 ci/tests/unit/generated_shm.inc
 ci/tests/unit/generated_shm.skip
 ci/fuzz/crash-*

@@ -430,6 +430,12 @@ ngx_http_cache_turbo_crawl_refusal(ngx_int_t rc)
         return "DTD";
     case NGX_HTTP_CACHE_TURBO_SITEMAP_ROOT:
         return "ROOT";
+    case NGX_HTTP_CACHE_TURBO_SITEMAP_GZ_TOO_LARGE:
+        return "GZIP_TOO_LARGE";
+    case NGX_HTTP_CACHE_TURBO_SITEMAP_GZ_BAD:
+        return "GZIP_CORRUPT";
+    case NGX_HTTP_CACHE_TURBO_SITEMAP_GZ_NO_ZLIB:
+        return "GZIP_NO_ZLIB";
     default:
         return "MALFORMED";
     }
@@ -628,13 +634,92 @@ ngx_http_cache_turbo_crawl_loc(void *ctx, const u_char *url, size_t len)
 }
 
 
-/* The single parse entry point (WS-GZIP hooks here). Runs inside the fetch
- * handler: the collected body dies when that handler returns. name is the
- * document, for logs. */
+/* Inflate a gzip sitemap body (WS-GZIP) into a crawl-pool buffer of
+ * SITEMAP_MAX_INPUT + 1 bytes: the inflated document gets the extractor's
+ * own 10 MiB cap, and a bomb stops at the first byte over it. On OK, *buf
+ * and *len are the inflated document (a large pool allocation the caller
+ * frees with ngx_pfree()); on any refusal the reason is logged here. */
+static ngx_int_t
+ngx_http_cache_turbo_crawl_gunzip(ngx_http_cache_turbo_crawl_t *crawl,
+    ngx_str_t *name, u_char **buf, size_t *len)
+{
+    ngx_http_cache_turbo_crawl_unit_t  *unit;
+
+#if (NGX_ZLIB)
+    u_char      *out;
+    size_t       out_len;
+    ngx_int_t    rc;
+    const char  *why;
+#endif
+
+    unit = crawl->unit;
+
+#if (NGX_ZLIB)
+
+    out = ngx_pnalloc(crawl->pool, NGX_HTTP_CACHE_TURBO_SITEMAP_MAX_INPUT + 1);
+    if (out == NULL) {
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                      "cache_turbo: warm crawl of \"%V\" for server \"%V\": "
+                      "out of memory", &unit->sm->value,
+                      &unit->cscf->server_name);
+        return NGX_HTTP_CACHE_TURBO_SITEMAP_ABORTED;
+    }
+
+    rc = ngx_http_cache_turbo_sitemap_gunzip(
+             *buf, *len, out, NGX_HTTP_CACHE_TURBO_SITEMAP_MAX_INPUT,
+             &out_len, &why);
+
+    if (rc != NGX_HTTP_CACHE_TURBO_SITEMAP_OK) {
+        (void) ngx_pfree(crawl->pool, out);
+
+        if (rc == NGX_HTTP_CACHE_TURBO_SITEMAP_ABORTED) {
+            ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                          "cache_turbo: warm crawl of \"%V\" for server "
+                          "\"%V\": gunzip failed: %s", &unit->sm->value,
+                          &unit->cscf->server_name, why);
+            return rc;
+        }
+
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                      "cache_turbo: warm sitemap \"%V\" of server \"%V\" "
+                      "refused: %s (%s)", name, &unit->cscf->server_name,
+                      ngx_http_cache_turbo_crawl_refusal(rc), why);
+        return rc;
+    }
+
+    *buf = out;
+    *len = out_len;
+
+    return NGX_HTTP_CACHE_TURBO_SITEMAP_OK;
+
+#else
+
+    (void) buf;
+    (void) len;
+
+    ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                  "cache_turbo: warm sitemap \"%V\" of server \"%V\" "
+                  "refused: %s (nginx was built without zlib)", name,
+                  &unit->cscf->server_name,
+                  ngx_http_cache_turbo_crawl_refusal(
+                      NGX_HTTP_CACHE_TURBO_SITEMAP_GZ_NO_ZLIB));
+
+    return NGX_HTTP_CACHE_TURBO_SITEMAP_GZ_NO_ZLIB;
+
+#endif
+}
+
+
+/* The single parse entry point. Runs inside the fetch handler: the
+ * collected body dies when that handler returns. name is the document, for
+ * logs. A body that starts with the gzip magic is inflated first, whatever
+ * its name (WS-GZIP); the inflated copy is freed once the kept URLs have
+ * been copied into the crawl pool. */
 static ngx_int_t
 ngx_http_cache_turbo_crawl_parse(ngx_http_cache_turbo_crawl_t *crawl,
     ngx_str_t *name, u_char *buf, size_t len)
 {
+    u_char                              *gz;
     ngx_int_t                            rc;
     ngx_http_cache_turbo_crawl_unit_t   *unit;
     ngx_http_cache_turbo_sitemap_res_t   res;
@@ -642,11 +727,26 @@ ngx_http_cache_turbo_crawl_parse(ngx_http_cache_turbo_crawl_t *crawl,
     unit = crawl->unit;
     ngx_memzero(&res, sizeof(ngx_http_cache_turbo_sitemap_res_t));
 
+    gz = NULL;
+
+    if (ngx_http_cache_turbo_sitemap_is_gzip(buf, len)) {
+        rc = ngx_http_cache_turbo_crawl_gunzip(crawl, name, &buf, &len);
+        if (rc != NGX_HTTP_CACHE_TURBO_SITEMAP_OK) {
+            return rc;  /* already logged */
+        }
+        gz = buf;
+    }
+
     crawl->res = &res;
     rc = ngx_http_cache_turbo_sitemap_parse(buf, len, &unit->host,
                                             ngx_http_cache_turbo_crawl_loc,
                                             crawl, &res);
     crawl->res = NULL;
+
+    if (gz != NULL) {
+        /* the kept URLs are already copied into the crawl pool */
+        (void) ngx_pfree(crawl->pool, gz);
+    }
 
     if (rc == NGX_HTTP_CACHE_TURBO_SITEMAP_ABORTED) {
         ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
