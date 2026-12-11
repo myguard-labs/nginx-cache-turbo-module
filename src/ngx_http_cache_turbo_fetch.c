@@ -349,6 +349,35 @@ ngx_http_cache_turbo_fetch_listen_add(ngx_conf_t *cf,
 }
 
 
+/* The ONE per-name SSRF filter (WS-DIRECTIVES), applied both by the
+ * merge-time check and by the postconfiguration snapshot the runtime gate
+ * reads: 1 when sn is a literal name. Regex (`~`), wildcard (`*`) and
+ * leading-dot names are not; neither is the implicit "" name. */
+static ngx_uint_t
+ngx_http_cache_turbo_warm_name_literal(ngx_http_server_name_t *sn)
+{
+    ngx_str_t  *name = &sn->name;
+
+#if (NGX_PCRE)
+    if (sn->regex != NULL) {
+        return 0;
+    }
+#endif
+
+    return name->len != 0 && name->data[0] != '.' && name->data[0] != '~'
+           && ngx_strlchr(name->data, name->data + name->len, '*') == NULL;
+}
+
+
+/* 1 when name equals host, ASCII case-insensitively. */
+static ngx_uint_t
+ngx_http_cache_turbo_warm_name_eq(ngx_str_t *name, ngx_str_t *host)
+{
+    return name->len == host->len && host->len != 0
+           && ngx_strncasecmp(name->data, host->data, host->len) == 0;
+}
+
+
 static ngx_uint_t
 ngx_http_cache_turbo_fetch_wanted(ngx_http_core_srv_conf_t *cscf)
 {
@@ -367,8 +396,58 @@ ngx_http_cache_turbo_fetch_wanted(ngx_http_core_srv_conf_t *cscf)
 }
 
 
-/* cmcf->ports lives on cf->temp_pool and is gone after the configuration
- * is parsed; everything kept is copied into cf->pool. */
+/* Snapshot the literal server_names of every warm-fetch server into
+ * scf->warm_names (cf->pool). The ngx_str_t bytes already live on cf->pool
+ * (configuration tokens) or the cycle pool ($hostname); only the
+ * cscf->server_names array itself is on cf->temp_pool. */
+static ngx_int_t
+ngx_http_cache_turbo_fetch_names_init(ngx_conf_t *cf,
+    ngx_http_core_main_conf_t *cmcf)
+{
+    ngx_str_t                         *name;
+    ngx_uint_t                         s, i;
+    ngx_http_server_name_t            *sn;
+    ngx_http_core_srv_conf_t         **server;
+    ngx_http_cache_turbo_srv_conf_t   *scf;
+
+    server = cmcf->servers.elts;
+
+    for (s = 0; s < cmcf->servers.nelts; s++) {
+        if (!ngx_http_cache_turbo_fetch_wanted(server[s])) {
+            continue;
+        }
+
+        scf = server[s]->ctx->srv_conf[ngx_http_cache_turbo_module.ctx_index];
+        scf->warm_names = ngx_array_create(cf->pool,
+                              ngx_max(server[s]->server_names.nelts, 1),
+                              sizeof(ngx_str_t));
+        if (scf->warm_names == NULL) {
+            return NGX_ERROR;
+        }
+
+        sn = server[s]->server_names.elts;
+
+        for (i = 0; i < server[s]->server_names.nelts; i++) {
+            if (!ngx_http_cache_turbo_warm_name_literal(&sn[i])) {
+                continue;
+            }
+
+            name = ngx_array_push(scf->warm_names);
+            if (name == NULL) {
+                return NGX_ERROR;
+            }
+
+            *name = sn[i].name;
+        }
+    }
+
+    return NGX_OK;
+}
+
+
+/* cmcf->ports and every cscf->server_names live on cf->temp_pool and are
+ * gone after the configuration is parsed; everything kept is copied into
+ * cf->pool. */
 ngx_int_t
 ngx_http_cache_turbo_fetch_listen_init(ngx_conf_t *cf)
 {
@@ -380,6 +459,11 @@ ngx_http_cache_turbo_fetch_listen_init(ngx_conf_t *cf)
     ngx_http_cache_turbo_fetch_ssl_t  *ssl = NULL;
 
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
+
+    if (ngx_http_cache_turbo_fetch_names_init(cf, cmcf) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
     if (cmcf->ports == NULL) {
         return NGX_OK;
     }
@@ -455,37 +539,51 @@ ngx_http_cache_turbo_fetch_uri_ok(ngx_str_t *uri)
 }
 
 
-/* 1 when one literal server_name of cscf equals host, ASCII
- * case-insensitively (WS-DIRECTIVES SSRF guard, shared by the merge-time
- * check in ngx_http_cache_turbo_conf.c and the runtime gate in prepare).
- * Regex (`~`), wildcard (`*`) and leading-dot names never match; neither
- * does the implicit "" name, as an empty host never matches. */
+/* Merge time only: 1 when one literal server_name of cscf equals host
+ * (WS-DIRECTIVES SSRF guard, the check in ngx_http_cache_turbo_conf.c).
+ * cscf->server_names lives on cf->temp_pool, so nothing may call this once
+ * the configuration is parsed; the runtime gate uses the snapshot
+ * (ngx_http_cache_turbo_fetch_host_allowed()). */
 ngx_uint_t
 ngx_http_cache_turbo_warm_host_literal(ngx_http_core_srv_conf_t *cscf,
     ngx_str_t *host)
 {
-    ngx_str_t               *name;
     ngx_uint_t               i;
     ngx_http_server_name_t  *sn;
 
     sn = cscf->server_names.elts;
 
     for (i = 0; i < cscf->server_names.nelts; i++) {
-#if (NGX_PCRE)
-        if (sn[i].regex != NULL) {
-            continue;
-        }
-#endif
-        name = &sn[i].name;
-
-        if (name->len != host->len || name->len == 0
-            || name->data[0] == '.' || name->data[0] == '~'
-            || ngx_strlchr(name->data, name->data + name->len, '*') != NULL)
+        if (ngx_http_cache_turbo_warm_name_literal(&sn[i])
+            && ngx_http_cache_turbo_warm_name_eq(&sn[i].name, host))
         {
-            continue;
+            return 1;
         }
+    }
 
-        if (ngx_strncasecmp(name->data, host->data, host->len) == 0) {
+    return 0;
+}
+
+
+/* Runtime SSRF gate: 1 when host equals one entry of the server's
+ * postconfiguration snapshot (scf->warm_names, already filtered by
+ * ngx_http_cache_turbo_warm_name_literal()). Fail-closed: no snapshot or
+ * an empty one rejects every host. */
+static ngx_uint_t
+ngx_http_cache_turbo_fetch_host_allowed(ngx_http_cache_turbo_srv_conf_t *scf,
+    ngx_str_t *host)
+{
+    ngx_str_t   *name;
+    ngx_uint_t   i;
+
+    if (scf->warm_names == NULL) {
+        return 0;
+    }
+
+    name = scf->warm_names->elts;
+
+    for (i = 0; i < scf->warm_names->nelts; i++) {
+        if (ngx_http_cache_turbo_warm_name_eq(&name[i], host)) {
             return 1;
         }
     }
@@ -664,7 +762,10 @@ ngx_http_cache_turbo_fetch_prepare(ngx_http_cache_turbo_fetch_t *f,
      * is not a literal server_name of this block is ever sent. */
     ngx_http_cache_turbo_fetch_host_name(&req->host, &name);
 
-    if (!ngx_http_cache_turbo_warm_host_literal(f->cscf, &name)) {
+    if (!ngx_http_cache_turbo_fetch_host_allowed(
+             f->cscf->ctx->srv_conf[ngx_http_cache_turbo_module.ctx_index],
+             &name))
+    {
         f->outcome = NGX_HTTP_CACHE_TURBO_FETCH_INVALID;
         f->reason = "the Host is not a literal server_name of this server";
         return NULL;

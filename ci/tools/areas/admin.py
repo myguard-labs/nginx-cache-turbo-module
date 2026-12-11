@@ -3955,7 +3955,7 @@ class _WcNode:
 
     def __init__(self, ng: Nginx, root: pathlib.Path, unit: str, *,
                  http_extra: str = "", front_extra: str = "",
-                 origin_extra: str = "") -> None:
+                 origin_extra: str = "", worker_connections: int = 256) -> None:
         self.ng = ng
         self.root = root
         self.front = ng.port + PORT_OFFSETS["warm_crawl_front"]
@@ -3970,7 +3970,7 @@ class _WcNode:
         self.conf_text = (
             f"{load}pid {root}/nginx.pid;\ndaemon off;\n"
             f"worker_processes 4;\nerror_log {root}/error.log notice;\n"
-            "events { worker_connections 256; }\nhttp {\n"
+            f"events {{ worker_connections {worker_connections}; }}\nhttp {{\n"
             "    access_log off;\n    log_format o '$msec $request_uri';\n"
             f"{http_extra}\n"
             f"    server {{\n        listen 127.0.0.1:{self.origin};\n"
@@ -4304,6 +4304,24 @@ def test_warm_crawl_pipeline(ng: Nginx) -> None:
             "cache_turbo_warm_rate 50;",
             {"sitemap.xml.gz": lambda n: n.urlset(pages3)}, t14,
             origin_extra=gz_origin)
+
+    # T15: the runtime SSRF host gate reads a postconfiguration snapshot of
+    # the server_names, not the freed cf->temp_pool. At worker_connections 64
+    # the freed block is reused and a same-host URL-form crawl failed invalid.
+    def t15(node):
+        end = gz_end(node, "T15", "done")
+        assert "fetched=3 " in end and "failed=0" in end, f"T15: end {end}"
+        assert sorted(node.pages()) == pages3, f"T15: pages {node.pages()}"
+        urls = [u for _, u in node.hits()]
+        assert "/sitemap.xml" in urls, f"T15: sitemap not fetched {urls}"
+        assert "not a literal server_name" not in node.log(), \
+            "T15: the host gate refused the same-host sitemap"
+        node.no_alert()
+
+    _wc_run(ng, f"cache_turbo_warm_sitemap http://warm.test:{front}/sitemap.xml; "
+            "cache_turbo_warm_rate 50;",
+            {"sitemap.xml": lambda n: n.urlset(pages3)}, t15,
+            worker_connections=64)
 
     for case in ("path", "symlink"):
         with tempfile.TemporaryDirectory(prefix="wsc-") as directory:

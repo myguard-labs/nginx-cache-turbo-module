@@ -1727,6 +1727,13 @@ typedef struct {
      * cache_turbo_warm_sitemap). NULL = no listener was collected. */
     struct ngx_http_cache_turbo_warm_listen_s  *warm_listen;
 
+    /* WS-FETCH: ngx_str_t copies of this server's literal server_names,
+     * taken at postconfiguration by ngx_http_cache_turbo_fetch_listen_init()
+     * on cf->pool for a warm-fetch server. The runtime Host gate reads only
+     * this: nginx keeps cscf->server_names on cf->temp_pool, freed before
+     * the workers run. NULL or empty = every Host is rejected. */
+    ngx_array_t             *warm_names;
+
     /* WS-SCHEDULER: one ngx_http_cache_turbo_crawl_decl_t per block of this
      * server that sets cache_turbo_warm_sitemap itself (inherited copies
      * never register). Created lazily on cf->pool at merge time; NULL = no

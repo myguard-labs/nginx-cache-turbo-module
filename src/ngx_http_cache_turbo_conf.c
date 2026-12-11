@@ -2023,8 +2023,9 @@ ngx_http_cache_turbo_authority_warn(ngx_conf_t *cf)
 
 /* WS-DIRECTIVES (SSRF guard): 1 when one literal server_name of the server
  * block being merged equals the sitemap URL host, ASCII case-insensitively
- * (ngx_http_cache_turbo_warm_host_literal(), the predicate the warm fetch
- * also applies at runtime). cf->ctx->srv_conf is that server's during every
+ * (ngx_http_cache_turbo_warm_host_literal(), on the live server_names; its
+ * per-name filter also builds the scf->warm_names snapshot the warm fetch
+ * checks at runtime). cf->ctx->srv_conf is that server's during every
  * merge_loc_conf call (ngx_http_merge_servers sets it before the
  * server-level merge and ngx_http_merge_locations keeps it), so a location
  * sees its own server. Regex (`~`), wildcard (`*`) and leading-dot names
