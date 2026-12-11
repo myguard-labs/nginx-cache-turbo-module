@@ -329,7 +329,8 @@ class Workflow(unittest.TestCase):
                                            cwd=ROOT, text=True).splitlines()
 
         parts = []
-        for label, part in (("D-fuzz-a", "a"), ("D-fuzz-b", "b"), ("D-compat", "c")):
+        for label, part in (("D-fuzz-a", "a"), ("D-fuzz-b", "b"), ("D-compat", "c"),
+                            ("D-fuzz-d", "d")):
             job = next(job for job in deep.values() if job["name"] == label)
             step = next(s for s in job["steps"] if f"targets.sh specs {part}" in s.get("run", ""))
             self.assertIn("run-concurrent.sh", step["run"])

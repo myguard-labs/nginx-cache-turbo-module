@@ -1,0 +1,109 @@
+/*
+ * Copyright (C) 2026 Thijs Eilander
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Sitemap <loc> extractor (WARM-SITEMAP, row WS-EXTRACTOR).
+ *
+ * A pure function over an untrusted byte buffer: no allocation, no I/O, no
+ * nginx runtime state, no recursion. It is NOT a general XML parser; it reads
+ * just enough structure to pull the <loc> URLs out of a sitemaps.org
+ * <urlset> or <sitemapindex> document and refuses everything it does not
+ * understand. Include it after <ngx_config.h> and <ngx_core.h> (it uses only
+ * u_char, size_t, ngx_int_t, ngx_uint_t and ngx_str_t).
+ *
+ * Contract:
+ *   - Input: buf/len (not NUL-terminated) and the allowed host (the vhost the
+ *     sitemap belongs to, compared as it appears in a URL authority: an IPv6
+ *     literal must be given with its brackets). An empty host keeps nothing.
+ *   - Output: each kept URL is passed to the handler; res->kind says whether
+ *     the root was <urlset> or <sitemapindex>. The extractor never fetches or
+ *     recurses: the caller applies the one-level sitemap-index rule.
+ *   - Only a <loc> that is a direct child of a <url> (urlset) or <sitemap>
+ *     (sitemapindex) that is itself a direct child of the root is extracted.
+ *     Element names are matched exactly and case-sensitively, without a
+ *     namespace prefix (<image:loc>, <LOC> and <sm:urlset> are not <loc>,
+ *     <loc> or <urlset>). Attributes are skipped. Everything else is skipped.
+ *   - Whole-document refusal (rc != OK, handler never called, res->kind may
+ *     still say what the root was):
+ *       TOO_LARGE  len > SITEMAP_MAX_INPUT;
+ *       DTD        "<!DOCTYPE" or "<!ENTITY" (ASCII case-insensitive)
+ *                  anywhere in the buffer, comments and CDATA included. No
+ *                  entity is ever expanded;
+ *       ROOT       the root element is neither <urlset> nor <sitemapindex>;
+ *       MALFORMED  any structural error: 0 bytes, no root, an unterminated
+ *                  tag / comment / CDATA / processing instruction / <loc>, a
+ *                  truncated buffer, a markup declaration other than a
+ *                  comment or CDATA, a closing tag that does not match its
+ *                  opening tag (checked for the root, entry and entry-child
+ *                  levels), an element nested inside <loc> (a nested <loc>
+ *                  included), non-whitespace text or a second element
+ *                  outside the root. The document is validated in full
+ *                  before the first handler call, so a refused document
+ *                  never yields a partial URL list.
+ *   - Per-<loc> drop (the document stays valid; counted in res):
+ *       * entities: only &amp; &lt; &gt; &quot; &apos; and numeric
+ *         references (&#N; / &#xH;, at most 8 digits) whose value is
+ *         1..0x7F are decoded; any other reference, an '&' without its ';'
+ *         and a numeric value of 0 or above 0x7F drop the <loc>;
+ *       * CDATA inside <loc> is taken literally (no entity decoding);
+ *         a comment inside <loc> is skipped;
+ *       * ASCII whitespace around the decoded URL is trimmed; whitespace
+ *         inside it, a control byte (< 0x20 or 0x7F) or an empty result
+ *         drops it;
+ *       * a decoded URL longer than SITEMAP_MAX_URL bytes is dropped;
+ *       * host rule: scheme http:// or https:// (case-insensitive); no '@'
+ *         or '\' before the first '/' after "//"; the authority ends at the
+ *         first '/', '?' or '#'; it is the host, optionally followed by
+ *         ':' and 1..5 digits <= 65535; the host (a bracketed IPv6 literal
+ *         as a whole) must equal the allowed host exactly, ASCII
+ *         case-insensitive;
+ *       * once SITEMAP_MAX_ENTRIES URLs were kept, every later <loc> is
+ *         dropped.
+ *   - The handler gets the decoded URL in a buffer owned by the extractor,
+ *     valid only for the duration of the call; copy it to keep it. It
+ *     returns NGX_OK to continue, NGX_DONE to stop early (rc OK) or anything
+ *     else to abort (rc ABORTED).
+ *
+ * Caps (operator-reviewable): 10 MiB input and 50000 entries are the
+ * sitemaps.org protocol limits for one uncompressed sitemap; 2048 bytes per
+ * URL follows the common practical URL length limit.
+ */
+
+#ifndef NGX_HTTP_CACHE_TURBO_SITEMAP_H
+#define NGX_HTTP_CACHE_TURBO_SITEMAP_H
+
+#define NGX_HTTP_CACHE_TURBO_SITEMAP_MAX_INPUT    (10 * 1024 * 1024)
+#define NGX_HTTP_CACHE_TURBO_SITEMAP_MAX_URL      2048
+#define NGX_HTTP_CACHE_TURBO_SITEMAP_MAX_ENTRIES  50000
+
+/* res->kind */
+#define NGX_HTTP_CACHE_TURBO_SITEMAP_UNKNOWN      0
+#define NGX_HTTP_CACHE_TURBO_SITEMAP_URLSET       1
+#define NGX_HTTP_CACHE_TURBO_SITEMAP_INDEX        2
+
+/* return codes */
+#define NGX_HTTP_CACHE_TURBO_SITEMAP_OK           0
+#define NGX_HTTP_CACHE_TURBO_SITEMAP_TOO_LARGE    1
+#define NGX_HTTP_CACHE_TURBO_SITEMAP_DTD          2
+#define NGX_HTTP_CACHE_TURBO_SITEMAP_ROOT         3
+#define NGX_HTTP_CACHE_TURBO_SITEMAP_MALFORMED    4
+#define NGX_HTTP_CACHE_TURBO_SITEMAP_ABORTED      5
+
+typedef ngx_int_t (*ngx_http_cache_turbo_sitemap_loc_pt)(void *ctx,
+    const u_char *url, size_t len);
+
+typedef struct {
+    ngx_uint_t  kind;
+    ngx_uint_t  kept;          /* URLs passed to the handler */
+    ngx_uint_t  drop_host;     /* scheme, userinfo, port or host mismatch */
+    ngx_uint_t  drop_entity;   /* unsupported or unterminated reference */
+    ngx_uint_t  drop_bytes;    /* empty, inner whitespace or control byte */
+    ngx_uint_t  drop_long;     /* over SITEMAP_MAX_URL */
+    ngx_uint_t  drop_cap;      /* over SITEMAP_MAX_ENTRIES */
+} ngx_http_cache_turbo_sitemap_res_t;
+
+ngx_int_t ngx_http_cache_turbo_sitemap_parse(const u_char *buf, size_t len,
+    const ngx_str_t *host, ngx_http_cache_turbo_sitemap_loc_pt handler,
+    void *ctx, ngx_http_cache_turbo_sitemap_res_t *res);
+
+#endif /* NGX_HTTP_CACHE_TURBO_SITEMAP_H */

@@ -1,0 +1,1 @@
+@<urlset><url><loc>http://evil@example.com/</loc></url><url><loc>http://example.com@evil/</loc></url><url><loc>http://user:pw@example.com/</loc></url><url><loc>http://example.com?@evil</loc></url><url><loc>http://example.com\@evil/</loc></url></urlset>

@@ -1,4 +1,4 @@
-# sync-sha: 5de572003beef61584b37019d7b984c4b83d4b0427b753bf6497ecf43ef603f5
+# sync-sha: 1ccfa69b1fc9232ba28af1d5bd7b824e31c6174f8c2f851cf9aff07b62501ef6
 name: CI Deep
 
 # Exhaustive dynamic analysis — monthly cron + on-demand only, NEVER on PR.
@@ -7,10 +7,11 @@ name: CI Deep
 # THIS file keeps the long/exhaustive runs. CodeQL remains in codeql.yml; this
 # workflow complements it with long dynamic-analysis and scanner jobs.
 #
-# Lanes: D-soak (ASan repetitions 1-6 + abort soak), D-fuzz-a (first third of the fuzz registry
-# + coverage), D-fuzz-b (second third of the fuzz registry + scanbench + analyzer + ASan
-# repetitions 7..N, two at the default 8), D-compat (fuzz third c,
-# then all compatibility, Valgrind, testkit and full scanners). Long fuzz inputs retain their budget.
+# Lanes: D-soak (ASan repetitions 1-6 + abort soak), D-fuzz-a (first quarter of the fuzz registry
+# + coverage), D-fuzz-b (second quarter of the fuzz registry + scanbench + analyzer + ASan
+# repetitions 7..N, two at the default 8), D-compat (fuzz quarter c,
+# then all compatibility, Valgrind, testkit and full scanners), D-fuzz-d (fuzz part d, the
+# rest of the registry, only). Long fuzz inputs retain their budget.
 # Default dispatch 48038465302 met the <=125m wall (114m56s). Each lane's
 # default timeout is its largest measured job time +50% (runs 47519320963,
 # 47338317924, 48038465302); ci/tools/test_deep_lanes.py holds the samples
@@ -332,7 +333,7 @@ jobs:
     name: D-fuzz-a
     runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
     # Targets run FUZZ_JOBS (3) at a time and each gets the full fuzz_seconds,
-    # so a part of at most three targets (a third of the registry) is one
+    # so a part of at most three targets (a quarter of the registry) is one
     # wave: 14400s = 240m at the largest accepted input, plus 120m for
     # setup, corpus merge and (lane a) coverage. Default and scheduled runs
     # (3600s; inputs.* is null on schedule, which compares as 0) get the
@@ -435,8 +436,8 @@ jobs:
           # waits on all of them and fails on a non-zero exit or any crash-/
           # leak-/timeout-/oom- artifact (written as ci/fuzz/crash-<bin>-*,
           # which the upload step below globs). Logs: ci/fuzz/fuzz-logs/.
-          # Targets come from the registry ci/fuzz/targets.tsv in thirds of
-          # ceil(n/3) rows: lane a the first, lane b the second, lane c the rest,
+          # Targets come from the registry ci/fuzz/targets.tsv in quarters of
+          # ceil(n/4) rows: lanes a, b and c one quarter each, lane d the rest,
           # so a new row is always fuzzed.
           specs="$(bash targets.sh specs a)"
           [ -n "$specs" ] || { echo "::error::no fuzz targets for lane a"; exit 1; }
@@ -720,7 +721,7 @@ jobs:
     name: D-fuzz-b
     runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
     # Targets run FUZZ_JOBS (3) at a time and each gets the full fuzz_seconds,
-    # so a part of at most three targets (a third of the registry) is one
+    # so a part of at most three targets (a quarter of the registry) is one
     # wave: 14400s = 240m at the largest accepted input, plus 120m for
     # setup, corpus merge, scanbench and the analyzer, plus ASan soak repetitions
     # 7..N (two at the default 8, about 40m), so more than 8 repetitions also
@@ -847,8 +848,8 @@ jobs:
           # waits on all of them and fails on a non-zero exit or any crash-/
           # leak-/timeout-/oom- artifact (written as ci/fuzz/crash-<bin>-*,
           # which the upload step below globs). Logs: ci/fuzz/fuzz-logs/.
-          # Targets come from the registry ci/fuzz/targets.tsv in thirds of
-          # ceil(n/3) rows: lane a the first, lane b the second, lane c the rest,
+          # Targets come from the registry ci/fuzz/targets.tsv in quarters of
+          # ceil(n/4) rows: lanes a, b and c one quarter each, lane d the rest,
           # so a new row is always fuzzed.
           specs="$(bash targets.sh specs b)"
           [ -n "$specs" ] || { echo "::error::no fuzz targets for lane b"; exit 1; }
@@ -1378,8 +1379,8 @@ jobs:
           # waits on all of them and fails on a non-zero exit or any crash-/
           # leak-/timeout-/oom- artifact (written as ci/fuzz/crash-<bin>-*,
           # which the upload step below globs). Logs: ci/fuzz/fuzz-logs/.
-          # Targets come from the registry ci/fuzz/targets.tsv in thirds of
-          # ceil(n/3) rows: lane a the first, lane b the second, lane c the rest,
+          # Targets come from the registry ci/fuzz/targets.tsv in quarters of
+          # ceil(n/4) rows: lanes a, b and c one quarter each, lane d the rest,
           # so a new row is always fuzzed.
           specs="$(bash targets.sh specs c)"
           [ -n "$specs" ] || { echo "::error::no fuzz targets for lane c"; exit 1; }
@@ -2508,6 +2509,221 @@ jobs:
           GH_SERVER_URL: ${{ github.server_url }}
           GH_RUN_ID: ${{ github.run_id }}
           LANE_NAME: D-compat
+          FAILED_CHECKS: ${{ steps.verdict.outputs.failed || 'lane setup or verdict unavailable' }}
+        run: |
+          [ -n "$DISCORD_BOT_TOKEN" ] || exit 0
+          payload="$(python3 - <<'PYTHON'
+          import json
+          import os
+          prefix = f"{os.environ['GH_REPO']} — CI Deep / {os.environ['LANE_NAME']} FAILED: "
+          link = f" {os.environ['GH_SERVER_URL']}/{os.environ['GH_REPO']}/actions/runs/{os.environ['GH_RUN_ID']}"
+          checks = os.environ['FAILED_CHECKS'].split(', ')
+          # Put actual failures before prerequisite skips; the full list is in the run summary.
+          checks.sort(key=lambda check: '(skipped)' in check)
+          # Discord Create Message caps content at 2000 characters:
+          # https://docs.discord.com/developers/resources/message#create-message
+          for count in range(len(checks), -1, -1):
+              omitted = len(checks) - count
+              suffix = f"; {omitted} more checks in run summary" if omitted else ""
+              content = prefix + ', '.join(checks[:count]) + suffix + '.' + link
+              if len(content) <= 2000:
+                  break
+          else:
+              raise ValueError('Lane name and run URL exceed Discord content limit')
+          print(json.dumps({"content": content}))
+          PYTHON
+          )"
+          curl -fsS -X POST -H "Authorization: Bot $DISCORD_BOT_TOKEN" \
+            -H "Content-Type: application/json" \
+            "https://discord.com/api/v10/channels/$DISCORD_CHANNEL_BUILDS/messages" \
+            -d "$payload" || true
+  D-fuzz-d:
+    name: D-fuzz-d
+    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
+    # Fuzz part d only, so every part stays one FUZZ_JOBS=3 wave. Targets
+    # run FUZZ_JOBS (3) at a time and each gets the full fuzz_seconds: 14400s
+    # = 240m at the largest accepted input, plus 120m for setup and corpus
+    # merge. Not yet measured: default and scheduled runs (3600s; inputs.* is
+    # null on schedule, which compares as 0) take D-fuzz-a's limit, whose job
+    # runs the same single wave plus coverage. ci/tools/test_deep_lanes.py
+    # derives the wave count from the registry and checks every branch.
+    timeout-minutes: ${{ inputs.fuzz_seconds > 3600 && 600 || 123 }}
+    steps:
+      - name: Checkout module
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+
+        id: checkout
+      - name: fuzz-d / Reset previous check environment
+        id: fuzz_d_reset
+        if: always() && steps.checkout.outcome == 'success'
+        continue-on-error: true
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/fuzz-d
+        run: |
+          # Former jobs did not inherit another check group's exported paths.
+          for key in MATRIX_VERSION TEST_NGINX_BINARY TEST_NGINX_LOAD_MODULES NGINX_BINARY MODULE_SO NGINX_SRC_TREE; do
+            printf '%s=\n' "$key" >> "$GITHUB_ENV"
+          done
+      - name: fuzz-d / Load version pins
+        run: bash .github/scripts/load-versions.sh
+
+        id: fuzz_d_01
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/fuzz-d
+        continue-on-error: true
+        if: always() && steps.fuzz_d_reset.outcome == 'success'
+      - name: fuzz-d / Install clang + libFuzzer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
+        id: fuzz_d_02
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/fuzz-d
+        continue-on-error: true
+        if: always() && steps.fuzz_d_01.outcome == 'success'
+      - name: fuzz-d / Select fuzz duration
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/fuzz-d
+          FUZZ_SECONDS_INPUT: ${{ inputs.fuzz_seconds || '3600' }}
+        run: |
+          case "$FUZZ_SECONDS_INPUT" in
+            ''|*[!0-9]*)
+              echo "::error::fuzz_seconds must contain decimal digits only"
+              exit 2
+              ;;
+          esac
+          if [ "$FUZZ_SECONDS_INPUT" -lt 1 ] \
+              || [ "$FUZZ_SECONDS_INPUT" -gt 14400 ]; then
+            echo "::error::fuzz_seconds must be between 1 and 14400"
+            exit 2
+          fi
+          printf 'FUZZ_SECS=%s\n' "$FUZZ_SECONDS_INPUT" >> "$GITHUB_ENV"
+
+        id: fuzz_d_03
+        continue-on-error: true
+        if: always() && steps.fuzz_d_02.outcome == 'success'
+      - name: fuzz-d / Restore build caches
+        uses: ./.github/actions/build-cache  # zizmor: ignore[self-repository] -- $/ not yet accepted by actionlint
+        with:
+          mode: debug
+          nginx-version: ${{ env.NGINX_VERSION }}
+
+        id: fuzz_d_04
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/fuzz-d
+        continue-on-error: true
+        if: always() && steps.fuzz_d_03.outcome == 'success'
+      - name: fuzz-d / Build fuzz targets
+        run: bash ci/fuzz/build.sh "$GITHUB_WORKSPACE/ci/fuzz"
+
+        id: fuzz_d_05
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/fuzz-d
+        continue-on-error: true
+        if: always() && steps.fuzz_d_04.outcome == 'success'
+      - name: fuzz-d / Replay recorded regressions
+        run: bash ci/fuzz/replay-regressions.sh
+
+        id: fuzz_d_replay
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/fuzz-d
+        continue-on-error: true
+        if: always() && steps.fuzz_d_05.outcome == 'success'
+      - name: fuzz-d / Fuzz targets concurrently
+        run: |
+          set -euo pipefail
+          cd ci/fuzz
+          # Each target gets the full per-target FUZZ_SECS budget in its own
+          # libFuzzer process, at most FUZZ_JOBS (default 3) at once so every
+          # target keeps a core on a 4-vCPU runner; the rest queue. The runner
+          # waits on all of them and fails on a non-zero exit or any crash-/
+          # leak-/timeout-/oom- artifact (written as ci/fuzz/crash-<bin>-*,
+          # which the upload step below globs). Logs: ci/fuzz/fuzz-logs/.
+          # Targets come from the registry ci/fuzz/targets.tsv in quarters of
+          # ceil(n/4) rows: lanes a, b and c one quarter each, lane d the rest,
+          # so a new row is always fuzzed.
+          specs="$(bash targets.sh specs d)"
+          [ -n "$specs" ] || { echo "::error::no fuzz targets for lane d"; exit 1; }
+          mapfile -t specs <<<"$specs"
+          bash run-concurrent.sh "${specs[@]}"
+
+        id: fuzz_d_06
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/fuzz-d
+          FUZZ_JOBS: '3'
+        continue-on-error: true
+        if: always() && steps.fuzz_d_05.outcome == 'success' && steps.fuzz_d_replay.outcome == 'success'
+      - name: fuzz-d / Upload crash artifacts
+        if: always() && steps.fuzz_d_06.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-deep-crashes-fuzz-d
+          path: |
+            ${{ github.workspace }}/ci/fuzz/crash-*
+            ${{ github.workspace }}/ci/fuzz/fuzz-logs/
+          retention-days: 30
+
+        id: fuzz_d_07
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/fuzz-d
+        continue-on-error: true
+      - name: fuzz-d / Upload minimized corpus
+        if: always() && steps.fuzz_d_06.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-corpus-fuzz-d
+          path: ${{ github.workspace }}/ci/fuzz/*-min
+          retention-days: 30
+
+        id: fuzz_d_08
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/fuzz-d
+        continue-on-error: true
+      - name: Lane verdict
+        id: verdict
+        if: always()
+        env:
+          LANE_NAME: D-fuzz-d
+          LANE_STEPS: ${{ toJSON(steps) }}
+          LANE_REQUIRED: >-
+            checkout fuzz_d_reset fuzz_d_01 fuzz_d_02 fuzz_d_03 fuzz_d_04 fuzz_d_05 fuzz_d_replay fuzz_d_06
+          LANE_OPTIONAL: fuzz_d_07 fuzz_d_08
+        shell: python3 {0}
+        run: |
+          import json
+          import os
+          import sys
+
+          steps = json.loads(os.environ["LANE_STEPS"])
+          required = os.environ["LANE_REQUIRED"].split()
+          optional = os.environ["LANE_OPTIONAL"].split()
+          failed = []
+          for check in required + optional:
+              outcome = steps.get(check, {}).get("outcome", "missing")
+              if outcome != "success" and not (check in optional and outcome == "skipped"):
+                  failed.append(f"{check} ({outcome})")
+          summary = ", ".join(failed)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"failed={summary}\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
+              output.write("### " + os.environ["LANE_NAME"] + "\n")
+              for check in required + optional:
+                  output.write(f"- {check}: {steps.get(check, {}).get('outcome', 'missing')}\n")
+          if failed:
+              print("::error::Required checks failed or could not run: " + summary)
+          sys.exit(bool(failed))
+      - name: Notify Discord on lane failure
+        if: failure() && github.event_name == 'schedule'
+        env:
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          DISCORD_CHANNEL_BUILDS: ${{ secrets.DISCORD_CHANNEL_BUILDS }}
+          GH_REPO: ${{ github.repository }}
+          GH_SERVER_URL: ${{ github.server_url }}
+          GH_RUN_ID: ${{ github.run_id }}
+          LANE_NAME: D-fuzz-d
           FAILED_CHECKS: ${{ steps.verdict.outputs.failed || 'lane setup or verdict unavailable' }}
         run: |
           [ -n "$DISCORD_BOT_TOKEN" ] || exit 0

@@ -104,6 +104,33 @@ its own `extract_*.sh` slicer (no hand-maintained copy):
   also sliced into `fuzz_cookie_args` and `fuzz_auto_classify` (argparse
   helper); here it is asserted only through `hexdecode`.
 
+- **`fuzz_sitemap`** → `ngx_http_cache_turbo_sitemap_parse()`, the sitemap
+  `<loc>` extractor for the cache warmer (untrusted XML from the network; its
+  host rule is an SSRF gate). Bug classes: an OOB read at/over the end of an
+  exact-sized, non-NUL-terminated document, an overrun of the `MAX_URL` URL
+  buffer, a DTD or entity that is not refused, a foreign-host or control-byte
+  URL that is kept, a refused document that still reached the handler and an
+  entry cap that stops holding. Sliced whole (minus its three `#include`
+  lines) by `extract_sitemap.sh` into `generated_sitemap.inc`; shim is
+  `ngx_shim_sitemap.h`, which includes the shipped header; corpus is
+  `corpus_sitemap/` (urlset, sitemapindex, a Rank Math-style index with
+  `<?xml-stylesheet?>`, billion-laughs and external-entity DOCTYPEs,
+  unterminated tag/comment/CDATA, nested `<loc>`, an empty document, NUL in a
+  `<loc>`, foreign-host and userinfo `<loc>`s, references, handler stop/abort,
+  input-supplied and IPv6 hosts). The URL-length and entry caps (2048/2049,
+  50000/50001) and the 10 MiB input cap stay in `ci/tests/unit/test_sitemap.c`.
+  Layout: byte 0 selector (bits 0-1 a fixed allowed host, bits 2-3 the handler
+  mode: continue, `NGX_DONE` or `NGX_ERROR` on the first URL; bit 7 takes the
+  host from the input: byte 1 its length, then the host bytes), then the
+  document. Oracle (independent of the extractor's code): every kept URL is
+  1..`MAX_URL` bytes with no CTL, `0x7F` or space, is `http(s)://` and its
+  authority is the allowed host, optionally with a 1..5-digit port <= 65535,
+  with no `@` or `\`; a document without `&` and `<!` yields only verbatim
+  substrings; a document without CDATA, `&#` and `&amp;` yields no `&`; any
+  `<!doctype`/`<!entity` returns DTD; a refused document never calls the
+  handler; `kept` equals the handler calls and never exceeds `MAX_ENTRIES`; a
+  NULL handler gives the same result.
+
 ### Function ownership (match.c auto-classify FUZZ-EXTRACT block)
 
 `fuzz_auto_classify` compiles match.c with `NGX_HTTP_CACHE_TURBO_FUZZ_SHIM_AUTO`
@@ -127,12 +154,14 @@ unasserted feeder.
 `targets.tsv` is the single list of fuzz targets (tab-separated, header row,
 columns `name source corpus dict extract`; `dict` is `-` when none). `build.sh`,
 `run-concurrent.sh` (no-arg default), `ci/tools/precommit-tests.sh`, the PR
-regression step in `static.yml` and the three Deep fuzz partitions read it through
-`targets.sh`, so a new target needs one registry row (plus its harness, slicer
-and corpus) and is built, replayed on every PR and long-fuzzed in Deep. Deep
-lanes split the rows into thirds `a|b|c`, each `ceil(n/3)` rows except the
-last: `D-fuzz-a` runs part `a`, `D-fuzz-b` part `b`, and `D-compat` runs part
-`c` first.
+regression step in `static.yml` and the four Deep fuzz partitions read it
+through `targets.sh`, so a new target needs one registry row (plus its harness,
+slicer and corpus) and is built, replayed on every PR and long-fuzzed in Deep.
+Deep lanes split the rows into quarters `a|b|c|d`, each `ceil(n/4)` rows except
+the last: `D-fuzz-a` runs part `a`, `D-fuzz-b` part `b`, `D-compat` runs part
+`c` first, and `D-fuzz-d` runs part `d` only. Every part is at most three
+targets, one `FUZZ_JOBS=3` wave of `fuzz_seconds`, so each lane keeps its
+budget; `ci/tools/test_deep_lanes.py` fails a part that needs a second wave.
 `targets.sh validate` fails naming the first bad row (missing source, corpus,
 dict or slicer, wrong column count, empty/duplicate name, a name that is not
 `fuzz_` plus lowercase letters, digits or `_`, or a `:` in the corpus or dict
@@ -261,8 +290,9 @@ On affected PRs, `.github/workflows/static.yml` builds the sanitizer-backed
 fuzz targets, checks absent and empty Cookie headers, and replays the pinned
 regressions and the checked-in corpus seeds for every registered target. Timed exploration runs in
 `ci-deep.yml` on its schedule or by manual dispatch. The `D-fuzz-a`, `D-fuzz-b`,
-and `D-compat` jobs partition the same registry, with a default of 3600 seconds
-per target. Build & Test and the two ASan/UBSan runtime jobs remain PR checks.
+`D-compat` and `D-fuzz-d` jobs partition the same registry, with a default of
+3600 seconds per target. Build & Test and the two ASan/UBSan runtime jobs
+remain PR checks.
 
 ## Findings
 

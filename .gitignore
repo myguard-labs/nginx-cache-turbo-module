@@ -95,6 +95,8 @@ ci/tests/unit/test_stripe_resolver
 ci/tests/unit/generated_stripe_resolver.inc
 ci/tests/unit/test_mc_parse
 ci/tests/unit/test_mc_parse.san
+ci/tests/unit/test_sitemap
+ci/tests/unit/test_sitemap.san
 
 # Fuzzing build artifacts (seed corpus IS tracked; everything else is not)
 ci/fuzz/fuzz_resp_parser
@@ -108,6 +110,7 @@ ci/fuzz/fuzz_cookie_args
 ci/fuzz/fuzz_cache_control
 ci/fuzz/fuzz_vary
 ci/fuzz/fuzz_control_inputs
+ci/fuzz/fuzz_sitemap
 ci/tests/unit/blob_fixtures
 ci/tests/unit/auto_classify_fixtures
 ci/tests/unit/resp_parser_fixtures
@@ -121,6 +124,7 @@ ci/fuzz/generated_control_inputs.inc
 ci/fuzz/generated_mc_parser.inc
 ci/fuzz/generated_auto_classify.inc
 ci/fuzz/generated_blob.inc
+ci/fuzz/generated_sitemap.inc
 ci/tests/unit/generated_shm.inc
 ci/tests/unit/generated_shm.skip
 ci/fuzz/crash-*
@@ -146,6 +150,8 @@ ci/fuzz/corpus_cookie_args/*
 !ci/fuzz/corpus_cookie_args/[0-9][0-9]_*
 ci/fuzz/corpus_control_inputs/*
 !ci/fuzz/corpus_control_inputs/[0-9][0-9]_*
+ci/fuzz/corpus_sitemap/*
+!ci/fuzz/corpus_sitemap/[0-9][0-9]_*
 
 # Test::Nginx::Socket regenerates these per run (ci/t/*.t). Under
 # TEST_NGINX_RANDOMIZE the scaffold hardcodes t/servroot_<port>/ as the root,

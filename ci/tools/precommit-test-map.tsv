@@ -30,6 +30,8 @@ src/ngx_http_cache_turbo_redis.c	none	ut error_helpers error_helpers
 src/ngx_http_cache_turbo_redis.c	clang	@fuzz-replay
 src/ngx_http_cache_turbo_shm.c	none	ut marker_rollback marker_rollback -pthread
 src/ngx_http_cache_turbo_shm.c	build	@make-check
+src/ngx_http_cache_turbo_sitemap.c|src/ngx_http_cache_turbo_sitemap.h	none	make -C ci/tests/unit --no-print-directory check-sitemap
+src/ngx_http_cache_turbo_sitemap.c|src/ngx_http_cache_turbo_sitemap.h	clang	@fuzz-replay
 src/ngx_http_cache_turbo_swr.c	none	ut math -
 src/ngx_http_cache_turbo_swr.c	build	@area tune
 src/ngx_http_cache_turbo_vary.c	none	ut marker_store_key marker_store_key && ut variant_gen variant_hash -lssl -lcrypto && ut tok_sort tok_sort
@@ -107,6 +109,7 @@ ci/tests/unit/test_stripe_resolver.c|ci/tests/unit/extract_stripe_resolver.sh	no
 ci/tests/unit/test_frame_scan.c	none	make -C ci/tests/unit --no-print-directory check-frame-scan
 ci/tests/unit/test_mc_parse.c	none	make -C ci/tests/unit --no-print-directory check-mc-parse
 ci/tests/unit/test_ae_class_guard.c	none	make -C ci/tests/unit --no-print-directory check-ae-class-guard
+ci/tests/unit/test_sitemap.c|ci/fuzz/extract_sitemap.sh|ci/fuzz/ngx_shim_sitemap.h	none	make -C ci/tests/unit --no-print-directory check-sitemap
 ci/tests/unit/test_shm_state.c|ci/tests/unit/layout_check.c|ci/tests/unit/layout_expect.h|ci/tests/unit/extract_shm.sh|ci/tests/unit/ngx_shim_shm.h|ci/tests/unit/Makefile	build	@make-check
 ci/tests/unit/check_admission_empty_fixture.py	build	bash ci/tests/unit/extract_shm.sh && python3 ci/tests/unit/check_admission_empty_fixture.py --nginx-src "$NGX_SRC" --nginx-objs "$NGX_OBJS" --output "$PCT_TMP/admission-empty-fixture"
 
