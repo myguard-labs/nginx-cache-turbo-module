@@ -2131,7 +2131,9 @@ def _conf_02(origin_port) -> str:
         # test_p4_multi_directive_single_resolve), which assert against the
         # DEFAULT stale_mult and must not have their window widened out from
         # under them. fresh 1s, stale_mult 8 (module max) -> stale 1s-8s,
-        # fully expired only after 8s. beta 1 ~ never refresh.
+        # fully expired only after 8s. beta 1: a STALE serve may arm one
+        # probabilistic background refresh; the test tolerates it (see
+        # TEST-MAXSTALE-STALE-LEG-BG-RACE).
         #
         # LOAD-BEARING: the test proxies to a key containing "cond" (see
         # origin.py's ETag/Last-Modified gate, `if "cond" in self.path`) so

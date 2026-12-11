@@ -2344,13 +2344,17 @@ def test_rfc1_request_max_stale(ng: Nginx, origin: Origin) -> None:
     time.sleep((ttl + slack) * sanitizer_time_scale())
     before = origin.hits_for("/cond-max-ms")
     before_probe = origin.hits_for("/cond-probe")
-    # max-stale present -> accept the stale copy (beta 1, no refresh)
+    # max-stale present -> accept the stale copy. The STALE serve may arm one
+    # probabilistic background refresh of this key (row
+    # TEST-MAXSTALE-STALE-LEG-BG-RACE), so the oracle is x-cache first and the
+    # origin count is bounded at before+1 (a synchronous revalidation would not
+    # read STALE, so it still fails here).
     s0, b0, h0 = fetch_raw(ng.port, "/maxstale/cond-max-ms",
                            headers={"Cache-Control": "max-age=1, max-stale=30"})
-    assert origin.hits_for("/cond-max-ms") == before, \
-        f"max-stale stale serve must not hit origin: {s0} {h0}"
     assert s0 == 200 and b0 and h0.get("x-cache") == "STALE", \
         f"max-stale must permit the stale serve: {s0} {h0}"
+    assert origin.hits_for("/cond-max-ms") <= before + 1, \
+        f"max-stale stale serve may arm at most one background refresh: {s0} {h0}"
     # same tight max-age but NO max-stale -> no stale tolerance -> revalidate
     s1, _, h1 = fetch_raw(ng.port, probe,
                           headers={"Cache-Control": "max-age=1"})
