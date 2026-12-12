@@ -1076,7 +1076,11 @@ class DeepLanes(unittest.TestCase):
                     s["id"]
                     for s in steps
                     if s["name"].endswith(
-                        ("Upload crash artifacts", "Upload minimized corpus")
+                        (
+                            "Upload crash artifacts",
+                            "Upload minimized corpus",
+                            "Upload hang-capture artifacts",
+                        )
                     )
                 }
                 self.assertEqual(required, ids - optional)
@@ -1272,6 +1276,29 @@ class DeepLanes(unittest.TestCase):
                 self.assertEqual(
                     len(capture.read_text(encoding="utf-8").splitlines()), 2
                 )
+
+    def test_asan_single_runs_under_hang_guard_with_upload(self):
+        """The moved single-process tail keeps asan.yml's hang guard and capture upload."""
+        steps = WORKFLOW["jobs"]["D-fuzz-d"]["steps"]
+        run = next(s for s in steps if s.get("id") == "asan_single_07")
+        self.assertIn(
+            "CT_HANG_HARD_SECONDS=3000 bash ci/tools/ci-hang-guard.sh 2700", run["run"]
+        )
+        self.assertIn("set -o pipefail", run["run"])
+        self.assertIn("assert-fixtures.sh", run["run"])
+        artifacts = "ci-hang-artifacts-single"
+        self.assertEqual(
+            run["env"]["CT_TEST_BREADCRUMB"],
+            "${{ github.workspace }}/" + artifacts + "/current-test.txt",
+        )
+        self.assertIn(artifacts, run["run"])
+        upload = next(s for s in steps if s.get("id") == "asan_single_08")
+        self.assertTrue(upload["if"].startswith("always()"))
+        self.assertTrue(upload["uses"].startswith("actions/upload-artifact@"))
+        self.assertEqual(upload["with"]["path"], artifacts + "/")
+        final = next(s for s in steps if s.get("id") == "verdict")
+        self.assertIn("asan_single_08", final["env"]["LANE_OPTIONAL"].split())
+        self.assertNotIn("asan_single_08", final["env"]["LANE_REQUIRED"].split())
 
     def test_analyzer_advisory_is_accounted_and_independent(self):
         job = WORKFLOW["jobs"]["D-compat"]

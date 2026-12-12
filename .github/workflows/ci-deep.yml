@@ -1,4 +1,4 @@
-# sync-sha: 082fc3e75a25653e713b3a6e7c08bc2dcbf4f8cf72390453802983649dd3a7bb
+# sync-sha: 5cffbee82a9b812a92d1bdb251987d31362507efcc9d8ce29c0ede18ebe109d5
 name: CI Deep
 
 # Exhaustive dynamic analysis — monthly cron + on-demand only, NEVER on PR.
@@ -2804,25 +2804,48 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:abort_on_error=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
           TEST_CT_TIMEOUT: "30"
+          # Breadcrumb for ci-hang-guard.sh: the harness writes the running test here.
+          CT_TEST_BREADCRUMB: ${{ github.workspace }}/ci-hang-artifacts-single/current-test.txt
         run: |
-          set -o pipefail
+          # Same guard as asan.yml's single-process job: soft 2700s capture
+          # (gdb backtrace + SIGQUIT dump into the artifact dir), hard 3000s bound.
+          # One inner bash keeps python3 and tee in a single tracked tree;
+          # pipefail keeps the suite's exit status.
           B="${BUILD_ROOT}/nginx-${NGINX_VERSION}/objs/nginx"
           echo "asan-single: one single-process fault-injection suite"
-          python3 ci/tools/test_runtime.py \
-            --outcome-dir "$RUNNER_TEMP/outcome-single" \
-            --fault-injection \
-            --timings \
-            --single-process \
-            --port "$TEST_BASE_PORT" \
-            --redis-server /usr/bin/redis-server \
-            --memcached-server /usr/bin/memcached \
-            --nginx-binary "$B" \
-            2>&1 | tee "$RUNNER_TEMP/asan-single.log"
+          CT_HANG_HARD_SECONDS=3000 bash ci/tools/ci-hang-guard.sh 2700 \
+            "$GITHUB_WORKSPACE/ci-hang-artifacts-single" -- \
+            bash -c '
+              set -o pipefail
+              python3 ci/tools/test_runtime.py \
+                --outcome-dir "$GITHUB_WORKSPACE/ci-hang-artifacts-single" \
+                --fault-injection \
+                --timings \
+                --single-process \
+                --port "$TEST_BASE_PORT" \
+                --redis-server /usr/bin/redis-server \
+                --memcached-server /usr/bin/memcached \
+                --nginx-binary "$0" \
+                2>&1 | tee "$RUNNER_TEMP/asan-single.log"
+            ' "$B"
           bash ci/tools/assert-fixtures.sh "$RUNNER_TEMP/asan-single.log"
 
         id: asan_single_07
         continue-on-error: true
         if: always() && steps.asan_single_06.outcome == 'success'
+      - name: asan-single / Upload hang-capture artifacts
+        if: always() && steps.checkout.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: asan-hang-capture-deep-single
+          path: ci-hang-artifacts-single/
+          if-no-files-found: ignore
+          retention-days: 14
+
+        id: asan_single_08
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/asan-single
+        continue-on-error: true
       - name: Lane verdict
         id: verdict
         if: always()
@@ -2833,7 +2856,7 @@ jobs:
             checkout fuzz_d_reset fuzz_d_01 fuzz_d_02 fuzz_d_03 fuzz_d_04 fuzz_d_05 fuzz_d_replay fuzz_d_06
             asan_single_reset asan_single_01 asan_single_02 asan_single_03 asan_single_isolate asan_single_04
             asan_single_05 asan_single_06 asan_single_07
-          LANE_OPTIONAL: fuzz_d_07 fuzz_d_08
+          LANE_OPTIONAL: fuzz_d_07 fuzz_d_08 asan_single_08
         shell: python3 {0}
         run: |
           import json

@@ -558,7 +558,11 @@
     },
     {
       "name": "Run single-process fault-injection suite",
-      "sha256": "222221eadd70f04c473560a70f7ca21087163d07183b28a55dc2c0995c11dff7"
+      "sha256": "f651feca49bbf5075d22259292dab9f590945450e268a5c61c06f52431e784cc"
+    },
+    {
+      "name": "Upload hang-capture artifacts",
+      "sha256": "5669f3dd6fa93c4047384372ec47eca0828d1f547f1575658cfb2587aa744553"
     }
   ]
 }

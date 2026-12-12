@@ -887,6 +887,7 @@ def _run_with_outcome(directory, ng, origin, refs, timings, report=None, *, obse
             config["fault_injection"] = ng.fault_injection
             config["full_roster"] = full_roster
             roots = _expected_roots(source, config)
+        pathlib.Path(directory).mkdir(parents=True, exist_ok=True)
         run_dir = pathlib.Path(tempfile.mkdtemp(prefix="outcome-", dir=directory))
         path, status = run_dir / "journal", run_dir / "status"
         journal = _OutcomeJournal(str(path), run_id, source_id)

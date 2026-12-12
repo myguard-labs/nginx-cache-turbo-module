@@ -158,7 +158,12 @@ class CallerOutcomeTests(unittest.TestCase):
                 mock.patch.object(runtime, "run_all", run),
                 contextlib.redirect_stdout(io.StringIO()) as output,
             ):
-                target = directory + "/missing" if mode == "io" else directory
+                if mode == "io":
+                    # A regular file where the outcome directory belongs is unusable.
+                    target = directory + "/occupied"
+                    pathlib.Path(target).write_text("x", encoding="utf-8")
+                else:
+                    target = directory
                 if mode == "exception":
                     with self.assertRaisesRegex(LookupError, "original"):
                         runtime._run_with_outcome(target, ng, object(), refs, None)
@@ -175,6 +180,35 @@ class CallerOutcomeTests(unittest.TestCase):
                     )
                 if mode == "exception":
                     self.assertIn("OUTCOME UNKNOWN", output.getvalue())
+
+    def test_missing_outcome_parent_is_created(self):
+        """CI passes a not-yet-existing outcome dir (Deep ASan lanes): create it."""
+        ng = types.SimpleNamespace(fault_injection=False)
+        refs = (None,) * 6
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(runtime, "_instrument", lambda *a: None),
+            mock.patch.object(runtime, "run_all"),
+        ):
+            target = directory + "/deep/outcome-1"
+            result = runtime._run_with_outcome(target, ng, object(), refs, None)
+            self.assertTrue(pathlib.Path(target).is_dir())
+            self.assertIsNotNone(result[1])
+            self.assertTrue(result[1].parent.parent == pathlib.Path(target))
+
+    def test_outcome_path_is_regular_file_stays_unknown(self):
+        ng = types.SimpleNamespace(fault_injection=False)
+        refs = (None,) * 6
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(runtime, "_instrument", lambda *a: None),
+            mock.patch.object(runtime, "run_all"),
+        ):
+            target = pathlib.Path(directory) / "occupied"
+            target.write_text("x", encoding="utf-8")
+            self.assertEqual(
+                runtime._run_with_outcome(str(target), ng, object(), refs, None)[0], "UNKNOWN"
+            )
 
     def test_manifest_invalid_inputs(self):
         config = dict.fromkeys(
