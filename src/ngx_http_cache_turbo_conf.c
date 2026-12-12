@@ -2085,6 +2085,7 @@ ngx_http_cache_turbo_warm_unit_add(ngx_conf_t *cf,
     decl->cscf = ngx_http_conf_get_module_srv_conf(cf, ngx_http_core_module);
     decl->lcf = conf;
     decl->sm = sm;
+    decl->clcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
 
     return NGX_OK;
 }

@@ -99,6 +99,8 @@ ci/tests/unit/test_sitemap
 ci/tests/unit/test_sitemap.san
 ci/tests/unit/test_sitemap_gz.san
 ci/tests/unit/test_crawl_lease.san
+ci/tests/unit/test_crawl_read.san
+ci/tests/unit/test_crawl_read_nothr.san
 ci/tests/unit/test_fetch_burst.san
 ci/tests/unit/test_fetch_head.san
 

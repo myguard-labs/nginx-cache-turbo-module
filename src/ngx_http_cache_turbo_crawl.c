@@ -13,8 +13,9 @@
  *
  * Lifetime: the crawler, its units and their events live on cycle->pool
  * (process lifetime); each crawl has its own pool, freed only by
- * ngx_http_cache_turbo_crawl_end(), which never runs while a fetch of that
- * crawl is in flight (the fetch handler runs exactly once and ends it).
+ * ngx_http_cache_turbo_crawl_end(), which never runs while a fetch or a
+ * path-form read of that crawl is in flight (the fetch handler or the read
+ * completion runs exactly once and ends it or goes on).
  */
 
 #include "ngx_http_cache_turbo_module.h"
@@ -85,6 +86,12 @@ typedef struct {
     ngx_event_t                           timer; /* start/interval crawl */
     const char                           *reason;  /* of the armed timer */
     ngx_http_cache_turbo_crawl_t         *crawl;   /* NULL = idle */
+#if (NGX_THREADS)
+    ngx_thread_pool_t                    *tp;  /* path form: the declaring
+                                                * block's aio threads pool;
+                                                * NULL = read in the event
+                                                * loop */
+#endif
 } ngx_http_cache_turbo_crawl_unit_t;
 
 
@@ -125,11 +132,33 @@ struct ngx_http_cache_turbo_crawl_s {
     ngx_uint_t                            dropped_doc;
     const char                           *result;   /* set with stop */
     unsigned                              fetching:1;
+    unsigned                              reading:1;  /* a path-form read
+                                                       * task in flight */
     unsigned                              paced:1;  /* last_start is set */
     unsigned                              stop:1;
     unsigned                              source_done:1;
     unsigned                              in_child:1;  /* parsing a child */
 };
+
+
+/* One path-form read, filled on the loop and then by crawl_read_io() in a
+ * pool thread (or inline). The thread touches only this struct, rel and
+ * buf: never the crawl, a pool or a log (the completion logs and acts). */
+typedef struct {
+    ngx_http_cache_turbo_crawl_t         *crawl;  /* loop side only */
+    const u_char                         *dir;    /* warm_dir (conf) */
+    u_char                               *rel;    /* private copy: the open
+                                                   * walk writes into it */
+    ngx_pool_t                           *pool;   /* inline only: buf is
+                                                   * allocated after fstat;
+                                                   * NULL while posted */
+    u_char                               *buf;    /* posted: preallocated
+                                                   * SITEMAP_MAX_INPUT + 1 */
+    size_t                                len;    /* bytes read */
+    const char                           *why;    /* NULL = read; static */
+    ngx_err_t                             err;
+    unsigned                              nomem:1;
+} ngx_http_cache_turbo_crawl_read_t;
 
 
 typedef struct {
@@ -1016,116 +1045,268 @@ ngx_http_cache_turbo_crawl_page_done(
 }
 
 
-/* Path form: a confined blocking read of warm_dir/<path> in the event loop
- * (one read of at most SITEMAP_MAX_INPUT per crawl), with the same open
- * walk, regular-file and single-link checks as ?url_file=. */
-static void
-ngx_http_cache_turbo_crawl_read(ngx_http_cache_turbo_crawl_t *crawl)
+/* Path form, the filesystem half: the same confined open walk,
+ * regular-file and single-link checks as ?url_file=, then one read of at
+ * most SITEMAP_MAX_INPUT. Thread-safe when rd->buf is preallocated: it then
+ * never allocates or logs (the open walk neither). */
+static const char *
+ngx_http_cache_turbo_crawl_read_fd(ngx_http_cache_turbo_crawl_read_t *rd,
+    ngx_fd_t fd)
 {
-    off_t                                size;
-    u_char                              *dir, *rel, *buf;
-    ssize_t                              n;
-    ngx_fd_t                             fd;
-    ngx_err_t                            err;
-    ngx_int_t                            rc;
-    ngx_uint_t                           symlink;
-    const char                          *why;
-    ngx_file_info_t                      fi;
-    ngx_http_cache_turbo_crawl_unit_t   *unit;
-    ngx_http_cache_turbo_warm_sitemap_t *sm;
+    off_t            size;
+    ssize_t          n;
+    ngx_file_info_t  fi;
 
-    unit = crawl->unit;
-    sm = unit->sm;
-    dir = unit->lcf->warm_dir.data;
-
-    /* the walk writes into rel: a private copy, never the conf string */
-    rel = ngx_pnalloc(crawl->pool, sm->value.len + 1);
-    if (rel == NULL) {
-        goto nomem;
+    if (ngx_fd_info(fd, &fi) == NGX_FILE_ERROR) {
+        rd->err = ngx_errno;
+        return "fstat failed";
     }
-    ngx_memcpy(rel, sm->value.data, sm->value.len);
-    rel[sm->value.len] = '\0';
 
-    fd = ngx_http_cache_turbo_warm_open_beneath(dir, rel, &err, &symlink);
+    if (!ngx_is_file(&fi)) {
+        return "not a regular file";
+    }
+
+    if (fi.st_nlink != 1) {
+        /* HG-URLFILE-HARDLINK-OWNER, as for ?url_file= */
+        return "file link count is not 1 (hard link)";
+    }
+
+    size = ngx_file_size(&fi);
+    if (size < 0 || size > NGX_HTTP_CACHE_TURBO_SITEMAP_MAX_INPUT) {
+        return "over the size limit";
+    }
+
+    if (rd->buf == NULL) {
+        /* inline, in the event loop: an exact-size buffer */
+        rd->buf = ngx_pnalloc(rd->pool, (size_t) size + 1);
+        if (rd->buf == NULL) {
+            rd->nomem = 1;
+            return "out of memory";
+        }
+    }
+
+    n = ngx_read_fd(fd, rd->buf, (size_t) size);
+    if (n == -1) {
+        rd->err = ngx_errno;
+        return "read failed";
+    }
+
+    if ((off_t) n != size) {
+        return "short read";
+    }
+
+    rd->len = (size_t) size;
+
+    return NULL;
+}
+
+
+/* Runs in a pool thread (or inline): fills rd only. */
+static void
+ngx_http_cache_turbo_crawl_read_io(ngx_http_cache_turbo_crawl_read_t *rd)
+{
+    ngx_fd_t    fd;
+    ngx_err_t   err;
+    ngx_uint_t  symlink;
+
+    fd = ngx_http_cache_turbo_warm_open_beneath(rd->dir, rd->rel, &err,
+                                                &symlink);
     if (fd == NGX_INVALID_FILE) {
-        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, symlink ? 0 : err,
-                      "cache_turbo: warm sitemap \"%s/%V\" of server \"%V\" "
-                      "refused: %s", dir, &sm->value,
-                      &unit->cscf->server_name,
-                      symlink ? "symlink in path" : "open failed");
-        ngx_http_cache_turbo_crawl_end(crawl, "sitemap_failed");
+        rd->err = symlink ? 0 : err;
+        rd->why = symlink ? "symlink in path" : "open failed";
         return;
     }
 
-    buf = NULL;
-    err = 0;
-    size = 0;
-
-    if (ngx_fd_info(fd, &fi) == NGX_FILE_ERROR) {
-        err = ngx_errno;
-        why = "fstat failed";
-
-    } else if (!ngx_is_file(&fi)) {
-        why = "not a regular file";
-
-    } else if (fi.st_nlink != 1) {
-        /* HG-URLFILE-HARDLINK-OWNER, as for ?url_file= */
-        why = "file link count is not 1 (hard link)";
-
-    } else if (ngx_file_size(&fi) < 0
-               || ngx_file_size(&fi) > NGX_HTTP_CACHE_TURBO_SITEMAP_MAX_INPUT)
-    {
-        why = "over the size limit";
-
-    } else {
-        size = ngx_file_size(&fi);
-        buf = ngx_pnalloc(crawl->pool, (size_t) size + 1);
-        if (buf == NULL) {
-            (void) ngx_close_file(fd);
-            goto nomem;
-        }
-
-        n = ngx_read_fd(fd, buf, (size_t) size);
-        if (n == -1) {
-            err = ngx_errno;
-            why = "read failed";
-
-        } else if ((off_t) n != size) {
-            why = "short read";
-
-        } else {
-            why = NULL;
-        }
-    }
+    rd->why = ngx_http_cache_turbo_crawl_read_fd(rd, fd);
 
     (void) ngx_close_file(fd);
+}
 
-    if (why != NULL) {
-        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, err,
+
+static void
+ngx_http_cache_turbo_crawl_read_nomem(ngx_http_cache_turbo_crawl_t *crawl)
+{
+    ngx_http_cache_turbo_crawl_unit_t  *unit;
+
+    unit = crawl->unit;
+
+    ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                  "cache_turbo: warm crawl of \"%V\" for server \"%V\": "
+                  "out of memory", &unit->sm->value,
+                  &unit->cscf->server_name);
+    ngx_http_cache_turbo_crawl_end(crawl, "nomem");
+}
+
+
+/* In the event loop, exactly once per read: a stop or an exit that came in
+ * while the read was in flight ends the crawl unread; else the refusal is
+ * logged or the document parsed. */
+static void
+ngx_http_cache_turbo_crawl_read_done(ngx_http_cache_turbo_crawl_read_t *rd)
+{
+    ngx_int_t                           rc;
+    ngx_http_cache_turbo_crawl_t       *crawl;
+    ngx_http_cache_turbo_crawl_unit_t  *unit;
+
+    crawl = rd->crawl;
+    unit = crawl->unit;
+    crawl->reading = 0;
+
+    if (crawl->stop) {
+        ngx_http_cache_turbo_crawl_end(crawl,
+            (crawl->result != NULL) ? crawl->result : "aborted");
+        return;
+    }
+
+    if (ngx_http_cache_turbo_crawl_exiting()) {
+        ngx_http_cache_turbo_crawl_end(crawl, "aborted");
+        return;
+    }
+
+    if (rd->nomem) {
+        ngx_http_cache_turbo_crawl_read_nomem(crawl);
+        return;
+    }
+
+    if (rd->why != NULL) {
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, rd->err,
                       "cache_turbo: warm sitemap \"%s/%V\" of server \"%V\" "
-                      "refused: %s", dir, &sm->value,
-                      &unit->cscf->server_name, why);
+                      "refused: %s", rd->dir, &unit->sm->value,
+                      &unit->cscf->server_name, rd->why);
         ngx_http_cache_turbo_crawl_end(crawl, "sitemap_failed");
         return;
     }
 
     crawl->sitemaps++;
 
-    rc = ngx_http_cache_turbo_crawl_parse(crawl, &sm->value, buf,
-                                          (size_t) size);
+    rc = ngx_http_cache_turbo_crawl_parse(crawl, &unit->sm->value, rd->buf,
+                                          rd->len);
 
     /* a large allocation: give it back before the pages are fetched */
-    (void) ngx_pfree(crawl->pool, buf);
+    (void) ngx_pfree(crawl->pool, rd->buf);
 
     ngx_http_cache_turbo_crawl_parsed(crawl, rc);
-    return;
+}
 
-nomem:
 
-    ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
-                  "cache_turbo: warm crawl of \"%V\" for server \"%V\": "
-                  "out of memory", &sm->value, &unit->cscf->server_name);
-    ngx_http_cache_turbo_crawl_end(crawl, "nomem");
+#if (NGX_THREADS)
+
+static void
+ngx_http_cache_turbo_crawl_read_thread(void *data, ngx_log_t *log)
+{
+    ngx_http_cache_turbo_crawl_read_io(data);
+}
+
+
+static void
+ngx_http_cache_turbo_crawl_read_event(ngx_event_t *ev)
+{
+    ngx_http_cache_turbo_crawl_read_done(ev->data);
+}
+
+#endif
+
+
+/* NGX_OK: posted to the declaring block's aio threads pool; NGX_DECLINED:
+ * read inline (no pool, or the post failed: nginx has logged why);
+ * NGX_ERROR: out of memory. */
+static ngx_int_t
+ngx_http_cache_turbo_crawl_read_post(ngx_http_cache_turbo_crawl_read_t *rd)
+{
+#if (NGX_THREADS)
+    ngx_thread_task_t             *task;
+    ngx_http_cache_turbo_crawl_t  *crawl;
+
+    crawl = rd->crawl;
+
+    if (crawl->unit->tp == NULL) {
+        return NGX_DECLINED;
+    }
+
+    task = ngx_thread_task_alloc(crawl->pool, 0);
+    if (task == NULL) {
+        return NGX_ERROR;
+    }
+
+    /* the thread never allocates: room for the largest document now */
+    rd->buf = ngx_pnalloc(crawl->pool,
+                          NGX_HTTP_CACHE_TURBO_SITEMAP_MAX_INPUT + 1);
+    if (rd->buf == NULL) {
+        return NGX_ERROR;
+    }
+
+    task->ctx = rd;
+    task->handler = ngx_http_cache_turbo_crawl_read_thread;
+    task->event.data = rd;
+    task->event.handler = ngx_http_cache_turbo_crawl_read_event;
+    task->event.log = ngx_cycle->log;
+
+    if (ngx_thread_task_post(crawl->unit->tp, task) != NGX_OK) {
+        /* the inline read allocates its exact-size buffer itself */
+        (void) ngx_pfree(crawl->pool, rd->buf);
+        rd->buf = NULL;
+        return NGX_DECLINED;
+    }
+
+    crawl->reading = 1;
+
+    return NGX_OK;
+#else
+    return NGX_DECLINED;
+#endif
+}
+
+
+/* Path form: warm_dir/<path> is read in the declaring block's aio threads
+ * pool when it has one, else in the event loop; either way the completion
+ * runs in the loop. Like every fetch, only while this worker still owns the
+ * current lease. */
+static void
+ngx_http_cache_turbo_crawl_read(ngx_http_cache_turbo_crawl_t *crawl)
+{
+    u_char                              *rel;
+    ngx_int_t                            rc;
+    ngx_http_cache_turbo_crawl_read_t   *rd;
+    ngx_http_cache_turbo_warm_sitemap_t *sm;
+
+    if (!ngx_http_cache_turbo_crawl_lease_check(
+             ngx_http_cache_turbo_crawler->zone))
+    {
+        crawl->stop = 1;
+        ngx_http_cache_turbo_crawl_end(crawl, "superseded");
+        return;
+    }
+
+    sm = crawl->unit->sm;
+
+    /* the walk writes into rel: a private copy, never the conf string */
+    rd = ngx_pcalloc(crawl->pool, sizeof(ngx_http_cache_turbo_crawl_read_t));
+    rel = ngx_pnalloc(crawl->pool, sm->value.len + 1);
+    if (rd == NULL || rel == NULL) {
+        ngx_http_cache_turbo_crawl_read_nomem(crawl);
+        return;
+    }
+    ngx_memcpy(rel, sm->value.data, sm->value.len);
+    rel[sm->value.len] = '\0';
+
+    rd->crawl = crawl;
+    rd->dir = crawl->unit->lcf->warm_dir.data;
+    rd->rel = rel;
+
+    rc = ngx_http_cache_turbo_crawl_read_post(rd);
+
+    if (rc == NGX_OK) {
+        return;
+    }
+
+    if (rc == NGX_ERROR) {
+        ngx_http_cache_turbo_crawl_read_nomem(crawl);
+        return;
+    }
+
+    rd->pool = crawl->pool;
+    ngx_http_cache_turbo_crawl_read_io(rd);
+    ngx_http_cache_turbo_crawl_read_done(rd);
 }
 
 
@@ -1299,8 +1480,9 @@ nomem:
 }
 
 
-/* The ONLY place a crawl is freed. Never called while a fetch of it is in
- * flight: a stop then only marks it and the fetch handler ends it. */
+/* The ONLY place a crawl is freed. Never called while a fetch or a read of
+ * it is in flight: a stop then only marks it and the fetch handler or the
+ * read completion ends it. */
 static void
 ngx_http_cache_turbo_crawl_end(ngx_http_cache_turbo_crawl_t *crawl,
     const char *result)
@@ -1369,7 +1551,7 @@ ngx_http_cache_turbo_crawl_unit_stop(ngx_http_cache_turbo_crawl_unit_t *unit,
     if (crawl->result == NULL) {
         crawl->result = result;
     }
-    if (!crawl->fetching) {
+    if (!crawl->fetching && !crawl->reading) {
         ngx_http_cache_turbo_crawl_end(crawl, crawl->result);
     }
 }
@@ -1535,6 +1717,14 @@ ngx_http_cache_turbo_crawl_units_fill(ngx_cycle_t *cycle,
 
             unit->sitemap_host = unit->sm->host;
 
+#if (NGX_THREADS)
+            /* nginx's aio directive sets thread_pool only for "threads"
+             * with a literal pool name (a variable one stays NULL) */
+            if (!unit->sm->url) {
+                unit->tp = decl[j].clcf->thread_pool;
+            }
+#endif
+
             if (unit->sm->url && unit->sm->port) {
                 p = ngx_pnalloc(cycle->pool, unit->sm->host.len + 1
                                              + NGX_INT_T_LEN);
@@ -1652,8 +1842,10 @@ ngx_http_cache_turbo_init_process(ngx_cycle_t *cycle)
 
 
 /* Release the lease, drop the timers and end every crawl that is not
- * fetching. A crawl still fetching (SIGTERM: idle connections are never
- * closed) is left to process exit, like the WS-FETCH test fetch. */
+ * fetching or reading. A crawl still fetching (SIGTERM: idle connections are
+ * never closed) is left to process exit, like the WS-FETCH test fetch; one
+ * still reading is left to the thread pool, which finishes the task before
+ * the worker exits (its completion is never dispatched then). */
 static void
 ngx_http_cache_turbo_crawl_exit_process(void)
 {

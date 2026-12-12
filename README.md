@@ -2622,7 +2622,10 @@ that only exists when a sitemap is configured.
   nginx's routing (nginx only warns `conflicting server name ... ignored`),
   so the crawler never uses it: a `[warn]` at start names it, a `<loc>` on it
   is dropped, and a sitemap URL on it is refused at `[error]` before any
-  request is sent.
+  request is sent. A path-form sitemap is opened and read on the thread pool
+  of the declaring block's `aio threads` (nginx built with `--with-threads`),
+  so a slow `warm_dir` filesystem does not stall the worker; without it the
+  read runs in the event loop.
 - **Parsing.** Only `<loc>` text of a `urlset` or `sitemapindex` is read.
   Only the five predefined XML entities (`&amp; &lt; &gt; &quot; &apos;`) and
   ASCII numeric references are decoded; a `<loc>` with any other reference is
