@@ -413,6 +413,115 @@ test_endless_interim_bounded(void)
 }
 
 
+/* ---- invalid_header skip against framing (PR750-CR10-HDR-BEFORE-CL) ---- */
+
+/* nginx's parser marks a name holding '.' invalid but still returns the line;
+ * the fetch skips it. Framing must be the same wherever that line sits. */
+static const char *const inv_wires[] = {
+    "HTTP/1.1 200 OK\r\nX.Dotted: 1\r\nContent-Length: 2\r\n\r\nok",
+    "HTTP/1.1 200 OK\r\nX.A: 1\r\nX.B: 2\r\nContent-Length: 2\r\n\r\nok",
+    "HTTP/1.1 200 OK\r\nContent.Length: 999\r\nContent-Length: 2\r\n\r\nok",
+    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX.Dotted: 1\r\n\r\nok",
+    "HTTP/1.1 200 OK\r\nX.Dotted: Content-Length: 99\r\n"
+        "Content-Length: 2\r\n\r\nok",
+    "HTTP/1.1 103 Early Hints\r\nX.I: 1\r\n\r\n"
+        "HTTP/1.1 200 OK\r\nX.Dotted: 1\r\nContent-Length: 2\r\n\r\nok",
+    NULL
+};
+
+
+static void
+inv_check(const char *label)
+{
+    CHECK(test_f.outcome == NGX_HTTP_CACHE_TURBO_FETCH_OK, label);
+    CHECK(test_f.res.status == 200, label);
+    CHECK(test_f.res.bytes == 2 && body_is("ok"), label);
+}
+
+
+static void
+test_invalid_header_before_cl(void)
+{
+    ngx_uint_t  i;
+
+    for (i = 0; inv_wires[i] != NULL; i++) {
+        setup("invalid_header_before_cl");
+        CHECK(feed_str(inv_wires[i], 4096) == NGX_OK,
+              "a dotted header line lost the Content-Length framing");
+        inv_check("dotted header line: final body");
+    }
+
+    setup("invalid_header_before_cl_chunked");
+    CHECK(feed_str("HTTP/1.1 200 OK\r\nX.Dotted: 1\r\n"
+                   "Transfer-Encoding: chunked\r\n\r\n"
+                   "3\r\nabc\r\n0\r\n\r\n", 4096) == NGX_OK,
+          "a dotted header line lost the chunked framing");
+    CHECK(body_is("abc"), "chunked body");
+}
+
+
+/* The invalid flag is per line: a valid field after a dotted one counts. */
+static void
+test_invalid_header_flag_not_sticky(void)
+{
+    setup("invalid_header_flag_not_sticky");
+    CHECK(feed_str("HTTP/1.1 200 OK\r\nX.A: 1\r\nX-Cache: HIT\r\n"
+                   "Content-Length: 2\r\n\r\nok", 4096) == NGX_OK,
+          "fetch with a dotted line before X-Cache");
+    CHECK(test_f.res.hit == 1, "X-Cache after a dotted line was skipped");
+    inv_check("final body");
+}
+
+
+/* A skipped line is not a free pass: a real duplicate still fails. */
+static void
+test_invalid_header_no_dup_rescue(void)
+{
+    setup("invalid_header_no_dup_rescue");
+    CHECK(feed_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX.A: 1\r\n"
+                   "Content-Length: 2\r\n\r\nok", 4096) == NGX_ERROR,
+          "a duplicate Content-Length around a dotted line was accepted");
+    CHECK(test_f.outcome == NGX_HTTP_CACHE_TURBO_FETCH_MALFORMED
+          && reason_is("duplicate Content-Length"), "outcome/reason");
+}
+
+
+/* The head split across two reads at every offset (inside the dotted line
+ * and inside Content-Length included), plus fixed small steps. */
+static void
+test_invalid_header_split_heads(void)
+{
+    static const size_t  steps[] = { 1, 2, 3, 5, 7 };
+    size_t               len, k, j;
+    ngx_uint_t           i;
+    ngx_int_t            rc;
+    const u_char        *w;
+
+    for (i = 0; inv_wires[i] != NULL; i++) {
+        w = (const u_char *) inv_wires[i];
+        len = strlen(inv_wires[i]);
+
+        for (k = 1; k < len; k++) {
+            setup("invalid_header_split_heads");
+            rc = feed(w, k, k);
+            CHECK(rc == NGX_AGAIN || rc == NGX_OK, "first read verdict");
+            if (rc == NGX_AGAIN) {
+                rc = feed(w + k, len - k, len - k);
+            }
+            CHECK(rc == NGX_OK, "split head did not complete the fetch");
+            inv_check("split head: final body");
+        }
+
+        for (j = 0; j < sizeof(steps) / sizeof(steps[0]); j++) {
+            setup("invalid_header_split_steps");
+            CHECK(feed(w, len, steps[j]) == NGX_OK,
+                  "stepped head did not complete the fetch");
+            inv_check("stepped head: final body");
+        }
+    }
+}
+
+
 int
 main(void)
 {
@@ -431,6 +540,10 @@ main(void)
     test_interim_then_404_fails();
     test_malformed_interim_fails();
     test_endless_interim_bounded();
+    test_invalid_header_before_cl();
+    test_invalid_header_flag_not_sticky();
+    test_invalid_header_no_dup_rescue();
+    test_invalid_header_split_heads();
 
     if (test_f.pool != NULL) {
         ngx_destroy_pool(test_f.pool);
