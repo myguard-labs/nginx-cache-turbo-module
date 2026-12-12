@@ -583,6 +583,79 @@ test_malformed(void)
     EXPECT("<URLSET>" OK1 "</URLSET>", "good", SM_ROOT, K_UNKNOWN, NONE);
 }
 
+/*
+ * WS-EXTRACTOR-STARTTAG-STRICT: after the element name a start tag holds only
+ * XML whitespace, attributes, '>' or "/>"; an unquoted '/' that is not the
+ * '/' of "/>" refuses the document. Quoted values keep any '/' and '>'.
+ */
+static void
+test_start_tag(void)
+{
+    /* positive: real namespaced sitemap, quoted '/' and '>' everywhere */
+    EXPECT("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\" "
+           "xmlns:xhtml=\"http://www.w3.org/1999/xhtml\">"
+           "<url><loc>http://good/a</loc>"
+           "<xhtml:link rel=\"alternate\" hreflang=\"de\" "
+           "href=\"http://good/de/\"/>"
+           "<xhtml:link rel='alternate' href='http://good/fr/' /></url>"
+           "</urlset>",
+           "good", SM_OK, K_URLSET, URLS("http://good/a"));
+    EXPECT(US("<url a=\"/\" b='>'><loc c=\"x/y>z\" d='/>'>http://good/q</loc>"
+              "</url>"),
+           "good", SM_OK, K_URLSET, URLS("http://good/q"));
+
+    /* positive: self-closing with and without whitespace, attributes after
+     * any XML whitespace */
+    EXPECT(US("<url/><url /><url\t/><url\r\n/>"
+              "<url><loc/></url><url><loc /></url><url><loc a=\"1\"/></url>"
+              "<url><loc a='1' /></url>" OK1),
+           "good", SM_OK, K_URLSET, URLS("http://good/ok"));
+    EXPECT("<urlset />", "good", SM_OK, K_URLSET, NONE);
+    EXPECT("<sitemapindex\n/>", "good", SM_OK, K_INDEX, NONE);
+    EXPECT("<urlset\n\txmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\""
+           "\r\n>" "<url\tid=\"1\"><loc\n>http://good/w</loc\n></url >"
+           "</urlset\t>",
+           "good", SM_OK, K_URLSET, URLS("http://good/w"));
+
+    /* boundary: name at the end of input, '/' as the last byte */
+    EXPECT("<urlset", "good", SM_MALFORMED, K_UNKNOWN, NONE);
+    EXPECT("<urlset/", "good", SM_MALFORMED, K_UNKNOWN, NONE);
+    EXPECT("<urlset>" OK1 "<url/", "good", SM_MALFORMED, K_URLSET, NONE);
+    EXPECT("<urlset>" OK1 "<url a=\"1\" /", "good", SM_MALFORMED, K_URLSET,
+           NONE);
+
+    /* error/negative: junk after the name, or a stray unquoted '/' */
+    EXPECT(US(OK1 "<url><loc/junk>http://good/x</loc></url>"), "good",
+           SM_MALFORMED, K_URLSET, NONE);
+    EXPECT(US(OK1 "<url/x><loc>http://good/y</loc></url>"), "good",
+           SM_MALFORMED, K_URLSET, NONE);
+    EXPECT("<urlset/junk>" OK1 "</urlset>", "good", SM_MALFORMED, K_UNKNOWN,
+           NONE);
+    EXPECT("<sitemapindex/x><sitemap><loc>http://good/s</loc></sitemap>"
+           "</sitemapindex>", "good", SM_MALFORMED, K_UNKNOWN, NONE);
+    EXPECT(US(OK1 "<url><loc a=\"1\"/x>http://good/y</loc></url>"), "good",
+           SM_MALFORMED, K_URLSET, NONE);
+    /* "/ >" is not "/>": XML has no whitespace inside the empty-tag close */
+    EXPECT(US(OK1 "<url><loc a=\"1\" / >http://good/y</loc></url>"), "good",
+           SM_MALFORMED, K_URLSET, NONE);
+    EXPECT(US(OK1 "<url><loc//></url>"), "good",
+           SM_MALFORMED, K_URLSET, NONE);
+    EXPECT(US(OK1 "<url><x a=b/c/></url>"), "good", SM_MALFORMED, K_URLSET,
+           NONE);
+    EXPECT(US(OK1 "<url><lastmod / x>1</lastmod></url>"), "good",
+           SM_MALFORMED, K_URLSET, NONE);
+
+    /* end tags were already strict: WS* then '>' after the name */
+    EXPECT(US(OK1 "<url><loc>http://good/y</loc junk></url>"), "good",
+           SM_MALFORMED, K_URLSET, NONE);
+    EXPECT(US(OK1 "<url><loc>http://good/y</loc/></url>"), "good",
+           SM_MALFORMED, K_URLSET, NONE);
+    EXPECT(US(OK1 "<url><lastmod>1</lastmod junk></url>"), "good",
+           SM_MALFORMED, K_URLSET, NONE);
+    EXPECT(US(OK1 "<url></url/>"), "good", SM_MALFORMED, K_URLSET, NONE);
+    EXPECT("<urlset>" OK1 "</urlset x>", "good", SM_MALFORMED, K_URLSET, NONE);
+}
+
 /* ---- negative: foreign-host and byte tricks ---------------------------- */
 
 static void
@@ -709,6 +782,7 @@ main(void)
     test_references();
     test_truncation();
     test_malformed();
+    test_start_tag();
     test_foreign();
     test_hosts();
     if (failures) {

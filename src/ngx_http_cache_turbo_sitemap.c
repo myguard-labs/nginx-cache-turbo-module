@@ -805,7 +805,9 @@ ngx_http_cache_turbo_sitemap_starts(const u_char *p, const u_char *last,
 
 /*
  * The '>' that ends a start tag whose attributes begin at p, honouring
- * quoted values. NULL when unterminated or on any '<'.
+ * quoted values. NULL when unterminated, on any '<', or on an unquoted '/'
+ * that is not the '/' of "/>" (so "<loc/junk>" is refused, not read as a
+ * "<loc>" start tag).
  */
 static const u_char *
 ngx_http_cache_turbo_sitemap_tag_end(const u_char *p, const u_char *last)
@@ -833,6 +835,9 @@ ngx_http_cache_turbo_sitemap_tag_end(const u_char *p, const u_char *last)
 
         } else if (*p == '>') {
             return p;
+
+        } else if (*p == '/' && (p + 1 == last || p[1] != '>')) {
+            return NULL;
         }
     }
 

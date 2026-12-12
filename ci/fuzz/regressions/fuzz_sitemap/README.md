@@ -13,3 +13,11 @@ continues); the rest is the sitemap document.
   refuses the whole document (DTD), so the handler is never called.
 - `pin_decoded_control_byte_dropped`: `&#9;` and `&#127;` decode to control
   bytes and drop their `<loc>`.
+- `pin_start_tag_slash_junk_refused`: `<loc/junk>` (an unquoted `/` after the
+  element name that is not the `/` of `/>`) refuses the whole document
+  (MALFORMED), so the handler is never called, not even for the earlier `/ok`
+  (WS-EXTRACTOR-STARTTAG-STRICT). The harness oracle does not distinguish
+  this refusal from acceptance; `test_sitemap.c` `test_start_tag` pins the
+  result code, this unit guards the new branch under ASan/UBSan.
+- `pin_start_tag_slash_at_eof`: a start tag whose last input byte is the
+  unquoted `/`; the `/>` look-ahead must not read past the exact-sized buffer.
