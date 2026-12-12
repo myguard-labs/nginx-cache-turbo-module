@@ -26,7 +26,10 @@ class WorkflowOutcomeTest(unittest.TestCase):
                     args = [arg for arg in shlex.split(command, comments=True) if arg != '\n']
                     self.assertEqual(args[:5], ['CT_HANG_HARD_SECONDS=3000', 'exec', 'python3',
                                                 'ci/tools/ci_asan_observation.py', 'run'])
-                    self.assertEqual(args[8:11], ['bash', 'ci/tools/ci-hang-guard.sh', '2700'])
+                    # PR jobs run the run_all prefix; the tail moved to CI Deep.
+                    self.assertIn(args[5], ('single', 'multi'))
+                    self.assertEqual(args[6:8], ['--roster', 'pr'])
+                    self.assertEqual(args[10:13], ['bash', 'ci/tools/ci-hang-guard.sh', '2700'])
         self.assertEqual(checked, 2)
 
     def test_asan_budgets_cover_all_steps(self):
