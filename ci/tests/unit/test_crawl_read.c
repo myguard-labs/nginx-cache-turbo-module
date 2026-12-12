@@ -67,8 +67,8 @@ static ssize_t test_read_fd(ngx_fd_t fd, void *buf, size_t n);
 #define TEST_GEN       7
 #define TEST_PID       100
 #define OTHER_PID      200
-#define TEST_SLOW_MS   300   /* injected open delay */
-#define TEST_FAST_MS   50    /* a loop-side step must return within this */
+#define TEST_SLOW_MS   1000  /* injected open delay; a loop-side step that
+                              * took at least this slept inline */
 #define TEST_NLOGS     32
 
 #define TEST_MAX       NGX_HTTP_CACHE_TURBO_SITEMAP_MAX_INPUT
@@ -134,6 +134,9 @@ static ngx_uint_t       read_calls, read_in_task;
 static ngx_uint_t       parse_calls, parse_equal, parse_large;
 static size_t           parse_len, parse_usable;
 static ngx_msec_t       slow_open_ms;
+static u_char          *post_buf;       /* the buffer a task post carried */
+static ngx_uint_t       parse_post_live; /* ... still a pool large block */
+static u_char          *max_pattern;    /* FX_MAX content */
 static ngx_err_t        fault_fstat, fault_read;
 static ngx_uint_t       fault_short;
 static int              last_fd;
@@ -306,6 +309,8 @@ ngx_http_cache_turbo_sitemap_parse_hosts(const u_char *buf, size_t len,
                       || ngx_memcmp(buf, expect_bytes, len) == 0);
     parse_large = pool_large_has(crawl->pool, (void *) buf);
     parse_usable = parse_large ? malloc_usable_size((void *) buf) : 0;
+    parse_post_live = post_buf != NULL
+                      && pool_large_has(crawl->pool, post_buf);
 
     CHECK(nhosts == 1 && hosts[0].len == test_host.len,
           "parse: not the unit's allowed hosts");
@@ -432,6 +437,9 @@ ngx_int_t
 ngx_thread_task_post(ngx_thread_pool_t *tp, ngx_thread_task_t *task)
 {
     task_posts++;
+#if (TEST_THREADED)
+    post_buf = ((ngx_http_cache_turbo_crawl_read_t *) task->ctx)->buf;
+#endif
 
     CHECK(tp == TEST_TP, "post: not the declaring block's pool");
     CHECK(posted_task == NULL, "post: a second task while one is queued");
@@ -702,6 +710,41 @@ fixture_file(const char *name, off_t size, ngx_uint_t doc)
 }
 
 
+/* A max-size file of nonzero, position-dependent bytes (the last one too),
+ * so a short, shifted or truncated read cannot compare equal. */
+static void
+fixture_pattern(const char *name)
+{
+    int         fd;
+    char        path[256];
+    size_t      i;
+
+    if (max_pattern == NULL) {
+        max_pattern = malloc(TEST_MAX);
+        if (max_pattern == NULL) {
+            perror("fixture malloc");
+            exit(2);
+        }
+
+        for (i = 0; i < TEST_MAX; i++) {
+            max_pattern[i] = (u_char) (i % 251 + 1);
+        }
+    }
+
+    (void) snprintf(path, sizeof(path), "%s/%s", test_dir, name);
+
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd == -1
+        || write(fd, max_pattern, TEST_MAX) != (ssize_t) TEST_MAX)
+    {
+        perror("fixture pattern");
+        exit(2);
+    }
+
+    (void) close(fd);
+}
+
+
 static void
 fixture_make(test_fixture_e fx)
 {
@@ -726,7 +769,8 @@ fixture_make(test_fixture_e fx)
         break;
 
     case FX_MAX:
-        fixture_file("sitemap.xml", TEST_MAX, 0);
+        fixture_pattern("sitemap.xml");
+        expect_bytes = max_pattern;
         expect_len = TEST_MAX;
         break;
 
@@ -794,6 +838,8 @@ counters_reset(void)
     parse_calls = parse_equal = parse_large = 0;
     parse_len = parse_usable = 0;
     slow_open_ms = 0;
+    post_buf = NULL;
+    parse_post_live = 0;
     fault_fstat = fault_read = 0;
     fault_short = 0;
     last_fd = -1;
@@ -942,7 +988,7 @@ test_off_loop(void)
 
     (void) snprintf(msg, sizeof(msg), "loop stalled %lu ms (open delay %d ms)",
                     (unsigned long) ms, TEST_SLOW_MS);
-    CHECK(ms < TEST_FAST_MS, msg);
+    CHECK(ms < TEST_SLOW_MS, msg);
     CHECK(open_calls == 0, "open ran inside the step on the loop");
     CHECK(read_calls == 0, "read ran inside the step on the loop");
     CHECK(test_crawler.owner == 1, "not elected");
@@ -1269,6 +1315,8 @@ test_post_fails_inline(void)
     CHECK(open_calls == 1 && open_in_task == 0, "not read inline");
     CHECK(parse_calls == 1 && parse_equal, "parse did not see the document");
     CHECK(!parse_large, "the preallocated buffer was kept for the inline read");
+    CHECK(post_buf != NULL, "no preallocated buffer was posted");
+    CHECK(!parse_post_live, "the preallocated buffer was not released");
     CHECK(ended_with("done"), "not ended done");
     CHECK(error_lines() == 0, "an error was logged");
 
