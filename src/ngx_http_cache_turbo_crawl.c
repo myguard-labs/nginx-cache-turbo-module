@@ -1124,6 +1124,7 @@ ngx_http_cache_turbo_crawl_read_test_hold(
     u_char            ack[NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_PATH];
     u_char           *last;
     int               afd;
+    ssize_t           n;
     ngx_uint_t        polls;
     ngx_file_info_t   fi;
 
@@ -1153,7 +1154,9 @@ ngx_http_cache_turbo_crawl_read_test_hold(
         *last = '\0';
         afd = open((const char *) ack, O_WRONLY | O_NOFOLLOW | O_NONBLOCK);
         if (afd >= 0) {
-            (void) write(afd, "1", 1);
+            n = write(afd, "1", 1);
+            /* a short or failed write leaves no ack: the test fails closed */
+            (void) n;
             (void) close(afd);
         }
     }
