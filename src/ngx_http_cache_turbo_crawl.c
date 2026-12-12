@@ -1112,8 +1112,9 @@ ngx_http_cache_turbo_crawl_read_fd(ngx_http_cache_turbo_crawl_read_t *rd,
  * writing into the test-created "<rel>.held" (opened with O_NOFOLLOW and
  * without O_CREAT, so it never creates a file and a symlink cannot redirect
  * it): one byte when the hold starts, a second when it ends. The poll count
- * caps the hold so a failed test never wedges a worker. */
-#define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_POLLS  1000
+ * caps the hold (2000 x 10 ms, about 20 s) so a failed test never wedges a
+ * worker. */
+#define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_POLLS  2000
 #define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_MS     10
 #define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_PATH   1024
 

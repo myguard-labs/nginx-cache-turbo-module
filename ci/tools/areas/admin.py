@@ -4693,7 +4693,7 @@ def test_warm_sitemap_path_read_off_loop(ng: Nginx) -> None:
 def _warm_sitemap_path_read_case(ng: Nginx, long_hold: bool) -> None:
     """WS-PATH-READ-THREAD-RUNTIME: a path-form warm_sitemap whose name carries
     the TEST_FAULTS ".delay-read" marker holds its read for as long as the
-    sibling file "<name>.hold" exists (capped at about 10 s). With
+    sibling file "<name>.hold" exists (capped at about 20 s). With
     `aio threads=<pool>` in the declaring block the read runs in the pool, so
     the single worker serves an ordinary request while it is held, and the
     crawl completes once the test releases it; read inline (no pool) the

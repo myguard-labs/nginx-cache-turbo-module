@@ -1087,6 +1087,12 @@ test_watchdog_in_flight(ngx_uint_t fire)
 
     if (fire) {
         ngx_current_msec += 61000;
+        /* ngx_event_expire_timers removes the node and clears timer_set
+         * before it calls the handler: mimic that, so the handler sees the
+         * post-expiry state (no timer to delete). */
+        ngx_del_timer(ev);
+        CHECK(!ev->timer_set && !tree_has(ngx_event_timer_rbtree.root, wd),
+              "the expired timer is still in the tree");
         ev->timedout = 1;
         ev->handler(ev);
 
