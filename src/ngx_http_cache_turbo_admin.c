@@ -69,8 +69,10 @@ typedef struct {
 
 static ngx_int_t ngx_http_cache_turbo_warm_file_start(ngx_http_request_t *r,
     ngx_str_t *path, ngx_int_t warm_max);
+#if (NGX_THREADS)
 static ngx_int_t ngx_http_cache_turbo_warm_file_finish(ngx_http_request_t *r,
     ngx_str_t *list, ngx_int_t warm_max);
+#endif
 #if (NGX_THREADS)
 static void ngx_http_cache_turbo_warm_file_thread_handler(void *data,
     ngx_log_t *log);
@@ -1331,6 +1333,7 @@ ngx_http_cache_turbo_warm(ngx_http_request_t *r, ngx_str_t *urls,
 }
 
 
+#if (NGX_THREADS)
 static ngx_int_t
 ngx_http_cache_turbo_warm_file_finish(ngx_http_request_t *r, ngx_str_t *list,
     ngx_int_t warm_max)
@@ -1373,6 +1376,7 @@ ngx_http_cache_turbo_warm_file_finish(ngx_http_request_t *r, ngx_str_t *list,
 
     return ngx_http_cache_turbo_warm(r, list, warm_max);
 }
+#endif
 
 
 static ngx_int_t
@@ -1391,6 +1395,7 @@ ngx_http_cache_turbo_warm_file_prereq_error(ngx_http_request_t *r)
 }
 
 
+#if (NGX_THREADS)
 static ngx_int_t
 ngx_http_cache_turbo_warm_file_read_error(ngx_http_request_t *r)
 {
@@ -1402,6 +1407,7 @@ ngx_http_cache_turbo_warm_file_read_error(ngx_http_request_t *r)
     return ngx_http_cache_turbo_send_json(r, NGX_HTTP_INTERNAL_SERVER_ERROR,
                &body);
 }
+#endif
 
 
 static ngx_int_t
@@ -1547,6 +1553,7 @@ ngx_http_cache_turbo_warm_file_decode(ngx_str_t *path, u_char *rel,
 }
 
 
+#if (NGX_THREADS)
 static ngx_int_t
 ngx_http_cache_turbo_warm_file_schedule_error(ngx_http_request_t *r)
 {
@@ -1560,6 +1567,7 @@ ngx_http_cache_turbo_warm_file_schedule_error(ngx_http_request_t *r)
     return ngx_http_cache_turbo_send_json(r, NGX_HTTP_INTERNAL_SERVER_ERROR,
                &body);
 }
+#endif
 
 
 static ngx_int_t

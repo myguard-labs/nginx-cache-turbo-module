@@ -20,6 +20,9 @@
 #include "ngx_http_cache_turbo_module.h"
 #include "ngx_http_cache_turbo_internal.h"
 #include "ngx_http_cache_turbo_sitemap.h"
+#ifndef NGX_HTTP_CACHE_TURBO_GUNZIP
+#error "ngx_http_cache_turbo_sitemap.h not included"
+#endif
 #include "ngx_http_cache_turbo_fetch.h"
 #include "ngx_http_cache_turbo_crawl.h"
 

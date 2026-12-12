@@ -80,9 +80,11 @@ import test_runtime_base as base
 # WS-FETCH-TLS registers test_warm_fetch_tls: 651 -> 652.
 # WS-SCHEDULER registers test_warm_crawl_pipeline and
 # test_warm_crawl_lifecycle: 652 -> 654.
+# WS-CONF-ERR-ECHO-CAP registers test_warm_sitemap_long_value_reason_visible:
+# 654 -> 655.
 ROSTER = {
-    "count": 654,
-    "sha256": "bb5ae91f5f7bec7549576c561633ab71d2e76d11269bb1885313772c47f48672",
+    "count": 655,
+    "sha256": "24c19fd2d568c8fd840e2856203ae2e25f5528536bcb5a01fcc310a17e4a71e7",
 }
 
 PROBE = r"""

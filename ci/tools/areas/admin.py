@@ -3428,6 +3428,19 @@ def test_warm_sitemap_path_config(ng: Nginx) -> None:
                     _ws_line(wd, "warm-lists"), _ws_line(sm, raw))
 
 
+def test_warm_sitemap_long_value_reason_visible(ng: Nginx) -> None:
+    """WS-CONF-ERR-ECHO-CAP: a bad cache_turbo_warm_sitemap value of about
+    2000 bytes keeps its refusal reason in nginx -t output. nginx caps a
+    config error at 1024 bytes, so the echoed value is cut to its first 128
+    bytes plus "..." and the reason follows it intact."""
+    sm, wd = "cache_turbo_warm_sitemap", "cache_turbo_warm_dir"
+    value = "x" * 2000 + "/../x.xml"
+    shown = "x" * 128 + "..."
+    _ws_refuses(ng, "2000-byte path with a '..' component",
+                f'bad path "{shown}": ".." path component; expected a ',
+                _ws_line(wd, "warm-lists"), _ws_line(sm, value))
+
+
 def test_warm_interval_rate_config(ng: Nginx) -> None:
     """WS-DIRECTIVES: cache_turbo_warm_interval takes an nginx time (0 = crawl
     only after start/reload); cache_turbo_warm_rate a positive request/s cap
