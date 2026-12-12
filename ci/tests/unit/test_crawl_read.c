@@ -9,8 +9,10 @@
  * ngx_rbtree.c (timers), ngx_palloc.c, ngx_alloc.c, ngx_array.c (the crawl
  * pool) and ngx_string.c (the log text). The read runs against real files
  * in a private temporary warm_dir; ngx_fd_info and ngx_read_fd go through
- * pass-through seams that can inject a fault, and the open walk is a stub
- * that opens dir/rel with O_NOFOLLOW (optionally after a fixed delay).
+ * pass-through seams that can inject a fault, malloc and free (crawl.c's
+ * only users are the thread's read buffer and its release) go through
+ * counting seams, and the open walk is a stub that opens dir/rel with
+ * O_NOFOLLOW (optionally after a fixed delay).
  *
  * The thread pool is simulated: ngx_thread_task_post() keeps the task, the
  * test runs its handler (the "thread") and then its completion event (the
@@ -18,12 +20,14 @@
  *
  * Groups: positive (the read leaves the event loop, the beat keeps the lease
  * past LEASE_TTL while it is pending, the document reaches the parser intact
- * on both paths), boundary (an empty and an exactly SITEMAP_MAX_INPUT file),
- * error (every refusal, thread and inline, with the exact log line; a failed
- * post reads inline; a failed task allocation is out of memory), negative (a
+ * on both paths, the thread's buffer is the file's size + 1), boundary (an
+ * empty and an exactly SITEMAP_MAX_INPUT file), error (every refusal, thread
+ * and inline, with the exact log line; a failed post reads inline; a failed
+ * task or thread buffer allocation is out of memory), negative (a
  * stop, an exit, a graceful quit or a lost lease while the read is in flight
  * never ends the crawl early and never parses; a lease lost before the post
- * never touches the filesystem).
+ * never touches the filesystem; every thread buffer is freed exactly once
+ * and nothing else is).
  *
  * -DTEST_HEAD_BASELINE compiles out every candidate-only reference so the
  * same cases run against a crawl.c without the thread offload (negative
@@ -47,13 +51,21 @@
 
 static int test_fd_info(ngx_fd_t fd, ngx_file_info_t *fi);
 static ssize_t test_read_fd(ngx_fd_t fd, void *buf, size_t n);
+void *test_malloc(size_t n);
+void test_free(void *p);
 
 #undef ngx_fd_info
 #define ngx_fd_info  test_fd_info
 #undef ngx_read_fd
 #define ngx_read_fd  test_read_fd
+#define malloc       test_malloc
+#define free         test_free
 
 #include "../../../src/ngx_http_cache_turbo_crawl.c"
+
+#undef malloc
+#undef free
+
 #include "crawl_test_stubs.h"
 
 #include <sys/stat.h>
@@ -100,7 +112,11 @@ static ngx_uint_t       parse_calls, parse_equal, parse_large;
 static size_t           parse_len, parse_usable;
 static ngx_msec_t       slow_open_ms;
 static u_char          *post_buf;       /* the buffer a task post carried */
-static ngx_uint_t       parse_post_live; /* ... still a pool large block */
+static u_char          *parse_buf;
+static ngx_uint_t       alloc_calls, alloc_in_task, alloc_ok, alloc_fail;
+static size_t           alloc_size;     /* the last malloc's request */
+static u_char          *alloc_ptr;      /* ... and its result */
+static ngx_uint_t       buf_frees, foreign_frees;
 static u_char          *max_pattern;    /* FX_MAX content */
 static ngx_err_t        fault_fstat, fault_read;
 static ngx_uint_t       fault_short;
@@ -237,8 +253,7 @@ ngx_http_cache_turbo_sitemap_parse_hosts(const u_char *buf, size_t len,
                       || ngx_memcmp(buf, expect_bytes, len) == 0);
     parse_large = pool_large_has(crawl->pool, (void *) buf);
     parse_usable = parse_large ? malloc_usable_size((void *) buf) : 0;
-    parse_post_live = post_buf != NULL
-                      && pool_large_has(crawl->pool, post_buf);
+    parse_buf = (u_char *) buf;
 
     CHECK(nhosts == 1 && hosts[0].len == test_host.len,
           "parse: not the unit's allowed hosts");
@@ -325,6 +340,100 @@ test_read_fd(ngx_fd_t fd, void *buf, size_t n)
 
     return read(fd, buf, n);
 }
+
+
+/* crawl.c's malloc: counts, notes the request, can fail. */
+void *
+test_malloc(size_t n)
+{
+    alloc_calls++;
+    if (in_task) {
+        alloc_in_task++;
+    }
+
+    alloc_size = n;
+
+    if (alloc_fail) {
+        alloc_ptr = NULL;
+        return NULL;
+    }
+
+    alloc_ptr = malloc(n);
+    alloc_ok += (alloc_ptr != NULL);
+
+    return alloc_ptr;
+}
+
+
+/* crawl.c's free (ngx_free): NULL is a no-op, as for free(); anything but
+ * the last malloc'd buffer is counted as foreign (and still freed, so ASan
+ * reports a bad free). */
+void
+test_free(void *p)
+{
+    if (p == NULL) {
+        return;
+    }
+
+    if (p == alloc_ptr) {
+        buf_frees++;
+
+    } else {
+        foreign_frees++;
+    }
+
+    free(p);
+}
+
+
+#if (TEST_THREADED)
+
+/* Does the crawl pool hold a large block of SITEMAP_MAX_INPUT or more? */
+static ngx_uint_t
+pool_has_max_block(ngx_pool_t *pool)
+{
+    ngx_pool_large_t  *l;
+
+    for (l = pool->large; l != NULL; l = l->next) {
+        if (l->alloc != NULL && malloc_usable_size(l->alloc) >= TEST_MAX) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+/* Posted: no read buffer exists yet, neither a malloc nor a pool block. */
+static void
+check_posted_bare(void)
+{
+    CHECK(post_buf == NULL && alloc_calls == 0
+          && !pool_has_max_block(test_unit.crawl->pool),
+          "a read buffer was allocated before the post");
+}
+
+
+/* The task ran: one malloc, in the thread, of the file's size + 1. */
+static void
+check_thread_alloc(void)
+{
+    CHECK(alloc_calls == 1 && alloc_in_task == 1
+          && alloc_size == expect_len + 1,
+          "the thread buffer is not the file's size + 1");
+}
+
+
+/* Completed: the parse read the thread's own malloc, not a pool block, and
+ * it was given back right after the parse. */
+static void
+check_thread_parsed(void)
+{
+    CHECK(parse_buf != NULL && parse_buf == alloc_ptr && !parse_large
+          && buf_frees == 1, "parse did not see the thread's buffer");
+}
+
+#endif
 
 
 /* ---- the simulated thread pool ---------------------------------------- */
@@ -725,7 +834,11 @@ counters_reset(void)
     parse_len = parse_usable = 0;
     slow_open_ms = 0;
     post_buf = NULL;
-    parse_post_live = 0;
+    parse_buf = NULL;
+    alloc_calls = alloc_in_task = alloc_ok = alloc_fail = 0;
+    alloc_size = 0;
+    alloc_ptr = NULL;
+    buf_frees = foreign_frees = 0;
     fault_fstat = fault_read = 0;
     fault_short = 0;
     last_fd = -1;
@@ -809,6 +922,9 @@ teardown(void)
     }
 
     CHECK(log_in_task == 0, "the thread logged");
+    CHECK(alloc_calls == alloc_in_task, "crawl.c malloc'd on the loop");
+    CHECK(buf_frees == alloc_ok, "a thread buffer was not freed exactly once");
+    CHECK(foreign_frees == 0, "crawl.c freed memory it did not malloc");
     CHECK(last_fd == -1 || (fcntl(last_fd, F_GETFD) == -1 && errno == EBADF),
           "the sitemap fd was not closed");
 
@@ -869,6 +985,7 @@ test_off_loop(void)
     CHECK(test_unit.crawl != NULL && test_unit.crawl->reading,
           "the crawl is not reading");
     CHECK(end_lines() == 0, "ended before the read");
+    check_posted_bare();
 
     for (i = 0; i < 4; i++) {
         test_time.sec += 10;
@@ -890,6 +1007,7 @@ test_off_loop(void)
     CHECK(fdinfo_calls == 1 && fdinfo_in_task == 1, "fstat not in the thread");
     CHECK(read_calls == 1 && read_in_task == 1, "read not in the thread");
     CHECK(parse_calls == 0, "parsed in the thread");
+    check_thread_alloc();
 
     complete_task();
 
@@ -897,10 +1015,7 @@ test_off_loop(void)
     CHECK(ended_with("done") && logs_with("result=done sitemaps=1 ") == 1,
           "not ended done with one sitemap");
     CHECK(rearmed("interval"), "interval not re-armed");
-    /* the thread path reads into a SITEMAP_MAX_INPUT + 1 buffer allocated
-     * on the loop before the post */
-    CHECK(parse_large && parse_usable >= (size_t) TEST_MAX + 1,
-          "thread buffer is not preallocated at SITEMAP_MAX_INPUT + 1");
+    check_thread_parsed();
 #else
     (void) i;
 #endif
@@ -925,6 +1040,7 @@ test_delivers_inline(void)
     CHECK(parse_calls == 1 && parse_equal && parse_len == expect_len,
           "parse did not see the document");
     CHECK(!parse_large, "inline read used a large buffer for a small file");
+    CHECK(alloc_calls == 0, "the inline read malloc'd");
     CHECK(ended_with("done") && logs_with("result=done sitemaps=1 ") == 1,
           "not ended done with one sitemap");
     CHECK(error_lines() == 0, "an error was logged");
@@ -948,11 +1064,15 @@ test_boundary(const char *name, ngx_uint_t threaded, test_fixture_e fx)
 
 #if (TEST_THREADED)
     if (threaded) {
+        check_posted_bare();
         run_task();
+        check_thread_alloc();
         complete_task();
+        check_thread_parsed();
     }
 #endif
 
+    CHECK(threaded || alloc_calls == 0, "the inline read malloc'd");
     CHECK(parse_calls == 1 && parse_len == expect_len && parse_equal,
           "parse did not see the whole file");
     CHECK(ended_with("done"), "not ended done");
@@ -1249,8 +1369,8 @@ test_lease_regained_in_flight(void)
 }
 
 
-/* A failed post (queue overflow) reads inline with today's size + 1
- * buffer: the preallocated one is given back first. */
+/* A failed post (queue overflow) reads inline with today's size + 1 pool
+ * buffer; the disarmed cleanup never frees it. */
 static void
 test_post_fails_inline(void)
 {
@@ -1262,11 +1382,61 @@ test_post_fails_inline(void)
     CHECK(task_posts == 1, "no post attempted");
     CHECK(open_calls == 1 && open_in_task == 0, "not read inline");
     CHECK(parse_calls == 1 && parse_equal, "parse did not see the document");
-    CHECK(!parse_large, "the preallocated buffer was kept for the inline read");
-    CHECK(post_buf != NULL, "no preallocated buffer was posted");
-    CHECK(!parse_post_live, "the preallocated buffer was not released");
+    CHECK(!parse_large, "the inline read used a large buffer");
+    CHECK(post_buf == NULL && alloc_calls == 0,
+          "a read buffer was allocated for the failed post");
     CHECK(ended_with("done"), "not ended done");
     CHECK(error_lines() == 0, "an error was logged");
+
+    teardown();
+}
+
+
+/* The thread's buffer allocation fails: the read stops before it reads,
+ * the thread logs nothing, and the completion logs the inline read's own
+ * out of memory line and ends nomem. */
+static void
+test_thread_alloc_fails(void)
+{
+    setup_path("thread_alloc_fails", 1, FX_DOC);
+    alloc_fail = 1;
+
+    (void) start_crawl();
+    run_task();
+
+    check_thread_alloc();
+    CHECK(read_calls == 0, "read without a buffer");
+    CHECK(error_lines() == 0, "refused inside the task");
+
+    complete_task();
+
+    CHECK(logs_with("cache_turbo: warm crawl of \"sitemap.xml\" for server "
+                    "\"warm.test\": out of memory") == 1
+          && error_lines() == 1,
+          "not exactly one out of memory line");
+    CHECK(ended_with("nomem"), "not ended nomem");
+    CHECK(parse_calls == 0, "parsed without a buffer");
+
+    teardown();
+}
+
+
+/* A failed post, then a refusal after the inline read allocated its pool
+ * buffer: the disarmed cleanup leaves that buffer to the pool. */
+static void
+test_post_fails_refused(void)
+{
+    setup_path("post_fails_refused", 1, FX_DOC);
+    post_rc = NGX_ERROR;
+    fault_short = 1;
+
+    (void) start_crawl();
+
+    CHECK(task_posts == 1, "no post attempted");
+    CHECK(open_calls == 1 && open_in_task == 0, "not read inline");
+    CHECK(alloc_calls == 0, "a read buffer was malloc'd for the failed post");
+    CHECK(refused_with("short read", 0), "not exactly the refusal line");
+    CHECK(ended_with("sitemap_failed"), "not ended sitemap_failed");
 
     teardown();
 }
@@ -1333,7 +1503,9 @@ main(void)
     test_lease_lost_in_flight();
     test_lease_regained_in_flight();
     test_post_fails_inline();
+    test_post_fails_refused();
     test_task_alloc_fails();
+    test_thread_alloc_fails();
 #endif
 
     if (failures != 0) {

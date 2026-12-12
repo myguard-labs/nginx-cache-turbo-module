@@ -143,7 +143,10 @@ struct ngx_http_cache_turbo_crawl_s {
 
 /* One path-form read, filled on the loop and then by crawl_read_io() in a
  * pool thread (or inline). The thread touches only this struct, rel and
- * buf: never the crawl, a pool or a log (the completion logs and acts). */
+ * buf: never the crawl, a pool or a log (the completion logs and acts).
+ * Posted, the thread mallocs buf at the file's size + 1 and a crawl-pool
+ * cleanup registered before the post frees it: the loop never touches buf
+ * while the crawl is reading, and the pool is never destroyed then. */
 typedef struct {
     ngx_http_cache_turbo_crawl_t         *crawl;  /* loop side only */
     const u_char                         *dir;    /* warm_dir (conf) */
@@ -152,8 +155,9 @@ typedef struct {
     ngx_pool_t                           *pool;   /* inline only: buf is
                                                    * allocated after fstat;
                                                    * NULL while posted */
-    u_char                               *buf;    /* posted: preallocated
-                                                   * SITEMAP_MAX_INPUT + 1 */
+    u_char                               *buf;    /* size + 1; posted: a
+                                                   * malloc the cleanup
+                                                   * frees, else the pool's */
     size_t                                len;    /* bytes read */
     ngx_msec_t                            started; /* posted at (loop only) */
     const char                           *why;    /* NULL = read; static */
@@ -1048,8 +1052,10 @@ ngx_http_cache_turbo_crawl_page_done(
 
 /* Path form, the filesystem half: the same confined open walk,
  * regular-file and single-link checks as ?url_file=, then one read of at
- * most SITEMAP_MAX_INPUT. Thread-safe when rd->buf is preallocated: it then
- * never allocates or logs (the open walk neither). */
+ * most SITEMAP_MAX_INPUT into an exact size + 1 buffer. Thread-safe when
+ * rd->pool is NULL (posted): the buffer is then a plain libc malloc, never
+ * ngx_alloc() (it logs) nor the pool (not thread-safe), and nothing logs
+ * (the open walk neither). */
 static const char *
 ngx_http_cache_turbo_crawl_read_fd(ngx_http_cache_turbo_crawl_read_t *rd,
     ngx_fd_t fd)
@@ -1077,13 +1083,19 @@ ngx_http_cache_turbo_crawl_read_fd(ngx_http_cache_turbo_crawl_read_t *rd,
         return "over the size limit";
     }
 
-    if (rd->buf == NULL) {
-        /* inline, in the event loop: an exact-size buffer */
+    if (rd->pool != NULL) {
+        /* inline, in the event loop */
         rd->buf = ngx_pnalloc(rd->pool, (size_t) size + 1);
-        if (rd->buf == NULL) {
-            rd->nomem = 1;
-            return "out of memory";
-        }
+
+    } else {
+        /* a pool thread, where no pool or log may be touched: the read's
+         * cleanup frees it in the loop */
+        rd->buf = malloc((size_t) size + 1);  /* NOLINT-nginx */
+    }
+
+    if (rd->buf == NULL) {
+        rd->nomem = 1;
+        return "out of memory";
     }
 
     n = ngx_read_fd(fd, rd->buf, (size_t) size);
@@ -1278,8 +1290,15 @@ ngx_http_cache_turbo_crawl_read_done(ngx_http_cache_turbo_crawl_read_t *rd)
     rc = ngx_http_cache_turbo_crawl_parse(crawl, &unit->sm->value, rd->buf,
                                           rd->len);
 
-    /* a large allocation: give it back before the pages are fetched */
-    (void) ngx_pfree(crawl->pool, rd->buf);
+    /* up to SITEMAP_MAX_INPUT: give it back before the pages are fetched */
+    if (rd->pool != NULL) {
+        (void) ngx_pfree(rd->pool, rd->buf);
+
+    } else {
+        ngx_free(rd->buf);  /* the thread's malloc; the cleanup sees NULL */
+    }
+
+    rd->buf = NULL;
 
     ngx_http_cache_turbo_crawl_parsed(crawl, rc);
 }
@@ -1296,6 +1315,18 @@ ngx_http_cache_turbo_crawl_read_done(ngx_http_cache_turbo_crawl_read_t *rd)
 #else
 #define NGX_HTTP_CACHE_TURBO_CRAWL_READ_ALERT_MS  60000
 #endif
+
+
+/* Frees the thread's buffer with the crawl pool. Armed only while the read
+ * is posted or done: the pool is never destroyed while it is in flight. */
+static void
+ngx_http_cache_turbo_crawl_read_cleanup(void *data)
+{
+    ngx_http_cache_turbo_crawl_read_t  *rd = data;
+
+    ngx_free(rd->buf);
+    rd->buf = NULL;
+}
 
 
 static void
@@ -1345,6 +1376,7 @@ static ngx_int_t
 ngx_http_cache_turbo_crawl_read_post(ngx_http_cache_turbo_crawl_read_t *rd)
 {
 #if (NGX_THREADS)
+    ngx_pool_cleanup_t            *cln;
     ngx_thread_task_t             *task;
     ngx_http_cache_turbo_crawl_t  *crawl;
 
@@ -1359,12 +1391,14 @@ ngx_http_cache_turbo_crawl_read_post(ngx_http_cache_turbo_crawl_read_t *rd)
         return NGX_ERROR;
     }
 
-    /* the thread never allocates: room for the largest document now */
-    rd->buf = ngx_pnalloc(crawl->pool,
-                          NGX_HTTP_CACHE_TURBO_SITEMAP_MAX_INPUT + 1);
-    if (rd->buf == NULL) {
+    /* the thread mallocs an exact-size buffer; the pool owns it from here */
+    cln = ngx_pool_cleanup_add(crawl->pool, 0);
+    if (cln == NULL) {
         return NGX_ERROR;
     }
+
+    cln->handler = ngx_http_cache_turbo_crawl_read_cleanup;
+    cln->data = rd;
 
     task->ctx = rd;
     task->handler = ngx_http_cache_turbo_crawl_read_thread;
@@ -1373,9 +1407,8 @@ ngx_http_cache_turbo_crawl_read_post(ngx_http_cache_turbo_crawl_read_t *rd)
     task->event.log = ngx_cycle->log;
 
     if (ngx_thread_task_post(crawl->unit->tp, task) != NGX_OK) {
-        /* the inline read allocates its exact-size buffer itself */
-        (void) ngx_pfree(crawl->pool, rd->buf);
-        rd->buf = NULL;
+        /* disarmed: the inline read's buffer is the pool's */
+        cln->handler = NULL;
         return NGX_DECLINED;
     }
 
