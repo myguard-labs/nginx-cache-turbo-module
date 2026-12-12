@@ -30,7 +30,7 @@
 
 set -euo pipefail
 
-MODULE_DIR="${MODULE_DIR:-$PWD}"
+MODULE_DIR="$(realpath -- "${MODULE_DIR:-$PWD}")"
 # shellcheck source=ci/tools/versions-env.sh
 . "$MODULE_DIR/ci/tools/versions-env.sh"
 load_versions_env "$MODULE_DIR/.github/versions.env"
