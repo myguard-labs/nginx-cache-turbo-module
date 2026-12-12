@@ -587,7 +587,24 @@ test_malformed(void)
  * WS-EXTRACTOR-STARTTAG-STRICT: after the element name a start tag holds only
  * XML whitespace, attributes, '>' or "/>"; an unquoted '/' that is not the
  * '/' of "/>" refuses the document. Quoted values keep any '/' and '>'.
+ * WS-EXTRACTOR-ATTR-GRAMMAR: the attributes follow (S Name S? '=' S? AttValue)*
+ * with a quoted AttValue; anything else refuses the document (MALFORMED).
  */
+
+/* One bad attribute region on both roots, on <url> and on <loc>. */
+#define BAD_ATTR(a)                                                          \
+    do {                                                                     \
+        EXPECT("<urlset" a ">" OK1 "</urlset>", "good", SM_MALFORMED,        \
+               K_UNKNOWN, NONE);                                             \
+        EXPECT("<sitemapindex" a "><sitemap><loc>http://good/s</loc>"        \
+               "</sitemap></sitemapindex>", "good", SM_MALFORMED, K_UNKNOWN, \
+               NONE);                                                        \
+        EXPECT(US(OK1 "<url" a "><loc>http://good/y</loc></url>"), "good",   \
+               SM_MALFORMED, K_URLSET, NONE);                                \
+        EXPECT(US(OK1 "<url><loc" a ">http://good/y</loc></url>"), "good",   \
+               SM_MALFORMED, K_URLSET, NONE);                                \
+    } while (0)
+
 static void
 test_start_tag(void)
 {
@@ -644,6 +661,67 @@ test_start_tag(void)
            NONE);
     EXPECT(US(OK1 "<url><lastmod / x>1</lastmod></url>"), "good",
            SM_MALFORMED, K_URLSET, NONE);
+
+    /* positive (attribute grammar): a real namespaced urlset whose
+     * xsi:schemaLocation spans a newline, whitespace around '=', single
+     * quotes, empty and multi-line values, whitespace before '>' and "/>",
+     * an attribute right before "/>", a non-ASCII attribute name */
+    EXPECT("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+           "<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"\n"
+           "        xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"\n"
+           "        xsi:schemaLocation=\"http://www.sitemaps.org/schemas/"
+           "sitemap/0.9\n"
+           "            http://www.sitemaps.org/schemas/sitemap/0.9/"
+           "sitemap.xsd\">\n"
+           "<url><loc>http://good/a</loc></url>\n</urlset>\n",
+           "good", SM_OK, K_URLSET, URLS("http://good/a"));
+    EXPECT("<sitemapindex xmlns = \"http://www.sitemaps.org/schemas/"
+           "sitemap/0.9\"\t>"
+           "<sitemap><loc a\t=\n'1' b=''>http://good/s</loc></sitemap>"
+           "</sitemapindex>",
+           "good", SM_OK, K_INDEX, URLS("http://good/s"));
+    EXPECT(US("<url a = \"1\"/><url a='1'/><url a=\"1\" b='2' />"
+              "<url a=\"x\ty\nz w\" \r\n><loc \xC3\xA9t\xC3\xA9=\"1\""
+              " \xE6\x97\xA5:x='2'>http://good/u</loc></url>"),
+           "good", SM_OK, K_URLSET, URLS("http://good/u"));
+
+    /* boundary (attribute grammar): input ends after "<url ", after an
+     * attribute name, after '=', after "= ", inside an opening quote, inside
+     * a value and right after the closing quote; never a read past the end
+     * of the exact-size buffer (ASan) */
+    EXPECT("<urlset ", "good", SM_MALFORMED, K_UNKNOWN, NONE);
+    EXPECT("<urlset a", "good", SM_MALFORMED, K_UNKNOWN, NONE);
+    EXPECT("<urlset a=", "good", SM_MALFORMED, K_UNKNOWN, NONE);
+    EXPECT("<urlset>" OK1 "<url ", "good", SM_MALFORMED, K_URLSET, NONE);
+    EXPECT("<urlset>" OK1 "<url a", "good", SM_MALFORMED, K_URLSET, NONE);
+    EXPECT("<urlset>" OK1 "<url a ", "good", SM_MALFORMED, K_URLSET, NONE);
+    EXPECT("<urlset>" OK1 "<url a=", "good", SM_MALFORMED, K_URLSET, NONE);
+    EXPECT("<urlset>" OK1 "<url a= ", "good", SM_MALFORMED, K_URLSET, NONE);
+    EXPECT("<urlset>" OK1 "<url a=\"", "good", SM_MALFORMED, K_URLSET,
+           NONE);
+    EXPECT("<urlset>" OK1 "<url a='x", "good", SM_MALFORMED, K_URLSET, NONE);
+    EXPECT("<urlset>" OK1 "<url a=\"1\"", "good", SM_MALFORMED, K_URLSET,
+           NONE);
+
+    /* error/negative (attribute grammar): no '=', an unquoted value, a
+     * missing value, an empty name, no whitespace between attributes, a
+     * stray quote or '=' where a name is expected, '<' in a value */
+    BAD_ATTR(" junk");
+    BAD_ATTR(" a=1");
+    BAD_ATTR(" a=");
+    BAD_ATTR(" a= ");
+    BAD_ATTR(" =\"1\"");
+    BAD_ATTR(" a=\"1\"b=\"2\"");
+    BAD_ATTR(" a='1'b='2'");
+    BAD_ATTR(" a b=\"1\"");
+    BAD_ATTR(" a==\"1\"");
+    BAD_ATTR(" a=\"1\" \"b\"");
+    BAD_ATTR(" 'x'");
+    BAD_ATTR(" a=\"1\" =\"2\"");
+    BAD_ATTR(" a=\"1\"=");
+    BAD_ATTR(" a=\"1\" b");
+    BAD_ATTR(" a=1/");
+    BAD_ATTR(" a=\"x<y\"");
 
     /* end tags were already strict: WS* then '>' after the name */
     EXPECT(US(OK1 "<url><loc>http://good/y</loc junk></url>"), "good",

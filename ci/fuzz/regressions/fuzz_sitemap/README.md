@@ -21,3 +21,13 @@ continues); the rest is the sitemap document.
   result code, this unit guards the new branch under ASan/UBSan.
 - `pin_start_tag_slash_at_eof`: a start tag whose last input byte is the
   unquoted `/`; the `/>` look-ahead must not read past the exact-sized buffer.
+- `pin_start_tag_attr_no_value_refused`: `<loc a=>` (an attribute with `=`
+  but no quoted value) refuses the whole document (MALFORMED), so the
+  handler is never called, not even for the earlier `/ok`
+  (WS-EXTRACTOR-ATTR-GRAMMAR: after the element name a start tag must be
+  `(S Name S? '=' S? AttValue)* S? ('>' | '/>')`). As with the slash pin,
+  `test_sitemap.c` `test_start_tag` pins the result code; this unit guards
+  the attribute scan under ASan/UBSan.
+- `pin_start_tag_attr_eof_after_eq`: a start tag whose last input byte is the
+  `=` of an attribute; the scan for whitespace and the opening quote after
+  `=` must not read past the exact-sized buffer.
