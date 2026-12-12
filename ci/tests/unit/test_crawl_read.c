@@ -1050,6 +1050,78 @@ test_stop_in_flight(void)
 }
 
 
+/* Address-only walk of the timer tree (the node may be freed memory). */
+static ngx_uint_t
+tree_has(ngx_rbtree_node_t *n, ngx_rbtree_node_t *want)
+{
+    if (n == &test_timer_sentinel) {
+        return 0;
+    }
+
+    return n == want || tree_has(n->left, want) || tree_has(n->right, want);
+}
+
+
+/* The in-flight watchdog: the timer is armed with the post, cancelable;
+ * when it fires it logs one [alert] naming the sitemap and server and the
+ * elapsed ms, and leaves reading, the crawl and the buffer alone. The real
+ * completion then deletes the timer and finishes normally. */
+static void
+test_watchdog_in_flight(ngx_uint_t fire)
+{
+    ngx_event_t       *ev;
+    ngx_rbtree_node_t *wd;
+    ngx_uint_t         i, alerts;
+    char               want[512];
+
+    setup_path(fire ? "watchdog_fires" : "watchdog_quiet", 1, FX_DOC);
+    (void) start_crawl();
+
+    CHECK(posted_task != NULL && posted_task->event.timer_set
+          && posted_task->event.cancelable,
+          "the watchdog was not armed cancelable with the post");
+    ev = &posted_task->event;
+    wd = &ev->timer;
+
+    run_task();
+
+    if (fire) {
+        ngx_current_msec += 61000;
+        ev->timedout = 1;
+        ev->handler(ev);
+
+        CHECK(!ev->timedout, "timedout not cleared");
+        CHECK(test_unit.crawl != NULL && test_unit.crawl->reading,
+              "the watchdog released the read in flight");
+        CHECK(end_lines() == 0 && parse_calls == 0,
+              "the watchdog finished the crawl");
+
+        (void) snprintf(want, sizeof(want),
+                        "cache_turbo: warm sitemap \"%s/sitemap.xml\" of "
+                        "server \"warm.test\": threaded read still running "
+                        "after 61000ms", test_dir);
+        alerts = 0;
+        for (i = 0; i < nlogs; i++) {
+            alerts += (logs[i].level == NGX_LOG_ALERT
+                       && strcmp(logs[i].text, want) == 0);
+        }
+        CHECK(alerts == 1 && logs_with("still running") == 1,
+              "not exactly one watchdog alert");
+    }
+
+    complete_task();
+
+    /* the crawl pool (and the event with it) is gone: look at the tree */
+    CHECK(!tree_has(ngx_event_timer_rbtree.root, wd),
+          "the completion left the watchdog armed");
+    CHECK(ended_with("done") && parse_calls == 1, "not ended done");
+    CHECK(fire || logs_with("still running") == 0,
+          "a watchdog alert without a timeout");
+
+    teardown();
+}
+
+
 /* Worker exit with the read in flight: the crawl is left to the task (the
  * thread pool finishes it before the process exits); if its completion
  * still runs, it ends aborted and never re-arms. */
@@ -1247,6 +1319,8 @@ main(void)
     }
 
     test_stop_in_flight();
+    test_watchdog_in_flight(0);
+    test_watchdog_in_flight(1);
     test_exit_in_flight();
     test_exiting_in_flight();
     test_lease_lost_before_post();

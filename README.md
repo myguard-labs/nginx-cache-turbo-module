@@ -2625,7 +2625,9 @@ that only exists when a sitemap is configured.
   request is sent. A path-form sitemap is opened and read on the thread pool
   of the declaring block's `aio threads` (nginx built with `--with-threads`),
   so a slow `warm_dir` filesystem does not stall the worker; without it the
-  read runs in the event loop.
+  read runs in the event loop. A threaded read still running after 60 seconds
+  logs one `[alert]` naming the sitemap and server; the watchdog never cancels
+  the read, and the crawl continues when the read completes.
 - **Parsing.** Only `<loc>` text of a `urlset` or `sitemapindex` is read.
   Only the five predefined XML entities (`&amp; &lt; &gt; &quot; &apos;`) and
   ASCII numeric references are decoded; a `<loc>` with any other reference is
