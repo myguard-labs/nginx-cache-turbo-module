@@ -176,7 +176,10 @@ class StaticOnlyTestsHaveNoRuntimeReferenceTest(unittest.TestCase):
                     )
             for dep in sorted((imported & names) - {path.stem}):
                 with self.subTest(test=path.name, imports=dep):
-                    self.assertNotEqual(flags(f"ci/tests/{dep}.py"), STATIC_CODE)
+                    dep_flags = flags(f"ci/tests/{dep}.py")
+                    self.assertNotEqual(dep_flags, STATIC_CODE)
+                    # An edit to the import must select every lane the importer runs in.
+                    self.assertLessEqual(flags("ci/tests/" + path.name), dep_flags)
         self.assertGreater(checked, 0)
 
     def test_conftest_is_absent_or_runtime(self):
