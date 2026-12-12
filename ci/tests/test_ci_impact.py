@@ -153,15 +153,58 @@ class StaticOnlyTestsHaveNoRuntimeReferenceTest(unittest.TestCase):
                 continue
             checked += 1
             imported = set()
-            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            text = path.read_text(encoding="utf-8")
+            for node in ast.walk(ast.parse(text)):
                 if isinstance(node, ast.Import):
                     imported |= {a.name.split(".")[0] for a in node.names}
-                elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
-                    imported.add(node.module.split(".")[0])
+                elif isinstance(node, ast.ImportFrom):
+                    if node.module:
+                        imported.add(node.module.split(".")[0])
+                    if node.level:
+                        # Relative import: the module and each alias may name a sibling test.
+                        imported |= {a.name for a in node.names}
+            dynamic = [w for w in ("importlib", "runpy", "__import__") if w in text]
+            for other in top_level_tests():
+                if other == path or flags("ci/tests/" + other.name) != STATIC_CODE:
+                    continue
+                if not dynamic:
+                    break
+                with self.subTest(test=path.name, dynamic_load_of=other.stem):
+                    self.assertFalse(
+                        re.search(r"\b" + re.escape(other.stem) + r"\b", text),
+                        f"{path.name} uses {dynamic} and mentions Static-only {other.stem}",
+                    )
             for dep in sorted((imported & names) - {path.stem}):
                 with self.subTest(test=path.name, imports=dep):
                     self.assertNotEqual(flags(f"ci/tests/{dep}.py"), STATIC_CODE)
         self.assertGreater(checked, 0)
+
+    def test_conftest_is_absent_or_runtime(self):
+        conftest = ROOT / "ci/tests/conftest.py"
+        if conftest.exists():
+            self.assertNotEqual(flags("ci/tests/conftest.py"), STATIC_CODE)
+
+
+class RuntimeWorkflowCoverageTest(unittest.TestCase):
+    def test_called_reusable_workflows_are_classified(self):
+        text = code_lines((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
+        called = set(re.findall(r"uses:\s*\./\.github/workflows/([\w.-]+\.yml)", text))
+        self.assertTrue(called)
+        for name in sorted(called - {"static.yml"}):
+            with self.subTest(workflow=name):
+                self.assertIn(name, RUNTIME_WORKFLOWS)
+
+
+class StaticParserSanityTest(unittest.TestCase):
+    def test_static_yml_layout_matches_line_parser(self):
+        lines = (WORKFLOWS / "static.yml").read_text(encoding="utf-8").splitlines()
+        start = lines.index("jobs:")
+        jobs = [ln for ln in lines[start + 1:] if re.match(r"^  [A-Za-z_][\w-]*:\s*$", ln)]
+        self.assertEqual(len(jobs), 1, jobs)
+        for ln in lines:
+            if ln.lstrip().startswith("if:"):
+                value = ln.lstrip()[3:].strip()
+                self.assertFalse(value.startswith((">", "|")), ln)
 
 
 if __name__ == "__main__":
