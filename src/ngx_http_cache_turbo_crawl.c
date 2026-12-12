@@ -1101,6 +1101,14 @@ ngx_http_cache_turbo_crawl_read_fd(ngx_http_cache_turbo_crawl_read_t *rd,
 }
 
 
+#if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
+    && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
+/* Test only: a sitemap path carrying ".delay-read" stalls its read, in the
+ * thread or inline alike, so a runtime test can tell the two apart. */
+#define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_DELAY_MS  2000
+#endif
+
+
 /* Runs in a pool thread (or inline): fills rd only. */
 static void
 ngx_http_cache_turbo_crawl_read_io(ngx_http_cache_turbo_crawl_read_t *rd)
@@ -1108,6 +1116,13 @@ ngx_http_cache_turbo_crawl_read_io(ngx_http_cache_turbo_crawl_read_t *rd)
     ngx_fd_t    fd;
     ngx_err_t   err;
     ngx_uint_t  symlink;
+
+#if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
+    && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
+    if (ngx_strstr(rd->rel, ".delay-read") != NULL) {
+        ngx_msleep(NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_DELAY_MS);
+    }
+#endif
 
     fd = ngx_http_cache_turbo_warm_open_beneath(rd->dir, rd->rel, &err,
                                                 &symlink);

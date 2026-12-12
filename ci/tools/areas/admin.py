@@ -4065,7 +4065,8 @@ def test_warm_fetch_tls(ng: Nginx) -> None:
 
 
 class _WcNode:
-    """WS-SCHEDULER: one private four-worker nginx for a crawl scenario. The
+    """WS-SCHEDULER: one private nginx (four workers unless `workers`) for a
+    crawl scenario; `main_extra` is main-context text (a thread_pool). The
     "warm.test" server carries the unit; a second server in the same nginx is
     the origin and logs "$msec $request_uri" per request, so a test can count
     page hits and read their spacing."""
@@ -4073,7 +4074,8 @@ class _WcNode:
     def __init__(self, ng: Nginx, root: pathlib.Path, unit: str, *,
                  http_extra: str = "", front_extra: str = "",
                  origin_extra: str = "", worker_connections: int = 256,
-                 server_name: str = "warm.test") -> None:
+                 server_name: str = "warm.test", workers: int = 4,
+                 main_extra: str = "") -> None:
         self.ng = ng
         self.root = root
         self.front = ng.port + PORT_OFFSETS["warm_crawl_front"]
@@ -4087,7 +4089,8 @@ class _WcNode:
         (root / "warm").mkdir()
         self.conf_text = (
             f"{load}pid {root}/nginx.pid;\ndaemon off;\n"
-            f"worker_processes 4;\nerror_log {root}/error.log notice;\n"
+            f"worker_processes {workers};\n{main_extra}"
+            f"error_log {root}/error.log notice;\n"
             f"events {{ worker_connections {worker_connections}; }}\nhttp {{\n"
             "    access_log off;\n    log_format o '$msec $request_uri';\n"
             f"{http_extra}\n"
@@ -4677,6 +4680,59 @@ def test_warm_crawl_pipeline(ng: Nginx) -> None:
                 failed = False
             finally:
                 node.close(failed)
+
+
+def test_warm_sitemap_path_read_off_loop(ng: Nginx) -> None:
+    """WS-PATH-READ-THREAD-RUNTIME: a path-form warm_sitemap whose name carries
+    the TEST_FAULTS ".delay-read" marker stalls its read for 2 s. With
+    `aio threads=<pool>` in the declaring block the read runs in the pool, so
+    the single worker serves an ordinary request while it is in flight, and the
+    crawl then completes; read inline (no pool) the same request waits out the
+    delay (the NC-INLINE control: drop the aio line and this fails)."""
+    import tempfile
+
+    delay = 2.0
+    pages = ["/p/t1", "/p/t2"]
+    with tempfile.TemporaryDirectory(prefix="wsc-") as directory:
+        root = pathlib.Path(directory)
+        root.chmod(0o755)
+        node = _WcNode(ng, root,
+                       "cache_turbo_warm_sitemap sitemap.delay-read.xml; "
+                       f"cache_turbo_warm_dir {root}/warm; "
+                       "cache_turbo_warm_rate 50;"
+                       " aio threads=wcpool;",
+                       workers=1,
+                       main_extra="thread_pool wcpool threads=1 "
+                                  "max_queue=64;\n")
+        (root / "warm" / "sitemap.delay-read.xml").write_text(
+            node.urlset(pages))
+        failed = True
+        try:
+            node.start()
+            assert node.wait(lambda: len(node.starts()) >= 1, 15), \
+                "no crawl start line"
+            began = time.monotonic()
+            time.sleep(0.3)             # the read is now in flight (2 s stall)
+            assert not node.ends() and not node.pages(), \
+                "the crawl moved on before the delayed read"
+            t0 = time.monotonic()
+            status, _, _ = fetch(node.front, "/probe")
+            probe = time.monotonic() - t0
+            assert status == 200, f"probe status {status}"
+            print(f"  read-thread probe latency {probe:.3f}s")
+            assert probe < delay / 4, (
+                f"request took {probe:.2f}s during the delayed sitemap read: "
+                "the loop was stalled (read not off the event loop)")
+            assert node.wait(lambda: len(node.ends()) >= 1, 15), \
+                "crawl never ended after the threaded read"
+            assert time.monotonic() - began >= delay - 0.5, \
+                "the crawl ended before the read delay: the fault hook is inert"
+            assert "result=done" in node.ends()[0], node.ends()
+            assert sorted(node.pages()) == pages, f"pages {node.pages()}"
+            node.no_alert()
+            failed = False
+        finally:
+            node.close(failed)
 
 
 def test_warm_crawl_lifecycle(ng: Nginx) -> None:
