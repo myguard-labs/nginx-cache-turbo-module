@@ -26,7 +26,7 @@
     },
     {
       "name": "Run multi-worker fault-injection suite N times (fail-fast)",
-      "sha256": "f2c44bec1dadbf15760b214d23c771ac701b73eb86b53363f3360791036fa1d8"
+      "sha256": "a34c80f387aa8679b630660e0635cef263bb6f763968869fa9153a9fcffe565d"
     }
   ],
   "fuzz-a": [
@@ -529,6 +529,36 @@
     {
       "name": "Upload minimized corpus",
       "sha256": "8a5a15cf0cbd7070d5412c23696857b52eb057b40436ea46bf928ddb07d9fbd8"
+    }
+  ],
+  "asan-single": [
+    {
+      "name": "Load version pins",
+      "sha256": "c914ec450a687f259b06c4bb8c59a2890cb0fe4a181dab68dc5ee4c6bc763cfd"
+    },
+    {
+      "name": "Install build and runtime dependencies",
+      "sha256": "0f801638f0278437db596e21ca0b825e006f7e4e72565f26921fd7d4ddb7af92"
+    },
+    {
+      "name": "Restore build caches",
+      "sha256": "8923a14cfc877af8a648138b1fbfb461110395f704e9ede8c69880bee5501996"
+    },
+    {
+      "name": "Build with sanitizers",
+      "sha256": "d4f91ec856389eb8c78b1b3fc73b7600f353f0e5216eb33a4ebfe1b87de8b33d"
+    },
+    {
+      "name": "Sweep stale test listeners",
+      "sha256": "6d94f1d0b0e34b78e4cb9cea3f5961d01528741169501f37233a449274156407"
+    },
+    {
+      "name": "Verify ASan soak port band",
+      "sha256": "2e840e3ddfb0d9fcee6f8f40239ade21c00c986d285db59a3d07d8a16be44b71"
+    },
+    {
+      "name": "Run single-process fault-injection suite",
+      "sha256": "222221eadd70f04c473560a70f7ca21087163d07183b28a55dc2c0995c11dff7"
     }
   ]
 }

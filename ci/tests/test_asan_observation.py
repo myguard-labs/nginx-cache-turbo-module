@@ -5,6 +5,7 @@ import importlib
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -426,7 +427,7 @@ class AsanWorkflowObservation(unittest.TestCase):
                 self.assertNotIn("fixture_gate_wait", first)
                 self.assertEqual(first["guard_wait"], 0)
                 self.assertEqual(first["observer"]["returncode"], 0)
-                self.assertEqual(first["runtime"]["roster"], ROSTER)
+                self.assertEqual(first["runtime"]["roster"], ROSTER_PR)
                 self.assertEqual(first["runtime"]["identity"]["mode"], mode)
                 self.assertEqual(first["runtime"]["identity"]["commit"], self.head)
                 journals = list((workspace / "ci-hang-artifacts").glob("outcome-*/journal"))
@@ -457,7 +458,12 @@ class AsanWorkflowObservation(unittest.TestCase):
                 ("gate rejects skip", 0, "FIXTURE SKIPPED"),
             ):
                 with self.subTest(mode=mode, control=control), tempfile.TemporaryDirectory() as directory:
+                    runtime, gate = self._commands(mode)
                     env, workspace, _ = self._workspace(directory, mode, control)
+                    if control == "requested fixture absent":
+                        # The failing root is in the full-roster tail the PR tier
+                        # no longer runs; the pr tier is the next test.
+                        runtime, gate = self._tier_commands(mode, "full", "full")
                     result = self._runtime(runtime, env, workspace, code)
                     self.assertIn(marker, result.stdout + result.stderr)
                     if code:
@@ -469,13 +475,29 @@ class AsanWorkflowObservation(unittest.TestCase):
                     self.assertIn(f"ASAN FIXTURE GATE wait={gate_code}", result.stdout)
                     self.assertNotIn("ASAN OBSERVED", result.stdout)
 
+    def test_both_modes_pr_tier_fails_closed_on_an_absent_requested_fixture(self):
+        # The pr prefix runs every root but skips the absent-TLS ones, so no root
+        # raises; the roster join still refuses the observation.
+        for mode in ("single", "multi"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                runtime, gate = self._commands(mode)
+                env, workspace, _ = self._workspace(directory, mode, "requested fixture absent")
+                result = self._runtime(runtime, env, workspace, 0)
+                self.assertIn("missing, duplicate or out-of-order", result.stdout + result.stderr)
+                self.assertNotIn("CT_ASAN_RUNTIME", env)
+                result = self._execute(gate, env, workspace)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertNotIn("ASAN OBSERVED", result.stdout)
+
     def _tiered(self, command, script, tier):
         """Select a roster tier on the one call of script in a workflow command."""
         self.assertEqual(command.count(script), 1, script)
         return command if tier == "full" else command.replace(script, f"{script} --roster pr")
 
     def _tier_commands(self, mode, observed, child, gated=None):
-        runtime, gate = self._commands(mode)
+        runtime, gate = (re.sub(r"--roster pr\s*(\\\n\s*)?", "", command)
+                         for command in self._commands(mode))
+        self.assertNotIn("--roster", runtime + gate)  # asan.yml carries pr; start untiered
         runtime = self._tiered(runtime, "ci/tools/ci_asan_observation.py", observed)
         runtime = self._tiered(runtime, "ci/tools/test_runtime.py", child)
         return runtime, self._tiered(gate, "ci/tools/ci_asan_observation.py", gated or observed)

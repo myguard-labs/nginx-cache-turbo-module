@@ -1,4 +1,4 @@
-# sync-sha: a40755c3d89a1daa43b7c7c683a5d448948efb67d057b29e979500b9813bae87
+# sync-sha: 3b3b063f157665dc23692ecbad59df8d7b59d98ad1244e11ee7c7c9cdb5df241
 name: ASan and UBSan
 
 # Dedicated ASan+UBSan workflow, PATH-GATED: only runs when a PR/push touches
@@ -16,6 +16,15 @@ name: ASan and UBSan
 # build-cache mode (`asan`, one shared ccache key), so whichever build runs
 # second is mostly cache hits. ASan links the module statically into the nginx
 # binary (no .so), so only the nginx binary is passed to --nginx-binary.
+#
+# Roster tier: the PR jobs run the run_all PREFIX (`--roster pr`). The ordered
+# tail from test_hostile_l2_matrix to the end of run_all (272 roots in the
+# fully-fixtured configuration, ci/tests/test_asan_tier_split.py) moved to
+# CI Deep, which runs the FULL roster under the same ASan/UBSan options:
+#   multi-worker  D-soak asan-soak (repetitions 1-6) and D-fuzz-b asan-tail
+#                 (repetitions 7..N)
+#   single-proc   D-fuzz-d asan-single (one run)
+# Build&Test still runs every moved root without a sanitizer on each PR.
 #
 # Port bands: the two jobs run concurrently on the shared runner, so each keeps
 # its own TEST_BASE_PORT band (ci/tools/lint-ci-ports.sh fails CI on overlap).
@@ -170,13 +179,14 @@ jobs:
         id: runtime
         run: |
           # Bounded setup/checks and overhead leave the full 3000s guard window.
-          CT_HANG_HARD_SECONDS=3000 exec python3 ci/tools/ci_asan_observation.py run single \
+          CT_HANG_HARD_SECONDS=3000 exec python3 ci/tools/ci_asan_observation.py run single --roster pr \
             "$GITHUB_WORKSPACE/.build/nginx-${NGINX_VERSION}/objs/nginx" runtime-suite-single.log \
             bash ci/tools/ci-hang-guard.sh 2700 "$GITHUB_WORKSPACE/ci-hang-artifacts" -- \
             bash -c '
               set -o pipefail
               python3 ci/tools/test_runtime.py \
                 --outcome-dir "$GITHUB_WORKSPACE/ci-hang-artifacts" \
+                --roster pr \
                 --fault-injection \
                 --timings \
                 --single-process \
@@ -192,7 +202,7 @@ jobs:
         env:
           CT_ASAN_RUNTIME: ${{ steps.runtime.outputs.observation }}
         run: >-
-          python3 ci/tools/ci_asan_observation.py gate single
+          python3 ci/tools/ci_asan_observation.py gate single --roster pr
           "$GITHUB_WORKSPACE/.build/nginx-${NGINX_VERSION}/objs/nginx" runtime-suite-single.log
 
       - name: Upload hang-capture artifacts
@@ -344,13 +354,14 @@ jobs:
         id: runtime
         run: |
           # The job budget also covers bounded setup, upload and runner overhead.
-          CT_HANG_HARD_SECONDS=3000 exec python3 ci/tools/ci_asan_observation.py run multi \
+          CT_HANG_HARD_SECONDS=3000 exec python3 ci/tools/ci_asan_observation.py run multi --roster pr \
             "$GITHUB_WORKSPACE/.build/nginx-${NGINX_VERSION}/objs/nginx" runtime-suite-multiworker.log \
             bash ci/tools/ci-hang-guard.sh 2700 "$GITHUB_WORKSPACE/ci-hang-artifacts" -- \
             bash -c '
               set -o pipefail
               python3 ci/tools/test_runtime.py \
                 --outcome-dir "$GITHUB_WORKSPACE/ci-hang-artifacts" \
+                --roster pr \
                 --fault-injection \
                 --timings \
                 --sanitizer \
@@ -366,7 +377,7 @@ jobs:
         env:
           CT_ASAN_RUNTIME: ${{ steps.runtime.outputs.observation }}
         run: >-
-          python3 ci/tools/ci_asan_observation.py gate multi
+          python3 ci/tools/ci_asan_observation.py gate multi --roster pr
           "$GITHUB_WORKSPACE/.build/nginx-${NGINX_VERSION}/objs/nginx" runtime-suite-multiworker.log
 
       - name: Upload hang-capture artifacts (multi-worker)
