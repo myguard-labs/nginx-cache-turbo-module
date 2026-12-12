@@ -154,6 +154,23 @@ ngx_http_cache_turbo_warm_open_beneath(const u_char *dir, u_char *rel,
 }
 
 
+#if (NGX_THREADS)
+/* The path-form read task (test_crawl_read.c covers it): URL form here. */
+ngx_thread_task_t *
+ngx_thread_task_alloc(ngx_pool_t *pool, size_t size)
+{
+    TEST_UNREACHED("ngx_thread_task_alloc");
+}
+
+
+ngx_int_t
+ngx_thread_task_post(ngx_thread_pool_t *tp, ngx_thread_task_t *task)
+{
+    TEST_UNREACHED("ngx_thread_task_post");
+}
+#endif
+
+
 /* ---- fetch_start: one fetch in flight until the test completes it ----- */
 
 static ngx_uint_t                     fetch_calls;

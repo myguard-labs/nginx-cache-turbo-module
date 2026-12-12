@@ -18,9 +18,11 @@
  *     then one crawl per cache_turbo_warm_interval, counted from the END of
  *     the previous crawl, so the crawls of one unit never overlap.
  *   - A crawl reads the unit's sitemap (a loopback fetch, or a confined
- *     read beneath cache_turbo_warm_dir for the path form), then fetches its
- *     pages one at a time. A sitemap index is followed one level deep (a
- *     nested index is logged and not followed). Every loopback request
+ *     read beneath cache_turbo_warm_dir for the path form: in the thread
+ *     pool of the declaring block's aio threads when it has one, else in
+ *     the event loop), then fetches its pages one at a time. A sitemap
+ *     index is followed one level deep (a nested index is logged and not
+ *     followed). Every loopback request
  *     starts at least 1000 / cache_turbo_warm_rate ms after the previous
  *     one. cache_turbo_warm_max bounds the pages plus child sitemaps of one
  *     crawl; the rest is counted as dropped_cap in the end line. A page
@@ -39,6 +41,10 @@ typedef struct {
     ngx_http_core_srv_conf_t             *cscf;
     ngx_http_cache_turbo_loc_conf_t      *lcf;   /* the declaring block */
     ngx_http_cache_turbo_warm_sitemap_t  *sm;
+    ngx_http_core_loc_conf_t             *clcf;  /* the declaring block's
+                                                  * core conf: its aio
+                                                  * threads pool reads a
+                                                  * path form */
 } ngx_http_cache_turbo_crawl_decl_t;
 
 ngx_int_t ngx_http_cache_turbo_crawl_conf_init(ngx_conf_t *cf);
