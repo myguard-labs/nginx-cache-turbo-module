@@ -155,6 +155,7 @@ typedef struct {
     u_char                               *buf;    /* posted: preallocated
                                                    * SITEMAP_MAX_INPUT + 1 */
     size_t                                len;    /* bytes read */
+    ngx_msec_t                            started; /* posted at (loop only) */
     const char                           *why;    /* NULL = read; static */
     ngx_err_t                             err;
     unsigned                              nomem:1;
@@ -1111,8 +1112,9 @@ ngx_http_cache_turbo_crawl_read_fd(ngx_http_cache_turbo_crawl_read_t *rd,
  * writing into the test-created "<rel>.held" (opened with O_NOFOLLOW and
  * without O_CREAT, so it never creates a file and a symlink cannot redirect
  * it): one byte when the hold starts, a second when it ends. The poll count
- * caps the hold so a failed test never wedges a worker. */
-#define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_POLLS  1000
+ * caps the hold (2000 x 10 ms, about 20 s) so a failed test never wedges a
+ * worker. */
+#define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_POLLS  2000
 #define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_MS     10
 #define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_PATH   1024
 
@@ -1285,6 +1287,17 @@ ngx_http_cache_turbo_crawl_read_done(ngx_http_cache_turbo_crawl_read_t *rd)
 
 #if (NGX_THREADS)
 
+/* A threaded read still in flight after this long is reported once; the
+ * report never cancels or releases anything. The fault build shortens it so
+ * a runtime test can observe it. */
+#if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
+    && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
+#define NGX_HTTP_CACHE_TURBO_CRAWL_READ_ALERT_MS  5000
+#else
+#define NGX_HTTP_CACHE_TURBO_CRAWL_READ_ALERT_MS  60000
+#endif
+
+
 static void
 ngx_http_cache_turbo_crawl_read_thread(void *data, ngx_log_t *log)
 {
@@ -1295,7 +1308,31 @@ ngx_http_cache_turbo_crawl_read_thread(void *data, ngx_log_t *log)
 static void
 ngx_http_cache_turbo_crawl_read_event(ngx_event_t *ev)
 {
-    ngx_http_cache_turbo_crawl_read_done(ev->data);
+    ngx_http_cache_turbo_crawl_read_t   *rd;
+    ngx_http_cache_turbo_crawl_unit_t   *unit;
+
+    rd = ev->data;
+
+    if (ev->timedout) {
+        unit = rd->crawl->unit;
+
+        ngx_log_error(NGX_LOG_ALERT, ngx_cycle->log, 0,
+                      "cache_turbo: warm sitemap \"%s/%V\" of server \"%V\": "
+                      "threaded read still running after %Mms",
+                      rd->dir, &unit->sm->value, &unit->cscf->server_name,
+                      (ngx_msec_t) (ngx_current_msec - rd->started));
+
+        /* Alert-only watchdog: the thread still owns the buffer and the
+         * crawl still owns reading; the completion is the only release. */
+        ev->timedout = 0;
+        return;
+    }
+
+    if (ev->timer_set) {
+        ngx_del_timer(ev);
+    }
+
+    ngx_http_cache_turbo_crawl_read_done(rd);
 }
 
 #endif
@@ -1343,6 +1380,15 @@ ngx_http_cache_turbo_crawl_read_post(ngx_http_cache_turbo_crawl_read_t *rd)
     }
 
     crawl->reading = 1;
+
+    /* Watchdog only (alert-only, never cancels the task). Cancelable: a
+     * graceful exit is held by the in-flight read through the thread pool,
+     * never by this timer. The event lives in the crawl pool, which is never
+     * freed while reading is set: exit_process leaves a reading crawl alone
+     * and the completion deletes the timer before read_done ends it. */
+    rd->started = ngx_current_msec;
+    task->event.cancelable = 1;
+    ngx_add_timer(&task->event, NGX_HTTP_CACHE_TURBO_CRAWL_READ_ALERT_MS);
 
     return NGX_OK;
 #else

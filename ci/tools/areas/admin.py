@@ -4683,9 +4683,17 @@ def test_warm_crawl_pipeline(ng: Nginx) -> None:
 
 
 def test_warm_sitemap_path_read_off_loop(ng: Nginx) -> None:
+    """WS-PATH-READ-THREAD-RUNTIME, then WS-PATH-READ-WATCHDOG: the same
+    held read once released at once (no watchdog alert) and once held past
+    the fault build's 5 s alert window (exactly one watchdog [alert])."""
+    _warm_sitemap_path_read_case(ng, False)
+    _warm_sitemap_path_read_case(ng, True)
+
+
+def _warm_sitemap_path_read_case(ng: Nginx, long_hold: bool) -> None:
     """WS-PATH-READ-THREAD-RUNTIME: a path-form warm_sitemap whose name carries
     the TEST_FAULTS ".delay-read" marker holds its read for as long as the
-    sibling file "<name>.hold" exists (capped at about 10 s). With
+    sibling file "<name>.hold" exists (capped at about 20 s). With
     `aio threads=<pool>` in the declaring block the read runs in the pool, so
     the single worker serves an ordinary request while it is held, and the
     crawl completes once the test releases it; read inline (no pool) the
@@ -4752,6 +4760,24 @@ def test_warm_sitemap_path_read_off_loop(ng: Nginx) -> None:
             assert not node.ends() and not node.pages(), (
                 "the crawl moved on while the read was held: "
                 "the fault hook is inert")
+            def watchdog() -> list[str]:
+                return [line for line in node.log().splitlines()
+                        if "[alert]" in line
+                        and "threaded read still running after" in line]
+
+            if long_hold:
+                # WS-PATH-READ-WATCHDOG: the read outlives the (fault build)
+                # alert window: one alert, nothing released or finished.
+                assert node.wait(lambda: len(watchdog()) >= 1, 12), \
+                    "no watchdog alert for a read held past the window"
+                time.sleep(1.0)
+                assert len(watchdog()) == 1, f"watchdog lines {watchdog()}"
+                assert "sitemap.delay-read.xml" in watchdog()[0] \
+                    and 'server "warm.test"' in watchdog()[0], watchdog()
+                assert held.stat().st_size == 1 and not node.ends(), (
+                    "the watchdog released or finished the read in flight")
+            else:
+                assert not watchdog(), f"early watchdog {watchdog()}"
             hold.unlink()
             assert node.wait(lambda: len(node.ends()) >= 1, 15), \
                 "crawl never ended after the threaded read"
@@ -4759,7 +4785,15 @@ def test_warm_sitemap_path_read_off_loop(ng: Nginx) -> None:
             assert held.stat().st_size == 2, (
                 "the hook never reported the end of the hold")
             assert sorted(node.pages()) == pages, f"pages {node.pages()}"
-            node.no_alert()
+            time.sleep(0.5)
+            if long_hold:
+                assert len(watchdog()) == 1, f"watchdog lines {watchdog()}"
+                others = [line for line in node.log().splitlines()
+                          if re.search(r"\[(alert|crit)\]", line)
+                          and line not in watchdog()]
+                assert not others, f"other alert/crit: {others[:5]}"
+            else:
+                node.no_alert()
             failed = False
         finally:
             hold.unlink(missing_ok=True)
