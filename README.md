@@ -2590,7 +2590,10 @@ that only exists when a sitemap is configured.
   plain listener of the block and an `https://` page an `ssl` listener (no
   upgrade, no downgrade; a listener with `proxy_protocol` is not used; the
   port named in the `<loc>` is preferred, else the first listener of that
-  kind). The request is `GET <path> HTTP/1.1` with this vhost's `Host`, a
+  kind). A `<loc>` port only chooses among this block's own listeners: a
+  port the block does not listen on falls back to the block's first
+  listener of that kind and never reaches a listener of another block. The
+  request is `GET <path> HTTP/1.1` with this vhost's `Host`, a
   fixed `User-Agent: cache-turbo-warm (ngx_http_cache_turbo_module)` and
   `Connection: close`, and nothing else: no cookies, no `Authorization`, no
   `Accept-Encoding`. It goes through the normal cache path, so a page that is
