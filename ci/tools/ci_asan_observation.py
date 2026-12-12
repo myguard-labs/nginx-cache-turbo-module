@@ -67,11 +67,14 @@ def _roster(roots):
     return {"count": len(roots), "sha256": hashlib.sha256(_encoded(roots)).hexdigest()}
 
 
-def _expected_roster():
+def _expected_roster(tier):
+    """The roster of one tier; a child run with the other tier cannot join."""
     from test_runtime import _expected_roots
 
+    if tier not in ("full", "pr"):
+        raise ValueError("unknown ASan roster tier")
     source = Path(__file__).with_name("test_runtime.py").read_bytes()
-    return _roster(_expected_roots(source, REQUESTED))
+    return _roster(_expected_roots(source, {**REQUESTED, "full_roster": tier == "full"}))
 
 
 def _address(session):
@@ -208,9 +211,9 @@ def _wait_guard(command, env):
             signal.signal(sig, handler)
 
 
-def run(mode, binary, log, command):
+def run(mode, binary, log, command, tier="full"):
     expected = identity(mode, binary)
-    roster = _expected_roster()
+    roster = _expected_roster(tier)
     session = secrets.token_hex(16)
     env = dict(os.environ, CT_OUTCOME_OBSERVE="1", **{SESSION: session})
     env.pop("GITHUB_OUTPUT", None)
@@ -233,7 +236,7 @@ def run(mode, binary, log, command):
     return 0
 
 
-def gate(mode, binary, log):
+def gate(mode, binary, log, tier="full"):
     expected = identity(mode, binary)
     code = subprocess.run(
         ["bash", "ci/tools/assert-fixtures.sh", log], check=False).returncode
@@ -252,7 +255,7 @@ def gate(mode, binary, log):
         raise ValueError("invalid ASan observer record")
     _join([("runtime", receipt["runtime_pid"], runtime),
            ("observer", observer["observer_pid"], observer)],
-          observer["observer_pid"], expected, _expected_roster())
+          observer["observer_pid"], expected, _expected_roster(tier))
     receipt["fixture_gate_wait"] = code
     print("ASAN OBSERVED " + _encoded(receipt).decode(), flush=True)
     return 0
@@ -262,15 +265,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("run", "gate"))
     parser.add_argument("mode", choices=("single", "multi"))
+    parser.add_argument("--roster", choices=("full", "pr"), default="full",
+                        help="expected runtime roster tier; pass it before the guard command")
     parser.add_argument("binary")
     parser.add_argument("log")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     try:
         if args.stage == "run" and args.command:
-            return run(args.mode, args.binary, args.log, args.command)
+            return run(args.mode, args.binary, args.log, args.command, args.roster)
         if args.stage == "gate" and not args.command:
-            return gate(args.mode, args.binary, args.log)
+            return gate(args.mode, args.binary, args.log, args.roster)
         raise ValueError("the run stage requires a guard command; gate takes none")
     except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"ASAN OBSERVATION incomplete: {error}\n")

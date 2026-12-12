@@ -88,6 +88,13 @@ ROSTER = {
     "count": 656,
     "sha256": "b9e773837fc4d5396205d146529c71dfab57c00658ae20150dd31f9fa8cfc44f",
 }
+# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-384, the prefix before
+# run_all's `if full_roster:` block; CI Deep keeps the full roster above.
+ROSTER_PR = {
+    "count": 384,
+    "sha256": "1cebcff7b5ddf45ac331dd2a51bc996218cc5e6fa58a52ad654a414ef1e4be0b",
+}
+ROSTERS = {"full": ROSTER, "pr": ROSTER_PR}
 
 PROBE = r"""
 import os, pathlib, sys
@@ -163,7 +170,8 @@ elif control == "readiness unobserved":
         raise RuntimeError("fixture cannot prove readiness")
     Fixture.observe_ready = readiness_failure
 
-roots = rt._expected_roots(pathlib.Path(rt.__file__).read_bytes(), rt.REQUESTED)
+roots = rt._expected_roots(pathlib.Path(rt.__file__).read_bytes(),
+                          {**rt.REQUESTED, "full_roster": True})
 def noop(*args):
     pass
 for module in tuple(sys.modules.values()):
@@ -179,8 +187,8 @@ if control == "root fails":
                 setattr(module, roots[0], failed)
 if control == "suite did not return":
     run_all = rt.run_all
-    def no_return(*args):
-        run_all(*args)
+    def no_return(*args, **kwargs):
+        run_all(*args, **kwargs)
         raise RuntimeError("all roots returned, but not the suite")
     rt.run_all = no_return
 sys.exit(rt.main())
@@ -460,6 +468,58 @@ class AsanWorkflowObservation(unittest.TestCase):
                     gate_code = int(control == "gate rejects skip")
                     self.assertIn(f"ASAN FIXTURE GATE wait={gate_code}", result.stdout)
                     self.assertNotIn("ASAN OBSERVED", result.stdout)
+
+    def _tiered(self, command, script, tier):
+        """Select a roster tier on the one call of script in a workflow command."""
+        self.assertEqual(command.count(script), 1, script)
+        return command if tier == "full" else command.replace(script, f"{script} --roster pr")
+
+    def _tier_commands(self, mode, observed, child, gated=None):
+        runtime, gate = self._commands(mode)
+        runtime = self._tiered(runtime, "ci/tools/ci_asan_observation.py", observed)
+        runtime = self._tiered(runtime, "ci/tools/test_runtime.py", child)
+        return runtime, self._tiered(gate, "ci/tools/ci_asan_observation.py", gated or observed)
+
+    def test_both_modes_complete_each_roster_tier(self):
+        for mode in ("single", "multi"):
+            for tier in ("full", "pr"):
+                with (self.subTest(mode=mode, tier=tier),
+                      tempfile.TemporaryDirectory() as directory):
+                    env, workspace, _ = self._workspace(directory, mode, "success")
+                    runtime, gate = self._tier_commands(mode, tier, tier)
+                    self._runtime(runtime, env, workspace, 0)
+                    first = json.loads(env["CT_ASAN_RUNTIME"])
+                    self.assertEqual(first["runtime"]["roster"], ROSTERS[tier])
+                    result = self._execute(gate, env, workspace)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    complete = json.loads(result.stdout.split("ASAN OBSERVED ")[1])
+                    self.assertEqual(complete, {**first, "fixture_gate_wait": 0})
+
+    def test_both_modes_reject_a_roster_tier_mismatch(self):
+        marker = "fixture, roster, runtime or child observation mismatch"
+        for mode in ("single", "multi"):
+            for observed, child in (("pr", "full"), ("full", "pr")):
+                with (self.subTest(mode=mode, observed=observed, child=child),
+                      tempfile.TemporaryDirectory() as directory):
+                    env, workspace, _ = self._workspace(directory, mode, "success")
+                    runtime, gate = self._tier_commands(mode, observed, child)
+                    result = self._runtime(runtime, env, workspace, 0)
+                    self.assertIn("ASAN OBSERVATION incomplete: ASan " + marker, result.stdout)
+                    self.assertNotIn("CT_ASAN_RUNTIME", env)
+                    result = self._execute(gate, env, workspace)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertNotIn("ASAN OBSERVED", result.stdout)
+            # A full receipt cannot pass a pr gate: the gate re-derives its roster.
+            with (self.subTest(mode=mode, observed="full", gated="pr"),
+                  tempfile.TemporaryDirectory() as directory):
+                env, workspace, _ = self._workspace(directory, mode, "success")
+                runtime, gate = self._tier_commands(mode, "full", "full", "pr")
+                self._runtime(runtime, env, workspace, 0)
+                result = self._execute(gate, env, workspace)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("ASAN FIXTURE GATE wait=0", result.stdout)
+                self.assertIn(marker, result.stderr)
+                self.assertNotIn("ASAN OBSERVED", result.stdout)
 
     def test_both_modes_reject_unbound_fixture_gate_invocations(self):
         for mode in ("single", "multi"):

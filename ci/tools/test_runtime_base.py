@@ -362,6 +362,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--timings", action="store_true",
                         help="report elapsed time for each runtime test")
     parser.add_argument("--outcome-dir", help="write a private outcome journal under this directory")
+    # c1274: PR ASan runs the run_all prefix before its `if full_roster:` block;
+    # every other caller, including CI Deep, keeps the full roster.
+    parser.add_argument("--roster", choices=("full", "pr"), default="full",
+                        help="runtime roster tier (default: full)")
     parser.add_argument("--port", type=int, default=18880)
     parser.add_argument("--redis-server")  # accepted; used by v2 L2 tests
     parser.add_argument("--memcached-server")  # v13: memcached L2 backend tests
