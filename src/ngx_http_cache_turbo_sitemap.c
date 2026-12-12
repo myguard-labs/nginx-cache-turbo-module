@@ -27,7 +27,7 @@
 #define NGX_HTTP_CACHE_TURBO_SM_LC(c)                                        \
     (((c) >= 'A' && (c) <= 'Z') ? (u_char) ((c) | 0x20) : (c))
 
-/* a byte that ends an attribute name (see sitemap_tag_end) */
+/* a byte that ends an element or attribute name (see sitemap_name_len) */
 #define NGX_HTTP_CACHE_TURBO_SM_ATTR_END(c)                                  \
     (NGX_HTTP_CACHE_TURBO_SM_WS(c) || (c) == '=' || (c) == '>'              \
      || (c) == '/' || (c) == '<' || (c) == '"' || (c) == '\'')
@@ -896,18 +896,23 @@ ngx_http_cache_turbo_sitemap_tag_end(const u_char *p, const u_char *last)
 }
 
 
-/* Element name length: up to whitespace, '>', '/', '<' or the end. */
+/*
+ * Element name length: up to XML whitespace, '>', '/', '<', '=', a quote or
+ * the end. A name directly followed by '=' or a quote therefore does not
+ * swallow it: in a start tag sitemap_tag_end then refuses "<loc=\"x\">",
+ * "<loc\"x\">" or "<url=1>" (no whitespace before an attribute), and an end
+ * tag "</loc=\"x\">" fails its "S? '>'" check, instead of either being read
+ * as an unknown element named "loc=\"x\"" and skipped. The character class
+ * is otherwise not validated (no NameStartChar/NameChar tables): ':' and
+ * bytes >= 0x80 are part of the name. Single pass, bounded by last.
+ */
 static size_t
 ngx_http_cache_turbo_sitemap_name_len(const u_char *p, const u_char *last)
 {
     const u_char  *q;
 
-    for (q = p; q < last; q++) {
-        if (NGX_HTTP_CACHE_TURBO_SM_WS(*q)
-            || *q == '>' || *q == '/' || *q == '<')
-        {
-            break;
-        }
+    for (q = p; q < last && !NGX_HTTP_CACHE_TURBO_SM_ATTR_END(*q); q++) {
+        /* void */
     }
 
     return (size_t) (q - p);

@@ -605,6 +605,33 @@ test_malformed(void)
                SM_MALFORMED, K_URLSET, NONE);                                \
     } while (0)
 
+/*
+ * WS-EXTRACTOR-NAME-GRAMMAR: the element name also ends at '=' and quotes, so
+ * a name directly followed by one of them reaches the attribute grammar with
+ * no whitespace before the "attribute" and refuses the document. Before, the
+ * name swallowed them: "<loc=\"x\">" was an unknown element named
+ * "loc=\"x\"", skipped when its end tag repeated that name (and a root of
+ * that shape gave ROOT). BAD_NAME adds those matching-end-tag and
+ * self-closing shapes to BAD_ATTR.
+ */
+#define BAD_NAME(a)                                                          \
+    do {                                                                     \
+        BAD_ATTR(a);                                                         \
+        EXPECT("<urlset" a ">" OK1 "</urlset" a ">", "good", SM_MALFORMED,   \
+               K_UNKNOWN, NONE);                                             \
+        EXPECT("<sitemapindex" a "><sitemap><loc>http://good/s</loc>"        \
+               "</sitemap></sitemapindex" a ">", "good", SM_MALFORMED,       \
+               K_UNKNOWN, NONE);                                             \
+        EXPECT(US(OK1 "<url" a "><loc>http://good/y</loc></url" a ">"),      \
+               "good", SM_MALFORMED, K_URLSET, NONE);                        \
+        EXPECT(US(OK1 "<url><loc" a ">http://good/y</loc" a "></url>"),      \
+               "good", SM_MALFORMED, K_URLSET, NONE);                        \
+        EXPECT(US(OK1 "<url><loc" a "/></url>"), "good", SM_MALFORMED,       \
+               K_URLSET, NONE);                                              \
+        EXPECT(US(OK1 "<url><x" a "/><loc>http://good/y</loc></url>"),       \
+               "good", SM_MALFORMED, K_URLSET, NONE);                        \
+    } while (0)
+
 static void
 test_start_tag(void)
 {
@@ -732,6 +759,58 @@ test_start_tag(void)
            SM_MALFORMED, K_URLSET, NONE);
     EXPECT(US(OK1 "<url></url/>"), "good", SM_MALFORMED, K_URLSET, NONE);
     EXPECT("<urlset>" OK1 "</urlset x>", "good", SM_MALFORMED, K_URLSET, NONE);
+
+    /* positive (name grammar): namespaced and non-ASCII element names,
+     * "<loc >", "<url/>", attributes after whitespace, end tags with
+     * trailing whitespace below the tracked depth */
+    EXPECT(US("<url><loc >http://good/n</loc >"
+              "<image:image><image:loc>http://good/i.png</image:loc>"
+              "</image:image>"
+              "<xhtml:link rel=\"alternate\" href=\"http://good/de/\"/>"
+              "<\xC3\xA9t\xC3\xA9 a=\"1\">x</\xC3\xA9t\xC3\xA9>"
+              "<\xE6\x97\xA5:x/><a><b><c d='1'>x</c ></b></a></url><url/>"),
+           "good", SM_OK, K_URLSET, URLS("http://good/n"));
+
+    /* boundary (name grammar): input ends right after "<name=" or
+     * "<name\"" (start tag) and "</loc=" (end tag); no read past the end
+     * of the exact-size buffer (ASan) */
+    EXPECT("<urlset=", "good", SM_MALFORMED, K_UNKNOWN, NONE);
+    EXPECT("<urlset\"", "good", SM_MALFORMED, K_UNKNOWN, NONE);
+    EXPECT("<urlset>" OK1 "<url><loc=", "good", SM_MALFORMED, K_URLSET,
+           NONE);
+    EXPECT("<urlset>" OK1 "<url><loc\"", "good", SM_MALFORMED, K_URLSET,
+           NONE);
+    EXPECT("<urlset>" OK1 "<url><loc>http://good/x</loc=", "good",
+           SM_MALFORMED, K_URLSET, NONE);
+
+    /* error/negative (name grammar): '=' or a quote right after the name
+     * of the root, of <url>, of <loc> and of an unknown element */
+    BAD_NAME("=\"x\"");
+    BAD_NAME("\"x\"");
+    BAD_NAME("'x'");
+    BAD_NAME("=1");
+    BAD_NAME("'a'");
+    BAD_NAME("='a' b=\"c\"");
+
+    /* end tag "</name=\"x\">": the name now ends at '=' and "S? '>'" fails
+     * on it. Inside <loc> and up to the tracked depth 3 this was refused
+     * before too (the longer name did not match the open element); below
+     * depth 3, where end-tag names are not compared, it used to be
+     * accepted and is now refused. */
+    EXPECT(US(OK1 "<url><loc>http://good/y</loc=\"x\"></url>"), "good",
+           SM_MALFORMED, K_URLSET, NONE);
+    EXPECT(US(OK1 "<url><loc>http://good/y</loc'x'></url>"), "good",
+           SM_MALFORMED, K_URLSET, NONE);
+    EXPECT(US(OK1 "<url><lastmod>1</lastmod=\"x\"></url>"), "good",
+           SM_MALFORMED, K_URLSET, NONE);
+    EXPECT(US(OK1 "<url></url=\"x\">"), "good", SM_MALFORMED, K_URLSET,
+           NONE);
+    EXPECT("<urlset>" OK1 "</urlset=\"x\">", "good", SM_MALFORMED, K_URLSET,
+           NONE);
+    EXPECT(US(OK1 "<url><a><b><c>x</c=\"x\"></b></a></url>"), "good",
+           SM_MALFORMED, K_URLSET, NONE);
+    EXPECT(US(OK1 "<url><a><b><c>x</c\"x\"></b></a></url>"), "good",
+           SM_MALFORMED, K_URLSET, NONE);
 }
 
 /* ---- negative: foreign-host and byte tricks ---------------------------- */
