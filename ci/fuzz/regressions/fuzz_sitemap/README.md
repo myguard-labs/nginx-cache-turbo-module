@@ -31,3 +31,12 @@ continues); the rest is the sitemap document.
 - `pin_start_tag_attr_eof_after_eq`: a start tag whose last input byte is the
   `=` of an attribute; the scan for whitespace and the opening quote after
   `=` must not read past the exact-sized buffer.
+- `pin_start_tag_name_eq_refused`: `<loc="x">` with a matching `</loc="x">`
+  (`=` right after the element name, no whitespace before it) refuses the
+  whole document (MALFORMED), so the handler is never called, not even for
+  the earlier `/ok` (WS-EXTRACTOR-NAME-GRAMMAR: the element name ends at
+  `=` and quotes, and the attribute grammar then requires whitespace before
+  an attribute). Before, the name swallowed `="x"` and the element was
+  skipped as unknown. As with the attribute pins, `test_sitemap.c`
+  `test_start_tag` pins the result code; this unit guards the name scan
+  under ASan/UBSan.
