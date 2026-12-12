@@ -36,6 +36,10 @@ struct ngx_http_cache_turbo_warm_listen_s {
     ngx_array_t              tls_addrs;  /* "ssl" listeners, same type */
     ngx_ssl_t               *ssl;        /* the http{} warm client context */
 #endif
+    ngx_array_t              shadowed;   /* ngx_str_t: literal names of the
+                                          * block nginx routes to another
+                                          * block on one of addrs/tls_addrs,
+                                          * removed from scf->warm_names */
 };
 
 typedef struct ngx_http_cache_turbo_warm_listen_s
@@ -263,6 +267,8 @@ ngx_http_cache_turbo_fetch_listen_get(ngx_conf_t *cf,
     if (wl == NULL
         || ngx_array_init(&wl->addrs, cf->pool, 2,
                           sizeof(ngx_http_cache_turbo_warm_addr_t))
+           != NGX_OK
+        || ngx_array_init(&wl->shadowed, cf->pool, 1, sizeof(ngx_str_t))
            != NGX_OK)
     {
         return NULL;
@@ -283,7 +289,8 @@ ngx_http_cache_turbo_fetch_listen_get(ngx_conf_t *cf,
 }
 
 
-/* *ssl is the http{} context, created by the first "ssl" address. */
+/* *ssl is the http{} context, created by the first "ssl" address.
+ * NGX_DECLINED: the address is not one the warm client can use. */
 static ngx_int_t
 ngx_http_cache_turbo_fetch_listen_add(ngx_conf_t *cf,
     ngx_http_cache_turbo_srv_conf_t *scf, ngx_http_conf_port_t *port,
@@ -303,7 +310,7 @@ ngx_http_cache_turbo_fetch_listen_add(ngx_conf_t *cf,
     if (!ngx_http_cache_turbo_fetch_listen_usable(opt)
         || opt->socklen > (socklen_t) sizeof(ngx_sockaddr_t))
     {
-        return NGX_OK;
+        return NGX_DECLINED;
     }
 
 #if (NGX_HTTP_SSL)
@@ -326,7 +333,7 @@ ngx_http_cache_turbo_fetch_listen_add(ngx_conf_t *cf,
         && !ngx_http_cache_turbo_fetch_listen_loopback(port, e))
     {
         target->nelts--;
-        return NGX_OK;
+        return NGX_DECLINED;
     }
 
     e->port = ngx_inet_get_port(&e->sockaddr.sockaddr);
@@ -446,12 +453,110 @@ ngx_http_cache_turbo_fetch_names_init(ngx_conf_t *cf,
 }
 
 
+/* 1 when a server before server[self] on addr claims name. nginx hashes
+ * the names of a listener's servers in addr->servers order, keeps the first
+ * claim of an exact name and only warns "conflicting server name ...
+ * ignored" for a later one; ".example.com" also claims "example.com".
+ * Exact names win over wildcard and regex names, so no other name of an
+ * earlier server takes a literal name away (ngx_http_server_names(),
+ * ngx_hash_add_key()). */
+static ngx_uint_t
+ngx_http_cache_turbo_fetch_name_taken(ngx_http_conf_addr_t *addr,
+    ngx_uint_t self, ngx_str_t *name)
+{
+    ngx_str_t                   exact;
+    ngx_uint_t                  s, n;
+    ngx_http_server_name_t     *sn;
+    ngx_http_core_srv_conf_t  **server;
+
+    server = addr->servers.elts;
+
+    for (s = 0; s < self; s++) {
+        sn = server[s]->server_names.elts;
+
+        for (n = 0; n < server[s]->server_names.nelts; n++) {
+#if (NGX_PCRE)
+            if (sn[n].regex != NULL) {
+                continue;
+            }
+#endif
+            exact = sn[n].name;
+
+            if (exact.len > 1 && exact.data[0] == '.') {
+                exact.data++;
+                exact.len--;
+            }
+
+            if (ngx_http_cache_turbo_warm_name_eq(&exact, name)) {
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
+
+/* WS-DUP-SERVERNAME: a literal name of server[self] that an earlier server
+ * on a listener the warm client uses claims is routed to that server, so
+ * it leaves scf->warm_names (the runtime host gate and the path-form crawl
+ * hosts) for wl->shadowed, with one [warn]. Never an nginx -t failure. */
+static ngx_int_t
+ngx_http_cache_turbo_fetch_names_shadow(ngx_conf_t *cf,
+    ngx_http_conf_addr_t *addr, ngx_uint_t self)
+{
+    ngx_str_t                           *name, *shadow;
+    ngx_uint_t                           i;
+    ngx_http_core_srv_conf_t           **server;
+    ngx_http_cache_turbo_srv_conf_t     *scf;
+    ngx_http_cache_turbo_warm_listen_t  *wl;
+
+    server = addr->servers.elts;
+    scf = server[self]->ctx->srv_conf[ngx_http_cache_turbo_module.ctx_index];
+    wl = scf->warm_listen;
+
+    if (scf->warm_names == NULL || wl == NULL) {
+        return NGX_OK;
+    }
+
+    name = scf->warm_names->elts;
+    i = 0;
+
+    while (i < scf->warm_names->nelts) {
+        if (!ngx_http_cache_turbo_fetch_name_taken(addr, self, &name[i])) {
+            i++;
+            continue;
+        }
+
+        ngx_log_error(NGX_LOG_WARN, cf->log, 0,
+                      "cache_turbo: server_name \"%V\" of server \"%V\" is "
+                      "not warmed: an earlier server on %V owns it",
+                      &name[i], &server[self]->server_name,
+                      &addr->opt.addr_text);
+
+        shadow = ngx_array_push(&wl->shadowed);
+        if (shadow == NULL) {
+            return NGX_ERROR;
+        }
+
+        *shadow = name[i];
+
+        scf->warm_names->nelts--;
+        ngx_memmove(&name[i], &name[i + 1],
+                    (scf->warm_names->nelts - i) * sizeof(ngx_str_t));
+    }
+
+    return NGX_OK;
+}
+
+
 /* cmcf->ports and every cscf->server_names live on cf->temp_pool and are
  * gone after the configuration is parsed; everything kept is copied into
  * cf->pool. */
 ngx_int_t
 ngx_http_cache_turbo_fetch_listen_init(ngx_conf_t *cf)
 {
+    ngx_int_t                          rc;
     ngx_uint_t                         p, a, s;
     ngx_http_conf_port_t              *port;
     ngx_http_conf_addr_t              *addr;
@@ -475,12 +580,20 @@ ngx_http_cache_turbo_fetch_listen_init(ngx_conf_t *cf)
         for (a = 0; a < port[p].addrs.nelts; a++) {
             server = addr[a].servers.elts;
             for (s = 0; s < addr[a].servers.nelts; s++) {
-                if (ngx_http_cache_turbo_fetch_wanted(server[s])
-                    && ngx_http_cache_turbo_fetch_listen_add(cf,
-                           server[s]->ctx->srv_conf[
-                               ngx_http_cache_turbo_module.ctx_index],
-                           &port[p], &addr[a], &ssl)
-                       != NGX_OK)
+                if (!ngx_http_cache_turbo_fetch_wanted(server[s])) {
+                    continue;
+                }
+
+                rc = ngx_http_cache_turbo_fetch_listen_add(cf,
+                         server[s]->ctx->srv_conf[
+                             ngx_http_cache_turbo_module.ctx_index],
+                         &port[p], &addr[a], &ssl);
+
+                if (rc == NGX_ERROR
+                    || (rc == NGX_OK
+                        && ngx_http_cache_turbo_fetch_names_shadow(cf,
+                               &addr[a], s)
+                           != NGX_OK))
                 {
                     return NGX_ERROR;
                 }
@@ -593,7 +706,9 @@ ngx_http_cache_turbo_warm_has_literal(ngx_http_core_srv_conf_t *cscf)
 
 /* Runtime SSRF gate: 1 when host equals one entry of the server's
  * postconfiguration snapshot (scf->warm_names, already filtered by
- * ngx_http_cache_turbo_warm_name_literal()). Fail-closed: no snapshot or
+ * ngx_http_cache_turbo_warm_name_literal() and, for a name an earlier
+ * server on one of its listeners owns, by
+ * ngx_http_cache_turbo_fetch_names_shadow()). Fail-closed: no snapshot or
  * an empty one rejects every host. */
 static ngx_uint_t
 ngx_http_cache_turbo_fetch_host_allowed(ngx_http_cache_turbo_srv_conf_t *scf,
@@ -615,6 +730,36 @@ ngx_http_cache_turbo_fetch_host_allowed(ngx_http_cache_turbo_srv_conf_t *scf,
     }
 
     return 0;
+}
+
+
+/* NULL when the runtime gate allows host, else the refusal reason: a
+ * literal name of the server that the postconfiguration snapshot dropped
+ * as owned by an earlier server on one of its listeners
+ * (ngx_http_cache_turbo_fetch_names_shadow()) gets its own. */
+static const char *
+ngx_http_cache_turbo_fetch_host_refused(ngx_http_cache_turbo_srv_conf_t *scf,
+    ngx_str_t *host)
+{
+    ngx_str_t   *name;
+    ngx_uint_t   i;
+
+    if (ngx_http_cache_turbo_fetch_host_allowed(scf, host)) {
+        return NULL;
+    }
+
+    if (scf->warm_listen != NULL) {
+        name = scf->warm_listen->shadowed.elts;
+
+        for (i = 0; i < scf->warm_listen->shadowed.nelts; i++) {
+            if (ngx_http_cache_turbo_warm_name_eq(&name[i], host)) {
+                return "the Host is a server_name an earlier server on "
+                       "this server's listener owns";
+            }
+        }
+    }
+
+    return "the Host is not a literal server_name of this server";
 }
 
 
@@ -811,12 +956,12 @@ ngx_http_cache_turbo_fetch_prepare(ngx_http_cache_turbo_fetch_t *f,
      * is not a literal server_name of this block is ever sent. */
     ngx_http_cache_turbo_fetch_host_name(&req->host, &name);
 
-    if (!ngx_http_cache_turbo_fetch_host_allowed(
-             f->cscf->ctx->srv_conf[ngx_http_cache_turbo_module.ctx_index],
-             &name))
-    {
+    f->reason = ngx_http_cache_turbo_fetch_host_refused(
+                    f->cscf->ctx->srv_conf[
+                        ngx_http_cache_turbo_module.ctx_index], &name);
+
+    if (f->reason != NULL) {
         f->outcome = NGX_HTTP_CACHE_TURBO_FETCH_INVALID;
-        f->reason = "the Host is not a literal server_name of this server";
         return NULL;
     }
 

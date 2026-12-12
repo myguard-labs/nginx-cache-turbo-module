@@ -72,7 +72,9 @@ typedef struct {
                                                    * or every literal
                                                    * server_name of the
                                                    * block (path form,
-                                                   * scf->warm_names) */
+                                                   * scf->warm_names; never
+                                                   * one an earlier server
+                                                   * on its listener owns) */
     ngx_uint_t                            nhosts;
     size_t                                host_max;  /* longest of hosts */
     ngx_str_t                             sitemap_host;  /* Host value of the

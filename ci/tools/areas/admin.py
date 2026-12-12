@@ -4220,9 +4220,36 @@ def _wc_run(ng: Nginx, unit: str, files: dict, body, **kwargs) -> None:
             node.close(failed)
 
 
+def _wc_sibling(ng: Nginx, names: str) -> str:
+    """WS-DUP-SERVERNAME: http_extra text defining log format h and a server
+    block listed BEFORE the warm.test block on the same front listener, so
+    nginx routes `names` to it. It answers itself and logs
+    "$http_host $request_uri" to <prefix>/sibling.log."""
+    front = ng.port + PORT_OFFSETS["warm_crawl_front"]
+    return ("    log_format h '$http_host $request_uri';\n"
+            f"    server {{\n        listen 127.0.0.1:{front};\n"
+            f"        server_name {names};\n"
+            "        access_log sibling.log h;\n"
+            "        location / { return 200 \"sibling\\n\"; }\n    }\n")
+
+
+def _wc_sibling_seen(node) -> list[str]:
+    path = node.root / "sibling.log"
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def _wc_start_log(node) -> str:
+    """Configuration-time lines land on stderr and the startup log file."""
+    return "".join(path.read_text(errors="replace")
+                   for path in (node.root / "stderr.log",
+                                node.root / "logs" / "error.log",
+                                node.root / "error.log") if path.exists())
+
+
 def _wc_path_hosts(ng: Nginx, label: str, server_name: str,
                    locs: list[tuple[str, str]],
-                   want: list[tuple[str, str]], dropped: int) -> None:
+                   want: list[tuple[str, str]], dropped: int,
+                   sibling: str = "", shadowed: tuple = ()) -> None:
     """WS-PATH-HOST-LITERAL: a path-form sitemap in a block whose
     server_name list is `server_name`. Every <loc> on any LITERAL name of
     the block is crawled, exact and ASCII case-insensitive, with that
@@ -4231,7 +4258,9 @@ def _wc_path_hosts(ng: Nginx, label: str, server_name: str,
     name, or a host only a regex, wildcard or leading-dot name would match
     is dropped and counted. `locs` are (host, path) pairs, `want` the
     (Host header, path) pairs the front listener must see, `dropped` the
-    end line's dropped_doc."""
+    end line's dropped_doc. `sibling` (WS-DUP-SERVERNAME) is the
+    server_name list of an earlier block on the front listener: it must
+    see no request, and each name in `shadowed` gets its start [warn]."""
     import tempfile
 
     with tempfile.TemporaryDirectory(prefix="wsc-") as directory:
@@ -4242,7 +4271,8 @@ def _wc_path_hosts(ng: Nginx, label: str, server_name: str,
                        f"cache_turbo_warm_dir {root}/warm; "
                        "cache_turbo_warm_rate 50;",
                        server_name=server_name,
-                       http_extra="    log_format h '$http_host $request_uri';",
+                       http_extra=(_wc_sibling(ng, sibling) if sibling else
+                                   "    log_format h '$http_host $request_uri';"),
                        front_extra=f"        access_log {root}/front.log h;\n")
         (root / "warm" / "sitemap.xml").write_text(
             '<?xml version="1.0" encoding="UTF-8"?><urlset xmlns='
@@ -4267,6 +4297,13 @@ def _wc_path_hosts(ng: Nginx, label: str, server_name: str,
                 f"{label}: front saw {seen}"
             assert sorted(node.pages()) == sorted(p for _, p in want), \
                 f"{label}: origin pages {node.pages()}"
+            assert not _wc_sibling_seen(node), \
+                f"{label}: the sibling block saw {_wc_sibling_seen(node)}"
+            for name in shadowed:
+                warn = (f'server_name "{name}" of server "warm.test" is not '
+                        "warmed: an earlier server on")
+                assert warn in _wc_start_log(node), \
+                    f"{label}: no start [warn] for {name}"
             node.no_alert()
             failed = False
         finally:
@@ -4426,6 +4463,36 @@ def test_warm_crawl_pipeline(ng: Nginx) -> None:
          ("y.dot.test", "/p/d1"), ("dot.test", "/p/d2"),
          ("warm.test", "/p/w1"), ("alias.test", "/p/a1")],
         [("warm.test", "/p/w1"), ("alias.test", "/p/a1")], 4)
+    # WS-DUP-SERVERNAME T20: an earlier block on the same listener owns
+    # shadow.test (exact) and dotshadow.test (via .dotshadow.test); nginx
+    # routes those Hosts to it, so the crawl drops their <loc>s and never
+    # requests them, while the unshared alias.test is still crawled.
+    _wc_path_hosts(
+        ng, "T20", "warm.test shadow.test alias.test dotshadow.test",
+        [("warm.test", "/p/w1"), ("shadow.test", "/p/s1"),
+         ("alias.test", "/p/a1"), ("DOTSHADOW.test", "/p/d1")],
+        [("warm.test", "/p/w1"), ("alias.test", "/p/a1")], 2,
+        sibling="shadow.test .dotshadow.test",
+        shadowed=("shadow.test", "dotshadow.test"))
+
+    # T21: a URL-form sitemap on a name the earlier block owns is refused by
+    # the host gate before any request: no sitemap or page reaches either
+    # block or the origin, one [error] names the reason.
+    def t21(node):
+        gz_end(node, "T21", "sitemap_failed")
+        assert not node.hits(), f"T21: origin saw {node.hits()}"
+        assert not _wc_sibling_seen(node), \
+            f"T21: the sibling block saw {_wc_sibling_seen(node)}"
+        refused = gz_errors(node, "a server_name an earlier server on this "
+                                  "server's listener owns")
+        assert len(refused) == 1, f"T21: refusal lines {refused}"
+        node.no_alert()
+
+    _wc_run(ng, f"cache_turbo_warm_sitemap http://shadow.test:{front}"
+            "/sitemap.xml; cache_turbo_warm_rate 50;",
+            {"sitemap.xml": lambda n: n.urlset(pages3)}, t21,
+            server_name="warm.test shadow.test",
+            http_extra=_wc_sibling(ng, "shadow.test"))
 
     def t12(node):
         gz_end(node, "T12", "sitemap_failed")

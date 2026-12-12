@@ -2613,7 +2613,13 @@ that only exists when a sitemap is configured.
   the block (exact, ASCII case-insensitive; wildcard, regex, leading-dot and
   empty names are ignored, never matched), and each page is fetched with the
   name it matched as `Host`, never the document's spelling. A path form in a
-  block with no literal `server_name` fails `nginx -t`.
+  block with no literal `server_name` fails `nginx -t`. A literal
+  `server_name` that an earlier server block on one of the block's warm
+  listeners also lists (exactly, or as `.name`) belongs to that block in
+  nginx's routing (nginx only warns `conflicting server name ... ignored`),
+  so the crawler never uses it: a `[warn]` at start names it, a `<loc>` on it
+  is dropped, and a sitemap URL on it is refused at `[error]` before any
+  request is sent.
 - **Parsing.** Only `<loc>` text of a `urlset` or `sitemapindex` is read.
   Only the five predefined XML entities (`&amp; &lt; &gt; &quot; &apos;`) and
   ASCII numeric references are decoded; a `<loc>` with any other reference is
