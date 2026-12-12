@@ -1146,12 +1146,12 @@ ngx_http_cache_turbo_crawl_read_test_hold(
 
     /* Acknowledge the hold: one byte into the existing "<rel>.held" tells
      * the test the read is in flight. A failed open or write is ignored,
-     * the test then fails closed. */
+     * the test then fails closed. O_NONBLOCK keeps a FIFO from blocking. */
     last = ngx_snprintf(ack, sizeof(ack) - 1, "%s/%s.held", rd->dir,
                         rd->rel);
     if (last < ack + sizeof(ack) - 1) {
         *last = '\0';
-        afd = open((const char *) ack, O_WRONLY | O_NOFOLLOW);
+        afd = open((const char *) ack, O_WRONLY | O_NOFOLLOW | O_NONBLOCK);
         if (afd >= 0) {
             (void) write(afd, "1", 1);
             (void) close(afd);
