@@ -211,7 +211,7 @@ import test_runtime as runtime
 runtime._expected_roots = lambda *args: ['test_inert']
 def instrument(origin, timings, facade, journal):
     runtime.journal = journal
-def run(*args):
+def run(*args, **kwargs):
     token = runtime.journal.enter('test_inert')
     runtime.journal.finish(token, 'test_inert', 'return')
 runtime._instrument = instrument

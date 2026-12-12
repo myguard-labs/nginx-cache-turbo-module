@@ -60,7 +60,8 @@ def run_all(ng: Nginx, origin: Origin,
             redis_tls: RedisServer | None = None,
             mc: MemcachedServer | None = None,
             redis_tls_untrusted: RedisServer | None = None,
-            redis_tls_expired: RedisServer | None = None) -> None:
+            redis_tls_expired: RedisServer | None = None,
+            *, full_roster: bool = True) -> None:
     test_sanitizer_time_scale()  # FLAKE-ASAN-TIMING-BAND: pure, no fixtures
     test_miss_then_hit(ng)
     test_surrogate_key_emit_on_miss_and_hit(ng)
@@ -461,358 +462,377 @@ def run_all(ng: Nginx, origin: Origin,
     test_use_stale_403_429(ng, origin)                      # S4.2 non-5xx tokens
     test_use_stale_error_transport_only(ng, origin)         # P5-5 transport-vs-origin 5xx
     test_hostile_origin_framing_matrix(ng, origin)          # HOSTILE-ORIGIN-MATRIX
-    test_hostile_l2_matrix(ng)                              # HARD-L2
-    test_hostile_l2_tls_matrix(ng)                          # HARD-L4
-    test_hostile_http_matrix(ng)                            # HARD-R1
-    test_hostile_http2_matrix(ng)                           # HARD-R2
-    test_hostile_bounds_matrix(ng)                          # HARD-R4
-    if redis is not None:
-        test_hostile_origin_replay_matrix(ng, redis)        # HARD-O1
-    test_keep_stale_no_reaper_lru_only_reclaim(ng, origin)  # S2.3 no-reaper contract
-    test_5xx_never_overwrites_cached_body(ng, origin)       # O6/S3.1 5xx-never-clobbers
-    test_5xx_cta_bypass_never_overwrites_cached_body(ng, origin)  # AUD-5XX-CTA
-    test_background_update_off_regenerates_inline(ng, origin)
-    test_swr_refresh_injects_stored_validators(ng, origin)  # P1-4
-    test_swr_refresh_no_validator_stays_unconditional(ng, origin)  # P1-4
-    test_swr_refresh_304_keeps_entry_and_serves_it(ng, origin)  # P1-4 safety
-    test_normalize_arg_order(ng, origin)
-    test_normalize_arg_order_many_permutations(ng, origin)
-    test_normalize_strips_tracking(ng, origin)
-    test_normalize_strip_custom(ng, origin)
-    test_normalize_strip_all(ng, origin)
-    test_normalize_distinct_args_differ(ng, origin)
-    test_normalize_vary_encoding(ng, origin)
-    test_normalize_vary_device(ng, origin)
-    test_normalize_vary_both(ng, origin)
-    test_normalize_vary_off_by_default(ng, origin)
-    test_normalize_vary_encoding_zstd(ng, origin)
-    test_invalid_normalize_vary_token(ng)
-    test_auto_vary_encoding(ng, origin)
-    test_auto_vary_encoding_collapses_when_body_unencoded(ng, origin)      # P1-1
-    test_auto_vary_encoding_precompressed_still_never_cached(ng, origin)  # P1-1
-    test_key_encoded_origin_caches_and_keys_by_ae_class(ng, origin)        # P3-2
-    test_key_encoded_origin_sie_restores_content_encoding(ng, origin)      # AUD30
-    test_key_encoded_origin_serve_guard_refuses_wrong_ae_class(ng, origin)  # P3-2
-    test_key_encoded_origin_requires_auto_vary(ng)                         # P3-2
-    test_auto_vary_marker_probe_selects_correct_variant(ng, origin)
-    test_c3_marker_counter_tracks_store_and_purge(ng, origin)
-    test_c3_auto_vary_resolves_variants_with_marker_gate_active(ng, origin)
-    test_auto_vary_encoding_same_class_shares(ng, origin)
-    test_auto_vary_device(ng, origin)
-    test_auto_vary_language(ng, origin)
-    test_swr_preserves_auto_vary_language(ng, origin)
-    test_auto_vary_language_primary_subtag_shares(ng, origin)
-    test_auto_vary_language_different_primary_splits(ng, origin)
-    test_auto_vary_language_absent_splits_from_class(ng, origin)
-    test_auto_vary_origin(ng, origin)
-    test_auto_vary_origin_not_class_folded(ng, origin)
-    test_auto_vary_star_uncacheable(ng, origin)
-    test_auto_vary_cookie_uncacheable(ng, origin)
-    test_auto_vary_mixed_refused_wins(ng, origin)
-    test_auto_vary_off_ignores_vary(ng, origin)
-    test_auto_vary_l1_only_warm_marker_stays_hit(ng, origin)
-    test_auto_vary_shipped_default_splits_encoding(ng, origin)
-    test_auto_vary_shipped_default_cookie_refused(ng, origin)
-    test_preset_window_differs(ng, origin)
-    test_stale_mult_directive_beats_preset(ng, origin)
-    test_stale_mult_rejects_out_of_range(ng)
-    test_preset_micro_default_ttl(ng, origin)
-    test_invalid_preset_name(ng)
-    test_autotune_force_requires_post_action(ng, origin)
-    test_autotune_raises_beta_within_band(ng, origin)
-    test_autotune_load_factor_under_load(ng, origin)
-    test_autotune_load_widens_stale_window(ng, origin)
-    test_autotune_off_by_default(ng)
-    test_autotune_insufficient_data(ng, origin)
-    test_autotune_churn_disqualifies(ng, origin)
-    if redis is not None:
-        test_l2_write_through(ng, origin, redis)
-        test_l2_abort_fixture_parks(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_get_http1_rst_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_get_http1_rst_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_get_http1_rst_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_get_http1_fin_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_get_http1_fin_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_get_http1_fin_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_get_h2_rst_stream_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_get_h2_rst_stream_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_get_h2_rst_stream_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_get_h2_close_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_get_h2_close_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_get_h2_close_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_get_clean_http1(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_get_clean_http2(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_lock_parks(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_lock_http1_rst_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_lock_http1_rst_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_lock_http1_rst_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_lock_http1_fin_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_lock_http1_fin_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_lock_http1_fin_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_lock_h2_rst_stream_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_lock_h2_rst_stream_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_lock_h2_rst_stream_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_lock_h2_close_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_lock_h2_close_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_lock_h2_close_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_lock_clean_http1(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_redis_lock_clean_http2(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_sscan_walk_http1_rst_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_sscan_walk_http1_rst_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_sscan_walk_http1_rst_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_sscan_walk_http1_fin_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_sscan_walk_http1_fin_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_sscan_walk_http1_fin_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_sscan_walk_h2_rst_stream_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_sscan_walk_h2_rst_stream_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_sscan_walk_h2_rst_stream_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_sscan_walk_h2_close_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_sscan_walk_h2_close_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_sscan_walk_h2_close_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_sscan_walk_clean_http1(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_sscan_walk_clean_http2(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_scan_walk_http1_rst_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_scan_walk_http1_rst_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_scan_walk_http1_rst_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_scan_walk_http1_fin_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_scan_walk_http1_fin_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_scan_walk_http1_fin_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_scan_walk_h2_rst_stream_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_scan_walk_h2_rst_stream_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_scan_walk_h2_rst_stream_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_scan_walk_h2_close_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_scan_walk_h2_close_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_scan_walk_h2_close_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_scan_walk_clean_http1(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_scan_walk_clean_http2(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
-        if ng.fault_injection:  # TEST_FAULTS park tripwire
-            test_l2_stale_park_resume_redis_get(ng, origin, redis)  # BP-B2
-        test_l2_reentry_redis_get_poke(ng, origin, redis)  # CT-PARKED-REENTRY
-        test_l2_reentry_redis_get_rst(ng, origin, redis)  # CT-PARKED-REENTRY
-        test_l2_reentry_redis_get_clean(ng, origin, redis)  # CT-PARKED-REENTRY
-        test_l2_reentry_redis_get_control(ng, origin, redis)  # CT-PARKED-REENTRY
-        test_l2_reentry_redis_lock_poke(ng, origin, redis)  # CT-PARKED-REENTRY
-        test_l2_reentry_redis_lock_rst(ng, origin, redis)  # CT-PARKED-REENTRY
-        test_l2_reentry_redis_lock_clean(ng, origin, redis)  # CT-PARKED-REENTRY
-        test_l2_reentry_redis_lock_control(ng, origin, redis)  # CT-PARKED-REENTRY
-        test_l2_reentry_scan_walk_poke(ng, origin, redis)  # BP-D1
-        test_l2_reentry_purge_walk_poke(ng, origin, redis)  # CT-PARKED-REENTRY
-        test_l2_reentry_purge_walk_rst(ng, origin, redis)  # CT-PARKED-REENTRY
-        test_l2_reentry_purge_walk_clean(ng, origin, redis)  # CT-PARKED-REENTRY
-        test_l2_reentry_purge_walk_control(ng, origin, redis)  # CT-PARKED-REENTRY
-        test_l2_shutdown_redis_get_http1(ng, origin, redis)  # CT-PARKED-SHUTDOWN
-        test_l2_shutdown_redis_get_http2(ng, origin, redis)  # CT-PARKED-SHUTDOWN
-        test_l2_shutdown_redis_get_graceful(ng, origin, redis)  # CT-PARKED-SHUTDOWN
-        test_l2_shutdown_redis_lock_http1(ng, origin, redis)  # CT-PARKED-SHUTDOWN
-        test_l2_shutdown_redis_lock_early_teardown(ng, origin, redis)  # CT-SHUTDOWN-OWN-TIMEOUT-ARM
-        test_l2_shutdown_redis_purge_walk_own_timeout(ng, origin, redis)  # CT-SHUTDOWN-OWN-TIMEOUT-ARM
-        test_l2_shutdown_redis_get_hit_http1(ng, origin, redis)  # CT-PARKED-SHUTDOWN
-        test_l2_negative_ttl_skips_repeat_get(ng, origin, redis)   # L13
-        test_l2_negative_ttl_expires(ng, origin, redis)            # L13
-        test_l2_negative_ttl_with_min_uses(ng, origin, redis)      # L13
-        test_l2_negative_ttl_not_armed_by_outage(ng, origin, redis)  # L13-fix #5
-        test_min_uses_counter_survives_uncacheable(ng, origin, redis)  # L13-fix CR-B
-        # config-reject arm: no redis fixture needed, but its config anchor only
-        # exists when the redis locations are emitted, so it lives in here too
-        test_l2_negative_ttl_rejects_out_of_range(ng)              # L13
-        test_l2_keepalive_reuse(ng, origin, redis)
-        test_l2_keepalive_db_isolation(ng, origin, redis)
-        test_redis_dirty_reply_not_pooled(ng)                 # exact RESP gate
-        test_l2_cross_instance_fill(ng, origin, redis)
-        test_l2_purge_key_drops_l2(ng, origin, redis)
-        test_l2_expired_consults_l2(ng, origin, redis)
-        test_l2_promote_vetoes_credentialed_requests(ng, origin, redis)  # HG-EQUIV-L2-PROMOTE-AUTH
-        test_request_cc_serve_verdict_l2(ng, origin, redis)  # C-S5-a L2 verdict arm
-        test_l2_promote_race_never_overwrites_newer_l1_entry(
-            ng, origin, redis)                          # AUD-L2-PROMOTE-RACE
-        test_l2_preserves_original_freshness(ng, origin, redis)
-        test_l2_malformed_blob_rejected(ng, origin, redis)  # STAB-4 validate
-        test_l2_get_serialized_size_cap(ng, origin, redis)  # CT-AUD31 GET cap
-        test_l2_writer_serialized_size_cap(ng, origin, redis)  # CT-AUD31 writer
-        test_ctb5_date_replayed_from_blob(ng, origin, redis)   # PERF-AUD2-02
-        test_ctb5_role_tag_restores_typed_headers(ng, origin, redis)  # AUD2-03
-        # P4-3 positive control: the store path really does stamp the bit,
-        # so the fast path is not silently a no-op.
-        test_l2_store_stamps_hdrs_vetted_bit(ng, origin, redis)        # P4-3
-        test_l2_forged_blob_cannot_inject_headers(ng, origin, redis)   # AUD-BLOBE2E1
-        # P4-3: same primitives, but with BLOBF_HDRS_VETTED forged on -- the
-        # bit must be stripped at L2 ingress, not honoured off the wire.
-        test_l2_forged_vetted_bit_does_not_bypass_header_gate(
-            ng, origin, redis)                                         # P4-3
-        test_l2_restore_href_array_alignment_ubsan(ng, origin, redis)  # S231-HDRWALK-VALIDATE-STRICTER
-        test_sie_forged_blob_cannot_inject_headers(ng, origin, redis)  # AUD-SIEBLOB1
-        test_sie_ttl_stored_in_blob(ng, origin, redis)      # RFC-2 CTB4 sie_ttl
-        test_l2_retain_ttl_covers_sie(ng, origin, redis)    # S1.2 retain_ttl
-        test_l2_sie_serve_survives_l1_purge(ng, origin, redis)  # S1.2 e2e serve
-        test_security_nav_headers_replay_byte_identical_l2(ng, origin, redis)  # HG-HDR-REPLAY-L2
-        test_l2_stale_refetch_does_not_stall_on_lock(ng, origin, redis)  # V-HANG-2
-        test_l2_unserveable_giveup_still_single_flights(ng, origin, redis)
-        test_l2_tag_add_on_store(ng, origin, redis)
-        test_l2_tag_truncation_warns(ng, origin, redis)
-        test_l2_tag_overlong_warns(ng, origin, redis)  # CR297-TAGLEN
-        test_l2_tag_purge(ng, origin, redis)
-        test_l2_tag_purge_large(ng, origin, redis)  # STAB-3 + PERF-1/2 pipeline
-        # TODO-REDIS-PAGINATION: the SSCAN cursor walk that replaced SMEMBERS.
-        # Ordered cheapest-first; the multi-page and over-legacy-cap fixtures
-        # are the expensive pair (3000 / 2200 members).
-        test_l2_tag_purge_sscan_empty_set(ng, redis)
-        test_l2_tag_purge_sscan_unlink_reply_failure_keeps_tag(ng, redis)
-        test_l2_tag_purge_sscan_unlink_failure_on_a_later_page(ng, redis)
-        test_l2_tag_purge_sscan_suspension_disarms_the_read_timer(ng, redis)
-        # HG-FOR-CONTROL-AUDIT-L2: one audit line per parked L2 walk
-        test_l2_audit_tag_walk_completes_one_line(ng, origin, redis)
-        test_l2_audit_purge_all_walk_completes_one_line(ng, origin, redis)
-        test_l2_audit_tag_walk_http1_disconnect_one_line(ng, origin, redis)
-        test_l2_audit_tag_walk_http2_disconnect_one_line(ng, origin, redis)
-        test_l2_audit_tag_walk_aborted_on_page_two_counts_page_one(ng, origin, redis)
-        test_l2_tag_purge_sscan_malformed_member_is_skipped(ng, redis)
-        test_l2_tag_purge_sscan_duplicate_member_is_idempotent(ng, redis)
-        test_l2_tag_purge_sscan_multipage_purges_every_member(ng, redis)
-        test_l2_tag_purge_sscan_reports_incomplete_when_backend_is_down(ng, redis)
-        test_l2_tag_purge_over_legacy_reply_cap_now_succeeds(ng, redis)
-        test_l2_tag_purge_sscan_page_cap_keeps_tag_key(ng, redis)
-        test_l2_tag_purge_sscan_deadline_keeps_tag_key(ng, redis)
-        test_l2_tag_purge_arg_validation(ng, origin, redis)  # AUD-TAG1
-        test_l2_tag_cap_and_dedup(ng, origin, redis)  # PERF-2 tag cap/dedup
-        test_l2_tag_cap_purge_reports_degraded(ng, origin, redis)  # TAG-CAP-SILENT-DROP
-        test_l2_tag_add_batched_one_op(ng, origin, redis)  # L9 one op for N tags
-        test_cor5_redis_variant_purge(ng, origin, redis)  # COR-5 variant index
-        # COR-5(b): a variant-index write dropped before the wire self-heals
-        # on a later hit. Runs AFTER the plain COR-5 test, which is the
-        # symptom detector for the same defect and must keep its own fixture.
-        test_cor5_varidx_selfheal_after_dropped_index_write(ng, origin, redis)
-        # c-1: the PURGE reply must distinguish a complete enumeration from a
-        # degraded one when a drop is still outstanding at purge time.
-        test_cor5_purge_reports_degraded_enumeration(ng, origin, redis)
-        # COR5-PURGE-VARIDX-RACE: a purge racing an UNACKNOWLEDGED index write
-        # (handed to the transport, never acked -- not a drop) must likewise
-        # report complete:false instead of a silent short count.
-        #
-        # ⚠ ORDER IS LOAD-BEARING: runs AFTER the degraded test above. Its hold
-        # fault models a write that is never acknowledged, so the zone-scoped
-        # varidx_inflight gap it opens is permanent -- any later test in this
-        # zone asserting an unqualified "complete" would fail against it.
-        test_cor5_purge_reports_inflight_index_write(ng, origin, redis)
-        # SILENT-INDEX-DROP option (c): a purge-by-tag must REPORT a degraded
-        # enumeration once a tag-index drop is outstanding, rather than
-        # claiming success while an unindexed object keeps serving stale.
-        #
-        # ⚠ ORDER IS LOAD-BEARING: this runs BEFORE the option (a) test below.
-        # tag_index_drops is zone-scoped and only ever increases (tags have no
-        # re-issue, by design -- see the test docstring), so its clean
-        # "complete absent" leg is only satisfiable while the zone has taken
-        # no drop yet. Moving it after option (a) makes it a permanent red,
-        # not a flake.
-        test_tagidx_purge_reports_degraded_after_dropped_index_write(
-            ng, origin, redis)
-        # SILENT-INDEX-DROP option (a): the L9 tag-index write's own drop
-        # must be observable via the admin tag_index_drops counter.
-        test_l9_tag_index_drop_is_observable(ng, origin, redis)
-        test_l2_vary_marker_cold_node_finds_peer_variant(ng, origin, redis)  # P3-5
-        # c-2: a peer's PURGE must stop a warm-marker node from serving the
-        # old variant within cache_turbo_vary_marker_revalidate's window; the
-        # negative control (knob at 0) must reproduce today's unbounded
-        # staleness, proving the positive test actually discriminates.
-        test_c2_vary_marker_revalidate_closes_cross_node_staleness(
-            ng, origin, redis)
-        test_c2_vary_marker_revalidate_negative_control_knob_zero(
-            ng, origin, redis)
-        test_multinode_lock(ng, origin, redis)
-        test_cross_node_won_stale_body(ng, origin, redis)  # S231-PERF-BGSNAP
-        test_lock_self_heal(ng, origin, redis)
-        test_cold_single_flight_cross_node(ng, origin, redis)
-        if ng.fault_injection:
-            test_l2_set_fail_releases_cross_node_lock(ng, origin, redis)
-            test_l2_unlock_refused_is_logged(ng, origin, redis)
-        test_l2_redis_acl_least_privilege(ng, origin, redis)  # HG-L2-REDIS-ACL
-        test_cross_node_winner_owner_token_preserved(ng, origin, redis)  # AUD-NXLOCK-OWNER
-        test_l2_miss_counted_once_on_cold_park(ng, origin)  # double-count guard
-        test_l2_db_select(ng, origin, redis)         # SELECT-only preamble
-        # AUD-SCAN1: multi-page SCAN walks. Own ctscan: prefix, and they clean up
-        # after themselves, so they must stay AHEAD of the two all-purge tests
-        # below (the last of which deliberately empties L2).
-        test_scan_walk_pool_is_o1_in_pages(ng, redis)
-        test_scan_walk_page_cap_reports_incomplete(ng, redis)
-        test_scan_walk_del_many_failure_reports_incomplete(ng, redis)  # GRIND-C6-READSCAN
-        test_scan_walk_deadline_reports_incomplete(ng, redis)  # S231-L2-SCANTIME
-        # AUD-PURGE-HONESTY1: shares the ctscan: prefix for its control leg, so
-        # it belongs in this group and ahead of the all-purge tests below.
-        test_all_purge_reports_l2_unavailable_when_backend_is_down(ng, redis)
-        test_purge_all_escapes_redis_prefix_glob(ng, redis)
-        test_purge_all_clears_l2(ng, origin, redis)  # last L2: empties L2
-        test_lock_redis_outage_fallback(ng, origin, redis)  # NGX_ERROR lock fallback (stops/restarts redis)
-    if redis_auth is not None:
-        test_l2_dsn_auth_db(ng, origin, redis_auth)  # AUTH+SELECT preamble
-        test_l2_keepalive_no_auth_replay(ng, origin, redis_auth)  # no replay on reuse
-    if redis_tls is not None:
-        test_l2_tls(ng, origin, redis_tls)           # rediss:// + verify
-        test_l2_tls_keepalive_reuse(ng, origin, redis_tls)  # v15-2 TLS pool
+    if full_roster:  # PR ASan ends here; CI Deep runs the full roster (c1274)
+        test_hostile_l2_matrix(ng)                              # HARD-L2
+        test_hostile_l2_tls_matrix(ng)                          # HARD-L4
+        test_hostile_http_matrix(ng)                            # HARD-R1
+        test_hostile_http2_matrix(ng)                           # HARD-R2
+        test_hostile_bounds_matrix(ng)                          # HARD-R4
         if redis is not None:
-            # v16: plain + TLS profiles each keep their own keepalive bucket
-            test_l2_keepalive_per_profile_no_starvation(
-                ng, origin, redis, redis_tls)
-    if redis_tls_untrusted is not None:
-        test_redis_tls_untrusted_ca_rejected(ng, origin, redis_tls_untrusted)
-        test_redis_tls_handshake_failure_arms_backoff(
-            ng, origin, redis_tls_untrusted)  # S231-L2-BACKOFF TLS follow-up
-    if redis_tls_expired is not None:
-        test_redis_tls_expired_cert_rejected(ng, origin, redis_tls_expired)
-    if mc is not None:
-        test_l2_memcached_write_through(ng, origin, mc)        # v13
-        test_l2_abort_memcached_get_parks(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_memcached_get_http1_rst_before(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_memcached_get_http1_rst_after(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_memcached_get_http1_rst_boundary(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_memcached_get_http1_fin_before(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_memcached_get_http1_fin_after(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_memcached_get_http1_fin_boundary(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_memcached_get_h2_rst_stream_before(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_memcached_get_h2_rst_stream_after(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_memcached_get_h2_rst_stream_boundary(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_memcached_get_h2_close_before(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_memcached_get_h2_close_after(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_memcached_get_h2_close_boundary(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_memcached_get_clean_http1(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
-        test_l2_abort_memcached_get_clean_http2(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
-        test_l2_reentry_memcached_get_poke(ng, origin, mc)  # CT-PARKED-REENTRY
-        test_l2_reentry_memcached_get_rst(ng, origin, mc)  # CT-PARKED-REENTRY
-        test_l2_reentry_memcached_get_clean(ng, origin, mc)  # CT-PARKED-REENTRY
-        test_l2_reentry_memcached_get_control(ng, origin, mc)  # CT-PARKED-REENTRY
-        test_l2_shutdown_memcached_get_http1(ng, origin, mc)  # CT-PARKED-SHUTDOWN
-        test_l2_shutdown_memcached_get_hit_http1(ng, origin, mc)  # CT-PARKED-SHUTDOWN
-        test_l2_memcached_cross_instance_fill(ng, origin, mc)  # v13
-        # P4-3: the memcached ingress point is a SEPARATE call site from
-        # redis.c; without this the redis test alone would stay green while
-        # memcached deployments kept the bypass.
-        test_l2_memcached_forged_vetted_bit_does_not_bypass_header_gate(
-            ng, origin, mc)                                    # P4-3
-        test_l2_memcached_purge_key_drops_l2(ng, origin, mc)   # v13
+            test_hostile_origin_replay_matrix(ng, redis)        # HARD-O1
+        test_keep_stale_no_reaper_lru_only_reclaim(ng, origin)  # S2.3 no-reaper contract
+        test_5xx_never_overwrites_cached_body(ng, origin)       # O6/S3.1 5xx-never-clobbers
+        test_5xx_cta_bypass_never_overwrites_cached_body(ng, origin)  # AUD-5XX-CTA
+        test_background_update_off_regenerates_inline(ng, origin)
+        test_swr_refresh_injects_stored_validators(ng, origin)  # P1-4
+        test_swr_refresh_no_validator_stays_unconditional(ng, origin)  # P1-4
+        test_swr_refresh_304_keeps_entry_and_serves_it(ng, origin)  # P1-4 safety
+        test_normalize_arg_order(ng, origin)
+        test_normalize_arg_order_many_permutations(ng, origin)
+        test_normalize_strips_tracking(ng, origin)
+        test_normalize_strip_custom(ng, origin)
+        test_normalize_strip_all(ng, origin)
+        test_normalize_distinct_args_differ(ng, origin)
+        test_normalize_vary_encoding(ng, origin)
+        test_normalize_vary_device(ng, origin)
+        test_normalize_vary_both(ng, origin)
+        test_normalize_vary_off_by_default(ng, origin)
+        test_normalize_vary_encoding_zstd(ng, origin)
+        test_invalid_normalize_vary_token(ng)
+        test_auto_vary_encoding(ng, origin)
+        test_auto_vary_encoding_collapses_when_body_unencoded(ng, origin)      # P1-1
+        test_auto_vary_encoding_precompressed_still_never_cached(ng, origin)  # P1-1
+        test_key_encoded_origin_caches_and_keys_by_ae_class(ng, origin)        # P3-2
+        test_key_encoded_origin_sie_restores_content_encoding(ng, origin)      # AUD30
+        test_key_encoded_origin_serve_guard_refuses_wrong_ae_class(ng, origin)  # P3-2
+        test_key_encoded_origin_requires_auto_vary(ng)                         # P3-2
+        test_auto_vary_marker_probe_selects_correct_variant(ng, origin)
+        test_c3_marker_counter_tracks_store_and_purge(ng, origin)
+        test_c3_auto_vary_resolves_variants_with_marker_gate_active(ng, origin)
+        test_auto_vary_encoding_same_class_shares(ng, origin)
+        test_auto_vary_device(ng, origin)
+        test_auto_vary_language(ng, origin)
+        test_swr_preserves_auto_vary_language(ng, origin)
+        test_auto_vary_language_primary_subtag_shares(ng, origin)
+        test_auto_vary_language_different_primary_splits(ng, origin)
+        test_auto_vary_language_absent_splits_from_class(ng, origin)
+        test_auto_vary_origin(ng, origin)
+        test_auto_vary_origin_not_class_folded(ng, origin)
+        test_auto_vary_star_uncacheable(ng, origin)
+        test_auto_vary_cookie_uncacheable(ng, origin)
+        test_auto_vary_mixed_refused_wins(ng, origin)
+        test_auto_vary_off_ignores_vary(ng, origin)
+        test_auto_vary_l1_only_warm_marker_stays_hit(ng, origin)
+        test_auto_vary_shipped_default_splits_encoding(ng, origin)
+        test_auto_vary_shipped_default_cookie_refused(ng, origin)
+        test_preset_window_differs(ng, origin)
+        test_stale_mult_directive_beats_preset(ng, origin)
+        test_stale_mult_rejects_out_of_range(ng)
+        test_preset_micro_default_ttl(ng, origin)
+        test_invalid_preset_name(ng)
+        test_autotune_force_requires_post_action(ng, origin)
+        test_autotune_raises_beta_within_band(ng, origin)
+        test_autotune_load_factor_under_load(ng, origin)
+        test_autotune_load_widens_stale_window(ng, origin)
+        test_autotune_off_by_default(ng)
+        test_autotune_insufficient_data(ng, origin)
+        test_autotune_churn_disqualifies(ng, origin)
         if redis is not None:
-            # child redis over parent memcached — precedence regression lock
-            test_l2_backend_inheritance_child_redis_over_parent_memcached(
-                ng, origin, redis, mc)
-            test_l2_outcome_counters(ng, origin, redis, mc)  # CT-STATS-OUTCOMES-L2
-        test_mc_keepalive_reuse(ng, origin, mc)            # D-O1 reuse+re-pool
-        test_mc_keepalive_zero_does_not_drain_pool(ng, origin, mc)  # MC-A2
-        test_mc_keepalive_idle_timeout_drops(ng, origin, mc)  # D-O1 timedout br
-        test_mc_dirty_reply_not_pooled(ng, origin)         # D-O2 clean-gate
-        test_mc_set_ack_is_recognized_and_pools(ng, origin)  # R4-3 ack match
-        # D-O1 idle-pool close: MUST be last mc test — it stops the mc server.
-        test_mc_keepalive_server_close_survives(ng, origin, mc)
-    # PERF-7 zero-copy serve stress: run LAST among L1 tests — its 48-thread /
-    # 4000-request eviction churn keeps the workers busy, so placing it before a
-    # timing-sensitive test (e.g. stale-if-error's ~0.8s bg-refresh window) can
-    # starve that window under the slow ASan build. Here it can't perturb others.
-    test_perf7_zero_copy_serve_under_eviction(ng, origin)
-    test_shm_refresh_under_pressure(ng)
-    test_admin_all_zero_does_not_purge(ng)
-    test_admin_purge_all(ng)   # last: it empties the zone
+            test_l2_write_through(ng, origin, redis)
+            test_l2_abort_fixture_parks(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_get_http1_rst_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_get_http1_rst_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_get_http1_rst_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_get_http1_fin_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_get_http1_fin_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_get_http1_fin_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_get_h2_rst_stream_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_get_h2_rst_stream_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_get_h2_rst_stream_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_get_h2_close_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_get_h2_close_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_get_h2_close_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_get_clean_http1(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_get_clean_http2(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_lock_parks(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_lock_http1_rst_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_lock_http1_rst_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_lock_http1_rst_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_lock_http1_fin_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_lock_http1_fin_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_lock_http1_fin_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_lock_h2_rst_stream_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_lock_h2_rst_stream_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_lock_h2_rst_stream_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_lock_h2_close_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_lock_h2_close_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_lock_h2_close_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_lock_clean_http1(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_redis_lock_clean_http2(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_sscan_walk_http1_rst_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_sscan_walk_http1_rst_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_sscan_walk_http1_rst_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_sscan_walk_http1_fin_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_sscan_walk_http1_fin_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_sscan_walk_http1_fin_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_sscan_walk_h2_rst_stream_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_sscan_walk_h2_rst_stream_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_sscan_walk_h2_rst_stream_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_sscan_walk_h2_close_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_sscan_walk_h2_close_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_sscan_walk_h2_close_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_sscan_walk_clean_http1(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_sscan_walk_clean_http2(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_scan_walk_http1_rst_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_scan_walk_http1_rst_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_scan_walk_http1_rst_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_scan_walk_http1_fin_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_scan_walk_http1_fin_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_scan_walk_http1_fin_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_scan_walk_h2_rst_stream_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_scan_walk_h2_rst_stream_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_scan_walk_h2_rst_stream_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_scan_walk_h2_close_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_scan_walk_h2_close_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_scan_walk_h2_close_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_scan_walk_clean_http1(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_scan_walk_clean_http2(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            if ng.fault_injection:  # TEST_FAULTS park tripwire
+                test_l2_stale_park_resume_redis_get(ng, origin, redis)  # BP-B2
+            test_l2_reentry_redis_get_poke(ng, origin, redis)  # CT-PARKED-REENTRY
+            test_l2_reentry_redis_get_rst(ng, origin, redis)  # CT-PARKED-REENTRY
+            test_l2_reentry_redis_get_clean(ng, origin, redis)  # CT-PARKED-REENTRY
+            test_l2_reentry_redis_get_control(ng, origin, redis)  # CT-PARKED-REENTRY
+            test_l2_reentry_redis_lock_poke(ng, origin, redis)  # CT-PARKED-REENTRY
+            test_l2_reentry_redis_lock_rst(ng, origin, redis)  # CT-PARKED-REENTRY
+            test_l2_reentry_redis_lock_clean(ng, origin, redis)  # CT-PARKED-REENTRY
+            test_l2_reentry_redis_lock_control(ng, origin, redis)  # CT-PARKED-REENTRY
+            test_l2_reentry_scan_walk_poke(ng, origin, redis)  # BP-D1
+            test_l2_reentry_purge_walk_poke(ng, origin, redis)  # CT-PARKED-REENTRY
+            test_l2_reentry_purge_walk_rst(ng, origin, redis)  # CT-PARKED-REENTRY
+            test_l2_reentry_purge_walk_clean(ng, origin, redis)  # CT-PARKED-REENTRY
+            test_l2_reentry_purge_walk_control(ng, origin, redis)  # CT-PARKED-REENTRY
+            test_l2_shutdown_redis_get_http1(ng, origin, redis)  # CT-PARKED-SHUTDOWN
+            test_l2_shutdown_redis_get_http2(ng, origin, redis)  # CT-PARKED-SHUTDOWN
+            test_l2_shutdown_redis_get_graceful(ng, origin, redis)  # CT-PARKED-SHUTDOWN
+            test_l2_shutdown_redis_lock_http1(ng, origin, redis)  # CT-PARKED-SHUTDOWN
+            test_l2_shutdown_redis_lock_early_teardown(ng, origin, redis)  # CT-SHUTDOWN-OWN-TIMEOUT-ARM
+            test_l2_shutdown_redis_purge_walk_own_timeout(ng, origin, redis)  # CT-SHUTDOWN-OWN-TIMEOUT-ARM
+            test_l2_shutdown_redis_get_hit_http1(ng, origin, redis)  # CT-PARKED-SHUTDOWN
+            test_l2_negative_ttl_skips_repeat_get(ng, origin, redis)   # L13
+            test_l2_negative_ttl_expires(ng, origin, redis)            # L13
+            test_l2_negative_ttl_with_min_uses(ng, origin, redis)      # L13
+            test_l2_negative_ttl_not_armed_by_outage(ng, origin, redis)  # L13-fix #5
+            test_min_uses_counter_survives_uncacheable(ng, origin, redis)  # L13-fix CR-B
+            # config-reject arm: no redis fixture needed, but its config anchor only
+            # exists when the redis locations are emitted, so it lives in here too
+            test_l2_negative_ttl_rejects_out_of_range(ng)              # L13
+            test_l2_keepalive_reuse(ng, origin, redis)
+            test_l2_keepalive_db_isolation(ng, origin, redis)
+            test_redis_dirty_reply_not_pooled(ng)                 # exact RESP gate
+            test_l2_cross_instance_fill(ng, origin, redis)
+            test_l2_purge_key_drops_l2(ng, origin, redis)
+            test_l2_expired_consults_l2(ng, origin, redis)
+            test_l2_promote_vetoes_credentialed_requests(ng, origin, redis)  # HG-EQUIV-L2-PROMOTE-AUTH
+            test_request_cc_serve_verdict_l2(ng, origin, redis)  # C-S5-a L2 verdict arm
+            test_l2_promote_race_never_overwrites_newer_l1_entry(
+                ng, origin, redis)                          # AUD-L2-PROMOTE-RACE
+            test_l2_preserves_original_freshness(ng, origin, redis)
+            test_l2_malformed_blob_rejected(ng, origin, redis)  # STAB-4 validate
+            test_l2_get_serialized_size_cap(ng, origin, redis)  # CT-AUD31 GET cap
+            test_l2_writer_serialized_size_cap(ng, origin, redis)  # CT-AUD31 writer
+            test_ctb5_date_replayed_from_blob(ng, origin, redis)   # PERF-AUD2-02
+            test_ctb5_role_tag_restores_typed_headers(ng, origin, redis)  # AUD2-03
+            # P4-3 positive control: the store path really does stamp the bit,
+            # so the fast path is not silently a no-op.
+            test_l2_store_stamps_hdrs_vetted_bit(ng, origin, redis)        # P4-3
+            test_l2_forged_blob_cannot_inject_headers(ng, origin, redis)   # AUD-BLOBE2E1
+            # P4-3: same primitives, but with BLOBF_HDRS_VETTED forged on -- the
+            # bit must be stripped at L2 ingress, not honoured off the wire.
+            test_l2_forged_vetted_bit_does_not_bypass_header_gate(
+                ng, origin, redis)                                         # P4-3
+            test_l2_restore_href_array_alignment_ubsan(ng, origin, redis)  # S231-HDRWALK-VALIDATE-STRICTER
+            test_sie_forged_blob_cannot_inject_headers(ng, origin, redis)  # AUD-SIEBLOB1
+            test_sie_ttl_stored_in_blob(ng, origin, redis)      # RFC-2 CTB4 sie_ttl
+            test_l2_retain_ttl_covers_sie(ng, origin, redis)    # S1.2 retain_ttl
+            test_l2_sie_serve_survives_l1_purge(ng, origin, redis)  # S1.2 e2e serve
+            test_security_nav_headers_replay_byte_identical_l2(ng, origin, redis)  # HG-HDR-REPLAY-L2
+            test_l2_stale_refetch_does_not_stall_on_lock(ng, origin, redis)  # V-HANG-2
+            test_l2_unserveable_giveup_still_single_flights(ng, origin, redis)
+            test_l2_tag_add_on_store(ng, origin, redis)
+            test_l2_tag_truncation_warns(ng, origin, redis)
+            test_l2_tag_overlong_warns(ng, origin, redis)  # CR297-TAGLEN
+            test_l2_tag_purge(ng, origin, redis)
+            test_l2_tag_purge_large(ng, origin, redis)  # STAB-3 + PERF-1/2 pipeline
+            # TODO-REDIS-PAGINATION: the SSCAN cursor walk that replaced SMEMBERS.
+            # Ordered cheapest-first; the multi-page and over-legacy-cap fixtures
+            # are the expensive pair (3000 / 2200 members).
+            test_l2_tag_purge_sscan_empty_set(ng, redis)
+            test_l2_tag_purge_sscan_unlink_reply_failure_keeps_tag(ng, redis)
+            test_l2_tag_purge_sscan_unlink_failure_on_a_later_page(ng, redis)
+            test_l2_tag_purge_sscan_suspension_disarms_the_read_timer(ng, redis)
+            # HG-FOR-CONTROL-AUDIT-L2: one audit line per parked L2 walk
+            test_l2_audit_tag_walk_completes_one_line(ng, origin, redis)
+            test_l2_audit_purge_all_walk_completes_one_line(ng, origin, redis)
+            test_l2_audit_tag_walk_http1_disconnect_one_line(ng, origin, redis)
+            test_l2_audit_tag_walk_http2_disconnect_one_line(ng, origin, redis)
+            test_l2_audit_tag_walk_aborted_on_page_two_counts_page_one(ng, origin, redis)
+            test_l2_tag_purge_sscan_malformed_member_is_skipped(ng, redis)
+            test_l2_tag_purge_sscan_duplicate_member_is_idempotent(ng, redis)
+            test_l2_tag_purge_sscan_multipage_purges_every_member(ng, redis)
+            test_l2_tag_purge_sscan_reports_incomplete_when_backend_is_down(ng, redis)
+            test_l2_tag_purge_over_legacy_reply_cap_now_succeeds(ng, redis)
+            test_l2_tag_purge_sscan_page_cap_keeps_tag_key(ng, redis)
+            test_l2_tag_purge_sscan_deadline_keeps_tag_key(ng, redis)
+            test_l2_tag_purge_arg_validation(ng, origin, redis)  # AUD-TAG1
+            test_l2_tag_cap_and_dedup(ng, origin, redis)  # PERF-2 tag cap/dedup
+            test_l2_tag_cap_purge_reports_degraded(ng, origin, redis)  # TAG-CAP-SILENT-DROP
+            test_l2_tag_add_batched_one_op(ng, origin, redis)  # L9 one op for N tags
+            test_cor5_redis_variant_purge(ng, origin, redis)  # COR-5 variant index
+            # COR-5(b): a variant-index write dropped before the wire self-heals
+            # on a later hit. Runs AFTER the plain COR-5 test, which is the
+            # symptom detector for the same defect and must keep its own fixture.
+            test_cor5_varidx_selfheal_after_dropped_index_write(ng, origin, redis)
+            # c-1: the PURGE reply must distinguish a complete enumeration from a
+            # degraded one when a drop is still outstanding at purge time.
+            test_cor5_purge_reports_degraded_enumeration(ng, origin, redis)
+            # COR5-PURGE-VARIDX-RACE: a purge racing an UNACKNOWLEDGED index write
+            # (handed to the transport, never acked -- not a drop) must likewise
+            # report complete:false instead of a silent short count.
+            #
+            # ⚠ ORDER IS LOAD-BEARING: runs AFTER the degraded test above. Its hold
+            # fault models a write that is never acknowledged, so the zone-scoped
+            # varidx_inflight gap it opens is permanent -- any later test in this
+            # zone asserting an unqualified "complete" would fail against it.
+            test_cor5_purge_reports_inflight_index_write(ng, origin, redis)
+            # SILENT-INDEX-DROP option (c): a purge-by-tag must REPORT a degraded
+            # enumeration once a tag-index drop is outstanding, rather than
+            # claiming success while an unindexed object keeps serving stale.
+            #
+            # ⚠ ORDER IS LOAD-BEARING: this runs BEFORE the option (a) test below.
+            # tag_index_drops is zone-scoped and only ever increases (tags have no
+            # re-issue, by design -- see the test docstring), so its clean
+            # "complete absent" leg is only satisfiable while the zone has taken
+            # no drop yet. Moving it after option (a) makes it a permanent red,
+            # not a flake.
+            test_tagidx_purge_reports_degraded_after_dropped_index_write(
+                ng, origin, redis)
+            # SILENT-INDEX-DROP option (a): the L9 tag-index write's own drop
+            # must be observable via the admin tag_index_drops counter.
+            test_l9_tag_index_drop_is_observable(ng, origin, redis)
+            test_l2_vary_marker_cold_node_finds_peer_variant(ng, origin, redis)  # P3-5
+            # c-2: a peer's PURGE must stop a warm-marker node from serving the
+            # old variant within cache_turbo_vary_marker_revalidate's window; the
+            # negative control (knob at 0) must reproduce today's unbounded
+            # staleness, proving the positive test actually discriminates.
+            test_c2_vary_marker_revalidate_closes_cross_node_staleness(
+                ng, origin, redis)
+            test_c2_vary_marker_revalidate_negative_control_knob_zero(
+                ng, origin, redis)
+            test_multinode_lock(ng, origin, redis)
+            test_cross_node_won_stale_body(ng, origin, redis)  # S231-PERF-BGSNAP
+            test_lock_self_heal(ng, origin, redis)
+            test_cold_single_flight_cross_node(ng, origin, redis)
+            if ng.fault_injection:
+                test_l2_set_fail_releases_cross_node_lock(ng, origin, redis)
+                test_l2_unlock_refused_is_logged(ng, origin, redis)
+            test_l2_redis_acl_least_privilege(ng, origin, redis)  # HG-L2-REDIS-ACL
+            test_cross_node_winner_owner_token_preserved(ng, origin, redis)  # AUD-NXLOCK-OWNER
+            test_l2_miss_counted_once_on_cold_park(ng, origin)  # double-count guard
+            test_l2_db_select(ng, origin, redis)         # SELECT-only preamble
+            # AUD-SCAN1: multi-page SCAN walks. Own ctscan: prefix, and they clean up
+            # after themselves, so they must stay AHEAD of the two all-purge tests
+            # below (the last of which deliberately empties L2).
+            test_scan_walk_pool_is_o1_in_pages(ng, redis)
+            test_scan_walk_page_cap_reports_incomplete(ng, redis)
+            test_scan_walk_del_many_failure_reports_incomplete(ng, redis)  # GRIND-C6-READSCAN
+            test_scan_walk_deadline_reports_incomplete(ng, redis)  # S231-L2-SCANTIME
+            # AUD-PURGE-HONESTY1: shares the ctscan: prefix for its control leg, so
+            # it belongs in this group and ahead of the all-purge tests below.
+            test_all_purge_reports_l2_unavailable_when_backend_is_down(ng, redis)
+            test_purge_all_escapes_redis_prefix_glob(ng, redis)
+            test_purge_all_clears_l2(ng, origin, redis)  # last L2: empties L2
+            test_lock_redis_outage_fallback(ng, origin, redis)  # NGX_ERROR lock fallback (stops/restarts redis)
+        if redis_auth is not None:
+            test_l2_dsn_auth_db(ng, origin, redis_auth)  # AUTH+SELECT preamble
+            test_l2_keepalive_no_auth_replay(ng, origin, redis_auth)  # no replay on reuse
+        if redis_tls is not None:
+            test_l2_tls(ng, origin, redis_tls)           # rediss:// + verify
+            test_l2_tls_keepalive_reuse(ng, origin, redis_tls)  # v15-2 TLS pool
+            if redis is not None:
+                # v16: plain + TLS profiles each keep their own keepalive bucket
+                test_l2_keepalive_per_profile_no_starvation(
+                    ng, origin, redis, redis_tls)
+        if redis_tls_untrusted is not None:
+            test_redis_tls_untrusted_ca_rejected(ng, origin, redis_tls_untrusted)
+            test_redis_tls_handshake_failure_arms_backoff(
+                ng, origin, redis_tls_untrusted)  # S231-L2-BACKOFF TLS follow-up
+        if redis_tls_expired is not None:
+            test_redis_tls_expired_cert_rejected(ng, origin, redis_tls_expired)
+        if mc is not None:
+            test_l2_memcached_write_through(ng, origin, mc)        # v13
+            test_l2_abort_memcached_get_parks(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_memcached_get_http1_rst_before(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_memcached_get_http1_rst_after(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_memcached_get_http1_rst_boundary(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_memcached_get_http1_fin_before(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_memcached_get_http1_fin_after(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_memcached_get_http1_fin_boundary(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_memcached_get_h2_rst_stream_before(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_memcached_get_h2_rst_stream_after(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_memcached_get_h2_rst_stream_boundary(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_memcached_get_h2_close_before(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_memcached_get_h2_close_after(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_memcached_get_h2_close_boundary(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_memcached_get_clean_http1(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_memcached_get_clean_http2(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
+            test_l2_reentry_memcached_get_poke(ng, origin, mc)  # CT-PARKED-REENTRY
+            test_l2_reentry_memcached_get_rst(ng, origin, mc)  # CT-PARKED-REENTRY
+            test_l2_reentry_memcached_get_clean(ng, origin, mc)  # CT-PARKED-REENTRY
+            test_l2_reentry_memcached_get_control(ng, origin, mc)  # CT-PARKED-REENTRY
+            test_l2_shutdown_memcached_get_http1(ng, origin, mc)  # CT-PARKED-SHUTDOWN
+            test_l2_shutdown_memcached_get_hit_http1(ng, origin, mc)  # CT-PARKED-SHUTDOWN
+            test_l2_memcached_cross_instance_fill(ng, origin, mc)  # v13
+            # P4-3: the memcached ingress point is a SEPARATE call site from
+            # redis.c; without this the redis test alone would stay green while
+            # memcached deployments kept the bypass.
+            test_l2_memcached_forged_vetted_bit_does_not_bypass_header_gate(
+                ng, origin, mc)                                    # P4-3
+            test_l2_memcached_purge_key_drops_l2(ng, origin, mc)   # v13
+            if redis is not None:
+                # child redis over parent memcached — precedence regression lock
+                test_l2_backend_inheritance_child_redis_over_parent_memcached(
+                    ng, origin, redis, mc)
+                test_l2_outcome_counters(ng, origin, redis, mc)  # CT-STATS-OUTCOMES-L2
+            test_mc_keepalive_reuse(ng, origin, mc)            # D-O1 reuse+re-pool
+            test_mc_keepalive_zero_does_not_drain_pool(ng, origin, mc)  # MC-A2
+            test_mc_keepalive_idle_timeout_drops(ng, origin, mc)  # D-O1 timedout br
+            test_mc_dirty_reply_not_pooled(ng, origin)         # D-O2 clean-gate
+            test_mc_set_ack_is_recognized_and_pools(ng, origin)  # R4-3 ack match
+            # D-O1 idle-pool close: MUST be last mc test — it stops the mc server.
+            test_mc_keepalive_server_close_survives(ng, origin, mc)
+        # PERF-7 zero-copy serve stress: run LAST among L1 tests — its 48-thread /
+        # 4000-request eviction churn keeps the workers busy, so placing it before a
+        # timing-sensitive test (e.g. stale-if-error's ~0.8s bg-refresh window) can
+        # starve that window under the slow ASan build. Here it can't perturb others.
+        test_perf7_zero_copy_serve_under_eviction(ng, origin)
+        test_shm_refresh_under_pressure(ng)
+        test_admin_all_zero_does_not_purge(ng)
+        test_admin_purge_all(ng)   # last: it empties the zone
+
+
+def _condition_flag(test: ast.expr, fixtures: set[str]) -> str:
+    """Name the config key one supported run_all condition depends on."""
+    if isinstance(test, ast.Name) and test.id == "full_roster":
+        return "full_roster"
+    if (isinstance(test, ast.Attribute) and isinstance(test.value, ast.Name)
+            and test.value.id == "ng" and test.attr == "fault_injection"):
+        return "fault_injection"
+    if (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name)
+            and test.left.id in fixtures - {"fault_injection"}
+            and len(test.ops) == 1 and isinstance(test.ops[0], ast.IsNot)
+            and len(test.comparators) == 1
+            and isinstance(test.comparators[0], ast.Constant)
+            and test.comparators[0].value is None):
+        return test.left.id
+    raise ValueError("unsupported fixture condition")
 
 
 def _expected_roots(source: bytes, config: dict[str, bool]) -> list[str]:
     """Interpret only the supported, declarative run_all call sequence."""
-    keys = {"fault_injection", "redis", "redis_auth", "redis_tls",
-            "redis_tls_untrusted", "redis_tls_expired", "mc"}
+    fixtures = {"fault_injection", "redis", "redis_auth", "redis_tls",
+                "redis_tls_untrusted", "redis_tls_expired", "mc"}
+    keys = fixtures | {"full_roster"}
     if set(config) != keys or any(type(v) is not bool for v in config.values()):
         raise ValueError("invalid fixture configuration")
     funcs = [n for n in ast.parse(source).body
@@ -820,24 +840,18 @@ def _expected_roots(source: bytes, config: dict[str, bool]) -> list[str]:
     if len(funcs) != 1:
         raise ValueError("missing or ambiguous run_all")
     roots = []
+    tiers: list[ast.If] = []
 
-    def walk(statements, enabled):
+    def walk(statements, enabled, top):
         for stmt in statements:
             if isinstance(stmt, ast.If) and not stmt.orelse:
-                test = stmt.test
-                if (isinstance(test, ast.Attribute) and isinstance(test.value, ast.Name)
-                        and test.value.id == "ng" and test.attr == "fault_injection"):
-                    flag = "fault_injection"
-                elif (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name)
-                      and test.left.id in keys - {"fault_injection"}
-                      and len(test.ops) == 1 and isinstance(test.ops[0], ast.IsNot)
-                      and len(test.comparators) == 1
-                      and isinstance(test.comparators[0], ast.Constant)
-                      and test.comparators[0].value is None):
-                    flag = test.left.id
-                else:
-                    raise ValueError("unsupported fixture condition")
-                walk(stmt.body, enabled and config[flag])
+                flag = _condition_flag(stmt.test, fixtures)
+                if flag == "full_roster":
+                    # One top-level tier block: PR ASan runs the prefix only.
+                    if not top or tiers:
+                        raise ValueError("nested or repeated roster tier block")
+                    tiers.append(stmt)
+                walk(stmt.body, enabled and config[flag], False)
             elif (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
                   and isinstance(stmt.value.func, ast.Name)
                   and stmt.value.func.id.startswith("test_")
@@ -847,11 +861,12 @@ def _expected_roots(source: bytes, config: dict[str, bool]) -> list[str]:
                     roots.append(stmt.value.func.id)
             else:
                 raise ValueError("unsupported run_all statement")
-    walk(funcs[0].body, True)
+    walk(funcs[0].body, True, True)
     return roots
 
 
-def _run_with_outcome(directory, ng, origin, refs, timings, report=None, *, observation=None):
+def _run_with_outcome(directory, ng, origin, refs, timings, report=None, *, observation=None,
+                      full_roster=True):
     """Record and consume one optional process-local outcome without masking errors."""
     journal = None
     path = status = None
@@ -870,7 +885,9 @@ def _run_with_outcome(directory, ng, origin, refs, timings, report=None, *, obse
                                "redis_tls_untrusted", "redis_tls_expired"),
                               [ref is not None for ref in refs], strict=True))
             config["fault_injection"] = ng.fault_injection
+            config["full_roster"] = full_roster
             roots = _expected_roots(source, config)
+        pathlib.Path(directory).mkdir(parents=True, exist_ok=True)
         run_dir = pathlib.Path(tempfile.mkdtemp(prefix="outcome-", dir=directory))
         path, status = run_dir / "journal", run_dir / "status"
         journal = _OutcomeJournal(str(path), run_id, source_id)
@@ -879,7 +896,7 @@ def _run_with_outcome(directory, ng, origin, refs, timings, report=None, *, obse
     completed = False
     try:
         _instrument(origin, timings, globals(), journal)
-        run_all(ng, origin, *refs)
+        run_all(ng, origin, *refs, full_roster=full_roster)
         completed = True
     finally:
         decision = "UNKNOWN"
@@ -926,7 +943,8 @@ def main() -> int:
 
     try:
         if os.environ.get(SESSION):
-            roots = _expected_roots(pathlib.Path(__file__).read_bytes(), REQUESTED)
+            roots = _expected_roots(pathlib.Path(__file__).read_bytes(),
+                                    {**REQUESTED, "full_roster": args.roster == "full"})
             observation = RuntimeObservation(args, roots)
             code = _main(args, report, observation=observation)
             if code == 0:
@@ -1079,11 +1097,12 @@ def _main(args, report, *, observation=None) -> int:
                         args.outcome_dir, ng, origin,
                         (redis, redis_auth, redis_tls, mc,
                          redis_tls_untrusted, redis_tls_expired), timings, report,
-                        observation=observation)
+                        observation=observation, full_roster=args.roster == "full")
                 else:
                     _instrument(origin, timings, globals() if args.timings else None)
                     run_all(ng, origin, redis, redis_auth, redis_tls, mc,
-                            redis_tls_untrusted, redis_tls_expired)
+                            redis_tls_untrusted, redis_tls_expired,
+                            full_roster=args.roster == "full")
                     decision = "SUCCESS"
             finally:
                 if timings is not None:

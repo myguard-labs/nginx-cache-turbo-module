@@ -1,4 +1,4 @@
-# sync-sha: 1ccfa69b1fc9232ba28af1d5bd7b824e31c6174f8c2f851cf9aff07b62501ef6
+# sync-sha: 5cffbee82a9b812a92d1bdb251987d31362507efcc9d8ce29c0ede18ebe109d5
 name: CI Deep
 
 # Exhaustive dynamic analysis — monthly cron + on-demand only, NEVER on PR.
@@ -11,7 +11,12 @@ name: CI Deep
 # + coverage), D-fuzz-b (second quarter of the fuzz registry + scanbench + analyzer + ASan
 # repetitions 7..N, two at the default 8), D-compat (fuzz quarter c,
 # then all compatibility, Valgrind, testkit and full scanners), D-fuzz-d (fuzz part d, the
-# rest of the registry, only). Long fuzz inputs retain their budget.
+# rest of the registry, then one full-roster single-process ASan run). Long fuzz inputs
+# retain their budget.
+# The PR ASan workflow (asan.yml) runs the run_all prefix only (--roster pr); the tail
+# from test_hostile_l2_matrix to the end of run_all runs here under the same sanitizer
+# options and never with --roster pr: multi-worker in asan-soak/asan-tail, single-process
+# in asan-single. Each run keeps the fixture assertion and the outcome journal.
 # Default dispatch 48038465302 met the <=125m wall (114m56s). Each lane's
 # default timeout is its largest measured job time +50% (runs 47519320963,
 # 47338317924, 48038465302); ci/tools/test_deep_lanes.py holds the samples
@@ -221,6 +226,7 @@ jobs:
           CT_ALLOC_SWEEP: full
           SOAK_ITERATIONS: ${{ github.event.inputs.soak_iterations || 8 }}
         run: |
+          set -o pipefail
           B="${BUILD_ROOT}/nginx-${NGINX_VERSION}/objs/nginx"
           n="${SOAK_ITERATIONS}"
           echo "asan-soak: $n iterations of the multi-worker fault-injection suite"
@@ -233,13 +239,20 @@ jobs:
             for p in $(seq "$TEST_BASE_PORT" $((TEST_BASE_PORT + 63))); do
               fuser -k -TERM "${p}/tcp" 2>/dev/null || true
             done
+            # tee + assert-fixtures: a best-effort fixture that silently
+            # skipped would drop the moved TLS roots (no PR job runs them).
+            # --outcome-dir: the journal fails a missing, duplicate or
+            # out-of-order root.
             python3 ci/tools/test_runtime.py \
+              --outcome-dir "$RUNNER_TEMP/outcome-$i" \
               --fault-injection \
               --sanitizer \
               --port "$TEST_BASE_PORT" \
               --redis-server /usr/bin/redis-server \
               --memcached-server /usr/bin/memcached \
-              --nginx-binary "$B"
+              --nginx-binary "$B" \
+              2>&1 | tee "$RUNNER_TEMP/asan-soak-$i.log"
+            bash ci/tools/assert-fixtures.sh "$RUNNER_TEMP/asan-soak-$i.log"
           done
           echo "asan-soak: $n/$n iterations clean"
 
@@ -1177,6 +1190,7 @@ jobs:
           CT_ALLOC_SWEEP: full
           SOAK_ITERATIONS: ${{ github.event.inputs.soak_iterations || 8 }}
         run: |
+          set -o pipefail
           B="${BUILD_ROOT}/nginx-${NGINX_VERSION}/objs/nginx"
           n="${SOAK_ITERATIONS}"
           echo "asan-tail: $n iterations of the multi-worker fault-injection suite"
@@ -1189,13 +1203,20 @@ jobs:
             for p in $(seq "$TEST_BASE_PORT" $((TEST_BASE_PORT + 63))); do
               fuser -k -TERM "${p}/tcp" 2>/dev/null || true
             done
+            # tee + assert-fixtures: a best-effort fixture that silently
+            # skipped would drop the moved TLS roots (no PR job runs them).
+            # --outcome-dir: the journal fails a missing, duplicate or
+            # out-of-order root.
             python3 ci/tools/test_runtime.py \
+              --outcome-dir "$RUNNER_TEMP/outcome-$i" \
               --fault-injection \
               --sanitizer \
               --port "$TEST_BASE_PORT" \
               --redis-server /usr/bin/redis-server \
               --memcached-server /usr/bin/memcached \
-              --nginx-binary "$B"
+              --nginx-binary "$B" \
+              2>&1 | tee "$RUNNER_TEMP/asan-tail-$i.log"
+            bash ci/tools/assert-fixtures.sh "$RUNNER_TEMP/asan-tail-$i.log"
           done
           echo "asan-tail: $n/$n iterations clean"
 
@@ -2544,10 +2565,17 @@ jobs:
     # run FUZZ_JOBS (3) at a time and each gets the full fuzz_seconds: 14400s
     # = 240m at the largest accepted input, plus 120m for setup and corpus
     # merge. Not yet measured: default and scheduled runs (3600s; inputs.* is
-    # null on schedule, which compares as 0) take D-fuzz-a's limit, whose job
-    # runs the same single wave plus coverage. ci/tools/test_deep_lanes.py
-    # derives the wave count from the registry and checks every branch.
-    timeout-minutes: ${{ inputs.fuzz_seconds > 3600 && 600 || 123 }}
+    # null on schedule, which compares as 0) take D-fuzz-a's measured job time
+    # (same single wave, plus coverage) plus asan-single: one cold ASan build
+    # and the full single-process suite, budgeted at 1600s (about 300s build,
+    # 1249s suite, post). (4890 + 1600) s +50% = 163m.
+    # ci/tools/test_deep_lanes.py derives the wave count from the registry and
+    # checks every branch.
+    timeout-minutes: ${{ inputs.fuzz_seconds > 3600 && 600 || 163 }}
+    env:
+      # Own band for the asan-single group; the next band clear of every
+      # TEST_BASE_PORT and test-pinned port (lint-ci-ports.sh).
+      TEST_BASE_PORT: 19072
     steps:
       - name: Checkout module
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
@@ -2682,6 +2710,142 @@ jobs:
         env:
           BUILD_ROOT: ${{ github.workspace }}/.build/deep/fuzz-d
         continue-on-error: true
+      - name: asan-single / Reset previous check environment
+        id: asan_single_reset
+        if: always() && steps.checkout.outcome == 'success'
+        continue-on-error: true
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/asan-single
+        run: |
+          # Former jobs did not inherit another check group's exported paths.
+          for key in MATRIX_VERSION TEST_NGINX_BINARY TEST_NGINX_LOAD_MODULES NGINX_BINARY MODULE_SO NGINX_SRC_TREE; do
+            printf '%s=\n' "$key" >> "$GITHUB_ENV"
+          done
+      - name: asan-single / Load version pins
+        run: bash .github/scripts/load-versions.sh
+
+        id: asan_single_01
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/asan-single
+        continue-on-error: true
+        if: always() && steps.asan_single_reset.outcome == 'success'
+      - name: asan-single / Install build and runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential ccache curl eatmydata libpcre2-dev libssl-dev mold redis-server memcached zlib1g-dev
+
+        id: asan_single_02
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/asan-single
+        continue-on-error: true
+        if: always() && steps.asan_single_01.outcome == 'success'
+      - name: asan-single / Restore build caches
+        uses: ./.github/actions/build-cache  # zizmor: ignore[self-repository] -- $/ not yet accepted by actionlint
+        with:
+          mode: asan
+          nginx-version: ${{ env.NGINX_VERSION }}
+
+        id: asan_single_03
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/asan-single
+        continue-on-error: true
+        if: always() && steps.asan_single_02.outcome == 'success'
+      - name: asan-single / Isolate build outputs
+        id: asan_single_isolate
+        if: always() && steps.asan_single_03.outcome == 'success'
+        continue-on-error: true
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/asan-single
+          ARCHIVE_FLAVOR: nginx
+          ARCHIVE_VERSION: ${{ env.NGINX_VERSION }}
+        run: |
+          mkdir -p "$BUILD_ROOT" "$GITHUB_WORKSPACE/.build"
+          archive="$ARCHIVE_FLAVOR-$ARCHIVE_VERSION.tar.gz"
+          ln -s "$GITHUB_WORKSPACE/.build/$archive" "$BUILD_ROOT/$archive"
+      - name: asan-single / Build with sanitizers
+        run: bash ci/tools/ci-build.sh nginx "$NGINX_VERSION" asan
+
+        id: asan_single_04
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/asan-single
+        continue-on-error: true
+        if: always() && steps.asan_single_isolate.outcome == 'success'
+      - name: asan-single / Sweep stale test listeners
+        run: |
+          # Kill leftovers from earlier crashed runs still holding test
+          # ports in THIS job's own band. Must never widen back to the old
+          # shared 18870-18999 -- that killed a SIBLING job's live fixtures
+          # (AUD-CIPORT1).
+          command -v fuser >/dev/null || sudo apt-get install -y psmisc
+          for p in $(seq "$TEST_BASE_PORT" $((TEST_BASE_PORT + 63))); do
+            fuser -k -TERM "${p}/tcp" 2>/dev/null || true
+          done
+          sleep 1
+
+        id: asan_single_05
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/asan-single
+        continue-on-error: true
+        if: always() && steps.asan_single_04.outcome == 'success'
+      - name: asan-single / Verify ASan soak port band
+        run: ci/tools/max-port.sh "$TEST_BASE_PORT"
+
+        id: asan_single_06
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/asan-single
+        continue-on-error: true
+        if: always() && steps.asan_single_05.outcome == 'success'
+      - name: asan-single / Run single-process fault-injection suite
+        env:
+          # Same sanitizer options and timeout as asan.yml's single-process job
+          # (asan-single): this is the full-roster run of the moved tail, once,
+          # independent of soak_iterations. No CT_ALLOC_SWEEP.
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/asan-single
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:abort_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+          TEST_CT_TIMEOUT: "30"
+          # Breadcrumb for ci-hang-guard.sh: the harness writes the running test here.
+          CT_TEST_BREADCRUMB: ${{ github.workspace }}/ci-hang-artifacts-single/current-test.txt
+        run: |
+          # Same guard as asan.yml's single-process job: soft 2700s capture
+          # (gdb backtrace + SIGQUIT dump into the artifact dir), hard 3000s bound.
+          # One inner bash keeps python3 and tee in a single tracked tree;
+          # pipefail keeps the suite's exit status.
+          B="${BUILD_ROOT}/nginx-${NGINX_VERSION}/objs/nginx"
+          echo "asan-single: one single-process fault-injection suite"
+          CT_HANG_HARD_SECONDS=3000 bash ci/tools/ci-hang-guard.sh 2700 \
+            "$GITHUB_WORKSPACE/ci-hang-artifacts-single" -- \
+            bash -c '
+              set -o pipefail
+              python3 ci/tools/test_runtime.py \
+                --outcome-dir "$GITHUB_WORKSPACE/ci-hang-artifacts-single" \
+                --fault-injection \
+                --timings \
+                --single-process \
+                --port "$TEST_BASE_PORT" \
+                --redis-server /usr/bin/redis-server \
+                --memcached-server /usr/bin/memcached \
+                --nginx-binary "$0" \
+                2>&1 | tee "$RUNNER_TEMP/asan-single.log"
+            ' "$B"
+          bash ci/tools/assert-fixtures.sh "$RUNNER_TEMP/asan-single.log"
+
+        id: asan_single_07
+        continue-on-error: true
+        if: always() && steps.asan_single_06.outcome == 'success'
+      - name: asan-single / Upload hang-capture artifacts
+        if: always() && steps.checkout.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: asan-hang-capture-deep-single
+          path: ci-hang-artifacts-single/
+          if-no-files-found: ignore
+          retention-days: 14
+
+        id: asan_single_08
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/asan-single
+        continue-on-error: true
       - name: Lane verdict
         id: verdict
         if: always()
@@ -2690,7 +2854,9 @@ jobs:
           LANE_STEPS: ${{ toJSON(steps) }}
           LANE_REQUIRED: >-
             checkout fuzz_d_reset fuzz_d_01 fuzz_d_02 fuzz_d_03 fuzz_d_04 fuzz_d_05 fuzz_d_replay fuzz_d_06
-          LANE_OPTIONAL: fuzz_d_07 fuzz_d_08
+            asan_single_reset asan_single_01 asan_single_02 asan_single_03 asan_single_isolate asan_single_04
+            asan_single_05 asan_single_06 asan_single_07
+          LANE_OPTIONAL: fuzz_d_07 fuzz_d_08 asan_single_08
         shell: python3 {0}
         run: |
           import json

@@ -44,7 +44,7 @@ LANES = {
         "testkit-angie",
         "scanners",
     ],
-    "D-fuzz-d": ["fuzz-d"],
+    "D-fuzz-d": ["fuzz-d", "asan-single"],
 }
 PARSER = argparse.ArgumentParser(description=__doc__)
 PARSER.add_argument(
@@ -87,6 +87,10 @@ MEASURED = {
 # Not yet measured: fuzz-d runs one wave of at most three targets, the same
 # fuzz_seconds-bound work as fuzz-a's wave, so fuzz-a's wall bounds it.
 MEASURED["fuzz-d"] = MEASURED["fuzz-a"]
+# asan-single: one full-roster single-process ASan run, once, in D-fuzz-d. Cold
+# ~300s build (SOAK_SETUP) + 1249s suite (#757 runtime step) + ~50s checks/post.
+ASAN_SINGLE = 1600
+MEASURED["asan-single"] = ASAN_SINGLE
 SOAK_REPEAT = 9242 / 8
 SOAK_SETUP = {"asan-soak": 59 + 102, "asan-tail": 300}
 JOB_FIXED = 10  # set up job, checkout, verdict, complete
@@ -101,9 +105,11 @@ LANE_SAMPLES = {
     "D-compat": {47519320963: 6887, 47338317924: 7682, 48038465302: 6290},
 }
 # D-fuzz-d has no green Deep run yet: it runs D-fuzz-a's single fuzz wave
-# without coverage, so D-fuzz-a's job times bound it. Replace with measured
-# job times once Deep has run it.
-LANE_SAMPLES["D-fuzz-d"] = dict(LANE_SAMPLES["D-fuzz-a"])
+# without coverage, so D-fuzz-a's job times bound it, plus the asan-single
+# group. Replace with measured job times once Deep has run it.
+LANE_SAMPLES["D-fuzz-d"] = {
+    run: seconds + ASAN_SINGLE for run, seconds in LANE_SAMPLES["D-fuzz-a"].items()
+}
 # Timeout = estimate +50%, whole minutes up: ceil(1.5 * s / 60) = ceil(s / 40).
 TIMEOUT_DIVISOR = 40
 DEFAULT_FUZZ = 3600
@@ -316,11 +322,13 @@ def run_soak_suite(group, count, root, fail=False):
         "NGINX_VERSION": "test",
         "SOAK_ITERATIONS": str(count),
         "TEST_BASE_PORT": "10000",
+        "RUNNER_TEMP": str(root),
         "RECORD": str(record),
         "FAIL_SUITE": "1" if fail else "0",
     }
     result = subprocess.run(
         ["bash", "-e", "-c", step["run"]],
+        cwd=ROOT,
         env=env,
         text=True,
         capture_output=True,
@@ -535,10 +543,12 @@ class DeepLanes(unittest.TestCase):
                 "NGINX_VERSION": "test",
                 "SOAK_ITERATIONS": "1",
                 "TEST_BASE_PORT": "10000",
+                "RUNNER_TEMP": tmp,
                 "RECORD": str(record),
             }
             result = subprocess.run(
                 ["bash", "-e", "-c", step["run"]],
+                cwd=ROOT,
                 env=env,
                 text=True,
                 capture_output=True,
@@ -1066,7 +1076,11 @@ class DeepLanes(unittest.TestCase):
                     s["id"]
                     for s in steps
                     if s["name"].endswith(
-                        ("Upload crash artifacts", "Upload minimized corpus")
+                        (
+                            "Upload crash artifacts",
+                            "Upload minimized corpus",
+                            "Upload hang-capture artifacts",
+                        )
                     )
                 }
                 self.assertEqual(required, ids - optional)
@@ -1262,6 +1276,29 @@ class DeepLanes(unittest.TestCase):
                 self.assertEqual(
                     len(capture.read_text(encoding="utf-8").splitlines()), 2
                 )
+
+    def test_asan_single_runs_under_hang_guard_with_upload(self):
+        """The moved single-process tail keeps asan.yml's hang guard and capture upload."""
+        steps = WORKFLOW["jobs"]["D-fuzz-d"]["steps"]
+        run = next(s for s in steps if s.get("id") == "asan_single_07")
+        self.assertIn(
+            "CT_HANG_HARD_SECONDS=3000 bash ci/tools/ci-hang-guard.sh 2700", run["run"]
+        )
+        self.assertIn("set -o pipefail", run["run"])
+        self.assertIn("assert-fixtures.sh", run["run"])
+        artifacts = "ci-hang-artifacts-single"
+        self.assertEqual(
+            run["env"]["CT_TEST_BREADCRUMB"],
+            "${{ github.workspace }}/" + artifacts + "/current-test.txt",
+        )
+        self.assertIn(artifacts, run["run"])
+        upload = next(s for s in steps if s.get("id") == "asan_single_08")
+        self.assertTrue(upload["if"].startswith("always()"))
+        self.assertTrue(upload["uses"].startswith("actions/upload-artifact@"))
+        self.assertEqual(upload["with"]["path"], artifacts + "/")
+        final = next(s for s in steps if s.get("id") == "verdict")
+        self.assertIn("asan_single_08", final["env"]["LANE_OPTIONAL"].split())
+        self.assertNotIn("asan_single_08", final["env"]["LANE_REQUIRED"].split())
 
     def test_analyzer_advisory_is_accounted_and_independent(self):
         job = WORKFLOW["jobs"]["D-compat"]

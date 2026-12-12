@@ -25,17 +25,24 @@ class CallerOutcomeTests(unittest.TestCase):
             "redis_tls_untrusted",
             "redis_tls_expired",
         )
-        full = runtime._expected_roots(source, dict.fromkeys((*keys, "fault_injection"), True))
+        flags = (*keys, "fault_injection", "full_roster")
+        full = runtime._expected_roots(source, dict.fromkeys(flags, True))
+        pr = runtime._expected_roots(source, {**dict.fromkeys(flags, True), "full_roster": False})
         names = set(full)
-        for bits in itertools.product((False, True), repeat=7):
-            config = dict(zip((*keys, "fault_injection"), bits, strict=True))
+        for bits in itertools.product((False, True), repeat=8):
+            config = dict(zip(flags, bits, strict=True))
             seen = []
             stubs = {
                 name: (lambda *args, name=name, seen=seen: seen.append(name)) for name in names
             }
             refs = [object() if config[k] else None for k in keys]
             with mock.patch.multiple(runtime, **stubs):
-                runtime.run_all(types.SimpleNamespace(fault_injection=bits[-1]), object(), *refs)
+                runtime.run_all(
+                    types.SimpleNamespace(fault_injection=config["fault_injection"]),
+                    object(),
+                    *refs,
+                    full_roster=config["full_roster"],
+                )
             self.assertEqual(runtime._expected_roots(source, config), seen)
         # These additions extend the current roster; the historical 588-call
         # qualification remains evidence for its original caller only. The
@@ -76,6 +83,11 @@ class CallerOutcomeTests(unittest.TestCase):
         for name in stats_roots:
             self.assertEqual(full.count(name), 1, name)
         self.assertEqual(len([name for name in full if name not in stats_roots]), 648)
+        # CI-ASAN-DEEP-SPLIT (c1274): PR ASan runs the 384-root prefix before
+        # run_all's `if full_roster:` block; test_l2_outcome_counters is in the
+        # moved tail, so the pr non-stats count is 384 - 7 = 377.
+        self.assertEqual(len(pr), 384)
+        self.assertEqual(len([name for name in pr if name not in stats_roots]), 377)
 
     def test_manifest_rejects_unsupported_inactive_branch(self):
         source = b"def run_all():\n    if redis is not None:\n        arbitrary()\n"
@@ -88,6 +100,7 @@ class CallerOutcomeTests(unittest.TestCase):
                 "redis_tls_untrusted",
                 "redis_tls_expired",
                 "fault_injection",
+                "full_roster",
             ),
             False,
         )
@@ -110,7 +123,8 @@ class CallerOutcomeTests(unittest.TestCase):
                     "fault_injection",
                 ),
                 False,
-            ),
+            )
+            | {"full_roster": True},
         )
         for mode in ("success", "inner", "incomplete", "exception", "io"):
             journal = []
@@ -120,7 +134,7 @@ class CallerOutcomeTests(unittest.TestCase):
                 # Snapshot the per-iteration journal for the patched caller.
                 journal.append(recorder)
 
-            def run(*args, journal=journal, mode=mode):  # pylint: disable=W0102,W0613
+            def run(*args, journal=journal, mode=mode, full_roster=True):  # pylint: disable=W0102,W0613
                 # Retain the patched runtime callback signature.
                 # Snapshot the per-iteration journal and mode for the patched run.
                 j = journal[0]
@@ -144,7 +158,12 @@ class CallerOutcomeTests(unittest.TestCase):
                 mock.patch.object(runtime, "run_all", run),
                 contextlib.redirect_stdout(io.StringIO()) as output,
             ):
-                target = directory + "/missing" if mode == "io" else directory
+                if mode == "io":
+                    # A regular file where the outcome directory belongs is unusable.
+                    target = directory + "/occupied"
+                    pathlib.Path(target).write_text("x", encoding="utf-8")
+                else:
+                    target = directory
                 if mode == "exception":
                     with self.assertRaisesRegex(LookupError, "original"):
                         runtime._run_with_outcome(target, ng, object(), refs, None)
@@ -162,6 +181,35 @@ class CallerOutcomeTests(unittest.TestCase):
                 if mode == "exception":
                     self.assertIn("OUTCOME UNKNOWN", output.getvalue())
 
+    def test_missing_outcome_parent_is_created(self):
+        """CI passes a not-yet-existing outcome dir (Deep ASan lanes): create it."""
+        ng = types.SimpleNamespace(fault_injection=False)
+        refs = (None,) * 6
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(runtime, "_instrument", lambda *a: None),
+            mock.patch.object(runtime, "run_all"),
+        ):
+            target = directory + "/deep/outcome-1"
+            result = runtime._run_with_outcome(target, ng, object(), refs, None)
+            self.assertTrue(pathlib.Path(target).is_dir())
+            self.assertIsNotNone(result[1])
+            self.assertTrue(result[1].parent.parent == pathlib.Path(target))
+
+    def test_outcome_path_is_regular_file_stays_unknown(self):
+        ng = types.SimpleNamespace(fault_injection=False)
+        refs = (None,) * 6
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(runtime, "_instrument", lambda *a: None),
+            mock.patch.object(runtime, "run_all"),
+        ):
+            target = pathlib.Path(directory) / "occupied"
+            target.write_text("x", encoding="utf-8")
+            self.assertEqual(
+                runtime._run_with_outcome(str(target), ng, object(), refs, None)[0], "UNKNOWN"
+            )
+
     def test_manifest_invalid_inputs(self):
         config = dict.fromkeys(
             (
@@ -172,6 +220,7 @@ class CallerOutcomeTests(unittest.TestCase):
                 "redis_tls_untrusted",
                 "redis_tls_expired",
                 "fault_injection",
+                "full_roster",
             ),
             False,
         )
@@ -262,6 +311,7 @@ class CallerOutcomeTests(unittest.TestCase):
             sanitizer=False,
             timings=False,
             outcome_dir="/tmp",
+            roster="full",
         )
         ng, origin, mc = mock.Mock(unsafe=True), mock.Mock(), mock.Mock()
         redis, auth, tls, untrusted, expired = (mock.Mock() for _ in range(5))
@@ -285,6 +335,7 @@ class CallerOutcomeTests(unittest.TestCase):
         ):
             self.assertEqual(runtime.main(), 0)
         self.assertEqual(runner.call_args.args[3], (redis, auth, None, mc, None, None))
+        self.assertIs(runner.call_args.kwargs["full_roster"], True)
         self.assertIs(runner.call_args.args[1], ng)
 
     def test_real_instrumentation_and_receipt(self):
@@ -293,7 +344,7 @@ class CallerOutcomeTests(unittest.TestCase):
         def test_probe():
             observed.append("called")
 
-        def run(*args):  # pylint: disable=W0613
+        def run(*args, full_roster=True):  # pylint: disable=W0613
             # Accept the arguments passed by the patched runtime call site.
             runtime.test_probe()
 
@@ -348,6 +399,7 @@ class CallerOutcomeTests(unittest.TestCase):
                 sanitizer=False,
                 timings=mode == "timings",
                 outcome_dir=None if mode in ("disabled", "cleanup_disabled") else "/tmp",
+                roster="pr" if mode in ("disabled", "timings") else "full",
             )
             ng, origin = mock.Mock(unsafe=True), mock.Mock()
             if mode == "setup":
@@ -411,6 +463,9 @@ class CallerOutcomeTests(unittest.TestCase):
                     0 if mode == "missing_binary" else 1 if mode in ("setup", "runerror") else 2,
                 )
                 self.assertLessEqual(output.getvalue().count("OUTCOME "), 1)
+                if mode in ("disabled", "success", "timings"):
+                    call = (runtime.run_all if mode == "disabled" else runner).call_args
+                    self.assertIs(call.kwargs["full_roster"], args.roster == "full")
 
 
 if __name__ == "__main__":
