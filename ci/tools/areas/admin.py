@@ -4691,7 +4691,10 @@ def test_warm_sitemap_path_read_off_loop(ng: Nginx) -> None:
     crawl completes once the test releases it; read inline (no pool) the
     same request is stuck behind the hold (the NC-INLINE control: drop the aio
     line and this fails). The hold is released by the test, so there is no
-    timing window for an inline read to slip through."""
+    timing window for an inline read to slip through. The hook reports through
+    "<name>.held": one byte when the hold starts, a second when it ends, so the
+    test requires exactly one byte around the probe (the hold was active the
+    whole time) and two once released; a leftover byte proves nothing."""
     import tempfile
 
     pages = ["/p/t1", "/p/t2"]
@@ -4721,10 +4724,14 @@ def test_warm_sitemap_path_read_off_loop(ng: Nginx) -> None:
             node.start()
             assert node.wait(lambda: len(node.starts()) >= 1, 15), \
                 "no crawl start line"
-            # The hook writes one byte once the read is in flight.
+            # The hook writes one byte once the read is in flight, a second
+            # one when the hold ends.
             assert node.wait(lambda: held.stat().st_size >= 1, 10), (
                 "the read never acknowledged the hold: the fault hook is "
                 "inert or the read never started")
+            assert held.stat().st_size == 1, (
+                "the hold had already ended before the probe: the loop was "
+                "stalled and the read was not off the event loop")
             t0 = time.monotonic()
             try:
                 status, _, _ = fetch(node.front, "/probe", timeout=5)
@@ -4738,6 +4745,9 @@ def test_warm_sitemap_path_read_off_loop(ng: Nginx) -> None:
             assert probe < 3.0, (
                 f"request took {probe:.2f}s during the held sitemap read: "
                 "the loop was stalled (read not off the event loop)")
+            assert held.stat().st_size == 1, (
+                "the hold ended while the probe was served: the loop was "
+                "stalled and the read was not off the event loop")
             assert hold.exists(), "the hold vanished before the test released it"
             assert not node.ends() and not node.pages(), (
                 "the crawl moved on while the read was held: "
@@ -4746,6 +4756,8 @@ def test_warm_sitemap_path_read_off_loop(ng: Nginx) -> None:
             assert node.wait(lambda: len(node.ends()) >= 1, 15), \
                 "crawl never ended after the threaded read"
             assert "result=done" in node.ends()[0], node.ends()
+            assert held.stat().st_size == 2, (
+                "the hook never reported the end of the hold")
             assert sorted(node.pages()) == pages, f"pages {node.pages()}"
             node.no_alert()
             failed = False

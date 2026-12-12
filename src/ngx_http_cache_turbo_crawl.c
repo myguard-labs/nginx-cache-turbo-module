@@ -1107,11 +1107,11 @@ ngx_http_cache_turbo_crawl_read_fd(ngx_http_cache_turbo_crawl_read_t *rd,
  * ".delay-read" holds its read, in the thread or inline alike, for as long
  * as the sibling file "<rel>.hold" exists in the warm dir, so a runtime
  * test can tell the two apart without a timing window. A bare name keeps
- * every parent component out of the hook's reach. The hook acknowledges
- * by writing one byte into the test-created "<rel>.held" (opened with
- * O_NOFOLLOW and without O_CREAT, so it never creates a file and a symlink
- * cannot redirect it). The poll count caps the hold so a failed test never
- * wedges a worker. */
+ * every parent component out of the hook's reach. The hook reports by
+ * writing into the test-created "<rel>.held" (opened with O_NOFOLLOW and
+ * without O_CREAT, so it never creates a file and a symlink cannot redirect
+ * it): one byte when the hold starts, a second when it ends. The poll count
+ * caps the hold so a failed test never wedges a worker. */
 #define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_POLLS  1000
 #define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_MS     10
 #define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_PATH   1024
@@ -1147,7 +1147,9 @@ ngx_http_cache_turbo_crawl_read_test_hold(
 
     /* Acknowledge the hold: one byte into the existing "<rel>.held" tells
      * the test the read is in flight. A failed open or write is ignored,
-     * the test then fails closed. O_NONBLOCK keeps a FIFO from blocking. */
+     * the test then fails closed. O_NONBLOCK keeps a FIFO from blocking.
+     * The fd stays open across the poll loop for the end-of-hold byte. */
+    afd = -1;
     last = ngx_snprintf(ack, sizeof(ack) - 1, "%s/%s.held", rd->dir,
                         rd->rel);
     if (last < ack + sizeof(ack) - 1) {
@@ -1157,7 +1159,6 @@ ngx_http_cache_turbo_crawl_read_test_hold(
             n = write(afd, "1", 1);
             /* a short or failed write leaves no ack: the test fails closed */
             (void) n;
-            (void) close(afd);
         }
     }
 
@@ -1167,6 +1168,13 @@ ngx_http_cache_turbo_crawl_read_test_hold(
          polls++)
     {
         ngx_msleep(NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_MS);
+    }
+
+    /* The hold ended (released or capped): report it with a second byte. */
+    if (afd >= 0) {
+        n = write(afd, "0", 1);
+        (void) n;
+        (void) close(afd);
     }
 }
 #endif
