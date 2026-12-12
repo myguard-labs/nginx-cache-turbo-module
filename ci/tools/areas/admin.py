@@ -4709,13 +4709,18 @@ def test_warm_sitemap_path_read_off_loop(ng: Nginx) -> None:
         (root / "warm" / "sitemap.delay-read.xml").write_text(
             node.urlset(pages))
         hold = root / "warm" / "sitemap.delay-read.xml.hold"
+        held = root / "warm" / "sitemap.delay-read.xml.held"
+        held.unlink(missing_ok=True)
         hold.write_text("")
         failed = True
         try:
             node.start()
             assert node.wait(lambda: len(node.starts()) >= 1, 15), \
                 "no crawl start line"
-            time.sleep(0.3)             # the held read is now in flight
+            # The hook acknowledges the hold once the read is in flight.
+            assert node.wait(held.exists, 10), (
+                "the read never acknowledged the hold: the fault hook is "
+                "inert or the read never started")
             t0 = time.monotonic()
             try:
                 status, _, _ = fetch(node.front, "/probe", timeout=5)
@@ -4742,6 +4747,7 @@ def test_warm_sitemap_path_read_off_loop(ng: Nginx) -> None:
             failed = False
         finally:
             hold.unlink(missing_ok=True)
+            held.unlink(missing_ok=True)
             node.close(failed)
 
 
