@@ -185,10 +185,15 @@ class DeepSuperset(unittest.TestCase):
 
     @classmethod
     def _calls(cls):
-        """The ASan runtime calls; every Deep runtime call is checked for --roster."""
-        calls = _runtime_steps(cls.jobs)
-        assert all("--roster" not in command for _, _, command in calls)
-        return [c for c in calls if c[1]["name"].startswith("asan-")]
+        """The ASan runtime calls (steps named asan-*)."""
+        return [c for c in _runtime_steps(cls.jobs) if c[1].get("name", "").startswith("asan-")]
+
+    def test_no_deep_runtime_call_selects_a_tier(self):
+        calls = _runtime_steps(self.jobs)
+        self.assertTrue(calls)
+        for job_name, step, command in calls:
+            with self.subTest(job=job_name, step=step.get("name", step.get("id"))):
+                self.assertNotIn("--roster", command)
 
     def _asan_env(self, mode):
         step, = [s for s in self.asan[f"asan-{mode}"]["steps"] if s.get("id") == "runtime"]

@@ -495,7 +495,7 @@ class AsanWorkflowObservation(unittest.TestCase):
         return command if tier == "full" else command.replace(script, f"{script} --roster pr")
 
     def _tier_commands(self, mode, observed, child, gated=None):
-        runtime, gate = (re.sub(r"--roster pr\s*(\\\n\s*)?", "", command)
+        runtime, gate = (re.sub(r"--roster pr[ \t]*(\\\n[ \t]*)?", "", command)
                          for command in self._commands(mode))
         self.assertNotIn("--roster", runtime + gate)  # asan.yml carries pr; start untiered
         runtime = self._tiered(runtime, "ci/tools/ci_asan_observation.py", observed)
