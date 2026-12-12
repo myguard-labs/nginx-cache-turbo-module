@@ -4684,14 +4684,16 @@ def test_warm_crawl_pipeline(ng: Nginx) -> None:
 
 def test_warm_sitemap_path_read_off_loop(ng: Nginx) -> None:
     """WS-PATH-READ-THREAD-RUNTIME: a path-form warm_sitemap whose name carries
-    the TEST_FAULTS ".delay-read" marker stalls its read for 2 s. With
+    the TEST_FAULTS ".delay-read" marker holds its read for as long as the
+    sibling file "<name>.hold" exists (capped at about 10 s). With
     `aio threads=<pool>` in the declaring block the read runs in the pool, so
-    the single worker serves an ordinary request while it is in flight, and the
-    crawl then completes; read inline (no pool) the same request waits out the
-    delay (the NC-INLINE control: drop the aio line and this fails)."""
+    the single worker serves an ordinary request while it is held, and the
+    crawl completes once the test releases it; read inline (no pool) the
+    same request is stuck behind the hold (the NC-INLINE control: drop the aio
+    line and this fails). The hold is released by the test, so there is no
+    timing window for an inline read to slip through."""
     import tempfile
 
-    delay = 2.0
     pages = ["/p/t1", "/p/t2"]
     with tempfile.TemporaryDirectory(prefix="wsc-") as directory:
         root = pathlib.Path(directory)
@@ -4706,32 +4708,40 @@ def test_warm_sitemap_path_read_off_loop(ng: Nginx) -> None:
                                   "max_queue=64;\n")
         (root / "warm" / "sitemap.delay-read.xml").write_text(
             node.urlset(pages))
+        hold = root / "warm" / "sitemap.delay-read.xml.hold"
+        hold.write_text("")
         failed = True
         try:
             node.start()
             assert node.wait(lambda: len(node.starts()) >= 1, 15), \
                 "no crawl start line"
-            began = time.monotonic()
-            time.sleep(0.3)             # the read is now in flight (2 s stall)
-            assert not node.ends() and not node.pages(), \
-                "the crawl moved on before the delayed read"
+            time.sleep(0.3)             # the held read is now in flight
             t0 = time.monotonic()
-            status, _, _ = fetch(node.front, "/probe")
+            try:
+                status, _, _ = fetch(node.front, "/probe", timeout=5)
+            except (TimeoutError, OSError, urllib.error.URLError) as exc:
+                raise AssertionError(
+                    f"probe failed during the held sitemap read ({exc}): "
+                    "the loop was stalled (read not off the event loop)") from None
             probe = time.monotonic() - t0
             assert status == 200, f"probe status {status}"
             print(f"  read-thread probe latency {probe:.3f}s")
-            assert probe < delay / 4, (
-                f"request took {probe:.2f}s during the delayed sitemap read: "
+            assert probe < 3.0, (
+                f"request took {probe:.2f}s during the held sitemap read: "
                 "the loop was stalled (read not off the event loop)")
+            assert hold.exists(), "the hold vanished before the test released it"
+            assert not node.ends() and not node.pages(), (
+                "the crawl moved on while the read was held: "
+                "the fault hook is inert")
+            hold.unlink()
             assert node.wait(lambda: len(node.ends()) >= 1, 15), \
                 "crawl never ended after the threaded read"
-            assert time.monotonic() - began >= delay - 0.5, \
-                "the crawl ended before the read delay: the fault hook is inert"
             assert "result=done" in node.ends()[0], node.ends()
             assert sorted(node.pages()) == pages, f"pages {node.pages()}"
             node.no_alert()
             failed = False
         finally:
+            hold.unlink(missing_ok=True)
             node.close(failed)
 
 

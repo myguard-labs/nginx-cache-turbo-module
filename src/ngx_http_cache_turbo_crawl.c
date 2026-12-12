@@ -1103,9 +1103,43 @@ ngx_http_cache_turbo_crawl_read_fd(ngx_http_cache_turbo_crawl_read_t *rd,
 
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
     && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
-/* Test only: a sitemap path carrying ".delay-read" stalls its read, in the
- * thread or inline alike, so a runtime test can tell the two apart. */
-#define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_DELAY_MS  2000
+/* Test only: a sitemap path carrying ".delay-read" holds its read, in the
+ * thread or inline alike, for as long as the sibling file "<rel>.hold"
+ * exists in the warm dir, so a runtime test can tell the two apart without a
+ * timing window. The poll count caps the hold so a failed test never wedges
+ * a worker. */
+#define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_POLLS  1000
+#define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_MS     10
+#define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_PATH   1024
+
+static void
+ngx_http_cache_turbo_crawl_read_test_hold(
+    ngx_http_cache_turbo_crawl_read_t *rd)
+{
+    u_char            path[NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_PATH];
+    u_char           *last;
+    ngx_uint_t        polls;
+    ngx_file_info_t   fi;
+
+    if (ngx_strstr(rd->rel, ".delay-read") == NULL) {
+        return;
+    }
+
+    last = ngx_snprintf(path, sizeof(path) - 1, "%s/%s.hold", rd->dir,
+                        rd->rel);
+    if (last >= path + sizeof(path) - 1) {
+        return;
+    }
+    *last = '\0';
+
+    for (polls = 0;
+         polls < NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_POLLS
+         && ngx_file_info(path, &fi) != NGX_FILE_ERROR;
+         polls++)
+    {
+        ngx_msleep(NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_MS);
+    }
+}
 #endif
 
 
@@ -1119,9 +1153,7 @@ ngx_http_cache_turbo_crawl_read_io(ngx_http_cache_turbo_crawl_read_t *rd)
 
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
     && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
-    if (ngx_strstr(rd->rel, ".delay-read") != NULL) {
-        ngx_msleep(NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_DELAY_MS);
-    }
+    ngx_http_cache_turbo_crawl_read_test_hold(rd);
 #endif
 
     fd = ngx_http_cache_turbo_warm_open_beneath(rd->dir, rd->rel, &err,
