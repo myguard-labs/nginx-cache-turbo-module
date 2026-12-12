@@ -129,6 +129,7 @@ ci/tests/unit/check_admission_empty_fixture.py	build	bash ci/tests/unit/extract_
 ci/fuzz/*	clang	@fuzz-replay
 ci/fuzz/run-concurrent.sh|ci/fuzz/test_run_concurrent.sh	clang	bash ci/fuzz/test_run_concurrent.sh
 ci/linter/*	none	bash ci/linter/selftest.sh
+ci/linter/lint-nginx.sh|ci/tests/test_lint_nginx.py	none	python3 -m pytest -q ci/tests/test_lint_nginx.py
 ci/tests/unit/test_vary_gen.c	none	ut vary_gen -
 ci/tests/unit/test_vary_encoding_collapse.c	none	ut vary_encoding_collapse -
 ci/tests/unit/test_vary_marker_fastpath.c	none	ut vary_marker_fastpath -
