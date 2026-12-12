@@ -1108,10 +1108,10 @@ ngx_http_cache_turbo_crawl_read_fd(ngx_http_cache_turbo_crawl_read_t *rd,
  * as the sibling file "<rel>.hold" exists in the warm dir, so a runtime
  * test can tell the two apart without a timing window. A bare name keeps
  * every parent component out of the hook's reach. The hook acknowledges
- * by writing one byte into the test-created "<rel>.held" (opened without
- * O_CREAT and O_NOFOLLOW, so it never creates a file and cannot be
- * redirected). The poll count caps the hold so a failed test never wedges
- * a worker. */
+ * by writing one byte into the test-created "<rel>.held" (opened with
+ * O_NOFOLLOW and without O_CREAT, so it never creates a file and a symlink
+ * cannot redirect it). The poll count caps the hold so a failed test never
+ * wedges a worker. */
 #define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_POLLS  1000
 #define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_MS     10
 #define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_PATH   1024
