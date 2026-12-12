@@ -4065,7 +4065,8 @@ def test_warm_fetch_tls(ng: Nginx) -> None:
 
 
 class _WcNode:
-    """WS-SCHEDULER: one private four-worker nginx for a crawl scenario. The
+    """WS-SCHEDULER: one private nginx (four workers unless `workers`) for a
+    crawl scenario; `main_extra` is main-context text (a thread_pool). The
     "warm.test" server carries the unit; a second server in the same nginx is
     the origin and logs "$msec $request_uri" per request, so a test can count
     page hits and read their spacing."""
@@ -4073,7 +4074,8 @@ class _WcNode:
     def __init__(self, ng: Nginx, root: pathlib.Path, unit: str, *,
                  http_extra: str = "", front_extra: str = "",
                  origin_extra: str = "", worker_connections: int = 256,
-                 server_name: str = "warm.test") -> None:
+                 server_name: str = "warm.test", workers: int = 4,
+                 main_extra: str = "") -> None:
         self.ng = ng
         self.root = root
         self.front = ng.port + PORT_OFFSETS["warm_crawl_front"]
@@ -4087,7 +4089,8 @@ class _WcNode:
         (root / "warm").mkdir()
         self.conf_text = (
             f"{load}pid {root}/nginx.pid;\ndaemon off;\n"
-            f"worker_processes 4;\nerror_log {root}/error.log notice;\n"
+            f"worker_processes {workers};\n{main_extra}"
+            f"error_log {root}/error.log notice;\n"
             f"events {{ worker_connections {worker_connections}; }}\nhttp {{\n"
             "    access_log off;\n    log_format o '$msec $request_uri';\n"
             f"{http_extra}\n"
@@ -4677,6 +4680,91 @@ def test_warm_crawl_pipeline(ng: Nginx) -> None:
                 failed = False
             finally:
                 node.close(failed)
+
+
+def test_warm_sitemap_path_read_off_loop(ng: Nginx) -> None:
+    """WS-PATH-READ-THREAD-RUNTIME: a path-form warm_sitemap whose name carries
+    the TEST_FAULTS ".delay-read" marker holds its read for as long as the
+    sibling file "<name>.hold" exists (capped at about 10 s). With
+    `aio threads=<pool>` in the declaring block the read runs in the pool, so
+    the single worker serves an ordinary request while it is held, and the
+    crawl completes once the test releases it; read inline (no pool) the
+    same request is stuck behind the hold (the NC-INLINE control: drop the aio
+    line and this fails). The hold is released by the test, so there is no
+    timing window for an inline read to slip through. The hook reports through
+    "<name>.held": one byte when the hold starts, a second when it ends, so the
+    test requires exactly one byte around the probe (the hold was active the
+    whole time) and two once released; a leftover byte proves nothing."""
+    import tempfile
+
+    pages = ["/p/t1", "/p/t2"]
+    with tempfile.TemporaryDirectory(prefix="wsc-") as directory:
+        root = pathlib.Path(directory)
+        root.chmod(0o755)
+        node = _WcNode(ng, root,
+                       "cache_turbo_warm_sitemap sitemap.delay-read.xml; "
+                       f"cache_turbo_warm_dir {root}/warm; "
+                       "cache_turbo_warm_rate 50;"
+                       " aio threads=wcpool;",
+                       workers=1,
+                       main_extra="thread_pool wcpool threads=1 "
+                                  "max_queue=64;\n")
+        (root / "warm" / "sitemap.delay-read.xml").write_text(
+            node.urlset(pages))
+        hold = root / "warm" / "sitemap.delay-read.xml.hold"
+        held = root / "warm" / "sitemap.delay-read.xml.held"
+        # The test owns the acknowledgement file: world-writable so a worker
+        # dropped to an unprivileged uid can write it without needing write
+        # access to the warm directory.
+        held.write_text("")
+        held.chmod(0o666)
+        hold.write_text("")
+        failed = True
+        try:
+            node.start()
+            assert node.wait(lambda: len(node.starts()) >= 1, 15), \
+                "no crawl start line"
+            # The hook writes one byte once the read is in flight, a second
+            # one when the hold ends.
+            assert node.wait(lambda: held.stat().st_size >= 1, 10), (
+                "the read never acknowledged the hold: the fault hook is "
+                "inert or the read never started")
+            assert held.stat().st_size == 1, (
+                "the hold had already ended before the probe: the loop was "
+                "stalled and the read was not off the event loop")
+            t0 = time.monotonic()
+            try:
+                status, _, _ = fetch(node.front, "/probe", timeout=5)
+            except (TimeoutError, OSError, urllib.error.URLError) as exc:
+                raise AssertionError(
+                    f"probe failed during the held sitemap read ({exc}): "
+                    "the loop was stalled (read not off the event loop)") from None
+            probe = time.monotonic() - t0
+            assert status == 200, f"probe status {status}"
+            print(f"  read-thread probe latency {probe:.3f}s")
+            assert probe < 3.0, (
+                f"request took {probe:.2f}s during the held sitemap read: "
+                "the loop was stalled (read not off the event loop)")
+            assert held.stat().st_size == 1, (
+                "the hold ended while the probe was served: the loop was "
+                "stalled and the read was not off the event loop")
+            assert hold.exists(), "the hold vanished before the test released it"
+            assert not node.ends() and not node.pages(), (
+                "the crawl moved on while the read was held: "
+                "the fault hook is inert")
+            hold.unlink()
+            assert node.wait(lambda: len(node.ends()) >= 1, 15), \
+                "crawl never ended after the threaded read"
+            assert "result=done" in node.ends()[0], node.ends()
+            assert held.stat().st_size == 2, (
+                "the hook never reported the end of the hold")
+            assert sorted(node.pages()) == pages, f"pages {node.pages()}"
+            node.no_alert()
+            failed = False
+        finally:
+            hold.unlink(missing_ok=True)
+            held.unlink(missing_ok=True)
+            node.close(failed)
 
 
 def test_warm_crawl_lifecycle(ng: Nginx) -> None:

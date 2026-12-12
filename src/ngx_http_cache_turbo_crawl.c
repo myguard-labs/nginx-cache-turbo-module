@@ -1101,6 +1101,95 @@ ngx_http_cache_turbo_crawl_read_fd(ngx_http_cache_turbo_crawl_read_t *rd,
 }
 
 
+#if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
+    && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
+/* Test only: a sitemap path that is a bare file name (no "/") carrying
+ * ".delay-read" holds its read, in the thread or inline alike, for as long
+ * as the sibling file "<rel>.hold" exists in the warm dir, so a runtime
+ * test can tell the two apart without a timing window. A bare name keeps
+ * every parent component out of the hook's reach. The hook reports by
+ * writing into the test-created "<rel>.held" (opened with O_NOFOLLOW and
+ * without O_CREAT, so it never creates a file and a symlink cannot redirect
+ * it): one byte when the hold starts, a second when it ends. The poll count
+ * caps the hold so a failed test never wedges a worker. */
+#define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_POLLS  1000
+#define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_MS     10
+#define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_PATH   1024
+
+static void
+ngx_http_cache_turbo_crawl_read_test_hold(
+    ngx_http_cache_turbo_crawl_read_t *rd)
+{
+    u_char            path[NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_PATH];
+    u_char            ack[NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_PATH];
+    u_char           *last;
+    int               afd;
+    ssize_t           n;
+    ngx_uint_t        polls;
+    ngx_file_info_t   fi;
+
+    if (ngx_strstr(rd->rel, ".delay-read") == NULL
+        || ngx_strchr(rd->rel, '/') != NULL)
+    {
+        return;
+    }
+
+    last = ngx_snprintf(path, sizeof(path) - 1, "%s/%s.hold", rd->dir,
+                        rd->rel);
+    if (last >= path + sizeof(path) - 1) {
+        return;
+    }
+    *last = '\0';
+
+    if (ngx_file_info(path, &fi) == NGX_FILE_ERROR) {
+        return;
+    }
+
+    /* Acknowledge the hold: one byte into the existing "<rel>.held" tells
+     * the test the read is in flight. A failed open or write is ignored,
+     * the test then fails closed. O_NONBLOCK keeps a FIFO from blocking.
+     * A hard link, a non-regular file or a non-empty file is never written.
+     * The fd stays open across the poll loop for the end-of-hold byte. */
+    afd = -1;
+    last = ngx_snprintf(ack, sizeof(ack) - 1, "%s/%s.held", rd->dir,
+                        rd->rel);
+    if (last < ack + sizeof(ack) - 1) {
+        *last = '\0';
+        afd = open((const char *) ack, O_WRONLY | O_NOFOLLOW | O_NONBLOCK);
+        if (afd >= 0
+            && (ngx_fd_info(afd, &fi) == NGX_FILE_ERROR
+                || !S_ISREG(fi.st_mode) || fi.st_nlink != 1
+                || fi.st_size != 0))
+        {
+            (void) close(afd);
+            afd = -1;
+        }
+
+        if (afd >= 0) {
+            n = write(afd, "1", 1);
+            /* a short or failed write leaves no ack: the test fails closed */
+            (void) n;
+        }
+    }
+
+    for (polls = 0;
+         polls < NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_POLLS
+         && ngx_file_info(path, &fi) != NGX_FILE_ERROR;
+         polls++)
+    {
+        ngx_msleep(NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_MS);
+    }
+
+    /* The hold ended (released or capped): report it with a second byte. */
+    if (afd >= 0) {
+        n = write(afd, "0", 1);
+        (void) n;
+        (void) close(afd);
+    }
+}
+#endif
+
+
 /* Runs in a pool thread (or inline): fills rd only. */
 static void
 ngx_http_cache_turbo_crawl_read_io(ngx_http_cache_turbo_crawl_read_t *rd)
@@ -1108,6 +1197,11 @@ ngx_http_cache_turbo_crawl_read_io(ngx_http_cache_turbo_crawl_read_t *rd)
     ngx_fd_t    fd;
     ngx_err_t   err;
     ngx_uint_t  symlink;
+
+#if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
+    && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
+    ngx_http_cache_turbo_crawl_read_test_hold(rd);
+#endif
 
     fd = ngx_http_cache_turbo_warm_open_beneath(rd->dir, rd->rel, &err,
                                                 &symlink);

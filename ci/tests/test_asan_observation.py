@@ -82,9 +82,11 @@ import test_runtime_base as base
 # test_warm_crawl_lifecycle: 652 -> 654.
 # WS-CONF-ERR-ECHO-CAP registers test_warm_sitemap_long_value_reason_visible:
 # 654 -> 655.
+# WS-PATH-READ-THREAD-RUNTIME registers the TEST_FAULTS
+# test_warm_sitemap_path_read_off_loop: 655 -> 656.
 ROSTER = {
-    "count": 655,
-    "sha256": "24c19fd2d568c8fd840e2856203ae2e25f5528536bcb5a01fcc310a17e4a71e7",
+    "count": 656,
+    "sha256": "b9e773837fc4d5396205d146529c71dfab57c00658ae20150dd31f9fa8cfc44f",
 }
 
 PROBE = r"""
