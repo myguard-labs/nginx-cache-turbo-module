@@ -32,6 +32,16 @@ EXACT_IMPACT = {
     b"ci/tools/ci-gate-verdict.py": FLAGS,
     b"ci/tools/stats_scrapers.py": STATS_CODE,
     b"ci/tests/test_stats_scrapers.py": STATS_CODE,
+    # Top-level ci/tests/*.py is Static-only (pytest glob) except the runtime
+    # consumers below: Build&Test runs the outage-log test, Static's testkit
+    # step runs the stats ones, and the outage test imports two of them.
+    **dict.fromkeys((b"ci/tests/test_backend_outage_log.py", b"ci/tests/test_stats_endpoint.py",
+                     b"ci/tests/test_stats_vhost_registry.py",
+                     b"ci/tests/test_stats_vhost_cache.py"), NO_STATS),
+    # The precommit selector, map and budgets are read only by Static lint
+    # and pytest (lint-orphan-tests, lint-fault-gate, test_precommit_tests).
+    **dict.fromkeys((b"ci/tools/precommit-test-map.tsv", b"ci/tools/precommit-tests.sh",
+                     b"ci/tools/precommit-area-budgets.tsv"), STATIC_CODE),
     b"ci/tools/assert-fixtures.sh": RUNTIME | {"fuzz"},
     b"ci/fuzz/targets.tsv": FUZZ_REPLAY,
     b"ci/tests/unit/check_testkit_contract.sh": TESTKIT,
@@ -63,6 +73,8 @@ PREFIX_IMPACT: tuple[tuple[bytes | tuple[bytes, ...], frozenset[str]], ...] = (
     (b"ci/fuzz/", FUZZ_REPLAY | {"build"}),
     (b"ci/codeql/nginx-lifetime/", frozenset({"code", "lifetime", "width"})),
     ((b"ci/tests/fixtures/stats-capture/", b"ci/tools/stats-scrapers/"), STATS_CODE),
+    # Linter scripts are consumed only by Static steps (see consumer evidence).
+    (b"ci/linter/", STATIC_CODE),
     (b"ci/", NO_STATS),
     (b"contrib/", STATIC_CODE | {"stats"}),
     ((b".githooks/", b".vale/"), STATIC_CODE),
@@ -75,6 +87,9 @@ def impact_for_path(path):
     """Return required inputs for a path, or reject an unclassified input."""
     if path in EXACT_IMPACT:
         return EXACT_IMPACT[path]
+    # Top-level ci/tests/*.py only; ci/tests/unit/ and fixtures stay on ci/.
+    if path.startswith(b"ci/tests/") and path.endswith(b".py") and b"/" not in path[9:]:
+        return STATIC_CODE
     for prefix, impact in PREFIX_IMPACT:
         if path.startswith(prefix):
             return impact
