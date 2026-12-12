@@ -38,7 +38,7 @@ PORT="${NOZLIB_PORT:-28911}"
 ZLIB_VERSION=1.3.1
 
 if [ -n "${NOZLIB_WORK:-}" ]; then
-    WORK="$NOZLIB_WORK"
+    WORK=$(realpath -m -- "$NOZLIB_WORK")
     mkdir -p "$WORK"
 else
     WORK=$(mktemp -d)
@@ -77,7 +77,9 @@ build() { # stage configure-args...
 }
 
 und_inflate() { # so -> count of undefined inflate* symbols
-    nm -D --undefined-only "$1" | grep -c ' inflate' || true
+    local syms
+    syms=$(nm -D --undefined-only "$1") || return 1
+    printf '%s\n' "$syms" | grep -c ' inflate' || true
 }
 
 check() { # stage expect: nozlib|nogunzip|gunzip
@@ -88,7 +90,7 @@ check() { # stage expect: nozlib|nogunzip|gunzip
     mkdir -p "$p/logs" "$p/conf" "$p/warm"
     [ -f "$so" ] || fail "$stage: no module .so"
 
-    n=$(und_inflate "$so")
+    n=$(und_inflate "$so") || fail "$stage: nm failed on module .so"
     echo "$stage: undefined inflate* in .so = $n"
     case "$stage" in
         gunzip) [ "$n" -gt 0 ] || fail "$stage: control has no inflate* (nm assertion is vacuous)" ;;

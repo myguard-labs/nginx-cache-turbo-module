@@ -456,6 +456,10 @@ test_invalid_header_before_cl(void)
                    "Transfer-Encoding: chunked\r\n\r\n"
                    "3\r\nabc\r\n0\r\n\r\n", 4096) == NGX_OK,
           "a dotted header line lost the chunked framing");
+    CHECK(test_f.outcome == NGX_HTTP_CACHE_TURBO_FETCH_OK,
+          "chunked dotted header line: outcome");
+    CHECK(test_f.res.status == 200,
+          "chunked dotted header line: final status");
     CHECK(body_is("abc"), "chunked body");
 }
 
