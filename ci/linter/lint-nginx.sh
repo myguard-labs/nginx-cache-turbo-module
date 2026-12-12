@@ -33,12 +33,22 @@ lint_files_into FILES '^src/.*\.[ch]$' "$@"
 echo "lint-nginx: ${#FILES[@]} file(s)"
 rc=0
 
+# emit_hits <name> <message> -- read hit lines on stdin and print each as
+# "  <hit>    [<name>: <message>]". Values go to printf as arguments, never into
+# a sed program, so a message may hold / & \ or % verbatim.
+emit_hits() {
+    local name="$1" msg="$2" line
+    while IFS= read -r line; do
+        printf '  %s    [%s: %s]\n' "$line" "$name" "$msg"
+    done
+}
+
 # rule <name> <ere> <message> -- report every matching line not marked NOLINT.
 rule() {
     local name="$1" re="$2" msg="$3" hits
     hits=$(grep -nE "$re" "${FILES[@]}" 2>/dev/null | grep -v 'NOLINT-nginx' || true)
     [ -n "$hits" ] || return 0
-    printf '%s\n' "$hits" | sed "s/^/  /; s/$/    [$name: $msg]/"
+    emit_hits "$name" "$msg" <<< "$hits"
     rc=1
 }
 
@@ -52,7 +62,7 @@ rule_advisory() {
     hits=$(grep -nE "$re" "${FILES[@]}" 2>/dev/null | grep -v 'NOLINT-nginx' || true)
     [ -n "$hits" ] || return 0
     n=$(printf '%s\n' "$hits" | wc -l)
-    printf '%s\n' "$hits" | sed "s/^/  /; s/\$/    [$name: $msg]/"
+    emit_hits "$name" "$msg" <<< "$hits"
     printf '  note: %s advisory %s finding(s) -- reported, not blocking\n' "$n" "$name"
 }
 
