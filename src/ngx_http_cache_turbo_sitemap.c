@@ -27,6 +27,11 @@
 #define NGX_HTTP_CACHE_TURBO_SM_LC(c)                                        \
     (((c) >= 'A' && (c) <= 'Z') ? (u_char) ((c) | 0x20) : (c))
 
+/* a byte that ends an attribute name (see sitemap_tag_end) */
+#define NGX_HTTP_CACHE_TURBO_SM_ATTR_END(c)                                  \
+    (NGX_HTTP_CACHE_TURBO_SM_WS(c) || (c) == '=' || (c) == '>'              \
+     || (c) == '/' || (c) == '<' || (c) == '"' || (c) == '\'')
+
 
 typedef struct {
     const ngx_str_t                       *hosts;
@@ -804,44 +809,90 @@ ngx_http_cache_turbo_sitemap_starts(const u_char *p, const u_char *last,
 
 
 /*
- * The '>' that ends a start tag whose attributes begin at p, honouring
- * quoted values. NULL when unterminated, on any '<', or on an unquoted '/'
- * that is not the '/' of "/>" (so "<loc/junk>" is refused, not read as a
- * "<loc>" start tag).
+ * The '>' that ends a start tag whose attributes begin at p (just past the
+ * element name), or NULL. After the name a start tag must have the XML 1.0
+ * shape
+ *
+ *     (S Attribute)* S? ('>' | '/>')
+ *     Attribute = Name S? '=' S? AttValue
+ *     AttValue  = '"' [^<"]* '"' | "'" [^<']* "'"
+ *
+ * so "<loc junk>", "<loc a=1>", "<loc a=>", "<loc ='1'>", "<loc a='1'b='2'>"
+ * and "<loc/junk>" are refused, not read as "<loc>"; a quoted value keeps
+ * any '/', '>' and whitespace. Not checked, on purpose: the attribute name
+ * is only required to be non-empty (it ends at XML whitespace, '=', '>',
+ * '/', '<' or a quote; no NameStartChar/NameChar tables), duplicate names
+ * are not detected, and a '&' in a value is neither decoded nor checked.
+ * Single pass, no allocation, every read bounded by last.
  */
 static const u_char *
 ngx_http_cache_turbo_sitemap_tag_end(const u_char *p, const u_char *last)
 {
-    u_char  q;
+    u_char         q;
+    const u_char  *s;
 
-    q = 0;
+    for ( ;; ) {
+        s = p;
 
-    for ( /* void */ ; p < last; p++) {
+        while (p < last && NGX_HTTP_CACHE_TURBO_SM_WS(*p)) {
+            p++;
+        }
 
-        if (*p == '<') {
+        if (p == last) {
             return NULL;
         }
 
-        if (q) {
-            if (*p == q) {
-                q = 0;
-            }
-
-            continue;
-        }
-
-        if (*p == '"' || *p == '\'') {
-            q = *p;
-
-        } else if (*p == '>') {
+        if (*p == '>') {
             return p;
+        }
 
-        } else if (*p == '/' && (p + 1 == last || p[1] != '>')) {
+        if (*p == '/') {
+            p++;
+            return (p < last && *p == '>') ? p : NULL;
+        }
+
+        /* S Name S? '=' S? AttValue: the S before the name is required */
+
+        if (p == s) {
             return NULL;
         }
-    }
 
-    return NULL;
+        for (s = p; p < last && !NGX_HTTP_CACHE_TURBO_SM_ATTR_END(*p); p++) {
+            /* void */
+        }
+
+        if (p == s) {
+            return NULL;
+        }
+
+        while (p < last && NGX_HTTP_CACHE_TURBO_SM_WS(*p)) {
+            p++;
+        }
+
+        if (p == last || *p != '=') {
+            return NULL;
+        }
+
+        for (p++; p < last && NGX_HTTP_CACHE_TURBO_SM_WS(*p); p++) {
+            /* void */
+        }
+
+        if (p == last || (*p != '"' && *p != '\'')) {
+            return NULL;
+        }
+
+        for (q = *p++; p < last && *p != q; p++) {
+            if (*p == '<') {
+                return NULL;
+            }
+        }
+
+        if (p == last) {
+            return NULL;
+        }
+
+        p++;
+    }
 }
 
 
