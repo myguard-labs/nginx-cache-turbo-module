@@ -63,16 +63,21 @@ static ngx_int_t
 sink(void *ctx, const u_char *url, size_t len)
 {
     sink_t  *s = ctx;
+    int      too_long = 0;
 
     if (len > MAX_URL) {
         /* Never copy past our buffers: the length itself is the failure. */
         len = MAX_URL;
-        s->len[0] = (size_t) -1;
+        too_long = 1;
     }
     if (s->n < KEEP) {
         memcpy(s->url[s->n], url, len);
         s->url[s->n][len] = '\0';
         s->len[s->n] = len;
+    }
+    if (too_long) {
+        /* after the store, so it is not overwritten when n == 0 */
+        s->len[s->n < KEEP ? s->n : 0] = (size_t) -1;
     }
     memcpy(s->last, url, len);
     s->last[len] = '\0';

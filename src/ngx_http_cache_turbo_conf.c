@@ -18,6 +18,9 @@
 #include "ngx_http_cache_turbo_fetch.h"
 #include "ngx_http_cache_turbo_crawl.h"
 #include "ngx_http_cache_turbo_sitemap.h"
+#ifndef NGX_HTTP_CACHE_TURBO_GUNZIP
+#error "ngx_http_cache_turbo_sitemap.h not included"
+#endif
 
 /* R5-1 (perf-microtier-hitpath): default-hide every symbol this TU defines
  * so a module-internal call becomes a direct call instead of a PLT-indirect
@@ -41,6 +44,16 @@
  * returned before. */
 #define NGX_HTTP_CACHE_TURBO_CONF_ERROR(level, cf, err, ...) \
     ((void) (ngx_conf_log_error(level, cf, err, __VA_ARGS__)), NGX_CONF_ERROR)
+
+/* Echo at most NGX_HTTP_CACHE_TURBO_ECHO_MAX bytes of a config value, so an
+ * overlong value cannot push the refusal reason past nginx's 1024-byte
+ * config error cap. Use as "%*s%s" with the LEN and TAIL macros. */
+#define NGX_HTTP_CACHE_TURBO_ECHO_MAX  128
+#define NGX_HTTP_CACHE_TURBO_ECHO_LEN(s) \
+    ((size_t) ((s)->len > NGX_HTTP_CACHE_TURBO_ECHO_MAX \
+               ? NGX_HTTP_CACHE_TURBO_ECHO_MAX : (s)->len))
+#define NGX_HTTP_CACHE_TURBO_ECHO_TAIL(s) \
+    ((s)->len > NGX_HTTP_CACHE_TURBO_ECHO_MAX ? "..." : "")
 
 char *
 ngx_http_cache_turbo_max_size_conf(ngx_conf_t *cf, ngx_command_t *cmd,
@@ -3560,8 +3573,9 @@ ngx_http_cache_turbo_warm_sitemap(ngx_conf_t *cf, ngx_command_t *cmd,
         why = ngx_http_cache_turbo_warm_sitemap_parse_url(sm);
         if (why != NULL) {
             return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
-                "cache_turbo_warm_sitemap: bad URL \"%V\": %s",
-                &value[1], why);
+                "cache_turbo_warm_sitemap: bad URL \"%*s%s\": %s",
+                NGX_HTTP_CACHE_TURBO_ECHO_LEN(&value[1]), value[1].data,
+                NGX_HTTP_CACHE_TURBO_ECHO_TAIL(&value[1]), why);
         }
 
     } else {
@@ -3569,9 +3583,11 @@ ngx_http_cache_turbo_warm_sitemap(ngx_conf_t *cf, ngx_command_t *cmd,
                                                        sm->value.len);
         if (why != NULL) {
             return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
-                "cache_turbo_warm_sitemap: bad path \"%V\": %s; expected a "
+                "cache_turbo_warm_sitemap: bad path \"%*s%s\": %s; expected a "
                 "file path relative to cache_turbo_warm_dir or a same-host "
-                "http:// or https:// URL", &value[1], why);
+                "http:// or https:// URL",
+                NGX_HTTP_CACHE_TURBO_ECHO_LEN(&value[1]), value[1].data,
+                NGX_HTTP_CACHE_TURBO_ECHO_TAIL(&value[1]), why);
         }
     }
 
@@ -3594,10 +3610,12 @@ ngx_http_cache_turbo_warm_sitemap(ngx_conf_t *cf, ngx_command_t *cmd,
                            (u_char *) ".gz", sizeof(".gz") - 1) == 0)
     {
         return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
-            "cache_turbo_warm_sitemap: \"%V\" is a gzip sitemap, but this "
+            "cache_turbo_warm_sitemap: \"%*s%s\" is a gzip sitemap, but this "
             "module was built without zlib inflate support (no zlib, or "
             "--with-zlib=<source> without http_gunzip_module, for a dynamic "
-            "module); use an uncompressed sitemap", &value[1]);
+            "module); use an uncompressed sitemap",
+            NGX_HTTP_CACHE_TURBO_ECHO_LEN(&value[1]), value[1].data,
+            NGX_HTTP_CACHE_TURBO_ECHO_TAIL(&value[1]));
     }
 
 #endif

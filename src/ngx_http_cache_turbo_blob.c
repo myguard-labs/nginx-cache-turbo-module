@@ -158,8 +158,10 @@ EVP_MD  *ngx_http_cache_turbo_worker_sha256;
 
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
     && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
+#if (NGX_SSL)
 static ngx_uint_t  ngx_http_cache_turbo_test_digest_fail = 0;
 static ngx_uint_t  ngx_http_cache_turbo_test_digest_update_fail = 0;
+#endif
 #if (NGX_SSL) && OPENSSL_VERSION_NUMBER >= 0x30000000L \
     && !defined(LIBRESSL_VERSION_NUMBER)
 /* C0 negative control: make digest_init() behave as though the worker's

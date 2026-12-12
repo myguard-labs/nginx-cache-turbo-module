@@ -60,7 +60,8 @@ class CallerOutcomeTests(unittest.TestCase):
         # HG-DIFF-NATIVE-STACK adds test_native_stack_origin_target_identity and
         # HG-AUTHORITY-ZONE-WARN adds test_zone_authority_warning; HG-CARD-MINUSES-FLOOD adds
         # test_min_uses_unique_key_flood_bounded and HG-CARD-BYPASS-FLOOD adds
-        # test_bypass_flood_counts_match_origin.
+        # test_bypass_flood_counts_match_origin; WS-CONF-ERR-ECHO-CAP adds
+        # test_warm_sitemap_long_value_reason_visible.
         stats_roots = (
             "test_admin_wire_contract",
             "test_admin_stats_capacity",
@@ -73,7 +74,7 @@ class CallerOutcomeTests(unittest.TestCase):
         )
         for name in stats_roots:
             self.assertEqual(full.count(name), 1, name)
-        self.assertEqual(len([name for name in full if name not in stats_roots]), 646)
+        self.assertEqual(len([name for name in full if name not in stats_roots]), 647)
 
     def test_manifest_rejects_unsupported_inactive_branch(self):
         source = b"def run_all():\n    if redis is not None:\n        arbitrary()\n"

@@ -2590,7 +2590,10 @@ that only exists when a sitemap is configured.
   plain listener of the block and an `https://` page an `ssl` listener (no
   upgrade, no downgrade; a listener with `proxy_protocol` is not used; the
   port named in the `<loc>` is preferred, else the first listener of that
-  kind). The request is `GET <path> HTTP/1.1` with this vhost's `Host`, a
+  kind). A `<loc>` port only chooses among this block's own listeners: a
+  port the block does not listen on falls back to the block's first
+  listener of that kind and never reaches a listener of another block. The
+  request is `GET <path> HTTP/1.1` with this vhost's `Host`, a
   fixed `User-Agent: cache-turbo-warm (ngx_http_cache_turbo_module)` and
   `Connection: close`, and nothing else: no cookies, no `Authorization`, no
   `Accept-Encoding`. It goes through the normal cache path, so a page that is
@@ -2613,7 +2616,13 @@ that only exists when a sitemap is configured.
   the block (exact, ASCII case-insensitive; wildcard, regex, leading-dot and
   empty names are ignored, never matched), and each page is fetched with the
   name it matched as `Host`, never the document's spelling. A path form in a
-  block with no literal `server_name` fails `nginx -t`.
+  block with no literal `server_name` fails `nginx -t`. A literal
+  `server_name` that an earlier server block on one of the block's warm
+  listeners also lists (exactly, or as `.name`) belongs to that block in
+  nginx's routing (nginx only warns `conflicting server name ... ignored`),
+  so the crawler never uses it: a `[warn]` at start names it, a `<loc>` on it
+  is dropped, and a sitemap URL on it is refused at `[error]` before any
+  request is sent.
 - **Parsing.** Only `<loc>` text of a `urlset` or `sitemapindex` is read.
   Only the five predefined XML entities (`&amp; &lt; &gt; &quot; &apos;`) and
   ASCII numeric references are decoded; a `<loc>` with any other reference is

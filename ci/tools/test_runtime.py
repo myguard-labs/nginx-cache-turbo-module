@@ -407,6 +407,7 @@ def run_all(ng: Nginx, origin: Origin,
     test_warm_sitemap_url_host_config(ng)
     test_warm_sitemap_url_syntax_refused(ng)
     test_warm_sitemap_path_config(ng)
+    test_warm_sitemap_long_value_reason_visible(ng)
     test_warm_interval_rate_config(ng)
     test_warm_crawl_pipeline(ng)
     test_warm_crawl_lifecycle(ng)

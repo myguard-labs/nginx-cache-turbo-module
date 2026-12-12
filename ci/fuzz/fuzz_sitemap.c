@@ -29,6 +29,12 @@
  *                      1f 8b): 0 SITEMAP_MAX_INPUT, 1 64, 2 4096, 3 65536
  *            bit 7     host from the input instead of bits 0-1: byte 1 is
  *                      its length (low 6 bits), the host bytes follow
+ *            bits 6+7  (0xC0 set) WS-FUZZ-MULTIHOST: parse through
+ *                      sitemap_parse_hosts with {input host, "other.test",
+ *                      ""}; bit 0 set drops the empty entry (2 hosts). Bit 6
+ *                      alone keeps the single-host path, so the seeds that
+ *                      set it are unchanged. A kept URL must match one of
+ *                      the non-empty hosts
  *   rest     the document, copied into its own exact-sized heap buffer (NULL
  *            when empty). The host is its own exact-sized heap buffer too.
  *
@@ -36,7 +42,9 @@
  * shipped helper ngx_http_cache_turbo_sitemap_gunzip (sliced whole from
  * src/ngx_http_cache_turbo_sitemap_gz.c into generated_sitemap_gz.inc) into
  * an exact malloc(cap + 1) buffer, as the crawler does. Oracle: rc is OK,
- * GZ_TOO_LARGE or GZ_BAD; OK has out_len <= cap, GZ_TOO_LARGE has
+ * GZ_TOO_LARGE, GZ_BAD, or TOO_LARGE (only when the compressed input is over
+ * SITEMAP_MAX_INPUT, reachable with libFuzzer -max_len above 10 MiB, and with
+ * out_len 0); OK has out_len <= cap, GZ_TOO_LARGE has
  * out_len == cap + 1; the helper's reason is never NULL on a refusal. On OK
  * the inflated bytes (an exact-size copy) are parsed under the oracle below;
  * a refusal ends the run. Plain documents never take this path.
@@ -98,6 +106,8 @@ typedef struct {
     size_t         doc_len;
     const u_char  *host;
     size_t         host_len;
+    const u_char  *host2;        /* second allowed host (multi-host), or NULL */
+    size_t         host2_len;
     unsigned       mode;
     unsigned       verbatim;     /* no '&' and no "<!" in the document */
     unsigned       no_amp;       /* no CDATA, "&#" or "&amp;" either */
@@ -208,7 +218,10 @@ fz_handler(void *data, const u_char *url, size_t len)
             abort();
         }
     }
-    if (!fz_host_ok(url, len, c->host, c->host_len)) {
+    if (!fz_host_ok(url, len, c->host, c->host_len)
+        && !(c->host2 != NULL
+             && fz_host_ok(url, len, c->host2, c->host2_len)))
+    {
         abort();
     }
     if (c->verbatim && !fz_has_bytes(c->doc, c->doc_len, url, len)) {
@@ -237,7 +250,8 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     unsigned                            sel;
     size_t                              hlen;
     u_char                             *doc, *hbuf;
-    ngx_str_t                           host;
+    ngx_str_t                           host, mh[3];
+    ngx_uint_t                          nmh;
     ngx_int_t                           rc, rc2;
     fz_ctx_t                            c;
     ngx_http_cache_turbo_sitemap_res_t  res, res2;
@@ -300,7 +314,10 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                                                  &why);
         if (rc != NGX_HTTP_CACHE_TURBO_SITEMAP_OK
             && rc != NGX_HTTP_CACHE_TURBO_SITEMAP_GZ_TOO_LARGE
-            && rc != NGX_HTTP_CACHE_TURBO_SITEMAP_GZ_BAD)
+            && rc != NGX_HTTP_CACHE_TURBO_SITEMAP_GZ_BAD
+            && !(rc == NGX_HTTP_CACHE_TURBO_SITEMAP_TOO_LARGE
+                 && size > NGX_HTTP_CACHE_TURBO_SITEMAP_MAX_INPUT
+                 && out_len == 0))
         {
             abort();
         }
@@ -337,7 +354,23 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     host.len = hlen;
     host.data = hbuf;
 
+    nmh = 0;
+    if ((sel & 0xc0) == 0xc0) {
+        static const u_char  other[] = "other.test";
+
+        mh[0] = host;
+        mh[1].len = sizeof(other) - 1;
+        mh[1].data = (u_char *) other;
+        mh[2].len = 0;
+        mh[2].data = (u_char *) "";
+        nmh = (sel & 1) ? 2 : 3;
+    }
+
     memset(&c, 0, sizeof(c));
+    if (nmh) {
+        c.host2 = mh[1].data;
+        c.host2_len = mh[1].len;
+    }
     c.doc = doc;
     c.doc_len = size;
     c.host = hbuf;
@@ -350,8 +383,13 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                && !fz_has(data, size, "&amp;", 0);
 
     memset(&res, 0xa5, sizeof(res));
-    rc = ngx_http_cache_turbo_sitemap_parse(doc, size, &host, fz_handler, &c,
-                                            &res);
+    if (nmh) {
+        rc = ngx_http_cache_turbo_sitemap_parse_hosts(doc, size, mh, nmh,
+                                                      fz_handler, &c, &res);
+    } else {
+        rc = ngx_http_cache_turbo_sitemap_parse(doc, size, &host, fz_handler,
+                                                &c, &res);
+    }
 
     if (size <= NGX_HTTP_CACHE_TURBO_SITEMAP_MAX_INPUT
         && (fz_has(data, size, "<!doctype", 1)
@@ -403,8 +441,13 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     if (c.mode == 0 || c.mode == 3) {
         memset(&res2, 0x5a, sizeof(res2));
-        rc2 = ngx_http_cache_turbo_sitemap_parse(doc, size, &host, NULL, NULL,
-                                                 &res2);
+        if (nmh) {
+            rc2 = ngx_http_cache_turbo_sitemap_parse_hosts(doc, size, mh, nmh,
+                                                           NULL, NULL, &res2);
+        } else {
+            rc2 = ngx_http_cache_turbo_sitemap_parse(doc, size, &host, NULL,
+                                                     NULL, &res2);
+        }
         if (rc2 != rc || memcmp(&res, &res2, sizeof(res)) != 0) {
             abort();
         }

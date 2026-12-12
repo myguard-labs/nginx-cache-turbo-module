@@ -20,6 +20,9 @@
 #include "ngx_http_cache_turbo_module.h"
 #include "ngx_http_cache_turbo_internal.h"
 #include "ngx_http_cache_turbo_sitemap.h"
+#ifndef NGX_HTTP_CACHE_TURBO_GUNZIP
+#error "ngx_http_cache_turbo_sitemap.h not included"
+#endif
 #include "ngx_http_cache_turbo_fetch.h"
 #include "ngx_http_cache_turbo_crawl.h"
 
@@ -72,7 +75,9 @@ typedef struct {
                                                    * or every literal
                                                    * server_name of the
                                                    * block (path form,
-                                                   * scf->warm_names) */
+                                                   * scf->warm_names; never
+                                                   * one an earlier server
+                                                   * on its listener owns) */
     ngx_uint_t                            nhosts;
     size_t                                host_max;  /* longest of hosts */
     ngx_str_t                             sitemap_host;  /* Host value of the
