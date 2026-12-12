@@ -84,12 +84,12 @@ MEASURED = {
     "testkit-angie": 97,
     "scanners": 156,
 }
-# Not yet measured: fuzz-d runs one wave of at most three targets, the same
-# fuzz_seconds-bound work as fuzz-a's wave, so fuzz-a's wall bounds it.
-MEASURED["fuzz-d"] = MEASURED["fuzz-a"]
-# asan-single: one full-roster single-process ASan run, once, in D-fuzz-d. Cold
-# ~300s build (SOAK_SETUP) + 1249s suite (#757 runtime step) + ~50s checks/post.
-ASAN_SINGLE = 1600
+# fuzz-d: measured group wall (steps plus Post restore) in Deep run 49029819379.
+MEASURED["fuzz-d"] = 3678
+# asan-single: one full-roster single-process ASan run, once, in D-fuzz-d.
+# Measured group wall (suite step 1207s plus build, checks and Post) in Deep run
+# 49029819379.
+ASAN_SINGLE = 1289
 MEASURED["asan-single"] = ASAN_SINGLE
 SOAK_REPEAT = 9242 / 8
 SOAK_SETUP = {"asan-soak": 59 + 102, "asan-tail": 300}
@@ -104,12 +104,9 @@ LANE_SAMPLES = {
     "D-fuzz-b": {47519320963: 6452, 47338317924: 6863, 48038465302: 6063},
     "D-compat": {47519320963: 6887, 47338317924: 7682, 48038465302: 6290},
 }
-# D-fuzz-d has no green Deep run yet: it runs D-fuzz-a's single fuzz wave
-# without coverage, so D-fuzz-a's job times bound it, plus the asan-single
-# group. Replace with measured job times once Deep has run it.
-LANE_SAMPLES["D-fuzz-d"] = {
-    run: seconds + ASAN_SINGLE for run, seconds in LANE_SAMPLES["D-fuzz-a"].items()
-}
+# D-fuzz-d: measured job time (job start to completion incl. post) of Deep run
+# 49029819379 on main b8526425 at the default inputs.
+LANE_SAMPLES["D-fuzz-d"] = {49029819379: 4975}
 # Timeout = estimate +50%, whole minutes up: ceil(1.5 * s / 60) = ceil(s / 40).
 TIMEOUT_DIVISOR = 40
 DEFAULT_FUZZ = 3600

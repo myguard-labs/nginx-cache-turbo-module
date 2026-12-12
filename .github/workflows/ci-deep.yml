@@ -1,4 +1,4 @@
-# sync-sha: 5cffbee82a9b812a92d1bdb251987d31362507efcc9d8ce29c0ede18ebe109d5
+# sync-sha: 62151f8df12632237324395e7c2e5733cdaadb42ffd219c803d29cdc83b2d0c5
 name: CI Deep
 
 # Exhaustive dynamic analysis — monthly cron + on-demand only, NEVER on PR.
@@ -2564,14 +2564,12 @@ jobs:
     # Fuzz part d only, so every part stays one FUZZ_JOBS=3 wave. Targets
     # run FUZZ_JOBS (3) at a time and each gets the full fuzz_seconds: 14400s
     # = 240m at the largest accepted input, plus 120m for setup and corpus
-    # merge. Not yet measured: default and scheduled runs (3600s; inputs.* is
-    # null on schedule, which compares as 0) take D-fuzz-a's measured job time
-    # (same single wave, plus coverage) plus asan-single: one cold ASan build
-    # and the full single-process suite, budgeted at 1600s (about 300s build,
-    # 1249s suite, post). (4890 + 1600) s +50% = 163m.
+    # merge. Default and scheduled runs (3600s; inputs.* is null on schedule,
+    # which compares as 0) take the measured job time of Deep run 49029819379:
+    # 4975 s (fuzz-d wave 3678 s plus asan-single 1289 s). 4975 s +50% = 125m.
     # ci/tools/test_deep_lanes.py derives the wave count from the registry and
     # checks every branch.
-    timeout-minutes: ${{ inputs.fuzz_seconds > 3600 && 600 || 163 }}
+    timeout-minutes: ${{ inputs.fuzz_seconds > 3600 && 600 || 125 }}
     env:
       # Own band for the asan-single group; the next band clear of every
       # TEST_BASE_PORT and test-pinned port (lint-ci-ports.sh).
