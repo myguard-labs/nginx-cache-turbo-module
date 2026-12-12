@@ -1105,9 +1105,10 @@ ngx_http_cache_turbo_crawl_read_fd(ngx_http_cache_turbo_crawl_read_t *rd,
     && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
 /* Test only: a sitemap path carrying ".delay-read" holds its read, in the
  * thread or inline alike, for as long as the sibling file "<rel>.hold"
- * exists in the warm dir (creating "<rel>.held" once as the acknowledgement), so a runtime test can tell the two apart without a
- * timing window. The poll count caps the hold so a failed test never wedges
- * a worker. */
+ * exists in the warm dir (creating "<rel>.held" once as the
+ * acknowledgement), so a runtime test can tell the two apart without a
+ * timing window. The poll count caps the hold so a failed test never
+ * wedges a worker. */
 #define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_POLLS  1000
 #define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_MS     10
 #define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_PATH   1024
