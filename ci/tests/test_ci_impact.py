@@ -5,6 +5,8 @@ precommit map are read only by Static steps (lint, pytest, orphan-test lint),
 which sit behind inputs.code or run ungated, so they select exactly `code`.
 """
 
+import ast
+import re
 import runpy
 import unittest
 from pathlib import Path
@@ -14,6 +16,7 @@ NS = runpy.run_path(str(ROOT / "ci/tools/ci_impact.py"))
 impact_for_path = NS["impact_for_path"]
 FLAGS = NS["FLAGS"]
 RUNTIME_LANES = {"asan", "build"}
+STATIC_CODE = NS["STATIC_CODE"]
 
 
 def flags(path):
@@ -70,16 +73,95 @@ class FailClosedTest(unittest.TestCase):
             flags("zzz/new.txt")
 
 
+WORKFLOWS = ROOT / ".github/workflows"
+# Path-gated non-Static PR workflows and the lane flag each one runs behind.
+RUNTIME_WORKFLOWS = {"asan.yml": {"asan"}, "build-test.yml": {"build"}, "codeql.yml": set(),
+                     "codeql-lifetime.yml": {"lifetime"}, "stats-scrapers.yml": {"stats"}}
+STEP_GATES = {"inputs.testkit": "testkit", "inputs.fuzz": "fuzz", "inputs.width": "width"}
+
+
+def code_lines(text):
+    return "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+
+
+def static_steps():
+    """Yield (gate flags, non-comment text) per static.yml step (line parser)."""
+    steps, cur = [], None
+    for ln in (WORKFLOWS / "static.yml").read_text(encoding="utf-8").splitlines():
+        if ln.startswith("      - "):
+            cur = []
+            steps.append(cur)
+        if cur is not None:
+            cur.append(ln)
+    for lines in steps:
+        text = code_lines("\n".join(lines))
+        cond = "".join(ln for ln in lines if ln.lstrip().startswith("if:"))
+        yield {flag for key, flag in STEP_GATES.items() if key in cond}, text
+
+
+def runtime_sources():
+    """Yield (label, required flags, non-comment text) for every non-Static consumer."""
+    for name, need in RUNTIME_WORKFLOWS.items():
+        yield name, need, code_lines((WORKFLOWS / name).read_text(encoding="utf-8"))
+    for sub in (".github/actions", ".github/scripts"):
+        for path in sorted(p for p in (ROOT / sub).rglob("*") if p.is_file()):
+            yield str(path.relative_to(ROOT)), set(), code_lines(
+                path.read_text(encoding="utf-8", errors="replace"))
+    for n, (need, text) in enumerate(static_steps()):
+        if need:
+            yield f"static.yml step {n}", need, text
+
+
+def top_level_tests():
+    return sorted((ROOT / "ci/tests").glob("*.py"))
+
+
 class LinterNotARuntimeConsumerTest(unittest.TestCase):
     def test_runtime_workflows_do_not_name_linter_files(self):
-        text = "".join((ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
-                       for name in ("asan.yml", "build-test.yml"))
+        sources = list(runtime_sources())
+        self.assertGreaterEqual(len(sources), len(RUNTIME_WORKFLOWS) + 1)
         files = [p for p in (ROOT / "ci/linter").glob("*") if p.is_file()]
         self.assertTrue(files)
-        for path in files:
-            with self.subTest(path=str(path.relative_to(ROOT))):
-                self.assertNotIn("linter/" + path.name, text)
-        self.assertNotIn("ci/linter", text)
+        for label, _need, text in sources:
+            with self.subTest(source=label):
+                self.assertNotIn("ci/linter", text)
+                for path in files:
+                    self.assertNotIn("linter/" + path.name, text, path.name)
+
+
+class StaticOnlyTestsHaveNoRuntimeReferenceTest(unittest.TestCase):
+    def test_runtime_referenced_tests_select_their_lane(self):
+        tests = top_level_tests()
+        self.assertTrue(tests)
+        hits = 0
+        for label, need, text in runtime_sources():
+            for path in tests:
+                if not re.search(r"\b" + re.escape(path.stem) + r"\b", text):
+                    continue
+                hits += 1
+                got = flags("ci/tests/" + path.name)
+                with self.subTest(source=label, test=path.name):
+                    self.assertNotEqual(got, STATIC_CODE)
+                    self.assertTrue(need <= got, f"{path.name} needs {need}, maps to {got}")
+        self.assertGreater(hits, 0)
+
+    def test_runtime_tests_import_only_runtime_tests(self):
+        names = {p.stem for p in top_level_tests()}
+        checked = 0
+        for path in top_level_tests():
+            if flags("ci/tests/" + path.name) == STATIC_CODE:
+                continue
+            checked += 1
+            imported = set()
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Import):
+                    imported |= {a.name.split(".")[0] for a in node.names}
+                elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                    imported.add(node.module.split(".")[0])
+            for dep in sorted((imported & names) - {path.stem}):
+                with self.subTest(test=path.name, imports=dep):
+                    self.assertNotEqual(flags(f"ci/tests/{dep}.py"), STATIC_CODE)
+        self.assertGreater(checked, 0)
 
 
 if __name__ == "__main__":
