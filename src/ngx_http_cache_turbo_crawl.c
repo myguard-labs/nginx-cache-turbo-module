@@ -1103,12 +1103,15 @@ ngx_http_cache_turbo_crawl_read_fd(ngx_http_cache_turbo_crawl_read_t *rd,
 
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
     && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
-/* Test only: a sitemap path carrying ".delay-read" holds its read, in the
- * thread or inline alike, for as long as the sibling file "<rel>.hold"
- * exists in the warm dir (creating "<rel>.held" once as the
- * acknowledgement), so a runtime test can tell the two apart without a
- * timing window. The poll count caps the hold so a failed test never
- * wedges a worker. */
+/* Test only: a sitemap path that is a bare file name (no "/") carrying
+ * ".delay-read" holds its read, in the thread or inline alike, for as long
+ * as the sibling file "<rel>.hold" exists in the warm dir, so a runtime
+ * test can tell the two apart without a timing window. A bare name keeps
+ * every parent component out of the hook's reach. The hook acknowledges
+ * by writing one byte into the test-created "<rel>.held" (opened without
+ * O_CREAT and O_NOFOLLOW, so it never creates a file and cannot be
+ * redirected). The poll count caps the hold so a failed test never wedges
+ * a worker. */
 #define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_POLLS  1000
 #define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_MS     10
 #define NGX_HTTP_CACHE_TURBO_CRAWL_READ_TEST_HOLD_PATH   1024
@@ -1124,7 +1127,9 @@ ngx_http_cache_turbo_crawl_read_test_hold(
     ngx_uint_t        polls;
     ngx_file_info_t   fi;
 
-    if (ngx_strstr(rd->rel, ".delay-read") == NULL) {
+    if (ngx_strstr(rd->rel, ".delay-read") == NULL
+        || ngx_strchr(rd->rel, '/') != NULL)
+    {
         return;
     }
 
@@ -1139,15 +1144,16 @@ ngx_http_cache_turbo_crawl_read_test_hold(
         return;
     }
 
-    /* Acknowledge the hold: "<rel>.held" tells the test the read is in
-     * flight. A failed create is ignored, the test then fails closed. */
+    /* Acknowledge the hold: one byte into the existing "<rel>.held" tells
+     * the test the read is in flight. A failed open or write is ignored,
+     * the test then fails closed. */
     last = ngx_snprintf(ack, sizeof(ack) - 1, "%s/%s.held", rd->dir,
                         rd->rel);
     if (last < ack + sizeof(ack) - 1) {
         *last = '\0';
-        afd = open((const char *) ack,
-                   O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+        afd = open((const char *) ack, O_WRONLY | O_NOFOLLOW);
         if (afd >= 0) {
+            (void) write(afd, "1", 1);
             (void) close(afd);
         }
     }

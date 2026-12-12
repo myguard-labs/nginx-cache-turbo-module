@@ -4710,15 +4710,19 @@ def test_warm_sitemap_path_read_off_loop(ng: Nginx) -> None:
             node.urlset(pages))
         hold = root / "warm" / "sitemap.delay-read.xml.hold"
         held = root / "warm" / "sitemap.delay-read.xml.held"
-        held.unlink(missing_ok=True)
+        # The test owns the acknowledgement file: world-writable so a worker
+        # dropped to an unprivileged uid can write it without needing write
+        # access to the warm directory.
+        held.write_text("")
+        held.chmod(0o666)
         hold.write_text("")
         failed = True
         try:
             node.start()
             assert node.wait(lambda: len(node.starts()) >= 1, 15), \
                 "no crawl start line"
-            # The hook acknowledges the hold once the read is in flight.
-            assert node.wait(held.exists, 10), (
+            # The hook writes one byte once the read is in flight.
+            assert node.wait(lambda: held.stat().st_size >= 1, 10), (
                 "the read never acknowledged the hold: the fault hook is "
                 "inert or the read never started")
             t0 = time.monotonic()
