@@ -1148,6 +1148,7 @@ ngx_http_cache_turbo_crawl_read_test_hold(
     /* Acknowledge the hold: one byte into the existing "<rel>.held" tells
      * the test the read is in flight. A failed open or write is ignored,
      * the test then fails closed. O_NONBLOCK keeps a FIFO from blocking.
+     * A hard link, a non-regular file or a non-empty file is never written.
      * The fd stays open across the poll loop for the end-of-hold byte. */
     afd = -1;
     last = ngx_snprintf(ack, sizeof(ack) - 1, "%s/%s.held", rd->dir,
@@ -1155,6 +1156,15 @@ ngx_http_cache_turbo_crawl_read_test_hold(
     if (last < ack + sizeof(ack) - 1) {
         *last = '\0';
         afd = open((const char *) ack, O_WRONLY | O_NOFOLLOW | O_NONBLOCK);
+        if (afd >= 0
+            && (ngx_fd_info(afd, &fi) == NGX_FILE_ERROR
+                || !S_ISREG(fi.st_mode) || fi.st_nlink != 1
+                || fi.st_size != 0))
+        {
+            (void) close(afd);
+            afd = -1;
+        }
+
         if (afd >= 0) {
             n = write(afd, "1", 1);
             /* a short or failed write leaves no ack: the test fails closed */
