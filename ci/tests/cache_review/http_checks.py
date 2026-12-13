@@ -1,0 +1,466 @@
+"""Loopback HTTP regression cases. Run with a fresh nginx build in isolated Docker."""
+
+import collections
+import concurrent.futures
+import contextlib
+import http.client
+import http.server
+import io
+import json
+import os
+import pathlib
+import re
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+
+LAST = "Wed, 21 Oct 2015 07:28:00 GMT"
+ROOT = pathlib.Path(__file__).resolve().parents[3]
+
+
+class Origin(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def policy(self, count):
+        policy = "public, max-age=60"
+        if self.path in ("/changed", "/renew") and count == 1:
+            policy = "public, max-age=1"
+        elif self.path.startswith("/strict"):
+            policy = "public, max-age=1, must-revalidate"
+        elif self.path.startswith("/shared"):
+            policy = "public, s-maxage=1"
+        elif self.path == "/ordinary":
+            policy = "public, max-age=1"
+        elif self.path == "/aged":
+            policy = "public, max-age=56"
+        return policy
+
+    def do_GET(self):
+        state = self.server
+        with state.lock:
+            state.calls[self.path] += 1
+            count = state.calls[self.path]
+        if self.path == "/burst/control":
+            if count > 1:
+                state.overlap.set()
+            elif not state.overlap.wait(timeout=4):
+                self.send_error(504, "No second unlocked request reached the origin")
+                return
+        elif self.path.startswith("/burst"):
+            time.sleep(0.02)
+        body = "A"
+        if self.path == "/changed" and count > 1:
+            body = "B"
+        if self.path.startswith("/lang"):
+            body = self.headers["Accept-Language"]
+        tag = f'"{body}"'
+        same = self.headers.get("If-None-Match") == tag
+        status = 503 if state.down else 304 if same else 200
+        payload = body.encode() if status == 200 else b""
+        policy = self.policy(count)
+        self.send_response(status)
+        if status != 503:
+            self.send_header("ETag", tag)
+            self.send_header("Last-Modified", LAST)
+            self.send_header("Cache-Control", policy)
+            if self.path == "/aged":
+                self.send_header("Age", "55")
+            if self.path.startswith("/lang"):
+                self.send_header("Vary", "Accept-Language")
+        if status != 304:
+            self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+class CacheFixture(unittest.TestCase):
+    def setUp(self):
+        self.home = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.nginx = pathlib.Path(os.environ["CT_NGINX"]).resolve(strict=True)
+        self.module = pathlib.Path(os.environ["CT_MODULE"]).resolve(strict=True)
+        (self.home / "logs").mkdir()
+        self.origin = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Origin)
+        self.origin.socket.listen(128)
+        self.origin.calls = collections.Counter()
+        self.origin.down = False
+        self.origin.lock = threading.Lock()
+        self.origin.overlap = threading.Event()
+        self.addCleanup(self.origin.server_close)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            self.port = sock.getsockname()[1]
+        self.cmd = [str(self.nginx), "-p", str(self.home), "-c", "nginx.conf"]
+
+    def configure(self, extra="", default=False):
+        policy = "" if default else "cache_turbo_cache_control honor;"
+        config = f"""
+        load_module "{self.module}";
+        worker_processes 2;
+        events {{ worker_connections 512; }}
+        http {{
+            access_log off;
+            cache_turbo_zone name=ct 16m;
+            server {{
+                listen 127.0.0.1:{self.port};
+                location = /stats {{ cache_turbo_admin ct; }}
+                location / {{
+                    cache_turbo ct;
+                    {policy}
+                    {extra}
+                    proxy_pass http://127.0.0.1:{self.origin.server_port};
+                }}
+            }}
+        }}"""
+        (self.home / "nginx.conf").write_text(config)
+        return subprocess.run(
+            [*self.cmd, "-t"], text=True, capture_output=True, check=False
+        )
+
+    def start(self, extra="", default=False):
+        check = self.configure(extra, default)
+        self.assertEqual(check.returncode, 0, check.stderr)
+        thread = threading.Thread(target=self.origin.serve_forever, args=(0.02,))
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(self.origin.shutdown)
+        proc = self.enterContext(subprocess.Popen([*self.cmd, "-g", "daemon off;"]))
+        self.addCleanup(proc.terminate)
+        for _ in range(200):
+            self.assertIsNone(proc.poll(), "nginx exited during startup")
+            with (
+                contextlib.suppress(ConnectionRefusedError),
+                socket.create_connection(("127.0.0.1", self.port), timeout=1),
+            ):
+                return
+            time.sleep(0.01)
+        self.fail("nginx did not start")
+
+    def get(self, path, method="GET", **headers):
+        with contextlib.closing(
+            http.client.HTTPConnection("127.0.0.1", self.port, timeout=8)
+        ) as conn:
+            conn.request(method, path, headers=headers)
+            response = conn.getresponse()
+            return response.status, response.read(), response.headers
+
+    def prime(self, path):
+        status, body, headers = self.get(path)
+        self.assertEqual((status, body, headers["ETag"]), (200, b"A", '"A"'))
+        self.assertEqual(self.origin.calls[path], 1)
+
+    def renew(self, path, tag):
+        self.prime(path)
+        time.sleep(2)
+        status, body, headers = self.get(path, **{"If-None-Match": tag})
+        self.assertEqual(
+            (status, body, headers["ETag"], self.origin.calls[path]), (304, b"", tag, 2)
+        )
+
+
+class Responses(CacheFixture):
+    def test_H1_different_validator(self):
+        self.start("cache_turbo_stale_mult 1;")
+        self.renew("/changed", '"B"')
+        status, body, headers = self.get("/changed")
+        self.assertEqual((status, body, headers["ETag"]), (200, b"B", '"B"'))
+
+        # B was absent locally, so the first unconditional read may refill
+        # it. The next one must hit B without going to the origin again.
+        count = self.origin.calls["/changed"]
+        status, body, headers = self.get("/changed")
+        self.assertEqual(
+            (status, body, headers["ETag"], headers["X-Cache"]),
+            (200, b"B", '"B"', "HIT"),
+        )
+        self.assertEqual(self.origin.calls["/changed"], count)
+
+    def test_H1_replacement_control(self):
+        self.start("cache_turbo_stale_mult 1;")
+        self.prime("/changed")
+        time.sleep(2)
+        self.assertEqual(
+            self.get("/changed", **{"If-None-Match": '"A"'})[:2], (200, b"B")
+        )
+        self.assertEqual(self.get("/changed")[2]["X-Cache"], "HIT")
+        self.assertEqual(self.origin.calls["/changed"], 2)
+
+    def test_H2_metadata(self):
+        self.start("cache_turbo_stale_mult 1;")
+        self.renew("/renew", '"A"')
+        status, body, headers = self.get("/renew")
+        self.assertEqual(self.origin.calls["/renew"], 2)
+        self.assertEqual(headers["X-Cache"], "HIT")
+        self.assertEqual(
+            (status, body, headers["Cache-Control"]), (200, b"A", "public, max-age=60")
+        )
+
+    def test_H2_revalidation_policy(self):
+        self.start()
+        self.renew("/strict-renew", '"A"')
+        time.sleep(2)
+        result = self.get("/strict-renew")
+        self.assertEqual((result[0], result[2]["X-Cache"]), (200, None))
+        self.assertEqual(self.origin.calls["/strict-renew"], 3)
+
+    def test_H3_expired(self):
+        self.start()
+        for key in ("/strict", "/shared"):
+            self.prime(key)
+        time.sleep(2)
+        for key in ("/strict", "/shared"):
+            with self.subTest(key=key):
+                status, body, headers = self.get(key)
+                self.assertEqual(
+                    (status, body, headers["X-Cache"], self.origin.calls[key]),
+                    (200, b"A", None, 2),
+                )
+
+    def test_H3_outage(self):
+        self.start("cache_turbo_stale_mult 1;")
+        for key in ("/ordinary", "/strict", "/shared"):
+            self.prime(key)
+        time.sleep(2)
+        self.origin.down = True
+        status, body, headers = self.get("/ordinary")
+        self.assertEqual(
+            (status, body, headers["X-Cache"]), (200, b"A", "STALE-IF-ERROR")
+        )
+        for key in ("/strict", "/shared"):
+            with self.subTest(key=key):
+                self.assertEqual(self.get(key)[0], 503)
+                self.assertEqual(self.origin.calls[key], 2)
+
+    def test_H4_age(self):
+        self.start()
+        self.prime("/aged")
+        headers = self.get("/aged")[2]
+        self.assertEqual(headers["X-Cache"], "HIT")
+        self.assertGreaterEqual(int(headers["Age"]), 55)
+
+    def test_H4_remaining_lifetime(self):
+        self.start("cache_turbo_stale_mult 1;")
+        self.prime("/aged")
+        self.prime("/zero")
+        time.sleep(2)
+        self.assertEqual(self.get("/zero")[2]["X-Cache"], "HIT")
+        self.assertEqual(self.get("/aged")[0], 200)
+        self.assertEqual(self.origin.calls["/aged"], 2)
+
+    def _conditional_head(self, headers):
+        # http.client deliberately discards HEAD payloads. Read through
+        # connection close to check framing as well as validator precedence.
+        request = ["HEAD /conditional HTTP/1.1", "Host: 127.0.0.1", "Connection: close"]
+        request.extend(f"{k}: {v}" for k, v in headers.items())
+        with socket.create_connection(("127.0.0.1", self.port), timeout=8) as sock:
+            sock.sendall(("\r\n".join(request) + "\r\n\r\n").encode("ascii"))
+            with sock.makefile("rb") as stream:
+                raw, sep, body = stream.read().partition(b"\r\n\r\n")
+        self.assertTrue(sep)
+        self.assertEqual(body, b"")
+        status, fields = raw.split(b"\r\n", 1)
+        return (
+            int(status.split()[1]),
+            body,
+            http.client.parse_headers(io.BytesIO(fields + sep)),
+        )
+
+    def test_H5_validator_precedence(self):
+        self.start()
+        self.prime("/conditional")
+        for method in ("GET", "HEAD"):
+            for tag, date, expected in (
+                ('"A"', LAST, 304),
+                ('"B"', None, 200),
+                (None, LAST, 304),
+                ('"B"', LAST, 200),
+            ):
+                with self.subTest(method=method, tag=tag, date=date):
+                    headers = {
+                        k: v
+                        for k, v in (
+                            ("If-None-Match", tag),
+                            ("If-Modified-Since", date),
+                        )
+                        if v
+                    }
+                    if method == "HEAD":
+                        status, body, response = self._conditional_head(headers)
+                    else:
+                        status, body, response = self.get(
+                            "/conditional", method, **headers
+                        )
+                    self.assertEqual(response["X-Cache"], "HIT")
+                    self.assertEqual(status, expected)
+                    self.assertEqual(
+                        body, b"A" if method == "GET" and expected == 200 else b""
+                    )
+        self.assertEqual(self.origin.calls["/conditional"], 1)
+
+
+class Settings(CacheFixture):
+    def test_C1_language(self):
+        self.start()
+        self._languages()
+
+    def _languages(self):
+        for count, lang in enumerate(("pt-BR", "pt-PT"), 1):
+            headers = {"Accept-Language": lang}
+            self.assertEqual(self.get("/lang", **headers)[:2], (200, lang.encode()))
+            status, body, response = self.get("/lang", **headers)
+            self.assertEqual(
+                (status, body, response["X-Cache"]), (200, lang.encode(), "HIT")
+            )
+            self.assertEqual(self.origin.calls["/lang"], count)
+
+    def test_C1_explicit_control(self):
+        self.start('cache_turbo_key "$host$request_uri|$http_accept_language";')
+        self._languages()
+
+    def test_C2_readme_interval(self):
+        syntax = re.findall(
+            r"^\s*(cache_turbo_vary_marker_revalidate\s+[^;\s]+;)",
+            (ROOT / "README.md").read_text(),
+            re.MULTILINE,
+        )
+        self.assertTrue(syntax, "Keep an executable example in the directive reference")
+        for directive in syntax:
+            with self.subTest(directive=directive):
+                check = self.configure(directive)
+                self.assertEqual(check.returncode, 0, check.stderr)
+
+    def test_C2_full_example(self):
+        example = (
+            (ROOT / "README.md")
+            .read_text()
+            .split("## Full example (the works)")[1]
+            .split("```nginx")[1]
+            .split("```")[0]
+        )
+        settings = re.findall(
+            r"^\s*(cache_turbo_(?:key|normalize_vary|auto_vary)\s+[^;]+;)",
+            example,
+            re.MULTILINE,
+        )
+        self.assertTrue(
+            any(line.split()[0] == "cache_turbo_key" for line in settings),
+            "Full example must exercise the configured cache key",
+        )
+        check = self.configure(" ".join(settings))
+        self.assertEqual(check.returncode, 0, check.stderr)
+        self.assertNotIn("[warn]", check.stderr)
+
+    def test_C4_numeric_limits(self):
+        for name, low, high in [
+            ("min_uses", 1, 32),
+            ("stale_mult", 1, 8),
+            ("warm_max", 1, 4096),
+            ("warm_rate", 1, 1000),
+            ("min_uses_window", 0, 86400),
+            ("l2_negative_ttl", 0, 60),
+            ("vary_marker_revalidate", 0, 60),
+        ]:
+            for n in sorted({-1, 0, 1, high, high + 1}):
+                with self.subTest(option=name, value=n):
+                    check = self.configure(f"cache_turbo_{name} {n};")
+                    self.assertEqual(
+                        check.returncode == 0, low <= n <= high, check.stderr
+                    )
+                    if check.returncode:
+                        self.assertIn("cache_turbo_" + name, check.stderr)
+            with self.subTest(option=name, duplicate=True):
+                check = self.configure(f"cache_turbo_{name} 1; " * 2)
+                self.assertNotEqual(check.returncode, 0)
+                self.assertIn("duplicate", check.stderr)
+
+    def test_C2_interval(self):
+        for value, valid in (
+            ("0", True),
+            ("1", True),
+            ("2", True),
+            ("60", True),
+            ("61", False),
+            ("-1", False),
+        ):
+            with self.subTest(value=value):
+                check = self.configure(f"cache_turbo_vary_marker_revalidate {value};")
+                self.assertEqual(check.returncode == 0, valid, check.stderr)
+
+    def test_C2_raw_key_warning(self):
+        for key in ("", "cache_turbo_key $uri;"):
+            with self.subTest(key=key):
+                check = self.configure(
+                    f"{key} cache_turbo_normalize_vary encoding device;"
+                )
+                self.assertEqual(check.returncode, 0, check.stderr)
+                self.assertNotIn("partitioned TWICE", check.stderr)
+
+    def test_C3_defaults(self):
+        self.start(default=True)
+        self.prime("/default")
+        self.assertEqual(self.get("/default")[2]["X-Cache"], "HIT")
+        self.assertEqual(
+            self.get("/unseen", **{"Cache-Control": "only-if-cached"})[0], 504
+        )
+        self.assertEqual(self.origin.calls["/unseen"], 0)
+
+    def test_C3_backend_selection(self):
+        check = self.configure("cache_turbo_backend wordpress;", True)
+        self.assertEqual(check.returncode, 0, check.stderr)
+        for name in ("auto", "generic"):
+            with self.subTest(name=name):
+                check = self.configure(f"cache_turbo_backend {name};", True)
+                self.assertNotEqual(check.returncode, 0)
+                self.assertIn("cache_turbo_backend", check.stderr)
+
+
+class Bursts(CacheFixture):
+    def test_P1_unlocked_control(self):
+        self.start("cache_turbo_lock off;", default=True)
+        barrier = threading.Barrier(8, timeout=10)
+
+        def request(_):
+            barrier.wait()
+            self.assertEqual(self.get("/burst/control")[:2], (200, b"A"))
+
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            list(pool.map(request, range(8)))
+        self.assertGreater(self.origin.calls["/burst/control"], 1)
+        self.assertEqual(self._waits(), 0)
+
+    def _waits(self):
+        status, body, _ = self.get("/stats")
+        self.assertEqual(status, 200)
+        return json.loads(body)["lock_waits"]
+
+    def test_P1_collapse(self):
+        self.start(default=True)
+        barrier = threading.Barrier(32, timeout=10)
+
+        def request(path):
+            barrier.wait()
+            start = time.monotonic()
+            status, body, headers = self.get(path)
+            self.assertEqual((status, body), (200, b"A"))
+            return headers["X-Cache"], time.monotonic() - start
+
+        with concurrent.futures.ThreadPoolExecutor(32) as pool:
+            for i in range(3):
+                key = f"/burst/{i}"
+                before = self._waits()
+                first = list(pool.map(request, [key] * 32))
+                self.assertGreater(
+                    self._waits(), before, "No client waited on a cold fill"
+                )
+                self.assertEqual(self.origin.calls[key], 1)
+                self.assertEqual(sum(hit == "HIT" for hit, _ in first), 31)
+                repeat = list(pool.map(request, [key] * 32))
+                self.assertEqual(sum(hit == "HIT" for hit, _ in repeat), 32)
+                self.assertEqual(self.origin.calls[key], 1)
+                print(
+                    "20ms origin, cold burst median (ms)",
+                    round(sorted(ms for _, ms in first)[15] * 1000, 1),
+                )
