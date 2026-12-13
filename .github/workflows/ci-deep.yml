@@ -1,4 +1,4 @@
-# sync-sha: 3cf346e79d132f55560be19aa03df52bd192f012b5e5de5619488380f8fd1f6b
+# sync-sha: f82498def755ec695b6429ebe6241dfc27fa65567868f3ab16b1b3f709a35a7b
 name: CI Deep
 
 # Exhaustive dynamic analysis — monthly cron + on-demand only, NEVER on PR.
@@ -7,11 +7,11 @@ name: CI Deep
 # THIS file keeps the long/exhaustive runs. CodeQL remains in codeql.yml; this
 # workflow complements it with long dynamic-analysis and scanner jobs.
 #
-# Lanes: D-soak (ASan repetitions 1-4 + abort soak + legacy runtime), D-fuzz-a (first
+# Lanes: D-soak (ASan repetitions 1-4 + abort soak + Valgrind memcheck), D-fuzz-a (first
 # quarter of the fuzz registry + coverage + one full-roster single-process ASan run),
 # D-fuzz-b (second quarter of the fuzz registry + scanbench + analyzer + ASan repetitions
-# 5-6), D-compat (fuzz quarter c, then the other compatibility, Valgrind, testkit and full
-# scanner groups), D-fuzz-d (fuzz part d, the rest of the registry, then ASan repetitions
+# 5-6), D-compat (fuzz quarter c, then the other compatibility, legacy runtime, testkit and
+# full scanner groups), D-fuzz-d (fuzz part d, the rest of the registry, then ASan repetitions
 # 7..N, two at the default 8). Long fuzz inputs retain their budget.
 # The PR ASan workflow (asan.yml) runs the run_all prefix only (--roster pr); the tail
 # from test_hostile_l2_matrix to the end of run_all runs here under the same sanitizer
@@ -20,8 +20,11 @@ name: CI Deep
 # journal.
 # Default dispatch 49029819379 overran the <=125m wall (D-soak 133m22s) after
 # the PR #762 roster tail made each ASan repetition cost up to 1417s, so
-# WALL-125 rebalanced the lanes: modeled from that run's group walls, the
-# longest lane (D-soak) is about 117m30s. Each lane's default timeout is its
+# WALL-125 rebalanced the lanes. Dispatch 49047289224 of that layout was green
+# but D-soak took 120m23s, past the 5m margin (repetitions up to 1450s), so
+# CALIBRATE swapped legacy-runtime (to D-compat) and memcheck (to D-soak):
+# modeled from the larger group wall of the two runs and 1450s repetitions,
+# the longest lane (D-fuzz-b) is about 119m11s. Each lane's default timeout is its
 # estimate (largest measured job of the current layout, never below the model)
 # +50%; ci/tools/test_deep_lanes.py holds the measurements and checks every
 # input branch.
@@ -83,12 +86,12 @@ jobs:
   D-soak:
     name: D-soak
     runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
-    # ASan repetitions 1-4 run here, then the abort soak and the legacy
-    # runtime group; 5-6 run in D-fuzz-b and 7..N in D-fuzz-d after their fuzz
-    # waves, so no input grows this lane. 177m = modeled 7047s (4 x 1417s
-    # repetitions of run 49029819379 plus setup, abort soak and legacy runtime)
+    # ASan repetitions 1-4 run here, then the abort soak and the Valgrind
+    # memcheck group; 5-6 run in D-fuzz-b and 7..N in D-fuzz-d after their fuzz
+    # waves, so no input grows this lane. 172m = modeled 6845s (4 x 1450s
+    # repetitions plus setup and abort soak of run 49047289224 and memcheck)
     # +50%.
-    timeout-minutes: 177
+    timeout-minutes: 172
     env:
       TEST_BASE_PORT: 19136
     steps:
@@ -277,111 +280,117 @@ jobs:
         run: |
           ABORT_PORT_BASE="$TEST_BASE_PORT" bash ci/tools/soak.sh "${BUILD_ROOT}/nginx-${NGINX_VERSION}/objs/nginx" 90
 
-      - name: legacy-runtime / Reset previous check environment
-        id: legacy_runtime_reset
+      - name: memcheck / Reset previous check environment
+        id: memcheck_reset
         if: always() && steps.checkout.outcome == 'success'
         continue-on-error: true
         env:
-          BUILD_ROOT: ${{ github.workspace }}/.build/deep/legacy-runtime
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/memcheck
         run: |
           # Former jobs did not inherit another check group's exported paths.
           for key in MATRIX_VERSION TEST_NGINX_BINARY TEST_NGINX_LOAD_MODULES NGINX_BINARY MODULE_SO NGINX_SRC_TREE; do
             printf '%s=\n' "$key" >> "$GITHUB_ENV"
           done
-      - name: legacy-runtime / Load version pins
+      - name: memcheck / Load version pins
         run: bash .github/scripts/load-versions.sh
 
-        id: legacy_runtime_01
+        id: memcheck_01
         env:
-          BUILD_ROOT: ${{ github.workspace }}/.build/deep/legacy-runtime
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/memcheck
         continue-on-error: true
-        if: always() && steps.legacy_runtime_reset.outcome == 'success'
-      - name: legacy-runtime / Install build and runtime dependencies
+        if: always() && steps.memcheck_reset.outcome == 'success'
+      - name: memcheck / Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential ccache curl eatmydata libpcre2-dev libssl-dev mold patch \
-            redis-server memcached zlib1g-dev
-
-        id: legacy_runtime_02
+            build-essential ccache curl eatmydata libpcre2-dev libssl-dev mold pkg-config \
+            redis-server memcached valgrind zlib1g-dev
+        id: memcheck_02
         env:
-          BUILD_ROOT: ${{ github.workspace }}/.build/deep/legacy-runtime
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/memcheck
         continue-on-error: true
-        if: always() && steps.legacy_runtime_01.outcome == 'success'
-      - name: legacy-runtime / Restore build caches
+        if: always() && steps.memcheck_01.outcome == 'success'
+      - name: memcheck / Start L2 backends (redis, memcached)
+        # apt's postinst calls deb-systemd-invoke/invoke-rc.d to start the
+        # service, but GitHub-hosted runner images ship a policy-rc.d that
+        # blocks automatic service starts on package install (it exists to
+        # stop random daemons from booting on a build image) -- so the
+        # packages land in /usr/bin with nothing listening on 6379/11211.
+        # `apt-get install` succeeding is not evidence either port is up;
+        # start both explicitly and wait for them to accept connections
+        # before the soak below ever generates L2 traffic against them.
+        run: |
+          # The runner image MASKS both units (`Unit redis-server.service is
+          # masked`), so `service ... start` cannot start them -- unmask and
+          # enable first. This is a stronger block than policy-rc.d: masking
+          # symlinks the unit to /dev/null, so nothing short of unmasking
+          # brings it back. (The per-PR runtime job in build-test.yml sidesteps
+          # this entirely by handing test_runtime.py --redis-server /usr/bin/...
+          # so the harness spawns its OWN daemons; the soak wants the ordinary
+          # system services, so it unmasks instead.)
+          sudo systemctl unmask redis-server.service memcached.service || true
+          sudo systemctl enable --now redis-server.service memcached.service || true
+          sudo service redis-server start || true
+          sudo service memcached start || true
+          for _ in $(seq 1 50); do
+            redis-cli -h 127.0.0.1 -p 6379 ping 2>/dev/null | grep -q PONG && break
+            sleep 0.2
+          done
+          redis-cli -h 127.0.0.1 -p 6379 ping | grep -q PONG || {
+            echo "::error::redis-server did not come up on 127.0.0.1:6379"; exit 1; }
+          for _ in $(seq 1 50); do
+            printf 'version\r\nquit\r\n' | timeout 2 nc 127.0.0.1 11211 2>/dev/null | grep -q VERSION && break
+            sleep 0.2
+          done
+          printf 'version\r\nquit\r\n' | timeout 2 nc 127.0.0.1 11211 | grep -q VERSION || {
+            echo "::error::memcached did not come up on 127.0.0.1:11211"; exit 1; }
+        id: memcheck_03
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/memcheck
+        continue-on-error: true
+        if: always() && steps.memcheck_02.outcome == 'success'
+      - name: memcheck / Restore build caches
         uses: ./.github/actions/build-cache  # zizmor: ignore[self-repository] -- $/ not yet accepted by actionlint
         with:
           mode: debug
-          nginx-version: ${{ env.LEGACY_NGINX_VERSION }}
-
-        id: legacy_runtime_03
+          nginx-version: ${{ env.NGINX_VERSION }}
+        id: memcheck_04
         env:
-          BUILD_ROOT: ${{ github.workspace }}/.build/deep/legacy-runtime
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/memcheck
         continue-on-error: true
-        if: always() && steps.legacy_runtime_02.outcome == 'success'
-      - name: legacy-runtime / Isolate build outputs
-        id: legacy_runtime_isolate
-        if: always() && steps.legacy_runtime_03.outcome == 'success'
+        if: always() && steps.memcheck_03.outcome == 'success'
+      - name: memcheck / Isolate build outputs
+        id: memcheck_isolate
+        if: always() && steps.memcheck_04.outcome == 'success'
         continue-on-error: true
         env:
-          BUILD_ROOT: ${{ github.workspace }}/.build/deep/legacy-runtime
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/memcheck
           ARCHIVE_FLAVOR: nginx
-          ARCHIVE_VERSION: ${{ env.LEGACY_NGINX_VERSION }}
+          ARCHIVE_VERSION: ${{ env.NGINX_VERSION }}
         run: |
           mkdir -p "$BUILD_ROOT" "$GITHUB_WORKSPACE/.build"
           archive="$ARCHIVE_FLAVOR-$ARCHIVE_VERSION.tar.gz"
           ln -s "$GITHUB_WORKSPACE/.build/$archive" "$BUILD_ROOT/$archive"
-      - name: legacy-runtime / Build module against legacy nginx
-        run: bash ci/tools/ci-build.sh nginx "$LEGACY_NGINX_VERSION" debug
-
-        id: legacy_runtime_04
+      - name: memcheck / Build debug nginx + cache-turbo module
+        run: bash ci/tools/ci-build.sh nginx "$NGINX_VERSION" debug
+        id: memcheck_05
         env:
-          BUILD_ROOT: ${{ github.workspace }}/.build/deep/legacy-runtime
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/memcheck
         continue-on-error: true
-        if: always() && steps.legacy_runtime_isolate.outcome == 'success'
-      - name: legacy-runtime / Sweep stale test listeners
+        if: always() && steps.memcheck_isolate.outcome == 'success'
+      - name: memcheck / Memcheck soak (600s @ 4 conc, WITH suppressions, L1+L2)
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/memcheck
+          USE_VALGRIND: "1"
+          REDIS: "127.0.0.1:6379"
+          MEMCACHED: "127.0.0.1:11211"
         run: |
-          # Kill leftovers from earlier crashed runs still holding test
-          # ports in THIS job's own band. Must never widen back to the old
-          # shared 18870-18999 -- that killed a SIBLING job's live fixtures
-          # (AUD-CIPORT1).
-          command -v fuser >/dev/null || sudo apt-get install -y psmisc
-          for p in $(seq "$TEST_BASE_PORT" $((TEST_BASE_PORT + 63))); do
-            fuser -k -TERM "${p}/tcp" 2>/dev/null || true
-          done
-          sleep 1
-
-        id: legacy_runtime_05
-        env:
-          BUILD_ROOT: ${{ github.workspace }}/.build/deep/legacy-runtime
+          B="${BUILD_ROOT}/nginx-${NGINX_VERSION}/objs"
+          MODULE="$B/ngx_http_cache_turbo_module.so" \
+            bash ci/tools/soak.sh "$B/nginx" 600 4
+        id: memcheck_06
         continue-on-error: true
-        if: always() && steps.legacy_runtime_04.outcome == 'success'
-      - name: legacy-runtime / Verify legacy runtime port band
-        run: ci/tools/max-port.sh "$TEST_BASE_PORT"
-
-        id: legacy_runtime_06
-        env:
-          BUILD_ROOT: ${{ github.workspace }}/.build/deep/legacy-runtime
-        continue-on-error: true
-        if: always() && steps.legacy_runtime_05.outcome == 'success'
-      - name: legacy-runtime / Run runtime suite against legacy nginx
-        run: |
-          B="${BUILD_ROOT}/nginx-${LEGACY_NGINX_VERSION}/objs"
-          python3 ci/tools/check_legacy_http2_order.py \
-            --nginx-binary "$B/nginx" --port "$TEST_BASE_PORT"
-          python3 ci/tools/test_runtime.py \
-            --fault-injection \
-            --port "$TEST_BASE_PORT" \
-            --nginx-binary "$B/nginx" \
-            --module "$B/ngx_http_cache_turbo_module.so" \
-            --redis-server /usr/bin/redis-server \
-            --memcached-server /usr/bin/memcached
-
-        id: legacy_runtime_07
-        env:
-          BUILD_ROOT: ${{ github.workspace }}/.build/deep/legacy-runtime
-        continue-on-error: true
-        if: always() && steps.legacy_runtime_06.outcome == 'success'
+        if: always() && steps.memcheck_05.outcome == 'success'
       - name: Lane verdict
         id: verdict
         if: always()
@@ -390,9 +399,8 @@ jobs:
           LANE_STEPS: ${{ toJSON(steps) }}
           LANE_REQUIRED: >-
             soak_cap checkout asan_soak_reset asan_soak_01 asan_soak_02 asan_soak_03 asan_soak_isolate asan_soak_04
-            asan_soak_05 asan_soak_06 asan_soak_07 asan_soak_abort legacy_runtime_reset legacy_runtime_01
-            legacy_runtime_02 legacy_runtime_03 legacy_runtime_isolate legacy_runtime_04 legacy_runtime_05
-            legacy_runtime_06 legacy_runtime_07
+            asan_soak_05 asan_soak_06 asan_soak_07 asan_soak_abort memcheck_reset memcheck_01 memcheck_02
+            memcheck_03 memcheck_04 memcheck_isolate memcheck_05 memcheck_06
           LANE_OPTIONAL: ''
         shell: python3 {0}
         run: |
@@ -463,10 +471,11 @@ jobs:
     # wave: 14400s = 240m at the largest accepted input, plus 120m for
     # setup, corpus merge, coverage and the single-process ASan run. Default
     # and scheduled runs (3600s; inputs.* is null on schedule, which compares
-    # as 0) get the modeled 6250s (group walls of run 49029819379) +50%.
+    # as 0) get the modeled 6294s (larger group walls of runs 49029819379 and
+    # 49047289224; measured 6140s) +50%.
     # ci/tools/test_deep_lanes.py derives the wave count from the registry and
     # checks every branch.
-    timeout-minutes: ${{ inputs.fuzz_seconds > 3600 && 600 || 157 }}
+    timeout-minutes: ${{ inputs.fuzz_seconds > 3600 && 600 || 158 }}
     env:
       TEST_BASE_PORT: 19200
     steps:
@@ -989,11 +998,11 @@ jobs:
     # so a part of at most three targets (a quarter of the registry) is one
     # wave: 14400s = 240m at the largest accepted input, plus 120m for
     # setup, corpus merge, scanbench and the analyzer, plus ASan soak repetitions
-    # 5-6 (at most two, about 47m), so no soak input grows this lane. Default
-    # and scheduled runs get the estimate 6954s (measured maximum 6944s of run
-    # 49029819379, modeled 6954s) +50%. ci/tools/test_deep_lanes.py derives
+    # 5-6 (at most two, about 48m), so no soak input grows this lane. Default
+    # and scheduled runs get the estimate 7151s (modeled; measured maximum
+    # 7034s of run 49047289224) +50%. ci/tools/test_deep_lanes.py derives
     # the wave count from the registry and checks every branch.
-    timeout-minutes: ${{ inputs.fuzz_seconds > 3600 && 600 || 174 }}
+    timeout-minutes: ${{ inputs.fuzz_seconds > 3600 && 600 || 179 }}
     env:
       # Own band for the ASan tail and the benchmark listeners; the next band
       # clear of every TEST_BASE_PORT and test-pinned port (lint-ci-ports.sh).
@@ -1552,10 +1561,11 @@ jobs:
   D-compat:
     name: D-compat
     runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
-    # One fuzz wave (part c) plus the compatibility groups: 600m keeps
-    # 14400s inputs; default and scheduled runs get the modeled 6204s (group
-    # walls of run 49029819379) +50%.
-    timeout-minutes: ${{ inputs.fuzz_seconds > 3600 && 600 || 156 }}
+    # One fuzz wave (part c) plus the compatibility groups and the legacy
+    # runtime: 600m keeps 14400s inputs; default and scheduled runs get the
+    # modeled 6947s (larger group walls of runs 49029819379 and 49047289224)
+    # +50%.
+    timeout-minutes: ${{ inputs.fuzz_seconds > 3600 && 600 || 174 }}
     env:
       TEST_BASE_PORT: 19328
     steps:
@@ -2023,117 +2033,111 @@ jobs:
         id: compat_angie_07
         continue-on-error: true
         if: always() && steps.compat_angie_06.outcome == 'success'
-      - name: memcheck / Reset previous check environment
-        id: memcheck_reset
+      - name: legacy-runtime / Reset previous check environment
+        id: legacy_runtime_reset
         if: always() && steps.checkout.outcome == 'success'
         continue-on-error: true
         env:
-          BUILD_ROOT: ${{ github.workspace }}/.build/deep/memcheck
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/legacy-runtime
         run: |
           # Former jobs did not inherit another check group's exported paths.
           for key in MATRIX_VERSION TEST_NGINX_BINARY TEST_NGINX_LOAD_MODULES NGINX_BINARY MODULE_SO NGINX_SRC_TREE; do
             printf '%s=\n' "$key" >> "$GITHUB_ENV"
           done
-      - name: memcheck / Load version pins
+      - name: legacy-runtime / Load version pins
         run: bash .github/scripts/load-versions.sh
 
-        id: memcheck_01
+        id: legacy_runtime_01
         env:
-          BUILD_ROOT: ${{ github.workspace }}/.build/deep/memcheck
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/legacy-runtime
         continue-on-error: true
-        if: always() && steps.memcheck_reset.outcome == 'success'
-      - name: memcheck / Install dependencies
+        if: always() && steps.legacy_runtime_reset.outcome == 'success'
+      - name: legacy-runtime / Install build and runtime dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential ccache curl eatmydata libpcre2-dev libssl-dev mold pkg-config \
-            redis-server memcached valgrind zlib1g-dev
-        id: memcheck_02
+            build-essential ccache curl eatmydata libpcre2-dev libssl-dev mold patch \
+            redis-server memcached zlib1g-dev
+
+        id: legacy_runtime_02
         env:
-          BUILD_ROOT: ${{ github.workspace }}/.build/deep/memcheck
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/legacy-runtime
         continue-on-error: true
-        if: always() && steps.memcheck_01.outcome == 'success'
-      - name: memcheck / Start L2 backends (redis, memcached)
-        # apt's postinst calls deb-systemd-invoke/invoke-rc.d to start the
-        # service, but GitHub-hosted runner images ship a policy-rc.d that
-        # blocks automatic service starts on package install (it exists to
-        # stop random daemons from booting on a build image) -- so the
-        # packages land in /usr/bin with nothing listening on 6379/11211.
-        # `apt-get install` succeeding is not evidence either port is up;
-        # start both explicitly and wait for them to accept connections
-        # before the soak below ever generates L2 traffic against them.
-        run: |
-          # The runner image MASKS both units (`Unit redis-server.service is
-          # masked`), so `service ... start` cannot start them -- unmask and
-          # enable first. This is a stronger block than policy-rc.d: masking
-          # symlinks the unit to /dev/null, so nothing short of unmasking
-          # brings it back. (The per-PR runtime job in build-test.yml sidesteps
-          # this entirely by handing test_runtime.py --redis-server /usr/bin/...
-          # so the harness spawns its OWN daemons; the soak wants the ordinary
-          # system services, so it unmasks instead.)
-          sudo systemctl unmask redis-server.service memcached.service || true
-          sudo systemctl enable --now redis-server.service memcached.service || true
-          sudo service redis-server start || true
-          sudo service memcached start || true
-          for _ in $(seq 1 50); do
-            redis-cli -h 127.0.0.1 -p 6379 ping 2>/dev/null | grep -q PONG && break
-            sleep 0.2
-          done
-          redis-cli -h 127.0.0.1 -p 6379 ping | grep -q PONG || {
-            echo "::error::redis-server did not come up on 127.0.0.1:6379"; exit 1; }
-          for _ in $(seq 1 50); do
-            printf 'version\r\nquit\r\n' | timeout 2 nc 127.0.0.1 11211 2>/dev/null | grep -q VERSION && break
-            sleep 0.2
-          done
-          printf 'version\r\nquit\r\n' | timeout 2 nc 127.0.0.1 11211 | grep -q VERSION || {
-            echo "::error::memcached did not come up on 127.0.0.1:11211"; exit 1; }
-        id: memcheck_03
-        env:
-          BUILD_ROOT: ${{ github.workspace }}/.build/deep/memcheck
-        continue-on-error: true
-        if: always() && steps.memcheck_02.outcome == 'success'
-      - name: memcheck / Restore build caches
+        if: always() && steps.legacy_runtime_01.outcome == 'success'
+      - name: legacy-runtime / Restore build caches
         uses: ./.github/actions/build-cache  # zizmor: ignore[self-repository] -- $/ not yet accepted by actionlint
         with:
           mode: debug
-          nginx-version: ${{ env.NGINX_VERSION }}
-        id: memcheck_04
+          nginx-version: ${{ env.LEGACY_NGINX_VERSION }}
+
+        id: legacy_runtime_03
         env:
-          BUILD_ROOT: ${{ github.workspace }}/.build/deep/memcheck
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/legacy-runtime
         continue-on-error: true
-        if: always() && steps.memcheck_03.outcome == 'success'
-      - name: memcheck / Isolate build outputs
-        id: memcheck_isolate
-        if: always() && steps.memcheck_04.outcome == 'success'
+        if: always() && steps.legacy_runtime_02.outcome == 'success'
+      - name: legacy-runtime / Isolate build outputs
+        id: legacy_runtime_isolate
+        if: always() && steps.legacy_runtime_03.outcome == 'success'
         continue-on-error: true
         env:
-          BUILD_ROOT: ${{ github.workspace }}/.build/deep/memcheck
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/legacy-runtime
           ARCHIVE_FLAVOR: nginx
-          ARCHIVE_VERSION: ${{ env.NGINX_VERSION }}
+          ARCHIVE_VERSION: ${{ env.LEGACY_NGINX_VERSION }}
         run: |
           mkdir -p "$BUILD_ROOT" "$GITHUB_WORKSPACE/.build"
           archive="$ARCHIVE_FLAVOR-$ARCHIVE_VERSION.tar.gz"
           ln -s "$GITHUB_WORKSPACE/.build/$archive" "$BUILD_ROOT/$archive"
-      - name: memcheck / Build debug nginx + cache-turbo module
-        run: bash ci/tools/ci-build.sh nginx "$NGINX_VERSION" debug
-        id: memcheck_05
+      - name: legacy-runtime / Build module against legacy nginx
+        run: bash ci/tools/ci-build.sh nginx "$LEGACY_NGINX_VERSION" debug
+
+        id: legacy_runtime_04
         env:
-          BUILD_ROOT: ${{ github.workspace }}/.build/deep/memcheck
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/legacy-runtime
         continue-on-error: true
-        if: always() && steps.memcheck_isolate.outcome == 'success'
-      - name: memcheck / Memcheck soak (600s @ 4 conc, WITH suppressions, L1+L2)
-        env:
-          BUILD_ROOT: ${{ github.workspace }}/.build/deep/memcheck
-          USE_VALGRIND: "1"
-          REDIS: "127.0.0.1:6379"
-          MEMCACHED: "127.0.0.1:11211"
+        if: always() && steps.legacy_runtime_isolate.outcome == 'success'
+      - name: legacy-runtime / Sweep stale test listeners
         run: |
-          B="${BUILD_ROOT}/nginx-${NGINX_VERSION}/objs"
-          MODULE="$B/ngx_http_cache_turbo_module.so" \
-            bash ci/tools/soak.sh "$B/nginx" 600 4
-        id: memcheck_06
+          # Kill leftovers from earlier crashed runs still holding test
+          # ports in THIS job's own band. Must never widen back to the old
+          # shared 18870-18999 -- that killed a SIBLING job's live fixtures
+          # (AUD-CIPORT1).
+          command -v fuser >/dev/null || sudo apt-get install -y psmisc
+          for p in $(seq "$TEST_BASE_PORT" $((TEST_BASE_PORT + 63))); do
+            fuser -k -TERM "${p}/tcp" 2>/dev/null || true
+          done
+          sleep 1
+
+        id: legacy_runtime_05
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/legacy-runtime
         continue-on-error: true
-        if: always() && steps.memcheck_05.outcome == 'success'
+        if: always() && steps.legacy_runtime_04.outcome == 'success'
+      - name: legacy-runtime / Verify legacy runtime port band
+        run: ci/tools/max-port.sh "$TEST_BASE_PORT"
+
+        id: legacy_runtime_06
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/legacy-runtime
+        continue-on-error: true
+        if: always() && steps.legacy_runtime_05.outcome == 'success'
+      - name: legacy-runtime / Run runtime suite against legacy nginx
+        run: |
+          B="${BUILD_ROOT}/nginx-${LEGACY_NGINX_VERSION}/objs"
+          python3 ci/tools/check_legacy_http2_order.py \
+            --nginx-binary "$B/nginx" --port "$TEST_BASE_PORT"
+          python3 ci/tools/test_runtime.py \
+            --fault-injection \
+            --port "$TEST_BASE_PORT" \
+            --nginx-binary "$B/nginx" \
+            --module "$B/ngx_http_cache_turbo_module.so" \
+            --redis-server /usr/bin/redis-server \
+            --memcached-server /usr/bin/memcached
+
+        id: legacy_runtime_07
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/legacy-runtime
+        continue-on-error: true
+        if: always() && steps.legacy_runtime_06.outcome == 'success'
       - name: testkit-sanitizer / Reset previous check environment
         id: testkit_sanitizer_reset
         if: always() && steps.checkout.outcome == 'success'
@@ -2637,8 +2641,9 @@ jobs:
             compat_mainline_isolate compat_mainline_05 compat_mainline_06 compat_mainline_07 compat_stable_reset
             compat_stable_01 compat_stable_02 compat_stable_03 compat_stable_04 compat_stable_isolate compat_stable_05
             compat_stable_06 compat_stable_07 compat_angie_reset compat_angie_01 compat_angie_02 compat_angie_03
-            compat_angie_04 compat_angie_isolate compat_angie_05 compat_angie_06 compat_angie_07 memcheck_reset
-            memcheck_01 memcheck_02 memcheck_03 memcheck_04 memcheck_isolate memcheck_05 memcheck_06
+            compat_angie_04 compat_angie_isolate compat_angie_05 compat_angie_06 compat_angie_07
+            legacy_runtime_reset legacy_runtime_01 legacy_runtime_02 legacy_runtime_03 legacy_runtime_isolate
+            legacy_runtime_04 legacy_runtime_05 legacy_runtime_06 legacy_runtime_07
             testkit_sanitizer_reset testkit_sanitizer_01 testkit_sanitizer_02 testkit_sanitizer_03 testkit_sanitizer_04
             testkit_sanitizer_isolate testkit_sanitizer_05 testkit_sanitizer_06 testkit_sanitizer_07
             testkit_sanitizer_08 testkit_sanitizer_09 testkit_angie_reset testkit_angie_01 testkit_angie_02
@@ -2714,14 +2719,14 @@ jobs:
     # Fuzz part d only, so every part stays one FUZZ_JOBS=3 wave. Targets
     # run FUZZ_JOBS (3) at a time and each gets the full fuzz_seconds: 14400s
     # = 240m at the largest accepted input, plus 120m for setup and corpus
-    # merge, plus ASan soak repetitions 7..N (two at the default 8, about 47m),
+    # merge, plus ASan soak repetitions 7..N (two at the default 8, about 48m),
     # so more than 8 repetitions also take the long limit. Default and
     # scheduled runs (3600s; inputs.* is null on schedule, which compares as 0)
-    # get the modeled 6832s (fuzz-d wave 3678s of run 49029819379, two 1417s
-    # repetitions and a cold 300s ASan build) +50%.
+    # get the modeled 6789s (fuzz-d wave 3721s and the 148s ASan setup of run
+    # 49047289224, two 1450s repetitions; measured 6686s) +50%.
     # ci/tools/test_deep_lanes.py derives the wave count from the registry and
     # checks every branch.
-    timeout-minutes: ${{ (inputs.fuzz_seconds > 3600 || inputs.soak_iterations > 8) && 600 || 171 }}
+    timeout-minutes: ${{ (inputs.fuzz_seconds > 3600 || inputs.soak_iterations > 8) && 600 || 170 }}
     env:
       # Own band for the asan-last group; the next band clear of every
       # TEST_BASE_PORT and test-pinned port (lint-ci-ports.sh).

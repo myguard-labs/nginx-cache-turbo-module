@@ -31,7 +31,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 LANES = {
-    "D-soak": ["asan-soak", "legacy-runtime"],
+    "D-soak": ["asan-soak", "memcheck"],
     "D-fuzz-a": ["fuzz-a", "coverage", "asan-single"],
     "D-fuzz-b": ["fuzz-b", "scanbench", "clang-analyze"],
     "D-compat": [
@@ -39,7 +39,7 @@ LANES = {
         "compat-mainline",
         "compat-stable",
         "compat-angie",
-        "memcheck",
+        "legacy-runtime",
         "testkit-sanitizer",
         "testkit-angie",
         "scanners",
@@ -73,39 +73,57 @@ SOAK_COPIES = [group for group in SOAK_LANE if group != "asan-soak"]
 SUITE_STEP = "Run multi-worker fault-injection suite N times (fail-fast)"
 BENCH_PREFLIGHT = 'ci/tools/max-port.sh "$TEST_BASE_PORT"\n'
 # Measured group walls (seconds, first group step start to last group step end
-# plus that group's Post steps) of default Deep run 49029819379 on main
-# b8526425: the input of the 125m layout arithmetic.
+# plus that group's Post steps) of the default Deep runs 49029819379 (main
+# b8526425) and 49047289224 (main 9fdff510): the input of the 125m layout
+# arithmetic. Each group takes the larger of its two walls, so a group that
+# changes lanes carries its slowest observation (memcheck 683/792, legacy-runtime
+# 1204/1264, compat-angie 386/450, coverage 1281/1138, scanners 316/261, ...).
 MEASURED = {
-    "fuzz-a": 3660,
+    "fuzz-a": 3665,
     "coverage": 1281,
-    "fuzz-b": 3662,
-    "scanbench": 115,
-    "clang-analyze": 242,
+    "fuzz-b": 3715,
+    "scanbench": 172,
+    "clang-analyze": 254,
     "fuzz-c": 3679,
     "compat-mainline": 335,
-    "compat-stable": 402,
-    "compat-angie": 386,
-    "legacy-runtime": 1204,
-    "memcheck": 683,
-    "testkit-sanitizer": 206,
-    "testkit-angie": 177,
+    "compat-stable": 434,
+    "compat-angie": 450,
+    "legacy-runtime": 1264,
+    "memcheck": 792,
+    "testkit-sanitizer": 238,
+    "testkit-angie": 211,
     "scanners": 316,
-    "fuzz-d": 3678,
-    # One full-roster single-process ASan run, once (suite step 1207s).
-    "asan-single": 1289,
+    "fuzz-d": 3721,
+    # One full-roster single-process ASan run, once (suite step 1207s/1199s).
+    "asan-single": 1328,
 }
-# Observed multi-worker ASan repetition costs (suite step / repetitions) of run
-# 49029819379: 7838s / 6 in D-soak and 2834s / 2 in D-fuzz-b. The model charges
-# every repetition at the worst observed one; the PR #762 roster tail made the
-# old 9242s / 8 of run 46911893221 stale.
-SOAK_REP_OBSERVED = {"D-soak reps 1-6": 7838 / 6, "D-fuzz-b reps 7-8": 2834 / 2}
-SOAK_REPEAT = 1417
-# Group setup+post outside the suite step: asan-soak 54s plus D-soak's 101s abort
-# soak, asan-tail 81s (warm caches), both measured in run 49029819379; asan-last
-# has no measurement yet and is budgeted at a cold 300s build.
-SOAK_SETUP = {"asan-soak": 54 + 101, "asan-tail": 81, "asan-last": 300}
+# Observed multi-worker ASan repetition costs (suite step / repetitions) of runs
+# 49029819379 (7838s / 6 in D-soak, 2834s / 2 in D-fuzz-b) and 49047289224
+# (5716s / 4 in D-soak, 2791s / 2 in D-fuzz-b, 2806s / 2 in D-fuzz-d), plus the
+# slowest single repetition (iteration-marker wall) seen in either run:
+# 49047289224 repetition 2 at 1450s (others 1432, 1438, 1397, 1401, 1390, 1412,
+# 1394). The model charges every repetition at that worst one, not at a lane
+# average, because a lane's repetitions run back to back and the slowest one
+# repeats; the PR #762 roster tail made the old 9242s / 8 of run 46911893221
+# stale.
+SOAK_REP_OBSERVED = {
+    "49029819379 D-soak reps 1-6": 7838 / 6,
+    "49029819379 D-fuzz-b reps 7-8": 2834 / 2,
+    "49047289224 D-soak reps 1-4": 5716 / 4,
+    "49047289224 D-fuzz-b reps 5-6": 2791 / 2,
+    "49047289224 D-fuzz-d reps 7-8": 2806 / 2,
+    "49047289224 worst single rep (2)": 1450,
+}
+SOAK_REPEAT = 1450
+# Group setup+post outside the suite step, measured in run 49047289224 (group
+# wall minus suite step): asan-soak 5847 - 5716 = 131s plus D-soak's 102s abort
+# soak, asan-tail 2881 - 2791 = 90s, asan-last 2954 - 2806 = 148s (its first
+# measurement; replaces the 300s cold-build budget). Run 49029819379 had smaller
+# asan-soak (54 + 101) and asan-tail (81) setups.
+SOAK_SETUP = {"asan-soak": 131 + 102, "asan-tail": 90, "asan-last": 148}
 # Set up job, checkout, verdict, complete: the largest job-minus-groups residual
-# of run 49029819379 is 16s (D-compat), rounded up.
+# is 16s (D-compat, run 49029819379); run 49047289224 left 9-12s per lane (D-soak
+# 10s besides its abort soak), so 20s still bounds it.
 JOB_FIXED = 20
 TARGET_WALL = 125 * 60
 # Every lane's modeled default wall keeps at least this margin below the 125m
@@ -115,50 +133,58 @@ WALL_MARGIN = 5 * 60
 # at the default inputs (3600s fuzz, 8 soak repetitions), only from runs whose
 # group and repetition layout of that lane equals the current one. D-fuzz-b is
 # unchanged since scheduled 47519320963, manual 47338317924, manual 48038465302
-# (exact main 4803ba77) and manual 49029819379; WALL-125 changed the other four
-# lanes, whose older samples measured a retired layout (git history keeps them)
-# and whose estimate is the model until the first run of this layout.
+# (exact main 4803ba77), manual 49029819379 and manual 49047289224; D-fuzz-a
+# and D-fuzz-d keep the PR #764 layout that 49047289224 ran. CALIBRATE swapped
+# legacy-runtime (to D-compat) and memcheck (to D-soak), so D-soak's 7223s and
+# D-compat's 6356s of 49047289224 measured a retired layout (git history and
+# CALIBRATION_JOBS keep them); their estimate is the model until the first run
+# of this layout.
 LANE_SAMPLES = {
     "D-soak": {},
-    "D-fuzz-a": {},
+    "D-fuzz-a": {49047289224: 6140},
     "D-fuzz-b": {
         47519320963: 6452,
         47338317924: 6863,
         48038465302: 6063,
         49029819379: 6944,
+        49047289224: 7034,
     },
     "D-compat": {},
-    "D-fuzz-d": {},
+    "D-fuzz-d": {49047289224: 6686},
 }
-# Calibration: the raw job times of run 49029819379 under the layout it ran
-# (asan-soak 1-6 in D-soak, asan-tail 7-8 in D-fuzz-b, legacy-runtime in D-compat,
-# asan-single in D-fuzz-d). test_model_tracks_measured_jobs requires the model to
-# bound each of them from above by at most CALIBRATION_SLACK.
-CALIBRATION_RUN = 49029819379
+# Calibration: the raw job times of run 49047289224 under the PR #764 layout it
+# ran (asan-soak 1-4, abort soak and legacy-runtime in D-soak, asan-tail 5-6 in
+# D-fuzz-b, asan-last 7-8 in D-fuzz-d, memcheck in D-compat, asan-single in
+# D-fuzz-a). test_model_tracks_measured_jobs requires the model to bound each of
+# them from above by at most CALIBRATION_SLACK.
+CALIBRATION_RUN = 49047289224
 CALIBRATION_LANES = {
-    "D-soak": ["asan-soak"],
-    "D-fuzz-a": ["fuzz-a", "coverage"],
+    "D-soak": ["asan-soak", "legacy-runtime"],
+    "D-fuzz-a": ["fuzz-a", "coverage", "asan-single"],
     "D-fuzz-b": ["fuzz-b", "scanbench", "clang-analyze"],
     "D-compat": [
         "fuzz-c",
         "compat-mainline",
         "compat-stable",
         "compat-angie",
-        "legacy-runtime",
         "memcheck",
         "testkit-sanitizer",
         "testkit-angie",
         "scanners",
     ],
-    "D-fuzz-d": ["fuzz-d", "asan-single"],
+    "D-fuzz-d": ["fuzz-d"],
 }
-CALIBRATION_SOAK = {"asan-soak": ("D-soak", 6), "asan-tail": ("D-fuzz-b", 2)}
+CALIBRATION_SOAK = {
+    "asan-soak": ("D-soak", 4),
+    "asan-tail": ("D-fuzz-b", 2),
+    "asan-last": ("D-fuzz-d", 2),
+}
 CALIBRATION_JOBS = {
-    "D-soak": 8002,
-    "D-fuzz-a": 4952,
-    "D-fuzz-b": 6944,
-    "D-compat": 7404,
-    "D-fuzz-d": 4975,
+    "D-soak": 7223,
+    "D-fuzz-a": 6140,
+    "D-fuzz-b": 7034,
+    "D-compat": 6356,
+    "D-fuzz-d": 6686,
 }
 CALIBRATION_SLACK = 0.10
 # Timeout = estimate +50%, whole minutes up: ceil(1.5 * s / 60) = ceil(s / 40).
@@ -748,9 +774,10 @@ class DeepLanes(unittest.TestCase):
 
     def test_measured_layout_fits_target_wall(self):
         """Every lane fits 125m minus WALL_MARGIN with the recorded group walls;
-        the previous layout under the same constants does not, nor does the
-        original WALL-S1 destination (tail, coverage, scanbench, analyzer in
-        D-compat), so the estimate discriminates."""
+        the previous (PR #764, calibration) layout under the same constants
+        overruns that margin in D-soak, and the original WALL-S1 destination
+        (tail, coverage, scanbench, analyzer in D-compat) overruns 125m, so
+        the estimate discriminates."""
         for lane in LANES:
             wall = lane_estimate(lane)
             self.assertLessEqual(
@@ -760,7 +787,7 @@ class DeepLanes(unittest.TestCase):
             lane: lane_model(lane, CALIBRATION_LANES, CALIBRATION_SOAK)
             for lane in LANES
         }
-        self.assertGreater(previous["D-soak"], TARGET_WALL)
+        self.assertGreater(previous["D-soak"], TARGET_WALL - WALL_MARGIN)
         lanes = {lane: list(groups) for lane, groups in LANES.items()}
         moved = ("coverage", "scanbench", "clang-analyze")
         for group in moved:
