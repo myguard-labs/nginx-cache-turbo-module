@@ -14,6 +14,7 @@ The local runner models GitHub outcome guards; it does not run runtime checks.
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import os
@@ -30,6 +31,111 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 LANES = {
+    "D-soak": ["asan-soak", "legacy-runtime"],
+    "D-fuzz-a": ["fuzz-a", "coverage", "asan-single"],
+    "D-fuzz-b": ["fuzz-b", "scanbench", "clang-analyze"],
+    "D-compat": [
+        "fuzz-c",
+        "compat-mainline",
+        "compat-stable",
+        "compat-angie",
+        "memcheck",
+        "testkit-sanitizer",
+        "testkit-angie",
+        "scanners",
+    ],
+    "D-fuzz-d": ["fuzz-d"],
+}
+PARSER = argparse.ArgumentParser(description=__doc__)
+PARSER.add_argument(
+    "--workflow", type=Path, default=ROOT / ".github/workflows/ci-deep.yml"
+)
+PARSER.add_argument("--write-inventory", type=Path)
+ARGS, REST = PARSER.parse_known_args()
+WORKFLOW = yaml.safe_load(ARGS.workflow.read_text(encoding="utf-8"))
+MANIFEST = ROOT / "ci/tools/deep-check-inventory.json"
+# WALL-125: the 8 multi-worker ASan repetitions run as identical copies of the
+# asan-soak group that differ only in name and iteration selector: 1-4 in D-soak,
+# 5-6 (asan-tail) in D-fuzz-b and 7..N (asan-last) in D-fuzz-d, each after its
+# lane's fuzz wave. SOAK_SPLIT is (first, last) repetition; None = up to N.
+SOAK_HEAD = 4
+SOAK_SPLIT = {"asan-soak": (1, SOAK_HEAD), "asan-tail": (5, 6), "asan-last": (7, None)}
+SOAK_SELECTOR = {
+    "asan-soak": f'  [ "$i" -le {SOAK_HEAD} ] || continue\n',
+    "asan-tail": (
+        f'  [ "$i" -gt {SOAK_HEAD} ] || continue\n  [ "$i" -le 6 ] || continue\n'
+    ),
+    "asan-last": '  [ "$i" -gt 6 ] || continue\n',
+}
+SOAK_LANE = {"asan-soak": "D-soak", "asan-tail": "D-fuzz-b", "asan-last": "D-fuzz-d"}
+# Copies of asan-soak outside the inventory (checked by equivalence instead).
+SOAK_COPIES = [group for group in SOAK_LANE if group != "asan-soak"]
+SUITE_STEP = "Run multi-worker fault-injection suite N times (fail-fast)"
+BENCH_PREFLIGHT = 'ci/tools/max-port.sh "$TEST_BASE_PORT"\n'
+# Measured group walls (seconds, first group step start to last group step end
+# plus that group's Post steps) of default Deep run 49029819379 on main
+# b8526425: the input of the 125m layout arithmetic.
+MEASURED = {
+    "fuzz-a": 3660,
+    "coverage": 1281,
+    "fuzz-b": 3662,
+    "scanbench": 115,
+    "clang-analyze": 242,
+    "fuzz-c": 3679,
+    "compat-mainline": 335,
+    "compat-stable": 402,
+    "compat-angie": 386,
+    "legacy-runtime": 1204,
+    "memcheck": 683,
+    "testkit-sanitizer": 206,
+    "testkit-angie": 177,
+    "scanners": 316,
+    "fuzz-d": 3678,
+    # One full-roster single-process ASan run, once (suite step 1207s).
+    "asan-single": 1289,
+}
+# Observed multi-worker ASan repetition costs (suite step / repetitions) of run
+# 49029819379: 7838s / 6 in D-soak and 2834s / 2 in D-fuzz-b. The model charges
+# every repetition at the worst observed one; the PR #762 roster tail made the
+# old 9242s / 8 of run 46911893221 stale.
+SOAK_REP_OBSERVED = {"D-soak reps 1-6": 7838 / 6, "D-fuzz-b reps 7-8": 2834 / 2}
+SOAK_REPEAT = 1417
+# Group setup+post outside the suite step: asan-soak 54s plus D-soak's 101s abort
+# soak, asan-tail 81s (warm caches), both measured in run 49029819379; asan-last
+# has no measurement yet and is budgeted at a cold 300s build.
+SOAK_SETUP = {"asan-soak": 54 + 101, "asan-tail": 81, "asan-last": 300}
+# Set up job, checkout, verdict, complete: the largest job-minus-groups residual
+# of run 49029819379 is 16s (D-compat), rounded up.
+JOB_FIXED = 20
+TARGET_WALL = 125 * 60
+# Every lane's modeled default wall keeps at least this margin below the 125m
+# contract (D-compat varied by up to 15m between green runs).
+WALL_MARGIN = 5 * 60
+# Full lane job times (s, job start to completion incl. post) of green Deep runs
+# at the default inputs (3600s fuzz, 8 soak repetitions), only from runs whose
+# group and repetition layout of that lane equals the current one. D-fuzz-b is
+# unchanged since scheduled 47519320963, manual 47338317924, manual 48038465302
+# (exact main 4803ba77) and manual 49029819379; WALL-125 changed the other four
+# lanes, whose older samples measured a retired layout (git history keeps them)
+# and whose estimate is the model until the first run of this layout.
+LANE_SAMPLES = {
+    "D-soak": {},
+    "D-fuzz-a": {},
+    "D-fuzz-b": {
+        47519320963: 6452,
+        47338317924: 6863,
+        48038465302: 6063,
+        49029819379: 6944,
+    },
+    "D-compat": {},
+    "D-fuzz-d": {},
+}
+# Calibration: the raw job times of run 49029819379 under the layout it ran
+# (asan-soak 1-6 in D-soak, asan-tail 7-8 in D-fuzz-b, legacy-runtime in D-compat,
+# asan-single in D-fuzz-d). test_model_tracks_measured_jobs requires the model to
+# bound each of them from above by at most CALIBRATION_SLACK.
+CALIBRATION_RUN = 49029819379
+CALIBRATION_LANES = {
     "D-soak": ["asan-soak"],
     "D-fuzz-a": ["fuzz-a", "coverage"],
     "D-fuzz-b": ["fuzz-b", "scanbench", "clang-analyze"],
@@ -46,67 +152,15 @@ LANES = {
     ],
     "D-fuzz-d": ["fuzz-d", "asan-single"],
 }
-PARSER = argparse.ArgumentParser(description=__doc__)
-PARSER.add_argument(
-    "--workflow", type=Path, default=ROOT / ".github/workflows/ci-deep.yml"
-)
-PARSER.add_argument("--write-inventory", type=Path)
-ARGS, REST = PARSER.parse_known_args()
-WORKFLOW = yaml.safe_load(ARGS.workflow.read_text(encoding="utf-8"))
-MANIFEST = ROOT / "ci/tools/deep-check-inventory.json"
-# WALL-S1: ASan repetitions 1-6 stay in D-soak; 7..N run as an identical copy of
-# the asan-soak group appended to D-fuzz-b after its fuzz wave.
-SOAK_HEAD = 6
-SOAK_SELECTOR = {
-    "asan-soak": f'  [ "$i" -le {SOAK_HEAD} ] || continue\n',
-    "asan-tail": f'  [ "$i" -gt {SOAK_HEAD} ] || continue\n',
+CALIBRATION_SOAK = {"asan-soak": ("D-soak", 6), "asan-tail": ("D-fuzz-b", 2)}
+CALIBRATION_JOBS = {
+    "D-soak": 8002,
+    "D-fuzz-a": 4952,
+    "D-fuzz-b": 6944,
+    "D-compat": 7404,
+    "D-fuzz-d": 4975,
 }
-SOAK_LANE = {"asan-soak": "D-soak", "asan-tail": "D-fuzz-b"}
-SUITE_STEP = "Run multi-worker fault-injection suite N times (fail-fast)"
-BENCH_PREFLIGHT = 'ci/tools/max-port.sh "$TEST_BASE_PORT"\n'
-# Measured group walls (seconds, incl. post steps) from default Deep run
-# 46911893221 at 69a10c3: the input of the 125m layout arithmetic. One ASan
-# suite repetition = 9242s / 8; asan-soak setup+post excludes the suite and the
-# 102s abort soak. A tail group's setup is budgeted at a cold 300s build.
-MEASURED = {
-    "fuzz-a": 3692,
-    "coverage": 1037,
-    "fuzz-b": 3676,
-    "scanbench": 182,
-    "clang-analyze": 203,
-    "fuzz-c": 3689,
-    "compat-mainline": 307,
-    "compat-stable": 349,
-    "compat-angie": 393,
-    "legacy-runtime": 960,
-    "memcheck": 680,
-    "testkit-sanitizer": 108,
-    "testkit-angie": 97,
-    "scanners": 156,
-}
-# fuzz-d: measured group wall (steps plus Post restore) in Deep run 49029819379.
-MEASURED["fuzz-d"] = 3678
-# asan-single: one full-roster single-process ASan run, once, in D-fuzz-d.
-# Measured group wall (suite step 1207s plus build, checks and Post) in Deep run
-# 49029819379.
-ASAN_SINGLE = 1289
-MEASURED["asan-single"] = ASAN_SINGLE
-SOAK_REPEAT = 9242 / 8
-SOAK_SETUP = {"asan-soak": 59 + 102, "asan-tail": 300}
-JOB_FIXED = 10  # set up job, checkout, verdict, complete
-TARGET_WALL = 125 * 60
-# Full lane job times (s, job start to completion incl. post) of green Deep runs
-# at the default inputs (3600s fuzz, 8 soak repetitions): scheduled 47519320963,
-# manual 47338317924 and manual 48038465302 (exact main 4803ba77).
-LANE_SAMPLES = {
-    "D-soak": {47519320963: 7374, 47338317924: 7258, 48038465302: 6891},
-    "D-fuzz-a": {47519320963: 4889, 47338317924: 4890, 48038465302: 4545},
-    "D-fuzz-b": {47519320963: 6452, 47338317924: 6863, 48038465302: 6063},
-    "D-compat": {47519320963: 6887, 47338317924: 7682, 48038465302: 6290},
-}
-# D-fuzz-d: measured job time (job start to completion incl. post) of Deep run
-# 49029819379 on main b8526425 at the default inputs.
-LANE_SAMPLES["D-fuzz-d"] = {49029819379: 4975}
+CALIBRATION_SLACK = 0.10
 # Timeout = estimate +50%, whole minutes up: ceil(1.5 * s / 60) = ceil(s / 40).
 TIMEOUT_DIVISOR = 40
 DEFAULT_FUZZ = 3600
@@ -116,7 +170,17 @@ FUZZ_MAX = 14400  # "Select fuzz duration" rejects larger inputs.
 # the budgets are proven for (1.5x the default); SOAK_MAX is derived from this
 # grid and test_soak_iterations_cap_is_validated_and_fits checks every value in
 # 0..SOAK_MAX against the lane limits.
-SOAK_CHECKED = (0, 1, SOAK_HEAD, SOAK_HEAD + 1, DEFAULT_SOAK, DEFAULT_SOAK + 1, 12)
+SOAK_CHECKED = (
+    0,
+    1,
+    SOAK_HEAD,
+    SOAK_HEAD + 1,
+    6,
+    7,
+    DEFAULT_SOAK,
+    DEFAULT_SOAK + 1,
+    12,
+)
 SOAK_MAX = max(SOAK_CHECKED)
 FUZZ_CHECKED = (0, 1, DEFAULT_FUZZ - 1, DEFAULT_FUZZ, DEFAULT_FUZZ + 1, FUZZ_MAX)
 FUZZ_LANES = {"D-fuzz-a": "a", "D-fuzz-b": "b", "D-compat": "c", "D-fuzz-d": "d"}
@@ -378,11 +442,6 @@ def timeout_minutes(value, inputs):
     return int(long_limit) if hit else int(short_limit)
 
 
-def default_timeout(lane):
-    """Largest measured job time +50%, in whole minutes rounded up."""
-    return -(-max(LANE_SAMPLES[lane].values()) // TIMEOUT_DIVISOR)
-
-
 def soak_repetitions(iterations):
     """Repetitions each real soak selector runs for SOAK_ITERATIONS."""
     counts = {}
@@ -396,29 +455,50 @@ def soak_repetitions(iterations):
     return counts
 
 
+def lane_model(lane, lanes, soak):
+    """Modeled wall (s) of one lane: JOB_FIXED plus the measured group walls
+    plus, per soak group ``{group: (home lane, repetitions)}`` homed here, its
+    setup and one worst measured repetition each."""
+    wall = JOB_FIXED + sum(
+        MEASURED[group] for group in lanes[lane] if group not in SOAK_SETUP
+    )
+    for group, (home, reps) in soak.items():
+        if home == lane:
+            wall += SOAK_SETUP[group] + reps * SOAK_REPEAT
+    return wall
+
+
+def lane_wall(lane, lanes, soak_lanes, iterations=DEFAULT_SOAK):
+    """Modeled wall (s) of one lane, repetitions counted by the real selectors."""
+    reps = soak_repetitions(iterations)
+    return lane_model(
+        lane, lanes, {group: (home, reps[group]) for group, home in soak_lanes.items()}
+    )
+
+
+@functools.cache
+def lane_estimate(lane):
+    """Default-input job time (s): the largest measured job of the current
+    layout, never below the current model."""
+    return max(
+        [lane_wall(lane, LANES, SOAK_LANE), *LANE_SAMPLES[lane].values()]
+    )
+
+
+def default_timeout(lane):
+    """Estimated job time +50%, in whole minutes rounded up."""
+    return -(-lane_estimate(lane) // TIMEOUT_DIVISOR)
+
+
 def lane_work(lane, waves, seconds, reps, base):
-    """Measured maximum job time (s) moved to other inputs: each fuzz wave
-    runs ``seconds`` instead of the default and each soak repetition the lane
-    gains or loses costs one measured repetition."""
-    work = max(LANE_SAMPLES[lane].values()) + waves * (seconds - DEFAULT_FUZZ)
+    """Estimated job time (s) moved to other inputs: each fuzz wave runs
+    ``seconds`` instead of the default and each soak repetition the lane gains
+    or loses costs one worst measured repetition."""
+    work = lane_estimate(lane) + waves * (seconds - DEFAULT_FUZZ)
     for group, home in SOAK_LANE.items():
         if home == lane:
             work += (reps[group] - base[group]) * SOAK_REPEAT
     return work
-
-
-def lane_wall(lane, lanes, soak_lanes, iterations=8):
-    """Estimated wall (s) of one lane from the measured group walls."""
-    wall = JOB_FIXED + sum(
-        MEASURED[group] for group in lanes[lane] if group not in SOAK_SELECTOR
-    )
-    with tempfile.TemporaryDirectory() as tmp:
-        soak_stubs(Path(tmp))
-        for group, home in soak_lanes.items():
-            if home == lane:
-                _, lines = run_soak_suite(group, iterations, Path(tmp))
-                wall += SOAK_SETUP[group] + len(lines) * SOAK_REPEAT
-    return wall
 
 
 class DeepLanes(unittest.TestCase):
@@ -558,9 +638,9 @@ class DeepLanes(unittest.TestCase):
             self.assertIn("--fault-injection", arguments)
 
     def test_split_soak_inventory_and_failure(self):
-        """Repetitions 1-6 run in D-soak, 7..N in D-fuzz-b: together exactly 1..N
-        with unchanged sanitizer, leak and suite arguments; a failing suite fails
-        its step in either lane."""
+        """Repetitions 1-4 run in D-soak, 5-6 in D-fuzz-b and 7..N in D-fuzz-d:
+        together exactly 1..N in order with unchanged sanitizer, leak and suite
+        arguments; a failing suite fails its step in every lane."""
         for group in SOAK_SELECTOR:
             step = next(s for s in soak_group(group) if s["name"].endswith(SUITE_STEP))
             self.assertEqual(
@@ -578,7 +658,7 @@ class DeepLanes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             soak_stubs(root)
-            for count in (0, 1, 6, 7, 8, 9):
+            for count in sorted({*SOAK_CHECKED, 2, 3, 10, 11}):
                 seen = []
                 for group in SOAK_SELECTOR:
                     with self.subTest(count=count, group=group):
@@ -586,11 +666,9 @@ class DeepLanes(unittest.TestCase):
                         self.assertEqual(
                             result.returncode, 0, result.stdout + result.stderr
                         )
-                        expected = (
-                            min(count, SOAK_HEAD)
-                            if group == "asan-soak"
-                            else max(0, count - SOAK_HEAD)
-                        )
+                        first, last = SOAK_SPLIT[group]
+                        top = count if last is None else min(count, last)
+                        expected = max(0, top - first + 1)
                         self.assertEqual(len(lines), expected)
                         for line in lines:
                             self.assertIn("--fault-injection --sanitizer", line)
@@ -606,12 +684,10 @@ class DeepLanes(unittest.TestCase):
                 self.assertEqual(list(map(int, seen)), list(range(1, count + 1)))
 
     def test_split_setup_and_invocations_are_equivalent(self):
-        """The tail group is the asan-soak group with only its name and the
+        """Each copy is the asan-soak group with only its name and its
         complementary iteration selector changed."""
         original = soak_group("asan-soak")
-        relocated = soak_group("asan-tail")
         self.assertEqual(len(original), 9)
-        self.assertEqual(len(relocated), len(original))
 
         def normalized(step, group):
             step = json.loads(json.dumps(step))
@@ -619,35 +695,72 @@ class DeepLanes(unittest.TestCase):
                 step["run"] = step["run"].replace(SOAK_SELECTOR[group], "")
             return (
                 json.dumps(step, sort_keys=True)
-                .replace("asan_tail", "asan_soak")
-                .replace("asan-tail", "asan-soak")
+                .replace(group.replace("-", "_"), "asan_soak")
+                .replace(group, "asan-soak")
             )
 
-        for left, right in zip(original, relocated, strict=True):
-            self.assertEqual(
-                normalized(left, "asan-soak"), normalized(right, "asan-tail")
-            )
+        for group in SOAK_COPIES:
+            relocated = soak_group(group)
+            self.assertEqual(len(relocated), len(original), group)
+            for left, right in zip(original, relocated, strict=True):
+                self.assertEqual(normalized(left, "asan-soak"), normalized(right, group))
 
     def test_split_tail_runs_after_the_fuzz_wave(self):
-        """Steps run sequentially: the tail starts only after the FUZZ_JOBS=3
-        fuzz wave has returned, so the lane keeps at most three processes."""
-        steps = WORKFLOW["jobs"]["D-fuzz-b"]["steps"]
-        names = [s["name"] for s in steps]
-        fuzz = names.index("fuzz-b / Fuzz targets concurrently")
-        self.assertEqual(steps[fuzz]["env"]["FUZZ_JOBS"], "3")
-        tail = [i for i, n in enumerate(names) if n.startswith("asan-tail / ")]
-        self.assertTrue(tail)
-        self.assertGreater(min(tail), fuzz)
-        self.assertEqual(tail, list(range(min(tail), max(tail) + 1)))
-        self.assertEqual(names[max(tail) + 1], "Lane verdict")
+        """Steps run sequentially: each copy starts only after its lane's
+        FUZZ_JOBS=3 fuzz wave has returned, so the lane keeps at most three
+        processes, and is the lane's last group."""
+        for group in SOAK_COPIES:
+            lane = SOAK_LANE[group]
+            steps = WORKFLOW["jobs"][lane]["steps"]
+            names = [s["name"] for s in steps]
+            fuzz = next(
+                i for i, n in enumerate(names) if n.endswith(" / Fuzz targets concurrently")
+            )
+            self.assertEqual(steps[fuzz]["env"]["FUZZ_JOBS"], "3")
+            tail = [i for i, n in enumerate(names) if n.startswith(group + " / ")]
+            self.assertTrue(tail, group)
+            self.assertGreater(min(tail), fuzz)
+            self.assertEqual(tail, list(range(min(tail), max(tail) + 1)))
+            self.assertEqual(names[max(tail) + 1], "Lane verdict")
+
+    def test_model_tracks_measured_jobs(self):
+        """The model reproduces the last measured run under the layout it ran:
+        every lane's modeled job time bounds the measured one from above by at
+        most CALIBRATION_SLACK, and one repetition costs at least the worst
+        observed one, so stale inputs cannot pass the fit check vacuously."""
+        self.assertEqual(set(CALIBRATION_JOBS), set(LANES))
+        self.assertEqual(
+            sorted(g for groups in CALIBRATION_LANES.values() for g in groups),
+            sorted(g for groups in LANES.values() for g in groups),
+        )
+        for lane, measured in CALIBRATION_JOBS.items():
+            with self.subTest(lane=lane, run=CALIBRATION_RUN):
+                model = lane_model(lane, CALIBRATION_LANES, CALIBRATION_SOAK)
+                self.assertGreaterEqual(model, measured, f"model {model:.0f}s")
+                self.assertLessEqual(
+                    model, measured * (1 + CALIBRATION_SLACK), f"model {model:.0f}s"
+                )
+        self.assertGreaterEqual(SOAK_REPEAT, max(SOAK_REP_OBSERVED.values()))
+        # A lane sample of the current layout bounds the estimate from below.
+        for lane, samples in LANE_SAMPLES.items():
+            for run, seconds in samples.items():
+                self.assertGreaterEqual(lane_estimate(lane), seconds, f"{lane} {run}")
 
     def test_measured_layout_fits_target_wall(self):
-        """Every lane fits 125m with the recorded group walls; the original
-        WALL-S1 destination (tail, coverage, scanbench, analyzer in D-compat)
-        does not, so the estimate discriminates."""
-        walls = {lane: lane_wall(lane, LANES, SOAK_LANE) for lane in LANES}
-        for lane, wall in walls.items():
-            self.assertLessEqual(wall, TARGET_WALL, f"{lane}: {wall / 60:.1f}m")
+        """Every lane fits 125m minus WALL_MARGIN with the recorded group walls;
+        the previous layout under the same constants does not, nor does the
+        original WALL-S1 destination (tail, coverage, scanbench, analyzer in
+        D-compat), so the estimate discriminates."""
+        for lane in LANES:
+            wall = lane_estimate(lane)
+            self.assertLessEqual(
+                wall, TARGET_WALL - WALL_MARGIN, f"{lane}: {wall / 60:.1f}m"
+            )
+        previous = {
+            lane: lane_model(lane, CALIBRATION_LANES, CALIBRATION_SOAK)
+            for lane in LANES
+        }
+        self.assertGreater(previous["D-soak"], TARGET_WALL)
         lanes = {lane: list(groups) for lane, groups in LANES.items()}
         moved = ("coverage", "scanbench", "clang-analyze")
         for group in moved:
@@ -655,9 +768,7 @@ class DeepLanes(unittest.TestCase):
                 if group in groups:
                     groups.remove(group)
         lanes["D-compat"].extend(moved)
-        compat = lane_wall(
-            "D-compat", lanes, {**SOAK_LANE, "asan-tail": "D-compat"}
-        )
+        compat = lane_wall("D-compat", lanes, {**SOAK_LANE, "asan-tail": "D-compat"})
         self.assertGreater(compat, TARGET_WALL)
 
     def test_benchmark_port_and_collision_failure(self):
@@ -820,7 +931,8 @@ class DeepLanes(unittest.TestCase):
     def assert_lane_timeouts(self, limits, waves):
         """Default and scheduled runs get exactly the measured estimate +50%;
         every other accepted input gets at least its work +50% and, past 3600s,
-        today's floor of one wave per part plus 120m (lane b +45m soak tail)."""
+        today's floor of one wave per part plus 120m (+45m in a lane that runs a
+        soak copy)."""
         for lane in LANES:
             for name, inputs in (
                 ("schedule", {}),
@@ -852,7 +964,7 @@ class DeepLanes(unittest.TestCase):
                     )
                     if seconds > DEFAULT_FUZZ and lane in FUZZ_LANES:
                         floor = waves[lane] * seconds / 60 + 120
-                        if lane == SOAK_LANE["asan-tail"]:
+                        if lane in {SOAK_LANE[group] for group in SOAK_COPIES}:
                             floor += 45
                         self.assertGreaterEqual(limit, floor, f"{lane}: {inputs}")
 
@@ -1276,7 +1388,8 @@ class DeepLanes(unittest.TestCase):
 
     def test_asan_single_runs_under_hang_guard_with_upload(self):
         """The moved single-process tail keeps asan.yml's hang guard and capture upload."""
-        steps = WORKFLOW["jobs"]["D-fuzz-d"]["steps"]
+        lane = next(lane for lane, groups in LANES.items() if "asan-single" in groups)
+        steps = WORKFLOW["jobs"][lane]["steps"]
         run = next(s for s in steps if s.get("id") == "asan_single_07")
         self.assertIn(
             "CT_HANG_HARD_SECONDS=3000 bash ci/tools/ci-hang-guard.sh 2700", run["run"]

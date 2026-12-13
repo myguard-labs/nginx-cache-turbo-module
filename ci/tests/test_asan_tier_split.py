@@ -205,7 +205,7 @@ class DeepSuperset(unittest.TestCase):
         multi = [c for c in calls if "--sanitizer" in c[2]]
         self.assertEqual(len(single), 1)
         self.assertEqual(len(single) + len(multi), len(calls))
-        self.assertEqual(sorted(j for j, _, _ in multi), ["D-fuzz-b", "D-soak"])
+        self.assertEqual(sorted(j for j, _, _ in multi), ["D-fuzz-b", "D-fuzz-d", "D-soak"])
         for _, _, command in single:
             self.assertNotIn("--sanitizer", command)
         for _, _, command in multi:
