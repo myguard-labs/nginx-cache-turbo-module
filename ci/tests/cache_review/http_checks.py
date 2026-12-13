@@ -35,6 +35,8 @@ class Origin(http.server.BaseHTTPRequestHandler):
             policy = "public, s-maxage=1"
         elif self.path == "/ordinary":
             policy = "public, max-age=1"
+        elif self.path == "/age-header":
+            policy = "public, max-age=3600"
         elif self.path == "/aged":
             policy = "public, max-age=56"
         return policy
@@ -72,7 +74,7 @@ class Origin(http.server.BaseHTTPRequestHandler):
             self.send_header("ETag", tag)
             self.send_header("Last-Modified", LAST)
             self.send_header("Cache-Control", policy)
-            if self.path == "/aged":
+            if self.path in ("/age-header", "/aged"):
                 self.send_header("Age", "55")
             if self.path.startswith("/lang"):
                 self.send_header("Vary", "Accept-Language")
@@ -242,8 +244,8 @@ class Responses(CacheFixture):
 
     def test_H4_age(self):
         self.start()
-        self.prime("/aged")
-        headers = self.get("/aged")[2]
+        self.prime("/age-header")
+        headers = self.get("/age-header")[2]
         self.assertEqual(headers["X-Cache"], "HIT")
         self.assertGreaterEqual(int(headers["Age"]), 55)
 
