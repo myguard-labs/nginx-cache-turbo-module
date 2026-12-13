@@ -39,19 +39,24 @@ class Origin(http.server.BaseHTTPRequestHandler):
             policy = "public, max-age=56"
         return policy
 
+    def burst_ready(self, state, count):
+        if self.path == "/burst/control":
+            if count > 1:
+                state.overlap.set()
+            return state.overlap.wait(timeout=4)
+        if self.path.startswith("/burst"):
+            time.sleep(0.02)
+            return state.release_fill.wait(timeout=5)
+        return True
+
     def do_GET(self):
         state = self.server
         with state.lock:
             state.calls[self.path] += 1
             count = state.calls[self.path]
-        if self.path == "/burst/control":
-            if count > 1:
-                state.overlap.set()
-            elif not state.overlap.wait(timeout=4):
-                self.send_error(504, "No second unlocked request reached the origin")
-                return
-        elif self.path.startswith("/burst"):
-            time.sleep(0.02)
+        if not self.burst_ready(state, count):
+            self.send_error(504, "Timed out waiting for overlapping requests")
+            return
         body = "A"
         if self.path == "/changed" and count > 1:
             body = "B"
@@ -89,6 +94,7 @@ class CacheFixture(unittest.TestCase):
         self.origin.down = False
         self.origin.lock = threading.Lock()
         self.origin.overlap = threading.Event()
+        self.origin.release_fill = threading.Event()
         self.addCleanup(self.origin.server_close)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -451,16 +457,23 @@ class Bursts(CacheFixture):
             for i in range(3):
                 key = f"/burst/{i}"
                 before = self._waits()
-                first = list(pool.map(request, [key] * 32))
-                self.assertGreater(
-                    self._waits(), before, "No client waited on a cold fill"
-                )
+                self.origin.release_fill.clear()
+                try:
+                    pending = [pool.submit(request, key) for _ in range(32)]
+                    deadline = time.monotonic() + 3
+                    while self._waits() <= before:
+                        if time.monotonic() >= deadline:
+                            self.fail(f"No lock waiter observed for {key} within 3s")
+                        time.sleep(0.005)
+                finally:
+                    self.origin.release_fill.set()
+                first = [future.result() for future in pending]
                 self.assertEqual(self.origin.calls[key], 1)
                 self.assertEqual(sum(hit == "HIT" for hit, _ in first), 31)
                 repeat = list(pool.map(request, [key] * 32))
                 self.assertEqual(sum(hit == "HIT" for hit, _ in repeat), 32)
                 self.assertEqual(self.origin.calls[key], 1)
                 print(
-                    "20ms origin, cold burst median (ms)",
+                    "Gated origin (at least 20ms), cold burst median (ms)",
                     round(sorted(ms for _, ms in first)[15] * 1000, 1),
                 )
