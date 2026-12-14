@@ -199,7 +199,8 @@ m = re.search(r'ngx_http_cache_turbo_backend_names\[\]\s*=\s*\{(.*?)\n\};',
 if not m:
     print("✗ could not locate ngx_http_cache_turbo_backend_names[]",
           file=sys.stderr); sys.exit(1)
-names = set(re.findall(r'\{\s*"([a-z0-9]+)"', m.group(1)))
+name_pattern = r'[a-z0-9]+(?:-[a-z0-9]+)*'
+names = set(re.findall(r'\{\s*"(' + name_pattern + r')"', m.group(1)))
 
 # Each diagnostic is a run of adjacent string literals; concatenate then split.
 diags = re.findall(r'"unknown cache_turbo_backend((?:[^;]|\n)*?);', src) + \
@@ -217,7 +218,10 @@ for i, d in enumerate(diags):
     # report every name as missing. The surrounding C tokens (%V, want, the
     # separator prose) are harmless here: this only tests that each accepted
     # name APPEARS, never that nothing else does.
-    listed = set(re.findall(r'\b([a-z0-9]+)\b', d))
+    # Keep hyphenated aliases intact; splitting them into separate words
+    # lets a diagnostic omit "calibre-web" while "calibre" and "web"
+    # elsewhere satisfy the membership check.
+    listed = set(re.findall(r'\b(' + name_pattern + r')\b', d))
     missing = names - listed
     if missing:
         print(f"✗ diagnostic #{i + 1} does not list: {', '.join(sorted(missing))} "
