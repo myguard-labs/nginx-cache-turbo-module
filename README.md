@@ -304,10 +304,10 @@ answers:
   RAM-speed and never leaves the worker. This is where SWR / single-flight /
   LRU eviction live. Per-box.
 - **L2 — Redis (optional, `cache_turbo_redis`).** A tier *shared by every nginx
-  box*. Touched only on an L1 **miss** (one `GET`) and on store (async
-  write-through) — never on an L1 hit. So one box warming a page warms the whole
-  fleet, and a restarted box refills from Redis instead of stampeding the
-  origin.
+  box*. L2 fetches object or marker data when needed, including an optional
+  check of an aged warm marker; stores use async write-through. Ordinary L1 hits
+  stay local. So one box warming a page warms the whole fleet, and a restarted
+  box refills from Redis instead of stampeding the origin.
   The L2 key — and every purge index that points at it (variant index, tag
   index)
   — is kept for the **full retention window**, `max(stale window, stale-if-error
@@ -527,14 +527,26 @@ http {
 
         location / {
             cache_turbo       ct;        # turn caching on, use zone "ct"
-            cache_turbo_valid 10s;       # a copy is "fresh" for 10s
             proxy_pass http://127.0.0.1:8080;   # your slow backend
         }
     }
 }
 ```
 
-That's the whole config. With just `cache_turbo ct;` the default key is the
+The cache needs a zone, a cache selection, and an origin. The fresh TTL
+defaults to `60s`. Auto-Vary, cold-miss locking, and background update default
+to `on`. Auto-Vary honors the origin's response
+`Vary`. Leave these defaults inherited unless you have an intentional local
+policy. A directive set in a nested location overrides the inherited value.
+A cache preset supplies defaults for its own knobs, and explicit directives
+still take precedence. To choose a shorter fresh TTL, add this optional line to
+the location:
+
+```nginx
+cache_turbo_valid 10s;
+```
+
+With just `cache_turbo ct;` the default key is the
 Host header (`r->headers_in.server` — the validated Host, or matched
 server_name) plus the raw unparsed request URI (path + raw query string, **no
 decoding, no normalization**) — not the nginx `$host$uri$query_string`
@@ -812,10 +824,18 @@ vary, the module records a tiny *vary marker* in L1 and stores the body under a
 secondary *variant* key; later requests read the marker and resolve straight to
 their variant. The base slot stays empty for varied URLs, so a node that hasn't
 learned the `Vary` yet simply misses to origin — it never serves the wrong
-variant. With Redis or memcached configured, an L1 marker miss or stale marker
-can consult the shared L2 mirror before going to origin, allowing a cold node
-to recover an already-known variant. Without L2, the cold-node miss is
-intentional and safe. On by default.
+variant. With Redis or memcached configured, a cold/evicted L1 marker can
+fetch the shared L2 marker to recover an already-known variant. A warm L1
+marker normally resolves directly. With `cache_turbo_vary_marker_revalidate`
+enabled, an eligible marker at least that many seconds old triggers an L2
+marker `GET` before the L1 serve. The request can wait for the lookup and fall
+back to a usable L1 object if the check cannot launch or fails. If L1 cannot
+serve the object, the request can issue a separate L2 `GET` for it. The initial
+lookup can issue zero, one, or two L2 `GET`s. A request waiting for another
+worker to fill a cold key can issue additional object `GET`s as it polls L2.
+Without L2, the cold-marker miss is intentional and safe. `cache_turbo_auto_vary
+off` ignores response `Vary` and never reads markers; an object miss can still
+fetch from L2. Auto-Vary is on by default.
 
 > **`Vary: Accept-Encoding` is collapsed automatically.** The module captures
 > the **identity** (uncompressed) body — its body filter runs *above*
@@ -902,8 +922,10 @@ cache_turbo_backend    wordpress;          # one or more: wordpress woocommerce 
                                            # magento ghost
 ```
 
-**Every preset is opt-in — name the backends you actually run.** They **stack**,
-and spaces and `|` are interchangeable separators:
+**Every preset is opt-in — name the backends you actually run.** Select a
+supported name such as `wordpress` or `wordpress woocommerce`; `auto` and
+`generic` are not preset names and are rejected by configuration. Named presets
+**stack**, and spaces and `|` are interchangeable separators:
 
 ```nginx
 cache_turbo_backend wordpress woocommerce;      # the same thing,
@@ -2461,11 +2483,11 @@ halvings.
 
 ## What autotune actually tunes
 
-`cache_turbo_autotune on` makes the cache **load-adaptive**: every 30s it
-measures the window's average backend regeneration cost and hit-rate, and when
-the origin is genuinely under load it dials three things — then relaxes them the
-first quiet window. Off by default; the freshness contract you configured is
-never relaxed.
+`cache_turbo_autotune on` evaluates backend regeneration cost and hit-rate on a
+30-second cadence. A sufficiently sampled window under load can adjust `beta`,
+the stale window, and `lock_ttl`. If a window has too few requests or no cost
+sample, autotune retains its previous verdict. A fresh zone continues using its
+configured beta until it has enough data. Autotune is off by default.
 
 | What it tunes | Under load | Bounded by | Touches freshness? |
 | --- | --- | --- | --- |
@@ -2476,13 +2498,9 @@ never relaxed.
 The load factor is published per-zone as `cache_turbo_autotuned_load` (×1000;
 `1000` = baseline / not under load, up to `4000`). It is derived from the same
 cost signal as beta — `1×` at the moderate-load threshold, rising with a slower
-origin, hard-capped at `4×` — and **snaps back to `1000`** the first interval
-the
-backend is no longer under load (low cost *or* a healthy hit-rate). So a traffic
-spike that overwhelms the origin transparently buys the cache more stale-serving
-headroom and tighter dogpile control, and it all reverts automatically once the
-spike passes. What it will **never** do is extend the *fresh* TTL — a client is
-never told "fresh" about content older than your `cache_turbo_valid` contract.
+origin, hard-capped at `4×`. A sufficiently sampled window that does not meet
+the load thresholds resets beta to its configured preset and the load factor to
+`1000`. The fresh TTL continues to follow your configured freshness policy.
 
 > Load-adaptation is folded into `cache_turbo_autotune on` — turning autotune
 > on enables all three. If you want *only* beta tuning with a rock-fixed stale
@@ -2795,9 +2813,9 @@ http {
             cache_turbo_require_header    X-GraphQL-Cacheable;          # store ONLY if origin affirms
 
             # ── Vary handling ───────────────────────────────────────────
-            cache_turbo_auto_vary         on;        # off = ignore response Vary (old Vary-blind behavior)
+            cache_turbo_auto_vary         on;        # default; off ignores response Vary
             cache_turbo_vary_ignore       X-Device;  # optional Vary axis ignore
-            cache_turbo_vary_marker_revalidate 2s;    # L2 marker revalidation interval
+            cache_turbo_vary_marker_revalidate 2;      # integer seconds; 0 disables
 
             # ── tags: local purge-by-tag (Redis) + downstream CDN sync ──
             cache_turbo_tag               $upstream_http_x_cache_tags;  # purge-by-tag index needs cache_turbo_redis
@@ -2898,9 +2916,9 @@ http {
 | `cache_turbo_breaker_window TIME` | `server`, `location` | `10s` | The rolling window failures are counted over. `0` disables the breaker (a threshold with no window is meaningless), same as `cache_turbo_breaker_threshold 0`. |
 | `cache_turbo_breaker_open TIME` | `server`, `location` | `30s` | How long an OPEN breaker lasts before promoting exactly one request to probe the origin. **`0` is a hard config error, not a disable** — `open_for > 0` is what lets an OPEN breaker ever reopen; `0` would wedge it OPEN permanently (no probe promoted, and with no origin contact while OPEN, no success can ever close it either). To disable the breaker use `cache_turbo_breaker off`, `cache_turbo_breaker_threshold 0`, or `cache_turbo_breaker_window 0` instead. |
 | `cache_turbo_breaker_retry_after TIME` | `server`, `location` | `cache_turbo_breaker_open`'s effective value | Advisory `Retry-After` seconds sent with the breaker's `503`. Left unset, it tracks the effective `cache_turbo_breaker_open` so the hint matches the actual next-probe timing; set explicitly to override. |
-| `cache_turbo_autotune on` | `server`, `location` | `off` | Adapt to live backend load. Auto-picks `beta` from the measured regen latency (clamped to the preset's band) **and**, under sustained load, widens two knobs by a load factor (≤4×): the **serveable stale window** (serve stale longer before a hard miss) and the **single-flight `lock_ttl`** (collapse more requests onto one regen). The **fresh** TTL is never touched — the freshness contract you set is unchanged; only the best-effort stale grace and dogpile window stretch, and they snap back the first quiet window. Recomputes on a fixed 30s cadence. See [What autotune does](#what-autotune-actually-tunes). |
-| `cache_turbo_redis DSN [opts...]` | `http`, `server`, `location` | — | Add a shared **L2 Redis** tier. `DSN` is `redis://[user:pass@]host:port/db` (or bare `host:port`); `rediss://` = TLS. Write-through on store; one sync `GET` on an L1 miss (never on an L1 hit). Opts: `prefix=` (`ct:`, non-empty, printable ASCII without spaces or control characters, \<=186 bytes), `timeout=` (`250ms`), `connect_backoff=` (`2s`; `0` disables connection-failure backoff), `password=`, `user=`, `db=`, `tls=on\|off`, `tls_verify=on\|off` (default on), `tls_ca=<file>`, `tls_name=<host>`, `keepalive=N` (idle conns to pool per worker, `0`=off), `keepalive_timeout=` (`60s`), `scan_deadline=` (`30s`; wall-clock ceiling on one paginated L2 walk -- both `?all=1` SCAN and `?tag=` SSCAN -- checked at every page boundary alongside the fixed page cap — a backend that always returns a non-zero cursor otherwise parks the request for up to the page cap's worth of pages; `0` disables it, page-cap-only). Pooled conns are reused only within the same db/credentials/TLS context. **`keepalive=`/`keepalive_timeout=` are honoured per connection profile — each distinct backend gets its own per-worker pool sized from its own location (soft cap 16 profiles/worker).** Native client, no hiredis. |
-| `cache_turbo_memcached HOST:PORT [opts...]` | `http`, `server`, `location` | — | Add a shared **L2 memcached** tier (alternative to `cache_turbo_redis`, mutually exclusive with it). Write-through on store; one sync `get` on an L1 miss. Opts: `prefix=` (`ct:`, non-empty, printable ASCII without spaces or control characters, \<=186 bytes — a space or control byte would split the delimiter-framed memcached command, so it is refused at config time), `timeout=` (`250ms`), `connect_backoff=` (`2s`; `0` disables connection-failure backoff), `keepalive=N` (idle conns to pool per worker, `0`=off), `keepalive_timeout=` (`60s`). Pooled conns are keyed by peer address (memcached has no db/credentials/TLS) and only re-pooled when the previous reply framed cleanly at a boundary. No tags / `?all` / cross-node lock (memcached lacks sorted sets, `SCAN`, atomic `SET-NX`); 1 MiB value cap. Native client, no libmemcached. |
+| `cache_turbo_autotune on` | `server`, `location` | `off` | Re-evaluate on a 30s cadence. With enough requests and at least one regeneration-cost sample, adapts `beta` and can widen the stale window and `lock_ttl` under load. A sufficiently sampled window without load resets beta to the configured preset and load factor to baseline; a sparse window retains the prior verdict. The fresh TTL is unchanged. See [What autotune actually tunes](#what-autotune-actually-tunes). |
+| `cache_turbo_redis DSN [opts...]` | `http`, `server`, `location` | — | Add a shared **L2 Redis** tier. `DSN` is `redis://[user:pass@]host:port/db` (or bare `host:port`); `rediss://` = TLS. Write-through on store. L2 can read the marker and the cached object separately. See [Auto-Vary](#auto-vary-read-the-response-vary). Opts: `prefix=` (`ct:`, non-empty, printable ASCII without spaces or control characters, \<=186 bytes), `timeout=` (`250ms`), `connect_backoff=` (`2s`; `0` disables connection-failure backoff), `password=`, `user=`, `db=`, `tls=on\|off`, `tls_verify=on\|off` (default on), `tls_ca=<file>`, `tls_name=<host>`, `keepalive=N` (idle conns to pool per worker, `0`=off), `keepalive_timeout=` (`60s`), `scan_deadline=` (`30s`; wall-clock ceiling on one paginated L2 walk -- both `?all=1` SCAN and `?tag=` SSCAN -- checked at every page boundary alongside the fixed page cap — a backend that always returns a non-zero cursor otherwise parks the request for up to the page cap's worth of pages; `0` disables it, page-cap-only). Pooled conns are reused only within the same db/credentials/TLS context. **`keepalive=`/`keepalive_timeout=` are honoured per connection profile — each distinct backend gets its own per-worker pool sized from its own location (soft cap 16 profiles/worker).** Native client, no hiredis. |
+| `cache_turbo_memcached HOST:PORT [opts...]` | `http`, `server`, `location` | — | Add a shared **L2 memcached** tier (alternative to `cache_turbo_redis`, mutually exclusive with it). Write-through on store. L2 can read the marker and the cached object separately. See [Auto-Vary](#auto-vary-read-the-response-vary). Opts: `prefix=` (`ct:`, non-empty, printable ASCII without spaces or control characters, \<=186 bytes — a space or control byte would split the delimiter-framed memcached command, so it is refused at config time), `timeout=` (`250ms`), `connect_backoff=` (`2s`; `0` disables connection-failure backoff), `keepalive=N` (idle conns to pool per worker, `0`=off), `keepalive_timeout=` (`60s`). Pooled conns are keyed by peer address (memcached has no db/credentials/TLS) and only re-pooled when the previous reply framed cleanly at a boundary. No tags / `?all` / cross-node lock (memcached lacks sorted sets, `SCAN`, atomic `SET-NX`); 1 MiB value cap. Native client, no libmemcached. |
 | `cache_turbo_tag EXPR` | `server`, `location` | — | Tag stored pages (whitespace/comma list) so they can be purged as a group. Needs `cache_turbo_redis`. |
 | `cache_turbo_surrogate_key on\|off` | `server`, `location` | `off` | Emit the `cache_turbo_tag` list downstream as a `Surrogate-Key` header on the MISS/store response **and on every HIT/STALE serve** (a CDN POP can refill from a hit), so a fronting CDN (Fastly, …) can purge-by-tag in sync. No `cache_turbo_redis` required. See [Purge-syncing the CDN](#purge-syncing-the-cdn-cache_turbo_surrogate_key). |
 | `cache_turbo_admin NAME` | `location` | — | Make this location a control endpoint for zone `NAME` (stats/purge/warm). Gate with `allow`/`deny`. |
@@ -2913,7 +2931,7 @@ http {
 | `cache_turbo_normalize_max_args N` | `server`, `location` | `64` | Cap on how many kept (post-strip) query params `$cache_turbo_normalized_args` will sort. Above the cap normalization is **skipped** and the raw query string is keyed instead — the request is still served and still keys consistently, it just is not order-/junk-normalized. Bounds the O(n²) sort an unauthenticated request can trigger *before* the cache lookup. `0` = unlimited (no cap). |
 | `cache_turbo_normalize_vary TOKEN...` | `server`, `location` | off | Append a variant bucket to `$cache_turbo_normalized_args`: `encoding` (br/gzip/identity) and/or `device` (mobile/desktop). |
 | `cache_turbo_auto_vary on\|off` | `server`, `location` | `on` | Read the response's own `Vary` header and split the cache by the named request header automatically. Safe whitelist: `Accept-Encoding`, `User-Agent` (device class), `Accept-Language` (primary-subtag class), `Origin` (raw — CORS boundary, never folded). `Vary: *`/`Cookie`/`Authorization` — **or any other header not on the whitelist** — ⇒ uncacheable (so an un-split Vary axis can never serve the wrong representation). Two-level keying with node-local L1 markers and optional configured L2 marker recovery. See [Auto-Vary](#auto-vary-read-the-response-vary). |
-| `cache_turbo_vary_marker_revalidate TIME` | `server`, `location` | `2s` | Revalidate an auto-Vary marker through L2 at most once per interval; no effect without an L2 backend; `0` restores unconditional local-marker trust. |
+| `cache_turbo_vary_marker_revalidate N` | `server`, `location` | `2` seconds | Integer seconds in the range `0` through `60`. A warm L1 auto-Vary marker at least N seconds old may be checked against L2; `0` disables the check. It has no effect without an L2 backend. To disable the check explicitly, use `cache_turbo_vary_marker_revalidate 0;`. This directive uses integer seconds, not nginx's generic time syntax (`2s` is invalid). |
 | `cache_turbo_vary_ignore HEADER...` | `server`, `location` | off (empty) | Drop the named header(s) from a response's `Vary` line **before** `cache_turbo_auto_vary`'s whitelist/unknown-axis check — the ignored token is treated as if the origin never listed it: it does not contribute to the variant key and is **not** promoted into the safe whitelist. Case-insensitive. Only takes effect when `cache_turbo_auto_vary` is also on. **Cache-correctness override, not a free win** — only ignore an axis you have verified does not select a different body for your traffic; see the warning in [Auto-Vary](#cache_turbo_vary_ignore--opt-out-of-one-axiss-refusal). `*`, `Cookie` and `Authorization` are rejected at config time — their veto cannot be disabled this way. |
 
 **Spotting unknown-Host churn.** Requests whose Host matches no `server_name`
@@ -3322,8 +3340,11 @@ For alerts and dashboards use
 ## Redis L2 (shared cache)
 
 By default the cache lives in each box's RAM (L1). Add Redis as a shared **L2**
-so a whole fleet of nginx boxes share one cache: write-through on store, and one
-`GET` on an L1 miss (L1 hits never touch Redis). Point it with a DSN:
+so a whole fleet of nginx boxes share one cache through write-through stores
+and reads for markers and cached objects. A cold or evicted marker or an aged
+warm marker can
+issue a marker `GET`; an L1 object miss can issue a separate variant-object
+`GET`. See [Auto-Vary](#auto-vary-read-the-response-vary). Point it with a DSN:
 
 ```nginx
 # plain
@@ -3349,7 +3370,11 @@ URL's body. On upgrade, values written by older builds carry no envelope and
 read as misses: the L2 keyspace turns over once, refilled from the origin and
 expired by its TTL.
 
-The driver pipelines `AUTH` (+ ACL user) and `SELECT <db>` before each command;
+Each newly opened Redis connection pipelines `AUTH` (+ ACL user) when
+credentials are configured and `SELECT <db>` when a non-zero database is
+selected, before its first command. A reused pooled connection is already
+authenticated and selected, so it sends later commands without repeating that
+preamble. With pooling disabled, every operation opens a new connection.
 `rediss://` wraps the socket in TLS. Any DSN field can also be given as a
 trailing option, which **overrides** the DSN:
 
@@ -3412,7 +3437,7 @@ logs in with. Each listed command is used for one job:
 
 | Command | Used for |
 | --- | --- |
-| `GET` | L2 lookup on an L1 miss (object and Vary marker). |
+| `GET` | Marker lookup on a cold/evicted marker or due warm-marker recheck; separate object lookup on an L1 variant-object miss. |
 | `SET` | Write-through store, the Vary marker, and the cross-node lock (`SET ... NX PX`). |
 | `DEL` | Single-key purge (object key and lock key). |
 | `UNLINK` | Tag purge and `?all=1` purge delete the keys they find. |
@@ -3455,9 +3480,9 @@ logs in with. Each listed command is used for one job:
 ### What `keepalive=` buys — and what is not established
 
 The default is `0` (off), which opens **and closes** a Redis connection for
-every L1 miss that consults L2. Whether turning the pool on shows up as more
-requests per second depends entirely on whether your L2 path is what limits the
-workload.
+each L2 operation (an object or marker miss, an aged-marker check, or a
+write-through store). Whether pooling raises throughput depends on whether L2
+limits the workload.
 
 - **It always removes connection churn.** Measured over a 9-point sweep with 3
   interleaved repeats, Redis-side `total_connections_received` per run fell from
@@ -3483,19 +3508,24 @@ workload.
   knob alone. **Treat the size of any throughput gain as unquantified.** What is
   established is the mechanism, not the magnitude.
 
-Practically: set `keepalive=` if your deployment takes L2 lookups at any rate —
-you are removing a per-lookup connect either way. Do not budget a specific
-requests-per-second improvement from it, and do not raise the pool size chasing
-one. Pools are per worker **and** per connection profile, so the connections a
-box can hold open is `workers x profiles x keepalive`; size that product against
-the Redis server's `maxclients`. The per-profile accounting is detailed in the
-per-profile options note above.
+Practically: set `keepalive=` if your deployment takes L2 operations at any
+rate — you are removing a per-operation connect either way. Do not budget a
+specific throughput increase or raise the pool size to chase one. `keepalive`
+bounds idle pooled sockets. Active operations may open additional sockets, so
+budget them from peak concurrent L2 work too. Across workers, add each worker's
+per-profile idle caps and peak active operations. During graceful reload,
+include every live worker generation, including workers still draining from
+an earlier reload.
+Size equivalent peer/profile pools consistently across locations. Keep distinct
+TLS, credential, or database profiles separate: they have isolated pools and
+their idle budgets add together against Redis `maxclients`.
 
 ### memcached L2 (alternative backend)
 
 If you already run **memcached** as your shared cache, point the L2 tier at it
 instead of Redis with `cache_turbo_memcached` — same write-through-on-store /
-sync-`GET`-on-L1-miss model, native client (no `libmemcached`):
+separate marker and object `GET`s described above, native client (no
+`libmemcached`):
 
 ```nginx
 cache_turbo_memcached 127.0.0.1:11211 prefix=mc: timeout=250ms
@@ -3516,7 +3546,11 @@ pool. A connection is returned to the
 pool only after its reply was read to a clean protocol boundary; a timeout, a
 short/fragmented reply, an EOF or a server error closes the connection instead
 of pooling it, so a reused connection is never mid-reply. The same soft cap of
-**16 pooled profiles per worker** as the Redis tier applies.
+**16 pooled profiles per worker** as the Redis tier applies. A configured
+`keepalive_timeout=0` becomes `60s` in both the Redis and memcached drivers.
+Budget idle caps and peak active operations per worker across every live worker
+generation during graceful reload. Locations with the same peer address share
+a pool. Each peer has its own budget.
 
 memcached is deliberately the *lean* L2: it has no sorted sets, no `SCAN`, and
 no atomic `SET-NX`, so the features that need those are **unavailable** on it —
