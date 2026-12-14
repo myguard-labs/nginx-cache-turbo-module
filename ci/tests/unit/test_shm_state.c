@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
+#include <strings.h>
 #include <stdlib.h>
 #include <signal.h>
 #include <unistd.h>
@@ -347,6 +348,7 @@ typedef struct {
     ngx_int_t    breaker_enable;
     ngx_uint_t   breaker_threshold;
     time_t       breaker_window;
+    const struct test_l1_s *l1;
 } ngx_http_cache_turbo_loc_conf_t;
 
 /* P4-1a: the sketch constants live in ngx_http_cache_turbo_shm.c, not a
@@ -405,6 +407,88 @@ static void ngx_http_cache_turbo_lru_insert_new(
     ngx_http_cache_turbo_node_t *ctn);
 static void ngx_http_cache_turbo_lru_enforce_cap(
     ngx_http_cache_turbo_zone_t *z, ngx_uint_t protected_pct);
+
+/* Minimal request and decoded-blob views for the extracted 304 path. */
+typedef struct {
+    size_t   len;
+    u_char  *data;
+} ngx_str_t;
+
+typedef struct {
+    const u_char  *name;
+    uint32_t       nlen;
+    const u_char  *val;
+    uint32_t       vlen;
+} ngx_http_cache_turbo_blob_href_t;
+
+typedef struct {
+    ngx_str_t  key;
+    ngx_str_t  value;
+} ngx_table_elt_t;
+
+typedef struct ngx_list_part_s ngx_list_part_t;
+struct ngx_list_part_s {
+    ngx_table_elt_t  *elts;
+    ngx_uint_t        nelts;
+    ngx_list_part_t  *next;
+};
+
+typedef struct {
+    struct {
+        ngx_uint_t        status_n;
+        ngx_table_elt_t  *etag;
+        ngx_table_elt_t  *last_modified;
+        time_t            last_modified_time;
+        struct {
+            ngx_list_part_t part;
+        } headers;
+    } headers_in;
+} ngx_http_upstream_t;
+
+typedef struct {
+    ngx_http_upstream_t                *upstream;
+    ngx_http_cache_turbo_blob_href_t   *pool;
+} ngx_http_request_t;
+
+typedef struct {
+    u_char         key_hash[32];
+    const u_char  *refresh_blob;
+    unsigned       warm:1;
+} ngx_http_cache_turbo_ctx_t;
+
+typedef struct {
+    uint32_t  nheaders;
+} ngx_http_cache_turbo_blob_hdr_t;
+
+struct test_l1_s {
+    ngx_http_cache_turbo_node_t *(*lookup)(ngx_http_cache_turbo_zone_t *,
+        u_char *, uint32_t);
+    ngx_int_t (*freshen)(ngx_http_cache_turbo_zone_t *, u_char *, uint32_t,
+        const u_char *, time_t, time_t);
+};
+
+#define NGX_HTTP_NOT_MODIFIED 304
+#define ngx_strncasecmp(a, b, n) strncasecmp((const char *) (a), \
+                                            (const char *) (b), (n))
+
+/* Stand in for a validated header view. A NULL fixture simulates a decoder
+ * refusal. Parsing must take place outside the lock and with our pin held. */
+static ngx_int_t
+ngx_http_cache_turbo_blob_validate(const u_char *blob, size_t len,
+    ngx_http_cache_turbo_blob_hdr_t *bh, const u_char **head,
+    const u_char **body, ngx_http_cache_turbo_blob_href_t *fixture,
+    ngx_http_cache_turbo_blob_href_t **refs,
+    ngx_http_cache_turbo_blob_href_t *refs_buf, ngx_uint_t refs_cap)
+{
+    if (fixture == NULL || ngx_test_lock_depth != 0
+        || CT_BLOBREF(blob)->refs < 2)
+    {
+        return NGX_ERROR;
+    }
+    bh->nheaders = 1;
+    *refs = fixture;
+    return NGX_OK;
+}
 
 #include "generated_shm.inc"
 
@@ -6419,6 +6503,251 @@ test_p4_2_s3a_used_bytes_survives_deferred_blob_free(void)
 
 
 
+static void
+test_304_validator_matches(void)
+{
+    const ngx_uint_t  etag = NGX_HTTP_CACHE_TURBO_HROLE_ETAG;
+    const ngx_uint_t  lm = NGX_HTTP_CACHE_TURBO_HROLE_LAST_MODIFIED;
+    const struct {
+        const char *tag;
+        const char *stored_tag;
+        int matches;
+    } cases[] = {
+        { "\"id\"", "\"id\"", 1 },
+        { "W/\"id\"", "W/\"id\"", 1 },
+        { "\"\"", "\"\"", 1 },
+        { "\"id,2\"", "\"id,2\"", 1 },
+        { "\"!\"", "\"!\"", 1 },
+        { "\"id\"", "\"ID\"", 0 },
+        { "\"id\"", "\"id2\"", 0 },
+        { "\"id\"", "W/\"id\"", 0 },
+        { "*", "*", 0 },
+        { "bare", "bare", 0 },
+        { "\"unterminated", "\"unterminated", 0 },
+        { "", "", 0 },
+        { "W/", "W/", 0 },
+        { "W-\"id\"", "W-\"id\"", 0 },
+        { "\"x\", \"y\"", "\"x\", \"y\"", 0 },
+        { "\"x y\"", "\"x y\"", 0 },
+        { "\"x\177\"", "\"x\177\"", 0 },
+    };
+    ngx_http_cache_turbo_blob_href_t refs[] = {
+        { (const u_char *) "eTAG", 4, NULL, 0 },
+        { (const u_char *) "Last-Modified", 13,
+          (const u_char *) "Wed, 21 Oct 2015 07:28:00 GMT", 29 },
+    };
+    ngx_str_t value;
+    size_t i;
+
+    printf("304 validator matching\n");
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        value.data = (u_char *) cases[i].tag;
+        value.len = strlen(cases[i].tag);
+        refs[0].val = (const u_char *) cases[i].stored_tag;
+        refs[0].vlen = (uint32_t) strlen(cases[i].stored_tag);
+        CHECK(ngx_http_cache_turbo_304_matches(&value, etag, refs, 2)
+              == (ngx_uint_t) cases[i].matches,
+              "an origin ETag must be a single exact entity-tag match");
+    }
+
+    value.data = (u_char *) "\"id\"";
+    value.len = 4;
+    CHECK(!ngx_http_cache_turbo_304_matches(&value, etag, &refs[1], 1),
+          "an absent stored ETag cannot match");
+    value.data = (u_char *) "Wed, 21 Oct 2015 07:28:00 GMT";
+    value.len = 29;
+    CHECK(ngx_http_cache_turbo_304_matches(&value, lm, &refs[1], 1),
+          "an exact Last-Modified can match an ETag-free entry");
+    CHECK(!ngx_http_cache_turbo_304_matches(&value, lm, refs, 2),
+          "a Last-Modified cannot override a stored ETag");
+
+    refs[0] = refs[1];
+    CHECK(!ngx_http_cache_turbo_304_matches(&value, lm, refs, 2),
+          "duplicate stored validators are ambiguous even if equal");
+    value.data = (u_char *) "Wed, 21 Oct 2015 07:28:01 GMT";
+    CHECK(!ngx_http_cache_turbo_304_matches(&value, lm, &refs[1], 1),
+          "a different Last-Modified cannot match");
+}
+
+
+static void
+test_304_renewal_inputs(void)
+{
+    static const struct test_l1_s l1 = {
+        ngx_http_cache_turbo_shm_lookup, ngx_http_cache_turbo_shm_freshen,
+    };
+    ngx_http_cache_turbo_loc_conf_t clcf = { .l1 = &l1 };
+    ngx_http_cache_turbo_ctx_t ctx = { 0 };
+    ngx_http_cache_turbo_node_t *ctn;
+    ngx_http_upstream_t u = { 0 };
+    ngx_http_request_t r = { 0 };
+    ngx_table_elt_t headers[] = {
+        { { 4, (u_char *) "ETag" }, { 4, (u_char *) "\"id\"" } },
+        { { 13, (u_char *) "Last-Modified" },
+          { 29, (u_char *) "Wed, 21 Oct 2015 07:28:00 GMT" } },
+        { { 4, (u_char *) "ETag" }, { 4, (u_char *) "\"id\"" } },
+    };
+    ngx_list_part_t duplicate = { &headers[2], 1, NULL };
+    ngx_http_cache_turbo_blob_href_t ref = {
+        (const u_char *) "ETag", 4, (const u_char *) "\"id\"", 4,
+    };
+    ngx_uint_t role;
+    uint32_t hash;
+    size_t len;
+
+    printf("304 source validation and resident-state checks\n");
+    CHECK(ngx_http_cache_turbo_304_validator(&r, &role) == NULL,
+          "only upstream 304 responses provide validator evidence");
+    r.upstream = &u;
+    u.headers_in.status_n = 200;
+    CHECK(ngx_http_cache_turbo_304_validator(&r, &role) == NULL,
+          "an upstream 200 is ineligible for 304 renewal");
+    u.headers_in.status_n = NGX_HTTP_NOT_MODIFIED;
+    CHECK(ngx_http_cache_turbo_304_validator(&r, &role) == NULL,
+          "a 304 without a validator is ineligible for renewal");
+
+    u.headers_in.headers.part.elts = &headers[1];
+    u.headers_in.headers.part.nelts = 1;
+    u.headers_in.last_modified = &headers[1];
+    u.headers_in.last_modified_time = -1;
+    CHECK(ngx_http_cache_turbo_304_validator(&r, &role) == NULL,
+          "an invalid upstream Last-Modified is ineligible");
+    u.headers_in.last_modified_time = 1445412480;
+    CHECK(ngx_http_cache_turbo_304_validator(&r, &role) == &headers[1].value
+          && role == NGX_HTTP_CACHE_TURBO_HROLE_LAST_MODIFIED,
+          "a valid upstream Last-Modified supplies evidence without an ETag");
+
+    u.headers_in.headers.part.elts = headers;
+    u.headers_in.headers.part.nelts = 2;
+    u.headers_in.etag = &headers[0];
+    CHECK(ngx_http_cache_turbo_304_validator(&r, &role) == &headers[0].value
+          && role == NGX_HTTP_CACHE_TURBO_HROLE_ETAG,
+          "the upstream ETag takes precedence");
+    u.headers_in.headers.part.next = &duplicate;
+    CHECK(ngx_http_cache_turbo_304_validator(&r, &role) == NULL,
+          "a duplicate upstream ETag is ambiguous across list parts");
+    u.headers_in.headers.part.next = NULL;
+
+    zone_reset();
+    memcpy(ctx.key_hash, mkkey(0), sizeof(ctx.key_hash));
+    hash = ngx_crc32_short(ctx.key_hash, sizeof(ctx.key_hash));
+    CHECK(ngx_http_cache_turbo_304_renew(&r, &ctx, &clcf, &g_zone, hash,
+                                        60, 120) == NGX_DECLINED,
+          "renewal declines an absent resident before parsing");
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, ctx.key_hash, hash, 2, 0);
+    ctn = find(0);
+    REQUIRE(ctn != NULL && ctn->kind == NGX_HTTP_CACHE_TURBO_NODE_COUNTER,
+            "fixture: create a resident counter stub");
+    CHECK(ngx_http_cache_turbo_304_renew(&r, &ctx, &clcf, &g_zone, hash,
+                                        60, 120) == NGX_DECLINED,
+          "renewal declines a counter stub");
+    ngx_http_cache_turbo_shm_drop_locked(&g_zone, ctn);
+    ctn = mk_charged_entry(0, 64);
+    REQUIRE(ctn != NULL, "fixture: insert a cache entry");
+    len = ctn->len;
+    ctn->len = 0;
+    CHECK(ngx_http_cache_turbo_304_renew(&r, &ctx, &clcf, &g_zone, hash,
+                                        60, 120) == NGX_DECLINED,
+          "renewal declines an entry without a blob length");
+    CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, ctx.key_hash, hash,
+                                          ctn->data, 60, 120) == NGX_DECLINED,
+          "locked renewal declines a missing blob length");
+    ctn->len = len;
+    CHECK(ngx_http_cache_turbo_304_renew(&r, &ctx, &clcf, &g_zone, hash,
+                                        60, 120) == NGX_DECLINED
+          && CT_BLOBREF(ctn->data)->refs == 1,
+          "a failed decoder declines and releases its pin");
+
+    r.pool = &ref;
+    ctx.warm = 1;
+    CHECK(ngx_http_cache_turbo_304_renew(&r, &ctx, &clcf, &g_zone, hash,
+                                        60, 120) == NGX_DECLINED,
+          "a warm renewal requires its originally pinned generation");
+    ctx.refresh_blob = ctn->data;
+    ngx_http_cache_turbo_blob_acquire(ctn->data);
+    CHECK(ngx_http_cache_turbo_304_renew(&r, &ctx, &clcf, &g_zone, hash,
+                                        60, 120) == NGX_OK
+          && ctn->fresh_until == ngx_time() + 60
+          && ctn->stale_until == ngx_time() + 120,
+          "a warm renewal matches the validator on its pinned generation");
+    CHECK(CT_BLOBREF(ctn->data)->refs == 2 && ngx_test_lock_balanced(),
+          "a warm renewal returns only the pin it acquired");
+    ngx_http_cache_turbo_blob_release(&g_zone, ctn->data);
+
+    u.headers_in.etag = NULL;
+    u.headers_in.last_modified = NULL;
+    CHECK(ngx_http_cache_turbo_304_renew(&r, &ctx, &clcf, &g_zone, hash,
+                                        90, 150) == NGX_DECLINED
+          && ctn->fresh_until == ngx_time() + 60,
+          "an absent upstream validator leaves freshness unchanged");
+}
+
+
+static void
+test_304_renews_only_pinned_generation(void)
+{
+    ngx_http_cache_turbo_node_t  *ctn;
+    u_char                      *blob, *key;
+    u_char                       replacement[] = "replacement";
+    ngx_int_t                    rc;
+    uint32_t                     hash;
+    time_t                       fresh_until, stale_until, last_access;
+
+    printf("304 renewal uses the validated pinned generation\n");
+    zone_reset();
+
+    key = mkkey(0);
+    hash = ngx_crc32_short(key, 32);
+    REQUIRE(mk_charged_entry(0, 64) != NULL, "fixture: insert resident entry");
+    ctn = find(0);
+    blob = ctn->data;
+    ngx_http_cache_turbo_blob_acquire(blob);
+    ctn->refreshing = 1;
+    ctn->refresh_owner = 19;
+    ctn->refresh_lock_until = ngx_time() + 40;
+    CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, key, hash, blob,
+                                          30, 0) == NGX_OK,
+          "renewal accepts the resident pin");
+    CHECK(ctn->data == blob && ctn->fresh_until == ngx_time() + 30
+          && ctn->stale_until == 0 && ctn->last_access == ngx_time(),
+          "renewal updates the resident window without changing the body");
+    CHECK(!ctn->refreshing && !ctn->refresh_owner && !ctn->refresh_lock_until,
+          "renewal clears the matching entry's lease");
+
+    ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(&g_zone));
+    rc = ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, key, hash,
+              replacement, sizeof(replacement), 40, 50, ctn, NULL);
+    ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(&g_zone));
+    REQUIRE(rc == NGX_OK, "fixture: install a new generation");
+    REQUIRE(ctn->data != blob, "the old pin keeps the replacement at another address");
+    ctn->refreshing = 1;
+    ctn->refresh_owner = 20;
+    ctn->refresh_lock_until = ngx_time() + 70;
+    fresh_until = ctn->fresh_until;
+    stale_until = ctn->stale_until;
+    last_access = ctn->last_access;
+    CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, key, hash, blob,
+                                          90, 100) == NGX_DECLINED,
+          "renewal rejects a replaced generation");
+    CHECK(ctn->fresh_until == fresh_until && ctn->stale_until == stale_until
+          && ctn->last_access == last_access,
+          "late renewal preserves the replacement's freshness");
+    CHECK(ctn->refreshing && ctn->refresh_owner == 20
+          && ctn->refresh_lock_until == ngx_time() + 70,
+          "late renewal preserves the replacement's lease");
+    CHECK(memcmp(ctn->data, replacement, sizeof(replacement)) == 0,
+          "late renewal preserves the replacement's body");
+
+    CHECK(ngx_http_cache_turbo_shm_evict_one(&g_zone) == 1,
+          "fixture: remove the replacement");
+    CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, key, hash, blob,
+                                          90, 100) == NGX_DECLINED,
+          "renewal cannot recreate a missing entry");
+    CHECK(ngx_test_lock_balanced(), "renewal releases the zone lock");
+    ngx_http_cache_turbo_blob_release(&g_zone, blob);
+}
+
+
 /* Capacity occupancy is the existing resident-node tally, not the number of
  * slab allocations. Run alone with CT_STATS_ENTRIES_ONLY=1 for focused checks;
  * the ordinary state-machine CI run exercises it too. */
@@ -7123,6 +7452,14 @@ test_slab_alloc_lock_contract(void)
     CHECK(ngx_test_lock_balanced(), "caller-locked fixture must release mutex");
 }
 
+static void
+test_304_renewal(void)
+{
+    test_304_validator_matches();
+    test_304_renewal_inputs();
+    test_304_renews_only_pinned_generation();
+}
+
 int
 main(void)
 {
@@ -7131,6 +7468,10 @@ main(void)
 
     if (getenv("CT_ADMISSION_FAIL_OPEN_ONLY") != NULL) {
         test_p4_1b_fails_open_three_ways();
+        goto finished;
+    }
+    if (getenv("CT_FRESHEN_ONLY") != NULL) {
+        test_304_renewal();
         goto finished;
     }
 
@@ -7245,6 +7586,7 @@ main(void)
     test_blob_multiple_servers_free_exactly_once();
     test_blob_alloc_propagates_slab_exhaustion();
     test_blob_concurrent_release_vs_lookup();
+    test_304_renewal();
     run_negative_controls();
 
 finished:

@@ -2941,6 +2941,7 @@ typedef struct {
     ngx_int_t                l2_result;
     u_char                  *l2_blob;     /* L2-hit blob, copied to r->pool  */
     size_t                   l2_blob_len;
+    const u_char             *refresh_blob; /* SWR blob pinned in main pool */
     unsigned                 l2_miss_counted:1;/* l2_misses stat already bumped*/
     /* CT-STATS-VHOST-BACKEND: the header filter already classified this
      * origin response into the vhost slot's origin_transport/origin_http_5xx
@@ -3925,28 +3926,14 @@ struct ngx_cache_turbo_l1_backend_s {
         ngx_http_cache_turbo_vhost_slot_t *vhost, u_char *key_hash,
         uint32_t hash, time_t ttl);
 
-    /* P5-4: 304 freshening. Bump a resident entry's fresh_until/stale_until
-     * IN PLACE (no body touched, no re-alloc) when a revalidation came back
-     * 304 Not Modified -- the origin's own confirmation that the stored body
-     * is still correct. Unlike store()/store_if(), this never creates a new
-     * node: a 304 with no matching resident entry has nothing to confirm and
-     * must not fabricate one (NGX_DECLINED).
-     *
-     * Returns:
-     *   NGX_OK       -- resident entry found (kind == ENTRY, len > 0) and
-     *                    its freshness window extended.
-     *   NGX_DECLINED -- no resident entry, or a stub/counter node -- nothing
-     *                    to freshen. Not an error; the caller falls back to
-     *                    the ordinary "304 with nothing to extend" case
-     *                    (log and move on, same as before this existed).
-     *
-     * fresh_ttl/stale_ttl are seconds from now, same units and same-origin
-     * meaning as store()'s -- the caller derives them from the revalidation
-     * response's own Cache-Control/Expires (or the location's configured
-     * `valid`/`stale` if the 304 carried none), never from the stale entry's
-     * OLD ttls, which would compound rather than refresh. */
+    /* A 304 renews only the pinned blob whose validator the caller matched.
+     * Compare the resident pointer and renew its freshness under the same
+     * lock. The caller retains its pin. Returns NGX_DECLINED if the matching
+     * entry is absent or has been replaced, NGX_OK after in-place renewal.
+     * TTLs are seconds from now, with the same meaning as in store(). */
     ngx_int_t  (*freshen)(ngx_http_cache_turbo_zone_t *z, u_char *key_hash,
-        uint32_t hash, time_t fresh_ttl, time_t stale_ttl);
+        uint32_t hash, const u_char *validated_blob, time_t fresh_ttl,
+        time_t stale_ttl);
 
     /* Roll back a store only while `stored_data` is still the blob installed
      * under this key.  The caller holds an acquired blob reference from
