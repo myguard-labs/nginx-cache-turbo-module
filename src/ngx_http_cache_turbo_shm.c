@@ -2542,7 +2542,8 @@ ngx_http_cache_turbo_shm_freshen(ngx_http_cache_turbo_zone_t *z,
     ctn->data = replacement;
     ctn->len = len;
     ctn->fresh_until = now + fresh_ttl;
-    ctn->stale_until = stale_ttl ? now + stale_ttl : 0;
+    /* A zero freshness window expires now. The zero deadline is forever. */
+    ctn->stale_until = now + stale_ttl;
     ctn->refreshing = 0;
     ctn->refresh_lock_until = 0;
     ctn->refresh_owner = 0;

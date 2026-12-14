@@ -1967,6 +1967,7 @@ typedef struct {
     time_t      upstream_ttl;
     time_t      swr;
     time_t      sie;
+    unsigned    targeted_ttl:1;
     unsigned    must_revalidate:1;
     unsigned    auth_shareable:1;
     unsigned    require_hdr_ok:1;

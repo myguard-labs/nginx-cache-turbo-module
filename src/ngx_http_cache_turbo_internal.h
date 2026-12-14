@@ -916,7 +916,7 @@ typedef struct {
  * Bit choice: 0x0020. 0x0001 = BLOBF_BREAKER_ONLY, 0x0002 =
  * BLOBF_ORIGIN_ENCODED, 0x000C = the 2-bit ae-class, 0x0010 =
  * BLOBF_AUTH_SHAREABLE (P3-4), 0x0040 = BLOBF_HEAD_DERIVED (P5-6).
- * Next free bit is 0x0080.
+ * 0x0080 is BLOBF_POLICY_KNOWN (matching-304 freshness).
  *
  * Fail-safe direction: an OLD blob (or any blob whose bit is 0) simply gets
  * the full gate, which is today's behaviour. The bit can only ever REMOVE
@@ -970,6 +970,10 @@ typedef struct {
  * REMOVE reachability, never add it.
  */
 #define NGX_HTTP_CACHE_TURBO_BLOBF_HEAD_DERIVED  0x0040
+
+/* With HDRS_VETTED, proves the original freshness policy survived header
+ * capture. Targeted TTLs and ignored fields cannot be recovered from CTB5. */
+#define NGX_HTTP_CACHE_TURBO_BLOBF_POLICY_KNOWN  0x0080
 
 /*
  * S231-PERF-HDRWALK: one parsed TLV header entry, as produced by the single
@@ -1302,8 +1306,9 @@ ngx_int_t ngx_http_cache_turbo_marker_store(ngx_http_request_t *r,
 ngx_int_t ngx_http_cache_turbo_variant_index_name(ngx_str_t *base, u_char *buf,
     size_t *len) NGX_HTTP_CACHE_TURBO_MUST_CHECK;
 void ngx_http_cache_turbo_classify_vary(ngx_http_request_t *r,
-    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_int_t *bits_out,
-    ngx_uint_t *nocache_out, ngx_uint_t *unsafe_axis_out);
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_list_t *headers,
+    ngx_uint_t response_encoded, ngx_int_t *bits_out, ngx_uint_t *nocache_out,
+    ngx_uint_t *unsafe_axis_out);
 ngx_uint_t ngx_http_cache_turbo_response_encoded(ngx_http_request_t *r);
 ngx_uint_t ngx_http_cache_turbo_response_ae_class(ngx_http_request_t *r);
 ngx_uint_t ngx_http_cache_turbo_ae_class_accepted(ngx_http_request_t *r,
@@ -1500,7 +1505,6 @@ ngx_int_t ngx_http_cache_turbo_test_backoff_header(ngx_http_request_t *r);
 ngx_int_t ngx_http_cache_turbo_test_varidx_header(ngx_http_request_t *r);
 
 ngx_int_t ngx_http_cache_turbo_test_cookie_scan_header(ngx_http_request_t *r);
-time_t ngx_http_cache_turbo_upstream_ttl(ngx_http_request_t *r);
 ngx_uint_t ngx_http_cache_turbo_use_stale_triggers(ngx_uint_t mask,
     ngx_uint_t status, ngx_uint_t transport_failure);
 ngx_uint_t ngx_http_cache_turbo_transport_failure(ngx_http_request_t *r);

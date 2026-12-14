@@ -1147,6 +1147,8 @@ class Origin:
                     if self.headers.get("If-None-Match") == '"vld304etag"':
                         self.send_response(304)
                         self.send_header("ETag", '"vld304etag"')
+                        if "vld304-sie" in self.path:
+                            self.send_header("Cache-Control", "stale-if-error=30")
                         self.end_headers()
                         return True, None
                     body = f"gen-{n} vld304\n".encode()
