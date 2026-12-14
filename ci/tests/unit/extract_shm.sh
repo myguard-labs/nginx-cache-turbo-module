@@ -651,26 +651,38 @@ fi
 
 # Extract the exact validator proof and header classification used by 304
 # renewal. Preserve source line maps for production coverage.
-awk '/^#define NGX_HTTP_CACHE_TURBO_(HROLE_|BLOB_HDR_WIRE|BLOBF_AUTH_SHAREABLE)/ { print }' \
-    "$HDR_INT" >> "$OUT"
-awk -v src="$(realpath "$UNIT_DIR/../../../src/ngx_http_cache_turbo_match.c")" '
-    /^ngx_http_cache_turbo_ascii_caseeq\(/ {
-        printf "#line %d \"%s\"\n", NR - 1, src
-        print prev
-        capture = 1
-    }
-    capture { print }
-    capture && /^}$/ { found++; capture = 0 }
-    { prev = $0 }
-    END { if (found != 1) exit 1 }
-' "$UNIT_DIR/../../../src/ngx_http_cache_turbo_match.c" >> "$OUT"
-for fn in ngx_http_cache_turbo_header_role ngx_http_cache_turbo_304_matches \
-          ngx_http_cache_turbo_304_validator ngx_http_cache_turbo_304_name_is \
-          ngx_http_cache_turbo_304_connection_scan ngx_http_cache_turbo_304_connection_field \
-          ngx_http_cache_turbo_304_check_vary \
-          ngx_http_cache_turbo_304_reserve ngx_http_cache_turbo_write_header_pair \
-          ngx_http_cache_turbo_304_headers ngx_http_cache_turbo_304_renew; do
-    awk -v name="$fn" -v src="$(realpath "$FILTERSRC")" '
+extract_304_defines() {
+    local header="$1"
+    shift
+    awk -v names="$*" '
+        BEGIN {
+            n = split(names, symbols, " ")
+            for (i = 1; i <= n; i++) {
+                required["NGX_HTTP_CACHE_TURBO_" symbols[i]] = 1
+            }
+        }
+        $1 == "#define" && NF > 2 && ($2 in required) {
+            print
+            found[$2]++
+        }
+        END {
+            for (name in required) {
+                if (found[name] != 1) {
+                    printf "%s: expected one definition of %s\n", FILENAME, name > "/dev/stderr"
+                    failed = 1
+                }
+            }
+            exit failed
+        }
+    ' "$header" >> "$OUT"
+}
+extract_304_defines "$HDR_INT" BLOB_HDR_WIRE BLOBF_AUTH_SHAREABLE \
+    BLOBF_ORIGIN_ENCODED BLOBF_HDRS_VETTED BLOBF_POLICY_KNOWN HROLE_OTHER \
+    HROLE_CONTENT_TYPE HROLE_ETAG HROLE_LAST_MODIFIED HROLE_MAX
+extract_304_defines "$HDR" TTL_MAX STALE_MULTIPLIER
+
+extract_304_function() {
+    awk -v name="$2" -v src="$(realpath "$1")" '
         $0 ~ "^" name "\\(" {
             printf "#line %d \"%s\"\n", NR - 1, src
             print prev
@@ -680,7 +692,22 @@ for fn in ngx_http_cache_turbo_header_role ngx_http_cache_turbo_304_matches \
         capture && /^}$/ { found++; capture = 0 }
         { prev = $0 }
         END { if (found != 1) exit 1 }
-    ' "$FILTERSRC" >> "$OUT"
+    ' "$1" >> "$OUT"
+}
+extract_304_function "$UNIT_DIR/../../../src/ngx_http_cache_turbo_match.c" \
+    ngx_http_cache_turbo_ascii_caseeq
+SWRSRC="$UNIT_DIR/../../../src/ngx_http_cache_turbo_swr.c"
+extract_304_function "$SWRSRC" ngx_http_cache_turbo_stale_ttl
+extract_304_function "$SWRSRC" ngx_http_cache_turbo_add_ttl_clamped
+for fn in ngx_http_cache_turbo_header_role ngx_http_cache_turbo_304_matches \
+          ngx_http_cache_turbo_304_validator ngx_http_cache_turbo_304_name_is \
+          ngx_http_cache_turbo_304_connection_scan ngx_http_cache_turbo_304_connection_field \
+          ngx_http_cache_turbo_304_check_vary \
+          ngx_http_cache_turbo_304_reserve ngx_http_cache_turbo_write_header_pair \
+          ngx_http_cache_turbo_304_policy_field ngx_http_cache_turbo_304_headers \
+          ngx_http_cache_turbo_response_windows ngx_http_cache_turbo_304_renew \
+          ngx_http_cache_turbo_header_filter_freshen_304; do
+    extract_304_function "$FILTERSRC" "$fn"
 done
 printf '#line %d "%s"\n' "$(( $(wc -l < "$OUT") + 2 ))" "$OUT_CANON" >> "$OUT"
 

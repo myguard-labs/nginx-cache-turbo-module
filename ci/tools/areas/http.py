@@ -1151,6 +1151,32 @@ def test_sie_serve_on_error(ng: Nginx, origin: Origin) -> None:
         drain_origin(origin)
 
 
+def test_sie_added_on_304(ng: Nginx, origin: Origin) -> None:
+    """An error window introduced by validation applies to the stored body."""
+    uri = "/sieserve/vld304-sie"
+    status, original, headers = fetch(ng.port, uri)
+    assert status == 200 and original and headers.get("etag") == '"vld304etag"'
+    time.sleep(1.3)
+
+    count = origin.hits
+    status, body, headers = fetch(ng.port, uri, {"If-None-Match": '"vld304etag"'})
+    assert (status, body, headers.get("cache-control"), origin.hits - count) == (
+        304, "", "stale-if-error=30", 1,
+    ), f"expected origin validation with the new error policy, got {status} {headers}"
+    time.sleep(1.3)
+
+    origin.fail = True
+    try:
+        status, body, headers = fetch(ng.port, uri)
+        assert (status, body, headers.get("x-cache")) == (
+            200, original, "STALE-IF-ERROR",
+        ), f"renewed response did not serve its stored body during origin 503: {status}"
+        assert origin.hits == count + 2, "stale-on-error must follow the origin request"
+    finally:
+        origin.fail = False
+        drain_origin(origin)
+
+
 def test_sie_identity_snapshot_clears_error_content_encoding(
         ng: Nginx, origin: Origin) -> None:
     """AUD30: an identity SIE snapshot must not inherit Content-Encoding

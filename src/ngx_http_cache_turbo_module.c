@@ -1434,165 +1434,6 @@ ngx_http_cache_turbo_cc_delta(u_char *p, u_char *last, const char *name,
 
 
 /*
- * CQ-3: find the first header named `name` (case-insensitive) in an ngx_list_t
- * (works for both r->headers_in.headers and r->headers_out.headers), returning
- * its value or a NULL ngx_str_t when absent. Replaces the open-coded
- * ngx_list_part walk that was copy-pasted across the header-policy helpers. The
- * header lists are short, so a separate walk per looked-up name is cheap.
- */
-static ngx_str_t
-ngx_http_cache_turbo_header_find(ngx_list_t *headers, const char *name,
-    size_t name_len)
-{
-    ngx_list_part_t  *part = &headers->part;
-    ngx_table_elt_t  *h = part->elts;
-    ngx_uint_t        i;
-    ngx_str_t         v = ngx_null_string;
-
-    for (i = 0; /* void */ ; i++) {
-        if (i >= part->nelts) {
-            if (part->next == NULL) {
-                break;
-            }
-            part = part->next;
-            h = part->elts;
-            i = 0;
-        }
-        if (h[i].hash == 0 || h[i].key.len != name_len) {
-            continue;
-        }
-        if (ngx_strncasecmp(h[i].key.data, (u_char *) name, name_len) == 0) {
-            return h[i].value;
-        }
-    }
-
-    return v;
-}
-
-
-/*
- * Generalized over the header NAME (CQ-3 follow-up, AUD2-CC-TARGETED): the
- * targeted freshness headers Surrogate-Control / CDN-Cache-Control share the
- * same combinable-field-line semantics as Cache-Control (RFC 9110 §5.3), so
- * their TTL selection needs the same every-line walk that response_policy()
- * already applies to all three names on the veto path. Single-line lookup via
- * header_find() only sees the FIRST field-line; a later line carrying the
- * authoritative max-age/s-maxage was silently ignored.
- */
-static time_t
-ngx_http_cache_turbo_cc_delta_all(ngx_list_t *headers, const char *hname,
-    size_t hnlen, const char *name, size_t nlen)
-{
-    ngx_list_part_t  *part = &headers->part;
-    ngx_table_elt_t  *h = part->elts;
-    ngx_uint_t         i;
-    time_t             t;
-
-    for (i = 0; /* void */ ; i++) {
-        if (i >= part->nelts) {
-            if (part->next == NULL) {
-                break;
-            }
-            part = part->next;
-            h = part->elts;
-            i = 0;
-        }
-        if (h[i].hash == 0 || h[i].key.len != hnlen) {
-            continue;
-        }
-        if (ngx_strncasecmp(h[i].key.data, (u_char *) hname, hnlen) != 0) {
-            continue;
-        }
-        t = ngx_http_cache_turbo_cc_delta(h[i].value.data,
-                h[i].value.data + h[i].value.len, name, nlen);
-        if (t >= 0) {
-            return t;
-        }
-    }
-
-    return -1;
-}
-
-
-/*
- * Fresh TTL derived from the response's own freshness headers (v7), or -1 if it
- * carries none. Priority ladder (highest first):
- *   1. Surrogate-Control: max-age    (Fastly/Akamai, RFC 9213)
- *   2. CDN-Cache-Control: s-maxage/max-age   (Cloudflare, RFC 9213 §2)
- *   3. Cache-Control: s-maxage > max-age
- *   4. Expires (absolute) minus now.
- * The targeted headers (1,2) exist precisely so an origin can hand the edge /
- * shared cache a DIFFERENT TTL than the browser's Cache-Control — we are that
- * shared cache, so they outrank plain Cache-Control here. They share the same
- * "<token>=<delta>" grammar as Cache-Control, so cc_delta parses them directly.
- * A past Expires / a parse miss clamps to 0 (store but immediately stale).
- * no-store/private/max-age=0 (incl. the targeted variants) are already refused
- * upstream by response_policy, so they never reach here. Only called under
- * honor_cc && !ignore_cc, so honouring the targeted variants needs no new knob.
- */
-time_t
-ngx_http_cache_turbo_upstream_ttl(ngx_http_request_t *r)
-{
-    ngx_str_t  expires;
-    time_t     t;
-
-    expires = ngx_http_cache_turbo_header_find(&r->headers_out.headers,
-             "Expires", sizeof("Expires") - 1);
-
-    /*
-     * 1. Surrogate-Control: only max-age is defined for freshness (no
-     * s-maxage). Multi-line-safe (AUD2-CC-TARGETED): a later field-line
-     * carrying max-age is just as binding as the first (RFC 9110 §5.3), so
-     * this walks every Surrogate-Control line rather than only the first.
-     */
-    t = ngx_http_cache_turbo_cc_delta_all(&r->headers_out.headers,
-            "Surrogate-Control", sizeof("Surrogate-Control") - 1,
-            "max-age", sizeof("max-age") - 1);
-    if (t >= 0) {
-        return t;
-    }
-
-    /*
-     * 2. CDN-Cache-Control: s-maxage wins over max-age, same as
-     * Cache-Control. Multi-line-safe for the same reason as arm 1.
-     */
-    t = ngx_http_cache_turbo_cc_delta_all(&r->headers_out.headers,
-            "CDN-Cache-Control", sizeof("CDN-Cache-Control") - 1,
-            "s-maxage", sizeof("s-maxage") - 1);
-    if (t < 0) {
-        t = ngx_http_cache_turbo_cc_delta_all(&r->headers_out.headers,
-                "CDN-Cache-Control", sizeof("CDN-Cache-Control") - 1,
-                "max-age", sizeof("max-age") - 1);
-    }
-    if (t >= 0) {
-        return t;
-    }
-
-    t = ngx_http_cache_turbo_cc_delta_all(&r->headers_out.headers,
-            "Cache-Control", sizeof("Cache-Control") - 1,
-            "s-maxage", sizeof("s-maxage") - 1);
-    if (t < 0) {
-        t = ngx_http_cache_turbo_cc_delta_all(&r->headers_out.headers,
-                "Cache-Control", sizeof("Cache-Control") - 1,
-                "max-age", sizeof("max-age") - 1);
-    }
-    if (t >= 0) {
-        return t;
-    }
-
-    if (expires.len) {
-        time_t  exp = ngx_parse_http_time(expires.data, expires.len);
-        if (exp != NGX_ERROR) {
-            exp -= ngx_time();
-            return (exp > 0) ? exp : 0;
-        }
-    }
-
-    return -1;
-}
-
-
-/*
  * P4: resolve the request Cache-Control and Pragma header values ONCE with a
  * single walk of the request header list, caching them in the ctx. nginx does
  * NOT pre-parse request Cache-Control into a discrete headers_in field (it does
@@ -3640,6 +3481,7 @@ ngx_http_cache_turbo_response_policy_init(ngx_http_request_t *r,
     out->swr = -1;
     out->sie = -1;
     out->must_revalidate = 0;
+    out->targeted_ttl = 0;
     out->auth_shareable = 0;
     out->require_hdr_ok = (clcf->require_header.len == 0) ? 1 : 0;
     out->cacheable = 1;
@@ -3804,6 +3646,9 @@ ngx_http_cache_turbo_response_policy_finish(
     if (clcf->require_header.len != 0 && !ctx->require_found) {
         out->require_hdr_ok = 0;
     }
+
+    out->targeted_ttl = ctx->sc_max >= 0 || ctx->cdn_smax >= 0
+                        || ctx->cdn_max >= 0;
 
     if (ctx->sc_max >= 0) {
         out->upstream_ttl = ctx->sc_max;

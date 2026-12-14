@@ -19,6 +19,22 @@ import time
 import unittest
 
 LAST = "Wed, 21 Oct 2015 07:28:00 GMT"
+RENEWAL_POLICY = {
+    # (stored Cache-Control, validating Cache-Control)
+    "/renew-error-add": ("max-age=1", "max-age=1, stale-if-error=30"),
+    "/renew-error-drop": ("max-age=1, stale-if-error=30", "max-age=1"),
+    "/renew-error-zero": ("max-age=1, stale-if-error=30",
+                          "max-age=1, stale-if-error=0"),
+    "/renew-error-keep": ("max-age=1, stale-if-error=4", None),
+    "/renew-error-must": ("max-age=1", "max-age=1, must-revalidate, stale-if-error=30"),
+    "/renew-error-proxy": ("max-age=1", "max-age=1, proxy-revalidate, stale-if-error=30"),
+    "/renew-error-default": ("max-age=1, must-revalidate", "max-age=1"),
+    "/renew-swr": ("max-age=1, must-revalidate", "max-age=1, stale-while-revalidate=30"),
+    "/renew-swr-zero": ("max-age=1, must-revalidate", "max-age=1, stale-while-revalidate=0"),
+    "/renew-swr-default": ("max-age=1, must-revalidate", "max-age=1"),
+    "/renew-no-store": ("max-age=1", "no-store, max-age=60"),
+    "/renew-expired": (None, None),
+}
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 
 
@@ -26,7 +42,9 @@ class Origin(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def policy(self, count):
+    def policy(self, count, status):
+        if self.path in RENEWAL_POLICY:
+            return RENEWAL_POLICY[self.path][status == 304]
         policy = "public, max-age=60"
         if self.path == "/renew-omitted" and count == 1:
             policy = "public, max-age=1, stale-if-error=20"
@@ -58,7 +76,19 @@ class Origin(http.server.BaseHTTPRequestHandler):
             return state.release_fill.wait(timeout=5)
         return True
 
-    def renewal_headers(self, status):
+    def renewal_headers(self, status, count):
+        if self.path == "/renew-expired" and status == 304:
+            self.send_header("Expires", LAST)
+        if self.path == "/renew-targeted-retained" and status != 304:
+            self.send_header("CDN-Cache-Control", "s-maxage=1")
+        if self.path == "/renew-targeted-max" and status != 304:
+            self.send_header("CDN-Cache-Control", "max-age=1")
+        if (self.path == "/renew-targeted-added" and status == 304
+                and count == 2):
+            self.send_header("Surrogate-Control", "max-age=2")
+        if (self.path == "/renew-opt-in-confirmed"
+                or (self.path == "/renew-opt-in" and status != 304)):
+            self.send_header("X-Cache-Opt-In", "yes")
         if self.path in ("/renew", "/renew-omitted"):
             if status == 304:
                 self.send_header("x-revision", "new first")
@@ -103,20 +133,21 @@ class Origin(http.server.BaseHTTPRequestHandler):
             body = self.headers["Accept-Language"]
         tag = f'"{body}"'
         same = self.headers.get("If-None-Match") == tag
-        status = 503 if state.down else 304 if same else 200
-        payload = body.encode() if status == 200 else b""
-        policy = self.policy(count)
+        full_status = 301 if self.path == "/renew-status" else 200
+        status = 503 if state.down else 304 if same else full_status
+        payload = body.encode() if status == full_status else b""
+        policy = self.policy(count, status)
         self.send_response(status)
         if status != 503:
             self.send_header("ETag", tag)
             self.send_header("Last-Modified", LAST)
-            if self.path != "/renew-omitted" or status != 304:
+            if policy is not None and (self.path != "/renew-omitted" or status != 304):
                 self.send_header("Cache-Control", policy)
             if self.path in ("/age-header", "/aged"):
                 self.send_header("Age", "55")
             if self.path.startswith("/lang"):
                 self.send_header("Vary", "Accept-Language")
-            self.renewal_headers(status)
+            self.renewal_headers(status, count)
         if status != 304:
             self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
@@ -196,7 +227,8 @@ class CacheFixture(unittest.TestCase):
 
     def prime(self, path):
         status, body, headers = self.get(path)
-        self.assertEqual((status, body, headers["ETag"]), (200, b"A", '"A"'))
+        full_status = 301 if path == "/renew-status" else 200
+        self.assertEqual((status, body, headers["ETag"]), (full_status, b"A", '"A"'))
         self.assertEqual(self.origin.calls[path], 1)
         return headers
 
@@ -301,6 +333,175 @@ class Responses(CacheFixture):
         result = self.get("/strict-renew")
         self.assertEqual((result[0], result[2]["X-Cache"]), (200, None))
         self.assertEqual(self.origin.calls["/strict-renew"], 3)
+
+    def test_H2_stored_status_ttl(self):
+        self.start(
+            "cache_turbo_cache_control respect; cache_turbo_valid 15s; "
+            "cache_turbo_valid 301 2s; cache_turbo_stale_mult 1;",
+            default=True,
+        )
+        self.prime("/renew-status")
+        time.sleep(3)
+        self.assertEqual(self.get("/renew-status", **{"If-None-Match": '"A"'})[0], 304)
+        self.assertEqual(self.origin.calls["/renew-status"], 2)
+        status, body, headers = self.get("/renew-status")
+        self.assertEqual((status, body, headers["X-Cache"]), (301, b"A", "HIT"))
+        time.sleep(3)
+        status, body, headers = self.get("/renew-status")
+        self.assertEqual((status, body, headers["X-Cache"]), (301, b"A", None))
+        self.assertEqual(self.origin.calls["/renew-status"], 3)
+
+    def test_H2_refuses_no_store(self):
+        self.start("cache_turbo_stale_mult 1;")
+        self.renew("/renew-no-store", '"A"')
+        status, body, headers = self.get("/renew-no-store")
+        self.assertEqual((status, body, headers["X-Cache"]), (200, b"A", None))
+        self.assertEqual(self.origin.calls["/renew-no-store"], 3)
+
+    def test_H2_ignore_no_store(self):
+        self.start(
+            "cache_turbo_cache_control ignore; cache_turbo_valid 2s; "
+            "cache_turbo_stale_mult 1;",
+            default=True,
+        )
+        self.prime("/renew-no-store")
+        time.sleep(3)
+        self.assertEqual(self.get("/renew-no-store", **{"If-None-Match": '"A"'})[0], 304)
+        status, body, headers = self.get("/renew-no-store")
+        self.assertEqual((status, body, headers["X-Cache"]), (200, b"A", "HIT"))
+        self.assertEqual(headers["Cache-Control"], "no-store, max-age=60")
+        self.assertEqual(self.origin.calls["/renew-no-store"], 2)
+        time.sleep(3)
+        self.assertEqual(self.get("/renew-no-store")[2]["X-Cache"], None)
+        self.assertEqual(self.origin.calls["/renew-no-store"], 3)
+
+    def test_H2_swr_windows(self):
+        self.start("cache_turbo_stale_mult 4; cache_turbo_beta 5000;")
+        cases = {
+            "/renew-swr": "STALE",
+            "/renew-swr-zero": None,
+            "/renew-swr-default": "STALE",
+        }
+        for path in cases:
+            self.prime(path)
+        time.sleep(2)
+        for path in cases:
+            self.assertEqual(self.get(path, **{"If-None-Match": '"A"'})[0], 304)
+            self.assertEqual(self.origin.calls[path], 2)
+        time.sleep(2)
+        for path, expected in cases.items():
+            with self.subTest(path=path):
+                status, body, headers = self.get(path)
+                self.assertEqual((status, body, headers["X-Cache"]), (200, b"A", expected))
+                if expected is None:
+                    self.assertEqual(self.origin.calls[path], 3)
+
+    def test_H2_zero_error_window_overrides_retention(self):
+        self.start("cache_turbo_stale_mult 1; cache_turbo_keep_stale 30s;")
+        cases = {
+            "/renew-error-zero": (503, b"", None),
+            "/renew-error-default": (200, b"A", "STALE-IF-ERROR"),
+        }
+        for path in cases:
+            self.prime(path)
+        time.sleep(2)
+        for path in cases:
+            self.assertEqual(self.get(path, **{"If-None-Match": '"A"'})[0], 304)
+            self.assertEqual(self.origin.calls[path], 2)
+        time.sleep(2)
+        self.origin.down = True
+        for path, expected in cases.items():
+            with self.subTest(path=path):
+                status, body, headers = self.get(path)
+                self.assertEqual((status, body, headers["X-Cache"]), expected)
+                self.assertEqual(self.origin.calls[path], 3)
+
+    def test_H2_error_windows(self):
+        self.start("cache_turbo_stale_mult 1; cache_turbo_keep_stale off;")
+        cases = {
+            "/renew-error-add": (200, b"A", "STALE-IF-ERROR"),
+            "/renew-error-keep": (200, b"A", "STALE-IF-ERROR"),
+            "/renew-error-drop": (503, b"", None),
+        }
+        for path in cases:
+            self.prime(path)
+        time.sleep(3)
+        for path in cases:
+            self.assertEqual(self.get(path, **{"If-None-Match": '"A"'})[0], 304)
+            self.assertEqual(self.origin.calls[path], 2)
+        time.sleep(2)
+        self.origin.down = True
+        for path, expected in cases.items():
+            with self.subTest(path=path):
+                status, body, headers = self.get(path)
+                self.assertEqual((status, body, headers["X-Cache"]), expected)
+                self.assertEqual(self.origin.calls[path], 3)
+
+    def test_H2_strict_windows(self):
+        self.start("cache_turbo_stale_mult 4; cache_turbo_keep_stale 30s;")
+        paths = ("/renew-error-must", "/renew-error-proxy")
+        for path in paths:
+            self.prime(path)
+        time.sleep(4)
+        for path in paths:
+            self.assertEqual(self.get(path, **{"If-None-Match": '"A"'})[0], 304)
+            self.assertEqual(self.origin.calls[path], 2)
+        time.sleep(2)
+        self.origin.down = True
+        for path in paths:
+            with self.subTest(path=path):
+                status, body, headers = self.get(path)
+                self.assertEqual((status, body, headers["X-Cache"]), (503, b"", None))
+                self.assertEqual(self.origin.calls[path], 3)
+
+    def test_H2_expires_deadline(self):
+        self.start(
+            "cache_turbo_valid 1s; cache_turbo_stale_mult 1; cache_turbo_keep_stale off;"
+        )
+        self.renew("/renew-expired", '"A"')
+        status, body, headers = self.get("/renew-expired")
+        self.assertEqual((status, body, headers["X-Cache"]), (200, b"A", None))
+        self.assertEqual(self.origin.calls["/renew-expired"], 3)
+
+    def test_H2_targeted_freshness(self):
+        self.start("cache_turbo_stale_mult 1;")
+        retained = ("/renew-targeted-retained", "/renew-targeted-max")
+        added = "/renew-targeted-added"
+        for path in (*retained, added):
+            self.prime(path)
+        time.sleep(2)
+        for path in (*retained, added):
+            self.assertEqual(self.get(path, **{"If-None-Match": '"A"'})[0], 304)
+            self.assertEqual(self.origin.calls[path], 2)
+
+        # The stored CDN policy was consumed on the original fill. A 304
+        # without it cannot prove the public max-age governs the renewed entry.
+        for path in retained:
+            with self.subTest(path=path):
+                self.assertIsNone(self.get(path)[2]["X-Cache"])
+                self.assertEqual(self.origin.calls[path], 3)
+
+        # The first 304 supplied a new edge TTL, which wins over public max-age.
+        # After that TTL expires, a second 304 omits the consumed edge policy.
+        status, body, headers = self.get(added)
+        self.assertEqual((status, body, headers["X-Cache"]), (200, b"A", "HIT"))
+        self.assertIsNone(headers["Surrogate-Control"])
+        time.sleep(3)
+        self.assertEqual(self.get(added, **{"If-None-Match": '"A"'})[0], 304)
+        self.assertEqual(self.origin.calls[added], 3)
+        self.assertIsNone(self.get(added)[2]["X-Cache"])
+        self.assertEqual(self.origin.calls[added], 4)
+
+    def test_H2_requires_origin_opt_in(self):
+        self.start("cache_turbo_stale_mult 1; cache_turbo_require_header X-Cache-Opt-In;")
+        self.renew("/renew-opt-in", '"A"')
+        self.assertIsNone(self.get("/renew-opt-in")[2]["X-Cache"])
+        self.assertEqual(self.origin.calls["/renew-opt-in"], 3)
+        self.renew("/renew-opt-in-confirmed", '"A"')
+        status, body, headers = self.get("/renew-opt-in-confirmed")
+        self.assertEqual((status, body, headers["X-Cache"]), (200, b"A", "HIT"))
+        self.assertIsNone(headers["X-Cache-Opt-In"])
+        self.assertEqual(self.origin.calls["/renew-opt-in-confirmed"], 2)
 
     def test_H3_expired(self):
         self.start()

@@ -1111,13 +1111,42 @@ ngx_http_cache_turbo_write_header_pair(u_char *w, const u_char *name,
 }
 
 
+static ngx_int_t ngx_http_cache_turbo_response_windows(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_uint_t status,
+    const ngx_http_cache_turbo_response_policy_t *policy, time_t *out_ttl,
+    time_t *out_stale_window, time_t *out_sie_window);
+
+
+/* Borrow incoming 304 fields and retained fields from request-owned wire. */
+static ngx_int_t
+ngx_http_cache_turbo_304_policy_field(ngx_array_t *fields, u_char *name,
+    size_t nlen, u_char *value, size_t vlen)
+{
+    ngx_table_elt_t  *h;
+
+    h = ngx_array_push(fields);
+    if (h == NULL) {
+        return NGX_DECLINED;
+    }
+
+    h->hash = 1;
+    h->key.data = name;
+    h->key.len = nlen;
+    h->value.data = value;
+    h->value.len = vlen;
+
+    return NGX_OK;
+}
+
+
 /* RFC 9111 section 3.2. Reuse field admission from body capture. Renewal
  * has its own cacheability and authorization gate. Retained TLVs keep their
  * prior vetted status, including unvetted fields from L2. */
 static ngx_int_t
 ngx_http_cache_turbo_304_headers(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_blob_hdr_t *bh,
-    ngx_http_cache_turbo_blob_href_t *refs, ngx_str_t *wire)
+    ngx_http_cache_turbo_blob_href_t *refs, ngx_str_t *wire,
+    ngx_http_cache_turbo_response_policy_t *policy)
 {
     ngx_http_cache_turbo_blob_href_t       update_buf[8];
     ngx_array_t                           updates = {
@@ -1137,12 +1166,18 @@ ngx_http_cache_turbo_304_headers(ngx_http_request_t *r,
     ngx_list_part_t                       *part, typed;
     ngx_table_elt_t                       *h, content_type;
     ngx_http_cache_turbo_blob_href_t      *ref, *new;
-    ngx_http_cache_turbo_response_policy_t policy;
+    ngx_table_elt_t                       policy_buf[16];
+    ngx_array_t                           fields = {
+        .elts = policy_buf,
+        .size = sizeof(policy_buf[0]),
+        .nalloc = sizeof(policy_buf) / sizeof(policy_buf[0]),
+        .pool = r->pool,
+    };
+    ngx_list_t                            merged;
     ngx_str_t                             vary = ngx_string("Vary");
-    ngx_str_t                             cc = ngx_string("Cache-Control");
     size_t                                budget, left;
     uint32_t                              i, nheaders, vary_pos = 0;
-    ngx_uint_t                            j, cc_replaced = 0;
+    ngx_uint_t                            j;
     u_char                               *w;
 
     /* The configured serialized-object cap is at most 64 MiB. The decoded
@@ -1187,6 +1222,16 @@ ngx_http_cache_turbo_304_headers(ngx_http_request_t *r,
                 return NGX_DECLINED;
             }
 
+            /* Policy consumes end-to-end fields such as Set-Cookie and
+             * Surrogate-Control even though replay strips them. */
+            if (part != &typed
+                && ngx_http_cache_turbo_304_policy_field(&fields,
+                     h[j].key.data, h[j].key.len, h[j].value.data,
+                     h[j].value.len) != NGX_OK)
+            {
+                return NGX_DECLINED;
+            }
+
             if (!ngx_http_cache_turbo_header_admissible(clcf,
                      h[j].key.data, h[j].key.len, h[j].value.data,
                      h[j].value.len)
@@ -1216,11 +1261,6 @@ ngx_http_cache_turbo_304_headers(ngx_http_request_t *r,
             ref->vlen = (uint32_t) h[j].value.len;
             ref->role = (uint32_t) ngx_http_cache_turbo_header_role(ref->name,
                                                                   ref->nlen);
-            if (ngx_http_cache_turbo_304_name_is(cc.data, cc.len, ref->name,
-                                                ref->nlen))
-            {
-                cc_replaced = 1;
-            }
         }
     }
 
@@ -1229,17 +1269,6 @@ ngx_http_cache_turbo_304_headers(ngx_http_request_t *r,
                                              NULL) != NGX_OK)
     {
         return NGX_DECLINED;
-    }
-
-    /* A metadata replacement must not keep an authorization grant that its
-     * Cache-Control no longer provides. Do not grant new access on a 304. */
-    ngx_http_cache_turbo_response_policy(r, clcf, &r->headers_out.headers,
-                                         &policy);
-    if (!policy.cacheable) {
-        return NGX_DECLINED;
-    }
-    if (cc_replaced && !policy.auth_shareable) {
-        bh->flags &= ~(uint32_t) NGX_HTTP_CACHE_TURBO_BLOBF_AUTH_SHAREABLE;
     }
 
     new = updates.elts;
@@ -1274,18 +1303,64 @@ ngx_http_cache_turbo_304_headers(ngx_http_request_t *r,
 
     w = wire->data + NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE;
     for (i = 0; i < bh->nheaders; i++) {
+        u_char  *name, *value;
+
         ref = &refs[i];
-        if (ref->name != NULL) {
-            w = ngx_http_cache_turbo_write_header_pair(w, ref->name,
+        if (ref->name == NULL) {
+            continue;
+        }
+
+        /* Reuse the request-owned wire bytes for the parser's header view. */
+        name = w + 1 + sizeof(uint32_t);
+        value = name + ref->nlen + sizeof(uint32_t);
+        w = ngx_http_cache_turbo_write_header_pair(w, ref->name,
                          ref->nlen, ref->val, ref->vlen, ref->role);
+        if (((bh->flags & NGX_HTTP_CACHE_TURBO_BLOBF_HDRS_VETTED)
+             || ngx_http_cache_turbo_header_admissible(clcf,
+                        name, ref->nlen, value, ref->vlen))
+            && ngx_http_cache_turbo_304_policy_field(&fields,
+                        name, ref->nlen, value, ref->vlen) != NGX_OK)
+        {
+            return NGX_DECLINED;
         }
     }
+
     for (j = 0; j < updates.nelts; j++) {
         ref = &new[j];
         w = ngx_http_cache_turbo_write_header_pair(w, ref->name, ref->nlen,
                                            ref->val, ref->vlen, ref->role);
     }
     bh->nheaders = nheaders;
+
+    merged.part.elts = fields.elts;
+    merged.part.nelts = fields.nelts;
+    merged.part.next = NULL;
+
+    if (clcf->auto_vary) {
+        ngx_int_t   bits;
+        ngx_uint_t  nocache;
+
+        ngx_http_cache_turbo_classify_vary(r, clcf, &merged,
+                       (bh->flags & NGX_HTTP_CACHE_TURBO_BLOBF_ORIGIN_ENCODED),
+                       &bits, &nocache, NULL);
+        if (nocache) {
+            return NGX_DECLINED;
+        }
+    }
+
+    ngx_http_cache_turbo_response_policy(r, clcf, &merged, policy);
+    if (!policy->cacheable || !policy->require_hdr_ok) {
+        return NGX_DECLINED;
+    }
+
+    /* A renewal can keep or revoke the resident authorization grant. */
+    if (!policy->auth_shareable) {
+        bh->flags &= ~(uint32_t) NGX_HTTP_CACHE_TURBO_BLOBF_AUTH_SHAREABLE;
+    }
+
+    if (policy->targeted_ttl || clcf->ignore_cc) {
+        bh->flags &= ~(uint32_t) NGX_HTTP_CACHE_TURBO_BLOBF_POLICY_KNOWN;
+    }
 
     return NGX_OK;
 }
@@ -1294,8 +1369,7 @@ ngx_http_cache_turbo_304_headers(ngx_http_request_t *r,
 static ngx_int_t
 ngx_http_cache_turbo_304_renew(ngx_http_request_t *r,
     ngx_http_cache_turbo_ctx_t *ctx, ngx_http_cache_turbo_loc_conf_t *clcf,
-    ngx_http_cache_turbo_zone_t *z, uint32_t hash, time_t fresh_ttl,
-    time_t stale_ttl)
+    ngx_http_cache_turbo_zone_t *z, uint32_t hash)
 {
     const ngx_str_t                   *validator;
     ngx_http_cache_turbo_node_t       *ctn;
@@ -1307,8 +1381,8 @@ ngx_http_cache_turbo_304_renew(ngx_http_request_t *r,
     ngx_int_t                          rc;
     ngx_uint_t                         role;
     ngx_str_t                          headers;
-    time_t                             now;
-    int64_t                            sie_remaining;
+    time_t                             now, fresh_ttl, stale_ttl, sie_ttl;
+    ngx_http_cache_turbo_response_policy_t policy;
 
     validator = ngx_http_cache_turbo_304_validator(r, &role);
     if (validator == NULL) {
@@ -1337,22 +1411,28 @@ ngx_http_cache_turbo_304_renew(ngx_http_request_t *r,
         == NGX_OK
         && ngx_http_cache_turbo_304_matches(validator, role, refs, bh.nheaders))
     {
-        if (ngx_http_cache_turbo_304_headers(r, clcf, &bh, refs, &headers)
-            != NGX_OK)
+        /* Targeted TTL fields are stripped at capture. An old or imported
+         * blob cannot prove those omitted fields never governed freshness. */
+        if (clcf->honor_cc
+            && (!(bh.flags & NGX_HTTP_CACHE_TURBO_BLOBF_POLICY_KNOWN)
+                || !(bh.flags & NGX_HTTP_CACHE_TURBO_BLOBF_HDRS_VETTED)))
+        {
+            goto release;
+        }
+
+        if (ngx_http_cache_turbo_304_headers(r, clcf, &bh, refs, &headers,
+                                             &policy) != NGX_OK
+            || ngx_http_cache_turbo_response_windows(r, clcf, bh.status,
+                       &policy, &fresh_ttl, &stale_ttl, &sie_ttl) != NGX_OK)
         {
             goto release;
         }
 
         now = ngx_time();
-        /* Rebasing Date/Age must not extend the existing error window. */
-        sie_remaining = bh.created + bh.sie_ttl - (int64_t) now;
-        if (bh.sie_ttl != 0) {
-            bh.sie_ttl = (uint32_t) ngx_max(0, ngx_min(sie_remaining,
-                                                      (int64_t) UINT32_MAX));
-        }
         bh.created = now;
         bh.fresh_ttl = (uint32_t) fresh_ttl;
         bh.stale_ttl = (uint32_t) stale_ttl;
+        bh.sie_ttl = (uint32_t) sie_ttl;
         ngx_http_cache_turbo_blob_hdr_write(headers.data, &bh);
         rc = clcf->l1->freshen(z, ctx->key_hash, hash, blob, &headers,
                                body_start, bh.body_len, now, fresh_ttl,
@@ -1367,28 +1447,14 @@ release:
 
 
 /* Body of the 304-freshening branch (P5-4): derive fresh_ttl from
- * Cache-Control (if honoured) or fall back to the static clcf->valid, clamp
- * it, build the key for a warm subrequest, and extend the resident entry's
- * life. Returns NGX_ERROR when a warm subrequest's build_key() fails -- same
+ * the merged headers and stored status, after building the key for a warm
+ * subrequest. Returns NGX_ERROR when the warm build_key() fails -- same
  * contract as ngx_http_cache_turbo_header_filter_do_capture() above: the
  * caller must `return;` immediately, skipping the cold-winner cleanup. */
 static ngx_int_t
 ngx_http_cache_turbo_header_filter_freshen_304(ngx_http_request_t *r,
     ngx_http_cache_turbo_ctx_t *ctx, ngx_http_cache_turbo_loc_conf_t *clcf)
 {
-    time_t  fresh_ttl = clcf->valid;
-
-    if (clcf->honor_cc && !clcf->ignore_cc) {
-        time_t  up = ngx_http_cache_turbo_upstream_ttl(r);
-        if (up >= 0) {
-            fresh_ttl = up;
-        }
-    }
-
-    if (fresh_ttl > NGX_HTTP_CACHE_TURBO_TTL_MAX) {
-        fresh_ttl = NGX_HTTP_CACHE_TURBO_TTL_MAX;
-    }
-
     if (ctx->warm && ngx_http_cache_turbo_build_key(r, clcf, ctx) != NGX_OK) {
         return NGX_ERROR;
     }
@@ -1397,17 +1463,13 @@ ngx_http_cache_turbo_header_filter_freshen_304(ngx_http_request_t *r,
         ngx_http_cache_turbo_zone_t  *z = clcf->shm_zone->data;
         uint32_t                      hash =
             ngx_crc32_short(ctx->key_hash, 32);
-        time_t                        stale_window =
-            ngx_http_cache_turbo_stale_ttl(fresh_ttl, clcf->stale_mult);
         ngx_int_t                     rc;
 
-        rc = ngx_http_cache_turbo_304_renew(r, ctx, clcf, z, hash, fresh_ttl,
-                                            stale_window);
+        rc = ngx_http_cache_turbo_304_renew(r, ctx, clcf, z, hash);
 
         if (rc == NGX_OK) {
-            ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                           "cache_turbo: 304 freshened \"%V\" "
-                           "fresh_ttl=%T", &r->uri, fresh_ttl);
+            ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                           "cache_turbo: 304 freshened \"%V\"", &r->uri);
             (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->refreshes, 1);
 
             /* CT-STATS-OUTCOMES-STORE-REFRESH: a warm subrequest that
@@ -1458,8 +1520,9 @@ ngx_http_cache_turbo_header_filter_capture(ngx_http_request_t *r,
         ngx_uint_t  nocache = 0;
         ngx_uint_t  unsafe_axis = 0;
 
-        ngx_http_cache_turbo_classify_vary(r, clcf, &ctx->vary_bits, &nocache,
-                                            &unsafe_axis);
+        ngx_http_cache_turbo_classify_vary(r, clcf, &r->headers_out.headers,
+            ngx_http_cache_turbo_response_encoded(r), &ctx->vary_bits,
+            &nocache, &unsafe_axis);
         ctx->vary_nocache = nocache ? 1 : 0;
 
         if (unsafe_axis && clcf->shm_zone != NULL) {
@@ -2292,54 +2355,31 @@ ngx_http_cache_turbo_body_filter_capture(ngx_http_request_t *r,
 
 /* Compute this response's freshness windows: the fresh TTL, the absolute
  * serveable window (fresh + stale) and the RFC-2 stale-if-error deadline.
- * Pure computation off clcf + the upstream status/policy captured by the
- * header filter; no shared state is touched, so this takes no lock and holds
- * none. Downstream headers cannot retroactively change the stored lifetime.
+ * Ordinary captures and 304 renewals use the same policy and status rules.
+ * All inputs belong to the response snapshot, outside the zone mutex.
  *
  * Returns NGX_DECLINED when the status is not cacheable at all (the caller
  * must delegate downstream); NGX_OK with the three out-params set. */
 static ngx_int_t
-ngx_http_cache_turbo_body_filter_windows(ngx_http_request_t *r,
-    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
-    time_t *out_ttl,
+ngx_http_cache_turbo_response_windows(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_uint_t status,
+    const ngx_http_cache_turbo_response_policy_t *policy, time_t *out_ttl,
     time_t *out_stale_window, time_t *out_sie_window)
 {
     time_t  ttl, stale_window, sie_window = 0;
-    ngx_http_cache_turbo_response_policy_t policy;
 
-    ttl = ngx_http_cache_turbo_status_ttl(clcf, ctx->capture_status);
+    ttl = ngx_http_cache_turbo_status_ttl(clcf, status);
     if (ttl < 0) {
         ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                        "cache_turbo: not cacheable \"%V\" status=%ui",
-                       &r->uri, ctx->capture_status);
+                       &r->uri, status);
         return NGX_DECLINED;                            /* not cacheable */
     }
 
-    /* O6/S3.1: a negative-cached error (e.g. "cache_turbo_valid 503 1m")
-     * must never overwrite a body that is still worth serving. The guard
-     * itself lives at the store site below (search "refusing to overwrite
-     * cached body"), which is the single source of truth for the predicate
-     * and why it looks the way it does -- including why the blob's sie_ttl
-     * is deliberately NOT consulted. Do not restate the predicate here; an
-     * earlier copy of it in this comment went stale the moment the
-     * implementation changed. */
-    /* Honor upstream freshness (v7): let the response's own
-     * Cache-Control/Expires set the fresh TTL when enabled. ignore_cc wins:
-     * if the operator told us to ignore Cache-Control, the TTL is the static
-     * cache_turbo_valid, never the (ignored) upstream max-age/Expires. */
-    ngx_memzero(&policy, sizeof(policy));
-    policy.upstream_ttl = -1;
-    policy.swr = -1;
-    policy.sie = -1;
-
-    if (!clcf->ignore_cc) {
-        ngx_http_cache_turbo_response_policy(r, clcf,
-                                             &ctx->capture_headers, &policy);
-    }
-
+    /* Explicit ignore mode keeps the configured per-status TTL. */
     if (clcf->honor_cc && !clcf->ignore_cc) {
-        if (policy.upstream_ttl >= 0) {
-            ttl = policy.upstream_ttl;
+        if (policy->upstream_ttl >= 0) {
+            ttl = policy->upstream_ttl;
         }
     }
 
@@ -2368,7 +2408,7 @@ ngx_http_cache_turbo_body_filter_windows(ngx_http_request_t *r,
      * proxy_ignore_headers Cache-Control contract (the whole header is
      * inert), not just the cacheability floor. */
     if (ttl > 0 && !clcf->ignore_cc) {
-        time_t  swr = policy.swr;
+        time_t  swr = policy->swr;
         if (swr >= 0) {
             /* AUD-CC-DELTA-OVF: swr is parsed straight off the wire and can
              * be up to NGX_MAX_INT_T_VALUE (e.g. stale-while-revalidate=
@@ -2389,7 +2429,7 @@ ngx_http_cache_turbo_body_filter_windows(ngx_http_request_t *r,
      * ignore_cc (see the swr block above — the whole upstream Cache-Control
      * is inert, so an upstream must-revalidate must not collapse the
      * operator-configured stale window). */
-    if (ttl > 0 && !clcf->ignore_cc && policy.must_revalidate)
+    if (ttl > 0 && !clcf->ignore_cc && policy->must_revalidate)
     {
         stale_window = ttl;
         ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
@@ -2405,7 +2445,7 @@ ngx_http_cache_turbo_body_filter_windows(ngx_http_request_t *r,
          * stale serve, stale-if-error included). The serve-on-error path that
          * consumes sie_ttl lands in a follow-up; the field is carried now so
          * the wire format turns over once (single cold-cache event). */
-        time_t  sie = policy.sie;
+        time_t  sie = policy->sie;
         if (sie >= 0) {
             /* AUD-CC-DELTA-OVF: same wire-controlled overflow as the swr
              * clamp above -- clamp the delta before the add. */
@@ -2459,6 +2499,26 @@ ngx_http_cache_turbo_body_filter_windows(ngx_http_request_t *r,
     *out_stale_window = stale_window;
     *out_sie_window = sie_window;
     return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_cache_turbo_body_filter_windows(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
+    time_t *out_ttl, time_t *out_stale_window, time_t *out_sie_window,
+    ngx_uint_t *policy_known)
+{
+    ngx_http_cache_turbo_response_policy_t  policy = { 0 };
+
+    if (!clcf->ignore_cc) {
+        ngx_http_cache_turbo_response_policy(r, clcf,
+                                             &ctx->capture_headers, &policy);
+    }
+
+    *policy_known = !clcf->ignore_cc && !policy.targeted_ttl;
+
+    return ngx_http_cache_turbo_response_windows(r, clcf, ctx->capture_status,
+                        &policy, out_ttl, out_stale_window, out_sie_window);
 }
 
 
@@ -2705,7 +2765,7 @@ ngx_http_cache_turbo_body_filter_blob_write(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
     ngx_list_t *headers, u_char *blob, ngx_str_t *ct, size_t hdr_bytes,
     uint32_t nheaders,
-    time_t ttl, time_t stale_window, time_t sie_window,
+    time_t ttl, time_t stale_window, time_t sie_window, ngx_uint_t policy_known,
     ngx_http_cache_turbo_hdr_verdicts_t *verdicts)
 {
     ngx_http_cache_turbo_blob_hdr_t   bhw;
@@ -2785,6 +2845,9 @@ ngx_http_cache_turbo_body_filter_blob_write(ngx_http_request_t *r,
      * ingress points), which is what keeps an untrusted L2 writer from
      * setting it themselves. */
     bhw.flags |= NGX_HTTP_CACHE_TURBO_BLOBF_HDRS_VETTED;
+    if (policy_known) {
+        bhw.flags |= NGX_HTTP_CACHE_TURBO_BLOBF_POLICY_KNOWN;
+    }
 
     ngx_http_cache_turbo_blob_hdr_write(blob, &bhw);
 
@@ -3364,12 +3427,12 @@ ngx_http_cache_turbo_body_filter_store_tail(ngx_http_request_t *r,
     ngx_str_t                     ct;
     time_t                        ttl, stale_window, sie_window;
     time_t                        retain_ttl;
-    ngx_uint_t                    stored;
+    ngx_uint_t                    stored, policy_known;
     ngx_http_cache_turbo_zone_t  *z;
     ngx_http_cache_turbo_hdr_verdicts_t  verdicts;
 
     if (ngx_http_cache_turbo_body_filter_windows(r, clcf, ctx, &ttl,
-                                                 &stale_window, &sie_window)
+                                &stale_window, &sie_window, &policy_known)
         == NGX_DECLINED)
     {
         return NGX_DECLINED;
@@ -3421,7 +3484,7 @@ ngx_http_cache_turbo_body_filter_store_tail(ngx_http_request_t *r,
                                                 &ctx->capture_headers, blob,
                                                 &ct, hdr_bytes, nheaders, ttl,
                                                 stale_window, sie_window,
-                                                &verdicts);
+                                                policy_known, &verdicts);
 
     /* The L2 retention window, used for the object key AND for every L2
      * index that points at it (variant index, tag index). stale_window

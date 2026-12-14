@@ -757,9 +757,16 @@ An origin `304` renews an existing L1 entry when it carries the same ETag,
 or the same valid Last-Modified value for an entry without an ETag. Later cache
 hits serve the stored status and body with the updated response metadata,
 including any new Cache-Control field. Omitted fields keep their stored values.
-The cache refreshes its Date and Age timestamp and derives Content-Length and
-Content-Encoding from the stored representation. With auto-Vary enabled, an
-explicit Vary update must match the stored field values in order. A background
+The cache recalculates freshness, stale-while-revalidate and stale-if-error
+from the merged fields and the stored status, using the same policy as a
+new response. A must-revalidate or proxy-revalidate directive suppresses both
+stale windows, and a no-store response prevents renewal when Cache-Control
+is respected. Honor mode declines renewal when the original freshness policy
+cannot be reconstructed from the stored fields, for example when it used a
+targeted edge TTL. A configured origin opt-in header must be affirmed on the
+304. The cache refreshes its Date and Age timestamp and derives
+Content-Length and Content-Encoding from the stored representation. With
+auto-Vary enabled, an explicit Vary update must match the stored field values in order. A background
 refresh can renew only the entry it started with. A missing, ambiguous, or
 different validator, incompatible metadata, or insufficient space leaves the
 existing entry and its freshness window as they were.

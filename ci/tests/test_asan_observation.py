@@ -83,17 +83,16 @@ import test_runtime_base as base
 # test_warm_crawl_lifecycle: 652 -> 654.
 # WS-CONF-ERR-ECHO-CAP registers test_warm_sitemap_long_value_reason_visible:
 # 654 -> 655.
-# WS-PATH-READ-THREAD-RUNTIME registers the TEST_FAULTS
-# test_warm_sitemap_path_read_off_loop: 655 -> 656.
+# The full roster adds test_sie_added_on_304: 656 -> 657.
 ROSTER = {
-    "count": 656,
-    "sha256": "b9e773837fc4d5396205d146529c71dfab57c00658ae20150dd31f9fa8cfc44f",
+    "count": 657,
+    "sha256": "ee7c7de4492b58a7bab6695e85d4d340dd52feb5fa7fc4f366a370a561791cf4",
 }
-# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-384, the prefix before
+# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-385, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.
 ROSTER_PR = {
-    "count": 384,
-    "sha256": "1cebcff7b5ddf45ac331dd2a51bc996218cc5e6fa58a52ad654a414ef1e4be0b",
+    "count": 385,
+    "sha256": "928b4df8321cc3ac762caa2de5f59d30082b2181b61e21383bd96cf0330c7eff",
 }
 ROSTERS = {"full": ROSTER, "pr": ROSTER_PR}
 
