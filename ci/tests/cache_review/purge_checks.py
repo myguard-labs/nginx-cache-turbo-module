@@ -58,4 +58,7 @@ class Purge(unittest.TestCase):
         self.check_case("L1")
 
     def test_L2_walk_launch(self):
-        self.check_case("L2")
+        self.check_case("L2-launch")
+
+    def test_L2_walk_allocation(self):
+        self.check_case("L2-allocation")

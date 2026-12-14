@@ -65,7 +65,7 @@ typedef struct {
  * folded axis values), not the base key, so the base purge in the caller
  * never touches them. Two strategies by L2 capability:
  *   - Redis (purge_tag): the variants were SADD'd into a per-base index set
- *     at store time. SMEMBERS it and drop every variant from L1 + L2 + the
+ *     at store time. SSCAN it and drop every variant from L1 + L2 + the
  *     set (async). Delete the node-local marker so this node stops resolving
  *     to the now-removed variants; the keyspace resets cleanly to gen 0.
  *   - L1-only / memcached (no enumerable index): bump the marker generation
@@ -73,9 +73,10 @@ typedef struct {
  *     orphans age out via L1 LRU + TTL / memcached value TTL).
  *
  * Returns NGX_DONE if the async purge_tag path parked the request (caller
- * must return NGX_DONE immediately, without touching r->main->count again);
- * returns NGX_OK otherwise, in which case *purged has been updated in
- * place for the caller's synchronous JSON reply. */
+ * must return NGX_DONE immediately, without touching r->main->count again).
+ * NGX_HTTP_INTERNAL_SERVER_ERROR means the Redis walk could not start.
+ * For the synchronous path, returns NGX_OK with *purged updated in place,
+ * or NGX_ERROR if the marker update failed. */
 static ngx_int_t
 ngx_http_cache_turbo_purge_auto_vary(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *z,
@@ -134,9 +135,7 @@ ngx_http_cache_turbo_purge_auto_vary(ngx_http_request_t *r,
 
         tp = ngx_pcalloc(r->pool, sizeof(*tp));
         if (tp == NULL) {
-            /* could not launch (alloc): fall through to the sync
-             * base-only reply below. */
-            return NGX_OK;
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
 
         tp->request = r;
@@ -178,7 +177,7 @@ ngx_http_cache_turbo_purge_auto_vary(ngx_http_request_t *r,
             - (ngx_uint_t) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->varidx_reissues, 0);
         tp->tag.data = ngx_pnalloc(r->pool, keys->variant_index_len);
         if (tp->tag.data == NULL) {
-            return NGX_OK;
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
 
         ngx_memcpy(tp->tag.data, keys->variant_index,
@@ -192,7 +191,7 @@ ngx_http_cache_turbo_purge_auto_vary(ngx_http_request_t *r,
                                 clcf->redis_prefix.len + sizeof("tag:") - 1
                                 + tp->tag.len);
         if (tp->sscan_key.data == NULL) {
-            return NGX_OK;
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
         tp->sscan_key.len = clcf->backend->tagkey(&clcf->redis_prefix,
                                tp->tag.data, tp->tag.len, tp->sscan_key.data);
@@ -201,9 +200,7 @@ ngx_http_cache_turbo_purge_auto_vary(ngx_http_request_t *r,
                   keys->variant_index_len,
                   ngx_http_cache_turbo_tag_purge_complete, tp);
         if (prc != NGX_DONE) {
-            /* could not launch (L2 down): fall through to the sync
-             * base-only reply below. */
-            return NGX_OK;
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
 
         /* parked; the completion drops every variant + the index
@@ -372,14 +369,20 @@ ngx_http_cache_turbo_purge_request(ngx_http_request_t *r,
 
     /* COR-5: a PURGE of the base URI must also invalidate every auto-Vary
      * variant; see ngx_http_cache_turbo_purge_auto_vary() for the L2
-     * strategy split. NGX_DONE means it parked the async completion, which
-     * already sent the reply and finalized the request. */
+     * strategy split. A parked walk owns the reply and finalization. */
     if (clcf->auto_vary) {
         ngx_int_t  rc;
 
         rc = ngx_http_cache_turbo_purge_auto_vary(r, clcf, z, &vary_keys,
                                                    &purged);
         if (rc == NGX_DONE) {
+            return NGX_DONE;
+        }
+        if (rc == NGX_HTTP_INTERNAL_SERVER_ERROR) {
+            ngx_str_set(&body, "{\"l2\":\"incomplete\"}\n");
+            drc = ngx_http_cache_turbo_send_json(r,
+                      NGX_HTTP_INTERNAL_SERVER_ERROR, &body);
+            ngx_http_finalize_request(r, drc);
             return NGX_DONE;
         }
         if (rc != NGX_OK) {

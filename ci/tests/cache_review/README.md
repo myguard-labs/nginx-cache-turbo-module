@@ -27,6 +27,7 @@ measure costs separately. The build check uses GNU make in dry-run mode.
 
 The purge_checks module compiles purge_cases.c against the existing
 digest-order shim and extracted production functions. L1 exercises the
-no-tag backend with and without a local marker. L2 checks failed Redis
-walk launch after successful deletes. These doubles do not prove
-cross-node behavior. Keep backend cases in the authorized test lane.
+no-tag backend with and without a local marker. L2 uses the standard
+C unit cases for failed walk allocations and Redis launch after successful
+deletes. These doubles do not prove cross-node behavior. Keep backend cases
+in the authorized test lane.

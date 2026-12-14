@@ -1,4 +1,4 @@
-/* Digest failures must abort a PURGE before any base/marker/L2 mutation. */
+/* Test PURGE preflight ordering and the Redis variant walk launch contract. */
 #include "ngx_shim_purge_digest_order.h"
 
 #include "generated_purge_digest_order.inc"
@@ -22,7 +22,8 @@ static ngx_http_cache_turbo_node_t marker_node = {
 #define CHECK(cond, msg)                                                     \
     do {                                                                     \
         if (!(cond)) {                                                       \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, (msg)); \
+            (void) fprintf(stderr, "FAIL %s:%d: %s\n",                       \
+                           __FILE__, __LINE__, (msg));                        \
             failures++;                                                      \
         }                                                                    \
     } while (0)
@@ -67,7 +68,6 @@ test_purge_tag(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, u_char *name, size_t name_len,
     ngx_http_cache_turbo_redis_members_pt cb, void *data)
 {
-    (void) r;
     (void) clcf;
     (void) data;
     CHECK(cb == ngx_http_cache_turbo_tag_purge_complete,
@@ -76,6 +76,9 @@ test_purge_tag(ngx_http_request_t *r,
     purged_tag_len = name_len;
     if (name_len <= sizeof(purged_tag)) {
         memcpy(purged_tag, name, name_len);
+    }
+    if (l2_purge_tag_result == NGX_DONE) {
+        r->main->count++;
     }
     return l2_purge_tag_result;
 }
@@ -113,6 +116,7 @@ reset_case(ngx_http_request_t *r, ngx_pool_t *pool,
     clcf->shm_zone = shm_zone;
     clcf->auto_vary = 1;
     clcf->stale_mult = 4;
+    ngx_str_set(&clcf->redis_prefix, "unit:");
     memset(purged_keys, 0, sizeof(purged_keys));
     memset(deleted_keys, 0, sizeof(deleted_keys));
     memset(purged_tag, 0, sizeof(purged_tag));
@@ -122,7 +126,7 @@ reset_case(ngx_http_request_t *r, ngx_pool_t *pool,
     marker_blob[NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE + 1] = 7;
     r->pool = pool;
     r->main = r;
-    r->count = 2;
+    r->count = 1;
     r->connection = connection;
     r->uri.data = (u_char *) "/asset.css";
     r->uri.len = sizeof("/asset.css") - 1;
@@ -177,6 +181,61 @@ expected_index(u_char out[65])
     for (i = 0; i < 64; i++) {
         out[i + 1] = hex[i & 0x0f];
     }
+}
+
+static void
+check_redis_walk_failure(size_t fail_alloc_call, const char *name)
+{
+    static const char                incomplete[] = "{\"l2\":\"incomplete\"}\n";
+    ngx_cache_turbo_l1_backend_t    l1 = { test_lookup, test_purge_key };
+    ngx_cache_turbo_backend_t       redis = { test_del, test_purge_tag,
+                                               test_tagkey };
+    ngx_http_cache_turbo_zone_t     zone = { 0 };
+    ngx_shm_zone_t                  shm_zone = { &zone };
+    ngx_http_cache_turbo_loc_conf_t clcf;
+    ngx_http_request_t              request;
+    ngx_connection_t                connection;
+    ngx_pool_t                      pool;
+    ngx_int_t                       rc;
+    int                             prior_failures = failures;
+
+    reset_case(&request, &pool, &connection, &clcf, &l1, &redis, &shm_zone);
+    pool.fail_alloc_call = fail_alloc_call;
+    if (fail_alloc_call == 0) {
+        l2_purge_tag_result = NGX_ERROR;
+    }
+
+    rc = ngx_http_cache_turbo_purge_request(&request, &clcf);
+
+    CHECK(l1_purge_calls == 2 && l2_del_calls == 2,
+          "walk setup failure must follow the base and marker deletes");
+    CHECK(l2_purge_tag_calls == (fail_alloc_call == 0),
+          "a setup allocation failure must stop before the walk launch");
+    CHECK(fail_alloc_call == 0 || pool.alloc_calls >= fail_alloc_call,
+          "the targeted allocation must be reached");
+    CHECK(rc == NGX_DONE && request.send_calls == 1
+              && request.finalize_calls == 1 && request.finalized_rc == NGX_OK,
+          "an incomplete purge must send and finalize once in precontent");
+    CHECK(request.sent_status == NGX_HTTP_INTERNAL_SERVER_ERROR,
+          "failed variant walk setup must answer HTTP 500");
+    CHECK(request.sent_body.len == sizeof(incomplete) - 1
+              && memcmp(request.sent_body.data, incomplete,
+                        sizeof(incomplete) - 1) == 0,
+          "failed variant walk setup must report L2 invalidation incomplete");
+    CHECK(request.count == 1 && request.write_event_handler == NULL,
+          "a walk that never launched must leave the request unparked");
+    if (failures != prior_failures) {
+        (void) fprintf(stderr, "Redis variant walk failure case: %s\n", name);
+    }
+}
+
+static void
+check_redis_walk_allocations(void)
+{
+    /* The request context is allocated before the three walk allocations. */
+    check_redis_walk_failure(2, "walk context allocation");
+    check_redis_walk_failure(3, "tag buffer allocation");
+    check_redis_walk_failure(4, "SSCAN key allocation");
 }
 
 int
@@ -249,6 +308,11 @@ main(void)
           "parked precontent purge must preserve request-count balancing");
     CHECK(request.write_event_handler == ngx_http_cache_turbo_parked_handler,
           "parked precontent purge must ignore client events while parked");
+    CHECK(request.send_calls == 0 && request.finalize_calls == 0,
+          "the parked walk must own the response and finalization");
+
+    check_redis_walk_allocations();
+    check_redis_walk_failure(0, "SSCAN launch");
 
     reset_case(&request, &pool, &connection, &clcf, &l1, NULL, &shm_zone);
     marker_present = 1;
@@ -295,10 +359,10 @@ main(void)
     CHECK(request.send_calls == 1
               && request.sent_status == NGX_HTTP_SERVICE_UNAVAILABLE,
           "dropped L2 delete must answer HTTP 503");
-    CHECK(request.sent_body.len > sizeof("{\"error\"") - 1
-              && memcmp(request.sent_body.data, "{\"error\"",
-                        sizeof("{\"error\"") - 1) == 0,
-          "dropped L2 delete must carry a JSON error body");
+    CHECK(request.sent_body.len == sizeof("{\"error\":\"l2 delete not sent\"}\n") - 1
+              && memcmp(request.sent_body.data, "{\"error\":\"l2 delete not sent\"}\n",
+                        request.sent_body.len) == 0,
+          "dropped L2 delete must preserve its JSON error body");
     CHECK(request.finalize_calls == 1,
           "dropped L2 delete must finalize the request once");
     CHECK(ngx_test_warning_calls == 1 && ngx_test_warning_level == NGX_LOG_ERR,
@@ -312,6 +376,6 @@ main(void)
     CHECK(clcf.backend == &redis,
           "case reset must reseed the configured L2 backend");
 
-    fprintf(stderr, "PURGE digest ordering: %d failures\n", failures);
+    (void) fprintf(stderr, "PURGE digest ordering: %d failures\n", failures);
     return failures ? 1 : 0;
 }

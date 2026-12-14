@@ -28,8 +28,6 @@ int
 main(int argc, char **argv)
 {
     ngx_cache_turbo_l1_backend_t    l1 = { test_lookup, test_purge_key };
-    ngx_cache_turbo_backend_t       redis = { test_del, test_purge_tag,
-                                               test_tagkey };
     ngx_cache_turbo_backend_t       mc = { test_del, NULL, NULL };
     ngx_http_cache_turbo_zone_t     zone = { 0 };
     ngx_shm_zone_t                  shm_zone = { &zone };
@@ -42,10 +40,10 @@ main(int argc, char **argv)
     if (argc != 2) {
         return 2;
     }
-    if (check_preflight() != 0) {
-        return 2;
-    }
     if (strcmp(argv[1], "L1") == 0) {
+        if (check_preflight() != 0) {
+            return 2;
+        }
         reset_case(&request, &pool, &connection, &clcf, &l1, &mc, &shm_zone);
         marker_present = 1;
         rc = ngx_http_cache_turbo_purge_request(&request, &clcf);
@@ -59,14 +57,10 @@ main(int argc, char **argv)
          * generation absent, so a plain success must be impossible. */
         expect(reports_failure(rc, &request) || ngx_test_marker_store_calls == 1,
               "cold peer acknowledged a base-only purge");
-    } else if (strcmp(argv[1], "L2") == 0) {
-        reset_case(&request, &pool, &connection, &clcf, &l1, &redis, &shm_zone);
-        l2_purge_tag_result = NGX_ERROR;
-        rc = ngx_http_cache_turbo_purge_request(&request, &clcf);
-        expect(l2_del_calls == 2 && l2_purge_tag_calls == 1,
-              "failure must occur after both deletes and a walk attempt");
-        expect(reports_failure(rc, &request),
-              "failed walk launch must report incomplete purge");
+    } else if (strcmp(argv[1], "L2-launch") == 0) {
+        check_redis_walk_failure(0, "SSCAN launch");
+    } else if (strcmp(argv[1], "L2-allocation") == 0) {
+        check_redis_walk_allocations();
     } else {
         return 2;
     }

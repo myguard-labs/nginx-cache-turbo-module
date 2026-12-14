@@ -44,6 +44,8 @@ typedef struct {
 typedef struct {
     u_char  storage[4096];
     size_t  used;
+    size_t  alloc_calls;
+    size_t  fail_alloc_call;
 } ngx_pool_t;
 
 typedef struct ngx_http_request_s ngx_http_request_t;
@@ -179,7 +181,9 @@ ngx_pnalloc(ngx_pool_t *pool, size_t size)
 {
     void  *p;
 
-    if (size > sizeof(pool->storage) - pool->used) {
+    if (++pool->alloc_calls == pool->fail_alloc_call
+        || size > sizeof(pool->storage) - pool->used)
+    {
         return NULL;
     }
     p = pool->storage + pool->used;
@@ -194,7 +198,8 @@ ngx_palloc(ngx_pool_t *pool, size_t size)
 
     aligned = (pool->used + sizeof(uintptr_t) - 1)
               & ~(sizeof(uintptr_t) - 1);
-    if (aligned > sizeof(pool->storage)
+    if (++pool->alloc_calls == pool->fail_alloc_call
+        || aligned > sizeof(pool->storage)
         || size > sizeof(pool->storage) - aligned)
     {
         return NULL;
