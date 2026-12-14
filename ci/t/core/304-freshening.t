@@ -14,8 +14,8 @@
 # This suite proves the freshening path added in
 # ngx_http_cache_turbo_shm_freshen() (shm.c) / the new capture-gate branch
 # (filters.c, ngx_http_cache_turbo_header_filter_capture): a 304 that answers
-# a revalidation for a KNOWN key bumps that key's fresh_until/stale_until in
-# place, WITHOUT re-storing a body.
+# a revalidation for a KNOWN key updates its freshness and metadata while
+# keeping the stored body.
 #
 # The vehicle is a client-sent conditional GET (If-None-Match) proxied
 # straight through to the origin on an EXPIRED-entry refetch -- nginx core
@@ -224,10 +224,12 @@ __DATA__
 [200, 304, 200]
 --- response_headers_like eval
 [
-    "X-Cache: (?!HIT)",
-    "X-Cache: (?!HIT)",
-    "X-Cache: HIT",
+    "X-Cache: (?!HIT)\nCache-Control: public, max-age=1",
+    "X-Cache: (?!HIT)\nCache-Control: public, max-age=5",
+    "X-Cache: HIT\nCache-Control: public, max-age=5",
 ]
+--- response_body eval
+["origin-fresh304\n", "", "origin-fresh304\n"]
 # request 1: first-ever contact, ordinary MISS -> stored (never HIT). Store
 #            uses the plain 200's max-age=1: fresh_until == stale_until ==
 #            store-time + 1s, so the FIRST 2s wait fully EXPIRES it (not

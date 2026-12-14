@@ -3,6 +3,7 @@
 import collections
 import concurrent.futures
 import contextlib
+import email.utils
 import http.client
 import http.server
 import io
@@ -27,8 +28,14 @@ class Origin(http.server.BaseHTTPRequestHandler):
 
     def policy(self, count):
         policy = "public, max-age=60"
-        if self.path in ("/changed", "/renew") and count == 1:
+        if self.path == "/renew-omitted" and count == 1:
+            policy = "public, max-age=1, stale-if-error=20"
+        elif (self.path == "/changed" or self.path.startswith("/renew")) and count == 1:
             policy = "public, max-age=1"
+        elif self.path == "/renew-private" and count == 2:
+            policy = "private, max-age=60"
+        elif self.path == "/renew-vary-same" and count > 1:
+            policy = "max-age=60"
         elif self.path.startswith("/strict"):
             policy = "public, max-age=1, must-revalidate"
         elif self.path.startswith("/shared"):
@@ -50,6 +57,36 @@ class Origin(http.server.BaseHTTPRequestHandler):
             time.sleep(0.02)
             return state.release_fill.wait(timeout=5)
         return True
+
+    def renewal_headers(self, status):
+        if self.path in ("/renew", "/renew-omitted"):
+            if status == 304:
+                self.send_header("x-revision", "new first")
+                self.send_header("X-Revision", "new second")
+                self.send_header("X-Added", "now present")
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "keep-alive, X-Ephemeral \t")
+                self.send_header("cOnNeCtIoN", "  X-hOp-tRaCe\t, keep-alive")
+                self.send_header("X-Ephemeral", "for this response")
+                self.send_header("X-Hop-Trace", "for this hop")
+                if self.path == "/renew":
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    for i in range(9):
+                        self.send_header("Link", f'</asset-{i}>; rel="preload"')
+            else:
+                self.send_header("X-Revision", "old")
+                self.send_header("X-Retained", "from the stored response")
+                self.send_header("Content-Type", "application/octet-stream")
+        if self.path == "/renew-size" and status == 304:
+            self.send_header("X-Large", "a" * 1024)
+        if self.path.startswith("/renew-vary"):
+            vary = "Accept-Encoding"
+            if self.path == "/renew-vary-change" and status == 304:
+                vary = "Accept-Language"
+            if self.path != "/renew-vary-add" or status == 304:
+                self.send_header("Vary", vary)
+            if self.path == "/renew-vary-short" and status != 304:
+                self.send_header("Vary", "Accept-Language")
 
     def do_GET(self):
         state = self.server
@@ -73,11 +110,13 @@ class Origin(http.server.BaseHTTPRequestHandler):
         if status != 503:
             self.send_header("ETag", tag)
             self.send_header("Last-Modified", LAST)
-            self.send_header("Cache-Control", policy)
+            if self.path != "/renew-omitted" or status != 304:
+                self.send_header("Cache-Control", policy)
             if self.path in ("/age-header", "/aged"):
                 self.send_header("Age", "55")
             if self.path.startswith("/lang"):
                 self.send_header("Vary", "Accept-Language")
+            self.renewal_headers(status)
         if status != 304:
             self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
@@ -159,14 +198,16 @@ class CacheFixture(unittest.TestCase):
         status, body, headers = self.get(path)
         self.assertEqual((status, body, headers["ETag"]), (200, b"A", '"A"'))
         self.assertEqual(self.origin.calls[path], 1)
+        return headers
 
     def renew(self, path, tag):
-        self.prime(path)
+        original = self.prime(path)
         time.sleep(2)
         status, body, headers = self.get(path, **{"If-None-Match": tag})
         self.assertEqual(
             (status, body, headers["ETag"], self.origin.calls[path]), (304, b"", tag, 2)
         )
+        return original
 
 
 class Responses(CacheFixture):
@@ -198,13 +239,60 @@ class Responses(CacheFixture):
 
     def test_H2_metadata(self):
         self.start("cache_turbo_stale_mult 1;")
-        self.renew("/renew", '"A"')
+        original = self.renew("/renew", '"A"')
+        time.sleep(2)
         status, body, headers = self.get("/renew")
         self.assertEqual(self.origin.calls["/renew"], 2)
         self.assertEqual(headers["X-Cache"], "HIT")
         self.assertEqual(
             (status, body, headers["Cache-Control"]), (200, b"A", "public, max-age=60")
         )
+        self.assertEqual(headers.get_all("X-Revision"), ["new first", "new second"])
+        self.assertEqual(headers["X-Added"], "now present")
+        self.assertEqual(headers.get_all("Link"), [
+            f'</asset-{i}>; rel="preload"' for i in range(9)
+        ])
+        self.assertEqual(headers["X-Retained"], "from the stored response")
+        self.assertIsNone(headers["X-Ephemeral"])
+        self.assertIsNone(headers["X-Hop-Trace"])
+        self.assertEqual(headers["Content-Type"], "text/plain; charset=utf-8")
+        self.assertEqual(headers["Content-Length"], "1")
+        self.assertEqual(headers["Last-Modified"], LAST)
+        old_date = email.utils.parsedate_to_datetime(original["Date"])
+        new_date = email.utils.parsedate_to_datetime(headers["Date"])
+        self.assertGreaterEqual((new_date - old_date).total_seconds(), 1)
+
+    def test_H2_omitted_fields(self):
+        self.start("cache_turbo_valid 5; cache_turbo_stale_mult 1;")
+        self.renew("/renew-omitted", '"A"')
+        status, body, headers = self.get("/renew-omitted")
+        self.assertEqual((status, body, headers["X-Cache"]), (200, b"A", "HIT"))
+        self.assertEqual(headers["Cache-Control"], "public, max-age=1, stale-if-error=20")
+        self.assertEqual(headers["Content-Type"], "application/octet-stream")
+        self.assertEqual(headers["X-Added"], "now present")
+        self.assertEqual(self.origin.calls["/renew-omitted"], 2)
+
+    def test_H2_same_vary(self):
+        self.start("cache_turbo_stale_mult 1;")
+        self.renew("/renew-vary-same", '"A"')
+        status, body, headers = self.get("/renew-vary-same")
+        self.assertEqual((status, body, headers["X-Cache"]), (200, b"A", "HIT"))
+        self.assertEqual(headers["Vary"], "Accept-Encoding")
+        self.assertEqual(headers["Cache-Control"], "max-age=60")
+        self.assertEqual(self.origin.calls["/renew-vary-same"], 2)
+
+    def test_H2_refuses_incompatible_replacement(self):
+        self.start("cache_turbo_stale_mult 1; cache_turbo_max_size 512;")
+        for path in (
+            "/renew-vary-add", "/renew-vary-change", "/renew-vary-short",
+            "/renew-size", "/renew-private",
+        ):
+            with self.subTest(path=path):
+                self.renew(path, '"A"')
+                status, body, headers = self.get(path)
+                self.assertEqual((status, body), (200, b"A"))
+                self.assertNotEqual(headers["X-Cache"], "HIT")
+                self.assertEqual(self.origin.calls[path], 3)
 
     def test_H2_revalidation_policy(self):
         self.start()

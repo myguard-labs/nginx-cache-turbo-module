@@ -842,8 +842,8 @@ ngx_http_cache_turbo_shm_lookup(ngx_http_cache_turbo_zone_t *z,
 
 static void ngx_http_cache_turbo_shm_free_locked(
     ngx_http_cache_turbo_zone_t *z, void *p, size_t size);
-static void *ngx_http_cache_turbo_shm_alloc_evict(
-    ngx_http_cache_turbo_zone_t *z, size_t size);
+static void *ngx_http_cache_turbo_shm_alloc(ngx_http_cache_turbo_zone_t *z,
+    size_t size, ngx_uint_t evict);
 
 
 /* PERF-7: allocate a response blob with an ngx_http_cache_turbo_blobref_t header
@@ -858,13 +858,14 @@ static void *ngx_http_cache_turbo_shm_alloc_evict(
  * without calling blob_node_release() leaks it, exactly as it would leak any
  * other slab allocation it dropped on the floor. */
 static u_char *
-ngx_http_cache_turbo_blob_alloc(ngx_http_cache_turbo_zone_t *z, size_t len)
+ngx_http_cache_turbo_blob_alloc(ngx_http_cache_turbo_zone_t *z, size_t len,
+    ngx_uint_t evict)
 {
     u_char                          *base;
     ngx_http_cache_turbo_blobref_t  *ref;
 
-    base = ngx_http_cache_turbo_shm_alloc_evict(z,
-               sizeof(ngx_http_cache_turbo_blobref_t) + len);
+    base = ngx_http_cache_turbo_shm_alloc(z,
+               sizeof(ngx_http_cache_turbo_blobref_t) + len, evict);
     if (base == NULL) {
         return NULL;
     }
@@ -872,7 +873,7 @@ ngx_http_cache_turbo_blob_alloc(ngx_http_cache_turbo_zone_t *z, size_t len)
     ref = (ngx_http_cache_turbo_blobref_t *) base;
     ref->refs = 1;                       /* C1: the owning node's reference */
     ref->detached = 0;
-    /* P4-2-s3a: remember what alloc_evict() charged, so both free paths
+    /* P4-2-s3a: remember what shm_alloc() charged, so both free paths
      * (immediate here, deferred in blob_release) discharge exactly that. */
     ref->bytes = sizeof(ngx_http_cache_turbo_blobref_t) + len;
 
@@ -1797,7 +1798,8 @@ ngx_http_cache_turbo_shm_evict_one(ngx_http_cache_turbo_zone_t *z)
  * shpool mutex; any node that must NOT be evicted (e.g. the one being refreshed)
  * must be detached from the LRU before calling. */
 static void *
-ngx_http_cache_turbo_shm_alloc_evict(ngx_http_cache_turbo_zone_t *z, size_t size)
+ngx_http_cache_turbo_shm_alloc(ngx_http_cache_turbo_zone_t *z, size_t size,
+    ngx_uint_t evict)
 {
     void  *p;
 
@@ -1859,7 +1861,7 @@ ngx_http_cache_turbo_shm_alloc_evict(ngx_http_cache_turbo_zone_t *z, size_t size
 
     p = ngx_slab_alloc_locked(ngx_http_cache_turbo_zone_pool(z), size);
 
-    while (p == NULL && ngx_http_cache_turbo_shm_evict_one(z)) {
+    while (p == NULL && evict && ngx_http_cache_turbo_shm_evict_one(z)) {
         p = ngx_slab_alloc_locked(ngx_http_cache_turbo_zone_pool(z), size);
     }
 
@@ -1885,7 +1887,14 @@ allocation_done:
 }
 
 
-/* P4-2-s3a: discharge counterpart of shm_alloc_evict(). `size` MUST be the
+static void *
+ngx_http_cache_turbo_shm_alloc_evict(ngx_http_cache_turbo_zone_t *z, size_t size)
+{
+    return ngx_http_cache_turbo_shm_alloc(z, size, 1);
+}
+
+
+/* P4-2-s3a: discharge counterpart of shm_alloc(). `size` MUST be the
  * exact value passed to the alloc that produced `p`. Caller holds the shpool
  * mutex. The assert-shaped guard is not a silent clamp: an underflow here means
  * a charge/discharge pair is mismatched, which is a bug in the pairing -- the
@@ -2147,7 +2156,7 @@ ngx_http_cache_turbo_shm_store_locked(ngx_http_cache_turbo_zone_t *z,
          * fails must not silently demote itself. */
         ngx_http_cache_turbo_lru_unlink(z, ctn);
 
-        body = ngx_http_cache_turbo_blob_alloc(z, len);
+        body = ngx_http_cache_turbo_blob_alloc(z, len, 1);
         if (body == NULL) {
             /* Refresh failed: keep the existing (stale) entry reachable, on
              * its original segment. */
@@ -2244,7 +2253,7 @@ ngx_http_cache_turbo_shm_store_locked(ngx_http_cache_turbo_zone_t *z,
         return NGX_ERROR;
     }
 
-    body = ngx_http_cache_turbo_blob_alloc(z, len);
+    body = ngx_http_cache_turbo_blob_alloc(z, len, 1);
     if (body == NULL) {
         ngx_http_cache_turbo_shm_free_locked(z, ctn,
             sizeof(ngx_http_cache_turbo_node_t));
@@ -2493,17 +2502,30 @@ ngx_http_cache_turbo_shm_store_if(ngx_http_cache_turbo_zone_t *z,
 /* The caller checked the validator on this pinned, immutable blob outside
  * the mutex. While the pin prevents slab address reuse, pointer equality
  * under the renewal lock proves the validated generation is still resident.
- * A matching 304 completes the refresh lease without changing the blob. */
+ * Allocate without evicting any entry, and fill the unpublished blob outside
+ * the lock so large resident bodies do not extend the critical section. */
 ngx_int_t
 ngx_http_cache_turbo_shm_freshen(ngx_http_cache_turbo_zone_t *z,
     u_char *key_hash, uint32_t hash, const u_char *validated_blob,
-    time_t fresh_ttl, time_t stale_ttl)
+    const ngx_str_t *headers, const u_char *body, size_t body_len,
+    time_t now, time_t fresh_ttl, time_t stale_ttl)
 {
-    time_t                        now;
     ngx_http_cache_turbo_node_t  *ctn;
+    u_char                       *replacement;
+    size_t                        len;
+
+    len = headers->len + body_len;
+    ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
+    replacement = ngx_http_cache_turbo_blob_alloc(z, len, 0);
+    ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
+    if (replacement == NULL) {
+        return NGX_DECLINED;
+    }
+
+    ngx_memcpy(replacement, headers->data, headers->len);
+    ngx_memcpy(replacement + headers->len, body, body_len);
 
     ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
-
     ctn = ngx_http_cache_turbo_shm_lookup(z, key_hash, hash);
 
     if (ctn == NULL
@@ -2511,12 +2533,14 @@ ngx_http_cache_turbo_shm_freshen(ngx_http_cache_turbo_zone_t *z,
         || ctn->len == 0
         || ctn->data != validated_blob)
     {
+        ngx_http_cache_turbo_blob_node_release(z, replacement);
         ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
         return NGX_DECLINED;
     }
 
-    now = ngx_time();
-
+    ngx_http_cache_turbo_blob_node_release(z, ctn->data);
+    ctn->data = replacement;
+    ctn->len = len;
     ctn->fresh_until = now + fresh_ttl;
     ctn->stale_until = stale_ttl ? now + stale_ttl : 0;
     ctn->refreshing = 0;

@@ -349,6 +349,8 @@ typedef struct {
     ngx_uint_t   breaker_threshold;
     time_t       breaker_window;
     const struct test_l1_s *l1;
+    size_t max_size;
+    ngx_uint_t auto_vary;
 } ngx_http_cache_turbo_loc_conf_t;
 
 /* P4-1a: the sketch constants live in ngx_http_cache_turbo_shm.c, not a
@@ -376,8 +378,10 @@ typedef struct {
  * The four functions are now sliced from production source like everything
  * else (extract_shm.sh), so the tests below exercise the shipped bodies rather
  * than a hand-copy. Forward declarations only; bodies come from the slice. */
+static void *ngx_http_cache_turbo_shm_alloc(ngx_http_cache_turbo_zone_t *z,
+    size_t size, ngx_uint_t evict);
 static u_char *ngx_http_cache_turbo_blob_alloc(
-    ngx_http_cache_turbo_zone_t *z, size_t len);
+    ngx_http_cache_turbo_zone_t *z, size_t len, ngx_uint_t evict);
 static void ngx_http_cache_turbo_blob_node_release(
     ngx_http_cache_turbo_zone_t *z, u_char *data);
 static ngx_int_t ngx_http_cache_turbo_shm_store_locked(
@@ -419,11 +423,13 @@ typedef struct {
     uint32_t       nlen;
     const u_char  *val;
     uint32_t       vlen;
+    uint32_t       role;
 } ngx_http_cache_turbo_blob_href_t;
 
 typedef struct {
     ngx_str_t  key;
     ngx_str_t  value;
+    ngx_uint_t hash;
 } ngx_table_elt_t;
 
 typedef struct ngx_list_part_s ngx_list_part_t;
@@ -448,6 +454,10 @@ typedef struct {
 typedef struct {
     ngx_http_upstream_t                *upstream;
     ngx_http_cache_turbo_blob_href_t   *pool;
+    struct {
+        struct { ngx_list_part_t part; } headers;
+        ngx_str_t content_type;
+    } headers_out;
 } ngx_http_request_t;
 
 typedef struct {
@@ -458,18 +468,36 @@ typedef struct {
 
 typedef struct {
     uint32_t  nheaders;
+    uint32_t  body_len;
+    uint32_t  sie_ttl;
+    uint32_t  fresh_ttl;
+    uint32_t  stale_ttl;
+    uint32_t  headers_len;
+    uint32_t  flags;
+    int64_t   created;
 } ngx_http_cache_turbo_blob_hdr_t;
 
 struct test_l1_s {
     ngx_http_cache_turbo_node_t *(*lookup)(ngx_http_cache_turbo_zone_t *,
         u_char *, uint32_t);
     ngx_int_t (*freshen)(ngx_http_cache_turbo_zone_t *, u_char *, uint32_t,
-        const u_char *, time_t, time_t);
+        const u_char *, const ngx_str_t *, const u_char *, size_t, time_t,
+        time_t, time_t);
 };
 
 #define NGX_HTTP_NOT_MODIFIED 304
+#define ngx_string(s) { sizeof(s) - 1, (u_char *) (s) }
+#define ngx_str_set(dst, s) do { (dst)->len = sizeof(s) - 1; \
+                                (dst)->data = (u_char *) (s); } while (0)
+#define ngx_strlchr(p, end, c) memchr((p), (c), (size_t) ((end) - (p)))
+#define ngx_cpymem(dst, src, n) ((u_char *) memcpy((dst), (src), (n)) + (n))
+#define ngx_max(a, b) ((a) > (b) ? (a) : (b))
+#define ngx_min(a, b) ((a) < (b) ? (a) : (b))
 #define ngx_strncasecmp(a, b, n) strncasecmp((const char *) (a), \
                                             (const char *) (b), (n))
+
+static time_t renew_created_delta = -3;
+static uint32_t renew_sie_ttl = 5;
 
 /* Stand in for a validated header view. A NULL fixture simulates a decoder
  * refusal. Parsing must take place outside the lock and with our pin held. */
@@ -485,9 +513,85 @@ ngx_http_cache_turbo_blob_validate(const u_char *blob, size_t len,
     {
         return NGX_ERROR;
     }
+    memset(bh, 0, sizeof(*bh));
     bh->nheaders = 1;
-    *refs = fixture;
+    bh->created = ngx_time() + renew_created_delta;
+    bh->sie_ttl = renew_sie_ttl;
+    bh->body_len = 2;
+    refs_buf[0] = *fixture;
+    *refs = refs_buf;
+    *body = blob;
     return NGX_OK;
+}
+
+/* Inject request-pool failures while exercising the shipped merge predicate.
+ * The loopback HTTP suite supplies nginx's real pools and field admission. */
+typedef struct {
+    void       *elts;
+    size_t      size;
+    ngx_uint_t  nalloc;
+    ngx_uint_t  nelts;
+    void       *pool;
+} ngx_array_t;
+
+typedef struct {
+    ngx_uint_t cacheable;
+    ngx_uint_t auth_shareable;
+} ngx_http_cache_turbo_response_policy_t;
+
+static ngx_http_cache_turbo_blob_href_t renew_fields[16];
+static ngx_str_t renew_connection_names[16];
+static u_char renew_wire[1024];
+static int fail_renew_growth, fail_renew_wire;
+
+static void *
+ngx_array_push(ngx_array_t *a)
+{
+    void *storage;
+
+    if (a->nelts == a->nalloc) {
+        if (fail_renew_growth || a->nalloc * 2 > 16) {
+            return NULL;
+        }
+        storage = a->size == sizeof(ngx_str_t)
+                  ? (void *) renew_connection_names : (void *) renew_fields;
+        memcpy(storage, a->elts, a->size * a->nelts);
+        a->elts = storage;
+        a->nalloc *= 2;
+    }
+    return (u_char *) a->elts + a->size * a->nelts++;
+}
+
+static u_char *
+ngx_pnalloc(void *pool, size_t bytes)
+{
+    return fail_renew_wire || bytes > sizeof(renew_wire) ? NULL : renew_wire;
+}
+
+static ngx_uint_t
+ngx_http_cache_turbo_header_admissible(ngx_http_cache_turbo_loc_conf_t *clcf,
+    u_char *name, size_t nlen, u_char *value, size_t vlen)
+{
+    return nlen != sizeof("Age") - 1 || memcmp(name, "Age", nlen) != 0;
+}
+
+static void
+ngx_http_cache_turbo_response_policy(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *clcf, void *headers,
+    ngx_http_cache_turbo_response_policy_t *policy)
+{
+    policy->cacheable = 1;
+    policy->auth_shareable = 0;
+}
+
+static void put_u32_le(u_char *p, uint32_t v);
+#define ngx_http_cache_turbo_put_u32 put_u32_le
+
+static void
+ngx_http_cache_turbo_blob_hdr_write(u_char *dst,
+    const ngx_http_cache_turbo_blob_hdr_t *bh)
+{
+    memcpy(dst, bh, sizeof(*bh));
 }
 
 #include "generated_shm.inc"
@@ -1085,7 +1189,7 @@ mk_live_sie_entry(int keyn, int live)
     ctn->kind = NGX_HTTP_CACHE_TURBO_NODE_ENTRY;
     ctn->seg  = NGX_HTTP_CACHE_TURBO_SEG_PROBATION;
 
-    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, CTB5_HDR_LEN);
+    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, CTB5_HDR_LEN, 1);
     if (blob == NULL) {
         tests_run++;
         tests_failed++;
@@ -2172,7 +2276,7 @@ test_resolve_miss_merged(void)
         ctn3->seg  = NGX_HTTP_CACHE_TURBO_SEG_PROBATION;
 
         live_before = ngx_test_slab_live;
-        blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64);
+        blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1);
         REQUIRE(blob != NULL, "CLAIM_FRESH fixture: blob_alloc failed");
         CHECK(CT_BLOBREF(blob)->refs == 1,
               "CLAIM_FRESH fixture: a fresh blob must carry exactly the "
@@ -4211,7 +4315,7 @@ test_blob_alloc_starts_unreferenced_and_attached(void)
     zone_reset();
     live_before = ngx_test_slab_live;
 
-    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64);
+    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1);
     REQUIRE(blob != NULL, "blob_alloc returned NULL on an unlimited pool");
 
     ref = CT_BLOBREF(blob);
@@ -4242,7 +4346,7 @@ test_blob_detach_defers_free_to_the_last_server(void)
     zone_reset();
     live_before = ngx_test_slab_live;
 
-    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64);
+    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1);
     REQUIRE(blob != NULL, "blob_alloc returned NULL on an unlimited pool");
 
     ngx_http_cache_turbo_blob_acquire(blob);          /* a serve starts */
@@ -4276,7 +4380,7 @@ test_blob_release_does_not_free_while_still_attached(void)
     zone_reset();
     live_before = ngx_test_slab_live;
 
-    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64);
+    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1);
     REQUIRE(blob != NULL, "blob_alloc returned NULL on an unlimited pool");
 
     ngx_http_cache_turbo_blob_acquire(blob);
@@ -4307,7 +4411,7 @@ test_blob_multiple_servers_free_exactly_once(void)
     zone_reset();
     live_before = ngx_test_slab_live;
 
-    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64);
+    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1);
     REQUIRE(blob != NULL, "blob_alloc returned NULL on an unlimited pool");
 
     for (i = 0; i < 3; i++) {
@@ -4348,7 +4452,7 @@ test_blob_alloc_propagates_slab_exhaustion(void)
     live_before = ngx_test_slab_live;
 
     ngx_test_slab_fail_after(0);
-    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64);
+    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1);
     ngx_test_slab_fail_after(-1);
 
     CHECK(blob == NULL, "blob_alloc returned non-NULL on an exhausted slab");
@@ -4530,7 +4634,7 @@ test_blob_concurrent_release_vs_lookup(void)
     for (round = 0; round < CT_CONC_ROUNDS; round++) {
         ct_conc_live_before = ngx_test_slab_live;
 
-        blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64);
+        blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1);
         REQUIRE(blob != NULL, "C1 fixture: blob_alloc failed on an unlimited pool");
 
         ct_conc_node = blob;
@@ -5046,7 +5150,7 @@ run_negative_controls(void)
          * asserts the slab SURVIVES that call while a serve is in flight. */
         zone_reset();
         live_before = ngx_test_slab_live;
-        blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64);
+        blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1);
         REQUIRE(blob != NULL, "PERF-7-a control fixture: blob_alloc failed");
         ngx_http_cache_turbo_blob_acquire(blob);       /* a serve is in flight */
         ref = CT_BLOBREF(blob);
@@ -5076,7 +5180,7 @@ run_negative_controls(void)
          * its condition. */
         zone_reset();
         live_before = ngx_test_slab_live;
-        blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64);
+        blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1);
         REQUIRE(blob != NULL, "PERF-7-b control fixture: blob_alloc failed");
         ref = CT_BLOBREF(blob);
         ref->refs = 0;                                 /* <-- the bug: alloc
@@ -5117,7 +5221,7 @@ run_negative_controls(void)
          * that follows, which is what distinguishes this from version 1. */
         zone_reset();
         live_before = ngx_test_slab_live;
-        blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64);
+        blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1);
         REQUIRE(blob != NULL, "PERF-7-c control fixture: blob_alloc failed");
 
         /* Three servers start. With a counting acquire refs would be 4 (the
@@ -6346,7 +6450,7 @@ mk_charged_entry(int keyn, size_t body_len)
     ctn->kind = NGX_HTTP_CACHE_TURBO_NODE_ENTRY;
     ctn->seg  = NGX_HTTP_CACHE_TURBO_SEG_PROBATION;
 
-    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, body_len);
+    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, body_len, 1);
     if (blob == NULL) {
         return NULL;
     }
@@ -6532,9 +6636,9 @@ test_304_validator_matches(void)
         { "\"x\177\"", "\"x\177\"", 0 },
     };
     ngx_http_cache_turbo_blob_href_t refs[] = {
-        { (const u_char *) "eTAG", 4, NULL, 0 },
+        { (const u_char *) "eTAG", 4, NULL, 0, 0 },
         { (const u_char *) "Last-Modified", 13,
-          (const u_char *) "Wed, 21 Oct 2015 07:28:00 GMT", 29 },
+          (const u_char *) "Wed, 21 Oct 2015 07:28:00 GMT", 29, 0 },
     };
     ngx_str_t value;
     size_t i;
@@ -6576,21 +6680,23 @@ test_304_renewal_inputs(void)
     static const struct test_l1_s l1 = {
         ngx_http_cache_turbo_shm_lookup, ngx_http_cache_turbo_shm_freshen,
     };
-    ngx_http_cache_turbo_loc_conf_t clcf = { .l1 = &l1 };
+    ngx_http_cache_turbo_loc_conf_t clcf = { .l1 = &l1, .max_size = 512 };
     ngx_http_cache_turbo_ctx_t ctx = { 0 };
     ngx_http_cache_turbo_node_t *ctn;
     ngx_http_upstream_t u = { 0 };
     ngx_http_request_t r = { 0 };
     ngx_table_elt_t headers[] = {
-        { { 4, (u_char *) "ETag" }, { 4, (u_char *) "\"id\"" } },
+        { { 4, (u_char *) "ETag" }, { 4, (u_char *) "\"id\"" }, 1 },
         { { 13, (u_char *) "Last-Modified" },
-          { 29, (u_char *) "Wed, 21 Oct 2015 07:28:00 GMT" } },
-        { { 4, (u_char *) "ETag" }, { 4, (u_char *) "\"id\"" } },
+          { 29, (u_char *) "Wed, 21 Oct 2015 07:28:00 GMT" }, 1 },
+        { { 4, (u_char *) "ETag" }, { 4, (u_char *) "\"id\"" }, 1 },
     };
     ngx_list_part_t duplicate = { &headers[2], 1, NULL };
     ngx_http_cache_turbo_blob_href_t ref = {
-        (const u_char *) "ETag", 4, (const u_char *) "\"id\"", 4,
+        (const u_char *) "ETag", 4, (const u_char *) "\"id\"", 4, 0,
     };
+    ngx_http_cache_turbo_blob_hdr_t renewed;
+    ngx_str_t piece = { 1, (u_char *) "a" };
     ngx_uint_t role;
     uint32_t hash;
     size_t len;
@@ -6650,7 +6756,9 @@ test_304_renewal_inputs(void)
                                         60, 120) == NGX_DECLINED,
           "renewal declines an entry without a blob length");
     CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, ctx.key_hash, hash,
-                                          ctn->data, 60, 120) == NGX_DECLINED,
+                                          ctn->data, &piece, piece.data, piece.len,
+                                          ngx_time(),
+                                          60, 120) == NGX_DECLINED,
           "locked renewal declines a missing blob length");
     ctn->len = len;
     CHECK(ngx_http_cache_turbo_304_renew(&r, &ctx, &clcf, &g_zone, hash,
@@ -6670,79 +6778,282 @@ test_304_renewal_inputs(void)
           && ctn->fresh_until == ngx_time() + 60
           && ctn->stale_until == ngx_time() + 120,
           "a warm renewal matches the validator on its pinned generation");
-    CHECK(CT_BLOBREF(ctn->data)->refs == 2 && ngx_test_lock_balanced(),
+    CHECK(ctn->data != ctx.refresh_blob
+          && CT_BLOBREF(ctn->data)->refs == 1
+          && CT_BLOBREF(ctx.refresh_blob)->refs == 1
+          && ngx_test_lock_balanced(),
           "a warm renewal returns only the pin it acquired");
-    ngx_http_cache_turbo_blob_release(&g_zone, ctn->data);
+    memcpy(&renewed, ctn->data, sizeof(renewed));
+    CHECK(renewed.created == ngx_time() && renewed.fresh_ttl == 60
+          && renewed.stale_ttl == 120 && renewed.sie_ttl == 2,
+          "serialized timestamps match deadlines and retain the SIE horizon");
+    ngx_http_cache_turbo_blob_release(&g_zone, (u_char *) ctx.refresh_blob);
 
+    /* Satisfy the generation guard while testing the validator requirement. */
+    ctx.refresh_blob = ctn->data;
+    ngx_http_cache_turbo_blob_acquire(ctn->data);
     u.headers_in.etag = NULL;
     u.headers_in.last_modified = NULL;
     CHECK(ngx_http_cache_turbo_304_renew(&r, &ctx, &clcf, &g_zone, hash,
                                         90, 150) == NGX_DECLINED
           && ctn->fresh_until == ngx_time() + 60,
           "an absent upstream validator leaves freshness unchanged");
+    ngx_http_cache_turbo_blob_release(&g_zone, (u_char *) ctx.refresh_blob);
 }
 
 
 static void
-test_304_renews_only_pinned_generation(void)
+test_H2_header_budget(void)
 {
-    ngx_http_cache_turbo_node_t  *ctn;
-    u_char                      *blob, *key;
-    u_char                       replacement[] = "replacement";
-    ngx_int_t                    rc;
-    uint32_t                     hash;
-    time_t                       fresh_until, stale_until, last_access;
+    size_t left = 10;
 
-    printf("304 renewal uses the validated pinned generation\n");
+    CHECK(ngx_http_cache_turbo_304_reserve(2, 0, &left) == NGX_DECLINED
+          && left == 10, "a field name cannot exceed the remaining budget");
+    CHECK(ngx_http_cache_turbo_304_reserve(1, 1, &left) == NGX_DECLINED
+          && left == 10, "a field value cannot exceed the remaining budget");
+    CHECK(ngx_http_cache_turbo_304_reserve(1, 0, &left) == NGX_OK && left == 0,
+          "an empty value that fits exactly remains valid metadata");
+    CHECK(ngx_http_cache_turbo_304_reserve(1, 0, &left) == NGX_DECLINED
+          && left == 0, "a full header block cannot fit another field");
+}
+
+
+static void
+test_H2_merge_refusals(void)
+{
+    ngx_http_cache_turbo_loc_conf_t clcf = { .max_size = 512 };
+    ngx_http_cache_turbo_blob_hdr_t bh = { .body_len = 2 };
+    ngx_http_upstream_t u = { 0 };
+    ngx_http_request_t r = { .upstream = &u };
+    ngx_table_elt_t connection = {
+        ngx_string("Connection"), ngx_string(" ,\t X-Hop \t, keep-alive"), 1,
+    };
+    ngx_table_elt_t second_connection = {
+        ngx_string("cOnNeCtIoN"), ngx_string("\t X-pEeR \t"), 1,
+    };
+    ngx_list_part_t second_part = { &second_connection, 1, NULL };
+    ngx_str_t ordinary_connection = connection.value;
+    ngx_str_t long_connection = ngx_string("a, b, c, d, e, f, g, h, X-Hop");
+    ngx_table_elt_t fields[] = {
+        { ngx_string("X-Hop"), ngx_string("transport"), 1 },
+        { ngx_string("Content-Range"), ngx_string("bytes 0-1/2"), 1 },
+        { ngx_string("Proxy-Authentication-Info"), ngx_string("proxy"), 1 },
+        { ngx_string("X-Updated"), ngx_string("a"), 1 },
+        { ngx_string("Age"), ngx_string("1"), 1 },
+        { ngx_string("X-Peer"), ngx_string("peer transport"), 1 },
+    };
+    ngx_http_cache_turbo_blob_href_t stored = {
+        (const u_char *) "X-Retained", 10, (const u_char *) "before", 6, 0,
+    };
+    ngx_http_cache_turbo_blob_href_t vary = {
+        (const u_char *) "Vary", 4, (const u_char *) "Accept-Encoding", 15, 0,
+    };
+    ngx_str_t changed_vary = ngx_string("User-Agent");
+    ngx_table_elt_t wide[9];
+    ngx_array_t names = { 0 };
+    ngx_str_t wire;
+    uint32_t pos = 0;
+    size_t i;
+
+    CHECK(ngx_http_cache_turbo_304_connection_scan(&r, NULL, NULL) == NGX_ERROR,
+          "Connection scan requires a collection or a search");
+    CHECK(ngx_http_cache_turbo_304_connection_scan(&r, &names, &changed_vary)
+          == NGX_ERROR, "Connection scan accepts exactly one mode");
+    CHECK(ngx_http_cache_turbo_304_check_vary(&vary, 1, &pos, &changed_vary)
+          == NGX_DECLINED, "an explicit Vary with a different value length declines");
+    r.headers_out.headers.part.elts = fields;
+    r.headers_out.headers.part.nelts = sizeof(fields) / sizeof(fields[0]);
+    u.headers_in.headers.part.elts = &connection;
+    u.headers_in.headers.part.nelts = 1;
+    u.headers_in.headers.part.next = &second_part;
+    CHECK(ngx_http_cache_turbo_304_headers(&r, &clcf, &bh, NULL, &wire) == NGX_OK
+          && bh.nheaders == 1 && bh.headers_len == 19,
+          "repeated Connection lines exclude their nominated fields");
+
+    bh.nheaders = 0;
+    connection.value = long_connection;
+    CHECK(ngx_http_cache_turbo_304_headers(&r, &clcf, &bh, NULL, &wire) == NGX_OK
+          && bh.nheaders == 1 && bh.headers_len == 19,
+          "Connection collection can grow beyond its inline capacity");
+
+    bh.nheaders = 0;
+    fail_renew_growth = 1;
+    CHECK(ngx_http_cache_turbo_304_headers(&r, &clcf, &bh, NULL, &wire) == NGX_OK
+          && bh.nheaders == 1 && bh.headers_len == 19,
+          "allocation fallback preserves all nominations across list parts");
+    fail_renew_growth = 0;
+    connection.value = ordinary_connection;
+
+    bh.nheaders = 0;
+    clcf.max_size = NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE + 1;
+    CHECK(ngx_http_cache_turbo_304_headers(&r, &clcf, &bh, NULL, &wire)
+          == NGX_DECLINED, "the body alone can exceed the current size cap");
+    bh.nheaders = 1;
+    clcf.max_size = NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE + bh.body_len + 19;
+    CHECK(ngx_http_cache_turbo_304_headers(&r, &clcf, &bh, &stored, &wire)
+          == NGX_DECLINED, "the size cap also covers retained old fields");
+
+    bh.nheaders = 0;
+    clcf.max_size = 512;
+    fail_renew_wire = 1;
+    CHECK(ngx_http_cache_turbo_304_headers(&r, &clcf, &bh, NULL, &wire)
+          == NGX_DECLINED, "wire-buffer allocation failure declines renewal");
+    fail_renew_wire = 0;
+
+    for (i = 0; i < sizeof(wide) / sizeof(wide[0]); i++) {
+        wide[i] = fields[3];
+    }
+    r.headers_out.headers.part.elts = wide;
+    r.headers_out.headers.part.nelts = sizeof(wide) / sizeof(wide[0]);
+    bh.nheaders = 0;
+    fail_renew_growth = 1;
+    CHECK(ngx_http_cache_turbo_304_headers(&r, &clcf, &bh, NULL, &wire)
+          == NGX_DECLINED, "field-array growth failure declines renewal");
+    fail_renew_growth = 0;
+}
+
+
+static void
+test_H2_timestamp_rebase(void)
+{
+    static const struct test_l1_s l1 = {
+        ngx_http_cache_turbo_shm_lookup, ngx_http_cache_turbo_shm_freshen,
+    };
+    ngx_http_cache_turbo_loc_conf_t clcf = { .l1 = &l1, .max_size = 512 };
+    ngx_http_cache_turbo_ctx_t ctx = { 0 };
+    ngx_table_elt_t etag = { ngx_string("ETag"), ngx_string("\"id\""), 1 };
+    ngx_http_cache_turbo_blob_href_t ref = {
+        (const u_char *) "ETag", 4, (const u_char *) "\"id\"", 4,
+        NGX_HTTP_CACHE_TURBO_HROLE_ETAG,
+    };
+    ngx_http_upstream_t u = { 0 };
+    ngx_http_request_t r = { .upstream = &u };
+    ngx_http_cache_turbo_blob_hdr_t renewed;
+    ngx_http_cache_turbo_node_t *ctn;
+    uint32_t hash;
+    size_t i;
+    static const struct {
+        time_t created_delta;
+        uint32_t sie_ttl, expected;
+    } cases[] = {
+        { -3, 5, 2 }, { -6, 5, 0 }, { 1, UINT32_MAX, UINT32_MAX }, { -3, 0, 0 },
+    };
+
+    zone_reset();
+    ctn = mk_charged_entry(0, 64);
+    REQUIRE(ctn != NULL, "fixture: insert a representation");
+    memcpy(ctn->data, "ok", 2);
+    memcpy(ctx.key_hash, mkkey(0), sizeof(ctx.key_hash));
+    hash = ngx_crc32_short(ctx.key_hash, sizeof(ctx.key_hash));
+    u.headers_in.status_n = NGX_HTTP_NOT_MODIFIED;
+    u.headers_in.etag = &etag;
+    u.headers_in.headers.part.elts = &etag;
+    u.headers_in.headers.part.nelts = 1;
+    CHECK(ngx_http_cache_turbo_304_renew(&r, &ctx, &clcf, &g_zone, hash, 7, 9)
+          == NGX_DECLINED, "decoder refusal does not publish timestamps");
+    r.pool = &ref;
+    fail_renew_wire = 1;
+    CHECK(ngx_http_cache_turbo_304_renew(&r, &ctx, &clcf, &g_zone, hash, 7, 9)
+          == NGX_DECLINED, "metadata allocation failure does not set deadlines");
+    fail_renew_wire = 0;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        renew_created_delta = cases[i].created_delta;
+        renew_sie_ttl = cases[i].sie_ttl;
+        REQUIRE(ngx_http_cache_turbo_304_renew(&r, &ctx, &clcf, &g_zone, hash, 7, 9)
+                == NGX_OK, "a matching validator permits metadata replacement");
+        memcpy(&renewed, ctn->data, sizeof(renewed));
+        CHECK(renewed.created == ngx_time() && renewed.sie_ttl == cases[i].expected
+              && renewed.fresh_ttl == 7 && renewed.stale_ttl == 9,
+              "both new TTLs rebase while the error deadline remains bounded");
+    }
+    renew_created_delta = -3;
+    renew_sie_ttl = 5;
+}
+
+
+static void
+test_H2_immutable_publication(void)
+{
+    ngx_http_cache_turbo_node_t  *ctn, *neighbor;
+    u_char                      *blob, *key, *installed;
+    ngx_str_t                    metadata = { 3, (u_char *) "new" };
+    ngx_str_t                    body;
+    uint32_t                     hash;
+    ngx_uint_t                   used;
+
+    printf("304 immutable publication, allocation failure and replacement race\n");
     zone_reset();
 
     key = mkkey(0);
     hash = ngx_crc32_short(key, 32);
-    REQUIRE(mk_charged_entry(0, 64) != NULL, "fixture: insert resident entry");
-    ctn = find(0);
+    ctn = mk_charged_entry(0, 64);
+    neighbor = mk_charged_entry(1, 64);
+    REQUIRE(ctn != NULL && neighbor != NULL, "fixture: insert resident entries");
     blob = ctn->data;
+    memcpy(blob, "oldbody", 7);
+    body.data = blob + 3;
+    body.len = 4;
     ngx_http_cache_turbo_blob_acquire(blob);
+    ctn->fresh_until = ngx_time() - 1;
     ctn->refreshing = 1;
     ctn->refresh_owner = 19;
     ctn->refresh_lock_until = ngx_time() + 40;
+    used = g_sh.used_bytes;
+
+    ctn->len = 0;
     CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, key, hash, blob,
-                                          30, 0) == NGX_OK,
+                 &metadata, body.data, body.len, ngx_time(), 30, 50) == NGX_DECLINED,
+          "publication requires a resident representation length");
+    ctn->len = 64;
+    ctn->kind = NGX_HTTP_CACHE_TURBO_NODE_COUNTER;
+    CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, key, hash, blob,
+                 &metadata, body.data, body.len, ngx_time(), 30, 50) == NGX_DECLINED,
+          "publication requires a resident representation node");
+    ctn->kind = NGX_HTTP_CACHE_TURBO_NODE_ENTRY;
+
+    ngx_test_slab_fail_after(0);
+    CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, key, hash, blob,
+                 &metadata, body.data, body.len, ngx_time(), 30, 50) == NGX_DECLINED,
+          "304 declines when the replacement allocation fails");
+    ngx_test_slab_fail_after(-1);
+    CHECK(find(0) == ctn && find(1) == neighbor && g_sh.used_bytes == used
+          && ctn->data == blob && ctn->fresh_until == ngx_time() - 1
+          && ctn->refreshing && ctn->refresh_owner == 19,
+          "allocation failure preserves the entries, deadline and lease");
+
+    CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, key, hash, blob,
+                 &metadata, body.data, body.len, ngx_time(), 30, 0) == NGX_OK,
           "renewal accepts the resident pin");
-    CHECK(ctn->data == blob && ctn->fresh_until == ngx_time() + 30
+    installed = ctn->data;
+    CHECK(installed != blob && ctn->len == 7
+          && memcmp(installed, "newbody", 7) == 0
+          && memcmp(blob, "oldbody", 7) == 0,
+          "renewal publishes new metadata and keeps the pinned reader immutable");
+    CHECK(ctn->fresh_until == ngx_time() + 30
           && ctn->stale_until == 0 && ctn->last_access == ngx_time(),
-          "renewal updates the resident window without changing the body");
+          "renewal publishes the deadlines along with the new metadata");
     CHECK(!ctn->refreshing && !ctn->refresh_owner && !ctn->refresh_lock_until,
           "renewal clears the matching entry's lease");
+    CHECK(CT_BLOBREF(blob)->detached && CT_BLOBREF(blob)->refs == 1,
+          "the old allocation survives until its last reader releases it");
 
-    ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(&g_zone));
-    rc = ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, key, hash,
-              replacement, sizeof(replacement), 40, 50, ctn, NULL);
-    ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(&g_zone));
-    REQUIRE(rc == NGX_OK, "fixture: install a new generation");
-    REQUIRE(ctn->data != blob, "the old pin keeps the replacement at another address");
     ctn->refreshing = 1;
     ctn->refresh_owner = 20;
     ctn->refresh_lock_until = ngx_time() + 70;
-    fresh_until = ctn->fresh_until;
-    stale_until = ctn->stale_until;
-    last_access = ctn->last_access;
+    used = g_sh.used_bytes;
     CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, key, hash, blob,
-                                          90, 100) == NGX_DECLINED,
-          "renewal rejects a replaced generation");
-    CHECK(ctn->fresh_until == fresh_until && ctn->stale_until == stale_until
-          && ctn->last_access == last_access,
-          "late renewal preserves the replacement's freshness");
-    CHECK(ctn->refreshing && ctn->refresh_owner == 20
+                 &metadata, body.data, body.len, ngx_time(), 90, 100) == NGX_DECLINED,
+          "a losing publisher refuses to renew the replacement generation");
+    CHECK(g_sh.used_bytes == used && ctn->data == installed
+          && ctn->fresh_until == ngx_time() + 30 && ctn->stale_until == 0
+          && ctn->refreshing && ctn->refresh_owner == 20
           && ctn->refresh_lock_until == ngx_time() + 70,
-          "late renewal preserves the replacement's lease");
-    CHECK(memcmp(ctn->data, replacement, sizeof(replacement)) == 0,
-          "late renewal preserves the replacement's body");
-
-    CHECK(ngx_http_cache_turbo_shm_evict_one(&g_zone) == 1,
-          "fixture: remove the replacement");
+          "a losing publisher frees its allocation and preserves the resident state");
+    ngx_http_cache_turbo_shm_drop_locked(&g_zone, ctn);
     CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, key, hash, blob,
-                                          90, 100) == NGX_DECLINED,
-          "renewal cannot recreate a missing entry");
+                  &metadata, body.data, body.len, ngx_time(), 90, 0) == NGX_DECLINED,
+          "publication cannot recreate an entry after removal");
     CHECK(ngx_test_lock_balanced(), "renewal releases the zone lock");
     ngx_http_cache_turbo_blob_release(&g_zone, blob);
 }
@@ -7457,7 +7768,10 @@ test_304_renewal(void)
 {
     test_304_validator_matches();
     test_304_renewal_inputs();
-    test_304_renews_only_pinned_generation();
+    test_H2_header_budget();
+    test_H2_merge_refusals();
+    test_H2_timestamp_rebase();
+    test_H2_immutable_publication();
 }
 
 int
@@ -7468,6 +7782,13 @@ main(void)
 
     if (getenv("CT_ADMISSION_FAIL_OPEN_ONLY") != NULL) {
         test_p4_1b_fails_open_three_ways();
+        goto finished;
+    }
+    if (getenv("CT_304_PUBLICATION_ONLY") != NULL) {
+        test_H2_header_budget();
+        test_H2_merge_refusals();
+        test_H2_timestamp_rebase();
+        test_H2_immutable_publication();
         goto finished;
     }
     if (getenv("CT_FRESHEN_ONLY") != NULL) {

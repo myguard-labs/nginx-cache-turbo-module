@@ -1700,7 +1700,7 @@ ngx_http_cache_turbo_arg_rules_match(const ngx_http_cache_turbo_argparse_t *ap,
  * segment boundary is the one ngx_http_cache_turbo_uri_prefix() applies.
  * Self-contained ASCII fold: the fuzz shim carries no ngx_strncasecmp().
  */
-static ngx_int_t
+ngx_int_t
 ngx_http_cache_turbo_ascii_caseeq(const u_char *s, const u_char *p, size_t n)
 {
     u_char  a, b;
