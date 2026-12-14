@@ -3927,12 +3927,13 @@ struct ngx_cache_turbo_l1_backend_s {
         uint32_t hash, time_t ttl);
 
     /* A 304 renews only the pinned blob whose validator the caller matched.
-     * Compare the resident pointer and renew its freshness under the same
-     * lock. The caller retains its pin. Returns NGX_DECLINED if the matching
-     * entry is absent or has been replaced, NGX_OK after in-place renewal.
-     * TTLs are seconds from now, with the same meaning as in store(). */
+     * The caller retains its pin and supplies sized wire headers and body.
+     * Compare the resident pointer and publish the replacement and deadlines
+     * in one lock hold. NGX_DECLINED leaves the entry unchanged. NGX_OK
+     * installs the new blob. TTLs are seconds from the supplied timestamp. */
     ngx_int_t  (*freshen)(ngx_http_cache_turbo_zone_t *z, u_char *key_hash,
-        uint32_t hash, const u_char *validated_blob, time_t fresh_ttl,
+        uint32_t hash, const u_char *validated_blob, const ngx_str_t *headers,
+        const u_char *body, size_t body_len, time_t now, time_t fresh_ttl,
         time_t stale_ttl);
 
     /* Roll back a store only while `stored_data` is still the blob installed

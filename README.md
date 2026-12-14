@@ -754,10 +754,15 @@ while a refresh runs) has not been revalidated against the origin, so it serves
 the full body rather than asserting "still current" with a `304` (RFC 9111).
 
 An origin `304` renews an existing L1 entry when it carries the same ETag,
-or the same valid Last-Modified value for an entry without an ETag. If the
-validator is missing, ambiguous, or different, the existing freshness window
-is left as it was. A background refresh can renew only the entry it started
-with.
+or the same valid Last-Modified value for an entry without an ETag. Later cache
+hits serve the stored status and body with the updated response metadata,
+including any new Cache-Control field. Omitted fields keep their stored values.
+The cache refreshes its Date and Age timestamp and derives Content-Length and
+Content-Encoding from the stored representation. With auto-Vary enabled, an
+explicit Vary update must match the stored field values in order. A background
+refresh can renew only the entry it started with. A missing, ambiguous, or
+different validator, incompatible metadata, or insufficient space leaves the
+existing entry and its freshness window as they were.
 
 ### Auto-Vary (read the response `Vary`)
 

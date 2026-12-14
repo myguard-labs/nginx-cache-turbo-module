@@ -966,6 +966,331 @@ ngx_http_cache_turbo_304_validator(ngx_http_request_t *r,
 }
 
 
+static ngx_uint_t
+ngx_http_cache_turbo_304_name_is(const u_char *name, size_t nlen,
+    const u_char *other, size_t len)
+{
+    return nlen == len && ngx_http_cache_turbo_ascii_caseeq(name, other, len);
+}
+
+
+/* nginx consumes Connection before projection. Collect its upstream names
+ * as views, or search for one name when allocation prevented collection. */
+static ngx_int_t
+ngx_http_cache_turbo_304_connection_scan(ngx_http_request_t *r,
+    ngx_array_t *names, const ngx_str_t *find)
+{
+    ngx_list_part_t  *part;
+    ngx_table_elt_t  *h;
+    ngx_str_t        *name;
+    ngx_uint_t        i;
+    u_char           *p, *end, *next, *last;
+
+    if ((names == NULL) == (find == NULL)) {
+        return NGX_ERROR;
+    }
+
+    for (part = &r->upstream->headers_in.headers.part;
+         part != NULL;
+         part = part->next)
+    {
+        h = part->elts;
+        for (i = 0; i < part->nelts; i++) {
+            if (!ngx_http_cache_turbo_304_name_is(h[i].key.data, h[i].key.len,
+                    (const u_char *) "Connection", sizeof("Connection") - 1))
+            {
+                continue;
+            }
+
+            p = h[i].value.data;
+            end = p + h[i].value.len;
+            while (p < end) {
+                next = ngx_strlchr(p, end, ',');
+                last = next != NULL ? next : end;
+                while (p < last && (*p == ' ' || *p == '\t')) {
+                    p++;
+                }
+                while (last > p && (last[-1] == ' ' || last[-1] == '\t')) {
+                    last--;
+                }
+                if (p < last) {
+                    if (names != NULL) {
+                        name = ngx_array_push(names);
+                        if (name == NULL) {
+                            return NGX_ERROR;
+                        }
+                        name->data = p;
+                        name->len = (size_t) (last - p);
+
+                    } else if (ngx_http_cache_turbo_304_name_is(find->data,
+                                   find->len, p, (size_t) (last - p)))
+                    {
+                        return NGX_OK;
+                    }
+                }
+                p = next != NULL ? next + 1 : end;
+            }
+        }
+    }
+
+    return names != NULL ? NGX_OK : NGX_DECLINED;
+}
+
+
+static ngx_uint_t
+ngx_http_cache_turbo_304_connection_field(ngx_http_request_t *r,
+    const ngx_array_t *names, const ngx_str_t *name)
+{
+    const ngx_str_t  *token;
+    ngx_uint_t        i;
+
+    if (names == NULL) {
+        return ngx_http_cache_turbo_304_connection_scan(r, NULL, name)
+               == NGX_OK;
+    }
+
+    token = names->elts;
+    for (i = 0; i < names->nelts; i++) {
+        if (ngx_http_cache_turbo_304_name_is(name->data, name->len,
+                                            token[i].data, token[i].len))
+        {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+/* An explicit Vary update must describe the existing key. Conservatively
+ * require the same field values in the same order while auto-Vary is active. */
+static ngx_int_t
+ngx_http_cache_turbo_304_check_vary(ngx_http_cache_turbo_blob_href_t *refs,
+    uint32_t nheaders, uint32_t *pos, const ngx_str_t *value)
+{
+    ngx_str_t  vary = ngx_string("Vary");
+
+    while (*pos < nheaders) {
+        const ngx_http_cache_turbo_blob_href_t  *ref = &refs[(*pos)++];
+
+        if (ngx_http_cache_turbo_304_name_is(vary.data, vary.len, ref->name,
+                                             ref->nlen)) {
+            if (value != NULL && value->len == ref->vlen
+                && ngx_memcmp(value->data, ref->val, ref->vlen) == 0)
+            {
+                return NGX_OK;
+            }
+            return NGX_DECLINED;
+        }
+    }
+
+    return value == NULL ? NGX_OK : NGX_DECLINED;
+}
+
+
+static ngx_int_t
+ngx_http_cache_turbo_304_reserve(size_t nlen, size_t vlen, size_t *left)
+{
+    if (*left < 9 || nlen > *left - 9 || vlen > *left - 9 - nlen) {
+        return NGX_DECLINED;
+    }
+    *left -= 9 + nlen + vlen;
+    return NGX_OK;
+}
+
+
+static u_char *
+ngx_http_cache_turbo_write_header_pair(u_char *w, const u_char *name,
+    uint32_t nlen, const u_char *value, uint32_t vlen, ngx_uint_t role)
+{
+    *w++ = (u_char) role;
+    ngx_http_cache_turbo_put_u32(w, nlen);
+    w = ngx_cpymem(w + 4, name, nlen);
+    ngx_http_cache_turbo_put_u32(w, vlen);
+    return ngx_cpymem(w + 4, value, vlen);
+}
+
+
+/* RFC 9111 section 3.2. Reuse field admission from body capture. Renewal
+ * has its own cacheability and authorization gate. Retained TLVs keep their
+ * prior vetted status, including unvetted fields from L2. */
+static ngx_int_t
+ngx_http_cache_turbo_304_headers(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_blob_hdr_t *bh,
+    ngx_http_cache_turbo_blob_href_t *refs, ngx_str_t *wire)
+{
+    ngx_http_cache_turbo_blob_href_t       update_buf[8];
+    ngx_array_t                           updates = {
+        .elts = update_buf,
+        .size = sizeof(update_buf[0]),
+        .nalloc = sizeof(update_buf) / sizeof(update_buf[0]),
+        .pool = r->pool,
+    };
+    ngx_str_t                             connection_buf[8];
+    ngx_array_t                           connection = {
+        .elts = connection_buf,
+        .size = sizeof(connection_buf[0]),
+        .nalloc = sizeof(connection_buf) / sizeof(connection_buf[0]),
+        .pool = r->pool,
+    };
+    ngx_array_t                          *connection_names = &connection;
+    ngx_list_part_t                       *part, typed;
+    ngx_table_elt_t                       *h, content_type;
+    ngx_http_cache_turbo_blob_href_t      *ref, *new;
+    ngx_http_cache_turbo_response_policy_t policy;
+    ngx_str_t                             vary = ngx_string("Vary");
+    ngx_str_t                             cc = ngx_string("Cache-Control");
+    size_t                                budget, left;
+    uint32_t                              i, nheaders, vary_pos = 0;
+    ngx_uint_t                            j, cc_replaced = 0;
+    u_char                               *w;
+
+    /* The configured serialized-object cap is at most 64 MiB. The decoded
+     * body already fits in its pinned blob, including the fixed wire header. */
+    budget = NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE + (size_t) bh->body_len;
+    if (budget > clcf->max_size) {
+        return NGX_DECLINED;
+    }
+    budget = clcf->max_size - budget;
+    left = budget;
+
+    ngx_memzero(&content_type, sizeof(content_type));
+    ngx_str_set(&content_type.key, "Content-Type");
+    content_type.value = r->headers_out.content_type;
+    content_type.hash = content_type.value.len != 0;
+    typed.elts = &content_type;
+    typed.nelts = 1;
+    typed.next = &r->headers_out.headers.part;
+
+    if (ngx_http_cache_turbo_304_connection_scan(r, &connection, NULL)
+        != NGX_OK)
+    {
+        connection_names = NULL;
+    }
+
+    for (part = &typed; part != NULL; part = part->next) {
+        h = part->elts;
+        for (j = 0; j < part->nelts; j++) {
+            if (h[j].hash == 0
+                || ngx_http_cache_turbo_304_connection_field(r, connection_names,
+                                                           &h[j].key))
+            {
+                continue;
+            }
+
+            if (clcf->auto_vary
+                && ngx_http_cache_turbo_304_name_is(vary.data, vary.len,
+                                             h[j].key.data, h[j].key.len)
+                && ngx_http_cache_turbo_304_check_vary(refs, bh->nheaders,
+                                          &vary_pos, &h[j].value) != NGX_OK)
+            {
+                return NGX_DECLINED;
+            }
+
+            if (!ngx_http_cache_turbo_header_admissible(clcf,
+                     h[j].key.data, h[j].key.len, h[j].value.data,
+                     h[j].value.len)
+                || ngx_http_cache_turbo_304_name_is(h[j].key.data, h[j].key.len,
+                       (const u_char *) "Content-Range",
+                       sizeof("Content-Range") - 1)
+                || ngx_http_cache_turbo_304_name_is(h[j].key.data, h[j].key.len,
+                       (const u_char *) "Proxy-Authentication-Info",
+                       sizeof("Proxy-Authentication-Info") - 1))
+            {
+                continue;
+            }
+
+            if (ngx_http_cache_turbo_304_reserve(h[j].key.len, h[j].value.len,
+                                                  &left) != NGX_OK)
+            {
+                return NGX_DECLINED;
+            }
+
+            ref = ngx_array_push(&updates);
+            if (ref == NULL) {
+                return NGX_DECLINED;
+            }
+            ref->name = h[j].key.data;
+            ref->nlen = (uint32_t) h[j].key.len;
+            ref->val = h[j].value.data;
+            ref->vlen = (uint32_t) h[j].value.len;
+            ref->role = (uint32_t) ngx_http_cache_turbo_header_role(ref->name,
+                                                                  ref->nlen);
+            if (ngx_http_cache_turbo_304_name_is(cc.data, cc.len, ref->name,
+                                                ref->nlen))
+            {
+                cc_replaced = 1;
+            }
+        }
+    }
+
+    if (vary_pos != 0
+        && ngx_http_cache_turbo_304_check_vary(refs, bh->nheaders, &vary_pos,
+                                             NULL) != NGX_OK)
+    {
+        return NGX_DECLINED;
+    }
+
+    /* A metadata replacement must not keep an authorization grant that its
+     * Cache-Control no longer provides. Do not grant new access on a 304. */
+    ngx_http_cache_turbo_response_policy(r, clcf, &r->headers_out.headers,
+                                         &policy);
+    if (!policy.cacheable) {
+        return NGX_DECLINED;
+    }
+    if (cc_replaced && !policy.auth_shareable) {
+        bh->flags &= ~(uint32_t) NGX_HTTP_CACHE_TURBO_BLOBF_AUTH_SHAREABLE;
+    }
+
+    new = updates.elts;
+    nheaders = (uint32_t) updates.nelts;
+    for (i = 0; i < bh->nheaders; i++) {
+        ref = &refs[i];
+        for (j = 0; j < updates.nelts; j++) {
+            if (ngx_http_cache_turbo_304_name_is(ref->name, ref->nlen,
+                                                new[j].name, new[j].nlen))
+            {
+                break;
+            }
+        }
+        if (j != updates.nelts) {
+            ref->name = NULL;
+            continue;
+        }
+        if (ngx_http_cache_turbo_304_reserve(ref->nlen, ref->vlen, &left)
+            != NGX_OK)
+        {
+            return NGX_DECLINED;
+        }
+        nheaders++;
+    }
+
+    bh->headers_len = (uint32_t) (budget - left);
+    wire->len = NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE + bh->headers_len;
+    wire->data = ngx_pnalloc(r->pool, wire->len);
+    if (wire->data == NULL) {
+        return NGX_DECLINED;
+    }
+
+    w = wire->data + NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE;
+    for (i = 0; i < bh->nheaders; i++) {
+        ref = &refs[i];
+        if (ref->name != NULL) {
+            w = ngx_http_cache_turbo_write_header_pair(w, ref->name,
+                         ref->nlen, ref->val, ref->vlen, ref->role);
+        }
+    }
+    for (j = 0; j < updates.nelts; j++) {
+        ref = &new[j];
+        w = ngx_http_cache_turbo_write_header_pair(w, ref->name, ref->nlen,
+                                           ref->val, ref->vlen, ref->role);
+    }
+    bh->nheaders = nheaders;
+
+    return NGX_OK;
+}
+
+
 static ngx_int_t
 ngx_http_cache_turbo_304_renew(ngx_http_request_t *r,
     ngx_http_cache_turbo_ctx_t *ctx, ngx_http_cache_turbo_loc_conf_t *clcf,
@@ -976,10 +1301,14 @@ ngx_http_cache_turbo_304_renew(ngx_http_request_t *r,
     ngx_http_cache_turbo_node_t       *ctn;
     ngx_http_cache_turbo_blob_hdr_t    bh;
     ngx_http_cache_turbo_blob_href_t  *refs, refs_buf[16];
+    const u_char                      *body_start;
     u_char                            *blob;
     size_t                             len;
     ngx_int_t                          rc;
     ngx_uint_t                         role;
+    ngx_str_t                          headers;
+    time_t                             now;
+    int64_t                            sie_remaining;
 
     validator = ngx_http_cache_turbo_304_validator(r, &role);
     if (validator == NULL) {
@@ -1002,15 +1331,35 @@ ngx_http_cache_turbo_304_renew(ngx_http_request_t *r,
     ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
 
     rc = NGX_DECLINED;
-    if (ngx_http_cache_turbo_blob_validate(blob, len, &bh, NULL, NULL,
+    if (ngx_http_cache_turbo_blob_validate(blob, len, &bh, NULL, &body_start,
                                  r->pool, &refs, refs_buf,
                                  sizeof(refs_buf) / sizeof(refs_buf[0]))
         == NGX_OK
         && ngx_http_cache_turbo_304_matches(validator, role, refs, bh.nheaders))
     {
-        rc = clcf->l1->freshen(z, ctx->key_hash, hash, blob, fresh_ttl,
+        if (ngx_http_cache_turbo_304_headers(r, clcf, &bh, refs, &headers)
+            != NGX_OK)
+        {
+            goto release;
+        }
+
+        now = ngx_time();
+        /* Rebasing Date/Age must not extend the existing error window. */
+        sie_remaining = bh.created + bh.sie_ttl - (int64_t) now;
+        if (bh.sie_ttl != 0) {
+            bh.sie_ttl = (uint32_t) ngx_max(0, ngx_min(sie_remaining,
+                                                      (int64_t) UINT32_MAX));
+        }
+        bh.created = now;
+        bh.fresh_ttl = (uint32_t) fresh_ttl;
+        bh.stale_ttl = (uint32_t) stale_ttl;
+        ngx_http_cache_turbo_blob_hdr_write(headers.data, &bh);
+        rc = clcf->l1->freshen(z, ctx->key_hash, hash, blob, &headers,
+                               body_start, bh.body_len, now, fresh_ttl,
                                stale_ttl);
     }
+
+release:
     ngx_http_cache_turbo_blob_release(z, blob);
 
     return rc;
@@ -1069,8 +1418,7 @@ ngx_http_cache_turbo_header_filter_freshen_304(ngx_http_request_t *r,
             }
         } else {
             ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                           "cache_turbo: 304 without a matching resident "
-                           "\"%V\"", &r->uri);
+                           "cache_turbo: 304 did not renew \"%V\"", &r->uri);
         }
     }
 
@@ -2445,15 +2793,11 @@ ngx_http_cache_turbo_body_filter_blob_write(ngx_http_request_t *r,
     /* write a single name/value pair (lengths fixed-endian, STAB-4).
      * CTB5: prefixed by the one-byte role tag, derived from the name by the
      * SAME helper the measure pass used -- see its comment. */
-    #define CT_PUT(np, nl, vp, vl)                                     \
-        do {                                                          \
-            *w++ = (u_char) ngx_http_cache_turbo_header_role(          \
-                       (const u_char *) (np), (size_t) (nl));         \
-            ngx_http_cache_turbo_put_u32(w, (uint32_t) (nl)); w += 4; \
-            ngx_memcpy(w, (np), (nl)); w += (nl);                     \
-            ngx_http_cache_turbo_put_u32(w, (uint32_t) (vl)); w += 4; \
-            ngx_memcpy(w, (vp), (vl)); w += (vl);                     \
-        } while (0)
+    #define CT_PUT(np, nl, vp, vl)                                    \
+        w = ngx_http_cache_turbo_write_header_pair(w,                 \
+                (const u_char *) (np), (uint32_t) (nl),               \
+                (const u_char *) (vp), (uint32_t) (vl),               \
+                ngx_http_cache_turbo_header_role((const u_char *) (np), (nl)))
 
     /* P4-3: mirror of the measure pass's gate -- see the comment there.
      * R4-1: the verdict is READ back from the measure pass rather than
