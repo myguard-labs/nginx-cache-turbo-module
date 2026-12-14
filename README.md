@@ -830,8 +830,9 @@ marker normally resolves directly. With `cache_turbo_vary_marker_revalidate`
 enabled, an eligible marker at least that many seconds old triggers an L2
 marker `GET` before the L1 serve. The request can wait for the lookup and fall
 back to a usable L1 object if the check cannot launch or fails. If L1 cannot
-serve the object, the request can issue a separate L2 `GET` for it. A lookup can
-therefore issue zero, one, or two L2 `GET`s.
+serve the object, the request can issue a separate L2 `GET` for it. The initial
+lookup can issue zero, one, or two L2 `GET`s. A request waiting for another
+worker to fill a cold key can issue additional object `GET`s as it polls L2.
 Without L2, the cold-marker miss is intentional and safe. `cache_turbo_auto_vary
 off` ignores response `Vary` and never reads markers; an object miss can still
 fetch from L2. Auto-Vary is on by default.
@@ -3511,10 +3512,10 @@ Practically: set `keepalive=` if your deployment takes L2 operations at any
 rate — you are removing a per-operation connect either way. Do not budget a
 specific throughput increase or raise the pool size to chase one. `keepalive`
 bounds idle pooled sockets. Active operations may open additional sockets, so
-budget them from peak concurrent L2 work too. Across
-workers, a steady-state upper bound is the sum of each worker's per-profile
-idle caps plus its active operations. During graceful reload, old and new
-workers can overlap, so budget both generations until the old workers exit.
+budget them from peak concurrent L2 work too. Across workers, add each worker's
+per-profile idle caps and peak active operations. During graceful reload,
+include every live worker generation, including workers still draining from
+an earlier reload.
 Size equivalent peer/profile pools consistently across locations. Keep distinct
 TLS, credential, or database profiles separate: they have isolated pools and
 their idle budgets add together against Redis `maxclients`.
@@ -3547,9 +3548,9 @@ short/fragmented reply, an EOF or a server error closes the connection instead
 of pooling it, so a reused connection is never mid-reply. The same soft cap of
 **16 pooled profiles per worker** as the Redis tier applies. A configured
 `keepalive_timeout=0` becomes `60s` in both the Redis and memcached drivers.
-Budget idle caps and peak active operations per worker, then include old and
-new worker generations during graceful reload; compatible locations share a
-peer/profile pool, while distinct profiles retain separate budgets.
+Budget idle caps and peak active operations per worker across every live worker
+generation during graceful reload. Locations with the same peer address share
+a pool. Each peer has its own budget.
 
 memcached is deliberately the *lean* L2: it has no sorted sets, no `SCAN`, and
 no atomic `SET-NX`, so the features that need those are **unavailable** on it —
