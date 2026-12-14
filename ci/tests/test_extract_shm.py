@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -834,6 +835,54 @@ def make_gen(fixture, *, opt_in):
     )
     fixture["done"] = done
     return done
+
+
+@pytest.mark.parametrize("target", ["check-shm-obj", "run-shm-obj", "tsan-obj"])
+def test_skipped_include_requires_compiler_opt_in(extractor, target):
+    """Publish an unchecked include after strict Make has read the marker."""
+    compiler = shutil.which("cc")
+    assert compiler, "this control requires a C preprocessor"
+    unit = make_unit(extractor)
+    for name in ("ngx_shim_shm.h", "layout_expect.h"):
+        shutil.copy2(ROOT / "ci/tests/unit" / name, unit / name)
+    stamp = unit / "generated_shm.skip"
+    old_tool_env(extractor, "v1.30", error=False, opt_in=False)
+    done = make_gen(extractor, opt_in=False)
+    assert done.returncode == 0, done.stderr
+    assert not stamp.exists()
+    env = dict(extractor["env"], NGINX_OBJS=str(unit.parents[2] / "objs"))
+    source = str(unit / "test_shm_state.c")
+
+    def preprocess_recipe(value):
+        done = subprocess.run(
+            ["make", "-s", "-n", "-C", str(unit), target, f"CC={compiler}",
+             f"SHM_PAHOLE_OLD_TOOL_SKIP={value}"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        (recipe,) = [shlex.split(line) for line in
+                     done.stdout.replace("\\\n", " ").splitlines()
+                     if source in line and " -c " in line]
+        return [*recipe[:recipe.index("-c")], "-E", source, "-o", os.devnull]
+
+    strict = preprocess_recipe("")
+    opted_in = preprocess_recipe("1")
+    subprocess.run(strict, env=env, capture_output=True, text=True, check=True)
+
+    # The skipped writer starts after both Make recipes were selected.
+    skip_env = dict(env, SHM_PAHOLE_ERROR="1", SHM_PAHOLE_OLD_TOOL_SKIP="1")
+    done = subprocess.run(
+        ["bash", str(unit / "extract_shm.sh")], env=skip_env,
+        capture_output=True, text=True, check=True,
+    )
+    assert SKIP_LINE.format("v1.30") in done.stderr and stamp.is_file()
+    done = subprocess.run(strict, env=skip_env, capture_output=True, text=True,
+                          check=False)
+    assert done.returncode != 0, "strict recipe accepted a late skipped include"
+    assert "SHM layout check was skipped" in done.stderr
+    assert "-DSHM_PAHOLE_OLD_TOOL_SKIP=1" not in strict
+    assert "-DSHM_PAHOLE_OLD_TOOL_SKIP=1" in opted_in
+    subprocess.run(opted_in, env=skip_env, capture_output=True, text=True,
+                   check=True)
 
 
 def test_old_pahole_skip_stamp_forces_strict_make_to_remeasure(extractor):

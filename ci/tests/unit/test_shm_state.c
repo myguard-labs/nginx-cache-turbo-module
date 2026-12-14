@@ -6972,6 +6972,113 @@ test_H2_timestamp_rebase(void)
 }
 
 
+typedef struct {
+    ngx_http_cache_turbo_node_t  *node;
+    u_char                       *before, *resident;
+    uint32_t                      hash;
+    ngx_int_t                     rc;
+    ngx_uint_t                    before_bytes, after_bytes, after_live;
+} h2_publication_race_t;
+
+static u_char h2_competing_body[] = "otherbody";
+
+static void *
+h2_store_during_publication(void *data)
+{
+    h2_publication_race_t *race = data;
+    ngx_http_cache_turbo_node_t *node = race->node;
+
+    (void) pthread_mutex_lock(&ngx_test_unlock_barrier_mutex);
+    if (ngx_test_unlock_barrier_wait_locked(1, "304 competing store") != 0) {
+        (void) pthread_mutex_unlock(&ngx_test_unlock_barrier_mutex);
+        return NULL;
+    }
+    (void) pthread_mutex_unlock(&ngx_test_unlock_barrier_mutex);
+
+    ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(&g_zone));
+    race->before = node->data;
+    race->before_bytes = g_sh.used_bytes;
+    race->rc = ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, node->key,
+                   race->hash, h2_competing_body, sizeof(h2_competing_body) - 1,
+                   41, 61, node, NULL);
+    race->resident = node->data;
+    race->after_bytes = g_sh.used_bytes;
+    race->after_live = ngx_test_slab_live;
+    if (race->rc == NGX_OK) {
+        node->refreshing = 1;
+        node->refresh_owner = 27;
+        node->refresh_lock_until = ngx_time() + 71;
+    }
+    ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(&g_zone));
+
+    (void) pthread_mutex_lock(&ngx_test_unlock_barrier_mutex);
+    ngx_test_unlock_barrier_phase = 2;
+    (void) pthread_cond_broadcast(&ngx_test_unlock_barrier_cond);
+    (void) pthread_mutex_unlock(&ngx_test_unlock_barrier_mutex);
+    return NULL;
+}
+
+static void
+test_H2_publication_race(ngx_http_cache_turbo_node_t *ctn, uint32_t hash,
+    const ngx_str_t *metadata)
+{
+    h2_publication_race_t race = { .node = ctn, .hash = hash, .rc = NGX_ERROR };
+    u_char *pinned = ctn->data;
+    ngx_uint_t used = g_sh.used_bytes;
+    pthread_t competitor;
+    ngx_int_t rc;
+    size_t body_len;
+
+    REQUIRE(pinned != NULL && ctn->len == 7 && metadata->len <= ctn->len,
+            "fixture: a complete representation is resident before the race");
+    body_len = ctn->len - metadata->len;
+    ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(&g_zone));
+    ngx_http_cache_turbo_blob_acquire(pinned);
+    ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(&g_zone));
+
+    /* The first unlock in freshen() follows allocation. Block there until
+     * the competing store has acquired the real mutex and replaced the node. */
+    purge_test_arm_unlock_barrier(pthread_self());
+    if (pthread_create(&competitor, NULL, h2_store_during_publication, &race)
+        != 0)
+    {
+        purge_test_disarm_unlock_barrier();
+        ngx_http_cache_turbo_blob_release(&g_zone, pinned);
+        CHECK(0, "fixture: start the competing 304-window store");
+        return;
+    }
+    watchdog_arm("304 publication must release the mutex before publication");
+    rc = ngx_http_cache_turbo_shm_freshen(&g_zone, ctn->key, hash, pinned,
+             metadata, pinned + metadata->len, body_len, ngx_time(), 90, 100);
+    purge_test_force_release_refill();
+    CHECK(pthread_join(competitor, NULL) == 0, "fixture: join the store thread");
+    watchdog_disarm();
+    purge_test_disarm_unlock_barrier();
+
+    CHECK(!ngx_test_unlock_barrier_timed_out && ngx_test_unlock_barrier_hits == 1
+          && race.before == pinned && race.rc == NGX_OK
+          && race.before_bytes == used + sizeof(ngx_http_cache_turbo_blobref_t)
+                                       + metadata->len + body_len,
+          "the competitor replaces the pinned generation after allocation");
+    CHECK(rc == NGX_DECLINED && ctn->data == race.resident
+          && ctn->len == sizeof(h2_competing_body) - 1
+          && ctn->fresh_until == ngx_time() + 41
+          && ctn->stale_until == ngx_time() + 61
+          && ctn->refreshing && ctn->refresh_owner == 27
+          && ctn->refresh_lock_until == ngx_time() + 71
+          && memcmp(ctn->data, h2_competing_body, ctn->len) == 0,
+          "the losing publisher preserves the competing representation and lease");
+    CHECK(g_sh.used_bytes + sizeof(ngx_http_cache_turbo_blobref_t)
+                         + metadata->len + body_len == race.after_bytes
+          && ngx_test_slab_live + 1 == race.after_live,
+          "the losing publisher frees exactly its unused allocation");
+    CHECK(CT_BLOBREF(pinned)->detached && CT_BLOBREF(pinned)->refs == 1
+          && memcmp(pinned, "newbody", 7) == 0 && ngx_test_lock_balanced(),
+          "the pinned reader retains its bytes and the zone is unlocked");
+    ngx_http_cache_turbo_blob_release(&g_zone, pinned);
+}
+
+
 static void
 test_H2_immutable_publication(void)
 {
@@ -7050,6 +7157,7 @@ test_H2_immutable_publication(void)
           && ctn->refreshing && ctn->refresh_owner == 20
           && ctn->refresh_lock_until == ngx_time() + 70,
           "a losing publisher frees its allocation and preserves the resident state");
+    test_H2_publication_race(ctn, hash, &metadata);
     ngx_http_cache_turbo_shm_drop_locked(&g_zone, ctn);
     CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, key, hash, blob,
                   &metadata, body.data, body.len, ngx_time(), 90, 0) == NGX_DECLINED,

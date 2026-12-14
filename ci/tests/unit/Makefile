@@ -51,6 +51,10 @@ INCS_NGX  = -I$(NGINX_SRC)/core -I$(NGINX_SRC)/event -I$(NGINX_SRC)/os/unix \
 
 GEN = $(HERE)/generated_shm.inc
 SHM_SKIP_STAMP = $(HERE)/generated_shm.skip
+SHM_TEST_CPPFLAGS :=
+ifeq ($(SHM_PAHOLE_OLD_TOOL_SKIP),1)
+SHM_TEST_CPPFLAGS := -DSHM_PAHOLE_OLD_TOOL_SKIP=1
+endif
 
 # frame_scan() (S231-L2-FRAMEQUAD) needs no nginx source tree at all -- it
 # compiles the shared fuzz slice (ci/fuzz/generated_parser.inc, produced by
@@ -90,7 +94,7 @@ check-shm-rbtree: extract layout-check
 	    -o $(HERE)/ngx_rbtree.san.o
 
 check-shm-obj: extract
-	@$(CC) $(CFLAGS) $(SAN) $(PTHREAD) $(COVERAGE_FLAGS) $(INCS_TEST) -c $(HERE)/test_shm_state.c \
+	@$(CC) $(CFLAGS) $(SAN) $(PTHREAD) $(COVERAGE_FLAGS) $(INCS_TEST) $(SHM_TEST_CPPFLAGS) -c $(HERE)/test_shm_state.c \
 	    -o $(HERE)/test_shm_state.san.o
 
 check-shm-link: check-shm-rbtree check-shm-obj
@@ -192,7 +196,7 @@ run-shm-rbtree: extract layout-check
 	@$(CC) $(CFLAGS) $(INCS_NGX) -c $(NGINX_SRC)/core/ngx_rbtree.c -o $(HERE)/ngx_rbtree.o
 
 run-shm-obj: extract
-	@$(CC) $(CFLAGS) $(PTHREAD) $(INCS_TEST) -c $(HERE)/test_shm_state.c -o $(HERE)/test_shm_state.o
+	@$(CC) $(CFLAGS) $(PTHREAD) $(INCS_TEST) $(SHM_TEST_CPPFLAGS) -c $(HERE)/test_shm_state.c -o $(HERE)/test_shm_state.o
 
 run-shm-link: run-shm-rbtree run-shm-obj
 	@$(CC) $(PTHREAD) $(HERE)/test_shm_state.o $(HERE)/ngx_rbtree.o -o $(HERE)/test_shm_state
@@ -224,7 +228,7 @@ tsan-rbtree: extract layout-check
 	    -o $(HERE)/ngx_rbtree.tsan.o
 
 tsan-obj: extract
-	@$(CC) $(CFLAGS) $(TSAN) $(PTHREAD) $(INCS_TEST) -c $(HERE)/test_shm_state.c \
+	@$(CC) $(CFLAGS) $(TSAN) $(PTHREAD) $(INCS_TEST) $(SHM_TEST_CPPFLAGS) -c $(HERE)/test_shm_state.c \
 	    -o $(HERE)/test_shm_state.tsan.o
 
 tsan-link: tsan-rbtree tsan-obj
@@ -266,15 +270,16 @@ extract: $(GEN)
 # O4.3 pre-origin gate canary is a CALL-SITE invariant checked against the
 # access handler, which now lives there. Dropping the latch without this listed
 # would leave a stale .inc and the canary unrun.
-$(GEN): $(REPO)/src/ngx_http_cache_turbo_shm.c $(REPO)/src/ngx_http_cache_turbo_module.h $(REPO)/src/ngx_http_cache_turbo_internal.h $(REPO)/src/ngx_http_cache_turbo_module.c $(REPO)/src/ngx_http_cache_turbo_access.c $(REPO)/src/ngx_http_cache_turbo_filters.c $(HERE)/extract_shm.sh
+$(GEN): $(REPO)/src/ngx_http_cache_turbo_shm.c $(REPO)/src/ngx_http_cache_turbo_module.h $(REPO)/src/ngx_http_cache_turbo_internal.h $(REPO)/src/ngx_http_cache_turbo_module.c $(REPO)/src/ngx_http_cache_turbo_access.c $(REPO)/src/ngx_http_cache_turbo_filters.c $(REPO)/src/ngx_http_cache_turbo_match.c $(HERE)/extract_shm.sh
 	@$(HERE)/extract_shm.sh
 
 # extract_shm.sh leaves $(SHM_SKIP_STAMP) behind when it took the typed
 # old-pahole SKIP (the layout check was NOT RUN) yet still wrote $(GEN), which
 # Make would then treat as up to date. Unless the caller opts into the skip
 # again (SHM_PAHOLE_OLD_TOOL_SKIP=1, the pre-commit hook's auto mode), a stamped
-# $(GEN) is always rebuilt so a strict run re-measures or fails instead of
-# silently accepting the unmeasured layout.
+# $(GEN) is always rebuilt so a strict run re-measures the layout. The
+# skipped include also checks the compiler flag in case it is published
+# after Make has inspected the stamp.
 ifneq ($(SHM_PAHOLE_OLD_TOOL_SKIP),1)
 ifneq ($(wildcard $(SHM_SKIP_STAMP)),)
 .PHONY: shm-skip-stamped

@@ -1111,9 +1111,9 @@ ngx_http_cache_turbo_write_header_pair(u_char *w, const u_char *name,
 }
 
 
-/* RFC 9111 section 3.2. Use the same projected fields and admission gate as
- * ordinary capture. Preserve retained TLVs and the prior vetted status, so
- * carrying forward an unvetted L2 field never grants it trust. */
+/* RFC 9111 section 3.2. Reuse field admission from body capture. Renewal
+ * has its own cacheability and authorization gate. Retained TLVs keep their
+ * prior vetted status, including unvetted fields from L2. */
 static ngx_int_t
 ngx_http_cache_turbo_304_headers(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_blob_hdr_t *bh,

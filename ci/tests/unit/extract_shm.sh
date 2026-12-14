@@ -43,20 +43,23 @@ SRC="$UNIT_DIR/../../../src/ngx_http_cache_turbo_shm.c"
 # declaration moves again, repoint its check at the header that now holds it.
 HDR="$UNIT_DIR/../../../src/ngx_http_cache_turbo_module.h"
 HDR_INT="$UNIT_DIR/../../../src/ngx_http_cache_turbo_internal.h"
-OUT="$UNIT_DIR/generated_shm.inc"
+GEN="$UNIT_DIR/generated_shm.inc"
+OUT=""
+STAMP_TMP=""
 # Skip stamp: exists only while the last completed run skipped the node-size
 # layout check (typed old-pahole SKIP). Make does not see that skip, so the
 # Makefile treats the stamp as a reason to re-extract unless the caller opts in
-# again; without it a later strict run would accept the unmeasured $OUT.
+# again. The skipped include also enforces that opt-in during compilation.
 SKIP_STAMP="$UNIT_DIR/generated_shm.skip"
-SKIPPED=""
+SKIPPED_OBJ=""
+SKIP_VERSION=""
 
 if [ ! -f "$SRC" ]; then
     echo "✗ cannot find $SRC" >&2
     exit 1
 fi
 SRC_CANON="$(realpath "$SRC")"
-OUT_CANON="$(realpath -m "$OUT")"
+OUT_CANON="$(realpath -m "$GEN")"
 
 # --- guard: the node-kind constants the tests assert on must still mean what
 # the tests think they mean. ENTRY == 0 is load-bearing (a node zeroed by
@@ -362,26 +365,20 @@ pahole_old_tool_skip() {
     return 0
 }
 
-pahole_old_tool_skip_report() {
-    local obj="$1" ver
-    ver=$(pahole --version 2>/dev/null | head -1)
-    # Stamp first: a skip that cannot be recorded must not be reported or
-    # accepted, or a later strict make would trust an unmeasured include.
-    # Called from the main shell (never a $(...) subshell), so exit ends it.
-    if ! printf '%s\n' "node-size layout check skipped (pahole $ver < v1.31)" \
-            2>/dev/null >"$SKIP_STAMP"; then
-        echo "✗ cannot write skip stamp $SKIP_STAMP; refusing to skip the node-size layout check" >&2
-        exit 1
-    fi
-    echo "SKIP (tool-version): host pahole $ver < v1.31 cannot read $obj;" \
-         "node-size layout check NOT RUN (CI enforces it with dwarves >= 1.31)" >&2
-    SKIPPED=1
+pahole_old_tool_skip_record() {
+    SKIPPED_OBJ="$1"
+    SKIP_VERSION=$(pahole --version 2>/dev/null | head -1) || exit 1
 }
 
-# One stderr temp file per check_node_size call; the EXIT trap removes it on
-# every return path and, with the INT/TERM traps, on interrupt.
+# Keep the last complete include and stamp intact until the new slice passes
+# all checks. Clean private staging files on failure or interruption.
 NODE_ERRF=""
-trap '[ -z "$NODE_ERRF" ] || rm -f "$NODE_ERRF"' EXIT
+cleanup() {
+    [ -z "$NODE_ERRF" ] || rm -f -- "$NODE_ERRF"
+    [ -z "$OUT" ] || rm -f -- "$OUT"
+    [ -z "$STAMP_TMP" ] || rm -f -- "$STAMP_TMP"
+}
+trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -433,7 +430,7 @@ check_node_size() {
             [ -z "$perr" ] || printf '%s\n' "$perr" >&2
             if [ -n "${CT_COVERAGE_CAPTURE:-}" ] || [ -n "${NGINX_OBJS:-}" ]; then
                 if pahole_old_tool_skip "$perr"; then
-                    pahole_old_tool_skip_report "$obj"
+                    pahole_old_tool_skip_record "$obj"
                     return 0
                 fi
                 echo "✗ pahole failed to measure ngx_http_cache_turbo_node_t in $obj" >&2
@@ -468,7 +465,7 @@ check_node_size() {
         fi
     done
     if [ -n "$skipped_obj" ] && [ -z "$read_ok" ] && [ -z "$hard_fail" ]; then
-        pahole_old_tool_skip_report "$skipped_obj"
+        pahole_old_tool_skip_record "$skipped_obj"
         return 0
     fi
     # If the struct size could not be measured (pahole ran but found nothing),
@@ -542,6 +539,15 @@ check_blobref_mirror() {
 }
 check_blobref_mirror
 
+OUT=$(mktemp "$GEN.XXXXXX")
+if [ -n "$SKIPPED_OBJ" ]; then
+    cat >"$OUT" <<'SHM_SKIP_GUARD'
+#if !defined(SHM_PAHOLE_OLD_TOOL_SKIP) || SHM_PAHOLE_OLD_TOOL_SKIP != 1
+#error "SHM layout check was skipped. Use a supported pahole or opt in with SHM_PAHOLE_OLD_TOOL_SKIP=1."
+#endif
+SHM_SKIP_GUARD
+fi
+
 # --- slice the function bodies in source order.
 # nginx style: a definition is a bare return-type line (`void`, `ngx_int_t`,
 # `static void *`, `ngx_http_cache_turbo_node_t *`, ...) immediately followed
@@ -567,7 +573,7 @@ awk -v source_name="$SRC_CANON" '
         print
         if ($0 == "}") { capture = 0 }
     }
-' "$SRC" > "$OUT"
+' "$SRC" >> "$OUT"
 
 # Keep the later module.c predicate slice out of the shm.c line map. The
 # extracted shm functions above retain production-source coverage, while the
@@ -583,7 +589,6 @@ if [ "${CTRL_PURGE_NO_SNAPSHOT:-0}" = 1 ]; then
     snapshot_line='    remaining = ngx_http_cache_turbo_zone_sh(z)->n_entries;'
     if [ "$(grep -cF "$snapshot_line" "$OUT")" -ne 1 ]; then
         echo "✗ purge snapshot mutation could not find its production line" >&2
-        rm -f "$OUT"
         exit 1
     fi
     sed -i 's/    remaining = ngx_http_cache_turbo_zone_sh(z)->n_entries;/    remaining = (ngx_uint_t) -1; \/\* CTRL: no finite snapshot \*\//' "$OUT"
@@ -596,7 +601,6 @@ if [ "${CTRL_PURGE_SKIP_ZERO_CHECK:-0}" = 1 ]; then
     zero_line='    if (remaining == 0'
     if [ "$(grep -cxF "$zero_line" "$OUT")" -ne 1 ]; then
         echo "✗ zero-budget mutation could not find its production check" >&2
-        rm -f "$OUT"
         exit 1
     fi
     sed -i 's/^    if (remaining == 0$/    if (0 \&\& remaining == 0/' "$OUT"
@@ -633,7 +637,6 @@ fi
 MODSRC="$UNIT_DIR/../../../src/ngx_http_cache_turbo_module.c"
 if [ ! -f "$MODSRC" ]; then
     echo "✗ cannot find $MODSRC" >&2
-    rm -f "$OUT"
     exit 1
 fi
 
@@ -643,7 +646,6 @@ fi
 FILTERSRC="$UNIT_DIR/../../../src/ngx_http_cache_turbo_filters.c"
 if [ ! -f "$FILTERSRC" ]; then
     echo "✗ cannot find $FILTERSRC" >&2
-    rm -f "$OUT"
     exit 1
 fi
 
@@ -690,7 +692,6 @@ printf '#line %d "%s"\n' "$(( $(wc -l < "$OUT") + 2 ))" "$OUT_CANON" >> "$OUT"
 ACCESSSRC="$UNIT_DIR/../../../src/ngx_http_cache_turbo_access.c"
 if [ ! -f "$ACCESSSRC" ]; then
     echo "✗ cannot find $ACCESSSRC" >&2
-    rm -f "$OUT"
     exit 1
 fi
 
@@ -711,7 +712,6 @@ for fn in 'ngx_http_cache_turbo_breaker_is_origin_failure(' \
     if ! grep -qF "$fn" "$OUT"; then
         echo "✗ failed to extract ${fn%'('} from $MODSRC" >&2
         echo "  (UNIT-EXTRACT breaker-failure markers moved or vanished?)" >&2
-        rm -f "$OUT"
         exit 1
     fi
 done
@@ -726,7 +726,6 @@ if ! sed -n '/^ngx_http_cache_turbo_breaker_should_record(/,/^}/p' "$OUT" \
     echo "✗ O4.2 regression: the breaker admission rule dropped from_origin." >&2
     echo "  Locally generated 5xx (only-if-cached 504) would then count as" >&2
     echo "  origin failures — a client could trip a healthy breaker." >&2
-    rm -f "$OUT"
     exit 1
 fi
 
@@ -748,7 +747,6 @@ if ! sed -n '/ngx_http_cache_turbo_breaker_should_record($/,/^    {$/p' "$FILTER
     echo "✗ O4.2 regression: the breaker call site no longer excludes" >&2
     echo "  r->cached. Native proxy_cache/fastcgi_cache HITs would count as" >&2
     echo "  origin outcomes and blind the breaker during an outage." >&2
-    rm -f "$OUT"
     exit 1
 fi
 
@@ -765,7 +763,6 @@ if sed -n '/^ngx_http_cache_turbo_breaker_is_origin_failure(/,/^}/p' "$OUT" \
     echo "✗ O4.2 regression: the breaker failure test now consults use_stale." >&2
     echo "  403/404/429 are a HEALTHY origin; counting them trips the breaker" >&2
     echo "  against a working backend. Keep the two predicates separate." >&2
-    rm -f "$OUT"
     exit 1
 fi
 
@@ -787,7 +784,6 @@ if ! sed -n '/^ngx_http_cache_turbo_breaker_action(/,/^}/p' "$OUT" \
     echo "  Only OPEN may divert a request. If HALF_OPEN stops passing to the" >&2
     echo "  origin the probe is answered locally, no outcome is ever recorded," >&2
     echo "  and the breaker wedges OPEN until reload." >&2
-    rm -f "$OUT"
     exit 1
 fi
 
@@ -802,7 +798,6 @@ if sed -n '/^ngx_http_cache_turbo_breaker_action(/,/^}/p' "$OUT" \
     echo "✗ O4.3 regression: the serve-path action grew an age/freshness test." >&2
     echo "  The breaker serves a cached body of ANY age once the origin is" >&2
     echo "  known down; an age condition turns it back into stale-if-error." >&2
-    rm -f "$OUT"
     exit 1
 fi
 
@@ -824,7 +819,6 @@ if ! sed -n '/^ngx_http_cache_turbo_shm_breaker_record(/,/^}/p' "$OUT" \
     echo "✗ O4.5 regression: the rolling-window re-anchor is no longer a CAS" >&2
     echo "  on breaker_window_start. Concurrent failures then clear each" >&2
     echo "  other's count and the breaker cannot trip during a real burst." >&2
-    rm -f "$OUT"
     exit 1
 fi
 
@@ -876,7 +870,6 @@ do
     if ! grep -qF "$fn" "$OUT"; then
         echo "✗ failed to extract $fn from $SRC" >&2
         echo "  (source layout changed? update extract_shm.sh)" >&2
-        rm -f "$OUT"
         exit 1
     fi
 done
@@ -889,14 +882,12 @@ do
     body="$(sed -n "/^${fn}(/,/^}/p" "$SRC")"
     if ! grep -q 'test_hash_crc32_mismatch' <<< "$body"; then
         echo "✗ PERF-AUD2-10: $fn lost its hash mismatch diagnostic" >&2
-        rm -f "$OUT"
         exit 1
     fi
 done
 
 if [ "$(tail -n1 "$OUT")" != "}" ]; then
     echo "✗ generated_shm.inc does not end on a closing brace (bad slice)" >&2
-    rm -f "$OUT"
     exit 1
 fi
 
@@ -920,7 +911,6 @@ if sed -n '/^ngx_http_cache_turbo_shm_claim_locked(/,/return NGX_HTTP_CACHE_TURB
    | grep -qE 'l2_neg_until[[:space:]]*=[[:space:]]*0;'; then
     echo "✗ CR-A regression: claim() clears l2_neg_until on stub takeover." >&2
     echo "  The memo must survive the claim that turns its node into a stub." >&2
-    rm -f "$OUT"
     exit 1
 fi
 # ⚠ Comment lines are stripped before the grep. The in-tree unstub() comment
@@ -932,7 +922,6 @@ if ! sed -n '/^ngx_http_cache_turbo_shm_unstub(/,/^}/p' "$OUT" \
    | grep -q 'miss_count == 0'; then
     echo "✗ CR-B regression: unstub() no longer checks miss_count." >&2
     echo "  Freeing a COUNTER mid-count silently resets min_uses progress." >&2
-    rm -f "$OUT"
     exit 1
 fi
 
@@ -949,7 +938,6 @@ if ! sed -n '/^ngx_http_cache_turbo_shm_unstub(/,/^}/p' "$OUT" \
    | grep -q 'refresh_owner == owner'; then
     echo "✗ CTXRDR-ADOPT-LEASE regression: unstub() no longer compares the" >&2
     echo "  owner token. A stale holder can now clear the live winner's lease." >&2
-    rm -f "$OUT"
     exit 1
 fi
 
@@ -977,7 +965,6 @@ if ! sed -n '/^ngx_http_cache_turbo_shm_touch_lru(/,/^}/p' "$OUT" \
     echo "✗ P4-1a-ORDER regression: touch_lru()'s sketch bump is no longer" >&2
     echo "  the first statement before the last_access early-out gate." >&2
     echo "  After the gate it undercounts hot keys by their hotness." >&2
-    rm -f "$OUT"
     exit 1
 fi
 
@@ -1005,7 +992,6 @@ if ! printf '%s\n' "$admit_order" \
     printf '%s\n' "$admit_order" >&2
     echo "  The termination argument in shm_admit() depends on the refusal" >&2
     echo "  happening BEFORE any eviction loop is entered." >&2
-    rm -f "$OUT"
     exit 1
 fi
 
@@ -1026,7 +1012,6 @@ for guard in '!ngx_http_cache_turbo_zone_sh(z)->admission' \
     if ! printf '%s\n' "$admit_body" | grep -qF "$guard"; then
         echo "✗ P4-1b-FAIL-OPEN regression: shm_admit() no longer guards on" >&2
         echo "  '$guard' -- admission can now refuse on no evidence." >&2
-        rm -f "$OUT"
         exit 1
     fi
 done
@@ -1067,7 +1052,6 @@ if [ "$GATES" -ne 1 ]; then
     echo "✗ O4.3 canary cannot scope itself: expected exactly 1 bare" >&2
     echo "  'if (breaker_should_consult(clcf))' gate in $ACCESSSRC, found $GATES." >&2
     echo "  Re-scope this check (it verifies the FIRST such block only)." >&2
-    rm -f "$OUT"
     exit 1
 fi
 
@@ -1092,12 +1076,40 @@ if ! awk '
     echo "  ctx->brk_consulted latch. The handler is re-entered on every" >&2
     echo "  park/resume, so the promoted probe would be re-consulted, told" >&2
     echo "  OPEN, and answered from cache -- wedging the breaker." >&2
-    rm -f "$OUT"
     exit 1
 fi
 
-# Reached only when every check passed: a run that measured the layout clears
-# a stamp left by an earlier skipped run; a run that skipped keeps its own.
-[ -n "$SKIPPED" ] || rm -f "$SKIP_STAMP"
+if [ -n "$SKIPPED_OBJ" ]; then
+    STAMP_TMP=$(mktemp "$SKIP_STAMP.XXXXXX")
+    printf '%s\n' "node-size layout check skipped (pahole $SKIP_VERSION < v1.31)" \
+        >"$STAMP_TMP"
+fi
 
-echo "✓ extracted $FNS shm state functions — $LINES lines -> $OUT"
+# Serialize publication on the stable unit directory, leaving each writer's
+# extraction and validation independent. Publish a skip stamp before its
+# include, and retire a prior stamp only after the measured include is in place.
+exec {publish_fd}<"$UNIT_DIR"
+flock -x "$publish_fd"
+if [ -n "$STAMP_TMP" ]; then
+    chmod "=rw" -- "$STAMP_TMP"
+
+    if ! mv -fT -- "$STAMP_TMP" "$SKIP_STAMP"; then
+        echo "✗ cannot write skip stamp $SKIP_STAMP; refusing to skip the node-size layout check" >&2
+        exit 1
+    fi
+    STAMP_TMP=""
+fi
+chmod "=rw" -- "$OUT"
+mv -fT -- "$OUT" "$GEN"
+OUT=""
+if [ -z "$SKIPPED_OBJ" ]; then
+    rm -f -- "$SKIP_STAMP"
+fi
+exec {publish_fd}<&-
+
+if [ -n "$SKIPPED_OBJ" ]; then
+    echo "SKIP (tool-version): host pahole $SKIP_VERSION < v1.31 cannot read $SKIPPED_OBJ;" \
+         "node-size layout check NOT RUN (CI enforces it with dwarves >= 1.31)" >&2
+fi
+
+echo "✓ extracted $FNS shm state functions — $LINES lines -> $GEN"
