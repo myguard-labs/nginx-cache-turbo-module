@@ -55,6 +55,10 @@ static ngx_http_output_header_filter_pt  ngx_http_next_header_filter;
 static ngx_http_output_body_filter_pt    ngx_http_next_body_filter;
 
 
+static ngx_uint_t ngx_http_cache_turbo_header_role(const u_char *nm,
+    size_t nl);
+
+
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
     && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
 /* Does this request carry `<name>: 1`? Shared by the COR-5 fault-injection
@@ -866,6 +870,153 @@ ngx_http_cache_turbo_header_filter_do_capture(ngx_http_request_t *r,
 }
 
 
+/* Require an exact ETag (strong or weak), or an exact Last-Modified for a
+ * representation without an ETag. Client conditions can cover several
+ * representations, so only a validator carried by the origin's 304 counts. */
+static ngx_uint_t
+ngx_http_cache_turbo_304_matches(const ngx_str_t *value, ngx_uint_t role,
+    const ngx_http_cache_turbo_blob_href_t *refs, uint32_t nheaders)
+{
+    uint32_t    i;
+    size_t      start, j;
+    ngx_uint_t  found, stored_role;
+
+    if (role == NGX_HTTP_CACHE_TURBO_HROLE_ETAG) {
+        start = value->len >= 2 && value->data[0] == 'W'
+                && value->data[1] == '/' ? 2 : 0;
+        if (value->len < start + 2 || value->data[start] != '"'
+            || value->data[value->len - 1] != '"')
+        {
+            return 0;
+        }
+
+        for (j = start + 1; j < value->len - 1; j++) {
+            if (value->data[j] < 0x21 || value->data[j] == '"'
+                || value->data[j] == 0x7f)
+            {
+                return 0;
+            }
+        }
+    }
+
+    found = 0;
+    for (i = 0; i < nheaders; i++) {
+        stored_role = ngx_http_cache_turbo_header_role(refs[i].name,
+                                                       refs[i].nlen);
+        if (role == NGX_HTTP_CACHE_TURBO_HROLE_LAST_MODIFIED
+            && stored_role == NGX_HTTP_CACHE_TURBO_HROLE_ETAG)
+        {
+            return 0;
+        }
+
+        if (stored_role == role) {
+            if (found || refs[i].vlen != value->len
+                || ngx_memcmp(refs[i].val, value->data, value->len) != 0)
+            {
+                return 0;
+            }
+            found = 1;
+        }
+    }
+
+    return found;
+}
+
+
+static const ngx_str_t *
+ngx_http_cache_turbo_304_validator(ngx_http_request_t *r,
+    ngx_uint_t *out_role)
+{
+    ngx_http_upstream_t  *u;
+    ngx_table_elt_t      *validator, *h;
+    ngx_list_part_t      *part;
+    ngx_uint_t            i, role;
+
+    u = r->upstream;
+    if (u == NULL || u->headers_in.status_n != NGX_HTTP_NOT_MODIFIED) {
+        return NULL;
+    }
+
+    validator = u->headers_in.etag;
+    role = NGX_HTTP_CACHE_TURBO_HROLE_ETAG;
+    if (validator == NULL) {
+        validator = u->headers_in.last_modified;
+        if (validator == NULL || u->headers_in.last_modified_time == -1) {
+            return NULL;
+        }
+        role = NGX_HTTP_CACHE_TURBO_HROLE_LAST_MODIFIED;
+    }
+
+    /* nginx keeps duplicate upstream fields in the list even when the
+     * structured header points to just one. An ambiguous validator declines. */
+    for (part = &u->headers_in.headers.part; part != NULL; part = part->next) {
+        h = part->elts;
+        for (i = 0; i < part->nelts; i++) {
+            if (&h[i] != validator
+                && ngx_http_cache_turbo_header_role(h[i].key.data,
+                                                    h[i].key.len) == role)
+            {
+                return NULL;
+            }
+        }
+    }
+
+    *out_role = role;
+    return &validator->value;
+}
+
+
+static ngx_int_t
+ngx_http_cache_turbo_304_renew(ngx_http_request_t *r,
+    ngx_http_cache_turbo_ctx_t *ctx, ngx_http_cache_turbo_loc_conf_t *clcf,
+    ngx_http_cache_turbo_zone_t *z, uint32_t hash, time_t fresh_ttl,
+    time_t stale_ttl)
+{
+    const ngx_str_t                   *validator;
+    ngx_http_cache_turbo_node_t       *ctn;
+    ngx_http_cache_turbo_blob_hdr_t    bh;
+    ngx_http_cache_turbo_blob_href_t  *refs, refs_buf[16];
+    u_char                            *blob;
+    size_t                             len;
+    ngx_int_t                          rc;
+    ngx_uint_t                         role;
+
+    validator = ngx_http_cache_turbo_304_validator(r, &role);
+    if (validator == NULL) {
+        return NGX_DECLINED;
+    }
+
+    /* Snapshot the immutable blob. A warm 304 must still be about the
+     * generation the background request started with. */
+    ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
+    ctn = clcf->l1->lookup(z, ctx->key_hash, hash);
+    if (ctn == NULL || ctn->kind != NGX_HTTP_CACHE_TURBO_NODE_ENTRY
+        || ctn->len == 0 || (ctx->warm && ctn->data != ctx->refresh_blob))
+    {
+        ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
+        return NGX_DECLINED;
+    }
+    blob = ctn->data;
+    len = ctn->len;
+    ngx_http_cache_turbo_blob_acquire(blob);
+    ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
+
+    rc = NGX_DECLINED;
+    if (ngx_http_cache_turbo_blob_validate(blob, len, &bh, NULL, NULL,
+                                 r->pool, &refs, refs_buf,
+                                 sizeof(refs_buf) / sizeof(refs_buf[0]))
+        == NGX_OK
+        && ngx_http_cache_turbo_304_matches(validator, role, refs, bh.nheaders))
+    {
+        rc = clcf->l1->freshen(z, ctx->key_hash, hash, blob, fresh_ttl,
+                               stale_ttl);
+    }
+    ngx_http_cache_turbo_blob_release(z, blob);
+
+    return rc;
+}
+
+
 /* Body of the 304-freshening branch (P5-4): derive fresh_ttl from
  * Cache-Control (if honoured) or fall back to the static clcf->valid, clamp
  * it, build the key for a warm subrequest, and extend the resident entry's
@@ -901,8 +1052,8 @@ ngx_http_cache_turbo_header_filter_freshen_304(ngx_http_request_t *r,
             ngx_http_cache_turbo_stale_ttl(fresh_ttl, clcf->stale_mult);
         ngx_int_t                     rc;
 
-        rc = clcf->l1->freshen(z, ctx->key_hash, hash, fresh_ttl,
-                                stale_window);
+        rc = ngx_http_cache_turbo_304_renew(r, ctx, clcf, z, hash, fresh_ttl,
+                                            stale_window);
 
         if (rc == NGX_OK) {
             ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
@@ -917,13 +1068,8 @@ ngx_http_cache_turbo_header_filter_freshen_304(ngx_http_request_t *r,
                 ctx->refresh_outcome = 1;
             }
         } else {
-            /* No resident entry to freshen (evicted/never stored/not
-             * yet this key) -- nothing to extend, and nothing to store
-             * either (a 304 still has no body). The revalidation was
-             * not wasted from the origin's point of view, but this zone
-             * has no record of it. */
             ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                           "cache_turbo: 304 with nothing to freshen "
+                           "cache_turbo: 304 without a matching resident "
                            "\"%V\"", &r->uri);
         }
     }

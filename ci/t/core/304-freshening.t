@@ -54,12 +54,12 @@
 # the zone.
 #
 # ORIGIN CONTRACT (see the `server` block below):
-#   /fresh304/    If-None-Match: "fixed" -> 304, no body, Cache-Control
+#   /fresh304/    If-None-Match: "fixed" -> 304, ETag "fixed", Cache-Control
 #                                            max-age=5 (longer than the
 #                                            store below -- see TEST 1)
 #                 otherwise              -> 200, Cache-Control max-age=1,
 #                                            ETag "fixed"
-#   /cold304/     If-None-Match: "cold"  -> 304, no body (key never stored)
+#   /cold304/     If-None-Match: "cold"  -> 304, ETag "cold" (key never stored)
 #                 otherwise              -> 200
 #   /replay304/   If-None-Match: "fixed" -> 304, no body
 #                 otherwise              -> 200, Cache-Control max-age=1,
@@ -83,7 +83,7 @@
 #
 # TEST 2 (no resident entry -> freshening is a no-op, not a fabrication): a
 #   304 for a key this zone never stored must not conjure an entry into
-#   existence (shm_freshen()'s NGX_DECLINED arm). A follow-up unconditional
+#   existence. A follow-up unconditional
 #   GET must be a MISS (no X-Cache: HIT), proving nothing was cached by the
 #   bare 304, and the 304 itself must not error.
 #
@@ -104,6 +104,7 @@ repeat_each(1);
 no_long_string();
 
 my $op = ct_origin_port();
+our $LastModified = 'Wed, 21 Oct 2015 07:28:00 GMT';
 
 our $HttpConfig = <<"EOC";
     cache_turbo_zone main 16m;
@@ -125,6 +126,7 @@ our $HttpConfig = <<"EOC";
                 # between the 304 and the verification request -- honor_cc
                 # is what lets the two windows differ.
                 add_header Cache-Control "public, max-age=5" always;
+                add_header ETag '"fixed"' always;
                 return 304;
             }
             add_header Cache-Control "public, max-age=1" always;
@@ -136,6 +138,7 @@ our $HttpConfig = <<"EOC";
         # key the zone has never seen.
         location = /cold304/ {
             if (\$http_if_none_match = '"cold"') {
+                add_header ETag '"cold"' always;
                 return 304;
             }
             add_header Cache-Control "public, max-age=1" always;
@@ -151,6 +154,17 @@ our $HttpConfig = <<"EOC";
                 return 304;
             }
             return 200 "origin-replay304\\n";
+        }
+
+        location = /date304/ {
+            add_header Last-Modified "$LastModified" always;
+            if (\$http_if_modified_since = "$LastModified") {
+                add_header Last-Modified "$LastModified" always;
+                add_header Cache-Control "public, max-age=5" always;
+                return 304;
+            }
+            add_header Cache-Control "public, max-age=1" always;
+            return 200 "origin-date304\\n";
         }
     }
 EOC
@@ -179,6 +193,16 @@ our $Config = <<"EOC";
         cache_turbo main;
         cache_turbo_key \$uri;
         cache_turbo_valid 30;
+        proxy_pass http://127.0.0.1:$op;
+        proxy_http_version 1.1;
+    }
+
+    location = /date304/ {
+        cache_turbo main;
+        cache_turbo_key \$uri;
+        cache_turbo_valid 1;
+        cache_turbo_stale_mult 1;
+        cache_turbo_cache_control honor;
         proxy_pass http://127.0.0.1:$op;
         proxy_http_version 1.1;
     }
@@ -240,8 +264,7 @@ __DATA__
     "X-Cache: (?!HIT)",
     "X-Cache: (?!HIT)",
 ]
-# request 1: a 304 with NOTHING resident under this key -- shm_freshen()
-#            must decline without crashing or fabricating an entry.
+# request 1: the proxy forwards an origin 304 for a key without an entry.
 # request 2: unconditional GET must still be a MISS (not HIT) -- proves the
 #            bare 304 did not somehow cause this key to be served from L1.
 
@@ -267,3 +290,22 @@ __DATA__
 # branch lives) is ever reached. The client still gets its ordinary
 # empty-body 304 straight from the cache, proving the two 304 code paths
 # do not collide.
+
+=== TEST 4: a matching Last-Modified renews an entry without an ETag
+--- http_config eval: $::HttpConfig
+--- config eval: $::Config
+--- request eval
+["GET /date304/", "GET /date304/", "GET /date304/"]
+--- more_headers eval
+["", "If-Modified-Since: $::LastModified", ""]
+--- wait: 2
+--- error_code eval
+[200, 304, 200]
+--- response_headers eval
+[map { "Last-Modified: $::LastModified" } 1..3]
+--- raw_response_headers_unlike eval
+[map { qr/^ETag:/mi } 1..3]
+--- response_headers_like eval
+["X-Cache: (?!HIT)", "X-Cache: (?!HIT)", "X-Cache: HIT"]
+--- response_body_like eval
+[qr/^origin-date304\n$/, qr/^$/, qr/^origin-date304\n$/]

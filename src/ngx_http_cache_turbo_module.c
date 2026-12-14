@@ -4960,14 +4960,9 @@ ngx_http_cache_turbo_warm_add_validator(ngx_http_request_t *sr,
  * copy the caller already holds (SWR callers only; the admin warm path passes
  * NULL/0 and gets today's unconditional GET). Only a validator the entry
  * ACTUALLY has is injected: an entry stored without an ETag and without a
- * Last-Modified must still produce an unconditional GET, exactly as before
- * this change -- so a failed/absent parse here is silently a no-op, never an
- * error that would abort the refresh. This is INJECTION ONLY: a 304 answer is
- * simply not cache_turbo_valid by default (ngx_http_cache_turbo_status_ttl()
- * returns -1 for any status the operator has not explicitly listed), so the
- * capture gate in the body filter declines it and the existing stale entry is
- * left exactly as it was -- 304-freshening (reusing the stored body) is the
- * deliberately separate row P5-4.
+ * Last-Modified still produces an unconditional GET. The 304 handler
+ * separately checks the origin's validator and the pinned generation before
+ * renewing the entry.
  */
 static void
 ngx_http_cache_turbo_warm_inject_validators(ngx_http_request_t *sr,
@@ -5231,6 +5226,8 @@ ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
      * any) AFTER the private headers list has been rebuilt. An injection before
      * it would land in the OLD (still shared-with-parent) list and be discarded
      * when the rebuild replaces it. */
+    /* The SWR caller pinned snap on the pool shared with this subrequest. */
+    wctx->refresh_blob = snap;
     ngx_http_cache_turbo_warm_inject_validators(sr, snap, snap_len);
 
     /* Force a clean GET to the origin regardless of the admin request's method

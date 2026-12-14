@@ -753,6 +753,12 @@ A `304` is only answered from a **fresh** entry. A stale entry (being served
 while a refresh runs) has not been revalidated against the origin, so it serves
 the full body rather than asserting "still current" with a `304` (RFC 9111).
 
+An origin `304` renews an existing L1 entry when it carries the same ETag,
+or the same valid Last-Modified value for an entry without an ETag. If the
+validator is missing, ambiguous, or different, the existing freshness window
+is left as it was. A background refresh can renew only the entry it started
+with.
+
 ### Auto-Vary (read the response `Vary`)
 
 **On by default** (`cache_turbo_auto_vary off;` reverts to the old Vary-blind

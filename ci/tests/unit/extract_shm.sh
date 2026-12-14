@@ -554,7 +554,7 @@ awk -v source_name="$SRC_CANON" '
     /^static ngx_inline (uint32_t|uint64_t|ngx_uint_t|void)$/ {
         pending = 1; start = NR; buf = $0 ORS; next
     }
-    pending && /^ngx_http_cache_turbo_(shm_(key64|sketch_bump|sketch_estimate|admit|lookup|entry_removed|evict_one|alloc_evict|free_locked|drop_locked|purge_all|store_locked|claim_locked|claim|resolve_miss|unstub|owns|count_miss_locked|count_miss|l2_neg_check|l2_neg_set|touch_lru|brk_probe_age|breaker_state|breaker_record|breaker_state_str|get_u32|get_u64|node_sie_live)|lru_(link_head|unlink|insert_new|enforce_cap)|sketch_(row_hash|rows|get|inc|halve)|blob_(alloc|node_release|acquire|release))\(/ {
+    pending && /^ngx_http_cache_turbo_(shm_(key64|sketch_bump|sketch_estimate|admit|lookup|entry_removed|evict_one|alloc_evict|free_locked|drop_locked|purge_all|store_locked|freshen|claim_locked|claim|resolve_miss|unstub|owns|count_miss_locked|count_miss|l2_neg_check|l2_neg_set|touch_lru|brk_probe_age|breaker_state|breaker_record|breaker_state_str|get_u32|get_u64|node_sie_live)|lru_(link_head|unlink|insert_new|enforce_cap)|sketch_(row_hash|rows|get|inc|halve)|blob_(alloc|node_release|acquire|release))\(/ {
         capture = 1
         pending = 0
         printf "#line %d \"%s\"\n", start, source_name
@@ -646,6 +646,25 @@ if [ ! -f "$FILTERSRC" ]; then
     rm -f "$OUT"
     exit 1
 fi
+
+# Extract the exact validator proof and header classification used by 304
+# renewal. Preserve source line maps for production coverage.
+awk '/^#define NGX_HTTP_CACHE_TURBO_HROLE_/ { print }' "$HDR_INT" >> "$OUT"
+for fn in ngx_http_cache_turbo_header_role ngx_http_cache_turbo_304_matches \
+          ngx_http_cache_turbo_304_validator ngx_http_cache_turbo_304_renew; do
+    awk -v name="$fn" -v src="$(realpath "$FILTERSRC")" '
+        $0 ~ "^" name "\\(" {
+            printf "#line %d \"%s\"\n", NR - 1, src
+            print prev
+            capture = 1
+        }
+        capture { print }
+        capture && /^}$/ { found++; capture = 0 }
+        { prev = $0 }
+        END { if (found != 1) exit 1 }
+    ' "$FILTERSRC" >> "$OUT"
+done
+printf '#line %d "%s"\n' "$(( $(wc -l < "$OUT") + 2 ))" "$OUT_CANON" >> "$OUT"
 
 # The access/precontent handler group lives in its own TU since MAINT-SPLIT
 # step F. The O4.3 pre-origin gate canary below is a CALL-SITE invariant stated
@@ -819,6 +838,7 @@ for fn in \
     'ngx_http_cache_turbo_shm_drop_locked(' \
     'ngx_http_cache_turbo_shm_purge_all(' \
     'ngx_http_cache_turbo_shm_store_locked(' \
+    'ngx_http_cache_turbo_shm_freshen(' \
     'ngx_http_cache_turbo_shm_claim_locked(' \
     'ngx_http_cache_turbo_shm_claim(' \
     'ngx_http_cache_turbo_shm_resolve_miss(' \
