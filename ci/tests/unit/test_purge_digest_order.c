@@ -244,6 +244,7 @@ main(void)
     ngx_cache_turbo_l1_backend_t    l1 = { test_lookup, test_purge_key };
     ngx_cache_turbo_backend_t       redis = { test_del, test_purge_tag,
                                                test_tagkey };
+    ngx_cache_turbo_backend_t       memcached = { test_del, NULL, NULL };
     ngx_http_cache_turbo_zone_t     zone;
     ngx_shm_zone_t                  shm_zone = { &zone };
     ngx_http_cache_turbo_loc_conf_t clcf;
@@ -313,6 +314,25 @@ main(void)
 
     check_redis_walk_allocations();
     check_redis_walk_failure(0, "SSCAN launch");
+
+    reset_case(&request, &pool, &connection, &clcf, &l1, &memcached, &shm_zone);
+    rc = ngx_http_cache_turbo_purge_request(&request, &clcf);
+    CHECK(rc == NGX_DONE && request.sent_status == NGX_HTTP_INTERNAL_SERVER_ERROR,
+          "Memcached PURGE without a local marker must report incomplete");
+    CHECK(request.send_calls == 1 && request.finalize_calls == 1
+              && request.count == 1 && request.write_event_handler == NULL,
+          "cold Memcached PURGE must finish once without parking");
+    CHECK(l1_purge_calls == 1 && l2_del_calls == 1 && l1_lookup_calls == 1
+              && ngx_test_marker_store_calls == 0,
+          "cold Memcached PURGE must delete the base without guessing a generation");
+
+    reset_case(&request, &pool, &connection, &clcf, &l1, NULL, &shm_zone);
+    rc = ngx_http_cache_turbo_purge_request(&request, &clcf);
+    CHECK(rc == NGX_DONE && request.sent_status == NGX_HTTP_OK,
+          "L1-only PURGE without a marker must still succeed");
+    CHECK(l1_purge_calls == 1 && l1_lookup_calls == 1
+              && ngx_test_marker_store_calls == 0,
+          "L1-only PURGE with no marker must delete only the base");
 
     reset_case(&request, &pool, &connection, &clcf, &l1, NULL, &shm_zone);
     marker_present = 1;

@@ -34,6 +34,7 @@ from areas.hostile_l2_tls import *
 from areas.hostile_origin import *
 from areas.http import *
 from areas.l2 import *
+from areas.l2 import test_l2_memcached_cold_purge_reports_incomplete
 from areas.policy import *
 from areas.tune import *
 from ci_asan_observation import REQUESTED, SESSION, RuntimeObservation
@@ -783,6 +784,7 @@ def run_all(ng: Nginx, origin: Origin,
             test_l2_shutdown_memcached_get_http1(ng, origin, mc)  # CT-PARKED-SHUTDOWN
             test_l2_shutdown_memcached_get_hit_http1(ng, origin, mc)  # CT-PARKED-SHUTDOWN
             test_l2_memcached_cross_instance_fill(ng, origin, mc)  # v13
+            test_l2_memcached_cold_purge_reports_incomplete(ng, origin, mc)
             # P4-3: the memcached ingress point is a SEPARATE call site from
             # redis.c; without this the redis test alone would stay green while
             # memcached deployments kept the bypass.
