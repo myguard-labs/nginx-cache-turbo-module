@@ -2024,6 +2024,24 @@ def test_conditional_inm_beats_ims(ng: Nginx) -> None:
         f"INM match must win over older IMS (304 expected): {s} {b!r}"
 
 
+
+def test_conditional_inm_mismatch_beats_ims(ng: Nginx, origin: Origin) -> None:
+    """A present nonmatching tag suppresses the date validator on cache hits."""
+    path = "/cond/cond-prec-mismatch"
+    status, original, _ = fetch_raw(ng.port, path)
+    assert status == 200 and original
+    before = origin.hits_for("cond-prec-mismatch")
+    headers = {"If-None-Match": '"other"',
+               "If-Modified-Since": "Thu, 22 Oct 2015 07:28:00 GMT"}
+    for method in ("GET", "HEAD"):
+        status, body, response = fetch_raw(ng.port, path, method=method,
+                                           headers=headers)
+        assert status == 200, f"{method} mismatching tag must win: {status}"
+        assert body == (original if method == "GET" else ""), (method, body)
+        assert response.get("x-cache") == "HIT", response
+    assert origin.hits_for("cond-prec-mismatch") == before
+
+
 def test_rfc6_stale_conditional_full(ng: Nginx, origin: Origin) -> None:
     """RFC-6: a 304 may only be answered from a FRESH entry. Once the entry is
     stale (served while a refresh is pending) a conditional request gets the

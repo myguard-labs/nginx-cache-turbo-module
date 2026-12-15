@@ -373,6 +373,10 @@ class Responses(CacheFixture):
                 ('"B"', None, 200),
                 (None, LAST, 304),
                 ('"B"', LAST, 200),
+                ('W/"A"', LAST, 304),
+                ('*', LAST, 304),
+                ('invalid', LAST, 200),
+                (None, "invalid", 200),
             ):
                 with self.subTest(method=method, tag=tag, date=date):
                     headers = {
