@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Extract the real marker-store helper so an L1 write failure cannot be hidden
-# by a successful-looking L2 write-through.
+# Extract both marker-store entry points to test their L1 and L2 outcomes.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -9,20 +8,22 @@ OUT="$DIR/generated_marker_store_key.inc"
 
 awk '
     /^ngx_int_t$/ { pending = 1; buf = $0 ORS; next }
-    pending && /^ngx_http_cache_turbo_marker_store_key\(/ {
+    pending && /^ngx_http_cache_turbo_marker_store(_key)?\(/ {
         capture = 1; pending = 0; printf "%s", buf; print; next
     }
     pending { pending = 0; buf = "" }
     capture {
         print
-        if ($0 == "}") { capture = 0; exit }
+        if ($0 == "}") { capture = 0; print "" }
     }
 ' "$SRC" >"$OUT"
 
-if ! grep -qF 'ngx_http_cache_turbo_marker_store_key(' "$OUT"; then
-	echo "✗ failed to extract marker-store helper from $SRC" >&2
-	rm -f "$OUT"
-	exit 1
-fi
+for fn in ngx_http_cache_turbo_marker_store_key ngx_http_cache_turbo_marker_store; do
+	if ! grep -q "^$fn(" "$OUT"; then
+		echo "✗ failed to extract $fn from $SRC" >&2
+		rm -f "$OUT"
+		exit 1
+	fi
+done
 
 echo "✓ extracted marker-store helper → $(basename "$OUT")"

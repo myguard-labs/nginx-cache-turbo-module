@@ -11,8 +11,14 @@ typedef intptr_t       ngx_int_t;
 typedef uintptr_t      ngx_uint_t;
 typedef unsigned char  u_char;
 
+typedef struct {
+    size_t   len;
+    u_char  *data;
+} ngx_str_t;
+
 #define NGX_OK                                0
 #define NGX_ERROR                            -1
+#define NGX_DECLINED                         -5
 #define NGX_HTTP_OK                         200
 #define NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE   76
 #define ngx_memzero(buf, n) memset((buf), 0, (n))
@@ -34,7 +40,7 @@ typedef struct {
 } ngx_http_cache_turbo_blob_hdr_t;
 
 typedef struct {
-    void (*set)(ngx_http_request_t *r,
+    ngx_int_t (*set)(ngx_http_request_t *r,
         ngx_http_cache_turbo_loc_conf_t *clcf, u_char key[32],
         u_char *blob, size_t blob_len, time_t ttl, time_t retain_ttl);
 } ngx_cache_turbo_backend_t;
@@ -64,6 +70,16 @@ extern u_char      ngx_test_l2_blob[NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE + 2];
 extern time_t      ngx_test_shm_ttl;
 extern time_t      ngx_test_shm_retain_ttl;
 extern ngx_http_cache_turbo_vhost_slot_t *ngx_test_shm_vhost;
+
+static ngx_int_t
+ngx_http_cache_turbo_marker_hash(ngx_str_t *base, u_char key[32])
+{
+    if (base->len != 32) {
+        return NGX_ERROR;
+    }
+    memcpy(key, base->data, base->len);
+    return NGX_OK;
+}
 
 static time_t
 ngx_time(void)

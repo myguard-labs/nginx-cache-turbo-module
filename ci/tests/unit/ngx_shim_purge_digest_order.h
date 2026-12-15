@@ -16,6 +16,7 @@ typedef unsigned char  u_char;
 
 #define NGX_OK                              0
 #define NGX_ERROR                          -1
+#define NGX_DECLINED                       -5
 #define NGX_DONE                           -4
 #define NGX_HTTP_OK                       200
 #define NGX_HTTP_SERVICE_UNAVAILABLE      503
@@ -163,6 +164,7 @@ static int     ngx_test_digest_fail_call;
 static int     ngx_test_marker_store_calls;
 static ngx_int_t ngx_test_marker_store_result;
 static u_char  ngx_test_marker_store_key[32];
+static ngx_uint_t ngx_test_marker_store_generation;
 static int     ngx_test_warning_calls;
 static ngx_uint_t ngx_test_warning_level;
 static const char *ngx_test_warning_format;
@@ -319,7 +321,7 @@ ngx_http_cache_turbo_marker_store_key(ngx_http_request_t *r,
     (void) clcf;
     (void) z;
     (void) bits;
-    (void) gen;
+    ngx_test_marker_store_generation = gen;
     (void) ttl;
     (void) retain_ttl;
     ngx_test_marker_store_calls++;
