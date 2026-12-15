@@ -157,6 +157,9 @@ static ngx_int_t ngx_http_cache_turbo_access_prologue(ngx_http_request_t *r,
 static void ngx_http_cache_turbo_head_store_warm(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *c, ngx_http_cache_turbo_ctx_t *x)
 { (void) r; (void) c; (void) x; warms++; }
+static void ngx_http_cache_turbo_brk_expire(ngx_http_cache_turbo_ctx_t *x,
+    ngx_http_cache_turbo_zone_t *z)
+{ (void) x; (void) z; }
 static ngx_int_t phase(ngx_http_request_t *r, ngx_http_cache_turbo_loc_conf_t *c,
     ngx_http_cache_turbo_ctx_t *x, ngx_http_cache_turbo_zone_t *z, uint32_t h,
     ngx_int_t *rc, int id)

@@ -2508,7 +2508,7 @@ ngx_int_t
 ngx_http_cache_turbo_shm_freshen(ngx_http_cache_turbo_zone_t *z,
     u_char *key_hash, uint32_t hash, const u_char *validated_blob,
     const ngx_str_t *headers, const u_char *body, size_t body_len,
-    time_t now, time_t fresh_ttl, time_t stale_ttl)
+    time_t now, time_t fresh_until, time_t stale_until)
 {
     ngx_http_cache_turbo_node_t  *ctn;
     u_char                       *replacement;
@@ -2541,8 +2541,8 @@ ngx_http_cache_turbo_shm_freshen(ngx_http_cache_turbo_zone_t *z,
     ngx_http_cache_turbo_blob_node_release(z, ctn->data);
     ctn->data = replacement;
     ctn->len = len;
-    ctn->fresh_until = now + fresh_ttl;
-    ctn->stale_until = stale_ttl ? now + stale_ttl : 0;
+    ctn->fresh_until = fresh_until;
+    ctn->stale_until = stale_until;
     ctn->refreshing = 0;
     ctn->refresh_lock_until = 0;
     ctn->refresh_owner = 0;

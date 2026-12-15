@@ -651,7 +651,7 @@ fi
 
 # Extract the exact validator proof and header classification used by 304
 # renewal. Preserve source line maps for production coverage.
-awk '/^#define NGX_HTTP_CACHE_TURBO_(HROLE_|BLOB_HDR_WIRE|BLOBF_AUTH_SHAREABLE)/ { print }' \
+awk '/^#define NGX_HTTP_CACHE_TURBO_(HROLE_|BLOB_HDR_WIRE|BLOBF_AUTH_SHAREABLE|BLOBF_FRESH_ONLY)/ { print }' \
     "$HDR_INT" >> "$OUT"
 awk -v src="$(realpath "$UNIT_DIR/../../../src/ngx_http_cache_turbo_match.c")" '
     /^ngx_http_cache_turbo_ascii_caseeq\(/ {
@@ -669,6 +669,7 @@ for fn in ngx_http_cache_turbo_header_role ngx_http_cache_turbo_304_matches \
           ngx_http_cache_turbo_304_connection_scan ngx_http_cache_turbo_304_connection_field \
           ngx_http_cache_turbo_304_check_vary \
           ngx_http_cache_turbo_304_reserve ngx_http_cache_turbo_write_header_pair \
+          ngx_http_cache_turbo_304_policy_field \
           ngx_http_cache_turbo_304_headers ngx_http_cache_turbo_304_renew; do
     awk -v name="$fn" -v src="$(realpath "$FILTERSRC")" '
         $0 ~ "^" name "\\(" {
@@ -694,6 +695,19 @@ if [ ! -f "$ACCESSSRC" ]; then
     echo "✗ cannot find $ACCESSSRC" >&2
     exit 1
 fi
+
+awk -v src="$(realpath "$ACCESSSRC")" '
+    /^ngx_http_cache_turbo_brk_(ref_drop|expire)\(/ {
+        printf "#line %d \"%s\"\n", NR - 1, src
+        print prev
+        capture = 1
+    }
+    capture { print }
+    capture && /^}$/ { found++; capture = 0 }
+    { prev = $0 }
+    END { if (found != 2) exit 1 }
+' "$ACCESSSRC" >> "$OUT"
+printf '#line %d "%s"\n' "$(( $(wc -l < "$OUT") + 2 ))" "$OUT_CANON" >> "$OUT"
 
 {
     echo ""
