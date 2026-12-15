@@ -971,6 +971,11 @@ typedef struct {
  */
 #define NGX_HTTP_CACHE_TURBO_BLOBF_HEAD_DERIVED  0x0040
 
+/* A finite lifetime with mandatory revalidation on expiry. Store the policy
+ * decision because targeted freshness headers are stripped from the blob.
+ * Older records have this bit clear and retain their original semantics. */
+#define NGX_HTTP_CACHE_TURBO_BLOBF_FRESH_ONLY  0x0080
+
 /*
  * S231-PERF-HDRWALK: one parsed TLV header entry, as produced by the single
  * walk inside ngx_http_cache_turbo_blob_validate() and consumed directly by

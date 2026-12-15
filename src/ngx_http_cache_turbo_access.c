@@ -786,13 +786,28 @@ ngx_http_cache_turbo_brk_ref_drop(ngx_http_cache_turbo_ctx_t *ctx,
     ctx->brk_ref  = NULL;
     ctx->brk_snap = NULL;
     ctx->brk_snap_len = 0;
+    ctx->brk_fresh_until = 0;
     ctx->brk_armed = 0;
+}
+
+
+/* A backend GET can park a request after it pins a fresh L1 fallback. Drop
+ * an expired snapshot outside the zone lock and allow a fresh lookup to arm
+ * another copy. This does not reset a breaker verdict or its probe lease. */
+static void
+ngx_http_cache_turbo_brk_expire(ngx_http_cache_turbo_ctx_t *ctx,
+    ngx_http_cache_turbo_zone_t *z)
+{
+    if (ctx->brk_fresh_until != 0 && ngx_time() >= ctx->brk_fresh_until) {
+        ngx_http_cache_turbo_brk_ref_drop(ctx, z);
+        ctx->brk_arm_done = 0;
+    }
 }
 
 
 /*
  * P6/O4.3: answer a request the OPEN breaker refuses to forward and for which
- * no cached body of any age exists. 503 + Retry-After, generated locally with
+ * no eligible cached body exists. 503 + Retry-After, generated locally with
  * no origin contact.
  *
  * ⚠ Finalizes and returns NGX_DONE, exactly like ngx_http_cache_turbo_serve().
@@ -1475,27 +1490,24 @@ static void
 ngx_http_cache_turbo_access_l1_breaker_arm(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *z,
     ngx_http_cache_turbo_ctx_t *ctx, ngx_http_cache_turbo_node_t *ctn,
-    uint32_t hash)
+    time_t now, uint32_t hash)
 {
-    /* P6/O4.3: arm the circuit-breaker fallback from this expired L1 entry.
-     *
-     * Unconditional on age, unlike the SIE arming below: the breaker's
-     * contract is "any body beats a 503 once the origin is known down". The
-     * entry has already fallen past its stale window here, so nothing on the
-     * NORMAL path will ever serve it -- only the pre-origin breaker gate
-     * can, and only while the breaker is OPEN.
-     *
-     * ⚠ Gated on breaker_should_consult() so this costs nothing when the
-     * breaker is off by ANY of its off-switches: it is a full-blob memcpy
-     * on the expired-entry path, which is every request to a cold-ish
-     * key. Same predicate the pre-origin gate below uses.
-     *
-     * The !brk_armed guard makes the park/resume re-entries idempotent (the
-     * L2 GET and the cold-wait both re-enter this handler from the top),
-     * exactly as !sie_armed does below. */
-    if (ctn->len > 0 && !ctx->brk_arm_done
+    /* A fresh-only entry can reach this arm while still fresh, for example
+     * when it was stored for breaker-only use. Preserve its deadline. */
+    if (ctn->len >= NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE && !ctx->brk_arm_done
         && ngx_http_cache_turbo_breaker_should_consult(clcf))
     {
+        time_t  fresh_until = 0;
+
+        if (ngx_http_cache_turbo_get_u16(ctn->data + 6)
+            & NGX_HTTP_CACHE_TURBO_BLOBF_FRESH_ONLY)
+        {
+            if (now >= ctn->fresh_until) {
+                return;
+            }
+            fresh_until = ctn->fresh_until;
+        }
+
         /* PERF-7 style zero-copy arm: pin the blob in the slab under the
          * mutex we already hold instead of copying it. A full-blob memcpy
          * here would run on EVERY enabled request that finds an expired
@@ -1529,6 +1541,7 @@ ngx_http_cache_turbo_access_l1_breaker_arm(ngx_http_request_t *r,
             ngx_http_cache_turbo_blob_acquire(ctn->data);
             ctx->brk_snap = ctn->data;
             ctx->brk_snap_len = ctn->len;
+            ctx->brk_fresh_until = fresh_until;
             ctx->brk_ref = ctn->data;
             ctx->brk_cln = bcc;
             ctx->brk_armed = 1;
@@ -1869,9 +1882,8 @@ ngx_http_cache_turbo_access_l1(ngx_http_request_t *r,
          * MARKER's resolve time triggered the fall-through), so ONLY that
          * assignment is conditional. The breaker-arm and SIE-arm calls are
          * NOT part of that reasoning and must run unconditionally: both are
-         * documented "arm-only, idempotent, unconditional on age" pure
-         * snapshots of `ctn` (see their own function comments -- breaker_arm
-         * explicitly: "any body beats a 503 once the origin is known down"),
+         * arm-only, idempotent snapshots of `ctn` with their own eligibility
+         * checks,
          * and the pre-origin breaker gate a few phases later reads
          * ctx->brk_armed regardless of WHY this request fell through past
          * the serve arms above. Skipping them here previously meant ANY
@@ -1879,15 +1891,13 @@ ngx_http_cache_turbo_access_l1(ngx_http_request_t *r,
          * an OPEN breaker's ACT_SERVE verdict had no snapshot to serve and
          * fell to ACT_FAIL's 503 -- turning a routine, bounded generation
          * recheck into an availability regression during exactly the outage
-         * this module exists to smooth over. A possibly-stale cached variant
-         * must always beat a 503; revalidation is a correctness improvement
-         * on the healthy path only, never a reason to fail closed. */
+         * this module exists to smooth over. */
         if (ctn->kind != NGX_HTTP_CACHE_TURBO_NODE_COUNTER) {
             ctx->status = NGX_HTTP_CACHE_TURBO_ST_EXPIRED;
         }
 
         ngx_http_cache_turbo_access_l1_breaker_arm(r, clcf, z, ctx, ctn,
-            hash);
+            now, hash);
         ngx_http_cache_turbo_access_l1_sie_arm(r, z, ctx, ctn, now, hash);
     }
 
@@ -2630,7 +2640,7 @@ ngx_http_cache_turbo_access_l2_get(ngx_http_request_t *r,
  * PHASE 3a -- the L2 blob is present but past its serveable window: arm the
  * breaker/SIE fallbacks from it and mark EXPIRED. Stayed WHOLE rather than
  * being split further: the breaker-arm and SIE-arm blocks share the same
- * `bh` (validated header) and the same any-age arming rule, and both are
+ * `bh` (validated header), and both are
  * pure ctx writes with no lock of their own -- there is no lock or pinned
  * pointer to move across a boundary by keeping them together. void: this
  * arm-only path never produces a value the caller branches on; the caller
@@ -2662,10 +2672,11 @@ ngx_http_cache_turbo_access_l2_expired_arm(ngx_http_request_t *r,
      * origin below replays it instead of erroring. */
     /* P6/O4.3: arm the breaker fallback from the L2 blob too. This
      * is the L1-absent / L1-evicted case -- a peer's copy that is
-     * past its serveable window. Same any-age rule and same
-     * breaker_should_consult() off-switch as the L1 site above. */
+     * past its serveable window and therefore also past its freshness
+     * deadline. The blob validator guarantees stale_ttl >= fresh_ttl. */
     if (!ctx->brk_arm_done
-        && ngx_http_cache_turbo_breaker_should_consult(clcf))
+        && ngx_http_cache_turbo_breaker_should_consult(clcf)
+        && !(bh->flags & NGX_HTTP_CACHE_TURBO_BLOBF_FRESH_ONLY))
     {
         /* No copy: ctx->l2_blob already lives in r->pool with the
          * same lifetime as this request, so pointing at it is both
@@ -3041,7 +3052,7 @@ ngx_http_cache_turbo_access_only_if_cached(ngx_http_request_t *r,
      * returned (only-if-cached is satisfied by any cache serve). */
     if (ctx->req_only_if_cached) {
 
-        /* P6/O4.3: the breaker's any-age snapshot is still a CACHE serve with
+        /* P6/O4.3: the breaker's eligible snapshot is still a CACHE serve with
          * zero origin contact, so it satisfies only-if-cached in full -- but
          * only when the breaker is already OPEN. Read the state RAW rather than
          * through _breaker_state(), which is not a pure getter: it would
@@ -3272,7 +3283,7 @@ ngx_http_cache_turbo_access_breaker_gate(ngx_http_request_t *r,
 
             }
 
-            /* Nothing cached at any age: answer immediately rather than
+            /* No eligible cached body: answer immediately rather than
              * spending a full connect/read timeout on a corpse. This is the
              * worker-exhaustion case the breaker exists for -- the 503 is the
              * feature, not a failure.
@@ -3816,6 +3827,8 @@ ngx_http_cache_turbo_access_handler(ngx_http_request_t *r)
         return prc;
     }
 
+    ngx_http_cache_turbo_brk_expire(ctx, z);
+
     if (ngx_http_cache_turbo_access_l1(r, clcf, ctx, z, &hash, &rc)
         == NGX_DONE)
     {
@@ -3835,6 +3848,9 @@ ngx_http_cache_turbo_access_handler(ngx_http_request_t *r)
     }
 
     ngx_http_cache_turbo_access_l2_miss_account(r, clcf, ctx, z, hash);
+
+    /* Both delivery gates consume the same eligible snapshot. */
+    ngx_http_cache_turbo_brk_expire(ctx, z);
 
     if (ngx_http_cache_turbo_access_only_if_cached(r, clcf, ctx, z, hash, &rc)
         == NGX_DONE)

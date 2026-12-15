@@ -463,8 +463,20 @@ typedef struct {
 typedef struct {
     u_char         key_hash[32];
     const u_char  *refresh_blob;
+    u_char        *brk_ref;
+    u_char        *brk_snap;
+    void          *brk_cln;
+    size_t         brk_snap_len;
+    time_t         brk_fresh_until;
     unsigned       warm:1;
+    unsigned       brk_armed:1;
+    unsigned       brk_arm_done:1;
 } ngx_http_cache_turbo_ctx_t;
+
+typedef struct {
+    ngx_http_cache_turbo_zone_t  *z;
+    u_char                      *data;
+} ngx_http_cache_turbo_blob_cln_t;
 
 typedef struct {
     uint32_t  nheaders;
@@ -498,6 +510,7 @@ struct test_l1_s {
 
 static time_t renew_created_delta = -3;
 static uint32_t renew_sie_ttl = 5;
+static uint32_t renew_flags;
 
 /* Stand in for a validated header view. A NULL fixture simulates a decoder
  * refusal. Parsing must take place outside the lock and with our pin held. */
@@ -517,6 +530,7 @@ ngx_http_cache_turbo_blob_validate(const u_char *blob, size_t len,
     bh->nheaders = 1;
     bh->created = ngx_time() + renew_created_delta;
     bh->sie_ttl = renew_sie_ttl;
+    bh->flags = renew_flags;
     bh->body_len = 2;
     refs_buf[0] = *fixture;
     *refs = refs_buf;
@@ -6968,7 +6982,52 @@ test_H2_timestamp_rebase(void)
               "both new TTLs rebase while the error deadline remains bounded");
     }
     renew_created_delta = -3;
+    renew_sie_ttl = 0;
+    renew_flags = NGX_HTTP_CACHE_TURBO_BLOBF_FRESH_ONLY;
+    REQUIRE(ngx_http_cache_turbo_304_renew(&r, &ctx, &clcf, &g_zone, hash, 7, 9)
+            == NGX_OK, "fresh-only metadata can be renewed");
+    memcpy(&renewed, ctn->data, sizeof(renewed));
+    CHECK(renewed.fresh_ttl == 7 && renewed.stale_ttl == 7
+          && renewed.flags == renew_flags && ctn->stale_until == ctn->fresh_until,
+          "renewal keeps the stale and fresh deadlines equal for fresh-only data");
+    renew_flags = 0;
     renew_sie_ttl = 5;
+}
+
+
+static void
+test_H3_breaker_deadline(void)
+{
+    ngx_http_cache_turbo_ctx_t       ctx = { 0 };
+    ngx_http_cache_turbo_blob_cln_t  cleanup = { .z = &g_zone };
+    ngx_http_cache_turbo_node_t     *node;
+
+    zone_reset();
+    node = mk_charged_entry(0, 64);
+    REQUIRE(node != NULL, "fixture: insert a representation");
+    ngx_http_cache_turbo_blob_acquire(node->data);
+    cleanup.data = node->data;
+    ctx.brk_ref = node->data;
+    ctx.brk_snap = node->data;
+    ctx.brk_snap_len = node->len;
+    ctx.brk_cln = &cleanup;
+    ctx.brk_armed = ctx.brk_arm_done = 1;
+    ctx.brk_fresh_until = ngx_time() + 1;
+
+    ngx_http_cache_turbo_brk_expire(&ctx, &g_zone);
+    CHECK(ctx.brk_armed && CT_BLOBREF(node->data)->refs == 2,
+          "the last fresh second keeps the fallback and its pin");
+
+    ngx_test_advance_time(1);
+    ngx_http_cache_turbo_brk_expire(&ctx, &g_zone);
+    CHECK(!ctx.brk_armed && !ctx.brk_arm_done && ctx.brk_snap == NULL
+          && ctx.brk_ref == NULL && ctx.brk_snap_len == 0 && ctx.brk_fresh_until == 0,
+          "at the exact deadline the snapshot expires and replacement is allowed");
+    CHECK(cleanup.data == NULL && CT_BLOBREF(node->data)->refs == 1,
+          "deadline expiry drops the pin and disarms pool cleanup");
+
+    ngx_http_cache_turbo_brk_expire(&ctx, &g_zone);
+    CHECK(CT_BLOBREF(node->data)->refs == 1, "reentry cannot drop the pin again");
 }
 
 
@@ -7901,6 +7960,7 @@ main(void)
     }
     if (getenv("CT_FRESHEN_ONLY") != NULL) {
         test_304_renewal();
+        test_H3_breaker_deadline();
         goto finished;
     }
 
@@ -8016,6 +8076,7 @@ main(void)
     test_blob_alloc_propagates_slab_exhaustion();
     test_blob_concurrent_release_vs_lookup();
     test_304_renewal();
+    test_H3_breaker_deadline();
     run_negative_controls();
 
 finished:

@@ -3344,9 +3344,9 @@ typedef struct {
     /* P6/O4.3 circuit-breaker fallback snapshot. Taken at the SAME two
      * fall-through sites that arm SIE (L1 past its stale window, L2 blob past
      * rem_stale), but under a DIFFERENT and much wider rule: SIE is armed only
-     * inside `created + sie_ttl`, whereas the breaker serves a body of ANY age
-     * once the origin is known to be down. Serving a week-old page beats
-     * serving 503, and the operator opted in by enabling the breaker.
+     * inside `created + sie_ttl`, whereas the breaker can serve older bodies
+     * once the origin is known to be down. An entry that requires origin
+     * revalidation on expiry must still be fresh.
      *
      * ⚠ Deliberately a SEPARATE snapshot rather than widening sie_armed. The
      * SIE window is a response-driven RFC 5861 contract consumed by the header
@@ -3355,10 +3355,8 @@ typedef struct {
      * breaker config silently widen stale-if-error for responses that never
      * asked for it.
      *
-     * Both point into r->pool (a copy taken under the zone mutex), so no shm
-     * reference is held and ngx_http_cache_turbo_serve() is called with
-     * ref_data = NULL. Only taken when the breaker is actually enabled --
-     * threshold == 0 skips the memcpy entirely, so "breaker off" stays free. */
+     * L1 owns one slab pin via brk_cln, and L2 reuses the request's GET buffer.
+     * Both call ngx_http_cache_turbo_serve() with ref_data = NULL. */
     unsigned                 brk_armed:1;     /* a breaker fallback is stashed  */
 
     /* P6/O4.3-c: arming was ATTEMPTED, independent of whether the fallback is
@@ -3367,11 +3365,12 @@ typedef struct {
      * and a PASS request does not stop there -- it falls through to claim() and
      * cold_wait(), whose every re-poll re-enters this handler from the top.
      * Guarding on brk_armed alone would then re-register a pool cleanup and
-     * re-acquire the blob on each poll, for the whole lock_timeout. This latch
-     * is set once and never cleared, which is what sie_armed relies on too. */
+     * re-acquire the blob on each poll, for the whole lock_timeout. Expiry of
+     * a still-armed snapshot allows the next lookup to arm an eligible copy. */
     unsigned                 brk_arm_done:1;  /* arming already attempted       */
-    u_char                  *brk_snap;        /* blob bytes, any age            */
+    u_char                  *brk_snap;        /* blob bytes                     */
     size_t                   brk_snap_len;
+    time_t                   brk_fresh_until; /* 0 permits ordinary stale use   */
     /* PERF: when non-NULL, brk_snap points into the shm slab and this holds the
      * pinned blob for ngx_http_cache_turbo_serve()'s ref_data (the pool cleanup
      * drops the reference once the response drains). NULL means brk_snap is an

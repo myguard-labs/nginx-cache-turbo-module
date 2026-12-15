@@ -1,4 +1,4 @@
-# sync-sha: 73f6b4d10c27fbc4474bae796754de575016e5582e06e196fbf0febe4650ff1c
+# sync-sha: 5c8daa94da1c95bafb62b783799b21527f06e7462c0db7a6bf84b7882d6b5d2f
 name: Build & Test
 
 # Lane L-build (CI-L3). One job, sequential, no artifact hop: build, unit
@@ -254,11 +254,17 @@ jobs:
         run: |
           build="$GITHUB_WORKSPACE/.build/nginx-${NGINX_VERSION}/objs"
           export CT_NGINX="$build/nginx" CT_MODULE="$build/ngx_http_cache_turbo_module.so"
+          export PYTHONPATH="$GITHUB_WORKSPACE/ci/tools"
           python3 -B -m unittest -v \
             http_checks.Responses.test_H3_expired \
             http_checks.Responses.test_H3_outage \
             http_checks.Responses.test_H3_ignore \
-            http_checks.Responses.test_H3_respect
+            http_checks.Responses.test_H3_respect \
+            http_checks.Responses.test_H3_breaker_l1 \
+            http_checks.Responses.test_H3_breaker_l2 \
+            http_checks.Responses.test_H3_breaker_respect \
+            http_checks.Responses.test_H3_breaker_ignore \
+            http_checks.Responses.test_H3_breaker_reentry
 
       # --- preset suite (was job `prove`) -----------------------------------------
       # Runs AFTER the runtime suite on purpose (see the header). `!cancelled()`

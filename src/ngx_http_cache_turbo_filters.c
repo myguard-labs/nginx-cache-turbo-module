@@ -1350,6 +1350,10 @@ ngx_http_cache_turbo_304_renew(ngx_http_request_t *r,
             bh.sie_ttl = (uint32_t) ngx_max(0, ngx_min(sie_remaining,
                                                       (int64_t) UINT32_MAX));
         }
+        /* Renewal preserves the stored policy along with the other flags. */
+        if (bh.flags & NGX_HTTP_CACHE_TURBO_BLOBF_FRESH_ONLY) {
+            stale_ttl = fresh_ttl;
+        }
         bh.created = now;
         bh.fresh_ttl = (uint32_t) fresh_ttl;
         bh.stale_ttl = (uint32_t) stale_ttl;
@@ -2297,12 +2301,12 @@ ngx_http_cache_turbo_body_filter_capture(ngx_http_request_t *r,
  * none. Downstream headers cannot retroactively change the stored lifetime.
  *
  * Returns NGX_DECLINED when the status is not cacheable at all (the caller
- * must delegate downstream); NGX_OK with the three out-params set. */
+ * must delegate downstream); NGX_OK with the windows and policy flags set. */
 static ngx_int_t
 ngx_http_cache_turbo_body_filter_windows(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
     time_t *out_ttl,
-    time_t *out_stale_window, time_t *out_sie_window)
+    time_t *out_stale_window, time_t *out_sie_window, uint32_t *out_flags)
 {
     time_t  ttl, stale_window, sie_window = 0;
     ngx_http_cache_turbo_response_policy_t policy;
@@ -2389,9 +2393,11 @@ ngx_http_cache_turbo_body_filter_windows(ngx_http_request_t *r,
      * ignore_cc (see the swr block above — the whole upstream Cache-Control
      * is inert, so an upstream must-revalidate must not collapse the
      * operator-configured stale window). */
+    *out_flags = 0;
     if (ttl > 0 && !clcf->ignore_cc && policy.must_revalidate)
     {
         stale_window = ttl;
+        *out_flags = NGX_HTTP_CACHE_TURBO_BLOBF_FRESH_ONLY;
         ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                        "cache_turbo: must-revalidate \"%V\" -> no stale window",
                        &r->uri);
@@ -2704,7 +2710,7 @@ static void
 ngx_http_cache_turbo_body_filter_blob_write(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
     ngx_list_t *headers, u_char *blob, ngx_str_t *ct, size_t hdr_bytes,
-    uint32_t nheaders,
+    uint32_t nheaders, uint32_t flags,
     time_t ttl, time_t stale_window, time_t sie_window,
     ngx_http_cache_turbo_hdr_verdicts_t *verdicts)
 {
@@ -2739,8 +2745,10 @@ ngx_http_cache_turbo_body_filter_blob_write(ngx_http_request_t *r,
      * that IS origin-pre-compressed would let the serve chokepoint hand it
      * to a client whose Accept-Encoding cannot decode it (the exact failure
      * mode the class exists to prevent, vary.c:196-201). */
-    bhw.flags = ctx->brk_only
-                ? NGX_HTTP_CACHE_TURBO_BLOBF_BREAKER_ONLY : 0;
+    bhw.flags = flags;
+    if (ctx->brk_only) {
+        bhw.flags |= NGX_HTTP_CACHE_TURBO_BLOBF_BREAKER_ONLY;
+    }
     if (ctx->origin_encoded_capture) {
         bhw.flags |= NGX_HTTP_CACHE_TURBO_BLOBF_ORIGIN_ENCODED;
         bhw.flags |= ((uint32_t) ctx->origin_encoded_class
@@ -3356,7 +3364,7 @@ static ngx_int_t
 ngx_http_cache_turbo_body_filter_store_tail(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx)
 {
-    uint32_t                      hash, nheaders = 0;
+    uint32_t                      hash, nheaders = 0, flags;
     u_char                       *blob;
     u_char                        store_key[32];
     u_char                       *stored_data;
@@ -3369,7 +3377,7 @@ ngx_http_cache_turbo_body_filter_store_tail(ngx_http_request_t *r,
     ngx_http_cache_turbo_hdr_verdicts_t  verdicts;
 
     if (ngx_http_cache_turbo_body_filter_windows(r, clcf, ctx, &ttl,
-                                                 &stale_window, &sie_window)
+                                   &stale_window, &sie_window, &flags)
         == NGX_DECLINED)
     {
         return NGX_DECLINED;
@@ -3419,8 +3427,8 @@ ngx_http_cache_turbo_body_filter_store_tail(ngx_http_request_t *r,
 
     ngx_http_cache_turbo_body_filter_blob_write(r, clcf, ctx,
                                                 &ctx->capture_headers, blob,
-                                                &ct, hdr_bytes, nheaders, ttl,
-                                                stale_window, sie_window,
+                                                &ct, hdr_bytes, nheaders,
+                                                flags, ttl, stale_window, sie_window,
                                                 &verdicts);
 
     /* The L2 retention window, used for the object key AND for every L2
