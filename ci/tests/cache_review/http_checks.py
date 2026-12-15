@@ -38,14 +38,22 @@ class Origin(http.server.BaseHTTPRequestHandler):
             policy = "max-age=60"
         elif self.path.startswith("/strict"):
             policy = "public, max-age=1, must-revalidate"
-        elif self.path.startswith("/shared"):
-            policy = "public, s-maxage=1"
+        elif self.path == "/shared":
+            policy = "public, s-maxage=2, max-age=40"
+        elif self.path == "/shared-cdn":
+            policy = "public, max-age=40"
+        elif self.path in ("/shared-superseded", "/shared-cdn-superseded"):
+            policy = "public, s-maxage=40"
         elif self.path == "/ordinary":
-            policy = "public, max-age=1"
+            policy = "public, max-age=2"
         elif self.path == "/age-header":
             policy = "public, max-age=3600"
         elif self.path == "/aged":
             policy = "public, max-age=56"
+        if self.path.startswith("/shared") or self.path == "/ordinary":
+            policy += ", stale-if-error=20"
+            if self.server.swr:
+                policy += ", stale-while-revalidate=20"
         return policy
 
     def burst_ready(self, state, count):
@@ -112,6 +120,13 @@ class Origin(http.server.BaseHTTPRequestHandler):
             self.send_header("Last-Modified", LAST)
             if self.path != "/renew-omitted" or status != 304:
                 self.send_header("Cache-Control", policy)
+            if self.path == "/shared-cdn":
+                self.send_header("CDN-Cache-Control", "s-maxage=2, max-age=40")
+            if self.path == "/shared-superseded":
+                self.send_header("CDN-Cache-Control", "max-age=2")
+            if self.path == "/shared-cdn-superseded":
+                self.send_header("CDN-Cache-Control", "s-maxage=40")
+                self.send_header("Surrogate-Control", "max-age=2")
             if self.path in ("/age-header", "/aged"):
                 self.send_header("Age", "55")
             if self.path.startswith("/lang"):
@@ -133,6 +148,7 @@ class CacheFixture(unittest.TestCase):
         self.origin.socket.listen(128)
         self.origin.calls = collections.Counter()
         self.origin.down = False
+        self.origin.swr = False
         self.origin.lock = threading.Lock()
         self.origin.overlap = threading.Event()
         self.origin.release_fill = threading.Event()
@@ -303,11 +319,15 @@ class Responses(CacheFixture):
         self.assertEqual(self.origin.calls["/strict-renew"], 3)
 
     def test_H3_expired(self):
-        self.start()
-        for key in ("/strict", "/shared"):
+        self.start("cache_turbo_breaker off;")
+        self.origin.swr = True
+        keys = ("/shared", "/shared-cdn")
+        for key in (*keys, "/strict"):
             self.prime(key)
-        time.sleep(2)
-        for key in ("/strict", "/shared"):
+        for key in keys:
+            self.assertEqual(self.get(key)[2]["X-Cache"], "HIT")
+        time.sleep(3)
+        for key in (*keys, "/strict"):
             with self.subTest(key=key):
                 status, body, headers = self.get(key)
                 self.assertEqual(
@@ -316,19 +336,57 @@ class Responses(CacheFixture):
                 )
 
     def test_H3_outage(self):
-        self.start("cache_turbo_stale_mult 1;")
-        for key in ("/ordinary", "/strict", "/shared"):
+        self.start("cache_turbo_stale_mult 1; cache_turbo_breaker off;")
+        strict = ("/strict", "/shared", "/shared-cdn")
+        fallbacks = ("/ordinary", "/shared-superseded", "/shared-cdn-superseded")
+        for key in (*strict, *fallbacks):
             self.prime(key)
-        time.sleep(2)
+        time.sleep(3)
         self.origin.down = True
-        status, body, headers = self.get("/ordinary")
-        self.assertEqual(
-            (status, body, headers["X-Cache"]), (200, b"A", "STALE-IF-ERROR")
-        )
-        for key in ("/strict", "/shared"):
+        for key in strict:
             with self.subTest(key=key):
-                self.assertEqual(self.get(key)[0], 503)
-                self.assertEqual(self.origin.calls[key], 2)
+                status, body, headers = self.get(key)
+                self.assertEqual(
+                    (status, body, headers["X-Cache"], self.origin.calls[key]),
+                    (503, b"", None, 2),
+                )
+        for key in fallbacks:
+            with self.subTest(key=key):
+                self.assert_H3_error_fallback(key)
+
+    def assert_H3_error_fallback(self, key):
+        status, body, headers = self.get(key)
+        self.assertEqual(
+            (status, body, headers["X-Cache"], self.origin.calls[key]),
+            (200, b"A", "STALE-IF-ERROR", 2),
+        )
+
+    def test_H3_ignore(self):
+        self.start(
+            "cache_turbo_cache_control ignore; cache_turbo_valid 2s; "
+            "cache_turbo_stale_mult 1; cache_turbo_keep_stale 20s; "
+            "cache_turbo_breaker off;",
+            default=True,
+        )
+        self.prime("/shared")
+        time.sleep(3)
+        self.origin.down = True
+        self.assert_H3_error_fallback("/shared")
+
+    def test_H3_respect(self):
+        self.start(
+            "cache_turbo_cache_control respect; cache_turbo_valid 2s; "
+            "cache_turbo_stale_mult 1; cache_turbo_breaker off;",
+            default=True,
+        )
+        keys = ("/shared", "/shared-cdn")
+        for key in keys:
+            self.prime(key)
+        time.sleep(3)
+        self.origin.down = True
+        for key in keys:
+            with self.subTest(key=key):
+                self.assert_H3_error_fallback(key)
 
     def test_H4_age(self):
         self.start()

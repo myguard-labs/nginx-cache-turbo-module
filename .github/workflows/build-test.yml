@@ -1,4 +1,4 @@
-# sync-sha: d3c1c5a980cdd4614f38c00b23dc116df6ec359cad9128991f7bfe2953f5d8f9
+# sync-sha: 73f6b4d10c27fbc4474bae796754de575016e5582e06e196fbf0febe4650ff1c
 name: Build & Test
 
 # Lane L-build (CI-L3). One job, sequential, no artifact hop: build, unit
@@ -248,6 +248,17 @@ jobs:
             --nginx-binary "$GITHUB_WORKSPACE/.build/nginx-${NGINX_VERSION}/objs/nginx" \
             --module "$GITHUB_WORKSPACE/.build/nginx-${NGINX_VERSION}/objs/ngx_http_cache_turbo_module.so" \
             --output "$RUNNER_TEMP/backend-outage-log"
+
+      - name: Test shared-cache freshness and stale serving
+        working-directory: ci/tests/cache_review
+        run: |
+          build="$GITHUB_WORKSPACE/.build/nginx-${NGINX_VERSION}/objs"
+          export CT_NGINX="$build/nginx" CT_MODULE="$build/ngx_http_cache_turbo_module.so"
+          python3 -B -m unittest -v \
+            http_checks.Responses.test_H3_expired \
+            http_checks.Responses.test_H3_outage \
+            http_checks.Responses.test_H3_ignore \
+            http_checks.Responses.test_H3_respect
 
       # --- preset suite (was job `prove`) -----------------------------------------
       # Runs AFTER the runtime suite on purpose (see the header). `!cancelled()`

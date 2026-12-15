@@ -3805,14 +3805,21 @@ ngx_http_cache_turbo_response_policy_finish(
         out->require_hdr_ok = 0;
     }
 
+    /* A governing s-maxage includes proxy-revalidate for shared caches. */
     if (ctx->sc_max >= 0) {
         out->upstream_ttl = ctx->sc_max;
     } else if (ctx->cdn_smax >= 0) {
         out->upstream_ttl = ctx->cdn_smax;
+        if (clcf->honor_cc) {
+            out->must_revalidate = 1;
+        }
     } else if (ctx->cdn_max >= 0) {
         out->upstream_ttl = ctx->cdn_max;
     } else if (ctx->cc_smax >= 0) {
         out->upstream_ttl = ctx->cc_smax;
+        if (clcf->honor_cc) {
+            out->must_revalidate = 1;
+        }
     } else if (ctx->cc_max >= 0) {
         out->upstream_ttl = ctx->cc_max;
     } else if (ctx->expires.len) {
