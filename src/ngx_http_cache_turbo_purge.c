@@ -74,7 +74,8 @@ typedef struct {
  *
  * Returns NGX_DONE if the async purge_tag path parked the request (caller
  * must return NGX_DONE immediately, without touching r->main->count again).
- * NGX_HTTP_INTERNAL_SERVER_ERROR means the Redis walk could not start.
+ * NGX_HTTP_INTERNAL_SERVER_ERROR means the Redis walk could not start or
+ * the shared generation could not be established from a local marker.
  * For the synchronous path, returns NGX_OK with *purged updated in place,
  * or NGX_ERROR if the marker update failed. */
 static ngx_int_t
@@ -242,6 +243,12 @@ ngx_http_cache_turbo_purge_auto_vary(ngx_http_request_t *r,
     }
 
     if (!have_marker) {
+        /* With Memcached, a peer's marker and variants may still be in L2.
+         * The base DELETE does not reach either, and a local miss cannot
+         * establish that the shared generation is absent. */
+        if (clcf->backend != NULL) {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
         return NGX_OK;
     }
 

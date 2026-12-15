@@ -65,6 +65,8 @@ PORT_OFFSETS: dict[str, int] = {
     "mc_drop_reply": 26,   # test_memcached_replyless_peer_arms_backoff()
     "l2_cross_instance_fill_b": 5,       # test_l2_cross_instance_fill()
     "l2_memcached_cross_instance_fill_b": 6,  # test_l2_memcached_cross_instance_fill()
+    "l2_memcached_cold_purger": 3,
+    "l2_memcached_cold_reader": 4,
     "redis_tls_untrusted": 27,
     "redis_tls_expired": 28,
     # AUD-PURGE-HONESTY1: deliberately NEVER bound. Reserved here so the
@@ -5710,6 +5712,7 @@ def nginx_config(root: pathlib.Path, port: int, module: pathlib.Path | None,
             cache_turbo            main;
             cache_turbo_key        $uri;
             cache_turbo_valid      30s;
+            cache_turbo_purge      on;
             cache_turbo_memcached  127.0.0.1:{memcached_port} prefix=mc: timeout=250ms;
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}

@@ -10,6 +10,7 @@ star-imports this module, so every test stays reachable as
 from __future__ import annotations
 
 import dataclasses
+import json
 from collections.abc import Callable
 
 from abort_fixture import (
@@ -42,6 +43,10 @@ from nginx_config import REDIS_ACL_FIXTURE_USER, redis_acl_template
 # private helpers this module actually calls are imported explicitly.
 from test_runtime_base import *
 from test_runtime_base import (
+    PORT_OFFSETS,
+    MemcachedServer,
+    Nginx,
+    Origin,
     _admin_lock_waits,
     _admin_stat,
     _backoff_skips,
@@ -50,6 +55,10 @@ from test_runtime_base import (
     _errlog_window_start,
     _fetch_keepalive,
     _redis_conns_received,
+    fetch,
+    fetch_raw,
+    l2_key,
+    wait_for,
 )
 
 from areas.core import _fault_alloc_config, _FaultAlloc, _no_origin_delay
@@ -3253,15 +3262,78 @@ def test_l2_tag_add_batched_one_op(ng: Nginx, origin: Origin,
 
 
 def _spawn_node(ng: Nginx, name: str, port_offset: int) -> Nginx:
-    """Start a second, independent nginx (own root, same Redis + origin) so a
+    """Start an independent nginx (own root, same backends and origin) so a
     cross-node test can observe two cache instances sharing one L2."""
     b = Nginx(ng.binary, ng.module, ng.root.parent / name,
               ng.port + port_offset, ng.origin_port, ng.runner_raw,
-              ng.single_process, ng.redis_port)
+              ng.single_process, ng.redis_port, memcached_port=ng.memcached_port)
     b.write_config()
     b.config_test()
     b.start()
     return b
+
+
+def test_l2_memcached_cold_purge_reports_incomplete(
+        ng: Nginx, origin: Origin, mc: MemcachedServer) -> None:
+    """A cold purger still sends the base DELETE, then reports uncertainty.
+
+    A fresh reader must be able to resolve the writer's old variant through
+    the shared marker after the incomplete purge. The warm writer can purge
+    that variant by advancing the generation.
+    """
+    variant_uri = "/mc/cold-purge-variant"
+    uri = f"{variant_uri}?v=al"
+    base_uri = "/mc/cold-purge-base"
+    headers = {"Accept-Language": "en"}
+    base_key = l2_key(base_uri, prefix="mc:")
+    variant_marker = l2_key(f"{variant_uri}\x1fvarymark", prefix="mc:")
+    variant_key = l2_key(f"{variant_uri}\x1fgen=0\x1flang=en", prefix="mc:")
+
+    status, original, response = fetch(ng.port, uri, headers)
+    assert status == 200 and "x-cache" not in response
+    # The marker is a blob ending with the [bits][generation] payload.
+    assert wait_for(lambda: (mc.get(variant_marker) or b"")[-1:] == b"\x00"), \
+        "writer's initial generation never reached L2"
+    # The marker and variant use separate writes to Memcached.
+    assert wait_for(lambda: mc.exists(variant_key)), "writer's variant never reached L2"
+    assert fetch(ng.port, base_uri)[0] == 200
+    assert wait_for(lambda: mc.exists(base_key)), "writer's base object never reached L2"
+
+    purger = _spawn_node(ng, "server-mc-cold-purger",
+                         PORT_OFFSETS["l2_memcached_cold_purger"])
+    try:
+        status, body, _ = fetch_raw(purger.port, uri, method="PURGE")
+        assert status == 500, f"cold peer acknowledged a base-only purge: {status} {body!r}"
+        assert json.loads(body) == {"l2": "incomplete"}
+
+        status, body, _ = fetch_raw(purger.port, base_uri, method="PURGE")
+        assert status == 500 and json.loads(body) == {"l2": "incomplete"}
+        assert wait_for(lambda: not mc.exists(base_key)), "cold PURGE did not delete the base key"
+
+        status, body, _ = fetch_raw(purger.port, "/cor5l1/cold-purge-absent", method="PURGE")
+        assert status == 200 and json.loads(body) == {"purged": 0}
+    finally:
+        purger.stop()
+        purger.assert_clean_logs()
+
+    reader = _spawn_node(ng, "server-mc-cold-reader",
+                         PORT_OFFSETS["l2_memcached_cold_reader"])
+    try:
+        hits = origin.hits_for("/cold-purge-variant?v=al")
+        status, body, response = fetch(reader.port, uri, headers)
+        assert status == 200 and body == original and response.get("x-cache") == "HIT"
+        assert origin.hits_for("/cold-purge-variant?v=al") == hits
+    finally:
+        reader.stop()
+        reader.assert_clean_logs()
+
+    status, body, _ = fetch_raw(ng.port, uri, method="PURGE")
+    assert status == 200 and json.loads(body)["purged"] == 1
+    assert wait_for(lambda: (mc.get(variant_marker) or b"")[-1:] == b"\x01"), \
+        "warm purger did not advance the shared generation"
+    status, body, response = fetch(ng.port, uri, headers)
+    assert status == 200 and body != original and "x-cache" not in response
+    assert origin.hits_for("/cold-purge-variant?v=al") == hits + 1
 
 
 def test_multinode_lock(ng: Nginx, origin: Origin, redis: RedisServer) -> None:
