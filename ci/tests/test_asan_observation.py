@@ -84,10 +84,11 @@ import test_runtime_base as base
 # WS-CONF-ERR-ECHO-CAP registers test_warm_sitemap_long_value_reason_visible:
 # 654 -> 655.
 # WS-PATH-READ-THREAD-RUNTIME registers the TEST_FAULTS
-# test_warm_sitemap_path_read_off_loop: 655 -> 656.
+# test_warm_sitemap_path_read_off_loop: 655 -> 656. CT1213 adds one
+# registered test: 656 -> 657.
 ROSTER = {
-    "count": 656,
-    "sha256": "b9e773837fc4d5396205d146529c71dfab57c00658ae20150dd31f9fa8cfc44f",
+    "count": 657,
+    "sha256": "e222a6ea22b5628825d7757ff212200dfbe79d33ab65c612879fa5c71e7d7c4f",
 }
 # CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-384, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.
