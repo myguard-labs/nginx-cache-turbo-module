@@ -310,6 +310,7 @@ def run_all(ng: Nginx, origin: Origin,
     test_conditional_ims_304(ng)
     test_conditional_ims_old_full(ng)
     test_conditional_inm_beats_ims(ng)
+    test_conditional_inm_mismatch_beats_ims(ng, origin)
     test_rfc6_stale_conditional_full(ng, origin)
     test_rfc3_date_stable_across_hits(ng)
     test_rfc1_only_if_cached_miss_504(ng, origin)

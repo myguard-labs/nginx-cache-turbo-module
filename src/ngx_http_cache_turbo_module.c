@@ -2501,8 +2501,8 @@ static ngx_uint_t
 ngx_http_cache_turbo_not_modified(ngx_http_request_t *r,
     u_char *etag, size_t etag_len, u_char *lm, size_t lm_len)
 {
-    if (ngx_http_cache_turbo_not_modified_etag(r, etag, etag_len)) {
-        return 1;
+    if (r->headers_in.if_none_match != NULL) {
+        return ngx_http_cache_turbo_not_modified_etag(r, etag, etag_len);
     }
 
     return ngx_http_cache_turbo_not_modified_time(r, lm, lm_len);
