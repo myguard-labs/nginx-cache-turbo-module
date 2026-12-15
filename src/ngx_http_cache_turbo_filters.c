@@ -1111,6 +1111,32 @@ ngx_http_cache_turbo_write_header_pair(u_char *w, const u_char *name,
 }
 
 
+static ngx_int_t
+ngx_http_cache_turbo_304_policy_field(ngx_http_cache_turbo_loc_conf_t *clcf,
+    const ngx_str_t *name)
+{
+    static const ngx_str_t  fields[] = {
+        ngx_string("Cache-Control"), ngx_string("CDN-Cache-Control"),
+        ngx_string("Surrogate-Control"), ngx_string("Expires"), ngx_null_string
+    };
+    ngx_uint_t  i;
+
+    if (clcf->ignore_cc) {
+        return 0;
+    }
+
+    for (i = 0; fields[i].len != 0; i++) {
+        if (ngx_http_cache_turbo_304_name_is(name->data, name->len,
+                                            fields[i].data, fields[i].len))
+        {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
 /* RFC 9111 section 3.2. Reuse field admission from body capture. Renewal
  * has its own cacheability and authorization gate. Retained TLVs keep their
  * prior vetted status, including unvetted fields from L2. */
@@ -1171,10 +1197,15 @@ ngx_http_cache_turbo_304_headers(ngx_http_request_t *r,
     for (part = &typed; part != NULL; part = part->next) {
         h = part->elts;
         for (j = 0; j < part->nelts; j++) {
-            if (h[j].hash == 0
-                || ngx_http_cache_turbo_304_connection_field(r, connection_names,
-                                                           &h[j].key))
+            if (h[j].hash == 0) {
+                continue;
+            }
+            if (ngx_http_cache_turbo_304_connection_field(r, connection_names,
+                                                         &h[j].key))
             {
+                if (ngx_http_cache_turbo_304_policy_field(clcf, &h[j].key)) {
+                    return NGX_DECLINED;
+                }
                 continue;
             }
 
@@ -1197,6 +1228,15 @@ ngx_http_cache_turbo_304_headers(ngx_http_request_t *r,
                        (const u_char *) "Proxy-Authentication-Info",
                        sizeof("Proxy-Authentication-Info") - 1))
             {
+                /* Targeted cache controls are consumed here and stripped
+                 * from the wire. An invalid policy field makes renewal
+                 * ambiguous, even if other field lines are well formed. */
+                if (ngx_http_cache_turbo_304_policy_field(clcf, &h[j].key)
+                    && ngx_http_cache_turbo_header_admissible_value(
+                          h[j].value.data, h[j].value.len) != NGX_OK)
+                {
+                    return NGX_DECLINED;
+                }
                 continue;
             }
 
@@ -1240,6 +1280,9 @@ ngx_http_cache_turbo_304_headers(ngx_http_request_t *r,
     }
     if (cc_replaced && !policy.auth_shareable) {
         bh->flags &= ~(uint32_t) NGX_HTTP_CACHE_TURBO_BLOBF_AUTH_SHAREABLE;
+    }
+    if (!clcf->ignore_cc && policy.must_revalidate) {
+        bh->flags |= NGX_HTTP_CACHE_TURBO_BLOBF_FRESH_ONLY;
     }
 
     new = updates.elts;
@@ -1307,7 +1350,7 @@ ngx_http_cache_turbo_304_renew(ngx_http_request_t *r,
     ngx_int_t                          rc;
     ngx_uint_t                         role;
     ngx_str_t                          headers;
-    time_t                             now;
+    time_t                             now, fresh_until, stale_until;
     int64_t                            sie_remaining;
 
     validator = ngx_http_cache_turbo_304_validator(r, &role);
@@ -1344,23 +1387,27 @@ ngx_http_cache_turbo_304_renew(ngx_http_request_t *r,
         }
 
         now = ngx_time();
-        /* Rebasing Date/Age must not extend the existing error window. */
-        sie_remaining = bh.created + bh.sie_ttl - (int64_t) now;
-        if (bh.sie_ttl != 0) {
-            bh.sie_ttl = (uint32_t) ngx_max(0, ngx_min(sie_remaining,
-                                                      (int64_t) UINT32_MAX));
-        }
-        /* Renewal preserves the stored policy along with the other flags. */
+        fresh_until = now + fresh_ttl;
         if (bh.flags & NGX_HTTP_CACHE_TURBO_BLOBF_FRESH_ONLY) {
             stale_ttl = fresh_ttl;
+            stale_until = fresh_until;
+            bh.sie_ttl = 0;
+        } else {
+            stale_until = stale_ttl ? now + stale_ttl : 0;
+            if (bh.sie_ttl != 0) {
+                /* Rebasing Date/Age preserves the existing error deadline. */
+                sie_remaining = bh.created + bh.sie_ttl - (int64_t) now;
+                bh.sie_ttl = (uint32_t) ngx_max(0, ngx_min(sie_remaining,
+                                                      (int64_t) UINT32_MAX));
+            }
         }
         bh.created = now;
         bh.fresh_ttl = (uint32_t) fresh_ttl;
         bh.stale_ttl = (uint32_t) stale_ttl;
         ngx_http_cache_turbo_blob_hdr_write(headers.data, &bh);
         rc = clcf->l1->freshen(z, ctx->key_hash, hash, blob, &headers,
-                               body_start, bh.body_len, now, fresh_ttl,
-                               stale_ttl);
+                               body_start, bh.body_len, now, fresh_until,
+                               stale_until);
     }
 
 release:

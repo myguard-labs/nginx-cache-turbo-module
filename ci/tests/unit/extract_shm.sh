@@ -669,6 +669,7 @@ for fn in ngx_http_cache_turbo_header_role ngx_http_cache_turbo_304_matches \
           ngx_http_cache_turbo_304_connection_scan ngx_http_cache_turbo_304_connection_field \
           ngx_http_cache_turbo_304_check_vary \
           ngx_http_cache_turbo_304_reserve ngx_http_cache_turbo_write_header_pair \
+          ngx_http_cache_turbo_304_policy_field \
           ngx_http_cache_turbo_304_headers ngx_http_cache_turbo_304_renew; do
     awk -v name="$fn" -v src="$(realpath "$FILTERSRC")" '
         $0 ~ "^" name "\\(" {

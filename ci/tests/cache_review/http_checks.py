@@ -21,6 +21,13 @@ import unittest
 
 LAST = "Wed, 21 Oct 2015 07:28:00 GMT"
 ROOT = pathlib.Path(__file__).resolve().parents[3]
+RENEWAL_POLICY = {
+    "/renew-policy/must": ("max-age=2, must-revalidate", None),
+    "/renew-policy/proxy": ("max-age=2, proxy-revalidate", None),
+    "/renew-policy/shared": ("s-maxage=2, max-age=40", None),
+    "/renew-policy/cdn": (None, "s-maxage=2, max-age=40"),
+    "/renew-policy/superseded": ("s-maxage=40", "max-age=2"),
+}
 
 
 def unused_port():
@@ -35,7 +42,9 @@ class Origin(http.server.BaseHTTPRequestHandler):
 
     def policy(self, count):
         policy = "public, max-age=60"
-        if self.path == "/renew-omitted" and count == 1:
+        if (
+            self.path == "/renew-omitted" or self.path in RENEWAL_POLICY
+        ) and count == 1:
             policy = "public, max-age=1, stale-if-error=20"
         elif (self.path == "/changed" or self.path.startswith("/renew")) and count == 1:
             policy = "public, max-age=1"
@@ -127,7 +136,13 @@ class Origin(http.server.BaseHTTPRequestHandler):
         if status != 503:
             self.send_header("ETag", tag)
             self.send_header("Last-Modified", LAST)
-            if self.path != "/renew-omitted" or status != 304:
+            if status == 304 and self.path in RENEWAL_POLICY:
+                replacement, targeted = RENEWAL_POLICY[self.path]
+                if replacement is not None:
+                    self.send_header("Cache-Control", replacement)
+                if targeted is not None:
+                    self.send_header("CDN-Cache-Control", targeted)
+            elif self.path != "/renew-omitted" or status != 304:
                 self.send_header("Cache-Control", policy)
             if self.path == "/shared-cdn":
                 self.send_header("CDN-Cache-Control", "s-maxage=2, max-age=40")
@@ -360,6 +375,37 @@ class Responses(CacheFixture):
         for key in fallbacks:
             with self.subTest(key=key):
                 self.assert_H3_error_fallback(key)
+
+    def test_H3_renewal_outage(self):
+        self.start("cache_turbo_stale_mult 1; cache_turbo_breaker off;")
+        for key in RENEWAL_POLICY:
+            self.prime(key)
+        time.sleep(2)
+        for key in RENEWAL_POLICY:
+            with self.subTest(renew=key):
+                status, body, _ = self.get(key, **{"If-None-Match": '"A"'})
+                self.assertEqual((status, body, self.origin.calls[key]), (304, b"", 2))
+                status, body, headers = self.get(key)
+                self.assertEqual(
+                    (status, body, headers["X-Cache"], self.origin.calls[key]),
+                    (200, b"A", "HIT", 2),
+                )
+                self.assertIsNone(headers["CDN-Cache-Control"])
+
+        time.sleep(3)
+        self.origin.down = True
+        for key in RENEWAL_POLICY:
+            with self.subTest(outage=key):
+                status, body, headers = self.get(key)
+                expected = (
+                    (200, b"A", "STALE-IF-ERROR", 3)
+                    if key == "/renew-policy/superseded"
+                    else (503, b"", None, 3)
+                )
+                self.assertEqual(
+                    (status, body, headers["X-Cache"], self.origin.calls[key]),
+                    expected,
+                )
 
     def assert_H3_error_fallback(self, key):
         status, body, headers = self.get(key)

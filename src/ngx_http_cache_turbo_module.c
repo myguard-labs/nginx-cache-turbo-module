@@ -4055,7 +4055,7 @@ ngx_http_cache_turbo_header_admissible_name(u_char *name, size_t nlen)
  * Returns NGX_OK if value is safe, NGX_DECLINED if any byte is CR/LF/NUL.
  * The bounds check stays WHOLE: it validates a flat byte span and cannot be
  * split across function boundaries. */
-static ngx_int_t
+ngx_int_t
 ngx_http_cache_turbo_header_admissible_value(u_char *val, size_t vlen)
 {
     size_t   i;

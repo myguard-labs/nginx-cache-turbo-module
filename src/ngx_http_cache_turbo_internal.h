@@ -176,7 +176,7 @@ ngx_int_t ngx_http_cache_turbo_shm_store_if(ngx_http_cache_turbo_zone_t *z,
 ngx_int_t ngx_http_cache_turbo_shm_freshen(ngx_http_cache_turbo_zone_t *z,
     u_char *key_hash, uint32_t hash, const u_char *validated_blob,
     const ngx_str_t *headers, const u_char *body, size_t body_len,
-    time_t now, time_t fresh_ttl, time_t stale_ttl);
+    time_t now, time_t fresh_until, time_t stale_until);
 
 /* Purge a single entry by key hash. Returns 1 if an entry was removed, 0 if
  * not present. */
@@ -1378,6 +1378,7 @@ ngx_int_t ngx_http_cache_turbo_build_key(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx);
 void ngx_http_cache_turbo_emit_surrogate_key(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf);
+ngx_int_t ngx_http_cache_turbo_header_admissible_value(u_char *val, size_t vlen);
 ngx_int_t ngx_http_cache_turbo_header_admissible(ngx_http_cache_turbo_loc_conf_t *clcf,
     u_char *name, size_t nlen, u_char *val, size_t vlen);
 

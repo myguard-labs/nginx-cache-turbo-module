@@ -351,6 +351,7 @@ typedef struct {
     const struct test_l1_s *l1;
     size_t max_size;
     ngx_uint_t auto_vary;
+    ngx_uint_t ignore_cc;
 } ngx_http_cache_turbo_loc_conf_t;
 
 /* P4-1a: the sketch constants live in ngx_http_cache_turbo_shm.c, not a
@@ -493,12 +494,13 @@ struct test_l1_s {
     ngx_http_cache_turbo_node_t *(*lookup)(ngx_http_cache_turbo_zone_t *,
         u_char *, uint32_t);
     ngx_int_t (*freshen)(ngx_http_cache_turbo_zone_t *, u_char *, uint32_t,
-        const u_char *, const ngx_str_t *, const u_char *, size_t, time_t,
-        time_t, time_t);
+        const u_char *, const ngx_str_t *, const u_char *, size_t, time_t now,
+        time_t fresh_until, time_t stale_until);
 };
 
 #define NGX_HTTP_NOT_MODIFIED 304
 #define ngx_string(s) { sizeof(s) - 1, (u_char *) (s) }
+#define ngx_null_string { 0, NULL }
 #define ngx_str_set(dst, s) do { (dst)->len = sizeof(s) - 1; \
                                 (dst)->data = (u_char *) (s); } while (0)
 #define ngx_strlchr(p, end, c) memchr((p), (c), (size_t) ((end) - (p)))
@@ -551,12 +553,15 @@ typedef struct {
 typedef struct {
     ngx_uint_t cacheable;
     ngx_uint_t auth_shareable;
+    ngx_uint_t must_revalidate;
 } ngx_http_cache_turbo_response_policy_t;
 
 static ngx_http_cache_turbo_blob_href_t renew_fields[16];
 static ngx_str_t renew_connection_names[16];
 static u_char renew_wire[1024];
 static int fail_renew_growth, fail_renew_wire;
+static const u_char *invalid_renew_value;
+static ngx_uint_t renew_must_revalidate;
 
 static void *
 ngx_array_push(ngx_array_t *a)
@@ -582,11 +587,20 @@ ngx_pnalloc(void *pool, size_t bytes)
     return fail_renew_wire || bytes > sizeof(renew_wire) ? NULL : renew_wire;
 }
 
+static ngx_int_t
+ngx_http_cache_turbo_header_admissible_value(u_char *value, size_t vlen)
+{
+    return value == invalid_renew_value ? NGX_DECLINED : NGX_OK;
+}
+
 static ngx_uint_t
 ngx_http_cache_turbo_header_admissible(ngx_http_cache_turbo_loc_conf_t *clcf,
     u_char *name, size_t nlen, u_char *value, size_t vlen)
 {
-    return nlen != sizeof("Age") - 1 || memcmp(name, "Age", nlen) != 0;
+    return (nlen != sizeof("Age") - 1 || memcmp(name, "Age", nlen) != 0)
+           && (nlen != sizeof("CDN-Cache-Control") - 1
+               || memcmp(name, "CDN-Cache-Control", nlen) != 0)
+           && ngx_http_cache_turbo_header_admissible_value(value, vlen) == NGX_OK;
 }
 
 static void
@@ -596,6 +610,7 @@ ngx_http_cache_turbo_response_policy(ngx_http_request_t *r,
 {
     policy->cacheable = 1;
     policy->auth_shareable = 0;
+    policy->must_revalidate = renew_must_revalidate;
 }
 
 static void put_u32_le(u_char *p, uint32_t v);
@@ -6772,7 +6787,8 @@ test_304_renewal_inputs(void)
     CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, ctx.key_hash, hash,
                                           ctn->data, &piece, piece.data, piece.len,
                                           ngx_time(),
-                                          60, 120) == NGX_DECLINED,
+                                          ngx_time() + 60,
+                                          ngx_time() + 120) == NGX_DECLINED,
           "locked renewal declines a missing blob length");
     ctn->len = len;
     CHECK(ngx_http_cache_turbo_304_renew(&r, &ctx, &clcf, &g_zone, hash,
@@ -6936,6 +6952,15 @@ test_H2_timestamp_rebase(void)
     ngx_http_cache_turbo_loc_conf_t clcf = { .l1 = &l1, .max_size = 512 };
     ngx_http_cache_turbo_ctx_t ctx = { 0 };
     ngx_table_elt_t etag = { ngx_string("ETag"), ngx_string("\"id\""), 1 };
+    ngx_table_elt_t policy = {
+        ngx_string("Cache-Control"), ngx_string("must-revalidate"), 1,
+    };
+    ngx_table_elt_t targeted = {
+        ngx_string("CDN-Cache-Control"), ngx_string("s-maxage=7"), 1,
+    };
+    ngx_table_elt_t connection = {
+        ngx_string("Connection"), ngx_string("Cache-Control"), 1,
+    };
     ngx_http_cache_turbo_blob_href_t ref = {
         (const u_char *) "ETag", 4, (const u_char *) "\"id\"", 4,
         NGX_HTTP_CACHE_TURBO_HROLE_ETAG,
@@ -6992,6 +7017,69 @@ test_H2_timestamp_rebase(void)
           "renewal keeps the stale and fresh deadlines equal for fresh-only data");
     renew_flags = 0;
     renew_sie_ttl = 5;
+
+    r.headers_out.headers.part.elts = &policy;
+    r.headers_out.headers.part.nelts = 1;
+    renew_must_revalidate = 1;
+    REQUIRE(ngx_http_cache_turbo_304_renew(&r, &ctx, &clcf, &g_zone, hash, 7, 9)
+            == NGX_OK, "a strict replacement can renew the representation");
+    memcpy(&renewed, ctn->data, sizeof(renewed));
+    CHECK((renewed.flags & NGX_HTTP_CACHE_TURBO_BLOBF_FRESH_ONLY) != 0
+          && renewed.fresh_ttl == 7 && renewed.stale_ttl == 7
+          && renewed.sie_ttl == 0 && ctn->stale_until == ctn->fresh_until,
+          "strict replacement persists FRESH_ONLY and closes both stale windows");
+
+    r.headers_out.headers.part.elts = &targeted;
+    REQUIRE(ngx_http_cache_turbo_304_renew(&r, &ctx, &clcf, &g_zone, hash, 7, 9)
+            == NGX_OK, "a valid targeted policy permits renewal");
+    memcpy(&renewed, ctn->data, sizeof(renewed));
+    CHECK((renewed.flags & NGX_HTTP_CACHE_TURBO_BLOBF_FRESH_ONLY) != 0
+          && renewed.nheaders == 1,
+          "targeted policy tightens freshness and stays out of stored headers");
+
+    r.headers_out.headers.part.elts = &policy;
+    renew_must_revalidate = 0;
+    REQUIRE(ngx_http_cache_turbo_304_renew(&r, &ctx, &clcf, &g_zone, hash, 0, 0)
+            == NGX_OK, "ordinary renewal can publish a zero freshness window");
+    memcpy(&renewed, ctn->data, sizeof(renewed));
+    CHECK((renewed.flags & NGX_HTTP_CACHE_TURBO_BLOBF_FRESH_ONLY) == 0
+          && renewed.fresh_ttl == 0 && renewed.stale_ttl == 0
+          && renewed.sie_ttl == 2 && ctn->fresh_until == ngx_time()
+          && ctn->stale_until == 0,
+          "ordinary zero freshness preserves the stale and error policy");
+
+    renew_must_revalidate = 1;
+    REQUIRE(ngx_http_cache_turbo_304_renew(&r, &ctx, &clcf, &g_zone, hash, 0, 0)
+            == NGX_OK, "strict renewal can publish an already expired representation");
+    memcpy(&renewed, ctn->data, sizeof(renewed));
+    CHECK((renewed.flags & NGX_HTTP_CACHE_TURBO_BLOBF_FRESH_ONLY) != 0
+          && renewed.fresh_ttl == 0 && renewed.stale_ttl == 0 && renewed.sie_ttl == 0,
+          "strict zero freshness persists FRESH_ONLY and closes error grace");
+    CHECK(ctn->fresh_until == ngx_time() && ctn->stale_until == ngx_time(),
+          "strict zero freshness publishes two immediately expired deadlines");
+
+    u.headers_in.headers.part.next = &(ngx_list_part_t) { &connection, 1, NULL };
+    CHECK(ngx_http_cache_turbo_304_renew(&r, &ctx, &clcf, &g_zone, hash, 7, 9)
+          == NGX_DECLINED && ctn->fresh_until == ngx_time(),
+          "transport-only policy cannot renew freshness");
+
+    clcf.ignore_cc = 1;
+    REQUIRE(ngx_http_cache_turbo_304_renew(&r, &ctx, &clcf, &g_zone, hash, 7, 9)
+            == NGX_OK, "ignored policy does not prevent renewal");
+    memcpy(&renewed, ctn->data, sizeof(renewed));
+    CHECK((renewed.flags & NGX_HTTP_CACHE_TURBO_BLOBF_FRESH_ONLY) == 0
+          && renewed.fresh_ttl == 7 && renewed.stale_ttl == 9
+          && renewed.sie_ttl == 2 && ctn->stale_until == ngx_time() + 9,
+          "explicit ignore preserves the ordinary and error windows");
+
+    clcf.ignore_cc = 0;
+    u.headers_in.headers.part.next = NULL;
+    invalid_renew_value = policy.value.data;
+    CHECK(ngx_http_cache_turbo_304_renew(&r, &ctx, &clcf, &g_zone, hash, 8, 10)
+          == NGX_DECLINED && ctn->fresh_until == ngx_time() + 7,
+          "a rejected policy field leaves the previous deadline intact");
+    invalid_renew_value = NULL;
+    renew_must_revalidate = 0;
 }
 
 
@@ -7108,7 +7196,8 @@ test_H2_publication_race(ngx_http_cache_turbo_node_t *ctn, uint32_t hash,
     }
     watchdog_arm("304 publication must release the mutex before publication");
     rc = ngx_http_cache_turbo_shm_freshen(&g_zone, ctn->key, hash, pinned,
-             metadata, pinned + metadata->len, body_len, ngx_time(), 90, 100);
+             metadata, pinned + metadata->len, body_len, ngx_time(),
+             ngx_time() + 90, ngx_time() + 100);
     purge_test_force_release_refill();
     CHECK(pthread_join(competitor, NULL) == 0, "fixture: join the store thread");
     watchdog_disarm();
@@ -7169,18 +7258,21 @@ test_H2_immutable_publication(void)
 
     ctn->len = 0;
     CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, key, hash, blob,
-                 &metadata, body.data, body.len, ngx_time(), 30, 50) == NGX_DECLINED,
+                 &metadata, body.data, body.len, ngx_time(),
+                 ngx_time() + 30, ngx_time() + 50) == NGX_DECLINED,
           "publication requires a resident representation length");
     ctn->len = 64;
     ctn->kind = NGX_HTTP_CACHE_TURBO_NODE_COUNTER;
     CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, key, hash, blob,
-                 &metadata, body.data, body.len, ngx_time(), 30, 50) == NGX_DECLINED,
+                 &metadata, body.data, body.len, ngx_time(),
+                 ngx_time() + 30, ngx_time() + 50) == NGX_DECLINED,
           "publication requires a resident representation node");
     ctn->kind = NGX_HTTP_CACHE_TURBO_NODE_ENTRY;
 
     ngx_test_slab_fail_after(0);
     CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, key, hash, blob,
-                 &metadata, body.data, body.len, ngx_time(), 30, 50) == NGX_DECLINED,
+                 &metadata, body.data, body.len, ngx_time(),
+                 ngx_time() + 30, ngx_time() + 50) == NGX_DECLINED,
           "304 declines when the replacement allocation fails");
     ngx_test_slab_fail_after(-1);
     CHECK(find(0) == ctn && find(1) == neighbor && g_sh.used_bytes == used
@@ -7189,7 +7281,7 @@ test_H2_immutable_publication(void)
           "allocation failure preserves the entries, deadline and lease");
 
     CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, key, hash, blob,
-                 &metadata, body.data, body.len, ngx_time(), 30, 0) == NGX_OK,
+                 &metadata, body.data, body.len, ngx_time(), ngx_time() + 30, 0) == NGX_OK,
           "renewal accepts the resident pin");
     installed = ctn->data;
     CHECK(installed != blob && ctn->len == 7
@@ -7209,7 +7301,8 @@ test_H2_immutable_publication(void)
     ctn->refresh_lock_until = ngx_time() + 70;
     used = g_sh.used_bytes;
     CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, key, hash, blob,
-                 &metadata, body.data, body.len, ngx_time(), 90, 100) == NGX_DECLINED,
+                 &metadata, body.data, body.len, ngx_time(),
+                 ngx_time() + 90, ngx_time() + 100) == NGX_DECLINED,
           "a losing publisher refuses to renew the replacement generation");
     CHECK(g_sh.used_bytes == used && ctn->data == installed
           && ctn->fresh_until == ngx_time() + 30 && ctn->stale_until == 0
@@ -7219,7 +7312,7 @@ test_H2_immutable_publication(void)
     test_H2_publication_race(ctn, hash, &metadata);
     ngx_http_cache_turbo_shm_drop_locked(&g_zone, ctn);
     CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, key, hash, blob,
-                  &metadata, body.data, body.len, ngx_time(), 90, 0) == NGX_DECLINED,
+                  &metadata, body.data, body.len, ngx_time(), ngx_time() + 90, 0) == NGX_DECLINED,
           "publication cannot recreate an entry after removal");
     CHECK(ngx_test_lock_balanced(), "renewal releases the zone lock");
     ngx_http_cache_turbo_blob_release(&g_zone, blob);

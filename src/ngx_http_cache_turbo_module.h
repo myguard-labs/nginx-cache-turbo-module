@@ -3929,11 +3929,12 @@ struct ngx_cache_turbo_l1_backend_s {
      * The caller retains its pin and supplies sized wire headers and body.
      * Compare the resident pointer and publish the replacement and deadlines
      * in one lock hold. NGX_DECLINED leaves the entry unchanged. NGX_OK
-     * installs the new blob. TTLs are seconds from the supplied timestamp. */
+     * installs the new blob. Deadlines are absolute. A zero stale_until
+     * leaves the stale deadline open. */
     ngx_int_t  (*freshen)(ngx_http_cache_turbo_zone_t *z, u_char *key_hash,
         uint32_t hash, const u_char *validated_blob, const ngx_str_t *headers,
-        const u_char *body, size_t body_len, time_t now, time_t fresh_ttl,
-        time_t stale_ttl);
+        const u_char *body, size_t body_len, time_t now, time_t fresh_until,
+        time_t stale_until);
 
     /* Roll back a store only while `stored_data` is still the blob installed
      * under this key.  The caller holds an acquired blob reference from

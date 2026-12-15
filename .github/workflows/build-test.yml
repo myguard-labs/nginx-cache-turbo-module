@@ -1,4 +1,4 @@
-# sync-sha: 5c8daa94da1c95bafb62b783799b21527f06e7462c0db7a6bf84b7882d6b5d2f
+# sync-sha: 520ec96a0a4042f5b1f9361933ebde9e6c0906687abc7762f672ae429c65e352
 name: Build & Test
 
 # Lane L-build (CI-L3). One job, sequential, no artifact hop: build, unit
@@ -258,6 +258,7 @@ jobs:
           python3 -B -m unittest -v \
             http_checks.Responses.test_H3_expired \
             http_checks.Responses.test_H3_outage \
+            http_checks.Responses.test_H3_renewal_outage \
             http_checks.Responses.test_H3_ignore \
             http_checks.Responses.test_H3_respect \
             http_checks.Responses.test_H3_breaker_l1 \
