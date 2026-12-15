@@ -7,6 +7,7 @@ static int        failures;
 static int        l1_lookup_calls;
 static int        l1_purge_calls;
 static int        l2_del_calls;
+static int        marker_stores_at_l2_del;
 static int        l2_purge_tag_calls;
 static ngx_int_t  l2_purge_tag_result;
 static int        marker_present;
@@ -60,6 +61,7 @@ test_del(ngx_http_cache_turbo_loc_conf_t *clcf, u_char *key_hash)
         memcpy(deleted_keys[l2_del_calls], key_hash, 32);
     }
     l2_del_calls++;
+    marker_stores_at_l2_del = ngx_test_marker_store_calls;
     return l2_del_result;
 }
 
@@ -133,6 +135,7 @@ reset_case(ngx_http_request_t *r, ngx_pool_t *pool,
     ngx_test_digest_call = 0;
     ngx_test_digest_fail_call = 0;
     ngx_test_marker_store_calls = 0;
+    ngx_test_marker_store_generation = 0;
     ngx_test_marker_store_result = NGX_OK;
     ngx_test_warning_calls = 0;
     ngx_test_warning_level = 0;
@@ -140,6 +143,7 @@ reset_case(ngx_http_request_t *r, ngx_pool_t *pool,
     l1_lookup_calls = 0;
     l1_purge_calls = 0;
     l2_del_calls = 0;
+    marker_stores_at_l2_del = -1;
     l2_del_result = NGX_OK;
     l2_purge_tag_calls = 0;
     l2_purge_tag_result = NGX_DONE;
@@ -236,6 +240,44 @@ check_redis_walk_allocations(void)
     check_redis_walk_failure(2, "walk context allocation");
     check_redis_walk_failure(3, "tag buffer allocation");
     check_redis_walk_failure(4, "SSCAN key allocation");
+}
+
+static void
+test_L1_marker_store_outcome(ngx_int_t store_result, ngx_uint_t status,
+    const char *body)
+{
+    ngx_cache_turbo_l1_backend_t    l1 = { test_lookup, test_purge_key };
+    ngx_cache_turbo_backend_t       memcached = { test_del, NULL, NULL };
+    ngx_http_cache_turbo_zone_t     zone = { 0 };
+    ngx_shm_zone_t                  shm_zone = { &zone };
+    ngx_http_cache_turbo_loc_conf_t clcf;
+    ngx_http_request_t              request;
+    ngx_connection_t                connection;
+    ngx_pool_t                      pool;
+    ngx_int_t                       rc;
+    size_t                          body_len = strlen(body);
+
+    reset_case(&request, &pool, &connection, &clcf, &l1, &memcached, &shm_zone);
+    marker_present = 1;
+    ngx_test_marker_store_result = store_result;
+
+    rc = ngx_http_cache_turbo_purge_request(&request, &clcf);
+
+    CHECK(l1_purge_calls == 1 && l2_del_calls == 1 && l1_lookup_calls == 1
+              && marker_stores_at_l2_del == 0,
+          "warm Memcached PURGE must delete the base before updating the marker");
+    CHECK(ngx_test_marker_store_calls == 1
+              && ngx_test_marker_store_generation == 8,
+          "warm Memcached PURGE must attempt the next generation exactly once");
+    CHECK(rc == NGX_DONE && request.send_calls == 1
+              && request.finalize_calls == 1 && request.finalized_rc == NGX_OK
+              && request.count == 1 && request.write_event_handler == NULL,
+          "warm Memcached PURGE must send and finalize once without parking");
+    CHECK(request.sent_status == status && request.sent_body.len == body_len
+              && memcmp(request.sent_body.data, body, body_len) == 0,
+          store_result == NGX_DECLINED
+              ? "failed generation SET must report HTTP 500 and l2 incomplete"
+              : "launched generation SET must preserve the HTTP 200 purge count");
 }
 
 int
@@ -369,6 +411,10 @@ main(void)
               && strstr(ngx_test_warning_format,
                         "variants may remain resolvable") != NULL,
           "partial purge warning must name resolvable variant residue");
+
+    test_L1_marker_store_outcome(NGX_DECLINED, NGX_HTTP_INTERNAL_SERVER_ERROR,
+                                 "{\"l2\":\"incomplete\"}\n");
+    test_L1_marker_store_outcome(NGX_OK, NGX_HTTP_OK, "{\"purged\":2}\n");
 
     /* Single-key PURGE whose L2 delete was dropped before the wire must
      * answer 503, log at ERR, and neither park nor run the variant purge. */

@@ -43,4 +43,16 @@ if [ "${CTRL_PURGE_NO_PARTIAL_WARN:-0}" = 1 ]; then
 		"$OUT"
 fi
 
+# Restore the former success acknowledgement for a generation SET that failed
+# to launch. The warm Memcached regression must reject it.
+if [ "${CTRL_PURGE_IGNORE_MARKER_SET:-0}" = 1 ]; then
+	result='return rc == NGX_DECLINED ? NGX_HTTP_INTERNAL_SERVER_ERROR : NGX_ERROR;'
+	if [ "$(grep -cF "$result" "$OUT")" -ne 1 ]; then
+		echo "✗ marker-SET mutation could not find the production result" >&2
+		rm -f "$OUT"
+		exit 1
+	fi
+	sed -i "s/$result/return rc == NGX_DECLINED ? NGX_OK : NGX_ERROR;/" "$OUT"
+fi
+
 echo "✓ extracted PURGE digest-order path → $(basename "$OUT")"

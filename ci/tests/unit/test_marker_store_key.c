@@ -5,6 +5,7 @@
 #include "generated_marker_store_key.inc"
 
 static int         failures;
+static ngx_int_t   l2_result;
 ngx_int_t          ngx_test_shm_result;
 ngx_uint_t         ngx_test_shm_calls;
 ngx_uint_t         ngx_test_l2_calls;
@@ -25,7 +26,7 @@ ngx_http_cache_turbo_vhost_slot_t *ngx_test_shm_vhost;
         }                                                                    \
     } while (0)
 
-static void
+static ngx_int_t
 test_l2_set(ngx_http_request_t *r, ngx_http_cache_turbo_loc_conf_t *clcf,
     u_char key[32], u_char *blob, size_t blob_len, time_t ttl,
     time_t retain_ttl)
@@ -34,6 +35,8 @@ test_l2_set(ngx_http_request_t *r, ngx_http_cache_turbo_loc_conf_t *clcf,
     (void) clcf;
     CHECK(blob_len == sizeof(ngx_test_l2_blob),
           "L2 marker wire length must remain byte-compatible");
+    CHECK(ngx_test_shm_calls == 1,
+          "L2 marker SET must follow the L1 write");
     ngx_test_l2_calls++;
     memcpy(ngx_test_l2_key, key, sizeof(ngx_test_l2_key));
     if (blob_len == sizeof(ngx_test_l2_blob)) {
@@ -41,12 +44,14 @@ test_l2_set(ngx_http_request_t *r, ngx_http_cache_turbo_loc_conf_t *clcf,
     }
     CHECK(ttl == 37 && retain_ttl == 91,
           "L2 marker TTLs must remain unchanged");
+    return l2_result;
 }
 
 static void
 reset_case(void)
 {
     ngx_test_shm_result = NGX_OK;
+    l2_result = NGX_OK;
     ngx_test_shm_calls = 0;
     ngx_test_l2_calls = 0;
     memset(ngx_test_shm_key, 0, sizeof(ngx_test_shm_key));
@@ -66,6 +71,7 @@ main(void)
     ngx_http_cache_turbo_zone_t        zone;
     ngx_http_request_t                 request;
     u_char                             marker_key[32];
+    ngx_str_t                          base = { sizeof(marker_key), marker_key };
     ngx_uint_t                         i;
     ngx_int_t                          rc;
 
@@ -105,6 +111,59 @@ main(void)
           "successful marker body bytes must remain [bits][generation]");
     CHECK(ngx_test_shm_ttl == 37 && ngx_test_shm_retain_ttl == 91,
           "successful L1 marker TTLs must remain unchanged");
+
+    reset_case();
+    l2_result = NGX_ERROR;
+    rc = ngx_http_cache_turbo_marker_store_key(&request, &clcf, &zone,
+                                                marker_key, 0x35, 0x4a,
+                                                37, 91);
+    CHECK(rc == NGX_DECLINED && ngx_test_l2_calls == 1,
+          "failed shared marker SET must report failure to launch");
+
+    reset_case();
+    l2_result = NGX_DECLINED;
+    rc = ngx_http_cache_turbo_marker_store_key(&request, &clcf, &zone,
+                                                marker_key, 0x35, 0x4a,
+                                                37, 91);
+    CHECK(rc == NGX_DECLINED && ngx_test_l2_calls == 1,
+          "declined shared marker SET must report failure to launch");
+
+    reset_case();
+    l2_result = NGX_ERROR;
+    rc = ngx_http_cache_turbo_marker_store(&request, &clcf, &zone, &base,
+                                            0x35, 0x4a, 37, 91);
+    CHECK(rc == NGX_OK && ngx_test_shm_calls == 1 && ngx_test_l2_calls == 1,
+          "ordinary marker write must remain best-effort in L2");
+
+    reset_case();
+    ngx_test_shm_result = NGX_ERROR;
+    rc = ngx_http_cache_turbo_marker_store(&request, &clcf, &zone, &base,
+                                            0x35, 0x4a, 37, 91);
+    CHECK(rc == NGX_ERROR && ngx_test_shm_calls == 1 && ngx_test_l2_calls == 0,
+          "ordinary marker write must still report an L1 failure");
+
+    reset_case();
+    rc = ngx_http_cache_turbo_marker_store_key(NULL, &clcf, &zone,
+                                                marker_key, 0x35, 0x4a,
+                                                37, 91);
+    CHECK(rc == NGX_OK && ngx_test_shm_calls == 1 && ngx_test_l2_calls == 0,
+          "a marker write without a request must stay in L1");
+
+    reset_case();
+    backend.set = NULL;
+    rc = ngx_http_cache_turbo_marker_store_key(&request, &clcf, &zone,
+                                                marker_key, 0x35, 0x4a,
+                                                37, 91);
+    CHECK(rc == NGX_OK && ngx_test_shm_calls == 1 && ngx_test_l2_calls == 0,
+          "a backend without SET must preserve the L1 marker write");
+
+    reset_case();
+    clcf.backend = NULL;
+    rc = ngx_http_cache_turbo_marker_store_key(&request, &clcf, &zone,
+                                                marker_key, 0x35, 0x4a,
+                                                37, 91);
+    CHECK(rc == NGX_OK && ngx_test_shm_calls == 1 && ngx_test_l2_calls == 0,
+          "a marker write without an L2 backend must stay in L1");
 
     (void) fprintf(stderr, "marker store ordering: %d failures\n", failures);
     return failures ? 1 : 0;

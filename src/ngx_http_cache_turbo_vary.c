@@ -759,7 +759,8 @@ ngx_http_cache_turbo_variant_index_name(ngx_str_t *base, u_char *buf,
 /* Store/refresh a vary marker using its already-derived slot key. The L1 write
  * is mandatory and precedes the optional L2 write-through. The purge path uses
  * this entry point after preflighting every digest-derived key, so an EVP
- * failure cannot occur after it has deleted the base object. */
+ * failure cannot occur after it has deleted the base object. NGX_DECLINED
+ * means L1 succeeded but the L2 SET could not be launched. */
 ngx_int_t
 ngx_http_cache_turbo_marker_store_key(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf,
@@ -831,9 +832,11 @@ ngx_http_cache_turbo_marker_store_key(ngx_http_request_t *r,
      * (memcached's vtable has no atomic SADD/SMEMBERS for the variant
      * index, but `set` IS implemented on both backends, so this write-through
      * is not gated on backend->tag_add the way the variant index is). */
-    if (clcf->backend && clcf->backend->set && r != NULL) {
-        (void) clcf->backend->set(r, clcf, marker_key, blob, sizeof(blob),
-                                  ttl, retain_ttl);
+    if (clcf->backend && clcf->backend->set && r != NULL
+        && clcf->backend->set(r, clcf, marker_key, blob, sizeof(blob),
+                              ttl, retain_ttl) != NGX_OK)
+    {
+        return NGX_DECLINED;
     }
 
     return NGX_OK;
@@ -851,14 +854,18 @@ ngx_http_cache_turbo_marker_store(ngx_http_request_t *r,
     ngx_http_cache_turbo_zone_t *z, ngx_str_t *base, ngx_int_t bits,
     ngx_uint_t gen, time_t ttl, time_t retain_ttl)
 {
-    u_char  marker_key[32];
+    u_char     marker_key[32];
+    ngx_int_t  rc;
 
     if (ngx_http_cache_turbo_marker_hash(base, marker_key) != NGX_OK) {
         return NGX_ERROR;
     }
 
-    return ngx_http_cache_turbo_marker_store_key(r, clcf, z, marker_key, bits,
-                                                  gen, ttl, retain_ttl);
+    rc = ngx_http_cache_turbo_marker_store_key(r, clcf, z, marker_key, bits,
+                                               gen, ttl, retain_ttl);
+
+    /* Ordinary marker writes only require the local copy. */
+    return rc == NGX_DECLINED ? NGX_OK : rc;
 }
 
 

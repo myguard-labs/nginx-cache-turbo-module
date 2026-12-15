@@ -83,7 +83,7 @@ ngx_http_cache_turbo_purge_auto_vary(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *z,
     ngx_http_cache_turbo_purge_vary_keys_t *keys, ngx_uint_t *purged)
 {
-    ngx_int_t                     bits = 0;
+    ngx_int_t                     rc, bits = 0;
     ngx_uint_t                    mgen = 0;
     ngx_uint_t                    next_gen;
     time_t                        mttl = 0;
@@ -275,19 +275,17 @@ ngx_http_cache_turbo_purge_auto_vary(ngx_http_request_t *r,
     if (next_gen == 0) {
         next_gen = 1;
     }
-    if (ngx_http_cache_turbo_marker_store_key(r, clcf, z, keys->marker, bits,
-                                              next_gen, mttl,
-                                              ngx_http_cache_turbo_stale_ttl(
-                                                  mttl, clcf->stale_mult))
-        != NGX_OK)
-    {
+    rc = ngx_http_cache_turbo_marker_store_key(r, clcf, z, keys->marker, bits,
+              next_gen, mttl,
+              ngx_http_cache_turbo_stale_ttl(mttl, clcf->stale_mult));
+    if (rc != NGX_OK) {
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                       "cache_turbo: PURGE partially completed for \"%V\": "
                       "the base object was deleted but the auto-vary "
                       "generation marker update failed; old-generation "
                       "variants may remain resolvable",
                       &r->uri);
-        return NGX_ERROR;
+        return rc == NGX_DECLINED ? NGX_HTTP_INTERNAL_SERVER_ERROR : NGX_ERROR;
     }
     (*purged)++;
 
