@@ -21,7 +21,7 @@ STATS_CODE = frozenset({"code", "stats"})
 RUNTIME = frozenset({"asan", "build", "code", "width"})
 TESTKIT = frozenset({"code", "testkit", "width"})
 STATIC_CODE = frozenset({"code"})
-FUZZ_REPLAY = frozenset({"code", "fuzz", "width"})
+FUZZ_SMOKE = frozenset({"code", "fuzz", "width"})
 EXACT_IMPACT = {
     b"config": FLAGS,
     b".gitattributes": FLAGS,
@@ -43,7 +43,7 @@ EXACT_IMPACT = {
     **dict.fromkeys((b"ci/tools/precommit-test-map.tsv", b"ci/tools/precommit-tests.sh",
                      b"ci/tools/precommit-area-budgets.tsv"), STATIC_CODE),
     b"ci/tools/assert-fixtures.sh": RUNTIME | {"fuzz"},
-    b"ci/fuzz/targets.tsv": FUZZ_REPLAY,
+    b"ci/fuzz/targets.tsv": FUZZ_SMOKE,
     b"ci/tests/unit/check_testkit_contract.sh": TESTKIT,
     **{b"ci/tools/" + name: RUNTIME for name in (
         b"abort_fixture.py", b"ci-hang-guard.sh", b"ci_child_observer.py",
@@ -68,9 +68,9 @@ PREFIX_IMPACT: tuple[tuple[bytes | tuple[bytes, ...], frozenset[str]], ...] = (
     ((b"src/", b".github/workflows/", b".github/actions/", b".github/scripts/"), FLAGS),
     (b"ci/tools/areas/", RUNTIME),
     (b"ci/prober-scenarios/", TESTKIT),
-    (b"ci/fuzz/regressions/", FUZZ_REPLAY),
+    (b"ci/fuzz/regressions/", FUZZ_SMOKE),
     # Build & Test's unit Makefile also consumes fuzz shims and slicers.
-    (b"ci/fuzz/", FUZZ_REPLAY | {"build"}),
+    (b"ci/fuzz/", FUZZ_SMOKE | {"build"}),
     (b"ci/codeql/nginx-lifetime/", frozenset({"code", "lifetime", "width"})),
     ((b"ci/tests/fixtures/stats-capture/", b"ci/tools/stats-scrapers/"), STATS_CODE),
     # Linter scripts are consumed only by Static steps (see consumer evidence).

@@ -27,13 +27,12 @@
 #                       both flavors coexist each row gets its own: the newest
 #                       of each flavor. A row whose flavor is missing is a loud
 #                       SKIP (FAIL under require), never run on the other one.
-#              clang  = clang on PATH (fuzz replay)
+#              clang  = clang on PATH
 #   command  run with `bash -c` from the repo root. Helpers available:
 #              ut NAME EXTRACT|- [cc flags]   extract + compile + run unit NAME
 #              $ROOT $PCT_TMP $NGX_SRC $NGX_OBJS (+ NGINX_SRC/OBJS/VERSION)
 #            or one of the selector built-ins:
 #              @area A [A...]    run_named.py over every test in areas/A.py
-#              @fuzz-replay      build ci/fuzz targets, replay regressions + checked-in corpus seeds
 #              @make-check       make -C ci/tests/unit check (nginx tree)
 #   Capability gating (same as run_all in ci/tools/test_runtime.py): tests that
 #   run_all calls only under `if ng.fault_injection:` are derived mechanically
@@ -594,25 +593,6 @@ area_ok() {
     return 0
 }
 
-fuzz_replay() {
-    local fz="$ROOT/ci/fuzz" names
-    bash "$fz/build.sh" "$PCT_TMP" >/dev/null || return 1
-    # Target list: registry ci/fuzz/targets.tsv (validated by build.sh above).
-    # Captured on its own so a failing or empty listing fails the replay
-    # instead of silently replaying nothing (or only a valid prefix).
-    names="$(bash "$fz/targets.sh" names)" \
-        || { echo "fuzz replay FAILED: cannot list targets from ci/fuzz/targets.tsv" >&2; return 1; }
-    [ -n "$names" ] \
-        || { echo "fuzz replay FAILED: ci/fuzz/targets.tsv lists no targets" >&2; return 1; }
-    # The same script Static and Deep run (regressions per unit, then the
-    # checked-in corpus seeds per file), over the binaries built above, so the
-    # hook and CI cannot drift and a missing or empty directory fails here too.
-    FUZZ_BIN_DIR="$PCT_TMP" bash "$fz/replay-regressions.sh" \
-        >"$PCT_TMP/fuzz-replay.out" 2>&1 \
-        || { echo "fuzz replay FAILED" >&2; tail -40 "$PCT_TMP/fuzz-replay.out" >&2; return 1; }
-    tail -2 "$PCT_TMP/fuzz-replay.out"
-}
-
 # Preflight a `needs` value; echo a reason and return 1 when unmet.
 need_ok() {
     case "$1" in
@@ -872,7 +852,6 @@ run_one() {
                 fi
             fi
             run_area "${all[@]}" ;;
-        "@fuzz-replay") fuzz_replay ;;
         "@make-check")
             # An old host pahole may SKIP the layout check, except under
             # PRECOMMIT_TESTS=require where it must stay a FAIL.

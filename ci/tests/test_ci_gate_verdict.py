@@ -154,6 +154,10 @@ class Impact(unittest.TestCase):
         self.change("README.md", "ci/fuzz/targets.tsv", "ci/tools/areas/new.py")
         self.assert_selection({"asan", "build", "code", "fuzz", "width"})
 
+    def test_source_and_fuzz_tooling_select_all_affected_lanes(self):
+        self.change("src/ngx_http_cache_turbo_sitemap.c", "ci/fuzz/run-concurrent.sh")
+        self.assert_selection(FLAGS)
+
     def test_renamed_source_has_both_paths_classified(self):
         (self.root / "docs").mkdir()
         self.git("mv", "src/before.c", "docs/renamed.md")
@@ -313,15 +317,19 @@ class Workflow(unittest.TestCase):
             expected = f"${{{{ needs.changes.outputs.{flag} == 'true' }}}}"
             self.assertEqual(jobs["static"]["with"][flag], expected)
 
-    def test_fuzz_replay_stays_in_pr_and_deep_partitions_cover_the_registry(self):
+    def test_pr_static_keeps_fuzz_build_and_smoke_without_recorded_replay(self):
         static = yaml.safe_load((WORKFLOWS / "static.yml").read_text())["jobs"]["static"]
         self.assertFalse(static.get("continue-on-error", False))
         steps = {step.get("run"): step for step in static["steps"]}
-        for command in ("ci/fuzz/auto_classify_empty_smoke", "bash ci/fuzz/replay-regressions.sh"):
+        for command in ('bash ci/fuzz/build.sh "$GITHUB_WORKSPACE/ci/fuzz"',
+                        "ci/fuzz/auto_classify_empty_smoke"):
             with self.subTest(command=command):
                 self.assertEqual(steps[command]["if"], "${{ inputs.fuzz }}")
                 self.assertFalse(steps[command].get("continue-on-error", False))
-        self.assertFalse(any("max_total_time" in (command or "") for command in steps))
+        for command in steps:
+            self.assertNotRegex(command or "", r"replay-regressions|max_total_time")
+
+    def test_deep_fuzz_partitions_cover_the_registry(self):
         deep = yaml.safe_load((WORKFLOWS / "ci-deep.yml").read_text())["jobs"]
 
         def specs(part):
