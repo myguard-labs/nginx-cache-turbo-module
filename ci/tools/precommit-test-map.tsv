@@ -33,11 +33,9 @@ src/ngx_http_cache_turbo_probe.c	build	@area http
 src/ngx_http_cache_turbo_purge.c	none	ut purge_digest_order purge_digest_order && ut error_helpers error_helpers
 src/ngx_http_cache_turbo_purge.c	build	@area admin
 src/ngx_http_cache_turbo_redis.c	none	ut error_helpers error_helpers
-src/ngx_http_cache_turbo_redis.c	clang	@fuzz-replay
 src/ngx_http_cache_turbo_shm.c	none	ut marker_rollback marker_rollback -pthread
 src/ngx_http_cache_turbo_shm.c	build	@make-check
 src/ngx_http_cache_turbo_sitemap.c|src/ngx_http_cache_turbo_sitemap.h|src/ngx_http_cache_turbo_sitemap_gz.c	none	make -C ci/tests/unit --no-print-directory check-sitemap
-src/ngx_http_cache_turbo_sitemap.c|src/ngx_http_cache_turbo_sitemap.h|src/ngx_http_cache_turbo_sitemap_gz.c	clang	@fuzz-replay
 src/ngx_http_cache_turbo_swr.c	none	ut math -
 src/ngx_http_cache_turbo_swr.c	build	@area tune
 src/ngx_http_cache_turbo_vary.c	none	ut marker_store_key marker_store_key && ut variant_gen variant_hash -lssl -lcrypto && ut tok_sort tok_sort
@@ -126,7 +124,6 @@ ci/tests/unit/test_shm_state.c|ci/tests/unit/layout_check.c|ci/tests/unit/layout
 ci/tests/unit/check_admission_empty_fixture.py	build	bash ci/tests/unit/extract_shm.sh && python3 ci/tests/unit/check_admission_empty_fixture.py --nginx-src "$NGX_SRC" --nginx-objs "$NGX_OBJS" --output "$PCT_TMP/admission-empty-fixture"
 
 # --- fuzz and linter trees -------------------------------------------------
-ci/fuzz/*	clang	@fuzz-replay
 ci/fuzz/run-concurrent.sh|ci/fuzz/test_run_concurrent.sh	clang	bash ci/fuzz/test_run_concurrent.sh
 ci/linter/*	none	bash ci/linter/selftest.sh
 ci/linter/lint-nginx.sh|ci/tests/test_lint_nginx.py	none	python3 -m pytest -q ci/tests/test_lint_nginx.py

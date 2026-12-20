@@ -155,10 +155,9 @@ unasserted feeder.
 
 `targets.tsv` is the single list of fuzz targets (tab-separated, header row,
 columns `name source corpus dict extract`; `dict` is `-` when none). `build.sh`,
-`run-concurrent.sh` (no-arg default), `ci/tools/precommit-tests.sh`, the PR
-regression step in `static.yml` and the four Deep fuzz partitions read it
+`run-concurrent.sh` (no-arg default) and the four Deep fuzz partitions read it
 through `targets.sh`, so a new target needs one registry row (plus its harness,
-slicer and corpus) and is built, replayed on every PR and long-fuzzed in Deep.
+slicer and corpus). Static builds the registered targets on affected PRs.
 Deep lanes split the rows into quarters `a|b|c|d`, each `ceil(n/4)` rows except
 the last: `D-fuzz-a` runs part `a`, `D-fuzz-b` part `b`, `D-compat` runs part
 `c` first, and `D-fuzz-d` runs part `d` only. Every part is at most three
@@ -171,23 +170,19 @@ field, which would break the `name:corpus:dict` spec); line 1 is skipped only
 when it is the complete header. It is covered by
 `ci/tests/test_fuzz_targets_registry.py`.
 
-A registry row is not enough for the PR gate. The Static "Replay recorded
-regressions" step and each Deep fuzz lane's "Replay recorded regressions" step
-(before its long fuzz, which runs only if the replay passed) both run
-`replay-regressions.sh`, which also needs `regressions/<target>/` to hold at least one
+A registry row is only part of the CI Deep contract. Each Deep fuzz lane's
+"Replay recorded regressions" step runs before timed exploration and calls
+`replay-regressions.sh`. It needs `regressions/<target>/` to hold at least one
 recorded unit (a file other than `README.md`) that replays clean with
 `./<target> -runs=1`; a missing directory or one holding only `README.md` fails
 the step. Add the directory and a first pin (see `regressions/README.md`) in the
 same change as the row.
 
 The same script then replays every checked-in corpus seed (the tracked `NN_*`
-files of the row's `corpus` directory) per file with `-runs=1`, so a seed that
-starts trapping after a parser change fails the PR instead of killing a Deep
-lane at startup, where libFuzzer loads the whole corpus. A missing corpus
-directory, or one without an `NN_*` seed, fails the step; libFuzzer's local
-discoveries (gitignored) are not replayed. `FUZZ_BIN_DIR` points the script at
-a binary directory other than this one: the commit hook's `@fuzz-replay` builds
-into a temp dir and runs the same script, so hook and CI cannot drift.
+files of the row's `corpus` directory) per file with `-runs=1`. This catches a
+failure before libFuzzer loads the whole corpus for timed exploration. A
+missing corpus directory, or one without an `NN_*` seed, fails the step. Local
+discoveries (gitignored) are not replayed.
 
 ## RESP reply parsers
 
@@ -289,10 +284,10 @@ A crash drops a `crash-*` reproducer; re-run it with
 ## CI
 
 On affected PRs, `.github/workflows/static.yml` builds the sanitizer-backed
-fuzz targets, checks absent and empty Cookie headers, and replays the pinned
-regressions and the checked-in corpus seeds for every registered target. Timed exploration runs in
-`ci-deep.yml` on its schedule or by manual dispatch. The `D-fuzz-a`, `D-fuzz-b`,
-`D-compat` and `D-fuzz-d` jobs partition the same registry, with a default of
+fuzz targets and checks absent and empty Cookie headers. Recorded replay and
+timed exploration run in `ci-deep.yml` on its schedule or by manual dispatch.
+The `D-fuzz-a`, `D-fuzz-b`, `D-compat` and `D-fuzz-d` jobs partition the same
+registry, with a default of
 3600 seconds per target. Build & Test and the two ASan/UBSan runtime jobs
 remain PR checks.
 

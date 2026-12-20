@@ -345,45 +345,6 @@ class FakeRepo(unittest.TestCase):
         self.assertIn(f"build [build]: {plain.parent}", dr.stdout)
         self.assertIn(f"build [testkit]: {kit.parent}", dr.stdout)
 
-    def fuzz_root(self, names_script, replay_rc=0):
-        """Throwaway root whose ci/fuzz build.sh succeeds, targets.sh runs
-        `names_script` and replay-regressions.sh (the script Static and Deep
-        share; the hook delegates to it) exits `replay_rc`; the map's only row
-        is the @fuzz-replay command."""
-        fz = self.root / "ci" / "fuzz"
-        (fz / "regressions" / "fuzz_ok").mkdir(parents=True)
-        (fz / "regressions" / "fuzz_ok" / "unit1").write_text("x")
-        (fz / "replay-regressions.sh").write_text(
-            '#!/bin/sh\necho "bindir=$FUZZ_BIN_DIR"\n'
-            f'echo "stub replay"\nexit {replay_rc}\n')
-        (fz / "build.sh").write_text(
-            '#!/bin/sh\nprintf "#!/bin/sh\\nexit 0\\n" > "$1/fuzz_ok"\n'
-            'chmod +x "$1/fuzz_ok"\n')
-        (fz / "targets.sh").write_text(names_script)
-        (self.root / "fz.tsv").write_text("src/f.c\tnone\t@fuzz-replay\n")
-        return sh("--map", str(self.root / "fz.tsv"), "--files", "src/f.c",
-                  root=self.root)
-
-    def test_fuzz_replay_passes_with_a_valid_listing(self):
-        r = self.fuzz_root("#!/bin/sh\necho fuzz_ok\n")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-
-    def test_fuzz_replay_delegates_and_propagates_failure(self):
-        r = self.fuzz_root("#!/bin/sh\necho fuzz_ok\n", replay_rc=1)
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("fuzz replay FAILED", r.stderr)
-        self.assertIn("stub replay", r.stderr)
-
-    def test_fuzz_replay_fails_when_target_listing_fails(self):
-        r = self.fuzz_root("#!/bin/sh\necho fuzz_ok\nexit 1\n")
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("cannot list targets", r.stderr)
-
-    def test_fuzz_replay_fails_on_empty_listing(self):
-        r = self.fuzz_root("#!/bin/sh\nexit 0\n")
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("lists no targets", r.stderr)
-
     def test_failing_command_fails_selector(self):
         r = self.run_sel("src/bad.c")
         self.assertEqual(r.returncode, 1)
@@ -703,6 +664,24 @@ class RealMap(unittest.TestCase):
         for line in plan:
             self.assertNotIn("areas/core.py", line)
             self.assertNotIn("areas/l2.py", line)
+
+    def test_source_and_fuzz_tooling_keep_their_other_checks(self):
+        redis = "src/ngx_http_cache_turbo_redis.c"
+        sitemap = "src/ngx_http_cache_turbo_sitemap.c"
+        fuzz_tool = "ci/fuzz/run-concurrent.sh"
+        for paths, required in (
+            ((redis,), ("error_helpers", "warning_baseline_gate.py")),
+            ((sitemap,), ("check-sitemap", "warning_baseline_gate.py")),
+            ((fuzz_tool,), ("bash ci/fuzz/test_run_concurrent.sh",)),
+            ((redis, sitemap, fuzz_tool), ("error_helpers", "check-sitemap",
+                                          "warning_baseline_gate.py", "test_run_concurrent.sh")),
+        ):
+            with self.subTest(paths=paths):
+                plan = "\n".join(self.plan(*paths))
+                for check in required:
+                    self.assertIn(check, plan)
+                self.assertNotRegex(plan, r"fuzz[-_]replay|replay-regressions")
+        self.assertEqual(self.plan("ci/fuzz/build.sh"), [])
 
     def test_hostile_peer_helper_selects_its_pytest_row(self):
         # c1072: editing the shared peer helper printed "no tests mapped".

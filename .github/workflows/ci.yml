@@ -1,4 +1,4 @@
-# sync-sha: 6048788c899ebf7af2d057b958193930d25e0aa0a3b0b6633751bb75267e551d
+# sync-sha: fd3ecb6c6c62786eb96e7cc8b239465c153f973eb72160eef1296c1cfb698a6e
 name: CI
 
 # Single entry point for the PR suite. The checks below used to be independent
@@ -8,7 +8,7 @@ name: CI
 # One runner per lane except ASan/UBSan, which has single- and multi-worker
 # jobs. Static always performs lint and security checks. Reusable jobs select
 # only affected work from the same Git diff. Timed fuzz exploration and long
-# soaks run in CI Deep; sanitizer smoke and regression replay stay on PRs.
+# soaks run in CI Deep; sanitizer smoke stays on PRs.
 
 # No `push:` trigger, by repo policy: CI runs on the PR, and the merge commit is
 # identical to the tested PR head, so re-running it on merge buys nothing.
@@ -80,7 +80,7 @@ jobs:
       contents: read
     uses: ./.github/workflows/build-test.yml  # zizmor: ignore[self-repository] -- $/ not yet accepted by actionlint
 
-  # --- lane L-static: lint, validation, scanners, fuzz, testkit (CI-L5) -------
+  # --- lane L-static: lint, validation, scanners, fuzz smoke, testkit (CI-L5) -
   # One job of sequential steps (static.yml). Each section is gated by the
   # matching `changes` output; lint and the security scanners run on every PR
   # (a scanner finding can come from any file, so they are not path-gated).

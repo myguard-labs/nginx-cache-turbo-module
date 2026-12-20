@@ -160,9 +160,8 @@ The gates it calls, and the classes of bug they exist to catch:
   `-fanalyzer`, and semgrep over the module sources. Static analysis reads the
   code without running it and flags dangerous patterns.
 - **Fuzzing** (`static.yml` and `ci-deep.yml`) — affected PRs build the
-  sanitizer-backed targets, check absent and empty Cookie headers, and replay
-  recorded regressions for every target in `ci/fuzz/targets.tsv`. Scheduled and
-  manual CI Deep runs explore freshly mutated inputs.
+  sanitizer-backed targets and check absent and empty Cookie headers. Scheduled
+  and manual CI Deep runs own recorded replay and timed exploration.
 
 Two other checks run outside the required PR workflow:
 
@@ -191,7 +190,7 @@ believe the gate is wrong, say so in the PR — with evidence, not vibes.
 |---|---|---|
 | ASan + UBSan | nginx request/runtime suites plus extracted production units; regression fixtures and mutation controls prove the targeted paths execute | does not model cross-process shared-memory races |
 | 32-bit unit run | the width-sensitive production TTL/SWR math, Cache-Control parser, Vary generation/encoding, and exact shipped TTL macro with 32-bit pointers, `size_t`, `long`, and `time_t`; catches width-only truncation and overflow | no 32-bit live nginx or crypto-linked integration leg |
-| libFuzzer | affected PRs run sanitizer smoke and recorded regression replay for the registered targets | timed exploration runs only in scheduled or manually dispatched CI Deep |
+| libFuzzer | affected PRs build registered targets and run sanitizer smoke | scheduled or manually dispatched CI Deep runs recorded replay and timed exploration |
 | Memcheck | on-demand short soak and monthly 600-second deep soak | slower than sanitizers, so not duplicated on every PR |
 | clang-tidy | every `src/*.c` through the real captured compile database; checks are pinned in `.clang-tidy` | module translation units only, not upstream nginx |
 | GCC `-fanalyzer` | every `src/*.c` through the same captured compile database; diagnostics are retained as an advisory artifact | advisory because nginx pool idioms still produce compiler-version-dependent noise |
