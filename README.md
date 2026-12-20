@@ -2530,10 +2530,8 @@ http {
             cache_turbo_preset balanced;
             cache_turbo_valid  60s;
 
-            # collapse junk so ?utm_source=… and arg-reordering hit one slot,
-            # but split real variants (gzip/brotli, mobile/desktop)
+            # collapse junk so ?utm_source=… and arg-reordering hit one slot
             cache_turbo_key             $host$uri$cache_turbo_normalized_args;
-            cache_turbo_normalize_vary  encoding device;
 
             # let pages be purged in groups (needs Redis)
             cache_turbo_tag    $upstream_http_x_cache_tags;

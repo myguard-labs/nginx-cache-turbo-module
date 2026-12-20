@@ -490,13 +490,49 @@ class Settings(CacheFixture):
                 self.assertEqual(check.returncode == 0, valid, check.stderr)
 
     def test_C2_raw_key_warning(self):
-        for key in ("", "cache_turbo_key $uri;"):
+        lookalike = "set $cache_turbo_normalized_args_extra x; "
+        lookalike += "cache_turbo_key $cache_turbo_normalized_args_extra;"
+        braced_lookalike = "set $cache_turbo_normalized_args_extra x; "
+        braced_lookalike += "cache_turbo_key ${cache_turbo_normalized_args_extra};"
+        for key in ("", "cache_turbo_key $uri;", lookalike, braced_lookalike):
             with self.subTest(key=key):
                 check = self.configure(
                     f"{key} cache_turbo_normalize_vary encoding device;"
                 )
                 self.assertEqual(check.returncode, 0, check.stderr)
                 self.assertNotIn("partitioned TWICE", check.stderr)
+
+    def test_C2_normalized_key_warnings(self):
+        for variable in (
+            "$cache_turbo_normalized_args",
+            "${cache_turbo_normalized_args}",
+            "$CACHE_TURBO_NORMALIZED_ARGS",
+            "${CACHE_TURBO_NORMALIZED_ARGS}",
+            "$Cache_Turbo_Normalized_Args",
+            "${Cache_Turbo_Normalized_Args}",
+        ):
+            for axis in ("encoding", "device"):
+                with self.subTest(variable=variable, axis=axis):
+                    check = self.configure(
+                        f"cache_turbo_key $uri{variable}; "
+                        f"cache_turbo_normalize_vary {axis};"
+                    )
+                    self.assertEqual(check.returncode, 0, check.stderr)
+                    self.assertIn(f"includes '{axis}'", check.stderr)
+
+    def test_C2_auto_vary_off(self):
+        check = self.configure(
+            "cache_turbo_key $cache_turbo_normalized_args; "
+            "cache_turbo_normalize_vary encoding device; cache_turbo_auto_vary off;"
+        )
+        self.assertEqual(check.returncode, 0, check.stderr)
+        self.assertNotIn("partitioned TWICE", check.stderr)
+        check = self.configure(
+            "cache_turbo_auto_vary off; cache_turbo_key_encoded_origin on;"
+        )
+        self.assertNotEqual(check.returncode, 0, check.stderr)
+        self.assertIn("cache_turbo_key_encoded_origin requires cache_turbo_auto_vary",
+                      check.stderr)
 
     def test_C3_defaults(self):
         self.start(default=True)
