@@ -1485,6 +1485,10 @@ ngx_http_cache_turbo_merge_normalize(ngx_http_cache_turbo_loc_conf_t *conf,
 }
 
 
+static ngx_uint_t ngx_http_cache_turbo_key_has_var(
+    ngx_http_complex_value_t *key, u_char *name);
+
+
 /* P1-7: config-time warning for double-partitioned axes.
  *
  * If cache_turbo_auto_vary is on (the default) and cache_turbo_normalize_vary
@@ -1511,6 +1515,12 @@ ngx_http_cache_turbo_warn_double_partition(ngx_conf_t *cf,
 
     /* No normalize_vary set (0), so no overlap. */
     if (conf->normalize_vary == 0 || conf->normalize_vary == NGX_CONF_UNSET) {
+        return;
+    }
+
+    /* The suffix only participates when the configured key uses it. */
+    if (!ngx_http_cache_turbo_key_has_var(conf->key,
+                                         (u_char *) "cache_turbo_normalized_args")) {
         return;
     }
 
@@ -1762,19 +1772,20 @@ typedef struct {
 
 /* 1 when the `n` bytes at `p` (with `end` bounding the source) spell the
  * whole variable name `name`: `${name}` or `$name` not followed by another
- * variable-name character. `p` points just past the '$'. */
+ * variable-name character. Names compare case-insensitively, as nginx does.
+ * `p` points just past the '$'. */
 static ngx_uint_t
-ngx_http_cache_turbo_var_at(u_char *p, u_char *end, const char *name,
+ngx_http_cache_turbo_var_at(u_char *p, u_char *end, u_char *name,
     size_t n)
 {
     u_char  c;
 
     if ((size_t) (end - p) >= n + 2 && *p == '{'
-        && ngx_strncmp(p + 1, name, n) == 0 && p[n + 1] == '}')
+        && ngx_strncasecmp(p + 1, name, n) == 0 && p[n + 1] == '}')
     {
         return 1;
     }
-    if ((size_t) (end - p) < n || ngx_strncmp(p, name, n) != 0) {
+    if ((size_t) (end - p) < n || ngx_strncasecmp(p, name, n) != 0) {
         return 0;
     }
     if (p + n == end) {
@@ -1789,7 +1800,7 @@ ngx_http_cache_turbo_var_at(u_char *p, u_char *end, const char *name,
 /* 1 when the key source references variable `name` (see _var_at). */
 static ngx_uint_t
 ngx_http_cache_turbo_key_has_var(ngx_http_complex_value_t *key,
-    const char *name)
+    u_char *name)
 {
     size_t   n;
     u_char  *p, *end;
@@ -1858,8 +1869,8 @@ ngx_http_cache_turbo_authority_collect(ngx_conf_t *cf,
     if (z == NULL) {
         return NGX_CONF_OK;     /* undeclared zone: reported elsewhere */
     }
-    has_scheme = ngx_http_cache_turbo_key_has_var(conf->key, "scheme");
-    has_port = ngx_http_cache_turbo_key_has_var(conf->key, "server_port");
+    has_scheme = ngx_http_cache_turbo_key_has_var(conf->key, (u_char *) "scheme");
+    has_port = ngx_http_cache_turbo_key_has_var(conf->key, (u_char *) "server_port");
     if (has_scheme && has_port) {
         return NGX_CONF_OK;
     }
