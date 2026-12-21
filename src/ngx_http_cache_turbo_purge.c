@@ -121,7 +121,7 @@ ngx_http_cache_turbo_purge_auto_vary(ngx_http_request_t *r,
          * copy of THIS base's marker can now exist independently of the L1
          * one just purged above -- drop it too, or a cold node's later
          * marker-miss consult resolves stale pre-purge bits/gen and chases a
-         * variant key every one of the SMEMBERS-driven deletes below is
+         * variant key the SSCAN-driven deletes below are
          * about to remove, costing an extra round trip for nothing (never a
          * wrong-variant risk: the variant OBJECT itself is gone from L2 by
          * the time any such consult could complete, so it can only ever
@@ -144,12 +144,12 @@ ngx_http_cache_turbo_purge_auto_vary(ngx_http_request_t *r,
         tp->zone = z;
         tp->is_auto_vary = 1;
 
-        /* c-1: snapshot the outstanding-drop gap BEFORE launching SMEMBERS.
+        /* c-1: snapshot the outstanding-drop gap before launching SSCAN.
          * varidx_drops counts every index write ever dropped before the
          * wire in this zone; varidx_reissues counts every one successfully
          * re-issued. drops > reissues means at least one variant somewhere
          * in the zone currently has an un-healed varidx_pending bit -- i.e.
-         * the per-base index set this SMEMBERS is about to read can be
+         * the per-base index set this SSCAN walk is about to read can be
          * short a variant that is still resident in L1 and still serving.
          * This is zone-scoped, not base-scoped (the index set carries no
          * per-member pending flag to check directly), so it is a
@@ -163,7 +163,7 @@ ngx_http_cache_turbo_purge_auto_vary(ngx_http_request_t *r,
          * covers the case the drops/reissues pair structurally cannot see. A
          * SADD that redis_launch() accepted is NOT a drop -- it never bumps
          * varidx_drops -- yet until L2 acknowledges it the index set this
-         * SMEMBERS is about to read may still be short that variant. Without
+         * SSCAN walk is about to read may still be short that variant. Without
          * this term a PURGE racing a just-completed store enumerates one
          * variant of two and reports {"purged":1} as an unqualified success
          * while the other keeps serving.
