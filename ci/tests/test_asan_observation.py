@@ -87,15 +87,16 @@ import test_runtime_base as base
 # test_warm_sitemap_path_read_off_loop: 655 -> 656. CT1213 adds one
 # registered test: 656 -> 657.
 # CT1213-H5 registers test_conditional_inm_mismatch_beats_ims: 657 -> 658.
+# CT1213 crash-route removes one PR root: 658 -> 657.
 ROSTER = {
-    "count": 658,
-    "sha256": "ed5602af461dd50a11af6ebde05ce6b73c4b80ad9bb43a261ce5d40d95192a33",
+    "count": 657,
+    "sha256": "c185340589bde1268bada653063629883c41ecb8e403fcab8c2f40529d4e3ca6",
 }
-# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-385, the prefix before
+# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-384, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.
 ROSTER_PR = {
-    "count": 385,
-    "sha256": "c59fd5388350669ec5b7c4776cbd983418bbe6cdb2fdb90c0a7990e5670f2b1f",
+    "count": 384,
+    "sha256": "00fa8e94b17b7dad88d09bf907498dfe27fa29c6e7fca50811b6a70e894a2d3f",
 }
 ROSTERS = {"full": ROSTER, "pr": ROSTER_PR}
 

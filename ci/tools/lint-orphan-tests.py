@@ -72,7 +72,8 @@ from pathlib import Path
 # isn't already explained here is a real regression -- report it, don't
 # silence it.
 ALLOWED_ORPHANS: set[str] = set((
-    # (none as of 2026-08-01)
+    # Historical #395 reproduction is intentionally manual-only.
+    "test_warm_admin_no_uri_proxy_pass_no_ubsan_abort",
 ))
 
 

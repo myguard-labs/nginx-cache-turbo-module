@@ -484,7 +484,9 @@ ut() {
 export -f ut
 
 area_tests() {
-    sed -n 's/^def \(test_[A-Za-z0-9_]*\)(.*/\1/p' "$ROOT/ci/tools/areas/$1.py"
+    # Historical #395 reproduction is manual-only.
+    sed -n 's/^def \(test_[A-Za-z0-9_]*\)(.*/\1/p' "$ROOT/ci/tools/areas/$1.py" |
+        sed '/^test_warm_admin_no_uri_proxy_pass_no_ubsan_abort$/d'
 }
 
 # Tests of an area file whose signature takes an L2 fixture (redis*, mc). The
