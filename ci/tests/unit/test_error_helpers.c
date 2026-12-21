@@ -170,6 +170,7 @@ reset_observations(void)
     ngx_test_redis_done_op = NULL;
     ngx_test_pnalloc_fails = 0;
     ngx_test_pnalloc_used = 0;
+    ngx_test_temp_buf_calls = 0;
     ngx_test_cleanup_add_fails = 0;
     ngx_test_cleanup_count = 0;
     ngx_test_op_create_fails = 0;
@@ -3693,7 +3694,7 @@ test_set_backoff_order(void)
         ngx_test_set_dispatch_result = NGX_OK;
         rc = cases[mc].set(NULL, &clcf, key, blob, sizeof(blob), 1, 1);
         CHECK(rc == NGX_ERROR && ngx_test_pnalloc_used == 0
-              && ngx_test_set_dispatches == 0,
+              && ngx_test_temp_buf_calls == 0 && ngx_test_set_dispatches == 0,
               "armed SET must skip payload allocation and dispatch");
         CHECK(ngx_test_l2_store_failed_calls == 1
               && ngx_test_l2_store_failed_reason == NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF
@@ -3704,7 +3705,8 @@ test_set_backoff_order(void)
               "armed SET must count one driver and vhost backoff");
         ngx_test_set_armed = 0;
         rc = cases[mc].set(NULL, &clcf, key, blob, sizeof(blob), 1, 1);
-        CHECK(rc == NGX_OK && ngx_test_pnalloc_used != 0
+        CHECK(rc == NGX_OK
+              && (ngx_test_pnalloc_used != 0 || ngx_test_temp_buf_calls == 1)
               && ngx_test_set_dispatches == 1,
               "inactive SET must build its payload and dispatch");
         ngx_test_set_armed = 1;
@@ -3715,6 +3717,111 @@ test_set_backoff_order(void)
               && ngx_test_destroy_pool_calls == 2,
               "zero backoff must dispatch and failed launch must free pool");
         ngx_test_set_vhost = NULL;
+    }
+}
+
+static void
+test_redis_set_wire(void)
+{
+    static const char head[] =
+        "*5\r\n$3\r\nSET\r\n$67\r\nct:"
+        "ab000000000000000000000000000000000000000000000000000000000000cd";
+    static const char tail[] = "\r\n$2\r\nPX\r\n$5\r\n17000\r\n";
+    static const struct {
+        const char *header;
+        const char *data;
+        size_t      len;
+    } cases[] = {
+        { "\r\n$44\r\nCTK1", "CTB5\0\r\n\xff", 8 },
+        { "\r\n$41\r\nCTK1", "CTB5\0", 5 },
+        { "\r\n$36\r\nCTK1", "", 0 }
+    };
+    ngx_http_cache_turbo_loc_conf_t clcf = {0};
+    u_char key[32], blob[8], expected[160], *p;
+    ngx_buf_t *send;
+    size_t i;
+    ngx_int_t rc;
+
+    clcf.redis_enable = 1;
+    ngx_str_set(&clcf.redis_prefix, "ct:");
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        reset_observations();
+        ngx_test_set_dispatches = 0;
+        ngx_test_set_dispatch_result = NGX_OK;
+        memset(key, 0, sizeof(key));
+        key[0] = 0xab;
+        key[31] = 0xcd;
+        memcpy(blob, cases[i].data, cases[i].len);
+
+        p = ngx_cpymem(expected, head, sizeof(head) - 1);
+        p = ngx_cpymem(p, cases[i].header, strlen(cases[i].header));
+        p = ngx_cpymem(p, key, sizeof(key));
+        p = ngx_cpymem(p, blob, cases[i].len);
+        p = ngx_cpymem(p, tail, sizeof(tail) - 1);
+
+        rc = ngx_http_cache_turbo_redis_set(NULL, &clcf, key, blob,
+                                          cases[i].len, 3, 17);
+        memset(key, 0xff, sizeof(key));
+        memset(blob, 0xff, sizeof(blob));
+        send = ngx_test_scan_op.send;
+        CHECK(rc == NGX_OK && ngx_test_set_dispatches == 1
+              && ngx_test_temp_buf_calls == 1 && ngx_test_pnalloc_used == 0,
+              "Redis SET must dispatch using only its owned command buffer");
+        CHECK(send != NULL && send->last - send->pos == p - expected
+              && memcmp(send->pos, expected, (size_t) (p - expected)) == 0,
+              "Redis SET must retain exact binary RESP bytes after inputs change");
+    }
+}
+
+static void
+test_redis_set_frame_errors(void)
+{
+    static const struct {
+        size_t prefix_len;
+        size_t blob_len;
+        time_t ttl;
+        int    op_fails;
+        int    frame_fails;
+        ngx_int_t result;
+        unsigned destroys;
+    } cases[] = {
+        { 3, 1, 0, 0, 0, NGX_DECLINED, 0 },
+        { 3, 1, 1, 1, 0, NGX_ERROR, 0 },
+        { SIZE_MAX, 1, 1, 0, 0, NGX_ERROR, 1 },
+        { 3, SIZE_MAX, 1, 0, 0, NGX_ERROR, 1 },
+        { 3, 1, 1, 0, 1, NGX_ERROR, 1 }
+    };
+    ngx_http_cache_turbo_loc_conf_t clcf = {0};
+    u_char key[32] = {0}, blob[] = {0};
+    size_t i;
+    ngx_int_t rc;
+
+    clcf.redis_prefix.data = (u_char *) "ct:";
+    rc = ngx_http_cache_turbo_redis_set(NULL, &clcf, key, blob, 1, 1, 1);
+    CHECK(rc == NGX_DECLINED, "disabled Redis must decline SET");
+    clcf.redis_enable = 1;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        reset_observations();
+        ngx_test_set_dispatches = 0;
+        ngx_test_op_create_fails = cases[i].op_fails;
+        ngx_test_temp_buf_fails = cases[i].frame_fails;
+        clcf.redis_prefix.len = cases[i].prefix_len;
+        rc = ngx_http_cache_turbo_redis_set(NULL, &clcf, key, blob,
+                                          cases[i].blob_len, 1, cases[i].ttl);
+        CHECK(rc == cases[i].result && ngx_test_set_dispatches == 0
+              && ngx_test_destroy_pool_calls == cases[i].destroys
+              && ngx_test_temp_buf_calls == (size_t) cases[i].frame_fails,
+              "Redis SET must reject invalid sizes and clean up allocation failures");
+    }
+
+    reset_observations();
+    if (sizeof(time_t) >= sizeof(int64_t)) {
+        rc = ngx_http_cache_turbo_redis_set(NULL, &clcf, key, blob, 1, 1,
+                                          (time_t) (INT64_MAX / 1000 + 1));
+        CHECK(rc == NGX_ERROR && ngx_test_set_dispatches == 0
+              && ngx_test_destroy_pool_calls == 1 && ngx_test_temp_buf_calls == 0,
+              "Redis SET must reject a TTL outside the signed millisecond range");
     }
 }
 
@@ -3747,6 +3854,8 @@ main(void)
     test_redis_detached_walk_counts_nothing();
     test_l2_get_launch_outcomes();
     test_set_backoff_order();
+    test_redis_set_wire();
+    test_redis_set_frame_errors();
 
     (void) fprintf(stderr, "terminal error compositions: %d failures\n",
                    failures);

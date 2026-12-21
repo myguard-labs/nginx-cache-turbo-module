@@ -71,6 +71,11 @@ extract_l2env_defines() {
 	# defines must precede them.
 	extract_l2env_defines
 	printf '\n'
+	extract_function "$HDR_INT" 'static ngx_inline u_char *' \
+		ngx_http_cache_turbo_l2env_write
+	printf '\n'
+	extract_function "$REDIS_SRC" 'size_t' ngx_http_cache_turbo_redis_key
+	printf '\n'
 	extract_function "$HDR_INT" 'static ngx_inline ngx_int_t' \
 		ngx_http_cache_turbo_l2env_strip
 	printf '\n'

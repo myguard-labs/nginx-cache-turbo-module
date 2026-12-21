@@ -1466,10 +1466,14 @@ ngx_http_cache_turbo_redis_set(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, u_char *key_hash,
     u_char *blob, size_t blob_len, time_t fresh_ttl, time_t retain_ttl)
 {
+    static const char  head[] = "*5\r\n$3\r\nSET\r\n$%uz\r\n";
+    static const char  value[] = "\r\n$%uz\r\n";
+    static const char  expiry[] = "\r\n$2\r\nPX\r\n$%uz\r\n";
+
     ngx_pool_t                       *pool;
-    ngx_str_t                         argv[5];
     ngx_http_cache_turbo_redis_op_t  *op;
-    u_char                           *keybuf, *blobcopy, *msbuf;
+    size_t                            len, key_len, value_len, ms_len;
+    u_char                           *p, ms[NGX_INT64_LEN];
 
     if (!clcf->redis_enable) {
         return NGX_DECLINED;
@@ -1494,35 +1498,40 @@ ngx_http_cache_turbo_redis_set(ngx_http_request_t *r,
         return NGX_ERROR;
     }
 
-    /* Copy the blob out of the request pool: this op may outlive the request.
-     * GET-WRONG-KEY: the same buffer carries the key-binding envelope first. */
-    blobcopy = ngx_pnalloc(pool, NGX_HTTP_CACHE_TURBO_L2ENV_LEN + blob_len);
-    keybuf = ngx_pnalloc(pool, clcf->redis_prefix.len + 64);
-    msbuf = ngx_pnalloc(pool, NGX_INT64_LEN);
-    if (blobcopy == NULL || keybuf == NULL || msbuf == NULL) {
+    /* Bound the whole frame before adding either variable input length.
+     * Each %uz occupies three bytes in its format string. */
+    len = sizeof(head) + sizeof(value) + sizeof(expiry) - 3
+          + 3 * (NGX_SIZE_T_LEN - 3) + sizeof(ms) + 2
+          + 64 + NGX_HTTP_CACHE_TURBO_L2ENV_LEN;
+    if (clcf->redis_prefix.len > SIZE_MAX - len
+        || blob_len > SIZE_MAX - len - clcf->redis_prefix.len
+        || (uint64_t) retain_ttl > INT64_MAX / 1000)
+    {
         ngx_destroy_pool(pool);
         return NGX_ERROR;
     }
-    ngx_memcpy(ngx_http_cache_turbo_l2env_write(blobcopy, key_hash),
-               blob, blob_len);
 
-    argv[0].data = (u_char *) "SET";
-    argv[0].len = sizeof("SET") - 1;
-    argv[1].data = keybuf;
-    argv[1].len = ngx_http_cache_turbo_redis_key(&clcf->redis_prefix,
-                                                 key_hash, keybuf);
-    argv[2].data = blobcopy;
-    argv[2].len = NGX_HTTP_CACHE_TURBO_L2ENV_LEN + blob_len;
-    argv[3].data = (u_char *) "PX";
-    argv[3].len = sizeof("PX") - 1;
-    argv[4].data = msbuf;
-    argv[4].len = (size_t) (ngx_sprintf(msbuf, "%T", retain_ttl * 1000) - msbuf);
+    key_len = clcf->redis_prefix.len + 64;
+    value_len = NGX_HTTP_CACHE_TURBO_L2ENV_LEN + blob_len;
+    ms_len = (size_t) (ngx_sprintf(ms, "%L", (int64_t) retain_ttl * 1000) - ms);
 
-    op->send = ngx_http_cache_turbo_redis_encode(pool, argv, 5);
+    op->send = ngx_create_temp_buf(pool, len + clcf->redis_prefix.len + blob_len);
     if (op->send == NULL) {
         ngx_destroy_pool(pool);
         return NGX_ERROR;
     }
+
+    /* The operation can outlive the request. Write the envelope and copy
+     * the request bytes straight into the operation's own command buffer. */
+    p = ngx_sprintf(op->send->last, head, key_len);
+    p += ngx_http_cache_turbo_redis_key(&clcf->redis_prefix, key_hash, p);
+    p = ngx_sprintf(p, value, value_len);
+    p = ngx_http_cache_turbo_l2env_write(p, key_hash);
+    p = ngx_cpymem(p, blob, blob_len);
+    p = ngx_sprintf(p, expiry, ms_len);
+    p = ngx_cpymem(p, ms, ms_len);
+    *p++ = CR; *p++ = LF;
+    op->send->last = p;
 
     if (ngx_http_cache_turbo_redis_launch_impl(op, clcf,
             ngx_http_cache_turbo_redis_read_drain, 1) != NGX_OK)
