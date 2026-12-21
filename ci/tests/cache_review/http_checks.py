@@ -12,6 +12,7 @@ import os
 import pathlib
 import re
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
@@ -20,6 +21,19 @@ import unittest
 
 LAST = "Wed, 21 Oct 2015 07:28:00 GMT"
 ROOT = pathlib.Path(__file__).resolve().parents[3]
+RENEWAL_POLICY = {
+    "/renew-policy/must": ("max-age=2, must-revalidate", None),
+    "/renew-policy/proxy": ("max-age=2, proxy-revalidate", None),
+    "/renew-policy/shared": ("s-maxage=2, max-age=40", None),
+    "/renew-policy/cdn": (None, "s-maxage=2, max-age=40"),
+    "/renew-policy/superseded": ("s-maxage=40", "max-age=2"),
+}
+
+
+def unused_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
 class Origin(http.server.BaseHTTPRequestHandler):
@@ -28,7 +42,9 @@ class Origin(http.server.BaseHTTPRequestHandler):
 
     def policy(self, count):
         policy = "public, max-age=60"
-        if self.path == "/renew-omitted" and count == 1:
+        if (
+            self.path == "/renew-omitted" or self.path in RENEWAL_POLICY
+        ) and count == 1:
             policy = "public, max-age=1, stale-if-error=20"
         elif (self.path == "/changed" or self.path.startswith("/renew")) and count == 1:
             policy = "public, max-age=1"
@@ -38,14 +54,24 @@ class Origin(http.server.BaseHTTPRequestHandler):
             policy = "max-age=60"
         elif self.path.startswith("/strict"):
             policy = "public, max-age=1, must-revalidate"
-        elif self.path.startswith("/shared"):
-            policy = "public, s-maxage=1"
+        elif self.path == "/shared":
+            policy = "public, s-maxage=2, max-age=40"
+        elif self.path == "/shared-cdn":
+            policy = "public, max-age=40"
+        elif self.path.startswith("/shared-breaker/"):
+            policy = "public, s-maxage=4, max-age=40"
+        elif self.path in ("/shared-superseded", "/shared-cdn-superseded"):
+            policy = "public, s-maxage=40"
         elif self.path == "/ordinary":
-            policy = "public, max-age=1"
+            policy = "public, max-age=2"
         elif self.path == "/age-header":
             policy = "public, max-age=3600"
         elif self.path == "/aged":
             policy = "public, max-age=56"
+        if self.path.startswith("/shared") or self.path == "/ordinary":
+            policy += ", stale-if-error=20"
+            if self.server.swr:
+                policy += ", stale-while-revalidate=20"
         return policy
 
     def burst_ready(self, state, count):
@@ -110,8 +136,21 @@ class Origin(http.server.BaseHTTPRequestHandler):
         if status != 503:
             self.send_header("ETag", tag)
             self.send_header("Last-Modified", LAST)
-            if self.path != "/renew-omitted" or status != 304:
+            if status == 304 and self.path in RENEWAL_POLICY:
+                replacement, targeted = RENEWAL_POLICY[self.path]
+                if replacement is not None:
+                    self.send_header("Cache-Control", replacement)
+                if targeted is not None:
+                    self.send_header("CDN-Cache-Control", targeted)
+            elif self.path != "/renew-omitted" or status != 304:
                 self.send_header("Cache-Control", policy)
+            if self.path == "/shared-cdn":
+                self.send_header("CDN-Cache-Control", "s-maxage=2, max-age=40")
+            if self.path == "/shared-superseded":
+                self.send_header("CDN-Cache-Control", "max-age=2")
+            if self.path == "/shared-cdn-superseded":
+                self.send_header("CDN-Cache-Control", "s-maxage=40")
+                self.send_header("Surrogate-Control", "max-age=2")
             if self.path in ("/age-header", "/aged"):
                 self.send_header("Age", "55")
             if self.path.startswith("/lang"):
@@ -133,13 +172,12 @@ class CacheFixture(unittest.TestCase):
         self.origin.socket.listen(128)
         self.origin.calls = collections.Counter()
         self.origin.down = False
+        self.origin.swr = False
         self.origin.lock = threading.Lock()
         self.origin.overlap = threading.Event()
         self.origin.release_fill = threading.Event()
         self.addCleanup(self.origin.server_close)
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            self.port = sock.getsockname()[1]
+        self.port = unused_port()
         self.cmd = [str(self.nginx), "-p", str(self.home), "-c", "nginx.conf"]
 
     def configure(self, extra="", default=False):
@@ -303,11 +341,15 @@ class Responses(CacheFixture):
         self.assertEqual(self.origin.calls["/strict-renew"], 3)
 
     def test_H3_expired(self):
-        self.start()
-        for key in ("/strict", "/shared"):
+        self.start("cache_turbo_breaker off;")
+        self.origin.swr = True
+        keys = ("/shared", "/shared-cdn")
+        for key in (*keys, "/strict"):
             self.prime(key)
-        time.sleep(2)
-        for key in ("/strict", "/shared"):
+        for key in keys:
+            self.assertEqual(self.get(key)[2]["X-Cache"], "HIT")
+        time.sleep(3)
+        for key in (*keys, "/strict"):
             with self.subTest(key=key):
                 status, body, headers = self.get(key)
                 self.assertEqual(
@@ -316,19 +358,234 @@ class Responses(CacheFixture):
                 )
 
     def test_H3_outage(self):
-        self.start("cache_turbo_stale_mult 1;")
-        for key in ("/ordinary", "/strict", "/shared"):
+        self.start("cache_turbo_stale_mult 1; cache_turbo_breaker off;")
+        strict = ("/strict", "/shared", "/shared-cdn")
+        fallbacks = ("/ordinary", "/shared-superseded", "/shared-cdn-superseded")
+        for key in (*strict, *fallbacks):
+            self.prime(key)
+        time.sleep(3)
+        self.origin.down = True
+        for key in strict:
+            with self.subTest(key=key):
+                status, body, headers = self.get(key)
+                self.assertEqual(
+                    (status, body, headers["X-Cache"], self.origin.calls[key]),
+                    (503, b"", None, 2),
+                )
+        for key in fallbacks:
+            with self.subTest(key=key):
+                self.assert_H3_error_fallback(key)
+
+    def test_H3_renewal_outage(self):
+        self.start("cache_turbo_stale_mult 1; cache_turbo_breaker off;")
+        for key in RENEWAL_POLICY:
             self.prime(key)
         time.sleep(2)
+        for key in RENEWAL_POLICY:
+            with self.subTest(renew=key):
+                status, body, _ = self.get(key, **{"If-None-Match": '"A"'})
+                self.assertEqual((status, body, self.origin.calls[key]), (304, b"", 2))
+                status, body, headers = self.get(key)
+                self.assertEqual(
+                    (status, body, headers["X-Cache"], self.origin.calls[key]),
+                    (200, b"A", "HIT", 2),
+                )
+                self.assertIsNone(headers["CDN-Cache-Control"])
+
+        time.sleep(3)
         self.origin.down = True
-        status, body, headers = self.get("/ordinary")
+        for key in RENEWAL_POLICY:
+            with self.subTest(outage=key):
+                status, body, headers = self.get(key)
+                expected = (
+                    (200, b"A", "STALE-IF-ERROR", 3)
+                    if key == "/renew-policy/superseded"
+                    else (503, b"", None, 3)
+                )
+                self.assertEqual(
+                    (status, body, headers["X-Cache"], self.origin.calls[key]),
+                    expected,
+                )
+
+    def assert_H3_error_fallback(self, key):
+        status, body, headers = self.get(key)
         self.assertEqual(
-            (status, body, headers["X-Cache"]), (200, b"A", "STALE-IF-ERROR")
+            (status, body, headers["X-Cache"], self.origin.calls[key]),
+            (200, b"A", "STALE-IF-ERROR", 2),
         )
-        for key in ("/strict", "/shared"):
+
+    def test_H3_ignore(self):
+        self.start(
+            "cache_turbo_cache_control ignore; cache_turbo_valid 2s; "
+            "cache_turbo_stale_mult 1; cache_turbo_keep_stale 20s; "
+            "cache_turbo_breaker off;",
+            default=True,
+        )
+        self.prime("/shared")
+        time.sleep(3)
+        self.origin.down = True
+        self.assert_H3_error_fallback("/shared")
+
+    def test_H3_respect(self):
+        self.start(
+            "cache_turbo_cache_control respect; cache_turbo_valid 2s; "
+            "cache_turbo_stale_mult 1; cache_turbo_breaker off;",
+            default=True,
+        )
+        keys = ("/shared", "/shared-cdn")
+        for key in keys:
+            self.prime(key)
+        time.sleep(3)
+        self.origin.down = True
+        for key in keys:
             with self.subTest(key=key):
-                self.assertEqual(self.get(key)[0], 503)
-                self.assertEqual(self.origin.calls[key], 2)
+                self.assert_H3_error_fallback(key)
+
+    def start_H3_breaker(self, extra="", default=False):
+        self.start(
+            "cache_turbo_breaker on; cache_turbo_breaker_threshold 1; "
+            "cache_turbo_stale_mult 1; cache_turbo_lock off; " + extra,
+            default=default,
+        )
+
+    def trip_H3_breaker(self):
+        self.origin.down = True
+        self.assertEqual(self.get("/trip")[0], 503)
+        self.assertEqual(self.origin.calls["/trip"], 1)
+        self.assertEqual(json.loads(self.get("/stats")[1])["breaker_state"], "open")
+
+    def assert_H3_breaker_reply(self, key, expected, only=False, body=b"A"):
+        request = {"Cache-Control": "only-if-cached"} if only else {}
+        status, payload, headers = self.get(key, **request)
+        actual = (status, headers["X-Cache"], self.origin.calls[key])
+        self.assertEqual(actual, (*expected, 1))
+        if status == 200:
+            self.assertEqual(payload, body)
+
+    def test_H3_breaker_l1(self):
+        self.start_H3_breaker()
+        strict = ("/shared", "/shared-cdn", "/strict")
+        ordinary = ("/ordinary", "/shared-superseded", "/shared-cdn-superseded")
+        for key in (*ordinary, *strict):
+            self.prime(key)
+        self.trip_H3_breaker()
+        for key in strict[:2]:
+            self.assert_H3_breaker_reply(key, (200, "HIT"))
+        time.sleep(3)
+        for only in (False, True):
+            for key in strict:
+                with self.subTest(key=key, only=only):
+                    error = (504, None) if only else (503, "BREAKER-503")
+                    self.assert_H3_breaker_reply(key, error, only)
+            for key in ordinary:
+                with self.subTest(key=key, only=only):
+                    self.assert_H3_breaker_reply(key, (200, "STALE-BREAKER"), only)
+
+    def check_H3_breaker_static_ttl(self, mode):
+        self.start_H3_breaker(f"cache_turbo_cache_control {mode}; cache_turbo_valid 2s;", default=True)
+        self.prime("/shared")
+        self.trip_H3_breaker()
+        time.sleep(3)
+        self.assert_H3_breaker_reply("/shared", (200, "STALE-BREAKER"))
+
+    def test_H3_breaker_respect(self):
+        self.check_H3_breaker_static_ttl("respect")
+
+    def test_H3_breaker_ignore(self):
+        self.check_H3_breaker_static_ttl("ignore")
+
+    def start_H3_redis(self):
+        from test_runtime_base import RedisServer
+
+        redis = RedisServer(pathlib.Path("/usr/bin/redis-server"), self.home / "redis", unused_port())
+        self.addCleanup(redis.stop)
+        redis.start()
+        return redis
+
+    def prime_H3_redis(self, redis, path):
+        from test_runtime_base import l2_key, wait_for
+
+        key = l2_key(path)
+        self.prime(path)
+        self.assertTrue(wait_for(lambda: redis.cli("EXISTS", key) == "1"), key)
+        blob = redis.get_raw(key)
+        self.assertIsNotNone(blob)
+        return key, blob
+
+    def test_H3_breaker_l2(self):
+        from test_runtime_base import wait_for_l2_absent
+
+        redis = self.start_H3_redis()
+        self.start_H3_breaker(
+            f"cache_turbo_redis 127.0.0.1:{redis.port}; cache_turbo_key $uri; "
+            "cache_turbo_purge on; cache_turbo_auto_vary off; cache_turbo_l2_negative_ttl 0;"
+        )
+        strict = ("/shared", "/shared-cdn")
+        ordinary = ("/ordinary", "/shared-cdn-superseded")
+        records = {path: self.prime_H3_redis(redis, path) for path in (*strict, *ordinary)}
+        for path, (key, blob) in records.items():
+            self.assertEqual(self.get(path, method="PURGE")[0], 200)
+            wait_for_l2_absent(redis, key, what=path)
+            if path == strict[0]:
+                redis.set_raw(key, blob, 60_000)
+                self.assert_H3_breaker_reply(path, (200, "HIT"))
+                self.assertEqual(json.loads(self.get("/stats")[1])["l2_hits"], 1)
+                self.assertEqual(self.get(path, method="PURGE")[0], 200)
+                wait_for_l2_absent(redis, key, what=path)
+            # Keep the fixture in Redis beyond the stamped freshness window.
+            aged = blob[:24] + struct.pack("<q", int(time.time()) - 90) + blob[32:]
+            redis.set_raw(key, aged, 60_000)
+            self.assertEqual(redis.get_raw(key), aged)
+
+        self.trip_H3_breaker()
+        for only in (False, True):
+            for key in strict:
+                with self.subTest(key=key, only=only):
+                    error = (504, None) if only else (503, "BREAKER-503")
+                    self.assert_H3_breaker_reply(key, error, only)
+            for key in ordinary:
+                with self.subTest(key=key, only=only):
+                    self.assert_H3_breaker_reply(key, (200, "STALE-BREAKER"), only)
+
+    def test_H3_breaker_reentry(self):
+        from abort_fixture import DelayProxy
+        from test_runtime_base import wait_for_l2_absent
+
+        redis = self.start_H3_redis()
+        proxy = DelayProxy(unused_port(), redis.port)
+        self.addCleanup(proxy.stop)
+        proxy.start()
+        self.start_H3_breaker(
+            f"cache_turbo_redis 127.0.0.1:{proxy.port} timeout=7s; cache_turbo_key $uri; "
+            "cache_turbo_auto_vary off; cache_turbo_l2_negative_ttl 0; "
+            "cache_turbo_bypass_stale_uri /shared-breaker;"
+        )
+        _, ordinary = self.prime_H3_redis(redis, "/ordinary")
+        expired = "/shared-breaker/expired"
+        replaced = "/shared-breaker/replaced"
+        records = {path: self.prime_H3_redis(redis, path) for path in (expired, replaced)}
+        for key, _ in records.values():
+            redis.cli("DEL", key)
+            wait_for_l2_absent(redis, key, what=key)
+
+        self.trip_H3_breaker()
+        self.assert_H3_breaker_reply(expired, (200, "STALE-BREAKER"), only=True)
+        replacement = ordinary[:24] + struct.pack("<q", int(time.time()) - 90) + ordinary[32:]
+        redis.set_raw(records[replaced][0], replacement[:-1] + b"B", 60_000)
+        markers = {path: (key + "\r\n").encode() for path, (key, _) in records.items()}
+        proxy.watch(list(markers.values()))
+        for marker in markers.values():
+            proxy.hold(marker, 4.25)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            no_body = pool.submit(self.assert_H3_breaker_reply, expired, (504, None), True)
+            use_l2 = pool.submit(self.assert_H3_breaker_reply, replaced, (200, "STALE-BREAKER"), False, b"B")
+            for path, marker in markers.items():
+                proxy.wait_seen(marker)
+                created, ttl = struct.unpack_from("<qI", records[path][1], 24)
+                self.assertLess(time.time(), created + ttl, f"{path} did not park while fresh")
+            no_body.result()
+            use_l2.result()
 
     def test_H4_age(self):
         self.start()

@@ -448,6 +448,9 @@ ignoring the 60s browser TTL. Semantics:
 
 - **TTL precedence** — the highest-priority present header wins (table above).
   Only active under `cache_turbo_cache_control honor`.
+- **Shared-cache revalidation** — when `s-maxage` supplies the TTL in `honor`
+  mode, cache-turbo requires revalidation on expiry and never serves that
+  response stale, even during an origin outage.
 - **`no-store` veto** — a targeted `no-store`/`private`/`max-age=0` refuses the
   shared store the same way a plain `Cache-Control: no-store` does. An origin
   can

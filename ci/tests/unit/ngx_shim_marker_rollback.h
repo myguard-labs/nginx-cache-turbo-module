@@ -215,7 +215,8 @@ ngx_pnalloc(void *pool, size_t size)
 static ngx_int_t
 ngx_http_cache_turbo_body_filter_windows(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
-    time_t *out_ttl, time_t *out_stale_window, time_t *out_sie_window)
+    time_t *out_ttl, time_t *out_stale_window, time_t *out_sie_window,
+    uint32_t *out_flags)
 {
     (void) r;
     (void) clcf;
@@ -223,6 +224,7 @@ ngx_http_cache_turbo_body_filter_windows(ngx_http_request_t *r,
     *out_ttl = 60;
     *out_stale_window = 120;
     *out_sie_window = 0;
+    *out_flags = 0;
     return NGX_OK;
 }
 
@@ -245,12 +247,13 @@ static void
 ngx_http_cache_turbo_body_filter_blob_write(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
     ngx_list_t *headers, u_char *blob, ngx_str_t *ct, size_t hdr_bytes,
-    uint32_t nheaders, time_t ttl, time_t stale_window, time_t sie_window,
+    uint32_t nheaders, uint32_t flags, time_t ttl, time_t stale_window,
+    time_t sie_window,
     ngx_http_cache_turbo_hdr_verdicts_t *verdicts)
 {
     (void) r; (void) clcf; (void) ctx; (void) headers; (void) blob;
     (void) ct; (void) hdr_bytes; (void) nheaders; (void) ttl;
-    (void) stale_window; (void) sie_window; (void) verdicts;
+    (void) flags; (void) stale_window; (void) sie_window; (void) verdicts;
 }
 
 static void
