@@ -532,22 +532,11 @@ ngx_http_cache_turbo_mc_backoff_fail(ngx_http_cache_turbo_mc_op_t *op)
 }
 
 
-/* Open a connection for op and arm the shared write handler. Returns NGX_OK on
- * success (op now owns the connection), NGX_ERROR if it could not start (caller
- * still owns op->pool and must destroy it). */
+/* Check and account backoff before payload construction or connection reuse. */
 static ngx_int_t
-ngx_http_cache_turbo_mc_connect(ngx_http_cache_turbo_mc_op_t *op,
-    ngx_addr_t *addr, void (*read_handler)(ngx_event_t *))
+ngx_http_cache_turbo_mc_check_backoff(ngx_http_cache_turbo_mc_op_t *op,
+    ngx_addr_t *addr)
 {
-    ngx_int_t          rc;
-    ngx_connection_t  *c;
-
-    /* S231: fail fast during an armed backoff window, before even the
-     * keepalive lookup -- same single-choke-point placement and same "a live
-     * pooled connection is unaffected" reasoning as the redis driver's
-     * launch(). This function IS the memcached driver's single connect choke
-     * point (no separate launch() wrapper here), so the check belongs at its
-     * very top. */
     if (op->clcf != NULL
         && ngx_http_cache_turbo_mc_backoff_active(addr,
                op->clcf->redis_connect_backoff))
@@ -561,6 +550,41 @@ ngx_http_cache_turbo_mc_connect(ngx_http_cache_turbo_mc_op_t *op,
         ngx_http_cache_turbo_l2_reason(op,
             NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF);
         ngx_http_cache_turbo_mc_l2_account(op);
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t ngx_http_cache_turbo_mc_connect_impl(
+    ngx_http_cache_turbo_mc_op_t *op,
+    ngx_addr_t *addr, void (*read_handler)(ngx_event_t *),
+    ngx_uint_t backoff_checked);
+
+static ngx_int_t
+ngx_http_cache_turbo_mc_connect(ngx_http_cache_turbo_mc_op_t *op,
+    ngx_addr_t *addr, void (*read_handler)(ngx_event_t *))
+{
+    return ngx_http_cache_turbo_mc_connect_impl(op, addr, read_handler, 0);
+}
+
+
+/* Open a connection for op and arm the shared write handler. Returns NGX_OK on
+ * success (op now owns the connection), NGX_ERROR if it could not start (caller
+ * still owns op->pool and must destroy it). */
+static ngx_int_t
+ngx_http_cache_turbo_mc_connect_impl(ngx_http_cache_turbo_mc_op_t *op,
+    ngx_addr_t *addr, void (*read_handler)(ngx_event_t *),
+    ngx_uint_t backoff_checked)
+{
+    ngx_int_t          rc;
+    ngx_connection_t  *c;
+
+    /* SET has already checked before constructing its payload. */
+    if (!backoff_checked
+        && ngx_http_cache_turbo_mc_check_backoff(op, addr) != NGX_OK)
+    {
         return NGX_ERROR;
     }
 
@@ -721,6 +745,12 @@ ngx_http_cache_turbo_memcached_set(ngx_http_request_t *r,
     pool = op->pool;
     op->is_store = 1;
 
+    /* Account an armed backoff before allocating the SET payload. */
+    if (ngx_http_cache_turbo_mc_check_backoff(op, &clcf->redis_addr) != NGX_OK) {
+        ngx_destroy_pool(pool);
+        return NGX_ERROR;
+    }
+
     keybuf = ngx_pnalloc(pool, clcf->redis_prefix.len + 64);
     if (keybuf == NULL) {
         ngx_destroy_pool(pool);
@@ -747,8 +777,8 @@ ngx_http_cache_turbo_memcached_set(ngx_http_request_t *r,
     b->last = p;
     op->send = b;
 
-    if (ngx_http_cache_turbo_mc_connect(op, &clcf->redis_addr,
-            ngx_http_cache_turbo_mc_read_drain) != NGX_OK)
+    if (ngx_http_cache_turbo_mc_connect_impl(op, &clcf->redis_addr,
+            ngx_http_cache_turbo_mc_read_drain, 1) != NGX_OK)
     {
         ngx_destroy_pool(pool);
         return NGX_ERROR;
