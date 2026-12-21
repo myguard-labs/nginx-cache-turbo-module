@@ -388,7 +388,8 @@ static ngx_int_t ngx_http_cache_turbo_shm_store_locked(
     ngx_http_cache_turbo_zone_t *z, ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash,
     u_char *data, size_t len, time_t fresh_ttl, time_t stale_ttl,
-    ngx_http_cache_turbo_node_t *ctn, ngx_http_cache_turbo_node_t **out_ctn);
+    ngx_uint_t lookup_resolved, ngx_http_cache_turbo_node_t *ctn,
+    ngx_http_cache_turbo_node_t **out_ctn);
 
 /* evict_one/alloc_evict are `static` in the sliced production source. Forward-
  * declare them so the S8 hang test can drive the eviction path directly --
@@ -2124,7 +2125,7 @@ test_hash_crc32_invariant_check(void)
     {
         u_char body[] = "hash-diagnostic-store";
         CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(4),
-                  bogus_hash, body, sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
+                  bogus_hash, body, sizeof(body), 60, 0, 0, NULL, NULL) == NGX_OK,
               "store_locked() must construct a fresh diagnostic fixture");
     }
     CHECK(g_sh.test_hash_crc32_mismatch == 1,
@@ -7000,7 +7001,7 @@ h2_store_during_publication(void *data)
     race->before_bytes = g_sh.used_bytes;
     race->rc = ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, node->key,
                    race->hash, h2_competing_body, sizeof(h2_competing_body) - 1,
-                   41, 61, node, NULL);
+                   41, 61, 1, node, NULL);
     race->resident = node->data;
     race->after_bytes = g_sh.used_bytes;
     race->after_live = ngx_test_slab_live;
@@ -7184,16 +7185,16 @@ test_stats_entries_transitions(void)
     CHECK(g_sh.n_entries == 0, "entries: empty zone starts at zero");
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(0),
                 ngx_crc32_short(mkkey(0), 32), body, sizeof(body), 60, 0,
-                NULL, NULL) == NGX_OK, "entries: successful insert");
+                0, NULL, NULL) == NGX_OK, "entries: successful insert");
     CHECK(g_sh.n_entries == 1, "entries: successful node insert adds exactly one");
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(0),
                 ngx_crc32_short(mkkey(0), 32), body, sizeof(body), 60, 0,
-                NULL, NULL) == NGX_OK, "entries: replacement succeeds");
+                0, NULL, NULL) == NGX_OK, "entries: replacement succeeds");
     CHECK(g_sh.n_entries == 1, "entries: replacement does not add a node");
     ngx_test_slab_fail_after(0);
     CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(0),
               ngx_crc32_short(mkkey(0), 32), body, sizeof(body), 60, 0,
-              NULL, NULL) == NGX_ERROR, "entries: refresh allocation fails");
+              0, NULL, NULL) == NGX_ERROR, "entries: refresh allocation fails");
     CHECK(g_sh.n_entries == 1 && find(0) != NULL,
           "entries: failed detached refresh preserves occupancy");
     ngx_test_slab_fail_after(-1);
@@ -7239,13 +7240,13 @@ test_stats_entries_transitions(void)
     ngx_test_slab_fail_after(1);
     CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(0),
               ngx_crc32_short(mkkey(0), 32), body, sizeof(body), 60, 0,
-              NULL, NULL) == NGX_ERROR, "entries: new body allocation fails");
+              0, NULL, NULL) == NGX_ERROR, "entries: new body allocation fails");
     CHECK(g_sh.n_entries == 0 && g_sh.used_bytes == 0 && find(0) == NULL,
           "entries: failed allocation must not change entries");
     ngx_test_slab_fail_after(0);
     CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(0),
               ngx_crc32_short(mkkey(0), 32), body, sizeof(body), 60, 0,
-              NULL, NULL) == NGX_ERROR, "entries: new node allocation fails");
+              0, NULL, NULL) == NGX_ERROR, "entries: new node allocation fails");
     CHECK(g_sh.n_entries == 0,
           "entries: failed node allocation adds no phantom entry");
     ngx_test_slab_fail_after(-1);
@@ -7253,11 +7254,11 @@ test_stats_entries_transitions(void)
     /* A failed request can evict existing nodes while trying to allocate. */
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(0),
                 ngx_crc32_short(mkkey(0), 32), body, sizeof(body), 60, 0,
-                NULL, NULL) == NGX_OK, "entries: refill before exhausted retry");
+                0, NULL, NULL) == NGX_OK, "entries: refill before exhausted retry");
     ngx_test_slab_fail_after(0);
     CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(1),
               ngx_crc32_short(mkkey(1), 32), body, sizeof(body), 60, 0,
-              NULL, NULL) == NGX_ERROR, "entries: eviction cannot rescue allocator");
+              0, NULL, NULL) == NGX_ERROR, "entries: eviction cannot rescue allocator");
     CHECK(g_sh.n_entries == 0 && find(0) == NULL && find(1) == NULL,
           "entries: failed retry reports post-eviction occupancy");
     ngx_test_slab_fail_after(-1);
@@ -7344,25 +7345,25 @@ test_stats_key_node_telemetry(void)
     /* A failed promotion keeps the node a pending COUNTER. */
     ngx_test_slab_fail_after(0);
     CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(0), body,
-              sizeof(body), 60, 0, NULL, NULL) == NGX_ERROR,
+              sizeof(body), 60, 0, 0, NULL, NULL) == NGX_ERROR,
           "telemetry: promotion body allocation fails");
     ngx_test_slab_fail_after(-1);
     TELE(1, 1, 1, "telemetry: failed promotion leaves the gauge alone");
 
     /* Promotion to a stored entry: gauge -1, node reused. */
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(0), body,
-                sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
+                sizeof(body), 60, 0, 0, NULL, NULL) == NGX_OK,
             "telemetry: promotion stores");
     TELE(0, 1, 1, "telemetry: COUNTER->ENTRY promotion leaves the gauge, "
                   "creation does not move");
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(0), body,
-                sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
+                sizeof(body), 60, 0, 0, NULL, NULL) == NGX_OK,
             "telemetry: entry refresh stores");
     TELE(0, 1, 1, "telemetry: ENTRY refresh moves neither");
 
     /* Plain new entry: created, never pending. */
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(1), body,
-                sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
+                sizeof(body), 60, 0, 0, NULL, NULL) == NGX_OK,
             "telemetry: plain store");
     TELE(0, 2, 2, "telemetry: plain entry is created but not pending");
 
@@ -7385,7 +7386,7 @@ test_stats_key_node_telemetry(void)
                 == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER,
             "telemetry: second stub claim wins");
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(4), body,
-                sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
+                sizeof(body), 60, 0, 0, NULL, NULL) == NGX_OK,
             "telemetry: stub promotion stores");
     TELE(0, 5, 3, "telemetry: stub promotion leaves the gauge, reuses node");
 
@@ -7438,7 +7439,7 @@ test_stats_key_node_telemetry(void)
     REQUIRE(find(1) != NULL, "telemetry: promotion-guard counter resident");
     g_sh.metadata_nodes = 0;
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(1), body,
-                sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
+                sizeof(body), 60, 0, 0, NULL, NULL) == NGX_OK,
             "telemetry: promotion on zeroed gauge stores");
     CHECK(g_sh.metadata_nodes == 0 && ngx_test_alerts == 1,
           "telemetry: unmatched COUNTER->ENTRY does not wrap the gauge");
@@ -7483,7 +7484,7 @@ test_stats_vhost_key_node_attribution(void)
           "attribution: second miss still below min_uses 3");
     ATTR(1, 1, 0, "attribution: count_miss repeat moves neither");
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, &slot_s, KEY(0),
-                body, sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
+                body, sizeof(body), 60, 0, 0, NULL, NULL) == NGX_OK,
             "attribution: counter promotion stores");
     REQUIRE(find(0) != NULL
             && find(0)->kind == NGX_HTTP_CACHE_TURBO_NODE_ENTRY,
@@ -7500,17 +7501,17 @@ test_stats_vhost_key_node_attribution(void)
           "attribution: second claim loses");
     ATTR(2, 2, 0, "attribution: claim repeat moves neither");
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, &slot_s, KEY(1),
-                body, sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
+                body, sizeof(body), 60, 0, 0, NULL, NULL) == NGX_OK,
             "attribution: stub promotion stores");
     ATTR(2, 2, 0, "attribution: stub promotion does not count again");
 
     /* Plain store: new key counts once, refresh does not. */
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, &slot_s, KEY(2),
-                body, sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
+                body, sizeof(body), 60, 0, 0, NULL, NULL) == NGX_OK,
             "attribution: plain store");
     ATTR(3, 3, 0, "attribution: store new key moves zone+slot by 1");
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, &slot_s, KEY(2),
-                body, sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
+                body, sizeof(body), 60, 0, 0, NULL, NULL) == NGX_OK,
             "attribution: entry refresh stores");
     ATTR(3, 3, 0, "attribution: store repeat moves neither");
 
@@ -7533,7 +7534,7 @@ test_stats_vhost_key_node_attribution(void)
 
     /* A second slot is attributed only its own creations. */
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, &slot_t, KEY(5),
-                body, sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
+                body, sizeof(body), 60, 0, 0, NULL, NULL) == NGX_OK,
             "attribution: store through the second slot");
     ATTR(6, 5, 1, "attribution: second slot moves alone beside the zone");
 
@@ -7544,7 +7545,7 @@ test_stats_vhost_key_node_attribution(void)
     zone_reset();
     ATTR(0, 5, 1, "attribution: zone reset leaves the slots alone");
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(0),
-                body, sizeof(body), 60, 0, NULL, NULL) == NGX_OK,
+                body, sizeof(body), 60, 0, 0, NULL, NULL) == NGX_OK,
             "attribution: unbound store");
     ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(1), 3, 0);
     ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, NULL, KEY(2), 600);
@@ -7590,7 +7591,7 @@ stats_failure_store(int keyn)
     ngx_shmtx_lock(&g_pool.mutex);
     rc = ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(keyn),
              ngx_crc32_short(mkkey(keyn), 32), body, sizeof(body), 60, 0,
-             NULL, NULL);
+             0, NULL, NULL);
     ngx_shmtx_unlock(&g_pool.mutex);
     return rc;
 }
