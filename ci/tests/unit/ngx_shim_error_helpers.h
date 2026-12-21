@@ -2,7 +2,11 @@
 #ifndef NGX_CACHE_TURBO_UNIT_SHIM_ERROR_HELPERS_H
 #define NGX_CACHE_TURBO_UNIT_SHIM_ERROR_HELPERS_H
 
+#include <inttypes.h>
+#include <stdarg.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <string.h>
@@ -847,6 +851,7 @@ ngx_http_cache_turbo_redis_launch(ngx_http_cache_turbo_redis_op_t *op,
 static int         ngx_test_encode_fails;
 static int         ngx_test_mc_op_create_fails;
 static int         ngx_test_temp_buf_fails;
+static size_t      ngx_test_temp_buf_calls;
 static ngx_int_t   ngx_test_mc_connect_result;
 static ngx_uint_t  ngx_test_mc_connect_reason;
 static ngx_uint_t  ngx_test_mc_connect_calls;
@@ -859,16 +864,17 @@ ngx_http_cache_turbo_redis_get_reply_max(size_t max_size)
     return max_size + 64;
 }
 
-static size_t
-ngx_http_cache_turbo_redis_key(ngx_str_t *prefix, u_char *key_hash,
-    u_char *buf)
+static u_char *
+ngx_hex_dump(u_char *dst, const u_char *src, size_t len)
 {
-    (void) key_hash;
+    static const char hex[] = "0123456789abcdef";
 
-    memcpy(buf, prefix->data, prefix->len);
-    buf[prefix->len] = 'k';
+    while (len--) {
+        *dst++ = hex[*src >> 4];
+        *dst++ = hex[*src++ & 0x0f];
+    }
 
-    return prefix->len + 1;
+    return dst;
 }
 
 static ngx_buf_t *
@@ -917,10 +923,11 @@ static ngx_buf_t *
 ngx_create_temp_buf(ngx_pool_t *pool, size_t size)
 {
     static ngx_buf_t  b;
-    static u_char     storage[256];
+    static u_char     storage[512];
 
     (void) pool;
 
+    ngx_test_temp_buf_calls++;
     if (ngx_test_temp_buf_fails || size > sizeof(storage)) {
         return NULL;
     }
@@ -1220,17 +1227,49 @@ ngx_time(void)
 static u_char *
 ngx_sprintf(u_char *p, const char *fmt, ...)
 {
-    (void) fmt;
-    *p++ = 'x';
-    return p;
-}
+    va_list args;
+    char text[64];
+    char format[32];
+    const char *size_spec;
+    size_t format_len;
+    int len;
 
-static u_char *
-ngx_http_cache_turbo_l2env_write(u_char *p, const u_char *key)
-{
-    (void) key;
-    memset(p, 0, 36);
-    return p + 36;
+    /* Memcached uses this seam only for dispatch ordering. */
+    if (strncmp(fmt, "set ", 4) == 0) {
+        *p++ = 'x';
+        return p;
+    }
+
+    va_start(args, fmt);
+    if (strcmp(fmt, "%L") == 0) {
+        len = snprintf(text, sizeof(text), "%" PRId64, va_arg(args, int64_t));
+    } else {
+        format_len = strlen(fmt);
+        size_spec = strchr(fmt, '%');
+        if (format_len >= sizeof(format) || size_spec == NULL
+            || strncmp(size_spec, "%uz", 3) != 0
+            || strchr(size_spec + 3, '%') != NULL)
+        {
+            if (fputs("unsupported ngx_sprintf format in error helper shim\n", stderr) == EOF) {
+                abort();
+            }
+            abort();
+        }
+
+        memcpy(format, fmt, format_len + 1);
+        memcpy(format + (size_spec - fmt), "%zu", 3);
+        len = vsnprintf(text, sizeof(text), format, args);
+    }
+    va_end(args);
+
+    if (len < 0 || (size_t) len >= sizeof(text)) {
+        if (fputs("ngx_sprintf output exceeds error helper shim buffer\n", stderr) == EOF) {
+            abort();
+        }
+        abort();
+    }
+
+    return ngx_cpymem(p, text, (size_t) len);
 }
 
 static ngx_int_t
