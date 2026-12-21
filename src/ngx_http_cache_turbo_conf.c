@@ -2983,6 +2983,89 @@ ngx_http_cache_turbo_require_header(ngx_conf_t *cf, ngx_command_t *cmd,
 }
 
 
+static char *
+ngx_http_cache_turbo_bounded_number(ngx_conf_t *cf, ngx_command_t *cmd,
+    ngx_int_t *slot, ngx_int_t min, ngx_int_t max)
+{
+    ngx_str_t  *value = cf->args->elts;
+    ngx_int_t   n;
+
+    if (*slot != NGX_CONF_UNSET) {
+        return "is duplicate";
+    }
+
+    n = ngx_atoi(value[1].data, value[1].len);
+    if (n == NGX_ERROR) {
+        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
+            "%V: bad value \"%V\"", &cmd->name, &value[1]);
+    }
+    if (n < min || n > max) {
+        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
+            "%V \"%V\" is out of range: expected %d..%d",
+            &cmd->name, &value[1], (int) min, (int) max);
+    }
+
+    *slot = n;
+    return NGX_CONF_OK;
+}
+
+
+static char *
+ngx_http_cache_turbo_positive_number(ngx_conf_t *cf, ngx_command_t *cmd,
+    ngx_int_t *slot, ngx_int_t max)
+{
+    ngx_str_t  *value = cf->args->elts;
+    ngx_int_t   n;
+
+    if (*slot != NGX_CONF_UNSET) {
+        return "is duplicate";
+    }
+
+    n = ngx_atoi(value[1].data, value[1].len);
+    if (n == NGX_ERROR || n < 1) {
+        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
+            "%V: bad value \"%V\": expected a positive integer",
+            &cmd->name, &value[1]);
+    }
+    if (n > max) {
+        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
+            "%V: \"%V\" exceeds the maximum of %d",
+            &cmd->name, &value[1], (int) max);
+    }
+
+    *slot = n;
+    return NGX_CONF_OK;
+}
+
+
+static char *
+ngx_http_cache_turbo_zero_or_range(ngx_conf_t *cf, ngx_command_t *cmd,
+    time_t *slot, ngx_int_t max)
+{
+    ngx_str_t  *value = cf->args->elts;
+    ngx_int_t   n;
+
+    if (*slot != NGX_CONF_UNSET) {
+        return "is duplicate";
+    }
+
+    n = ngx_atoi(value[1].data, value[1].len);
+    if (n == NGX_ERROR) {
+        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
+            "%V: bad value \"%V\"", &cmd->name, &value[1]);
+    }
+    /* ngx_atoi rejects negatives, so nonzero values are at least 1. */
+    if (n > max) {
+        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
+            "%V \"%V\" is out of range: expected 0 (off) or 1..%d",
+            &cmd->name, &value[1], (int) max);
+    }
+
+    *slot = (time_t) n;
+    return NGX_CONF_OK;
+}
+
+
 /* cache_turbo_stale_mult N (H5). Range-checked rather than a bare
  * ngx_conf_set_num_slot: ngx_http_cache_turbo_stale_ttl() coerces <= 0 back to
  * the BALANCED default, so an explicit `0` would silently behave as `4` instead
@@ -2992,31 +3075,9 @@ ngx_http_cache_turbo_stale_mult(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
     ngx_http_cache_turbo_loc_conf_t  *clcf = conf;
 
-    ngx_str_t  *value = cf->args->elts;
-    ngx_int_t   n;
-
-    if (clcf->stale_mult_raw != NGX_CONF_UNSET) {
-        return "is duplicate";
-    }
-
-    n = ngx_atoi(value[1].data, value[1].len);
-    if (n == NGX_ERROR) {
-        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
-            "cache_turbo_stale_mult: bad value \"%V\"", &value[1]);
-    }
-
-    if (n < NGX_HTTP_CACHE_TURBO_STALE_MULT_MIN
-        || n > NGX_HTTP_CACHE_TURBO_STALE_MULT_MAX)
-    {
-        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
-            "cache_turbo_stale_mult \"%V\" is out of range: expected %d..%d",
-            &value[1], NGX_HTTP_CACHE_TURBO_STALE_MULT_MIN,
-            NGX_HTTP_CACHE_TURBO_STALE_MULT_MAX);
-    }
-
-    clcf->stale_mult_raw = n;
-
-    return NGX_CONF_OK;
+    return ngx_http_cache_turbo_bounded_number(cf, cmd, &clcf->stale_mult_raw,
+        NGX_HTTP_CACHE_TURBO_STALE_MULT_MIN,
+        NGX_HTTP_CACHE_TURBO_STALE_MULT_MAX);
 }
 
 
@@ -3030,34 +3091,9 @@ ngx_http_cache_turbo_min_uses(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
     ngx_http_cache_turbo_loc_conf_t  *clcf = conf;
 
-    ngx_str_t  *value = cf->args->elts;
-    ngx_int_t   n;
-
-    if (clcf->min_uses_raw != NGX_CONF_UNSET) {
-        return "is duplicate";
-    }
-
-    /* ngx_atoi has no sign handling, so a negative fails here as NGX_ERROR and
-     * surfaces as "bad value" rather than reaching the range check below. The
-     * two diagnostics are deliberately distinct — see the H5 lesson. */
-    n = ngx_atoi(value[1].data, value[1].len);
-    if (n == NGX_ERROR) {
-        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
-            "cache_turbo_min_uses: bad value \"%V\"", &value[1]);
-    }
-
-    if (n < NGX_HTTP_CACHE_TURBO_MIN_USES_MIN
-        || n > NGX_HTTP_CACHE_TURBO_MIN_USES_MAX)
-    {
-        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
-            "cache_turbo_min_uses \"%V\" is out of range: expected %d..%d",
-            &value[1], NGX_HTTP_CACHE_TURBO_MIN_USES_MIN,
-            NGX_HTTP_CACHE_TURBO_MIN_USES_MAX);
-    }
-
-    clcf->min_uses_raw = n;
-
-    return NGX_CONF_OK;
+    return ngx_http_cache_turbo_bounded_number(cf, cmd, &clcf->min_uses_raw,
+        NGX_HTTP_CACHE_TURBO_MIN_USES_MIN,
+        NGX_HTTP_CACHE_TURBO_MIN_USES_MAX);
 }
 
 
@@ -3287,29 +3323,8 @@ ngx_http_cache_turbo_warm_max(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
     ngx_http_cache_turbo_loc_conf_t  *clcf = conf;
 
-    ngx_str_t   *value = cf->args->elts;
-    ngx_int_t    n;
-
-    if (clcf->warm_max != NGX_CONF_UNSET) {
-        return "is duplicate";
-    }
-
-    n = ngx_atoi(value[1].data, value[1].len);
-    if (n == NGX_ERROR || n < 1) {
-        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
-            "cache_turbo_warm_max: bad value \"%V\": expected a positive "
-            "integer", &value[1]);
-    }
-
-    if (n > NGX_HTTP_CACHE_TURBO_WARM_MAX_CEILING) {
-        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
-            "cache_turbo_warm_max: \"%V\" exceeds the maximum of %d",
-            &value[1], NGX_HTTP_CACHE_TURBO_WARM_MAX_CEILING);
-    }
-
-    clcf->warm_max = n;
-
-    return NGX_CONF_OK;
+    return ngx_http_cache_turbo_positive_number(cf, cmd, &clcf->warm_max,
+        NGX_HTTP_CACHE_TURBO_WARM_MAX_CEILING);
 }
 
 
@@ -3681,31 +3696,8 @@ ngx_http_cache_turbo_warm_rate(ngx_conf_t *cf, ngx_command_t *cmd,
 {
     ngx_http_cache_turbo_loc_conf_t  *clcf = conf;
 
-    ngx_str_t  *value = cf->args->elts;
-    ngx_int_t   n;
-
-    if (clcf->warm_rate != NGX_CONF_UNSET) {
-        return "is duplicate";
-    }
-
-    n = ngx_atoi(value[1].data, value[1].len);
-    if (n == NGX_ERROR || n < 1) {
-        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
-            "cache_turbo_warm_rate: bad value \"%V\": expected a positive "
-            "integer", &value[1]);
-    }
-
-    if (n > NGX_HTTP_CACHE_TURBO_WARM_RATE_CEILING) {
-        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
-            "cache_turbo_warm_rate: \"%V\" exceeds the maximum of %d",
-            &value[1], NGX_HTTP_CACHE_TURBO_WARM_RATE_CEILING);
-    }
-
-    clcf->warm_rate = n;
-
-    (void) cmd;
-
-    return NGX_CONF_OK;
+    return ngx_http_cache_turbo_positive_number(cf, cmd, &clcf->warm_rate,
+        NGX_HTTP_CACHE_TURBO_WARM_RATE_CEILING);
 }
 
 
@@ -3724,33 +3716,8 @@ ngx_http_cache_turbo_l2_negative_ttl(ngx_conf_t *cf, ngx_command_t *cmd,
 {
     ngx_http_cache_turbo_loc_conf_t  *clcf = conf;
 
-    ngx_str_t  *value = cf->args->elts;
-    ngx_int_t   n;
-
-    if (clcf->l2_negative_ttl != NGX_CONF_UNSET) {
-        return "is duplicate";
-    }
-
-    n = ngx_atoi(value[1].data, value[1].len);
-    if (n == NGX_ERROR) {
-        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
-            "cache_turbo_l2_negative_ttl: bad value \"%V\"", &value[1]);
-    }
-
-    if (n != 0
-        && (n < NGX_HTTP_CACHE_TURBO_L2_NEG_TTL_MIN
-            || n > NGX_HTTP_CACHE_TURBO_L2_NEG_TTL_MAX))
-    {
-        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
-            "cache_turbo_l2_negative_ttl \"%V\" is out of range: expected 0 "
-            "(off) or %d..%d",
-            &value[1], NGX_HTTP_CACHE_TURBO_L2_NEG_TTL_MIN,
-            NGX_HTTP_CACHE_TURBO_L2_NEG_TTL_MAX);
-    }
-
-    clcf->l2_negative_ttl = (time_t) n;
-
-    return NGX_CONF_OK;
+    return ngx_http_cache_turbo_zero_or_range(cf, cmd, &clcf->l2_negative_ttl,
+        NGX_HTTP_CACHE_TURBO_L2_NEG_TTL_MAX);
 }
 
 
@@ -3773,33 +3740,8 @@ ngx_http_cache_turbo_min_uses_window(ngx_conf_t *cf, ngx_command_t *cmd,
 {
     ngx_http_cache_turbo_loc_conf_t  *clcf = conf;
 
-    ngx_str_t  *value = cf->args->elts;
-    ngx_int_t   n;
-
-    if (clcf->min_uses_window != NGX_CONF_UNSET) {
-        return "is duplicate";
-    }
-
-    n = ngx_atoi(value[1].data, value[1].len);
-    if (n == NGX_ERROR) {
-        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
-            "cache_turbo_min_uses_window: bad value \"%V\"", &value[1]);
-    }
-
-    if (n != 0
-        && (n < NGX_HTTP_CACHE_TURBO_MIN_USES_WINDOW_MIN
-            || n > NGX_HTTP_CACHE_TURBO_MIN_USES_WINDOW_MAX))
-    {
-        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
-            "cache_turbo_min_uses_window \"%V\" is out of range: expected 0 "
-            "(off) or %d..%d",
-            &value[1], NGX_HTTP_CACHE_TURBO_MIN_USES_WINDOW_MIN,
-            NGX_HTTP_CACHE_TURBO_MIN_USES_WINDOW_MAX);
-    }
-
-    clcf->min_uses_window = (time_t) n;
-
-    return NGX_CONF_OK;
+    return ngx_http_cache_turbo_zero_or_range(cf, cmd, &clcf->min_uses_window,
+        NGX_HTTP_CACHE_TURBO_MIN_USES_WINDOW_MAX);
 }
 
 
@@ -3819,34 +3761,8 @@ ngx_http_cache_turbo_vary_marker_revalidate(ngx_conf_t *cf,
 {
     ngx_http_cache_turbo_loc_conf_t  *clcf = conf;
 
-    ngx_str_t  *value = cf->args->elts;
-    ngx_int_t   n;
-
-    if (clcf->vary_marker_revalidate != NGX_CONF_UNSET) {
-        return "is duplicate";
-    }
-
-    n = ngx_atoi(value[1].data, value[1].len);
-    if (n == NGX_ERROR) {
-        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
-            "cache_turbo_vary_marker_revalidate: bad value \"%V\"",
-            &value[1]);
-    }
-
-    if (n != 0
-        && (n < NGX_HTTP_CACHE_TURBO_VARY_MARKER_REVALIDATE_MIN
-            || n > NGX_HTTP_CACHE_TURBO_VARY_MARKER_REVALIDATE_MAX))
-    {
-        return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
-            "cache_turbo_vary_marker_revalidate \"%V\" is out of range: "
-            "expected 0 (off) or %d..%d",
-            &value[1], NGX_HTTP_CACHE_TURBO_VARY_MARKER_REVALIDATE_MIN,
-            NGX_HTTP_CACHE_TURBO_VARY_MARKER_REVALIDATE_MAX);
-    }
-
-    clcf->vary_marker_revalidate = (time_t) n;
-
-    return NGX_CONF_OK;
+    return ngx_http_cache_turbo_zero_or_range(cf, cmd, &clcf->vary_marker_revalidate,
+        NGX_HTTP_CACHE_TURBO_VARY_MARKER_REVALIDATE_MAX);
 }
 
 
