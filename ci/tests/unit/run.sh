@@ -211,6 +211,11 @@ bash "$DIR/extract_error_helpers.sh"
 ASAN_OPTIONS=detect_leaks=1 "$DIR/test_error_helpers.san"
 bash "$DIR/check_error_helpers_control.sh"
 
+# --- L2 connect backoff table policy -------------------------------------
+# shellcheck disable=SC2086
+"$CC" $CFLAGS "$DIR/test_l2_backoff.c" -o "$DIR/test_l2_backoff"
+"$DIR/test_l2_backoff"
+
 # --- breaker retry-attempt accounting ------------------------------------
 # Exercise the production request-state walker directly. The current/final
 # attempt is handled by the filter caller and must never be counted twice.
