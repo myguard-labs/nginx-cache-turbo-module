@@ -837,8 +837,7 @@ ngx_http_cache_turbo_merge_presets(ngx_http_cache_turbo_loc_conf_t *conf,
         ngx_int_t                          p;
         const ngx_http_cache_turbo_band_t  *band;
 
-        p = (conf->preset == NGX_CONF_UNSET)
-                ? NGX_HTTP_CACHE_TURBO_PRESET_DEFAULT : conf->preset;
+        p = ngx_http_cache_turbo_selected_preset(conf);
         band = &ngx_http_cache_turbo_bands[p];
 
         ngx_conf_merge_sec_value(conf->valid_raw, prev->valid_raw,
@@ -1182,9 +1181,7 @@ ngx_http_cache_turbo_merge_breaker_policy_warn(ngx_conf_t *cf,
              * compare UNSET == UNSET and wrongly look identical, while a
              * spurious -1 could reach the log format string. */
             time_t  eff_retry_after =
-                (conf->breaker_retry_after != NGX_CONF_UNSET)
-                ? conf->breaker_retry_after
-                : conf->breaker_open;
+                ngx_http_cache_turbo_selected_retry_after(conf);
 
             if (!zctx->policy_seen) {
                 zctx->policy_seen         = 1;

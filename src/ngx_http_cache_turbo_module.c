@@ -1191,8 +1191,7 @@ ngx_http_cache_turbo_effective_beta(ngx_http_cache_turbo_loc_conf_t *clcf,
         return clcf->beta;
     }
 
-    p = (clcf->preset == NGX_CONF_UNSET)
-            ? NGX_HTTP_CACHE_TURBO_PRESET_DEFAULT : clcf->preset;
+    p = ngx_http_cache_turbo_selected_preset(clcf);
     band = &ngx_http_cache_turbo_bands[p];
 
     if (ab < band->beta_min) {

@@ -453,6 +453,60 @@ class Settings(CacheFixture):
         self.assertEqual(check.returncode, 0, check.stderr)
         self.assertNotIn("[warn]", check.stderr)
 
+    def test_C4_preset_inheritance(self):
+        proxy = f"proxy_pass http://127.0.0.1:{self.origin.server_port};"
+        self.start(f"""
+            cache_turbo_preset conservative;
+            add_header X-Beta $cache_turbo_beta always;
+            location /inherited/ {{ {proxy} }}
+            location /override/ {{ cache_turbo_preset aggressive; {proxy} }}
+            location /explicit/ {{ cache_turbo_beta 700; {proxy} }}
+        """)
+        for path, beta in (("/inherited/a", "500"),
+                           ("/override/a", "3000"),
+                           ("/explicit/a", "700")):
+            with self.subTest(path=path):
+                status, _, headers = self.get(path)
+                self.assertEqual(status, 200)
+                self.assertEqual(headers["X-Beta"], beta)
+
+    def test_C4_preset_default(self):
+        self.start("add_header X-Beta $cache_turbo_beta always;")
+        status, _, headers = self.get("/default")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["X-Beta"], "1000")
+
+    def _retry_after_inheritance(self, parent, child, expected):
+        self.start(f"""
+            cache_turbo_breaker on;
+            cache_turbo_breaker_threshold 1;
+            cache_turbo_breaker_open 17s;
+            {parent}
+            location /child/ {{ {child} proxy_pass http://127.0.0.1:{self.origin.server_port}; }}
+        """)
+        self.origin.down = True
+        status, _, _ = self.get("/child/trip")
+        self.assertEqual(status, 503)
+        self.assertEqual(self.origin.calls["/child/trip"], 1)
+        status, _, headers = self.get("/child/cold")
+        self.assertEqual(status, 503)
+        self.assertEqual(self.origin.calls["/child/cold"], 0)
+        self.assertEqual(headers.get("Retry-After"), expected)
+
+    def test_C4_retry_after_inherited(self):
+        self._retry_after_inheritance("cache_turbo_breaker_retry_after 7s;", "", "7")
+
+    def test_C4_retry_after_override(self):
+        self._retry_after_inheritance("cache_turbo_breaker_retry_after 7s;",
+                                      "cache_turbo_breaker_retry_after 9s;", "9")
+
+    def test_C4_retry_after_default(self):
+        self._retry_after_inheritance("", "cache_turbo_breaker_open 13s;", "13")
+
+    def test_C4_retry_after_zero(self):
+        self._retry_after_inheritance("cache_turbo_breaker_retry_after 7s;",
+                                      "cache_turbo_breaker_retry_after 0;", None)
+
     def test_C4_numeric_limits(self):
         for name, low, high in [
             ("min_uses", 1, 32),
