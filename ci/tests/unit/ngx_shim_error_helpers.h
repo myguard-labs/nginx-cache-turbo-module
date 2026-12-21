@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/types.h>
+#include <time.h>
 
 typedef intptr_t       ngx_int_t;
 typedef uintptr_t      ngx_uint_t;
@@ -767,6 +768,7 @@ ngx_pool_cleanup_add(ngx_pool_t *pool, size_t size)
 /* The op the extracted scan_del builds. op_create is stubbed rather than
  * extracted: it only wraps ngx_create_pool + ngx_pcalloc, and the test needs a
  * STABLE op address to assert cln->data against. */
+static ngx_http_cache_turbo_vhost_slot_t *ngx_test_set_vhost;
 static ngx_http_cache_turbo_redis_op_t  ngx_test_scan_op;
 static int                              ngx_test_op_create_fails;
 
@@ -782,6 +784,7 @@ ngx_http_cache_turbo_redis_op_create(ngx_http_cache_turbo_loc_conf_t *clcf)
     memset(&ngx_test_scan_op, 0, sizeof(ngx_test_scan_op));
     ngx_test_scan_op.pool = &op_pool;
     ngx_test_scan_op.rpool = &op_pool;
+    ngx_test_scan_op.vhost = ngx_test_set_vhost;
     ngx_test_scan_op.timeout = clcf->redis_timeout;
 
     return &ngx_test_scan_op;
@@ -905,6 +908,7 @@ ngx_http_cache_turbo_mc_op_create(ngx_http_cache_turbo_loc_conf_t *clcf)
     memset(&ngx_test_mc_get_op, 0, sizeof(ngx_test_mc_get_op));
     ngx_test_mc_get_op.pool = &op_pool;
     ngx_test_mc_get_op.clcf = clcf;
+    ngx_test_mc_get_op.vhost = ngx_test_set_vhost;
 
     return &ngx_test_mc_get_op;
 }
@@ -1183,5 +1187,73 @@ ngx_http_cache_turbo_redis_pool_blocks(ngx_pool_t *pool)
 #define CT_PARK_ENTER(r, op)
 #define CT_PARK_CHECK(r, op, site, drop)
 #define CT_PARK_TEST_STALE(r, op)
+
+/* SET ordering test collaborators; real SET and backoff helpers are extracted. */
+#define NGX_INT64_LEN 32
+#define NGX_TIME_T_LEN 32
+#define NGX_SIZE_T_LEN 32
+#define NGX_HTTP_CACHE_TURBO_MC_MAX_VALUE (1024 * 1024)
+static ngx_uint_t ngx_test_set_armed, ngx_test_set_dispatches;
+static ngx_atomic_t ngx_http_cache_turbo_redis_test_backoff_skips;
+static ngx_atomic_t ngx_http_cache_turbo_mc_test_backoff_skips;
+static ngx_int_t ngx_test_set_dispatch_result;
+static ngx_int_t
+ngx_http_cache_turbo_redis_backoff_active(ngx_addr_t *addr, ngx_msec_t delay)
+{
+    (void) addr;
+    return delay && ngx_test_set_armed;
+}
+
+static ngx_int_t
+ngx_http_cache_turbo_mc_backoff_active(ngx_addr_t *addr, ngx_msec_t delay)
+{
+    (void) addr;
+    return delay && ngx_test_set_armed;
+}
+
+static time_t
+ngx_time(void)
+{
+    return 100000;
+}
+
+static u_char *
+ngx_sprintf(u_char *p, const char *fmt, ...)
+{
+    (void) fmt;
+    *p++ = 'x';
+    return p;
+}
+
+static u_char *
+ngx_http_cache_turbo_l2env_write(u_char *p, const u_char *key)
+{
+    (void) key;
+    memset(p, 0, 36);
+    return p + 36;
+}
+
+static ngx_int_t
+ngx_http_cache_turbo_redis_launch_impl(ngx_http_cache_turbo_redis_op_t *op,
+    ngx_http_cache_turbo_loc_conf_t *clcf, void (*handler)(ngx_event_t *),
+    ngx_uint_t checked)
+{
+    (void) clcf; (void) handler;
+    if (op->send && checked) {
+        ngx_test_set_dispatches++;
+    }
+    return ngx_test_set_dispatch_result;
+}
+
+static ngx_int_t
+ngx_http_cache_turbo_mc_connect_impl(ngx_http_cache_turbo_mc_op_t *op,
+    ngx_addr_t *addr, void (*handler)(ngx_event_t *), ngx_uint_t checked)
+{
+    (void) addr; (void) handler;
+    if (op->send && checked) {
+        ngx_test_set_dispatches++;
+    }
+    return ngx_test_set_dispatch_result;
+}
 
 #endif

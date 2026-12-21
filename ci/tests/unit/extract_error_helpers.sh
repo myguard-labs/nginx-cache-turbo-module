@@ -186,6 +186,15 @@ extract_l2env_defines() {
 		extract_function "$PURGE_SRC" 'static void' "$fn"
 		printf '\n'
 	done
+	printf '#pragma GCC diagnostic push\n#pragma GCC diagnostic ignored "-Wunused-parameter"\n#define NGX_HTTP_CACHE_TURBO_TEST_FAULTS 1\n'
+	extract_function "$REDIS_SRC" 'static ngx_int_t' ngx_http_cache_turbo_redis_check_backoff
+	printf '\n'
+	extract_function "$REDIS_SRC" 'ngx_int_t' ngx_http_cache_turbo_redis_set
+	printf '\n'
+	extract_function "$MC_SRC" 'static ngx_int_t' ngx_http_cache_turbo_mc_check_backoff
+	printf '\n'
+	extract_function "$MC_SRC" 'static ngx_int_t' ngx_http_cache_turbo_memcached_set
+	printf '\n#undef NGX_HTTP_CACHE_TURBO_TEST_FAULTS\n#pragma GCC diagnostic pop\n'
 	printf '#line 1 "%s"\n' "$DIR/test_error_helpers.c"
 } >"$OUT"
 

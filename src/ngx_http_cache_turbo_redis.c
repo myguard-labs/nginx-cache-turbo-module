@@ -1200,29 +1200,12 @@ ngx_http_cache_turbo_redis_preamble(ngx_pool_t *pool,
 }
 
 
-/* Wire op->command (the real RESP op, already in op->send) + the AUTH/SELECT
- * preamble, then connect. The write path sends the preamble first (if any),
- * consumes its replies, then sends the command and installs read_handler. */
+/* Check and account backoff before payload construction or connection reuse. */
 static ngx_int_t
-ngx_http_cache_turbo_redis_launch(ngx_http_cache_turbo_redis_op_t *op,
-    ngx_http_cache_turbo_loc_conf_t *clcf, void (*read_handler)(ngx_event_t *))
+ngx_http_cache_turbo_redis_check_backoff(ngx_http_cache_turbo_redis_op_t *op,
+    ngx_http_cache_turbo_loc_conf_t *clcf)
 {
-    ngx_connection_t  *c;
-    ngx_int_t          rc;
-
     op->clcf = clcf;
-    op->command = op->send;
-    op->read_handler = read_handler;
-
-    /* S231: fail fast during an armed backoff window instead of paying a
-     * fresh connect() attempt on every request while this peer is known-down.
-     * Checked BEFORE the keepalive lookup so the two never race: a pooled
-     * idle connection that is still genuinely alive gets drained by ordinary
-     * traffic and eventually reaped by its own keepalive_timeout even while
-     * backoff is armed (nothing here closes it), but a fresh op does not go
-     * looking for one -- keeping one single choke point for the fail-fast
-     * check, and matching "connect failure only" scope: backoff never claims
-     * a live pooled connection is down. */
     if (ngx_http_cache_turbo_redis_backoff_active(&clcf->redis_addr,
             clcf->redis_connect_backoff))
     {
@@ -1233,6 +1216,45 @@ ngx_http_cache_turbo_redis_launch(ngx_http_cache_turbo_redis_op_t *op,
         ngx_http_cache_turbo_l2_reason(op,
             NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF);
         ngx_http_cache_turbo_redis_l2_account(op);
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t ngx_http_cache_turbo_redis_launch_impl(
+    ngx_http_cache_turbo_redis_op_t *op,
+    ngx_http_cache_turbo_loc_conf_t *clcf, void (*read_handler)(ngx_event_t *),
+    ngx_uint_t backoff_checked);
+
+static ngx_int_t
+ngx_http_cache_turbo_redis_launch(ngx_http_cache_turbo_redis_op_t *op,
+    ngx_http_cache_turbo_loc_conf_t *clcf, void (*read_handler)(ngx_event_t *))
+{
+    return ngx_http_cache_turbo_redis_launch_impl(op, clcf, read_handler, 0);
+}
+
+
+/* Wire op->command (the real RESP op, already in op->send) + the AUTH/SELECT
+ * preamble, then connect. The write path sends the preamble first (if any),
+ * consumes its replies, then sends the command and installs read_handler. */
+static ngx_int_t
+ngx_http_cache_turbo_redis_launch_impl(ngx_http_cache_turbo_redis_op_t *op,
+    ngx_http_cache_turbo_loc_conf_t *clcf, void (*read_handler)(ngx_event_t *),
+    ngx_uint_t backoff_checked)
+{
+    ngx_connection_t  *c;
+    ngx_int_t          rc;
+
+    op->clcf = clcf;
+    op->command = op->send;
+    op->read_handler = read_handler;
+
+    /* SET has already checked before constructing its payload. */
+    if (!backoff_checked
+        && ngx_http_cache_turbo_redis_check_backoff(op, clcf) != NGX_OK)
+    {
         return NGX_ERROR;
     }
 
@@ -1466,6 +1488,12 @@ ngx_http_cache_turbo_redis_set(ngx_http_request_t *r,
     pool = op->pool;
     op->is_store = 1;
 
+    /* Account an armed backoff before allocating the SET payload. */
+    if (ngx_http_cache_turbo_redis_check_backoff(op, clcf) != NGX_OK) {
+        ngx_destroy_pool(pool);
+        return NGX_ERROR;
+    }
+
     /* Copy the blob out of the request pool: this op may outlive the request.
      * GET-WRONG-KEY: the same buffer carries the key-binding envelope first. */
     blobcopy = ngx_pnalloc(pool, NGX_HTTP_CACHE_TURBO_L2ENV_LEN + blob_len);
@@ -1496,8 +1524,8 @@ ngx_http_cache_turbo_redis_set(ngx_http_request_t *r,
         return NGX_ERROR;
     }
 
-    if (ngx_http_cache_turbo_redis_launch(op, clcf,
-            ngx_http_cache_turbo_redis_read_drain) != NGX_OK)
+    if (ngx_http_cache_turbo_redis_launch_impl(op, clcf,
+            ngx_http_cache_turbo_redis_read_drain, 1) != NGX_OK)
     {
         ngx_destroy_pool(pool);
         return NGX_ERROR;

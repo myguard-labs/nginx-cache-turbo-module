@@ -3653,6 +3653,71 @@ test_l2_get_launch_outcomes(void)
 }
 
 
+static void
+test_set_backoff_order(void)
+{
+    ngx_http_cache_turbo_loc_conf_t clcf;
+    ngx_http_cache_turbo_vhost_slot_t vhost;
+    struct {
+        ngx_int_t (*set)(ngx_http_request_t *, ngx_http_cache_turbo_loc_conf_t *,
+                         u_char *, u_char *, size_t, time_t, time_t);
+        ngx_atomic_t *vhost_backoff;
+        ngx_atomic_t *driver_skips;
+    } cases[] = {
+        { ngx_http_cache_turbo_redis_set, &vhost.redis.backoff,
+          &ngx_http_cache_turbo_redis_test_backoff_skips },
+        { ngx_http_cache_turbo_memcached_set, &vhost.memcached.backoff,
+          &ngx_http_cache_turbo_mc_test_backoff_skips }
+    };
+    u_char key[32] = {0}, blob[8] = {0};
+    ngx_int_t rc;
+    int mc;
+
+    ngx_http_cache_turbo_mc_op_t no_config = {0};
+    ngx_addr_t addr = {0};
+
+    CHECK(ngx_http_cache_turbo_mc_check_backoff(&no_config, &addr) == NGX_OK,
+          "memcached operation without config must not claim backoff");
+    for (mc = 0; mc < 2; mc++) {
+        reset_observations();
+        memset(&clcf, 0, sizeof(clcf));
+        memset(&vhost, 0, sizeof(vhost));
+        ngx_test_set_vhost = &vhost;
+        ngx_http_cache_turbo_redis_test_backoff_skips = 0;
+        ngx_http_cache_turbo_mc_test_backoff_skips = 0;
+        clcf.redis_enable = 1;
+        clcf.redis_connect_backoff = 100;
+        ngx_str_set(&clcf.redis_prefix, "ct:");
+        ngx_test_set_armed = 1;
+        ngx_test_set_dispatches = 0;
+        ngx_test_set_dispatch_result = NGX_OK;
+        rc = cases[mc].set(NULL, &clcf, key, blob, sizeof(blob), 1, 1);
+        CHECK(rc == NGX_ERROR && ngx_test_pnalloc_used == 0
+              && ngx_test_set_dispatches == 0,
+              "armed SET must skip payload allocation and dispatch");
+        CHECK(ngx_test_l2_store_failed_calls == 1
+              && ngx_test_l2_store_failed_reason == NGX_HTTP_CACHE_TURBO_L2_REASON_BACKOFF
+              && ngx_test_destroy_pool_calls == 1,
+              "armed SET must account backoff once and release its pool");
+        CHECK(*cases[mc].vhost_backoff == 1
+              && *cases[mc].driver_skips == 1,
+              "armed SET must count one driver and vhost backoff");
+        ngx_test_set_armed = 0;
+        rc = cases[mc].set(NULL, &clcf, key, blob, sizeof(blob), 1, 1);
+        CHECK(rc == NGX_OK && ngx_test_pnalloc_used != 0
+              && ngx_test_set_dispatches == 1,
+              "inactive SET must build its payload and dispatch");
+        ngx_test_set_armed = 1;
+        clcf.redis_connect_backoff = 0;
+        ngx_test_set_dispatch_result = NGX_ERROR;
+        rc = cases[mc].set(NULL, &clcf, key, blob, sizeof(blob), 1, 1);
+        CHECK(rc == NGX_ERROR && ngx_test_set_dispatches == 2
+              && ngx_test_destroy_pool_calls == 2,
+              "zero backoff must dispatch and failed launch must free pool");
+        ngx_test_set_vhost = NULL;
+    }
+}
+
 int
 main(void)
 {
@@ -3681,6 +3746,7 @@ main(void)
     test_l2_backend_redis();
     test_redis_detached_walk_counts_nothing();
     test_l2_get_launch_outcomes();
+    test_set_backoff_order();
 
     (void) fprintf(stderr, "terminal error compositions: %d failures\n",
                    failures);
