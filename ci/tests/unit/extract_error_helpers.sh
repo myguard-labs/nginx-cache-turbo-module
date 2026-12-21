@@ -105,6 +105,16 @@ extract_l2env_defines() {
 		extract_function "$MC_SRC" 'static void' "$fn"
 		printf '\n'
 	done
+	awk -v source_name="$MC_SRC" '
+        /^#define NGX_HTTP_CACHE_TURBO_MC_MAX_(VALUE|REPLY)[[:space:]]/ {
+            printf "#line %d \"%s\"\n", NR, source_name
+            emit = 1
+        }
+        emit { print; emit = /\\$/ }
+    ' "$MC_SRC"
+	printf '\n'
+	extract_function "$MC_SRC" 'static ngx_int_t' ngx_http_cache_turbo_mc_fill
+	printf '\n'
 	# CT-SSCAN-TERMINATE-LEAK: the real tagpurge and await-token definitions,
 	# lifted verbatim from the header. The awaited UNLINK's completion in
 	# purge.c is extracted below and reads both; copying their fields by hand
@@ -139,6 +149,8 @@ extract_l2env_defines() {
 	extract_function "$REDIS_SRC" 'static ngx_int_t' \
 		ngx_http_cache_turbo_redis_error_line_ready
 	printf '\n'
+	# Keep the existing SSCAN reader tests in control of the fill result.
+	printf '#define ngx_http_cache_turbo_redis_fill ngx_test_redis_fill\n'
 	for fn in \
 		ngx_http_cache_turbo_redis_backoff_fail \
 		ngx_http_cache_turbo_redis_read_drain \
@@ -154,6 +166,9 @@ extract_l2env_defines() {
 		extract_function "$REDIS_SRC" 'static void' "$fn"
 		printf '\n'
 	done
+	printf '#undef ngx_http_cache_turbo_redis_fill\n'
+	extract_function "$REDIS_SRC" 'static ngx_int_t' ngx_http_cache_turbo_redis_fill
+	printf '\n'
 	# CT-SCANDEL-TERMINATE-LEAK: the SCAN-del walk's entry point. Non-static
 	# and ngx_int_t, so it needs its own extraction, and it must follow
 	# walk_detach, whose address it registers. Extracting it rather than
@@ -223,11 +238,13 @@ for symbol in \
 	ngx_http_cache_turbo_mc_backoff_fail \
 	ngx_http_cache_turbo_mc_write \
 	ngx_http_cache_turbo_mc_read_drain \
+	ngx_http_cache_turbo_mc_fill \
 	ngx_http_cache_turbo_mc_get_finish \
 	ngx_http_cache_turbo_mc_op_fail \
 	ngx_http_cache_turbo_mc_l2_account \
 	ngx_http_cache_turbo_redis_backoff_fail \
 	ngx_http_cache_turbo_redis_read_drain \
+	ngx_http_cache_turbo_redis_fill \
 	ngx_http_cache_turbo_redis_walk_detach \
 	ngx_http_cache_turbo_redis_walk_disarm_conn \
 	ngx_http_cache_turbo_redis_error_reason \

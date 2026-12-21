@@ -3408,7 +3408,7 @@ ngx_http_cache_turbo_redis_pool_blocks(ngx_pool_t *pool)
 
 /*
  * Append one recv() of reply bytes into op->rbuf, growing it (bounded by
- * MAX_REPLY) when full. Shared by the GET / SMEMBERS / SCAN readers so the
+ * reply_max) when full. Shared by the GET / SCAN / SSCAN readers so the
  * grow + recv + event-rearm boilerplate lives in one place. Returns:
  *   NGX_OK    - op->rlen advanced by the bytes read; caller should re-parse
  *   NGX_AGAIN - nothing readable yet, read event re-armed; caller must return
@@ -3441,6 +3441,7 @@ ngx_http_cache_turbo_redis_fill(ngx_http_cache_turbo_redis_op_t *op,
             return NGX_ERROR;
         }
         ngx_memcpy(nbuf, op->rbuf, op->rlen);
+        (void) ngx_pfree(op->rpool, op->rbuf);
         op->rbuf = nbuf;
         op->rcap = ncap;
     }

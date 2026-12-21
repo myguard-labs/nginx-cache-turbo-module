@@ -308,6 +308,7 @@ typedef struct {
      * its connect; present so it compiles against the mock op unchanged. */
     ngx_pool_t                       *pool;
     u_char                           *rbuf;
+    size_t                            rlen;
     size_t                            rcap;
     ngx_str_t                         key;
     ngx_pool_cleanup_t               *req_cln;
@@ -694,6 +695,18 @@ ngx_destroy_pool(ngx_pool_t *pool)
 static int     ngx_test_pnalloc_fails;
 static size_t  ngx_test_pnalloc_used;
 
+/* The growth fixtures use individually releasable allocations. Record their
+ * owners so a free through the operation pool cannot release a scan buffer. */
+static struct {
+    ngx_pool_t  *pool;
+    void        *data;
+    size_t       size;
+} ngx_test_growth_allocations[3];
+static int     ngx_test_track_growth;
+static size_t  ngx_test_growth_allocs;
+static size_t  ngx_test_growth_frees;
+static size_t  ngx_test_growth_live_bytes;
+
 static void *
 ngx_pnalloc(ngx_pool_t *pool, size_t size)
 {
@@ -702,7 +715,27 @@ ngx_pnalloc(ngx_pool_t *pool, size_t size)
      * (CT-STATS-OUTCOMES-L2). */
     static u_char storage[32 * 1024];
 
-    (void) pool;
+    if (ngx_test_track_growth) {
+        size_t  i = ngx_test_growth_allocs;
+        void   *data;
+
+        if (ngx_test_pnalloc_fails
+            || i == sizeof(ngx_test_growth_allocations)
+                    / sizeof(ngx_test_growth_allocations[0]))
+        {
+            return NULL;
+        }
+        data = malloc(size);
+        if (data == NULL) {
+            return NULL;
+        }
+        ngx_test_growth_allocations[i].pool = pool;
+        ngx_test_growth_allocations[i].data = data;
+        ngx_test_growth_allocations[i].size = size;
+        ngx_test_growth_allocs++;
+        ngx_test_growth_live_bytes += size;
+        return data;
+    }
 
     if (ngx_test_pnalloc_fails
         || size > sizeof(storage) - ngx_test_pnalloc_used)
@@ -713,6 +746,26 @@ ngx_pnalloc(ngx_pool_t *pool, size_t size)
     ngx_test_pnalloc_used += size;
 
     return storage + ngx_test_pnalloc_used - size;
+}
+
+static ngx_int_t
+ngx_pfree(ngx_pool_t *pool, void *data)
+{
+    size_t  i;
+
+    for (i = 0; i < ngx_test_growth_allocs; i++) {
+        if (ngx_test_growth_allocations[i].pool == pool
+            && ngx_test_growth_allocations[i].data == data)
+        {
+            ngx_test_growth_live_bytes -= ngx_test_growth_allocations[i].size;
+            ngx_test_growth_frees++;
+            free(data);
+            ngx_test_growth_allocations[i].data = NULL;
+            return NGX_OK;
+        }
+    }
+
+    return NGX_DECLINED;
 }
 
 /* CT-SCANDEL-TERMINATE-LEAK scaffolding: the three collaborators the extracted
@@ -1132,7 +1185,7 @@ ngx_http_cache_turbo_redis_frame(u_char *p, u_char *end, size_t room,
 }
 
 static ngx_int_t
-ngx_http_cache_turbo_redis_fill(ngx_http_cache_turbo_redis_op_t *op,
+ngx_test_redis_fill(ngx_http_cache_turbo_redis_op_t *op,
     ngx_event_t *rev)
 {
     (void) op;

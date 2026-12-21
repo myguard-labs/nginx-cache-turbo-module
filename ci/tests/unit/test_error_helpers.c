@@ -3825,6 +3825,187 @@ test_redis_set_frame_errors(void)
     }
 }
 
+static void
+start_growth_fixture(void)
+{
+    reset_observations();
+    ngx_test_track_growth = 1;
+    ngx_test_growth_allocs = 0;
+    ngx_test_growth_frees = 0;
+    ngx_test_growth_live_bytes = 0;
+}
+
+static void
+finish_growth_fixture(void)
+{
+    size_t  i;
+
+    for (i = 0; i < ngx_test_growth_allocs; i++) {
+        free(ngx_test_growth_allocations[i].data);
+        ngx_test_growth_allocations[i].data = NULL;
+    }
+    ngx_test_growth_allocs = 0;
+    ngx_test_track_growth = 0;
+}
+
+static void
+script_fragment(const u_char *reply, size_t offset, size_t length)
+{
+    test_recv_data = reply + offset;
+    test_recv_len = length;
+    test_recv_result = (ssize_t) length;
+}
+
+static void
+test_P3_redis_release_growth_buffers(ngx_uint_t scan)
+{
+    static const u_char get_reply[] = "$16\r\n0123456789abcdef\r\n";
+    static const u_char scan_reply[] = "*2\r\n$1\r\n0\r\n*1\r\n$3\r\nkey\r\n";
+    const u_char *reply = scan ? scan_reply : get_reply;
+    const size_t  len = scan ? sizeof(scan_reply) - 1 : sizeof(get_reply) - 1;
+    ngx_pool_t  pool = {0}, page = {0};
+    ngx_http_cache_turbo_redis_op_t op = {
+        .pool = &pool, .rpool = scan ? &page : &pool,
+        .rcap = 8, .reply_max = len, .is_scan = scan
+    };
+    ngx_connection_t  c = { .recv = scripted_recv };
+    ngx_event_t       rev = { .data = &c };
+    u_char           *initial;
+
+    start_growth_fixture();
+    initial = ngx_pnalloc(op.rpool, op.rcap);
+    CHECK(initial != NULL, "Redis growth fixture needs an initial buffer");
+    if (initial == NULL) {
+        finish_growth_fixture();
+        return;
+    }
+    op.rbuf = initial;
+
+    script_fragment(reply, 0, 3);
+    CHECK(ngx_http_cache_turbo_redis_fill(&op, &rev) == NGX_OK,
+          "Redis must receive the first fragment");
+    script_fragment(reply, 3, 5);
+    CHECK(ngx_http_cache_turbo_redis_fill(&op, &rev) == NGX_OK,
+          "Redis must fill the initial buffer without replacing it");
+
+    test_recv_result = NGX_AGAIN;
+    ngx_test_pnalloc_fails = 1;
+    CHECK(ngx_http_cache_turbo_redis_fill(&op, &rev) == NGX_ERROR
+          && op.reason == NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER
+          && op.rbuf == initial && op.rcap == 8 && op.rlen == 8
+          && memcmp(op.rbuf, reply, 8) == 0
+          && ngx_test_growth_allocs == 1 && ngx_test_growth_frees == 0,
+          "Redis allocation failure must retain the full original buffer");
+    ngx_test_pnalloc_fails = 0;
+    op.reason = 0;
+    op.frame_off = scan ? 4 : 0;
+
+    script_fragment(reply, 8, 8);
+    CHECK(ngx_http_cache_turbo_redis_fill(&op, &rev) == NGX_OK
+          && op.rlen == 16 && op.rcap == 16 && memcmp(op.rbuf, reply, 16) == 0,
+          "Redis first growth must preserve all accumulated bytes");
+    CHECK(ngx_test_growth_allocs == 2 && ngx_test_growth_frees == 1
+          && ngx_test_growth_live_bytes == 16,
+          "Redis first growth must release the old buffer through its owner");
+
+    script_fragment(reply, 16, len - 16);
+    CHECK(ngx_http_cache_turbo_redis_fill(&op, &rev) == NGX_OK
+          && op.rlen == len && op.rcap == len && memcmp(op.rbuf, reply, len) == 0,
+          "Redis capped growth must preserve the complete reply");
+    CHECK(ngx_test_growth_allocs == 3 && ngx_test_growth_frees == 2
+          && ngx_test_growth_live_bytes == len,
+          "Redis capped growth must leave only the current buffer live");
+    CHECK(op.pool == &pool && op.rpool == (scan ? &page : &pool)
+          && op.frame_off == (scan ? 4U : 0U)
+          && ngx_test_destroy_pool_calls == 0,
+          "Redis growth must preserve the page owner and framing offset");
+
+    test_recv_result = NGX_AGAIN;
+    CHECK(ngx_http_cache_turbo_redis_fill(&op, &rev) == NGX_ERROR
+          && op.reason == NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL
+          && op.rlen == len && memcmp(op.rbuf, reply, len) == 0
+          && ngx_test_growth_allocs == 3 && ngx_test_growth_frees == 2,
+          "Redis must stop at the reply cap with the current buffer live");
+    finish_growth_fixture();
+}
+
+static void
+test_P3_memcached_release_growth_buffers(void)
+{
+    static const char header[] = "VALUE cache 0 1048575\r\n";
+    static const char tail[] = "\r\nEND\r\n";
+    static u_char reply[sizeof(header) - 1 + 1048575 + sizeof(tail) - 1];
+    const size_t  first = NGX_HTTP_CACHE_TURBO_MC_MAX_REPLY / 3;
+    ngx_pool_t  pool = {0};
+    ngx_http_cache_turbo_mc_op_t op = { .pool = &pool, .rcap = first };
+    ngx_connection_t  c = { .recv = scripted_recv };
+    ngx_event_t       rev = { .data = &c };
+    u_char           *initial;
+    size_t            i;
+
+    memcpy(reply, header, sizeof(header) - 1);
+    for (i = sizeof(header) - 1; i < sizeof(reply) - sizeof(tail) + 1; i++) {
+        reply[i] = (u_char) (i % 251);
+    }
+    memcpy(reply + sizeof(reply) - sizeof(tail) + 1, tail, sizeof(tail) - 1);
+
+    start_growth_fixture();
+    initial = ngx_pnalloc(op.pool, op.rcap);
+    CHECK(initial != NULL, "Memcached growth fixture needs an initial buffer");
+    if (initial == NULL) {
+        finish_growth_fixture();
+        return;
+    }
+    op.rbuf = initial;
+
+    script_fragment(reply, 0, sizeof(header) - 2);
+    CHECK(ngx_http_cache_turbo_mc_fill(&op, &rev) == NGX_OK,
+          "Memcached must receive the first fragment");
+    script_fragment(reply, sizeof(header) - 2, first - (sizeof(header) - 2));
+    CHECK(ngx_http_cache_turbo_mc_fill(&op, &rev) == NGX_OK,
+          "Memcached must fill the initial buffer without replacing it");
+
+    test_recv_result = NGX_AGAIN;
+    ngx_test_pnalloc_fails = 1;
+    CHECK(ngx_http_cache_turbo_mc_fill(&op, &rev) == NGX_ERROR
+          && op.reason == NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER
+          && op.rbuf == initial && op.rcap == first && op.rlen == first
+          && memcmp(op.rbuf, reply, first) == 0
+          && ngx_test_growth_allocs == 1 && ngx_test_growth_frees == 0,
+          "Memcached allocation failure must retain the full original buffer");
+    ngx_test_pnalloc_fails = 0;
+    op.reason = 0;
+
+    script_fragment(reply, first, first);
+    CHECK(ngx_http_cache_turbo_mc_fill(&op, &rev) == NGX_OK
+          && op.rlen == 2 * first && op.rcap == op.rlen
+          && memcmp(op.rbuf, reply, op.rlen) == 0,
+          "Memcached first growth must preserve all accumulated bytes");
+    CHECK(ngx_test_growth_allocs == 2 && ngx_test_growth_frees == 1
+          && ngx_test_growth_live_bytes == 2 * first,
+          "Memcached first growth must release the old buffer through its owner");
+
+    script_fragment(reply, 2 * first, sizeof(reply) - 2 * first);
+    CHECK(ngx_http_cache_turbo_mc_fill(&op, &rev) == NGX_OK
+          && op.rlen == sizeof(reply)
+          && op.rcap == NGX_HTTP_CACHE_TURBO_MC_MAX_REPLY
+          && memcmp(op.rbuf, reply, sizeof(reply)) == 0,
+          "Memcached capped growth must preserve the complete reply");
+    CHECK(ngx_test_growth_allocs == 3 && ngx_test_growth_frees == 2
+          && ngx_test_growth_live_bytes == op.rcap,
+          "Memcached capped growth must leave only the current buffer live");
+
+    /* Exercise the fill cap guard at exact capacity. */
+    op.rlen = op.rcap;
+    test_recv_result = NGX_AGAIN;
+    CHECK(ngx_http_cache_turbo_mc_fill(&op, &rev) == NGX_ERROR
+          && op.reason == NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL
+          && op.rlen == op.rcap && memcmp(op.rbuf, reply, sizeof(reply)) == 0
+          && ngx_test_growth_allocs == 3 && ngx_test_growth_frees == 2,
+          "Memcached must stop at the reply cap with the current buffer live");
+    finish_growth_fixture();
+}
+
 int
 main(void)
 {
@@ -3856,6 +4037,9 @@ main(void)
     test_set_backoff_order();
     test_redis_set_wire();
     test_redis_set_frame_errors();
+    test_P3_redis_release_growth_buffers(0);
+    test_P3_redis_release_growth_buffers(1);
+    test_P3_memcached_release_growth_buffers();
 
     (void) fprintf(stderr, "terminal error compositions: %d failures\n",
                    failures);
