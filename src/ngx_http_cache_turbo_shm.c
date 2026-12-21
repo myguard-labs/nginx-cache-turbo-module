@@ -2099,32 +2099,18 @@ ngx_http_cache_turbo_shm_purge_all(ngx_http_cache_turbo_zone_t *z,
  * to the pre-refactor store(): every `unlock; return X` below is exactly
  * where store()'s used to be, now just `return X`.
  *
- * PERF-AUD2-09: `ctn` is a caller-resolved lookup result, exactly the same
- * shape S231-PERF-MISSLOCKS gave count_miss_locked()/claim_locked() --
- * see those functions' own comments for the pattern this follows. A caller
- * that already did its own ngx_http_cache_turbo_shm_lookup() under the SAME
- * lock hold (store_marker(), store_if()) passes that result straight
- * through instead of this function repeating the rbtree descent for a key
- * it already resolved a moment earlier. A caller with no prior lookup
- * (store()) passes NULL and this function does its own, exactly as before
- * -- the NULL branch below is byte-identical to the old unconditional
- * lookup.
+ * With `lookup_resolved` set, `ctn` is the result of a lookup under the
+ * same mutex hold. NULL in that case means the key is absent. Otherwise,
+ * this function resolves the key itself for the plain store path.
  *
- * `out_ctn`, if non-NULL, receives the node this call wrote on NGX_OK (the
- * refreshed resident node, or the freshly allocated one) -- unset on every
- * other return. store_marker() uses this to retag `kind` on the node it
- * just wrote without a THIRD lookup: the refresh path reuses the same `ctn`
- * the caller passed in, and the new-entry path allocates one the caller had
- * no way to already hold. Pass NULL to skip (store()/store_if() have no use
- * for it -- neither retags the node after the write). Every read/mutate/
- * return past this point is otherwise untouched: only where `ctn` comes
- * from, and this one extra out-write on the OK paths, changed. */
+ * `out_ctn`, if non-NULL, receives the written node only on NGX_OK.
+ * store_marker() uses it to retag the node while still holding the mutex. */
 static ngx_int_t
 ngx_http_cache_turbo_shm_store_locked(ngx_http_cache_turbo_zone_t *z,
     ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash, u_char *data, size_t len,
-    time_t fresh_ttl, time_t stale_ttl, ngx_http_cache_turbo_node_t *ctn,
-    ngx_http_cache_turbo_node_t **out_ctn)
+    time_t fresh_ttl, time_t stale_ttl, ngx_uint_t lookup_resolved,
+    ngx_http_cache_turbo_node_t *ctn, ngx_http_cache_turbo_node_t **out_ctn)
 {
     u_char                       *body;
     time_t                        now;
@@ -2134,10 +2120,7 @@ ngx_http_cache_turbo_shm_store_locked(ngx_http_cache_turbo_zone_t *z,
      * is the absolute serveable window from now (0 = no stale serving). */
     now = ngx_time();
 
-    /* Already present? Update in place (refresh path). PERF-AUD2-09: only
-     * look it up ourselves when the caller did not already hand us the
-     * result of one under this same lock hold. */
-    if (ctn == NULL) {
+    if (!lookup_resolved) {
         ctn = ngx_http_cache_turbo_shm_lookup(z, key_hash, hash);
     }
 
@@ -2325,7 +2308,7 @@ ngx_http_cache_turbo_shm_store(ngx_http_cache_turbo_zone_t *z,
     ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
     rc = ngx_http_cache_turbo_shm_store_locked(z, vhost, key_hash, hash,
                                                 data, len,
-                                                fresh_ttl, stale_ttl, NULL,
+                                                fresh_ttl, stale_ttl, 0, NULL,
                                                 stored_data != NULL
                                                 ? &written : NULL);
 
@@ -2376,17 +2359,9 @@ ngx_http_cache_turbo_shm_store_marker(ngx_http_cache_turbo_zone_t *z,
     was_marker = (ctn != NULL
                   && ctn->kind == NGX_HTTP_CACHE_TURBO_NODE_MARKER);
 
-    /* PERF-AUD2-09: pass this same lookup straight into store_locked() (its
-     * refresh path reuses the identical node, its new-entry path ignores a
-     * non-NULL `ctn` argument since `ctn` here is NULL on that path anyway --
-     * see store_locked()'s own comment) and take back a pointer to whatever
-     * node it wrote via `written`, closing the second rbtree descent that
-     * used to sit here as a THIRD post-store lookup for the exact key this
-     * function already resolved (or is about to create) under the same
-     * lock hold. */
     rc = ngx_http_cache_turbo_shm_store_locked(z, vhost, key_hash, hash,
                                                 data, len,
-                                                fresh_ttl, stale_ttl, ctn,
+                                                fresh_ttl, stale_ttl, 1, ctn,
                                                 &written);
 
     if (rc == NGX_OK) {
@@ -2484,7 +2459,7 @@ ngx_http_cache_turbo_shm_store_if(ngx_http_cache_turbo_zone_t *z,
      * the same lock hold. */
     rc = ngx_http_cache_turbo_shm_store_locked(z, vhost, key_hash, hash,
                                                 data, len,
-                                                fresh_ttl, stale_ttl, ctn,
+                                                fresh_ttl, stale_ttl, 1, ctn,
                                                 stored_data != NULL
                                                 ? &written : NULL);
 
