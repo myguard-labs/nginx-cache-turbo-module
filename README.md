@@ -794,18 +794,20 @@ users). **Any other named header is also treated as uncacheable** — the module
 can't key on it, and caching a single representation for every value of that
 header would serve the wrong one (RFC 9110 §12.5.5).
 
-`Accept-Language` is folded to its **primary subtag only**, lowercased: the
-first language-range of the header, cut at the first `-` (and any `;q=`
-parameter dropped), capped at 8 bytes. `en-US,en;q=0.9` and `en-GB,en;q=0.8`
-both fold to `en` and share a cache entry — the raw header would otherwise
-spawn a distinct variant per browser locale string, blowing up the keyspace on
-an i18n site with no benefit (nobody serves different bytes for `en-US` vs.
-`en-GB`). An absent, empty, or malformed header folds to its own empty class
-`""` rather than being skipped — skipping would collide the axis with a
-genuinely present-but-empty header. Accepted cost: `pt-BR`/`pt-PT` and
-`zh-Hans`/`zh-Hant` now share an entry; a site that truly serves different
-content per region/script should use an explicit `cache_turbo_vary` for that
-axis rather than relying on auto-Vary.
+Auto-Vary uses the **primary subtag only** for `Accept-Language`. It takes
+the first header value, stops at the first comma, hyphen, or semicolon,
+and lowercases the first eight bytes of that prefix. An absent or empty
+value gives an empty class. Quality weights and later language ranges do
+not affect the class. `en-US,en;q=0.9` and `en-GB,en;q=0.8` both fall into
+`en`. Likewise, `pt-BR` and `pt-PT` share a class, as do `zh-Hans` and
+`zh-Hant`.
+
+If the origin can serve different content within one class, keep
+`cache_turbo_auto_vary` enabled and add a locale value from a bounded set
+to the existing explicit `cache_turbo_key`. Match the origin's language
+selection and preserve every other key component. If the key cannot match
+the origin's locale selection, bypass caching on the affected routes with
+`cache_turbo off;`.
 
 > Don't double-partition the same axis. If you both turn on
 > `cache_turbo_auto_vary` *and* add the matching `cache_turbo_normalize_vary`
