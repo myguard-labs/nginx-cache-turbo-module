@@ -1289,6 +1289,7 @@ ngx_http_cache_turbo_mc_fill(ngx_http_cache_turbo_mc_op_t *op, ngx_event_t *rev)
             return NGX_ERROR;
         }
         ngx_memcpy(nbuf, op->rbuf, op->rlen);
+        (void) ngx_pfree(op->pool, op->rbuf);
         op->rbuf = nbuf;
         op->rcap = ncap;
     }
