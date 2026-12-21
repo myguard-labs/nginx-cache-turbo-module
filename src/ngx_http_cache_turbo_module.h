@@ -113,9 +113,9 @@
 #define NGX_HTTP_CACHE_TURBO_L2_NEG_TTL_MIN  1
 #define NGX_HTTP_CACHE_TURBO_L2_NEG_TTL_MAX  60
 
-/* Bounds on cache_turbo_vary_marker_revalidate N (c-2). 0 = OFF (today's
- * behaviour exactly: a warm L1 marker is trusted unconditionally, no matter
- * its age) and is the default.
+/* Bounds on cache_turbo_vary_marker_revalidate N (c-2). The default
+ * is 2 seconds. Set 0 to disable the age-based L2 revalidation of warm L1
+ * markers.
  *
  * The ceiling mirrors l2_negative_ttl's reasoning: this directive trades
  * cross-node marker coherence for avoiding a blocking per-request L2 round
@@ -2184,14 +2184,14 @@ typedef struct {
      * Must begin and end with '/'. NGX_CONF_UNSET_PTR until set. */
     ngx_str_t               *backend_prefix;
 
-    /* Auto-classify (cache_turbo <zone> auto / cache_turbo_backend <name>...).
-     * A bitmask of CMS cacheability presets; 0 = manual mode (off). Each set
-     * bit applies a curated set of "this request is dynamic, never cache it"
-     * heuristics (login/session cookie prefixes, backend URI prefixes, dynamic
-     * query args) evaluated in the access handler. `auto` and `backend generic`
-     * set the union of all presets; naming specific backends composes only
-     * those. Sits UNDER manual bypass/no_store overrides. See the preset
-     * registry and ngx_http_cache_turbo_auto_skip() in the .c. */
+    /* CMS classification is opt-in via the cache_turbo_backend directive.
+     * Each preset bit enables rules evaluated in the access handler for
+     * dynamic requests, including login/session cookie prefixes, backend
+     * URI prefixes and query arguments. Selecting a backend also enables
+     * any presets it requires. A zero mask applies no preset rules.
+     * Explicit bypass and no_store directives take precedence. See the
+     * backend registry in conf.c and ngx_http_cache_turbo_auto_skip()
+     * for the matching rules. */
     ngx_uint_t               backend_presets;
     ngx_uint_t               backend_key_cookies;
     ngx_http_cache_turbo_uri_node_t *auto_uri_root;
@@ -2320,8 +2320,8 @@ typedef struct {
      * eviction), so two misses a week apart count the same as two a second
      * apart, admitting genuine one-hit-wonders that happen to recur. With a
      * window, a miss older than N seconds is discarded on the next access,
-     * forcing recent misses to drive the min_uses decision. 0 = OFF (the
-     * default, v15 behavior unchanged), meaning miss_count never resets until
+     * forcing recent misses to drive the min_uses decision. Zero disables
+     * windowing by default (as in v15), so miss_count never resets until
      * the node is evicted. The window applies when the node is read for a miss
      * at the point miss_count is incremented, checking `now - last_access >
      * window` using the last_access value BEFORE the current access updates it.
@@ -2330,8 +2330,8 @@ typedef struct {
 
     /* cache_turbo_l2_negative_ttl N (L13). Seconds to remember that an L2 GET
      * missed a key, so the next cold request for it skips the L2 round-trip
-     * instead of paying a full RTT to be told "absent" again. 0 = OFF (the
-     * default in every preset -- not a band column, see the MIN/MAX comment).
+     * instead of paying a full RTT to be told "absent" again. Zero disables
+     * the memo and is the default for every preset.
      *
      * Bounded staleness by construction: nothing invalidates the memo when a
      * PEER node stores the key, so for up to N seconds this node may go to the
@@ -2344,8 +2344,8 @@ typedef struct {
     /* cache_turbo_vary_marker_revalidate N (c-2). Seconds a warm L1 auto-Vary
      * marker may be trusted before a request revalidates it against the
      * authoritative L2 generation instead of serving the L1 answer
-     * unconditionally. 0 = OFF (the default -- today's behaviour: an L1 hit
-     * is authoritative forever, per vary_apply()'s existing contract).
+     * unconditionally. The default is 2 seconds. Set 0 to disable revalidation
+     * of warm L1 markers by age.
      *
      * Closes a real gap: access_l1()/vary_apply() treats any warm, unexpired
      * L1 marker as authoritative and never consults L2, so a PURGE handled by
@@ -2445,8 +2445,8 @@ typedef struct {
     ngx_flag_t               breaker_count_retries;
 
     /* P6/O4.3 serve-path tuning. Read by the pre-origin breaker gate in
-     * ngx_http_cache_turbo_access_handler(); the directives that set them are
-     * O4.4, so both still merge to their inert defaults here.
+     * ngx_http_cache_turbo_access_handler(). Unset values inherit before
+     * merge applies the defaults.
      *
      * breaker_open is the `open_for` argument of
      * ngx_http_cache_turbo_shm_breaker_state() -- how long an OPEN lasts before
@@ -2457,13 +2457,13 @@ typedef struct {
      * machine's guard is `open_for > 0`, so with 0 an OPEN breaker never
      * promotes a probe and stays open until a recorded success -- and while
      * OPEN nobody talks to the origin, so no success can ever be recorded. The
-     * breaker would wedge permanently. It is inert today only because
-     * threshold == 0 means it can never trip in the first place. O4.4's
-     * `cache_turbo_breaker_open` directive REJECTS a literal 0 as a hard
-     * config error rather than accept it as a disable — see
-     * ngx_http_cache_turbo_breaker_open_conf(). Tracked as O4.3-a in memory
-     * issues.md. Default merges to 30s (non-zero, unlike every sibling
-     * breaker field). */
+     * breaker would stay OPEN. `cache_turbo_breaker_open` therefore rejects
+     * zero and defaults to 30 seconds. Operators can disable the breaker
+     * with `cache_turbo_breaker off`, a zero threshold or a zero window. See
+     * ngx_http_cache_turbo_breaker_open_conf() for directive validation.
+     *
+     * The Retry-After advisory value follows the effective opening interval
+     * unless configured explicitly. */
     time_t                   breaker_open;      /* OPEN duration s; never 0 */
 
     /* Retry-After seconds sent with the breaker's 503. Advisory to the client;
@@ -2636,8 +2636,8 @@ typedef struct {
      * L1 first; an L1 miss can recover the marker from L2 before recomputing its
      * key to the variant. The base slot stays empty for varied URLs, so a
      * missing marker just misses to origin (never serves the wrong variant).
-     * Vary: * / Cookie / Authorization make the response uncacheable. Off by
-     * default. */
+     * Vary: * / Cookie / Authorization make the response uncacheable.
+     * Auto-Vary is enabled by default. */
     ngx_flag_t               auto_vary;
 
     /* cache_turbo_key_encoded_origin (P3-2). An origin that always sends a
@@ -3961,13 +3961,13 @@ extern ngx_cache_turbo_l1_backend_t  ngx_http_cache_turbo_shm_backend;
 
 
 /*
- * L2 remote-driver backend. Asynchronous — `get` and `purge_tag` park the
- * request (count++, NGX_AGAIN) and resume it when the reply lands. redis is the
- * only driver today; memcached / disk slot in behind the same struct later. A
- * driver that cannot perform an op leaves that member NULL (e.g. memcached has
- * no atomic tag set, so its `purge_tag`/`tag_add` would be NULL). `lock`/
- * `unlock` are the v4-2 multi-node single-flight slots (SET NX PX); NULL until
- * then so v4-2 only fills the functions, never re-touches this struct.
+ * L2 remote-driver backend. Asynchronous operations such as `get` and
+ * `purge_tag` park the request (count++, NGX_AGAIN) and resume it on reply.
+ * Redis supports tag sets and keyspace walks. Its `lock` and `unlock`
+ * hooks provide cross-node single-flight.
+ *
+ * Memcached provides object storage and leaves these optional hooks NULL.
+ * Callers check the relevant hook before invoking an optional operation.
  */
 struct ngx_cache_turbo_backend_s {
     ngx_str_t   name;

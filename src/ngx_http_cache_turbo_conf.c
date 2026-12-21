@@ -793,14 +793,14 @@ ngx_http_cache_turbo_merge_presets(ngx_http_cache_turbo_loc_conf_t *conf,
      *
      *  1. Inherit the preset enum down the tree.
      *  2. Inherit the *explicit* (raw) knob values with NGX_CONF_UNSET as the
-     *     fallback — NOT a literal. A knob therefore stays UNSET unless a real
-     *     cache_turbo_valid/_beta/_lock_ttl directive set it at some level. This
+     *     fallback — NOT a literal. A knob stays UNSET unless an explicit
+     *     directive set it at some level. This
      *     is the crucial bit: if we filled a literal/band default here, that
      *     value would no longer look UNSET to a descendant, so the descendant's
      *     own preset could never override it (the classic merge-poisoning trap).
      *  3. Resolve the effective knob: explicit raw value if set, else this
-     *     level's resolved-preset band value. All four knobs (valid, beta,
-     *     lock_ttl, stale_mult) follow this same raw/effective split.
+     *     level's resolved-preset band value. This applies to valid, beta,
+     *     lock_ttl, stale_mult and min_uses.
      *
      * Net effect: an explicit directive beats a preset; a nearer preset beats a
      * farther one; nothing leaks a band default into the inheritance chain.
@@ -3020,11 +3020,11 @@ ngx_http_cache_turbo_stale_mult(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 }
 
 
-/* cache_turbo_min_uses N (H3c). Range-checked rather than a bare
- * ngx_conf_set_num_slot for the same reason as stale_mult above: merge_loc_conf
- * coerces a value < 1 up to 1, so an explicit `0` or a negative would silently
- * behave as `1` ("store on the first miss") instead of whatever the operator
- * meant by it. Reject at parse so the config cannot lie. */
+/* cache_turbo_min_uses N (H3c). Parse an explicit threshold in 1..32.
+ * N is the number of misses before the response is eligible for storage.
+ * Keep min_uses_raw unset when omitted so the selected preset can supply
+ * its own default. Negative values fail conversion, and zero fails the
+ * range check. */
 char *
 ngx_http_cache_turbo_min_uses(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
