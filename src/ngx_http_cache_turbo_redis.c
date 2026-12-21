@@ -23,6 +23,7 @@
 
 #include "ngx_http_cache_turbo_module.h"
 #include "ngx_http_cache_turbo_internal.h"
+#include "ngx_http_cache_turbo_l2_backoff.h"
 
 /* R5-1 (perf-microtier-hitpath): default-hide every symbol this TU defines
  * so a module-internal call becomes a direct call instead of a PLT-indirect
@@ -850,38 +851,8 @@ ngx_http_cache_turbo_redis_encode_into(u_char *p, ngx_str_t *argv,
 }
 
 
-/* S231: per-worker L2 connect backoff, redis side.
- *
- * After a connect FAILURE (ngx_event_connect_peer returning ERROR/BUSY/
- * DECLINED -- never a protocol/reply error) to a given peer, this worker
- * fails L2 ops fast for redis_connect_backoff ms instead of paying a fresh
- * connect() attempt on every request during an outage. A successful connect
- * (rc == NGX_OK or NGX_AGAIN from ngx_event_connect_peer) clears the window.
- *
- * Same shape as the keepalive pool above (process-global; each worker gets
- * its own copy after fork), keyed the same way: peer sockaddr only -- unlike
- * the KA bucket this deliberately does NOT include db/credentials/TLS
- * fingerprint, because a connect failure is about reaching the socket, not
- * about which profile was being negotiated once connected. A small fixed
- * table (not a hash) is enough: realistic deployments touch 1-3 distinct L2
- * peers per worker; overflow just never arms (fail open on the backoff
- * itself -- the ordinary per-request connect failure path still applies). */
-#define NGX_HTTP_CACHE_TURBO_REDIS_BACKOFF_MAX_PEERS  16
-
-typedef struct {
-    ngx_uint_t       used;
-    socklen_t        socklen;
-    ngx_sockaddr_t   sockaddr;
-    ngx_msec_t       until;    /* ngx_current_msec deadline; 0 = not armed */
-} ngx_http_cache_turbo_redis_backoff_slot_t;
-
-typedef struct {
-    ngx_uint_t  nslots;
-    ngx_http_cache_turbo_redis_backoff_slot_t
-                slots[NGX_HTTP_CACHE_TURBO_REDIS_BACKOFF_MAX_PEERS];
-} ngx_http_cache_turbo_redis_backoff_t;
-
-static ngx_http_cache_turbo_redis_backoff_t  ngx_http_cache_turbo_redis_backoff;
+/* S231: this driver's per-worker L2 connect backoff table. */
+static ngx_http_cache_turbo_l2_backoff_t  ngx_http_cache_turbo_redis_backoff;
 
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
     && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
@@ -893,105 +864,27 @@ ngx_atomic_uint_t  ngx_http_cache_turbo_redis_test_backoff_skips = 0;
 #endif
 
 
-static ngx_http_cache_turbo_redis_backoff_slot_t *
-ngx_http_cache_turbo_redis_backoff_find(ngx_addr_t *addr, ngx_uint_t create)
-{
-    ngx_uint_t                                  i;
-    ngx_http_cache_turbo_redis_backoff_slot_t  *s, *free_slot = NULL;
-
-    for (i = 0; i < ngx_http_cache_turbo_redis_backoff.nslots; i++) {
-        s = &ngx_http_cache_turbo_redis_backoff.slots[i];
-        if (s->used
-            && s->socklen == addr->socklen
-            && ngx_memcmp(&s->sockaddr, addr->sockaddr, addr->socklen) == 0)
-        {
-            return s;
-        }
-    }
-
-    if (!create) {
-        return NULL;
-    }
-
-    if (ngx_http_cache_turbo_redis_backoff.nslots
-        < NGX_HTTP_CACHE_TURBO_REDIS_BACKOFF_MAX_PEERS)
-    {
-        free_slot = &ngx_http_cache_turbo_redis_backoff.slots[
-            ngx_http_cache_turbo_redis_backoff.nslots++];
-    }
-
-    if (free_slot == NULL) {
-        /* Table full (pathological config): degrade gracefully, same as the
-         * KA bucket cap -- no backoff tracking for the overflow peer rather
-         * than corrupting another peer's slot. */
-        return NULL;
-    }
-
-    ngx_memzero(free_slot, sizeof(ngx_http_cache_turbo_redis_backoff_slot_t));
-    free_slot->used = 1;
-    free_slot->socklen = addr->socklen;
-    ngx_memcpy(&free_slot->sockaddr, addr->sockaddr, addr->socklen);
-
-    return free_slot;
-}
-
-
-/* Is addr currently inside its backoff window? backoff_ms == 0 means the
- * feature is disabled for this location -- never back off, regardless of
- * this worker's failure history against addr. */
-static ngx_uint_t
+static ngx_inline ngx_uint_t
 ngx_http_cache_turbo_redis_backoff_active(ngx_addr_t *addr,
     ngx_msec_t backoff_ms)
 {
-    ngx_http_cache_turbo_redis_backoff_slot_t  *s;
-
-    if (backoff_ms == 0) {
-        return 0;
-    }
-
-    s = ngx_http_cache_turbo_redis_backoff_find(addr, 0);
-    if (s == NULL || s->until == 0) {
-        return 0;
-    }
-
-    if ((ngx_msec_int_t) (s->until - ngx_current_msec) > 0) {
-        return 1;
-    }
-
-    /* Window elapsed: clear it so the next check is O(1) again and a later
-     * success doesn't have to fight a stale deadline. */
-    s->until = 0;
-    return 0;
+    return ngx_http_cache_turbo_l2_backoff_active(
+        &ngx_http_cache_turbo_redis_backoff, addr, backoff_ms);
 }
 
 
-static void
+static ngx_inline void
 ngx_http_cache_turbo_redis_backoff_arm(ngx_addr_t *addr, ngx_msec_t backoff_ms)
 {
-    ngx_http_cache_turbo_redis_backoff_slot_t  *s;
-
-    if (backoff_ms == 0) {
-        return;
-    }
-
-    s = ngx_http_cache_turbo_redis_backoff_find(addr, 1);
-    if (s == NULL) {
-        return;
-    }
-
-    s->until = ngx_current_msec + backoff_ms;
+    ngx_http_cache_turbo_l2_backoff_arm(&ngx_http_cache_turbo_redis_backoff, addr,
+        backoff_ms);
 }
 
 
-static void
+static ngx_inline void
 ngx_http_cache_turbo_redis_backoff_clear(ngx_addr_t *addr)
 {
-    ngx_http_cache_turbo_redis_backoff_slot_t  *s;
-
-    s = ngx_http_cache_turbo_redis_backoff_find(addr, 0);
-    if (s != NULL) {
-        s->until = 0;
-    }
+    ngx_http_cache_turbo_l2_backoff_clear(&ngx_http_cache_turbo_redis_backoff, addr);
 }
 
 

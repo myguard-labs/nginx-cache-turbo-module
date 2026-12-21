@@ -323,6 +323,11 @@ bash "$DIR/extract_stripe_resolver.sh"
 "$CC" $CFLAGS "$DIR/test_stripe_resolver.c" -o "$DIR/test_stripe_resolver"
 "$DIR/test_stripe_resolver"
 
+# --- L2 connect backoff table policy -------------------------------------
+# shellcheck disable=SC2086
+"$CC" $CFLAGS "$DIR/test_l2_backoff.c" -o "$DIR/test_l2_backoff"
+"$DIR/test_l2_backoff"
+
 # --- shm node state machine (CR-A / CR-B guards) --------------------------
 # Unlike the pure-math tests these link nginx's real ngx_rbtree.c, so they need
 # a CONFIGURED nginx source tree (objs/ngx_auto_config.h exists only after
