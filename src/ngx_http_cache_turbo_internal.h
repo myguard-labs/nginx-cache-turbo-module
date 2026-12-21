@@ -20,6 +20,22 @@
 
 #include "ngx_http_cache_turbo_module.h"
 
+
+/* Resolve defaults only after location inheritance has completed. */
+static ngx_inline ngx_int_t
+ngx_http_cache_turbo_selected_preset(ngx_http_cache_turbo_loc_conf_t *conf)
+{
+    return (conf->preset == NGX_CONF_UNSET)
+           ? NGX_HTTP_CACHE_TURBO_PRESET_DEFAULT : conf->preset;
+}
+
+static ngx_inline time_t
+ngx_http_cache_turbo_selected_retry_after(ngx_http_cache_turbo_loc_conf_t *conf)
+{
+    return (conf->breaker_retry_after != NGX_CONF_UNSET)
+           ? conf->breaker_retry_after : conf->breaker_open;
+}
+
 #if (NGX_SSL)
 #include <ngx_event_openssl.h>
 #endif

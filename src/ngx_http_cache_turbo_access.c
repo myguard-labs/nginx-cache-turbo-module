@@ -836,9 +836,7 @@ ngx_http_cache_turbo_breaker_unavailable(ngx_http_request_t *r,
      * "send no Retry-After"); otherwise fall back to this location's fully
      * merged, request-scoped breaker_open. clcf is complete by request time,
      * so this lazy resolution needs no merge-order care at all. */
-    retry_after = (clcf->breaker_retry_after != NGX_CONF_UNSET)
-                  ? clcf->breaker_retry_after
-                  : clcf->breaker_open;
+    retry_after = ngx_http_cache_turbo_selected_retry_after(clcf);
 
     /* ⚠ Both headers go through ngx_http_cache_turbo_add_header() rather than a
      * bare ngx_list_push(). The helper also sets h->next = NULL on nginx 1.23+,

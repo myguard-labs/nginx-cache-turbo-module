@@ -9,6 +9,7 @@ root = pathlib.Path(sys.argv[1]); cc = sys.argv[2]
 module = (root / "src/ngx_http_cache_turbo_module.c").read_text()
 conf = (root / "src/ngx_http_cache_turbo_conf.c").read_text()
 header = (root / "src/ngx_http_cache_turbo_module.h").read_text()
+internal_header = (root / "src/ngx_http_cache_turbo_internal.h").read_text()
 readme = (root / "README.md").read_text()
 
 def require(pattern, text, label, flags=0):
@@ -65,10 +66,16 @@ preset_defines = "\n".join(require(
 band_array = require(
     r"const\s+ngx_http_cache_turbo_band_t\s+ngx_http_cache_turbo_bands\[\]"
     r"\s*=\s*\{.*?\n\};", module, "physical preset band array", re.S)
+selector_helper = require(
+    r"^static\s+ngx_inline\s+ngx_int_t\s*\n"
+    r"ngx_http_cache_turbo_selected_preset\s*\([^;]*?\)\s*\n"
+    r"\{.*?^\}", internal_header, "default preset selector helper", re.S | re.M)
+merge_presets = require(
+    r"^ngx_http_cache_turbo_merge_presets\s*\([^;]*?\)\s*\n"
+    r"\{.*?^\}", conf, "preset merge function", re.S | re.M)
 selector = require(
-    r"p\s*=\s*\(conf->preset\s*==\s*NGX_CONF_UNSET\)\s*"
-    r"\?\s*NGX_HTTP_CACHE_TURBO_PRESET_DEFAULT\s*:\s*conf->preset\s*;",
-    conf, "default preset selector", re.S)
+    r"p\s*=\s*ngx_http_cache_turbo_selected_preset\s*\(conf\)\s*;",
+    merge_presets, "default preset selector call")
 band_lookup = require(r"band\s*=\s*&ngx_http_cache_turbo_bands\[p\]\s*;",
                       conf, "preset band lookup", re.S)
 fallbacks = [require(
@@ -89,12 +96,14 @@ typedef struct {{
  ngx_int_t preset; time_t valid_raw, lock_ttl_raw;
  ngx_int_t beta_raw, stale_mult_raw, min_uses_raw;
  time_t valid, lock_ttl; ngx_int_t beta, stale_mult, min_uses;
-}} test_loc_conf_t;
+}} ngx_http_cache_turbo_loc_conf_t;
+#define ngx_inline inline
+{selector_helper}
 static void emit_default(void) {{
- test_loc_conf_t s = {{ .preset=NGX_CONF_UNSET, .valid_raw=NGX_CONF_UNSET,
+ ngx_http_cache_turbo_loc_conf_t s = {{ .preset=NGX_CONF_UNSET, .valid_raw=NGX_CONF_UNSET,
   .beta_raw=NGX_CONF_UNSET, .lock_ttl_raw=NGX_CONF_UNSET,
   .stale_mult_raw=NGX_CONF_UNSET, .min_uses_raw=NGX_CONF_UNSET }};
- test_loc_conf_t *conf=&s; ngx_int_t p;
+ ngx_http_cache_turbo_loc_conf_t *conf=&s; ngx_int_t p;
  const ngx_http_cache_turbo_band_t *band;
  {selector} {band_lookup} {' '.join(fallbacks)}
  printf("default %ld %ld %ld %ld %ld %ld\\n", (long)p, (long)conf->valid,
