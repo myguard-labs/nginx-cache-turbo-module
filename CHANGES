@@ -805,6 +805,17 @@ Changes with the nginx-cache-turbo-module (unreleased)
        seconds; default 0 (off, preserving v15 lifetime-counter behavior).
        Only affects cache_turbo_min_uses > 1 AND min_uses_window > 0.
 
+    *) Bugfix: a 0x1F byte in the cache key text, which the module uses as a
+       delimiter, is now escaped before the key is hashed, both for requests
+       and for the admin ?key= purge. Such a byte can come from a decoded
+       value in cache_turbo_key, for example %1F through $uri. Before "ae="
+       or "dev=", the cache_turbo_normalize_vary form, it is left as it is.
+       Keys without the byte are unchanged; entries stored under a key that
+       holds it are looked up under a new name after the upgrade. An entry
+       that such a request stored in Redis or Memcached under another page's
+       name before the upgrade stays there until it expires or the L2 cache is
+       cleared; a PURGE of that page may not remove it.
+
 
 Changes with the nginx-cache-turbo-module 1.1.0                 17 Aug 2026
 

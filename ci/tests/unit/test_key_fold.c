@@ -315,6 +315,235 @@ test_name_length_width(void)
 #endif
 }
 
+/* --- key escape ---------------------------------------------------------- */
+
+/* A key without the framing byte, and the two $cache_turbo_normalized_args
+ * buckets, must come back as the same bytes at the same address: a changed
+ * digest would drop stored entries. */
+static void
+test_escape_unchanged(void)
+{
+    /* Arrays, not pointers to literals: clang-tidy cannot follow the two-pass
+     * escape into a literal and reports a read past its end. */
+    static const char  plain[][48] = {
+        "",
+        "example.test/path?q=1",
+        "example.test/p\x1f" "ae=gzip",
+        "example.test/p\x1f" "dev=mobile",
+        "example.test/p\x1f" "ae=br\x1f" "dev=desktop",
+    };
+    ngx_str_t  key;
+    size_t     i, used;
+
+    for (i = 0; i < sizeof(plain) / sizeof(plain[0]); i++) {
+        key = S(plain[i]);
+        used = ngx_shim_request_pool.used;
+
+        CHECK(ngx_http_cache_turbo_key_escape(&ngx_shim_request_pool, &key)
+                  == NGX_OK,
+              "escape should succeed");
+        CHECK(key.data == (u_char *) plain[i] && key.len == strlen(plain[i]),
+              "a key needing no escape must keep its pointer and length");
+        CHECK(ngx_shim_request_pool.used == used,
+              "a key needing no escape must not allocate");
+    }
+}
+
+/* A failed allocation is an error and the key stays as it was. */
+static void
+test_escape_alloc_failure(void)
+{
+    static const char  text[] = "example.test/p\x1f" "gen=0";
+    ngx_str_t          key = S(text);
+    ngx_int_t          rc;
+
+    ngx_shim_pnalloc_fail = 1;
+    rc = ngx_http_cache_turbo_key_escape(&ngx_shim_request_pool, &key);
+    ngx_shim_pnalloc_fail = 0;
+
+    CHECK(rc == NGX_ERROR, "a failed allocation must be an error");
+    CHECK(key.data == (u_char *) text && key.len == sizeof(text) - 1,
+          "a failed escape must leave the key as it was");
+}
+
+/* Enumerate key texts built from the bytes that could be read as framing, and
+ * every form each one is hashed in. No two may be the same byte string. */
+#define ENUM_DEPTH      4
+#define ENUM_TOKENS     8
+#define ENUM_FORMS      6
+#define ENUM_TEXTS      (1 + 8 + 64 + 512 + 4096)
+#define ENUM_TEXT_MAX   (ENUM_DEPTH * 39)
+
+/* 31 bytes: the fold's name length is then itself the framing byte. */
+#define ENUM_NAME       "abcdefghijklmnopqrstuvwxyzABCDE"
+
+/* A fold of ENUM_NAME with an empty value, minus its leading 0x1f tag. */
+static const char  enum_fold_body[] = "\x1f\0\0\0" "\0\0\0\0" ENUM_NAME;
+
+typedef struct {
+    size_t   len;
+    u_char  *data;
+    size_t   text;
+    int      form;
+} enum_out_t;
+
+static const char  *enum_form_name[ENUM_FORMS] =
+    { "bare", "marker", "index", "gen", "fold", "fold+gen" };
+
+static u_char  enum_text[ENUM_TEXTS][ENUM_TEXT_MAX];
+static size_t  enum_text_len[ENUM_TEXTS];
+
+static int
+enum_cmp(const void *a, const void *b)
+{
+    const enum_out_t  *x = a, *y = b;
+
+    if (x->len != y->len) {
+        return x->len < y->len ? -1 : 1;
+    }
+
+    return x->len ? memcmp(x->data, y->data, x->len) : 0;
+}
+
+static void
+enum_print(const char *label, const u_char *p, size_t len)
+{
+    size_t  i;
+
+    (void) fprintf(stderr, "  %s (%zu):", label, len);
+    for (i = 0; i < len; i++) {
+        (void) fprintf(stderr, " %02x", p[i]);
+    }
+    (void) fprintf(stderr, "\n");
+}
+
+static void
+enum_add(enum_out_t *out, const ngx_str_t *base, const char *suffix,
+    size_t text, int form)
+{
+    size_t  slen = strlen(suffix);
+
+    out->len = base->len + slen;
+    out->data = malloc(out->len ? out->len : 1);
+    if (out->data == NULL) {
+        abort();
+    }
+    if (base->len) {
+        memcpy(out->data, base->data, base->len);
+    }
+    memcpy(out->data + base->len, suffix, slen);
+    out->text = text;
+    out->form = form;
+}
+
+static void
+test_escape_enumeration(void)
+{
+    static const struct { const char *p; size_t len; }  tok[ENUM_TOKENS] = {
+        { "\x1f", 1 },
+        { "gen=0", 5 },
+        { "varymark", 8 },
+        { "varidx", 6 },
+        { "ae=", 3 },
+        { "dev=", 4 },
+        { "a", 1 },
+        { enum_fold_body, sizeof(enum_fold_body) - 1 },
+    };
+    ngx_str_t    name = S(ENUM_NAME), val = S("");
+    ngx_str_t    key, folded;
+    u_char       digest[32];
+    enum_out_t  *out;
+    size_t       n, i, t, count, len, collisions;
+    size_t       idx[ENUM_DEPTH];
+    size_t       depth, d, combos;
+
+    n = 0;
+    combos = 1;
+
+    for (depth = 0; depth <= ENUM_DEPTH; depth++) {
+        for (i = 0; i < combos; i++) {
+            size_t  v = i;
+
+            len = 0;
+            for (d = 0; d < depth; d++) {
+                idx[d] = v % ENUM_TOKENS;
+                v /= ENUM_TOKENS;
+                memcpy(enum_text[n] + len, tok[idx[d]].p, tok[idx[d]].len);
+                len += tok[idx[d]].len;
+            }
+            enum_text_len[n++] = len;
+        }
+        combos *= ENUM_TOKENS;
+    }
+
+    CHECK(n == ENUM_TEXTS, "every token string up to the depth is generated");
+
+    out = malloc(sizeof(*out) * ENUM_TEXTS * ENUM_FORMS);
+    if (out == NULL) {
+        abort();
+    }
+
+    /* The texts themselves must differ, or a repeat would read as a collision. */
+    for (t = 0; t < n; t++) {
+        out[t].data = enum_text[t];
+        out[t].len = enum_text_len[t];
+    }
+    qsort(out, n, sizeof(*out), enum_cmp);
+    for (i = 1, collisions = 0; i < n; i++) {
+        collisions += enum_cmp(&out[i - 1], &out[i]) == 0;
+    }
+    CHECK(collisions == 0, "enumerated key texts must be distinct");
+
+    count = 0;
+
+    for (t = 0; t < n; t++) {
+        ngx_shim_request_pool.used = 0;
+
+        key.data = enum_text[t];
+        key.len = enum_text_len[t];
+        CHECK(ngx_http_cache_turbo_key_escape(&ngx_shim_request_pool, &key)
+                  == NGX_OK,
+              "escape should succeed");
+
+        enum_add(&out[count++], &key, "", t, 0);
+        enum_add(&out[count++], &key, "\x1f" "varymark", t, 1);
+        enum_add(&out[count++], &key, "\x1f" "varidx", t, 2);
+        enum_add(&out[count++], &key, "\x1f" "gen=0", t, 3);
+
+        run_fold_ex(&key, &name, &val, 1, digest, &folded);
+        enum_add(&out[count++], &folded, "", t, 4);
+        enum_add(&out[count++], &folded, "\x1f" "gen=0", t, 5);
+    }
+
+    qsort(out, count, sizeof(*out), enum_cmp);
+
+    for (i = 1, collisions = 0; i < count; i++) {
+        if (enum_cmp(&out[i - 1], &out[i]) != 0) {
+            continue;
+        }
+        if (collisions++ == 0) {
+            (void) fprintf(stderr, "first collision: %s and %s\n",
+                           enum_form_name[out[i - 1].form],
+                           enum_form_name[out[i].form]);
+            enum_print("text 1", enum_text[out[i - 1].text],
+                       enum_text_len[out[i - 1].text]);
+            enum_print("text 2", enum_text[out[i].text],
+                       enum_text_len[out[i].text]);
+            enum_print("hashed", out[i].data, out[i].len);
+        }
+    }
+
+    CHECK(collisions == 0,
+          "no two key texts or hashed forms may give the same bytes");
+    (void) fprintf(stderr, "key escape: %zu texts, %zu forms, %zu collisions\n",
+                   n, count, collisions);
+
+    for (i = 0; i < count; i++) {
+        free(out[i].data);
+    }
+    free(out);
+}
+
 int
 main(void)
 {
@@ -324,6 +553,9 @@ main(void)
     test_order_matters();
     test_zero_cookies_unchanged();
     test_name_length_width();
+    test_escape_unchanged();
+    test_escape_alloc_failure();
+    test_escape_enumeration();
 
     (void) fprintf(stderr, "%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

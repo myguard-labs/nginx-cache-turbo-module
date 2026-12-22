@@ -91,15 +91,17 @@ import test_runtime_base as base
 # CT1213-H2b registers test_sie_added_on_304 and test_declined_304_refresh in
 # both tiers: 657 -> 659.
 # CT1213-C1 registers 6 auto-Vary language tests in the full tier: 659 -> 665.
+# CT-KEY-DELIM-URI registers 9 key delimiter tests: 665 -> 674,
+# 9 of them in the PR tier too: 386 -> 395.
 ROSTER = {
-    "count": 665,
-    "sha256": "5f06dc9c062fee70234ed489ffe36ec79a5db21a0cfd08166f3a87d74ab245ab",
+    "count": 674,
+    "sha256": "cc69741d7630773cd9408523d49084547552f09fd00d26180427b397248ebda1",
 }
-# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-386, the prefix before
+# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-395, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.
 ROSTER_PR = {
-    "count": 386,
-    "sha256": "6fb2b195f879c0503334ae4560370ee3b6b4c55fd762c549769fb0c0688f6041",
+    "count": 395,
+    "sha256": "579206b88d456a5296ac91c1a32dcd14ba1b912853c307aee92c53205ef9d145",
 }
 ROSTERS = {"full": ROSTER, "pr": ROSTER_PR}
 

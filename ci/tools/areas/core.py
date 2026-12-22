@@ -2485,6 +2485,344 @@ def test_fault_alloc_countdown(ng: Nginx) -> None:
 
 
 
+def _key_delim_config(root: pathlib.Path, port: int,
+                      module: pathlib.Path | None, origin_port: int,
+                      redis_port: int | None, faults: bool) -> str:
+    load = f"load_module {module};\n" if module else ""
+    fault = ""
+    if faults:      # the directive exists only in a fault-injection build
+        fault = """
+        location = /__fault_alloc {
+            cache_turbo_test_fault_alloc;
+        }
+"""
+    l2 = ""
+    if redis_port:
+        redis = (f"cache_turbo_redis 127.0.0.1:{redis_port} "
+                 "prefix=kd: timeout=500ms;")
+        l2 = f"""
+        location /l2/ {{
+            cache_turbo          kd;
+            cache_turbo_key      $host$uri;
+            {redis}
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+
+        location /l2n/ {{
+            cache_turbo          kd;
+            cache_turbo_key      $uri$cache_turbo_normalized_args;
+            cache_turbo_normalize_vary encoding;
+            {redis}
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+
+        location /l2c/ {{
+            cache_turbo          kd;
+            cache_turbo_key      $uri;
+            cache_turbo_key_cookie seg;
+            {redis}
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+"""
+    return f"""{load}worker_processes 1;
+pid {root}/nginx.pid;
+error_log {root}/logs/error.log notice;
+
+events {{ worker_connections 64; }}
+
+http {{
+    access_log off;
+    cache_turbo_zone name=kd 4m;
+    map $uri $kd_target {{ ~^/adm(?<kd_rest>/.*)$ $kd_rest; }}
+
+    server {{
+        listen 127.0.0.1:{port};
+        cache_turbo_valid 300s;
+        cache_turbo_auto_vary on;
+{fault}
+        location / {{
+            cache_turbo          kd;
+            cache_turbo_key      $host$uri;
+            cache_turbo_purge    on;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+
+        location /h/ {{
+            cache_turbo          kd;
+            cache_turbo_key      $host$uri$http_x_ct_part;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+
+        location /e/ {{
+            cache_turbo          kd;
+            cache_turbo_key      $http_x_ct_part;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+
+        # The query string is never URL-decoded, so ?key= holds the raw byte
+        # only when the config builds $args from a decoded value. A map over
+        # $uri does; a location or set capture of it arrives escaped again.
+        location /adm/ {{
+            set $args key=$host$kd_target;
+            cache_turbo_admin    kd;
+        }}
+{l2}
+    }}
+}}
+"""
+
+
+@contextlib.contextmanager
+def _key_delim_node(ng: Nginx, redis_port: int | None = None):
+    """One-worker nginx for the tests about key text that holds 0x1F, the byte
+    the module also uses to separate the parts of a derived slot key. It borrows
+    the fault_alloc port: both nodes live only inside their own test."""
+    root = ng.root.parent / "key-delim"
+    node = Nginx(ng.binary, ng.module, root,
+                 ng.port + PORT_OFFSETS["fault_alloc"], ng.origin_port,
+                 ng.runner_raw, ng.single_process)
+
+    def write_config(sr_off: bool = False) -> None:
+        del sr_off
+        (root / "conf").mkdir(parents=True, exist_ok=True)
+        (root / "logs").mkdir(parents=True, exist_ok=True)
+        (root / "conf" / "nginx.conf").write_text(
+            _key_delim_config(root, node.port, node.module, node.origin_port,
+                              redis_port, ng.fault_injection),
+            encoding="ascii")
+
+    node.write_config = write_config  # type: ignore[method-assign]
+    node.write_config()
+    node.config_test()
+    node.start()
+    try:
+        yield node
+        node.stop()
+        node.assert_clean_logs()
+    finally:
+        node.stop()
+
+
+def _kd_get(port: int, path: str,
+            headers: dict | None = None) -> tuple[str | None, str]:
+    """GET returning (x-cache, body). The suite origin numbers every body, so
+    equal bodies mean one stored copy."""
+    status, body, h = fetch_raw(port, path, headers=headers)
+    assert status == 200, f"GET {path!r} {headers!r}: {status} {body!r}"
+    return h.get("x-cache"), body
+
+
+def _kd_prime(port: int, path: str, headers: dict | None = None) -> str:
+    """Fill this request's own entry (the first GET must not be answered from
+    cache) and return the body it then HITs."""
+    state, first = _kd_get(port, path, headers)
+    assert state != "HIT", \
+        f"{path!r} {headers!r} read an existing slot: {state} {first!r}"
+    state, body = _kd_get(port, path, headers)
+    assert (state, body) == ("HIT", first), \
+        f"prime {path!r} {headers!r}: {state} {body!r} != {first!r}"
+    return body
+
+
+def _kd_variant_both_ways(port: int, axis: str, vary: str, header: str,
+                          first: str, second: str, suffix: str) -> None:
+    """A page with a Vary variant and a request whose key text is that page's
+    key followed by the variant's separator bytes must stay two entries, in
+    either order of arrival."""
+    # variant stored first
+    page = f"/{axis}1"
+    variant = _kd_prime(port, f"{page}?v={vary}", {header: second})
+    state, body = _kd_get(port, f"{page}{suffix}")
+    assert state != "HIT" and body != variant, \
+        f"{axis}: key text with the delimiter read the variant: {state} {body!r}"
+    assert _kd_get(port, f"{page}?v={vary}", {header: second}) \
+        == ("HIT", variant), f"{axis}: variant lost"
+
+    # key text with the delimiter stored first
+    page = f"/{axis}2"
+    _kd_prime(port, f"{page}?v={vary}", {header: first})
+    other = _kd_prime(port, f"{page}{suffix}")
+    state, body = _kd_get(port, f"{page}?v={vary}", {header: second})
+    assert state != "HIT" and body != other, \
+        f"{axis}: variant request read the other entry: {state} {body!r}"
+
+
+def test_key_delim_language_variant(ng: Nginx) -> None:
+    """Key text containing 0x1F never names a language variant's slot."""
+    with _key_delim_node(ng) as node:
+        _kd_variant_both_ways(node.port, "lang", "al", "Accept-Language",
+                              "en", "de", "%1Fgen=0%1Flang2=de")
+
+
+def test_key_delim_device_variant(ng: Nginx) -> None:
+    """Same for the device axis, whose separator 0x1F is followed by "dev=",
+    one of the two forms the escape leaves alone. (The encoding axis does not
+    split an identity origin body, so it cannot be used here.)"""
+    with _key_delim_node(ng) as node:
+        _kd_variant_both_ways(node.port, "dev", "ua", "User-Agent",
+                              "desktop-agent", "iphone",
+                              "%1Fgen=0%1Fdev=mobile")
+
+
+def test_key_delim_vary_marker(ng: Nginx) -> None:
+    """Key text ending in the marker's separator bytes does not share the slot
+    of the other page's Vary marker: both keep working."""
+    with _key_delim_node(ng) as node:
+        german = _kd_prime(node.port, "/m?v=al", {"Accept-Language": "de"})
+        other = _kd_prime(node.port, "/m%1Fvarymark")
+        assert other != german
+        assert _kd_get(node.port, "/m?v=al", {"Accept-Language": "de"}) \
+            == ("HIT", german), "the page lost its Vary marker"
+        assert _kd_get(node.port, "/m%1Fvarymark") == ("HIT", other)
+
+
+def test_key_delim_purge(ng: Nginx) -> None:
+    """PURGE of a URI whose key text contains 0x1F drops that entry and no
+    other page's variant or marker."""
+    with _key_delim_node(ng) as node:
+        german = {"Accept-Language": "de"}
+        for suffix in ("%1Fgen=0%1Flang2=de", "%1Fvarymark"):
+            page = f"/pg{len(suffix)}"
+            body = _kd_prime(node.port, f"{page}?v=al", german)
+            other = _kd_prime(node.port, f"{page}{suffix}")
+            fetch_raw(node.port, f"{page}{suffix}", method="PURGE")
+            state, got = _kd_get(node.port, f"{page}{suffix}")
+            assert state != "HIT" and got != other, \
+                f"PURGE did not drop its own entry {suffix}: {state} {got!r}"
+            assert _kd_get(node.port, f"{page}?v=al", german) \
+                == ("HIT", body), f"PURGE of {suffix} reached {page}"
+
+
+def test_key_delim_admin_key_purge(ng: Nginx) -> None:
+    """Admin ?key= applies the same escape as the key builder: given text with
+    0x1F it purges that entry, and only that entry."""
+    with _key_delim_node(ng) as node:
+        def purge(path: str) -> str:
+            status, body, _ = fetch_raw(node.port, "/adm" + path, method="POST")
+            assert status == 200, f"admin ?key= {path}: {status} {body!r}"
+            return body.strip()
+
+        german = {"Accept-Language": "de"}
+        body = _kd_prime(node.port, "/ak?v=al", german)
+        suffix = "%1Fgen=0%1Flang2=de"
+        got = purge("/ak" + suffix)
+        assert got == '{"purged":0}', f"no such entry yet, got {got}"
+        assert _kd_get(node.port, "/ak?v=al", german) == ("HIT", body), \
+            "?key= with the delimiter reached another page's variant"
+
+        other = _kd_prime(node.port, "/ak" + suffix)
+        got = purge("/ak" + suffix)
+        assert got == '{"purged":1}', f"own entry not purged: {got}"
+        state, fresh = _kd_get(node.port, "/ak" + suffix)
+        assert state != "HIT" and fresh != other
+
+
+def test_key_delim_header_value(ng: Nginx) -> None:
+    """The byte can also arrive in a request header used in the key, and an
+    absent header (empty key text) is left as it is."""
+    with _key_delim_node(ng) as node:
+        assert _kd_prime(node.port, "/e/a") == _kd_get(node.port, "/e/b")[1]
+
+        part = {"X-CT-Part": "\x1fgen=0\x1flang2=de"}
+        german = {"Accept-Language": "de"}
+        variant = _kd_prime(node.port, "/h/a?v=al", german)
+        state, body = _kd_get(node.port, "/h/a", part)
+        assert state != "HIT" and body != variant, \
+            f"header value read the variant: {state} {body!r}"
+
+        _kd_prime(node.port, "/h/b?v=al", {"Accept-Language": "en"})
+        other = _kd_prime(node.port, "/h/b", part)
+        state, body = _kd_get(node.port, "/h/b?v=al", german)
+        assert state != "HIT" and body != other, \
+            f"variant request read the header entry: {state} {body!r}"
+
+
+def test_key_delim_literal_percent_distinct(ng: Nginx) -> None:
+    """A literal "%1F" in the path (sent as %251F) and the decoded byte are two
+    keys, and the byte's own entry is an ordinary cacheable one."""
+    with _key_delim_node(ng) as node:
+        raw = _kd_prime(node.port, "/lit%1Fz")
+        literal = _kd_prime(node.port, "/lit%251Fz")
+        assert raw != literal
+        assert _kd_get(node.port, "/lit%1Fz") == ("HIT", raw)
+
+
+def test_key_delim_alloc_failure(ng: Nginx) -> None:
+    """A failed allocation in the key escape fails the request: a cached
+    request is dropped, admin ?key= answers 500 and purges nothing."""
+    source = (pathlib.Path(__file__).resolve().parents[3]
+              / "src/ngx_http_cache_turbo_module.c").read_text().splitlines()
+    start = source.index("ngx_http_cache_turbo_key_escape(ngx_pool_t *pool, "
+                         "ngx_str_t *key)")
+    line = next(i + 1 for i in range(start, len(source))
+                if "ngx_pnalloc(pool" in source[i])
+    site = f"src/ngx_http_cache_turbo_module.c:{line}"
+
+    with _key_delim_node(ng) as node:
+        fault = _FaultAlloc(node.port)
+
+        def fail_at_escape(n: int, path: str, want: tuple,
+                           method: str = "GET") -> bool:
+            """Arm n, send one request, say whether the escape was the call
+            that failed; if it was, the status must be one of want (None is
+            a dropped connection, what a failed key build does)."""
+            fault.ctl(f"?n={n}")
+            try:
+                status = fetch_raw(node.port, path, method=method)[0]
+            except (http.client.RemoteDisconnected, ConnectionResetError):
+                status = None
+            report = fault.ctl("?n=0")
+            if not (report["fired"] == "1" and report["site"].endswith(site)):
+                return False
+            assert status in want, f"{method} {path}: {status}"
+            return True
+
+        for n in range(1, 60):
+            path = f"/af{n}%1Fz"
+            if fail_at_escape(n, path, (None, 500)):
+                _kd_prime(node.port, path)  # nothing was stored by the failure
+                break
+        else:
+            raise AssertionError(f"no request reached {site}")
+
+        for n in range(1, 60):
+            path = f"/aa{n}%1Fz"
+            body = _kd_prime(node.port, path)
+            if fail_at_escape(n, "/adm" + path, (500,), method="POST"):
+                assert _kd_get(node.port, path) == ("HIT", body), \
+                    "the failed ?key= purge dropped the entry"
+                break
+        else:
+            raise AssertionError(f"no ?key= purge reached {site}")
+
+
+def test_key_delim_l2_names(ng: Nginx, redis: RedisServer) -> None:
+    """L2 names of keys without the byte, and of the normalize_vary form, are
+    the digest of the key text as before, so stored entries survive an upgrade.
+    A key holding the byte is named by its escaped text, and a key cookie is
+    folded in after that escape, so the fold's own 0x1F stays single."""
+    with _key_delim_node(ng, redis.port) as node:
+        cases = (
+            ("/l2/plain", None, "127.0.0.1/l2/plain"),
+            ("/l2n/plain", {"Accept-Encoding": "gzip"},
+             "/l2n/plain\x1fae=gzip"),
+            ("/l2/a%1Fb", None, "127.0.0.1/l2/a" + "\x1f" * 5 + "b"),
+            # tag, name length, value length (native uint32), name, value
+            ("/l2c/a%1Fb", {"Cookie": "seg=blue"},
+             "/l2c/a" + "\x1f" * 5 + "b\x1f"
+             + struct.pack("=II", 3, 4).decode("ascii") + "segblue"),
+        )
+        for path, headers, text in cases:
+            _kd_prime(node.port, path, headers)
+            want = l2_key(text, "kd:")
+            deadline = time.monotonic() + 3.0 * sanitizer_time_scale()
+            while redis.cli("EXISTS", want) != "1":
+                assert time.monotonic() < deadline, \
+                    (f"{path}: no L2 entry {want} for {text!r}; have "
+                     f"{redis.cli('--scan', '--pattern', 'kd:*')!r}")
+                time.sleep(0.02)
+
+
 def test_invalid_cache_turbo_mode(ng: Nginx) -> None:
     """cache_turbo takes a zone name and nothing else. Any 2nd token is rejected
     (the `auto` shorthand is gone -- see test_auto_and_generic_are_removed)."""
