@@ -2147,8 +2147,8 @@ ngx_http_cache_turbo_body_filter_force_file_buf(ngx_http_request_t *r,
 #endif
 
 
-/* Append the incoming buffers to our captured chain (copying the bytes into
- * the request pool so they survive past this filter call). Seed the append
+/* Append one range per nonempty call to the captured chain. Copy the bytes
+ * into the request pool so they survive past this filter call. Seed the append
  * cursor from the cached tail so a multi-call streamed body does not re-walk
  * the whole chain every filter invocation (was O(n²)).
  *
@@ -2168,18 +2168,18 @@ ngx_http_cache_turbo_body_filter_capture(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
     ngx_chain_t *in, ngx_uint_t *last)
 {
-    u_char        *block, *payload, *p, *meta;
-    size_t         n, total, nbufs, meta_len;
+    u_char        *payload, *p;
+    size_t         n, total;
     ngx_buf_t     *b;
-    ngx_buf_t     *bufs;
     ngx_chain_t   *cl, **ll;
-    ngx_chain_t   *links;
-    ngx_uint_t     i;
+    struct {
+        ngx_buf_t    buf;
+        ngx_chain_t  link;
+    } *owned;
 
     ll = ctx->body_last ? &ctx->body_last->next : &ctx->body;
 
     total = 0;
-    nbufs = 0;
 
     for (cl = in; cl; cl = cl->next) {
         b = cl->buf;
@@ -2218,8 +2218,11 @@ ngx_http_cache_turbo_body_filter_capture(ngx_http_request_t *r,
                 return NGX_DECLINED;
             }
 
+            if (n > SIZE_MAX - total) {
+                return NGX_ERROR;
+            }
+
             total += n;
-            nbufs++;
         }
 
         if (b->last_buf || b->last_in_chain) {
@@ -2227,37 +2230,23 @@ ngx_http_cache_turbo_body_filter_capture(ngx_http_request_t *r,
         }
     }
 
-    if (nbufs == 0) {
+    if (total == 0) {
         return NGX_OK;
     }
 
-    if (nbufs > NGX_MAX_SIZE_T_VALUE / sizeof(ngx_buf_t)
-        || nbufs > NGX_MAX_SIZE_T_VALUE / sizeof(ngx_chain_t))
+    if (total > NGX_MAX_SIZE_T_VALUE - sizeof(*owned)
+        || total > SIZE_MAX - ctx->body_len)
     {
         return NGX_ERROR;
     }
 
-    meta_len = nbufs * (sizeof(ngx_buf_t) + sizeof(ngx_chain_t));
-    if (meta_len < nbufs * sizeof(ngx_buf_t)
-        || total > NGX_MAX_SIZE_T_VALUE - NGX_ALIGNMENT
-        || total + NGX_ALIGNMENT > NGX_MAX_SIZE_T_VALUE - meta_len)
-    {
+    owned = ngx_palloc(r->pool, sizeof(*owned) + total);
+    if (owned == NULL) {
         return NGX_ERROR;
     }
 
-    block = ngx_pnalloc(r->pool, total + NGX_ALIGNMENT + meta_len);
-    if (block == NULL) {
-        return NGX_ERROR;
-    }
-
-    payload = block;
-    meta = ngx_align_ptr(block + total, NGX_ALIGNMENT);
-    bufs = (ngx_buf_t *) meta;
-    links = (ngx_chain_t *) (meta + nbufs * sizeof(ngx_buf_t));
-    ngx_memzero(bufs, nbufs * sizeof(ngx_buf_t));
-
+    payload = (u_char *) (owned + 1);
     p = payload;
-    i = 0;
 
     for (cl = in; cl; cl = cl->next) {
         b = cl->buf;
@@ -2268,22 +2257,18 @@ ngx_http_cache_turbo_body_filter_capture(ngx_http_request_t *r,
         }
 
         ngx_memcpy(p, b->pos, n);
-
-        bufs[i].pos = p;
-        bufs[i].last = p + n;
-        bufs[i].memory = 1;
-
-        links[i].buf = &bufs[i];
-        links[i].next = NULL;
-
-        *ll = &links[i];
-        ll = &links[i].next;
-        ctx->body_last = &links[i];
-
         p += n;
-        i++;
     }
 
+    ngx_memzero(&owned->buf, sizeof(ngx_buf_t));
+    owned->buf.pos = payload;
+    owned->buf.last = p;
+    owned->buf.memory = 1;
+    owned->link.buf = &owned->buf;
+    owned->link.next = NULL;
+
+    *ll = &owned->link;
+    ctx->body_last = &owned->link;
     ctx->body_len += total;
 
     return NGX_OK;
