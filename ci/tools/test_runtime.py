@@ -509,7 +509,11 @@ def run_all(ng: Nginx, origin: Origin,
         test_swr_preserves_auto_vary_language(ng, origin)
         test_auto_vary_language_primary_subtag_shares(ng, origin)
         test_auto_vary_language_different_primary_splits(ng, origin)
+        test_auto_vary_language_first_tag(ng, origin)  # C1
+        test_auto_vary_language_leading_bytes(ng, origin)  # C1
+        test_auto_vary_language_leading_bytes_h2(ng, origin)  # C1
         test_auto_vary_language_absent_splits_from_class(ng, origin)
+        test_l1_vary_language_region_purge(ng, origin)  # C1
         test_auto_vary_origin(ng, origin)
         test_auto_vary_origin_not_class_folded(ng, origin)
         test_auto_vary_star_uncacheable(ng, origin)
@@ -683,6 +687,8 @@ def run_all(ng: Nginx, origin: Origin,
             test_l2_tag_cap_purge_reports_degraded(ng, origin, redis)  # TAG-CAP-SILENT-DROP
             test_l2_tag_add_batched_one_op(ng, origin, redis)  # L9 one op for N tags
             test_cor5_redis_variant_purge(ng, origin, redis)  # COR-5 variant index
+            test_l2_vary_language_region_purge(ng, origin, redis)  # C1
+            test_l2_vary_language_upgrade_keys(ng, origin, redis)  # C1
             # COR-5(b): a variant-index write dropped before the wire self-heals
             # on a later hit. Runs AFTER the plain COR-5 test, which is the
             # symptom detector for the same defect and must keep its own fixture.

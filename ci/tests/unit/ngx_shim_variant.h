@@ -56,8 +56,6 @@ typedef struct ngx_http_request_s  ngx_http_request_t;
 #define NGX_HTTP_CACHE_TURBO_VARY_LANG      0x04
 #define NGX_HTTP_CACHE_TURBO_VARY_ORIGIN    0x08
 
-#define NGX_HTTP_CACHE_TURBO_LANG_CLASS_MAX  64
-
 #define ngx_strlen(s)  strlen((const char *) (s))
 
 /* nginx's ngx_sprintf returns a pointer PAST the last byte written. Only the
@@ -70,7 +68,7 @@ ngx_sprintf(u_char *buf, const char *fmt, ...)
     int          n;
 
     if (strcmp(fmt, "%ui") != 0) {
-        fprintf(stderr, "shim ngx_sprintf: unexpected format \"%s\"\n", fmt);
+        (void) fprintf(stderr, "shim ngx_sprintf: unexpected format \"%s\"\n", fmt);
         abort();
     }
 
@@ -162,20 +160,23 @@ ngx_hex_dump(u_char *dst, u_char *src, size_t len)
 static ngx_str_t
 ngx_http_cache_turbo_ae_class(ngx_http_request_t *r)
 {
-    (void) r; fprintf(stderr, "ae_class reached with bits == 0\n"); abort();
+    (void) r;
+    (void) fprintf(stderr, "ae_class reached with bits == 0\n"); abort();
 }
 
 static ngx_str_t
 ngx_http_cache_turbo_device_class(ngx_http_request_t *r)
 {
-    (void) r; fprintf(stderr, "device_class reached with bits == 0\n"); abort();
+    (void) r;
+    (void) fprintf(stderr, "device_class reached with bits == 0\n"); abort();
 }
 
-static size_t
-ngx_http_cache_turbo_lang_class(ngx_http_request_t *r, u_char *buf)
+static void
+ngx_http_cache_turbo_lang_class(ngx_http_request_t *r,
+    ngx_http_cache_turbo_digest_t *d)
 {
-    (void) r; (void) buf;
-    fprintf(stderr, "lang_class reached with bits == 0\n"); abort();
+    (void) r; (void) d;
+    (void) fprintf(stderr, "lang_class reached with bits == 0\n"); abort();
 }
 
 static ngx_str_t
@@ -183,7 +184,7 @@ ngx_http_cache_turbo_req_header(ngx_http_request_t *r, const char *name,
     size_t len)
 {
     (void) r; (void) name; (void) len;
-    fprintf(stderr, "req_header reached with bits == 0\n"); abort();
+    (void) fprintf(stderr, "req_header reached with bits == 0\n"); abort();
 }
 
 #endif /* NGX_CACHE_TURBO_UNIT_SHIM_VARIANT_H */

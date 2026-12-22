@@ -3296,7 +3296,7 @@ def test_l2_memcached_cold_purge_reports_incomplete(
     headers = {"Accept-Language": "en"}
     base_key = l2_key(base_uri, prefix="mc:")
     variant_marker = l2_key(f"{variant_uri}\x1fvarymark", prefix="mc:")
-    variant_key = l2_key(f"{variant_uri}\x1fgen=0\x1flang=en", prefix="mc:")
+    variant_key = l2_key(f"{variant_uri}\x1fgen=0\x1flang2=en", prefix="mc:")
 
     status, original, response = fetch(ng.port, uri, headers)
     assert status == 200 and "x-cache" not in response

@@ -1,5 +1,14 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Change: auto-Vary now keys Accept-Language on the whole first language
+       tag, so pt-BR and pt-PT or zh-Hans and zh-Hant no longer share a
+       variant. These variants get new keys: each is fetched from the origin
+       once after the upgrade, and nodes on old and new versions do not share
+       language variants in a shared L2.
+
+    *) Feature: the "cache_turbo_vary_language" directive; "primary" keeps the
+       earlier coarse language classes and their keys.
+
     *) Feature: sitemap warm crawler. cache_turbo_warm_sitemap (a same-host
        URL or a path under cache_turbo_warm_dir), cache_turbo_warm_interval
        and cache_turbo_warm_rate make one worker pre-warm the sitemap's
