@@ -759,14 +759,21 @@ def test_auto_vary_device(ng: Nginx, origin: Origin) -> None:
     assert origin.hits_for("/dev?v=ua") - base == 2, origin.hits_for("/dev?v=ua") - base
 
 
+def _ok(port: int, path: str, headers: dict | None = None):
+    """fetch() that requires a 200: an error page must not count as a variant."""
+    status, body, h = fetch(port, path, headers)
+    assert status == 200, (path, headers, status, body)
+    return status, body, h
+
+
 def test_auto_vary_language(ng: Nginx, origin: Origin) -> None:
     """v11 auto-Vary: `Vary: Accept-Language` splits by the LANG axis class
     (the first language tag, not the raw header)."""
     base = origin.hits_for("/lang?v=al")
     p = "/av/lang?v=al"
-    _, e1, _ = fetch(ng.port, p, {"Accept-Language": "en"})
-    _, e2, _ = fetch(ng.port, p, {"Accept-Language": "en"})
-    _, f1, _ = fetch(ng.port, p, {"Accept-Language": "fr"})
+    _, e1, _ = _ok(ng.port, p, {"Accept-Language": "en"})
+    _, e2, _ = _ok(ng.port, p, {"Accept-Language": "en"})
+    _, f1, _ = _ok(ng.port, p, {"Accept-Language": "fr"})
     assert e1 == e2, (e1, e2)
     assert e1 != f1, ("en and fr shared a slot", e1, f1)
     assert origin.hits_for("/lang?v=al") - base == 2, origin.hits_for("/lang?v=al") - base
@@ -993,9 +1000,9 @@ def test_auto_vary_language_different_primary_splits(ng: Nginx,
     everything to one class."""
     base = origin.hits_for("/langsplit?v=al")
     p = "/avprimary/langsplit?v=al"
-    _, en1, _ = fetch(ng.port, p, {"Accept-Language": "en-US,en;q=0.9"})
-    _, en2, _ = fetch(ng.port, p, {"Accept-Language": "en-GB,en;q=0.8"})
-    _, de1, _ = fetch(ng.port, p, {"Accept-Language": "de-DE,de;q=0.9"})
+    _, en1, _ = _ok(ng.port, p, {"Accept-Language": "en-US,en;q=0.9"})
+    _, en2, _ = _ok(ng.port, p, {"Accept-Language": "en-GB,en;q=0.8"})
+    _, de1, _ = _ok(ng.port, p, {"Accept-Language": "de-DE,de;q=0.9"})
     assert en1 == en2, ("en variants should still share", en1, en2)
     assert en1 != de1, ("en and de shared a slot", en1, de1)
     assert origin.hits_for("/langsplit?v=al") - base == 2, origin.hits_for("/langsplit?v=al") - base
@@ -1007,14 +1014,14 @@ def test_auto_vary_language_first_tag(ng: Nginx, origin: Origin) -> None:
     own, because the origin may answer them differently."""
     base = origin.hits_for("/langtag?v=al")
     p = "/av/langtag?v=al"
-    _, us1, h1 = fetch(ng.port, p, {"Accept-Language": "en-US,en;q=0.9"})
-    _, us2, h2 = fetch(ng.port, p, {"Accept-Language": "EN-us,fr;q=0.8"})
+    _, us1, h1 = _ok(ng.port, p, {"Accept-Language": "en-US,en;q=0.9"})
+    _, us2, h2 = _ok(ng.port, p, {"Accept-Language": "EN-us,fr;q=0.8"})
     assert (h1.get("x-ct-status"), h2.get("x-ct-status")) == ("MISS", "HIT"), \
         ("one first tag did not share a slot", h1, h2)
     assert us1 == us2, (us1, us2)
     bodies = {us1}
     for lang in ("en-GB,en;q=0.9", "en"):
-        _, body, h = fetch(ng.port, p, {"Accept-Language": lang})
+        _, body, h = _ok(ng.port, p, {"Accept-Language": lang})
         assert h.get("x-ct-status") == "MISS" and body not in bodies, \
             (f"{lang!r} was served another tag's variant", h, body)
         bodies.add(body)
@@ -1080,6 +1087,9 @@ def test_auto_vary_language_leading_bytes_h2(ng: Nginx, origin: Origin) -> None:
         _check_language_leads(origin, "/ab", "langlead-h2", get, (" ", "\t", ","))
     finally:
         node.stop()
+        # stop() judges the master's exit status only; a worker's sanitizer
+        # report is found in this node's own logs.
+        node.assert_clean_logs()
 
 
 def test_auto_vary_language_absent_splits_from_class(ng: Nginx,
@@ -1090,9 +1100,9 @@ def test_auto_vary_language_absent_splits_from_class(ng: Nginx,
     would collide a present-but-empty header with an absent one)."""
     base = origin.hits_for("/langabsent?v=al")
     p = "/av/langabsent?v=al"
-    s1, absent1, _h1 = fetch(ng.port, p)  # no Accept-Language header at all
-    s2, absent2, _h2 = fetch(ng.port, p)
-    s3, en1, _h3 = fetch(ng.port, p, {"Accept-Language": "en-US,en;q=0.9"})
+    s1, absent1, _h1 = _ok(ng.port, p)  # no Accept-Language header at all
+    s2, absent2, _h2 = _ok(ng.port, p)
+    s3, en1, _h3 = _ok(ng.port, p, {"Accept-Language": "en-US,en;q=0.9"})
     assert s1 == 200 and s2 == 200 and s3 == 200, (s1, s2, s3)
     assert absent1 == absent2, ("absent header should share its own slot",
                                  absent1, absent2)
@@ -1100,9 +1110,9 @@ def test_auto_vary_language_absent_splits_from_class(ng: Nginx,
                              absent1, en1)
     assert origin.hits_for("/langabsent?v=al") - base == 2, origin.hits_for("/langabsent?v=al") - base
     # C1: an empty header is the same empty class; a long tag is not.
-    _, empty, h4 = fetch(ng.port, p, {"Accept-Language": ""})
+    _, empty, h4 = _ok(ng.port, p, {"Accept-Language": ""})
     assert h4.get("x-ct-status") == "HIT" and empty == absent1, (h4, empty)
-    _, big, h5 = fetch(ng.port, p, {"Accept-Language": "x" * 36})
+    _, big, h5 = _ok(ng.port, p, {"Accept-Language": "x" * 36})
     assert h5.get("x-ct-status") == "MISS" and big not in (absent1, en1), \
         ("a long tag shared a slot", h5, big)
 
@@ -1859,8 +1869,8 @@ def test_l1_vary_language_region_purge(ng: Nginx, origin: Origin) -> None:
     p = "/cor5l1/region?v=al"
     before = {}
     for lang in ("pt-BR", "pt-PT"):
-        _, before[lang], _ = fetch(ng.port, p, {"Accept-Language": lang})
-        _, body, h = fetch(ng.port, p, {"Accept-Language": lang})
+        _, before[lang], _ = _ok(ng.port, p, {"Accept-Language": lang})
+        _, body, h = _ok(ng.port, p, {"Accept-Language": lang})
         assert h.get("x-cache") == "HIT" and body == before[lang], (lang, h)
     assert before["pt-BR"] != before["pt-PT"], "regions shared a variant"
     status, reply, _ = fetch_raw(ng.port, p, method="PURGE")
@@ -1884,7 +1894,7 @@ def test_l2_vary_language_region_purge(ng: Nginx, origin: Origin,
             for lang in ("pt-BR", "pt-PT")}
     before = {}
     for lang, key in keys.items():
-        _, before[lang], _ = fetch(ng.port, p, {"Accept-Language": lang})
+        _, before[lang], _ = _ok(ng.port, p, {"Accept-Language": lang})
         assert wait_for(lambda key=key: redis.cli("EXISTS", key) == "1"), \
             f"{lang} variant never reached Redis under {key}"
     assert before["pt-BR"] != before["pt-PT"], "regions shared a variant"
@@ -1915,7 +1925,7 @@ def test_l2_vary_language_upgrade_keys(ng: Nginx, origin: Origin,
                         for name in ("old", "tag", "coarse"))
     key = "cor5lang:upgrade"
 
-    _, first, h = fetch(ng.port, old, {"Accept-Language": "pt-PT"})
+    _, first, h = _ok(ng.port, old, {"Accept-Language": "pt-PT"})
     assert "x-cache" not in h, h
     assert wait_for(lambda: redis.cli(
         "EXISTS", l2_key(f"{key}\x1fgen=0\x1flang=pt")) == "1"), \
@@ -1929,12 +1939,12 @@ def test_l2_vary_language_upgrade_keys(ng: Nginx, origin: Origin,
             (f"default mode answered {lang!r} from an old coarse entry", status, h)
 
     # Positive control on the same L1 zone: the entry is readable from L2.
-    _, body, h = fetch(ng.port, coarse, {"Accept-Language": "pt-BR"})
+    _, body, h = _ok(ng.port, coarse, {"Accept-Language": "pt-BR"})
     assert h.get("x-cache") == "HIT" and body == first, (h, body)
 
     # `primary` also keeps the old bytes of a value that starts oddly.
     for lang, old_class in (("\tpt-BR", "\tpt"), (",pt-BR", "")):
-        fetch(ng.port, coarse, {"Accept-Language": lang})
+        _ok(ng.port, coarse, {"Accept-Language": lang})
         assert wait_for(lambda old_class=old_class: redis.cli(
             "EXISTS", l2_key(f"{key}\x1fgen=0\x1flang={old_class}")) == "1"), \
             f"primary mode moved the key of {lang!r}"

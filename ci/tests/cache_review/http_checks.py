@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 LAST = "Wed, 21 Oct 2015 07:28:00 GMT"
 RENEWAL_POLICY = {
@@ -653,6 +654,34 @@ class Responses(CacheFixture):
 
 
 class Settings(CacheFixture):
+    def start(self, extra="", default=False, server=""):
+        if self._testMethodName.startswith("test_C1_"):
+            # A worker's sanitizer report or crash changes no response and no
+            # exit status seen here. Cleanups run last-in first-out, so this
+            # one reads the logs after nginx has exited.
+            self.addCleanup(self._assert_clean_logs)
+            report = f":log_path={self.home}/sanitizer"
+            self.enterContext(unittest.mock.patch.dict(os.environ, {
+                name: os.environ.get(name, "") + report
+                for name in ("ASAN_OPTIONS", "UBSAN_OPTIONS")}))
+        super().start(extra, default, server)
+
+    def _assert_clean_logs(self):
+        reports = [path.read_text(errors="replace")
+                   for path in self.home.glob("sanitizer.*")]
+        self.assertEqual(reports, [])
+        log = (self.home / "logs" / "error.log").read_text(errors="replace")
+        # "Can't open file": a worker could not write its report file.
+        for marker in ("[alert]", "[emerg]", "Sanitizer", "runtime error:",
+                       "Can't open file"):
+            self.assertNotIn(marker, log)
+
+    def ok(self, path, **headers):
+        """get() that requires a 200: an error answer has no X-Cache either."""
+        status, body, response = self.get(path, **headers)
+        self.assertEqual(status, 200, (path, headers, body))
+        return status, body, response
+
     def test_C1_language(self):
         self.start()
         self._languages()
@@ -672,10 +701,10 @@ class Settings(CacheFixture):
         tags = ["y" * 36, "z" * 36, "y" * 64, "y" * 65]
         tags += ["en-x-" + "a" * 75 + end for end in "ab"]
         for lang in tags:
-            _, body, response = self.get("/lang-over", **{"Accept-Language": lang})
+            _, body, response = self.ok("/lang-over", **{"Accept-Language": lang})
             self.assertEqual((body, response["X-Cache"]), (lang.encode(), None))
         for lang in tags:
-            _, body, response = self.get(
+            _, body, response = self.ok(
                 "/lang-over", **{"Accept-Language": lang.upper() + ",de"})
             self.assertEqual((body, response["X-Cache"]), (lang.encode(), "HIT"))
         self.assertEqual(self.origin.calls["/lang-over"], len(tags))
@@ -695,15 +724,15 @@ class Settings(CacheFixture):
                 path = f"/lang-lead{number}"
                 bodies = []
                 for lang in ("pt-BR", "de-DE"):
-                    _, body, response = self.get(
+                    _, body, response = self.ok(
                         path, **{"Accept-Language": lead + lang})
                     self.assertIsNone(response["X-Cache"])
                     self.assertTrue(body.endswith(lang.encode()), body)
                     bodies.append(body)
-                _, body, response = self.get(path)
+                _, body, response = self.ok(path)
                 self.assertEqual((body, response["X-Cache"]), (b"", None))
                 for lang, stored in zip(("PT-br", "de-DE"), bodies, strict=True):
-                    _, body, response = self.get(path, **{"Accept-Language": lang})
+                    _, body, response = self.ok(path, **{"Accept-Language": lang})
                     self.assertEqual((body, response["X-Cache"]), (stored, "HIT"))
                 self.assertEqual(self.origin.calls[path], 3)
 
@@ -711,28 +740,28 @@ class Settings(CacheFixture):
         """Skipped bytes do not count as part of a long tag."""
         self.start()
         self._shared("x" * 35, "\t," + "x" * 35)
-        self.get("/lang-over", **{"Accept-Language": "y" * 36})
-        response = self.get("/lang-over", **{"Accept-Language": "\t" + "y" * 36})[2]
+        self.ok("/lang-over", **{"Accept-Language": "y" * 36})
+        response = self.ok("/lang-over", **{"Accept-Language": "\t" + "y" * 36})[2]
         self.assertEqual(response["X-Cache"], "HIT")
 
     def test_C1_only_delimiters(self):
         self.start()
-        self.assertEqual(self.get("/lang")[1], b"")
+        self.assertEqual(self.ok("/lang")[1], b"")
         for value in ("", ",", "\t", "\t, ,\t", "," * 40):
             with self.subTest(value=value):
-                _, body, response = self.get("/lang", **{"Accept-Language": value})
+                _, body, response = self.ok("/lang", **{"Accept-Language": value})
                 self.assertEqual((body, response["X-Cache"]), (b"", "HIT"))
 
     def test_C1_coarse_keeps_leading_bytes(self):
         """`primary` keeps the keys of earlier releases, odd bytes included."""
         self.start("cache_turbo_vary_language primary;")
-        self.get("/lang", **{"Accept-Language": "pt-BR"})
-        self.assertEqual(self.get("/lang")[1], b"")
-        _, body, response = self.get("/lang", **{"Accept-Language": "\tpt-PT"})
+        self.ok("/lang", **{"Accept-Language": "pt-BR"})
+        self.assertEqual(self.ok("/lang")[1], b"")
+        _, body, response = self.ok("/lang", **{"Accept-Language": "\tpt-PT"})
         self.assertEqual((body, response["X-Cache"]), (b"pt-PT", None))
-        response = self.get("/lang", **{"Accept-Language": "\tpt-BR"})[2]
+        response = self.ok("/lang", **{"Accept-Language": "\tpt-BR"})[2]
         self.assertEqual(response["X-Cache"], "HIT")
-        response = self.get("/lang", **{"Accept-Language": ",pt-BR"})[2]
+        response = self.ok("/lang", **{"Accept-Language": ",pt-BR"})[2]
         self.assertEqual(response["X-Cache"], "HIT")
         self.assertEqual(self.origin.calls["/lang"], 3)
 
@@ -741,7 +770,7 @@ class Settings(CacheFixture):
         for other in ("pt-PT", "pt", "PT,en", "pt;q=0.5"):
             self._shared("pt-BR", other)
         self.assertEqual(self.origin.calls["/lang"], 1)
-        self.assertEqual(self.get("/lang", **{"Accept-Language": ""})[1], b"")
+        self.assertEqual(self.ok("/lang", **{"Accept-Language": ""})[1], b"")
 
     def test_C1_inheritance(self):
         proxy = f"proxy_pass http://127.0.0.1:{self.origin.server_port};"
@@ -755,8 +784,8 @@ class Settings(CacheFixture):
         for path, shared in (("/lang", "HIT"), ("/lang-inherited", "HIT"),
                              ("/lang-override", None)):
             with self.subTest(path=path):
-                self.get(path, **{"Accept-Language": "pt-BR"})
-                response = self.get(path, **{"Accept-Language": "pt-PT"})[2]
+                self.ok(path, **{"Accept-Language": "pt-BR"})
+                response = self.ok(path, **{"Accept-Language": "pt-PT"})[2]
                 self.assertEqual(response["X-Cache"], shared)
 
     def test_C1_ignored_axis_with_key(self):
@@ -767,12 +796,12 @@ class Settings(CacheFixture):
 
     def test_C1_invalid_mode(self):
         check = self.configure("cache_turbo_vary_language region;")
-        self.assertNotEqual(check.returncode, 0)
+        self.assertEqual(check.returncode, 1, check.stderr)
         self.assertIn('invalid value "region"', check.stderr)
 
     def _shared(self, first, second):
-        self.get("/lang", **{"Accept-Language": first})
-        _, body, response = self.get("/lang", **{"Accept-Language": second})
+        self.ok("/lang", **{"Accept-Language": first})
+        _, body, response = self.ok("/lang", **{"Accept-Language": second})
         self.assertEqual((body, response["X-Cache"]), (first.encode(), "HIT"))
 
     def _languages(self, pair=("pt-BR", "pt-PT")):
