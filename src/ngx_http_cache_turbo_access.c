@@ -2691,16 +2691,14 @@ ngx_http_cache_turbo_access_l2_expired_arm(ngx_http_request_t *r,
     if (!ctx->sie_armed && bh->sie_ttl > 0
         && ngx_time() < (time_t) bh->created + (time_t) bh->sie_ttl)
     {
-        u_char *snap = ngx_pnalloc(r->pool, ctx->l2_blob_len);
-        if (snap != NULL) {
-            ngx_memcpy(snap, ctx->l2_blob, ctx->l2_blob_len);
-            ctx->sie_snap = snap;
-            ctx->sie_snap_len = ctx->l2_blob_len;
-            ctx->sie_armed = 1;
-            ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                           "cache_turbo: SIE armed from L2 \"%V\" "
-                           "key=%ui", &r->uri, (ngx_uint_t) hash);
-        }
+        /* No copy, same as the breaker arm above: both may point at the one
+         * request-owned L2 buffer, which every replay path only reads. */
+        ctx->sie_snap = ctx->l2_blob;
+        ctx->sie_snap_len = ctx->l2_blob_len;
+        ctx->sie_armed = 1;
+        ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                       "cache_turbo: SIE armed from L2 \"%V\" "
+                       "key=%ui", &r->uri, (ngx_uint_t) hash);
     }
     /* L2 held this object but it is past its serveable window:
      * EXPIRED (a cached entry was found and refetched), not a cold
@@ -3951,7 +3949,7 @@ ngx_http_cache_turbo_cold_wait(ngx_http_request_t *r,
         /* Waited long enough: give up. If a stale-if-error snapshot is
          * already armed (from an earlier expired-but-within-SIE-window L1/L2
          * lookup on THIS request, ctx->sie_snap / ctx->sie_armed -- armed at
-         * :1196-1198 (L1, shm-pinned) or :1469-1474 (L2, r->pool copy)),
+         * :1196-1198 (L1, shm-pinned) or :1469-1474 (L2, r->pool buffer)),
          * serve it instead of stampeding the origin: a slow origin is
          * exactly the case where every timed-out loser piling on at once
          * hurts most. `ref_data` is NULL on purpose here even for the L1
@@ -3961,9 +3959,10 @@ ngx_http_cache_turbo_cold_wait(ngx_http_request_t *r,
          * cleanup for the same pointer and double-drop the refcount (see
          * the identical warning at :880). The snapshot is safe to read
          * here regardless of which arm produced it: the L1 pin is refcounted
-         * and only released when r->pool is destroyed, and the L2 copy lives
-         * in r->pool directly -- both outlive this request-scoped ctx,
-         * which is the only place any of these fields are ever read.
+         * and only released when r->pool is destroyed, and the L2 buffer
+         * (ctx->l2_blob) lives in r->pool directly -- both outlive this
+         * request-scoped ctx, which is the only place any of these fields are
+         * ever read.
          * "STALE-IF-ERROR" matches the diagnostic header already used for
          * this exact snapshot on its other serve path (module.c:3080). */
         if (ctx->sie_armed && ctx->sie_snap != NULL) {
