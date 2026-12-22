@@ -90,9 +90,10 @@ import test_runtime_base as base
 # CT1213 crash-route removes one PR root: 658 -> 657.
 # CT1213-H2b registers test_sie_added_on_304 and test_declined_304_refresh in
 # both tiers: 657 -> 659.
+# CT1213-C1 registers 6 auto-Vary language tests in the full tier: 659 -> 665.
 ROSTER = {
-    "count": 659,
-    "sha256": "fd12953a0b84eb880f28126a10568f08a0c01b9f7ab647b50dc295375c7b1f91",
+    "count": 665,
+    "sha256": "5f06dc9c062fee70234ed489ffe36ec79a5db21a0cfd08166f3a87d74ab245ab",
 }
 # CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-386, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.

@@ -1866,8 +1866,9 @@ def test_l1_vary_language_region_purge(ng: Nginx, origin: Origin) -> None:
     status, reply, _ = fetch_raw(ng.port, p, method="PURGE")
     assert status == 200, (status, reply)
     for lang, old in before.items():
-        _, body, h = fetch(ng.port, p, {"Accept-Language": lang})
-        assert "x-cache" not in h and body != old, (lang, "survived PURGE", h)
+        status, body, h = fetch(ng.port, p, {"Accept-Language": lang})
+        assert status == 200 and "x-cache" not in h and body != old, \
+            (lang, "survived PURGE", status, h)
 
 
 def test_l2_vary_language_region_purge(ng: Nginx, origin: Origin,
@@ -1895,8 +1896,9 @@ def test_l2_vary_language_region_purge(ng: Nginx, origin: Origin,
     for lang, key in keys.items():
         assert redis.cli("EXISTS", key) == "0", f"{lang} survived PURGE in L2"
     for lang, old in before.items():
-        _, body, h = fetch(ng.port, p, {"Accept-Language": lang})
-        assert "x-cache" not in h and body != old, (lang, "survived PURGE", h)
+        status, body, h = fetch(ng.port, p, {"Accept-Language": lang})
+        assert status == 200 and "x-cache" not in h and body != old, \
+            (lang, "survived PURGE", status, h)
 
 
 def test_l2_vary_language_upgrade_keys(ng: Nginx, origin: Origin,
@@ -1922,9 +1924,9 @@ def test_l2_vary_language_upgrade_keys(ng: Nginx, origin: Origin,
         "EXISTS", l2_key(f"{key}\x1fvarymark")) == "1"), "marker never reached Redis"
 
     for lang in ("pt", "pt-PT", "pt-BR"):
-        _, body, h = fetch(ng.port, tag, {"Accept-Language": lang})
-        assert "x-cache" not in h and body != first, \
-            (f"default mode answered {lang!r} from an old coarse entry", h)
+        status, body, h = fetch(ng.port, tag, {"Accept-Language": lang})
+        assert status == 200 and "x-cache" not in h and body != first, \
+            (f"default mode answered {lang!r} from an old coarse entry", status, h)
 
     # Positive control on the same L1 zone: the entry is readable from L2.
     _, body, h = fetch(ng.port, coarse, {"Accept-Language": "pt-BR"})
