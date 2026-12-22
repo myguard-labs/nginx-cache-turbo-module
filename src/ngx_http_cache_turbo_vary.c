@@ -595,8 +595,8 @@ ngx_http_cache_turbo_lang_class(ngx_http_request_t *r,
 
     v = ngx_http_cache_turbo_req_header(r, "Accept-Language",
                                         sizeof("Accept-Language") - 1);
-    s = v.data;
-    last = v.len ? v.data + v.len : v.data;    /* data is NULL without one */
+    s = v.len ? v.data : (u_char *) "";        /* data is NULL without one */
+    last = s + v.len;
     tag = s;
 
     if (clcf->vary_language == NGX_HTTP_CACHE_TURBO_LANG_PRIMARY) {
