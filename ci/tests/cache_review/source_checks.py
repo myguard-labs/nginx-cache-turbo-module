@@ -137,18 +137,43 @@ class Paths(unittest.TestCase):
         self.assertNotIn("ngx_memcpy(snap, ctx->l2_blob", arm)
 
     def test_P4_header_walk(self):
+        # Both walks stay: one vets L2 bytes before promotion into shared L1,
+        # the other vets the copy each replay reads. The extra walk measured
+        # 0.04-0.33% of worker CPU per promoted request at 5-40 headers.
         promote = function("access", "access_l2")
         restore = function("module", "restore_response_prologue")
-        self.assertIn("access_l2_promote_serve", promote)
-        # Check the two unconditional validation calls, not the name of a
-        # proposed replacement. Any new guard needs review with the refactor.
-        self.assertFalse(
-            "blob_validate(ctx->l2_blob" in promote
-            and re.search(
-                r"if\s*\(\s*ngx_http_cache_turbo_blob_validate\(copy", restore
-            ),
-            "L2 promotion and restore both walk the blob",
+        # No build flag may compile either check out.
+        self.assertNotRegex(promote + restore, r"(?m)^[ \t]*#[ \t]*if")
+        check = re.search(
+            r"if\s*\(\s*ngx_http_cache_turbo_blob_validate\("
+            r"ctx->l2_blob,[^()]*\)\s*==\s*NGX_OK\s*\)\s*\{",
+            promote,
         )
+        self.assertIsNotNone(check, "L2 bytes are promoted without validation")
+        # The promotion must sit inside the success block, so bad bytes miss.
+        depth, end = 1, check.end()
+        while depth:
+            depth += {"{": 1, "}": -1}.get(promote[end], 0)
+            end += 1
+        call = "ngx_http_cache_turbo_access_l2_promote_serve("
+        self.assertEqual(promote.count(call), 1)
+        self.assertIn(call, promote[check.end() : end])
+
+        check = re.search(
+            r"if\s*\(\s*ngx_http_cache_turbo_blob_validate\("
+            r"copy,[^()]*\)\s*!=\s*NGX_OK\s*\)\s*\{\s*return NGX_ERROR;\s*\}",
+            restore,
+        )
+        self.assertIsNotNone(check, "Replay does not reject an invalid copy")
+        before = re.sub(r"/\*.*?\*/", "", restore[: check.start()], flags=re.S)
+        # A statement boundary: no unbraced if, else or #if in front.
+        self.assertRegex(before, r"[;{}]\s*$", "Replay check is conditional")
+        self.assertEqual(
+            before.count("{") - before.count("}"), 1, "Replay check is conditional"
+        )
+        for use in (r"\*bodyp\s*=", r"r->headers_out\b"):
+            self.assertNotRegex(before, use)
+            self.assertRegex(restore[check.end() :], use)
 
     def test_P5_tree_miss(self):
         store = function("shm", "shm_store_locked")
