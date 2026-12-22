@@ -873,6 +873,7 @@ ngx_http_cache_turbo_blob_alloc(ngx_http_cache_turbo_zone_t *z, size_t len,
     ref = (ngx_http_cache_turbo_blobref_t *) base;
     ref->refs = 1;                       /* C1: the owning node's reference */
     ref->detached = 0;
+    ref->renew_declined = 0;
     /* P4-2-s3a: remember what shm_alloc() charged, so both free paths
      * (immediate here, deferred in blob_release) discharge exactly that. */
     ref->bytes = sizeof(ngx_http_cache_turbo_blobref_t) + len;
@@ -2517,7 +2518,8 @@ ngx_http_cache_turbo_shm_freshen(ngx_http_cache_turbo_zone_t *z,
     ctn->data = replacement;
     ctn->len = len;
     ctn->fresh_until = now + fresh_ttl;
-    ctn->stale_until = stale_ttl ? now + stale_ttl : 0;
+    /* A zero freshness window expires now. The zero deadline is forever. */
+    ctn->stale_until = now + stale_ttl;
     ctn->refreshing = 0;
     ctn->refresh_lock_until = 0;
     ctn->refresh_owner = 0;
@@ -2526,6 +2528,53 @@ ngx_http_cache_turbo_shm_freshen(ngx_http_cache_turbo_zone_t *z,
     ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
 
     return NGX_OK;
+}
+
+
+/* Without this the entry keeps the lease its refresh took, and can expire before
+ * another refresh may start. Pointer equality on the caller's pinned blob limits
+ * the change to the generation that was refreshed.
+ *
+ * A nonzero refresh_owner is a cold-miss lease that claim_locked() put on the
+ * expired entry since: it belongs to another request and stays. A background
+ * lease carries no owner, so a late 304 can release a successor's lease. The
+ * release happens only when the mark is first set, so this function allows one
+ * extra fetch per generation and leaves an origin that answers 304 to an
+ * unconditional request throttled by the lease. The L2 lock is not covered
+ * here: each conditional refresh releases its own (304_declined()). */
+void
+ngx_http_cache_turbo_shm_decline_renewal(ngx_http_cache_turbo_zone_t *z,
+    u_char *key_hash, uint32_t hash, const u_char *blob)
+{
+    ngx_http_cache_turbo_node_t  *ctn;
+
+    ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
+    ctn = ngx_http_cache_turbo_shm_lookup(z, key_hash, hash);
+
+    if (ctn != NULL
+        && ctn->kind == NGX_HTTP_CACHE_TURBO_NODE_ENTRY
+        && ctn->data != NULL
+        && ctn->data == blob
+        && !CT_BLOBREF(ctn->data)->renew_declined)
+    {
+        CT_BLOBREF(ctn->data)->renew_declined = 1;
+
+        if (ctn->refresh_owner == 0) {
+            ctn->refreshing = 0;
+            ctn->refresh_lock_until = 0;
+        }
+    }
+
+    ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
+}
+
+
+/* No lock: the caller's pin keeps the header alive, and the winner of the lease
+ * released above took the zone mutex after the mark was written. */
+ngx_uint_t
+ngx_http_cache_turbo_blob_renew_declined(const u_char *data)
+{
+    return CT_BLOBREF(data)->renew_declined;
 }
 
 

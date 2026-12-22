@@ -270,7 +270,8 @@ extract: $(GEN)
 # O4.3 pre-origin gate canary is a CALL-SITE invariant checked against the
 # access handler, which now lives there. Dropping the latch without this listed
 # would leave a stale .inc and the canary unrun.
-$(GEN): $(REPO)/src/ngx_http_cache_turbo_shm.c $(REPO)/src/ngx_http_cache_turbo_module.h $(REPO)/src/ngx_http_cache_turbo_internal.h $(REPO)/src/ngx_http_cache_turbo_module.c $(REPO)/src/ngx_http_cache_turbo_access.c $(REPO)/src/ngx_http_cache_turbo_filters.c $(REPO)/src/ngx_http_cache_turbo_match.c $(HERE)/extract_shm.sh
+$(GEN): $(REPO)/src/ngx_http_cache_turbo_shm.c $(REPO)/src/ngx_http_cache_turbo_module.h $(REPO)/src/ngx_http_cache_turbo_internal.h $(REPO)/src/ngx_http_cache_turbo_module.c $(REPO)/src/ngx_http_cache_turbo_access.c $(REPO)/src/ngx_http_cache_turbo_filters.c $(REPO)/src/ngx_http_cache_turbo_match.c \
+        $(REPO)/src/ngx_http_cache_turbo_swr.c $(HERE)/extract_shm.sh
 	@$(HERE)/extract_shm.sh
 
 # extract_shm.sh leaves $(SHM_SKIP_STAMP) behind when it took the typed

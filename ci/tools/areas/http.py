@@ -1151,6 +1151,74 @@ def test_sie_serve_on_error(ng: Nginx, origin: Origin) -> None:
         drain_origin(origin)
 
 
+def test_sie_added_on_304(ng: Nginx, origin: Origin) -> None:
+    """An error window introduced by validation applies to the stored body."""
+    uri = "/sieserve/vld304-sie"
+    status, original, headers = fetch(ng.port, uri)
+    assert status == 200 and original and headers.get("etag") == '"vld304etag"'
+    time.sleep(1.3)
+
+    count = origin.hits
+    status, body, headers = fetch(ng.port, uri, {"If-None-Match": '"vld304etag"'})
+    assert (status, body, headers.get("cache-control"), origin.hits - count) == (
+        304, "", "stale-if-error=30", 1,
+    ), f"expected origin validation with the new error policy, got {status} {headers}"
+    time.sleep(1.3)
+
+    origin.fail = True
+    try:
+        status, body, headers = fetch(ng.port, uri)
+        assert (status, body, headers.get("x-cache")) == (
+            200, original, "STALE-IF-ERROR",
+        ), f"renewed response did not serve its stored body during origin 503: {status}"
+        assert origin.hits == count + 2, "stale-on-error must follow the origin request"
+    finally:
+        origin.fail = False
+        drain_origin(origin)
+
+
+def test_declined_304_refresh(ng: Nginx, origin: Origin) -> None:
+    """A refresh that a 304 cannot renew must still replace the stale entry."""
+    # uri -> (full 200s, 304s) the origin must reach before polling stops
+    want = {
+        "/dec304opt/reqhdr": (2, 1),    # 304 lacks the required header
+        "/dec304/targeted": (3, 0),     # targeted TTL: never conditional
+        "/dec304/known": (1, 2),        # known policy: renewed by 304
+    }
+
+    def counts(uri: str) -> tuple[int, int]:
+        return origin.dec304_hits[uri, 200], origin.dec304_hits[uri, 304]
+
+    def reached(uri: str) -> bool:
+        return all(have >= need for have, need in zip(counts(uri), want[uri], strict=True))
+
+    first = {}
+    for uri in want:
+        status, first[uri], headers = fetch(ng.port, uri)
+        assert status == 200 and first[uri], f"prime {uri}: {status} {headers}"
+
+    latest = dict(first)
+    pending = set(want)
+    deadline = time.monotonic() + 14    # inside the 16s serveable window
+    while pending and time.monotonic() < deadline:
+        time.sleep(0.1)
+        for uri in sorted(pending):
+            status, latest[uri], headers = fetch(ng.port, uri)
+            assert status == 200 and "x-cache" in headers, (
+                f"{uri} blocked on the origin: {status} {headers}")
+            # the reqhdr entry is done only once a client gets the new body
+            if reached(uri) and (uri != "/dec304opt/reqhdr"
+                                 or latest[uri] != first[uri]):
+                pending.discard(uri)
+
+    seen = {uri: counts(uri) for uri in want}
+    assert not pending, f"refresh stuck for {sorted(pending)}; (200, 304)={seen}"
+    assert seen["/dec304/targeted"][1] == 0, f"targeted sent validators: {seen}"
+    assert seen["/dec304/known"][0] == 1 and \
+        latest["/dec304/known"] == first["/dec304/known"], (
+            f"known policy fetched a full body again: {seen}")
+
+
 def test_sie_identity_snapshot_clears_error_content_encoding(
         ng: Nginx, origin: Origin) -> None:
     """AUD30: an identity SIE snapshot must not inherit Content-Encoding

@@ -193,6 +193,12 @@ ngx_int_t ngx_http_cache_turbo_shm_freshen(ngx_http_cache_turbo_zone_t *z,
     u_char *key_hash, uint32_t hash, const u_char *validated_blob,
     const ngx_str_t *headers, const u_char *body, size_t body_len,
     time_t now, time_t fresh_ttl, time_t stale_ttl);
+/* A background 304 brought no body and did not renew `blob`. Mark that generation
+ * so the next refresh is unconditional, and release its refresh lease. */
+void ngx_http_cache_turbo_shm_decline_renewal(ngx_http_cache_turbo_zone_t *z,
+    u_char *key_hash, uint32_t hash, const u_char *blob);
+/* Whether a 304 already failed to renew this pinned blob. */
+ngx_uint_t ngx_http_cache_turbo_blob_renew_declined(const u_char *data);
 
 /* Purge a single entry by key hash. Returns 1 if an entry was removed, 0 if
  * not present. */
@@ -652,14 +658,20 @@ ngx_int_t ngx_http_cache_turbo_redis_scan_del(ngx_http_request_t *r,
  * it drops the node's reference — after that decrement the header may be freed
  * by a concurrent last server, so nothing may touch it again on that arm.
  *
+ * `renew_declined` records that a background 304 failed to renew this buffer, so
+ * the next refresh asks for a full response. Living here rather than in the node
+ * ties it to one stored generation: every store or renewal allocates a new
+ * buffer, which starts clear.
+ *
  * `refs` is therefore the only field mutated outside shpool->mutex, and every
- * mutation of it is an ngx_atomic_fetch_add(). `detached` and `bytes` are
- * written under the mutex while the writer still holds a reference, and read
- * only by an owner (which pins the header) or by the thread that just won the
- * 1 -> 0 transition (which owns it outright). */
+ * mutation of it is an ngx_atomic_fetch_add(). `detached`, `renew_declined` and
+ * `bytes` are written under the mutex while the writer still holds a reference,
+ * and read only by an owner (which pins the header) or by the thread that just
+ * won the 1 -> 0 transition (which owns it outright). */
 typedef struct {
     ngx_atomic_t             refs;       /* owners: node + in-flight servers */
-    ngx_uint_t               detached;   /* owning node dropped this buffer  */
+    uint32_t                 detached;   /* owning node dropped this buffer  */
+    uint32_t                 renew_declined; /* a 304 failed to renew it    */
     /* P4-2-s3a: total slab bytes charged for this allocation (header + blob),
      * recorded at alloc so the DEFERRED free path (blob_release, running from a
      * request-pool cleanup long after the owning node is gone) can discharge the
@@ -932,7 +944,7 @@ typedef struct {
  * Bit choice: 0x0020. 0x0001 = BLOBF_BREAKER_ONLY, 0x0002 =
  * BLOBF_ORIGIN_ENCODED, 0x000C = the 2-bit ae-class, 0x0010 =
  * BLOBF_AUTH_SHAREABLE (P3-4), 0x0040 = BLOBF_HEAD_DERIVED (P5-6).
- * Next free bit is 0x0080.
+ * 0x0080 is BLOBF_POLICY_KNOWN (matching-304 freshness).
  *
  * Fail-safe direction: an OLD blob (or any blob whose bit is 0) simply gets
  * the full gate, which is today's behaviour. The bit can only ever REMOVE
@@ -978,7 +990,8 @@ typedef struct {
  * mutation, and no code clears it.
  *
  * Bit choice: 0x0040 -- the next free bit after BLOBF_HDRS_VETTED (0x0020);
- * 0x0001, 0x0002, 0x000C, 0x0010 and 0x0020 are taken. Next free is 0x0080.
+ * 0x0001, 0x0002, 0x000C, 0x0010 and 0x0020 are taken. 0x0080 is
+ * BLOBF_POLICY_KNOWN. Next free is 0x0100.
  *
  * Fail-safe direction: a blob whose bit is 0 (every blob written before this
  * feature, and every blob written with the directive off) gets exactly
@@ -986,6 +999,10 @@ typedef struct {
  * REMOVE reachability, never add it.
  */
 #define NGX_HTTP_CACHE_TURBO_BLOBF_HEAD_DERIVED  0x0040
+
+/* With HDRS_VETTED, proves the original freshness policy survived header
+ * capture. Targeted TTLs and ignored fields cannot be recovered from CTB5. */
+#define NGX_HTTP_CACHE_TURBO_BLOBF_POLICY_KNOWN  0x0080
 
 /*
  * S231-PERF-HDRWALK: one parsed TLV header entry, as produced by the single
@@ -1318,8 +1335,9 @@ ngx_int_t ngx_http_cache_turbo_marker_store(ngx_http_request_t *r,
 ngx_int_t ngx_http_cache_turbo_variant_index_name(ngx_str_t *base, u_char *buf,
     size_t *len) NGX_HTTP_CACHE_TURBO_MUST_CHECK;
 void ngx_http_cache_turbo_classify_vary(ngx_http_request_t *r,
-    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_int_t *bits_out,
-    ngx_uint_t *nocache_out, ngx_uint_t *unsafe_axis_out);
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_list_t *headers,
+    ngx_uint_t response_encoded, ngx_int_t *bits_out, ngx_uint_t *nocache_out,
+    ngx_uint_t *unsafe_axis_out);
 ngx_uint_t ngx_http_cache_turbo_response_encoded(ngx_http_request_t *r);
 ngx_uint_t ngx_http_cache_turbo_response_ae_class(ngx_http_request_t *r);
 ngx_uint_t ngx_http_cache_turbo_ae_class_accepted(ngx_http_request_t *r,
@@ -1516,7 +1534,6 @@ ngx_int_t ngx_http_cache_turbo_test_backoff_header(ngx_http_request_t *r);
 ngx_int_t ngx_http_cache_turbo_test_varidx_header(ngx_http_request_t *r);
 
 ngx_int_t ngx_http_cache_turbo_test_cookie_scan_header(ngx_http_request_t *r);
-time_t ngx_http_cache_turbo_upstream_ttl(ngx_http_request_t *r);
 ngx_uint_t ngx_http_cache_turbo_use_stale_triggers(ngx_uint_t mask,
     ngx_uint_t status, ngx_uint_t transport_failure);
 ngx_uint_t ngx_http_cache_turbo_transport_failure(ngx_http_request_t *r);
@@ -1528,7 +1545,8 @@ ngx_uint_t ngx_http_cache_turbo_breaker_retry_failures(ngx_http_request_t *r);
  * chain pointers moved with it because every call site is in that file, so
  * filters.c owns the chain hand-off end to end.
  *
- * Only three symbols cross the TU boundary. header_filter and body_filter lose
+ * Only four symbols cross the TU boundary. 304_renewable() is shared with the
+ * background refresh in module.c. header_filter and body_filter lose
  * `static` because ngx_http_cache_turbo_filter_chain_init() installs them (and
  * module.c reaches them only through that call); chain_init itself is the new
  * seam module.c's ngx_http_cache_turbo_filter_init() calls in place of the two
@@ -1540,6 +1558,8 @@ ngx_int_t ngx_http_cache_turbo_header_filter(ngx_http_request_t *r);
 ngx_int_t ngx_http_cache_turbo_body_filter(ngx_http_request_t *r,
     ngx_chain_t *in);
 ngx_int_t ngx_http_cache_turbo_filter_chain_init(void);
+ngx_uint_t ngx_http_cache_turbo_304_renewable(
+    const ngx_http_cache_turbo_loc_conf_t *clcf, ngx_uint_t flags);
 
 
 /* ---- access.c (access/precontent request-handling group, MAINT-SPLIT step F) --

@@ -1433,165 +1433,6 @@ ngx_http_cache_turbo_cc_delta(u_char *p, u_char *last, const char *name,
 
 
 /*
- * CQ-3: find the first header named `name` (case-insensitive) in an ngx_list_t
- * (works for both r->headers_in.headers and r->headers_out.headers), returning
- * its value or a NULL ngx_str_t when absent. Replaces the open-coded
- * ngx_list_part walk that was copy-pasted across the header-policy helpers. The
- * header lists are short, so a separate walk per looked-up name is cheap.
- */
-static ngx_str_t
-ngx_http_cache_turbo_header_find(ngx_list_t *headers, const char *name,
-    size_t name_len)
-{
-    ngx_list_part_t  *part = &headers->part;
-    ngx_table_elt_t  *h = part->elts;
-    ngx_uint_t        i;
-    ngx_str_t         v = ngx_null_string;
-
-    for (i = 0; /* void */ ; i++) {
-        if (i >= part->nelts) {
-            if (part->next == NULL) {
-                break;
-            }
-            part = part->next;
-            h = part->elts;
-            i = 0;
-        }
-        if (h[i].hash == 0 || h[i].key.len != name_len) {
-            continue;
-        }
-        if (ngx_strncasecmp(h[i].key.data, (u_char *) name, name_len) == 0) {
-            return h[i].value;
-        }
-    }
-
-    return v;
-}
-
-
-/*
- * Generalized over the header NAME (CQ-3 follow-up, AUD2-CC-TARGETED): the
- * targeted freshness headers Surrogate-Control / CDN-Cache-Control share the
- * same combinable-field-line semantics as Cache-Control (RFC 9110 §5.3), so
- * their TTL selection needs the same every-line walk that response_policy()
- * already applies to all three names on the veto path. Single-line lookup via
- * header_find() only sees the FIRST field-line; a later line carrying the
- * authoritative max-age/s-maxage was silently ignored.
- */
-static time_t
-ngx_http_cache_turbo_cc_delta_all(ngx_list_t *headers, const char *hname,
-    size_t hnlen, const char *name, size_t nlen)
-{
-    ngx_list_part_t  *part = &headers->part;
-    ngx_table_elt_t  *h = part->elts;
-    ngx_uint_t         i;
-    time_t             t;
-
-    for (i = 0; /* void */ ; i++) {
-        if (i >= part->nelts) {
-            if (part->next == NULL) {
-                break;
-            }
-            part = part->next;
-            h = part->elts;
-            i = 0;
-        }
-        if (h[i].hash == 0 || h[i].key.len != hnlen) {
-            continue;
-        }
-        if (ngx_strncasecmp(h[i].key.data, (u_char *) hname, hnlen) != 0) {
-            continue;
-        }
-        t = ngx_http_cache_turbo_cc_delta(h[i].value.data,
-                h[i].value.data + h[i].value.len, name, nlen);
-        if (t >= 0) {
-            return t;
-        }
-    }
-
-    return -1;
-}
-
-
-/*
- * Fresh TTL derived from the response's own freshness headers (v7), or -1 if it
- * carries none. Priority ladder (highest first):
- *   1. Surrogate-Control: max-age    (Fastly/Akamai, RFC 9213)
- *   2. CDN-Cache-Control: s-maxage/max-age   (Cloudflare, RFC 9213 §2)
- *   3. Cache-Control: s-maxage > max-age
- *   4. Expires (absolute) minus now.
- * The targeted headers (1,2) exist precisely so an origin can hand the edge /
- * shared cache a DIFFERENT TTL than the browser's Cache-Control — we are that
- * shared cache, so they outrank plain Cache-Control here. They share the same
- * "<token>=<delta>" grammar as Cache-Control, so cc_delta parses them directly.
- * A past Expires / a parse miss clamps to 0 (store but immediately stale).
- * no-store/private/max-age=0 (incl. the targeted variants) are already refused
- * upstream by response_policy, so they never reach here. Only called under
- * honor_cc && !ignore_cc, so honouring the targeted variants needs no new knob.
- */
-time_t
-ngx_http_cache_turbo_upstream_ttl(ngx_http_request_t *r)
-{
-    ngx_str_t  expires;
-    time_t     t;
-
-    expires = ngx_http_cache_turbo_header_find(&r->headers_out.headers,
-             "Expires", sizeof("Expires") - 1);
-
-    /*
-     * 1. Surrogate-Control: only max-age is defined for freshness (no
-     * s-maxage). Multi-line-safe (AUD2-CC-TARGETED): a later field-line
-     * carrying max-age is just as binding as the first (RFC 9110 §5.3), so
-     * this walks every Surrogate-Control line rather than only the first.
-     */
-    t = ngx_http_cache_turbo_cc_delta_all(&r->headers_out.headers,
-            "Surrogate-Control", sizeof("Surrogate-Control") - 1,
-            "max-age", sizeof("max-age") - 1);
-    if (t >= 0) {
-        return t;
-    }
-
-    /*
-     * 2. CDN-Cache-Control: s-maxage wins over max-age, same as
-     * Cache-Control. Multi-line-safe for the same reason as arm 1.
-     */
-    t = ngx_http_cache_turbo_cc_delta_all(&r->headers_out.headers,
-            "CDN-Cache-Control", sizeof("CDN-Cache-Control") - 1,
-            "s-maxage", sizeof("s-maxage") - 1);
-    if (t < 0) {
-        t = ngx_http_cache_turbo_cc_delta_all(&r->headers_out.headers,
-                "CDN-Cache-Control", sizeof("CDN-Cache-Control") - 1,
-                "max-age", sizeof("max-age") - 1);
-    }
-    if (t >= 0) {
-        return t;
-    }
-
-    t = ngx_http_cache_turbo_cc_delta_all(&r->headers_out.headers,
-            "Cache-Control", sizeof("Cache-Control") - 1,
-            "s-maxage", sizeof("s-maxage") - 1);
-    if (t < 0) {
-        t = ngx_http_cache_turbo_cc_delta_all(&r->headers_out.headers,
-                "Cache-Control", sizeof("Cache-Control") - 1,
-                "max-age", sizeof("max-age") - 1);
-    }
-    if (t >= 0) {
-        return t;
-    }
-
-    if (expires.len) {
-        time_t  exp = ngx_parse_http_time(expires.data, expires.len);
-        if (exp != NGX_ERROR) {
-            exp -= ngx_time();
-            return (exp > 0) ? exp : 0;
-        }
-    }
-
-    return -1;
-}
-
-
-/*
  * P4: resolve the request Cache-Control and Pragma header values ONCE with a
  * single walk of the request header list, caching them in the ctx. nginx does
  * NOT pre-parse request Cache-Control into a discrete headers_in field (it does
@@ -3639,6 +3480,7 @@ ngx_http_cache_turbo_response_policy_init(ngx_http_request_t *r,
     out->swr = -1;
     out->sie = -1;
     out->must_revalidate = 0;
+    out->targeted_ttl = 0;
     out->auth_shareable = 0;
     out->require_hdr_ok = (clcf->require_header.len == 0) ? 1 : 0;
     out->cacheable = 1;
@@ -3803,6 +3645,9 @@ ngx_http_cache_turbo_response_policy_finish(
     if (clcf->require_header.len != 0 && !ctx->require_found) {
         out->require_hdr_ok = 0;
     }
+
+    out->targeted_ttl = ctx->sc_max >= 0 || ctx->cdn_smax >= 0
+                        || ctx->cdn_max >= 0;
 
     if (ctx->sc_max >= 0) {
         out->upstream_ttl = ctx->sc_max;
@@ -4758,7 +4603,9 @@ ngx_http_cache_turbo_send_json(ngx_http_request_t *r, ngx_uint_t status,
  * requests. They retain their inherited representation/key headers (for
  * example Accept-Language, Accept-Encoding, and Origin), while continuing to
  * drop every Cookie header as the old warm_anonymize() contract required.
- * Validators required by background refresh are added explicitly afterward.
+ * The client's If-None-Match and If-Modified-Since describe its own copy, not
+ * the stored entry, and a 304 to them leaves nothing to store. They are dropped
+ * too; validators from the stored entry are added explicitly afterward.
  * The parent request and its header elements are never mutated.
  */
 #define NGX_HTTP_CACHE_TURBO_WARM_HEADER_CAP  4
@@ -4815,6 +4662,17 @@ ngx_http_cache_turbo_warm_rebuild_headers(ngx_http_request_t *sr,
                 continue;
             }
 
+            if ((h[i].key.len == sizeof("If-None-Match") - 1
+                 && ngx_strncasecmp(h[i].key.data, (u_char *) "If-None-Match",
+                                    sizeof("If-None-Match") - 1) == 0)
+                || (h[i].key.len == sizeof("If-Modified-Since") - 1
+                    && ngx_strncasecmp(h[i].key.data,
+                                       (u_char *) "If-Modified-Since",
+                                       sizeof("If-Modified-Since") - 1) == 0))
+            {
+                continue;
+            }
+
             nh = &storage[sr->headers_in.headers.part.nelts++];
             *nh = h[i];
         }
@@ -4824,6 +4682,8 @@ ngx_http_cache_turbo_warm_rebuild_headers(ngx_http_request_t *sr,
 #else
         sr->headers_in.cookies.nelts = 0;
 #endif
+        sr->headers_in.if_none_match = NULL;
+        sr->headers_in.if_modified_since = NULL;
 
         return;
     }
@@ -4959,14 +4819,18 @@ ngx_http_cache_turbo_warm_add_validator(ngx_http_request_t *sr,
  * copy the caller already holds (SWR callers only; the admin warm path passes
  * NULL/0 and gets today's unconditional GET). Only a validator the entry
  * ACTUALLY has is injected: an entry stored without an ETag and without a
- * Last-Modified still produces an unconditional GET. The 304 handler
+ * Last-Modified still produces an unconditional GET, and so does an entry
+ * whose matching 304 the renewal would decline, or already declined once: that
+ * answer has no body to store, so the entry would stay stale. The 304 handler
  * separately checks the origin's validator and the pinned generation before
- * renewing the entry.
+ * renewing the entry. wctx->refresh_conditional records an injected validator.
  */
 static void
 ngx_http_cache_turbo_warm_inject_validators(ngx_http_request_t *sr,
-    u_char *snap, size_t snap_len)
+    ngx_http_cache_turbo_ctx_t *wctx,
+    const ngx_http_cache_turbo_loc_conf_t *clcf, u_char *snap, size_t snap_len)
 {
+    ngx_int_t                          rc;
     ngx_http_cache_turbo_blob_hdr_t    bh;
     ngx_http_cache_turbo_blob_href_t  *refs;
     const u_char                      *body_start;
@@ -4974,7 +4838,9 @@ ngx_http_cache_turbo_warm_inject_validators(ngx_http_request_t *sr,
     u_char                             *etag = NULL, *lastmod = NULL;
     size_t                              etag_len = 0, lastmod_len = 0;
 
-    if (snap == NULL || snap_len == 0) {
+    if (snap == NULL || snap_len == 0
+        || ngx_http_cache_turbo_blob_renew_declined(snap))
+    {
         return;
     }
 
@@ -4983,6 +4849,10 @@ ngx_http_cache_turbo_warm_inject_validators(ngx_http_request_t *sr,
                                            NULL, 0)
         != NGX_OK)
     {
+        return;
+    }
+
+    if (!ngx_http_cache_turbo_304_renewable(clcf, bh.flags)) {
         return;
     }
 
@@ -5008,16 +4878,19 @@ ngx_http_cache_turbo_warm_inject_validators(ngx_http_request_t *sr,
     /* If-None-Match takes precedence over If-Modified-Since on the response
      * side (RFC 7232 SS6); mirror that here by preferring ETag when both are
      * present, matching ngx_http_cache_turbo_not_modified()'s own order. */
+    rc = NGX_DECLINED;
     if (etag != NULL && etag_len > 0) {
-        (void) ngx_http_cache_turbo_warm_add_validator(sr,
-                   "If-None-Match", sizeof("If-None-Match") - 1,
-                   etag, etag_len);
+        rc = ngx_http_cache_turbo_warm_add_validator(sr,
+                 "If-None-Match", sizeof("If-None-Match") - 1,
+                 etag, etag_len);
 
     } else if (lastmod != NULL && lastmod_len > 0) {
-        (void) ngx_http_cache_turbo_warm_add_validator(sr,
-                   "If-Modified-Since", sizeof("If-Modified-Since") - 1,
-                   lastmod, lastmod_len);
+        rc = ngx_http_cache_turbo_warm_add_validator(sr,
+                 "If-Modified-Since", sizeof("If-Modified-Since") - 1,
+                 lastmod, lastmod_len);
     }
+
+    wctx->refresh_conditional = (rc == NGX_OK);
 }
 
 /* Non-static: called from admin.c's warm dispatch too. */
@@ -5227,7 +5100,7 @@ ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
      * when the rebuild replaces it. */
     /* The SWR caller pinned snap on the pool shared with this subrequest. */
     wctx->refresh_blob = snap;
-    ngx_http_cache_turbo_warm_inject_validators(sr, snap, snap_len);
+    ngx_http_cache_turbo_warm_inject_validators(sr, wctx, clcf, snap, snap_len);
 
     /* Force a clean GET to the origin regardless of the admin request's method
      * (the admin POST is what triggered the warm). header_only stays 0: unlike

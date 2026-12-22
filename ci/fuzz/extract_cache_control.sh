@@ -8,7 +8,6 @@
 #   ngx_http_cache_turbo_cc_has()         - directive presence
 #   ngx_http_cache_turbo_cc_parse_delta() - delta-seconds, saturating
 #   ngx_http_cache_turbo_cc_delta()       - "<name>=N" lookup
-#   ngx_http_cache_turbo_cc_delta_all()   - every field-line walk
 #
 # Every function is `static <type>` on one line, the name on the next, and
 # closes on a bare `}` in column 1 (nginx style). No hand-maintained copy: if a
@@ -22,7 +21,7 @@ SRC="$FUZZ_DIR/../../src/ngx_http_cache_turbo_module.c"
 OUT="$FUZZ_DIR/generated_cache_control.inc"
 # shellcheck source=ci/fuzz/atomic_out.sh
 . "$FUZZ_DIR/atomic_out.sh"
-FUNCS="cc_token cc_has cc_parse_delta cc_delta cc_delta_all"
+FUNCS="cc_token cc_has cc_parse_delta cc_delta"
 
 if [ ! -f "$SRC" ]; then
     echo "✗ cannot find $SRC" >&2
@@ -67,4 +66,4 @@ done
 
 LINES=$(wc -l < "$TMP_OUT")
 fuzz_atomic_publish
-echo "✓ extracted cc_token/has/parse_delta/delta/delta_all — $LINES lines -> $OUT"
+echo "✓ extracted cc_token/has/parse_delta/delta — $LINES lines -> $OUT"

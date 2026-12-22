@@ -1960,13 +1960,14 @@ typedef struct ngx_cache_turbo_backend_s     ngx_cache_turbo_backend_t;
 /* One per-status fresh-TTL rule (v6): "cache this status for this long". */
 typedef struct {
     ngx_uint_t   status;     /* HTTP status code (e.g. 301, 404)  */
-    time_t       valid;      /* fresh TTL in seconds (0 = forever) */
+    time_t       valid;      /* fresh TTL; 0 is stored as FOREVER_TTL */
 } ngx_http_cache_turbo_valid_t;
 
 typedef struct {
     time_t      upstream_ttl;
     time_t      swr;
     time_t      sie;
+    unsigned    targeted_ttl:1;
     unsigned    must_revalidate:1;
     unsigned    auth_shareable:1;
     unsigned    require_hdr_ok:1;
@@ -2957,6 +2958,7 @@ typedef struct {
     unsigned                 store_counted:1;
     unsigned                 refresh_outcome:2;
     unsigned                 refresh_tracked:1;
+    unsigned                 refresh_conditional:1; /* warm: validator sent  */
     /* CT-STATS-OUTCOMES-L2: l2_backoff_skipped is the driver's out-channel
      * from a synchronous backend->get() NGX_DECLINED: set by redis_get /
      * memcached_get when the op's first-wins reason is BACKOFF (the connect
@@ -4259,8 +4261,11 @@ ngx_int_t ngx_http_cache_turbo_tag_purge_complete(ngx_http_request_t *r,
  * blob (as used by the SWR background-refresh callers) -- when non-NULL, its
  * ETag / Last-Modified (if any) are injected as If-None-Match /
  * If-Modified-Since on the subrequest so a stale-while-revalidate refresh can
- * be answered 304 by the origin instead of always paying a full body. Pass
- * NULL/0 (the admin warm path) for the old unconditional-GET behaviour.
+ * be answered 304 by the origin instead of always paying a full body, unless
+ * honor mode would decline that 304 (ngx_http_cache_turbo_304_renewable()) or
+ * a 304 already failed to renew this blob
+ * (ngx_http_cache_turbo_blob_renew_declined()).
+ * Pass NULL/0 (the admin warm path) for the old unconditional-GET behaviour.
  *
  * `unparsed_uri_src`: the operator-supplied uri text in its ORIGINAL
  * (still percent-escaped) form, as it appeared on the wire/in the warm list --

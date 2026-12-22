@@ -1463,22 +1463,16 @@ ngx_http_cache_turbo_vary_preset_satisfied(ngx_http_request_t *r,
  * opts into per-header; see cache_turbo_vary_ignore's own doc comment. */
 void
 ngx_http_cache_turbo_classify_vary(ngx_http_request_t *r,
-    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_int_t *bits_out,
-    ngx_uint_t *nocache_out, ngx_uint_t *unsafe_axis_out)
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_list_t *headers,
+    ngx_uint_t response_encoded, ngx_int_t *bits_out, ngx_uint_t *nocache_out,
+    ngx_uint_t *unsafe_axis_out)
 {
-    ngx_list_part_t  *part = &r->headers_out.headers.part;
+    ngx_list_part_t  *part = &headers->part;
     ngx_table_elt_t  *h = part->elts;
     ngx_int_t         bits = 0;
     ngx_uint_t        nocache = 0;
     ngx_uint_t        unsafe_axis = 0;
-    ngx_uint_t        response_encoded;
     ngx_uint_t        i;
-
-    /* P1-1: computed once per response, not per token -- same cost class as
-     * the header-list walk this function already does, and the capture gate
-     * re-checks response_encoded() itself later at no extra correctness
-     * cost. */
-    response_encoded = ngx_http_cache_turbo_response_encoded(r);
 
     for (i = 0; /* void */ ; i++) {
         u_char  *s, *e, *tok;
