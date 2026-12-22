@@ -58,20 +58,18 @@ class Paths(unittest.TestCase):
         self.assertIn("vary_marker_revalidate", gate)
         self.assertIn("backend->get(", fetch)
         self.assertIn("ctx->l2_result == NGX_ERROR", consume)
-        # A per-request flag cannot throttle a second request. Look for an
-        # actual attempt/deadline guard in the shared marker or fetch path.
-        self.assertFalse(
-            re.search(
-                r"if\s*\(age >= clcf->vary_marker_revalidate\)\s*\{"
-                r"\s*ctx->vary_marker_revalidate = 1;",
-                gate,
-            )
-            and re.search(
-                r"if\s*\(revalidate\)\s*\{\s*\*reserve = 1;\s*\}",
-                consume.split("ctx->l2_result == NGX_ERROR", 1)[1],
-            ),
-            "Age alone schedules a retry and error recovery only re-enters L1",
+        # A per-request flag cannot throttle a second request. The condition
+        # that arms the check must claim the attempt time on the shared marker.
+        armed = gate.split("ctx->vary_marker_revalidate = 1;", 1)
+        self.assertEqual(len(armed), 2, "vary_apply no longer arms the check")
+        self.assertIn(
+            "vary_marker_claim(",
+            armed[0].rsplit("if (", 1)[1],
+            "Age alone schedules a retry, whatever other requests just tried",
         )
+        claim = function("vary", "vary_marker_claim")
+        self.assertRegex(claim, r"if \(m->refresh_lock_until != 0\)")
+        self.assertRegex(claim, r"m->refresh_lock_until = [^;]*ngx_current_msec")
 
     def test_P1_first_poll(self):
         wait = function("access", "cold_wait")

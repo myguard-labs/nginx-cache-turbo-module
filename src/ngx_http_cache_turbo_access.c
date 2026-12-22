@@ -2114,10 +2114,11 @@ ngx_http_cache_turbo_access_l2_marker_get(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
     ngx_http_cache_turbo_zone_t *z, ngx_int_t *out_rc, ngx_uint_t *reserve)
 {
-    ngx_int_t   rc;
-    u_char      saved_key[32];
-    uint32_t    marker_hash;
-    ngx_uint_t  revalidate;
+    ngx_int_t                     rc;
+    u_char                        saved_key[32];
+    uint32_t                      marker_hash;
+    ngx_uint_t                    revalidate;
+    ngx_http_cache_turbo_node_t  *m;
 
     /* c-2: a warm marker revalidation (ctx->vary_marker_revalidate, set by
      * vary_apply() -- see its field comment) reuses this SAME GET, gated
@@ -2242,8 +2243,24 @@ ngx_http_cache_turbo_access_l2_marker_get(ngx_http_request_t *r,
      * Nothing is in flight, so drop the latch and the tried flag (no result
      * will ever land for consume() to read) and ask access_l2() to re-run
      * the L1 serve. vary_marker_l2_done stays set, so that pass's
-     * vary_apply() does not re-arm the revalidation. */
+     * vary_apply() does not re-arm the revalidation.
+     *
+     * L3: this check was not made, so it must not throttle other requests: put
+     * the previous attempt time back, unless a marker store or a later claim
+     * has replaced ours. Not 0: on a marker dated in the future that means
+     * "not seen yet". No return above can leave a claim behind: vary_apply()
+     * arms only with a backend and before any marker GET, it made the marker
+     * key ready in this same pass, and the memo is for L1 misses only. */
     if (revalidate) {
+        if (ctx->vary_marker_claim != 0) {
+            ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
+            m = clcf->l1->lookup(z, ctx->vary_marker_key, marker_hash);
+            if (m != NULL && m->refresh_lock_until == ctx->vary_marker_claim) {
+                m->refresh_lock_until = ctx->vary_marker_claim_prev;
+            }
+            ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
+        }
+
         ctx->vary_marker_revalidate = 0;
         ctx->vary_marker_revalidate_inflight = 0;
         ctx->vary_marker_l2_tried = 0;

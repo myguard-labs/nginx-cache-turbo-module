@@ -889,6 +889,89 @@ ngx_http_cache_turbo_vary_prepare(ngx_http_cache_turbo_ctx_t *ctx)
 }
 
 
+/* L3: claim this interval's L2 revalidation attempt for a due MARKER node.
+ * Returns 1 when the caller must issue the check. Zone mutex held.
+ *
+ * A marker never takes a refresh lease (`refreshing` stays 0), so its
+ * refresh_lock_until holds the ngx_current_msec of the last attempt; 0 means
+ * none, and every marker store resets it to 0. A failed GET stores nothing, so
+ * the next attempt is one interval later. ngx_current_msec is monotonic, so a
+ * wall-clock step does not move the interval. Each worker caches it separately:
+ * the signed difference also refuses a worker that lags behind the claimer.
+ *
+ * ctx keeps the value written and the one it replaced, so that
+ * access_l2_marker_get() can take the claim back when its GET is not sent. A
+ * claim lost at worker shutdown is not taken back: that costs one interval
+ * once per reload. */
+static ngx_uint_t
+ngx_http_cache_turbo_vary_marker_claim(ngx_http_cache_turbo_node_t *m,
+    ngx_http_cache_turbo_ctx_t *ctx, time_t interval)
+{
+    ngx_msec_int_t  elapsed, window;
+
+    if (m->refresh_lock_until != 0) {
+        elapsed = (ngx_msec_int_t)
+                      (ngx_current_msec - (ngx_msec_t) m->refresh_lock_until);
+        window = (ngx_msec_int_t) interval * 1000;
+
+        if (elapsed > -window && elapsed < window) {
+            return 0;
+        }
+    }
+
+    ctx->vary_marker_claim_prev = m->refresh_lock_until;
+    m->refresh_lock_until = ngx_current_msec ? (time_t) ngx_current_msec : 1;
+    ctx->vary_marker_claim = m->refresh_lock_until;
+
+    return 1;
+}
+
+
+/* L3: will this request be answered from a FRESH L1 object under
+ * ctx->key_hash? Zone mutex held. Mirrors the fresh arm of access_l1() and the
+ * refusals in serve(). A stale object does not count: serving it can start a
+ * refresh, which stores the resident generation and undoes a peer's PURGE. */
+static ngx_uint_t
+ngx_http_cache_turbo_vary_l1_fresh(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_ctx_t *ctx, uint32_t hash, time_t now)
+{
+    uint16_t                      flags;
+    ngx_int_t                     fresh_ok = 1, stale_ok;
+    ngx_http_cache_turbo_node_t  *ctn;
+
+    ctn = clcf->l1->lookup(z, ctx->key_hash, hash);
+
+    /* len == 0 is a counter or stub node, which has no blob to read. */
+    if (ctn == NULL || ctn->len == 0 || now >= ctn->fresh_until) {
+        return 0;
+    }
+
+    flags = ngx_http_cache_turbo_get_u16(ctn->data + 6);
+
+    if ((flags & NGX_HTTP_CACHE_TURBO_BLOBF_BREAKER_ONLY)
+        || ((flags & NGX_HTTP_CACHE_TURBO_BLOBF_HEAD_DERIVED)
+            && !(r->method & NGX_HTTP_HEAD))
+        || (r->headers_in.authorization != NULL
+            && !(flags & NGX_HTTP_CACHE_TURBO_BLOBF_AUTH_SHAREABLE))
+        || ((flags & NGX_HTTP_CACHE_TURBO_BLOBF_ORIGIN_ENCODED)
+            && !ngx_http_cache_turbo_ae_class_accepted(r,
+                   (flags & NGX_HTTP_CACHE_TURBO_BLOBF_AE_CLASS_MASK)
+                   >> NGX_HTTP_CACHE_TURBO_BLOBF_AE_CLASS_SHIFT)))
+    {
+        return 0;
+    }
+
+    if (ctx->has_req_bounds) {
+        ngx_http_cache_turbo_req_serve_verdict(ctx,
+            (time_t) ngx_http_cache_turbo_get_u64(ctn->data + 24), now,
+            ctn->fresh_until, &fresh_ok, &stale_ok);
+    }
+
+    return fresh_ok != 0;
+}
+
+
 /* Lock-HELD half of the vary-marker probe. Caller MUST already hold
  * z->shpool->mutex (S231-PERF-VARYLOCK: this used to take its own lock; it is
  * now folded into the main L1-lookup critical section in access_handler so a
@@ -1036,14 +1119,13 @@ ngx_http_cache_turbo_vary_apply(ngx_http_request_t *r,
          * but it may be resolving a generation a PEER already orphaned via
          * PURGE. clcf->vary_marker_revalidate == 0 is the off switch
          * (today's behaviour: never re-check, matches the pre-c-2
-         * contract exactly). Age is computed the same clock-skew-floored
-         * way access_l2_marker_consume()/access_l2() already compute `age`
-         * from a blob's `created`. This only ARMS the L2 revalidation
+         * contract exactly). This only ARMS the L2 revalidation
          * consult (access_l2_marker_get()/_consume()) for THIS pass; it
          * never issues a GET itself and never blocks -- see those
          * functions' field comments for how vary_marker_revalidate is
          * consumed without reintroducing a per-request round trip. */
         ctx->vary_marker_revalidate = 0;
+        ctx->vary_marker_claim = 0;
 
         /* S231-NOCACHE-OUTAGE follow-up: never arm a revalidation while the
          * breaker is OPEN. access_l1()'s serve arms (serve_fresh/serve_stale)
@@ -1082,12 +1164,35 @@ ngx_http_cache_turbo_vary_apply(ngx_http_request_t *r,
                  && ngx_http_cache_turbo_brk_state(ngx_http_cache_turbo_zone_sh(z)->breaker_state)
                         == NGX_HTTP_CACHE_TURBO_BREAKER_OPEN))
         {
-            time_t  age = ngx_time() - resolve_created;
+            /* L3: at most one attempt per base key per interval, across all
+             * workers and whatever the outcome, for requests answered from
+             * a fresh L1 object. Any other request that cannot claim the
+             * attempt may go on to L2 or the origin, or start a refresh,
+             * under a generation a peer may have purged, and could write that
+             * generation back over the peer's marker. It makes its own check
+             * and leaves the shared attempt time alone.
+             *
+             * A marker dated in the future (the clock stepped back, or another
+             * worker's cached second is ahead) has an unknown age until the
+             * clock catches up. The first request that sees one records the
+             * time, and if it is answered from a fresh L1 object it leaves the
+             * check to a request one interval from now. A recorded time keeps
+             * the marker due until the next store resets it, so the interval
+             * still counts from that first sight when the clock catches up
+             * sooner and the marker looks young again. */
+            time_t      now = ngx_time();
+            ngx_uint_t  first_sight = resolve_created > now
+                                      && m->refresh_lock_until == 0;
 
-            if (age < 0) {          /* clock skew between writers */
-                age = 0;
-            }
-            if (age >= clcf->vary_marker_revalidate) {
+            if ((m->refresh_lock_until != 0
+                 || resolve_created > now
+                 || now - resolve_created >= clcf->vary_marker_revalidate)
+                && ((ngx_http_cache_turbo_vary_marker_claim(m, ctx,
+                                                 clcf->vary_marker_revalidate)
+                     && !first_sight)
+                    || !ngx_http_cache_turbo_vary_l1_fresh(r, clcf, z, ctx,
+                                                           *hash, now)))
+            {
                 ctx->vary_marker_revalidate = 1;
             }
         }

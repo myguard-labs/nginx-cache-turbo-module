@@ -740,6 +740,7 @@ def run_all(ng: Nginx, origin: Origin,
                 ng, origin, redis)
             test_c2_vary_marker_revalidate_negative_control_knob_zero(
                 ng, origin, redis)
+            test_L3_marker_retry_coalesced(ng, origin, redis)
             test_multinode_lock(ng, origin, redis)
             test_cross_node_won_stale_body(ng, origin, redis)  # S231-PERF-BGSNAP
             test_lock_self_heal(ng, origin, redis)
@@ -805,6 +806,17 @@ def run_all(ng: Nginx, origin: Origin,
             test_l2_shutdown_memcached_get_hit_http1(ng, origin, mc)  # CT-PARKED-SHUTDOWN
             test_l2_memcached_cross_instance_fill(ng, origin, mc)  # v13
             test_l2_memcached_cold_purge_reports_incomplete(ng, origin, mc)
+            test_L3_throttled_miss_does_not_revive_purged_object(ng, origin, mc)
+            test_L3_throttled_miss_does_not_undo_peer_purge(ng, origin, mc)
+            test_L3_stale_hit_does_not_undo_peer_purge(ng, origin, mc)
+            test_L3_refused_fresh_object_checks_its_own_marker(ng, origin, mc)
+            test_L3_future_dated_marker_is_checked_after_one_interval(
+                ng, origin, mc)
+            test_L3_small_clock_step_is_checked_after_one_interval(
+                ng, origin, mc)
+            test_L3_overlapping_hits_share_one_marker_check(ng, origin, mc)
+            test_L3_future_dated_marker_is_no_excuse_for_a_miss(ng, origin, mc)
+            test_L3_unsent_marker_check_does_not_throttle(ng, origin, mc)
             # P4-3: the memcached ingress point is a SEPARATE call site from
             # redis.c; without this the redis test alone would stay green while
             # memcached deployments kept the bypass.

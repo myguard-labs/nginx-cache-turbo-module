@@ -12,8 +12,10 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import json
+import os
 import re
 import socket
+import subprocess
 from collections.abc import Callable, Iterator
 
 from abort_fixture import (
@@ -3661,6 +3663,734 @@ def test_c2_vary_marker_revalidate_negative_control_knob_zero(
     evidence that c-2 did anything."""
     _c2_purge_stops_peer(ng, origin, redis, "/c2revalidate0/",
                          revalidate_window=1.0, require_healed=False)
+
+
+class _MarkerFaultMemcached:
+    """A Memcached proxy in front of the real one that can answer the GETs of
+    chosen keys with an error reply, while every other command passes through.
+    `gets` logs (time.monotonic(), key) per GET and `sets` the key of every
+    SET whose reply was relayed. A GET of a key in `hold_keys` is answered
+    only once `release` is set."""
+
+    def __init__(self, upstream: int) -> None:
+        self.upstream = upstream
+        self.fail_keys: set[str] = set()
+        self.hold_keys: set[str] = set()
+        self.release = threading.Event()
+        self.gets: list[tuple[float, str]] = []
+        self.sets: list[str] = []
+        self.port = 0
+        self.start()
+
+    def start(self) -> None:
+        """Listen; after a stop(), on the same port as before."""
+        self._sock = socket.create_server(("127.0.0.1", self.port), backlog=32)
+        self.port = self._sock.getsockname()[1]
+        threading.Thread(target=self._accept_loop, args=(self._sock,),
+                         daemon=True).start()
+
+    def stop(self) -> None:
+        # shutdown() wakes the blocked accept(); close() alone does not.
+        with contextlib.suppress(OSError):
+            self._sock.shutdown(socket.SHUT_RDWR)
+        self._sock.close()
+
+    def _accept_loop(self, sock: socket.socket) -> None:
+        while True:
+            try:
+                conn, _ = sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(conn,),
+                             daemon=True).start()
+
+    def _serve(self, conn: socket.socket) -> None:
+        with contextlib.suppress(OSError), conn, socket.create_connection(
+                ("127.0.0.1", self.upstream), 5) as up, \
+                conn.makefile("rb") as rd, up.makefile("rb") as up_rd:
+            while line := rd.readline():
+                args = line.split()
+                name, key = args[0], args[1].decode()
+                payload = line
+                if name == b"get":
+                    self.gets.append((time.monotonic(), key))
+                    if key in self.hold_keys:
+                        self.release.wait(30)
+                    if key in self.fail_keys:
+                        conn.sendall(b"SERVER_ERROR injected\r\n")
+                        continue
+                elif name in (b"set", b"add"):
+                    payload += rd.read(int(args[4]) + 2)
+                up.sendall(payload)
+                reply = up_rd.readline()
+                if reply.startswith(b"VALUE"):
+                    reply += up_rd.read(int(reply.split()[3]) + 2)
+                    reply += up_rd.readline()
+                conn.sendall(reply)
+                if name == b"set":
+                    self.sets.append(key)
+
+
+class _L3Node(Nginx):
+    """A node whose /mc/ location gets extra directives and whose process can
+    run with a preloaded library."""
+
+    l3_directives = ""
+    l3_env: dict[str, str] | None = None
+    l3_timeout = ""
+
+    def write_config(self, sr_off: bool = False) -> None:
+        super().write_config(sr_off)
+        if self.l3_directives:
+            conf = self.root / "conf" / "nginx.conf"
+            text, count = re.subn(
+                r"(location /mc/ \{[^}]*?)cache_turbo_valid\s+30s;",
+                lambda m: m.group(1) + self.l3_directives,
+                conf.read_text(encoding="ascii"))
+            assert count == 1, "the /mc/ location changed"
+            conf.write_text(text, encoding="ascii")
+        if self.l3_timeout:
+            conf = self.root / "conf" / "nginx.conf"
+            text, count = re.subn(
+                r"(location /mc/ \{[^}]*?timeout=)250ms",
+                lambda m: m.group(1) + self.l3_timeout,
+                conf.read_text(encoding="ascii"))
+            assert count == 1, "the /mc/ location changed"
+            conf.write_text(text, encoding="ascii")
+
+    def server_env(self) -> dict[str, str]:
+        env = super().server_env()
+        if self.l3_env:
+            env.update(self.l3_env)
+            # The preloaded library comes before the ASan runtime.
+            env["ASAN_OPTIONS"] += ":verify_asan_link_order=0"
+        return env
+
+
+@contextlib.contextmanager
+def _l3_node(ng: Nginx, mc: MemcachedServer, slug: str, directives: str = "",
+             env: dict[str, str] | None = None, timeout: str = ""
+             ) -> Iterator[tuple[Nginx, _MarkerFaultMemcached]]:
+    """A second node that reaches the shared Memcached through a fault proxy.
+    `directives` replace "cache_turbo_valid 30s;" in its /mc/ location and
+    `timeout` its Memcached timeout."""
+    proxy = _MarkerFaultMemcached(mc.port)
+    b = _L3Node(ng.binary, ng.module, ng.root.parent / f"server-{slug}",
+                ng.port + PORT_OFFSETS["l2_memcached_cold_reader"],
+                ng.origin_port, ng.runner_raw, ng.single_process,
+                ng.redis_port, memcached_port=proxy.port)
+    b.l3_directives = directives
+    b.l3_env = env
+    b.l3_timeout = timeout
+    try:
+        b.write_config()
+        b.config_test()
+        b.start()
+        yield b, proxy
+        b.stop()
+        b.assert_clean_logs()
+    finally:
+        b.stop()
+        proxy.stop()
+
+
+def _l3_purge_during_failed_check(
+        ng: Nginx, origin: Origin, mc: MemcachedServer, slug: str,
+        body: Callable[[Nginx, _MarkerFaultMemcached, str, dict[str, bytes]],
+                       None],
+        directives: str = "",
+        prime: Callable[[Nginx, str], None] | None = None) -> None:
+    """Two nodes share one Memcached; node B's marker GETs can be made to
+    fail. Node A primes the "en" and "de" variants, B warms "en" only, then A
+    PURGEs, which on Memcached only advances the generation: the old objects
+    stay in L2. B's next warm "en" hit makes the one marker check of this
+    interval, and that check fails. `body` then runs inside the same interval,
+    in which every other warm hit is throttled. `prime` runs on B before the
+    PURGE; `directives` are for B only (see _l3_node()).
+
+    /mc/ has the default cache_turbo_vary_marker_revalidate of 2 seconds."""
+    interval = 2.0
+    variant_uri = f"/mc/{slug}"
+    uri = f"{variant_uri}?v=al"
+    marker = l2_key(f"{variant_uri}\x1fvarymark", prefix="mc:")
+    old: dict[str, bytes] = {}
+
+    for lang in ("en", "de"):
+        status, old[lang], headers = fetch(ng.port, uri,
+                                           {"Accept-Language": lang})
+        assert status == 200 and "x-cache" not in headers, headers
+        obj = l2_key(f"{variant_uri}\x1fgen=0\x1flang2={lang}", prefix="mc:")
+        assert wait_for(lambda key=obj: mc.exists(key)), \
+            f"A's {lang} variant never reached L2"
+    assert wait_for(lambda: (mc.get(marker) or b"")[-1:] == b"\x00"), \
+        "A's marker never reached L2"
+
+    with _l3_node(ng, mc, slug, directives) as (b, proxy):
+        status, got, headers = fetch(b.port, uri, {"Accept-Language": "en"})
+        assert status == 200 and got == old["en"], headers
+        assert headers.get("x-cache") == "HIT", headers
+        if prime is not None:
+            prime(b, uri)
+
+        status, reply, _ = fetch_raw(ng.port, uri, method="PURGE")
+        assert status == 200 and json.loads(reply)["purged"] == 1, reply
+        assert wait_for(lambda: (mc.get(marker) or b"")[-1:] == b"\x01"), \
+            "A's PURGE did not advance the shared generation"
+
+        # The marker age is counted in whole seconds, so one extra second.
+        time.sleep(interval + 1.1)
+        proxy.fail_keys.add(marker)
+        proxy.gets.clear()
+        status, got, headers = fetch(b.port, uri, {"Accept-Language": "en"})
+        assert status == 200 and got == old["en"], headers
+        assert headers.get("x-cache") == "HIT", headers
+        assert [key for _, key in proxy.gets] == [marker], \
+            f"B's marker was not due for exactly one check: {proxy.gets}"
+        checked = proxy.gets[0][0]
+
+        # Throttle proof: another warm hit now sends no marker GET.
+        status, got, headers = fetch(b.port, uri, {"Accept-Language": "en"})
+        assert got == old["en"] and headers.get("x-cache") == "HIT", headers
+        assert len(proxy.gets) == 1, f"no throttled interval: {proxy.gets}"
+
+        proxy.gets.clear()
+        body(b, proxy, uri, old)
+        assert time.monotonic() - checked < interval, \
+            "inconclusive: the requests did not fit in one interval"
+        assert proxy.gets and proxy.gets[0][1] == marker, (
+            "a request not answered from a fresh L1 object trusted the "
+            f"resident generation without its own marker check: {proxy.gets}")
+    drain_origin(origin)
+
+
+def test_L3_throttled_miss_does_not_revive_purged_object(
+        ng: Nginx, origin: Origin, mc: MemcachedServer) -> None:
+    """While marker checks fail, a throttled request whose variant is not in
+    L1 must not fetch the purged object from L2 under the old generation."""
+    def body(b: Nginx, proxy: _MarkerFaultMemcached, uri: str,
+             old: dict[str, bytes]) -> None:
+        before = origin.hits_for("/l3revive?v=al")
+        status, got, headers = fetch(b.port, uri, {"Accept-Language": "de"})
+        assert status == 200
+        assert got != old["de"], (
+            f"B revived the purged variant from L2: {headers} {proxy.gets}")
+        assert origin.hits_for("/l3revive?v=al") == before + 1
+
+    _l3_purge_during_failed_check(ng, origin, mc, "l3revive", body)
+
+
+def test_L3_throttled_miss_does_not_undo_peer_purge(
+        ng: Nginx, origin: Origin, mc: MemcachedServer) -> None:
+    """After a failed marker check has healed, a throttled request that
+    misses L1 and L2 stores a new variant. It must learn the purged
+    generation first; otherwise its store writes the old marker back over the
+    peer's and the PURGE is lost."""
+    variant_uri = "/mc/l3undo"
+    marker = l2_key(f"{variant_uri}\x1fvarymark", prefix="mc:")
+    stored = {l2_key(f"{variant_uri}\x1fgen={gen}\x1flang2=fr", prefix="mc:")
+              for gen in (0, 1)}
+
+    def body(b: Nginx, proxy: _MarkerFaultMemcached, uri: str,
+             old: dict[str, bytes]) -> None:
+        proxy.fail_keys.clear()
+        proxy.sets.clear()
+        status, _, headers = fetch(b.port, uri, {"Accept-Language": "fr"})
+        assert status == 200 and "x-cache" not in headers, headers
+        assert wait_for(lambda: marker in proxy.sets
+                        and stored & set(proxy.sets)), \
+            f"B's new variant and marker never reached L2: {proxy.sets}"
+        assert (mc.get(marker) or b"")[-1:] == b"\x01", \
+            "B wrote the old generation over the peer's PURGE"
+        status, got, headers = fetch(b.port, uri, {"Accept-Language": "en"})
+        assert status == 200 and got != old["en"], (
+            f"B still serves the purged variant: {headers}")
+
+    _l3_purge_during_failed_check(ng, origin, mc, "l3undo", body)
+
+
+def test_L3_stale_hit_does_not_undo_peer_purge(
+        ng: Nginx, origin: Origin, mc: MemcachedServer) -> None:
+    """After a failed marker check has healed, a throttled hit on a STALE L1
+    object must learn the purged generation first. Served as it is, it starts
+    a refresh that writes the old marker back over the peer's, and the purged
+    objects still in L2 are live again.
+
+    B keeps "fr" fresh for 1s and stale for 7s more, with a beta that makes
+    every hit from the third second on start the refresh. A twin URI that B
+    fetched later and nobody purged proves that this point was reached."""
+    variant_uri = "/mc/l3stale"
+    twin = "/mc/l3staletwin?v=al"
+    marker = l2_key(f"{variant_uri}\x1fvarymark", prefix="mc:")
+    stored = {l2_key(f"{variant_uri}\x1fgen={gen}\x1flang2=fr", prefix="mc:")
+              for gen in (0, 1)}
+    hdr = {"Accept-Language": "fr"}
+
+    def prime(b: Nginx, uri: str) -> None:
+        for path in (uri, twin):
+            status, _, headers = fetch(b.port, path, hdr)
+            assert status == 200 and "x-cache" not in headers, headers
+            status, _, headers = fetch(b.port, path, hdr)
+            assert headers.get("x-cache") == "HIT", headers
+
+    def body(b: Nginx, proxy: _MarkerFaultMemcached, uri: str,
+             old: dict[str, bytes]) -> None:
+        proxy.fail_keys.clear()
+        before = origin.hits_for("/l3staletwin")
+        status, _, headers = fetch(b.port, twin, hdr)
+        assert status == 200 and headers.get("x-cache") == "STALE", (
+            f"inconclusive: B's object is not stale: {headers}")
+        assert wait_for(lambda: origin.hits_for("/l3staletwin") == before + 1), \
+            "inconclusive: a stale hit did not start a refresh"
+
+        proxy.gets.clear()
+        proxy.sets.clear()
+        status, _, headers = fetch(b.port, uri, hdr)
+        assert status == 200
+        assert wait_for(lambda: marker in proxy.sets
+                        and stored & set(proxy.sets)), \
+            f"B's refetched variant never reached L2: {proxy.sets}"
+        assert (mc.get(marker) or b"")[-1:] == b"\x01", (
+            "a stale hit wrote the old generation over the peer's PURGE: "
+            f"{headers}")
+        status, got, headers = fetch(b.port, uri, {"Accept-Language": "en"})
+        assert status == 200 and got != old["en"], (
+            f"B still serves the purged variant: {headers}")
+
+    _l3_purge_during_failed_check(
+        ng, origin, mc, "l3stale", body,
+        "cache_turbo_valid 1s; cache_turbo_stale_mult 8; "
+        "cache_turbo_beta 5000;", prime)
+
+
+def test_L3_refused_fresh_object_checks_its_own_marker(
+        ng: Nginx, origin: Origin, mc: MemcachedServer) -> None:
+    """A fresh L1 object that may not answer this request sends it on to L2 or
+    the origin, so it is no reason to skip the marker check. Each case: one
+    failed check, one throttled warm hit, then the refused request, which must
+    send its own marker GET."""
+    lang = {"Accept-Language": "en"}
+    both = {"Accept-Encoding": "br, gzip"}
+    cases: tuple[tuple[str, str, dict[str, str], dict[str, str]], ...] = (
+        ("l3refuse-head?v=al", "HEAD", lang, lang),
+        ("l3refuse-auth?v=al", "GET", lang, lang | {"Authorization": "x"}),
+        ("l3refuse-age?v=al", "GET", lang, lang | {"Cache-Control": "max-age=1"}),
+        # Stored as gzip in the "br" class: the second client reads that class
+        # but does not accept gzip.
+        ("l3refuse-precompressed", "GET", both, {"Accept-Encoding": "br"}),
+    )
+    shared = "l3refuse-ccpublic?v=al"
+    shared_marker = l2_key("/mc/l3refuse-ccpublic\x1fvarymark", prefix="mc:")
+    with _l3_node(ng, mc, "l3refuse",
+                  "cache_turbo_valid 30s; cache_turbo_store_head on; "
+                  "cache_turbo_min_uses 2; "
+                  "cache_turbo_serve_authorized on; "
+                  "cache_turbo_key_encoded_origin on;") as (b, proxy):
+        def warm(path: str, method: str, headers: dict[str, str]) -> bool:
+            status, _, got = fetch(b.port, f"/mc/{path}", headers, method)
+            assert status == 200, status
+            return bool(got.get("x-cache") == "HIT")
+
+        for path, method, first in [
+                *(case[:3] for case in cases), (shared, "GET", lang)]:
+            assert not warm(path, method, first), path
+            assert wait_for(lambda p=path, m=method, h=first: warm(p, m, h)), \
+                f"{path} never became a HIT"
+
+        time.sleep(3.1)
+        proxy.fail_keys.add(shared_marker)
+        for path, method, first, refused in cases:
+            marker = l2_key(f"/mc/{path.partition('?')[0]}\x1fvarymark",
+                            prefix="mc:")
+            proxy.fail_keys.add(marker)
+            proxy.gets.clear()
+
+            def checks(key: str = marker) -> int:
+                return sum(got == key for _, got in proxy.gets)
+
+            start = time.monotonic()
+            assert warm(path, method, first) and checks() == 1, \
+                f"{path}: the marker was not due: {proxy.gets}"
+            assert warm(path, method, first) and checks() == 1, \
+                f"{path}: no throttled interval: {proxy.gets}"
+            assert not warm(path, "GET", refused), f"{path}: not refused"
+            assert time.monotonic() - start < 2.0, "inconclusive: too slow"
+            assert checks() == 2, (
+                f"{path}: refused request trusted the resident generation "
+                f"without its own marker check: {proxy.gets}")
+
+        # The other way round: credentials that may read this object do not
+        # make it refused, so the hit stays throttled.
+        proxy.gets.clear()
+        start = time.monotonic()
+        assert warm(shared, "GET", lang) and warm(
+            shared, "GET", lang | {"Authorization": "x"}), "not a HIT"
+        assert time.monotonic() - start < 2.0, "inconclusive: too slow"
+        assert len(proxy.gets) == 1, \
+            f"a credentialed HIT made its own marker check: {proxy.gets}"
+
+        # A variant that was asked for once has a counter node (min_uses 2) and
+        # no object, so the second request is a miss with its own check too.
+        for count in (2, 3):
+            assert not warm(shared, "GET", {"Accept-Language": "de"}), "a HIT"
+            assert sum(key == shared_marker for _, key in proxy.gets) == count, \
+                f"a miss made no marker check of its own: {proxy.gets}"
+        assert time.monotonic() - start < 2.0, "inconclusive: too slow"
+    drain_origin(origin)
+
+
+# gettimeofday() plus the offset in the mapped file; CLOCK_MONOTONIC is real.
+_L3_CLOCK_SHIM = """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <sys/time.h>
+
+static volatile long *off;
+
+__attribute__((constructor)) static void init(void)
+{
+    int fd = open(getenv("L3_CLOCK_FILE"), O_RDONLY);
+    void *p = mmap(0, sizeof(long), PROT_READ, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) abort();
+    off = p;
+}
+
+int gettimeofday(struct timeval *restrict tv, void *restrict tz)
+{
+    static int (*real)(struct timeval *, void *);
+    if (!real) *(void **) &real = dlsym(RTLD_NEXT, "gettimeofday");
+    int rc = real(tv, tz);
+    if (off) tv->tv_sec += *off;
+    return rc;
+}
+"""
+
+
+def _l3_clock(ng: Nginx, slug: str
+              ) -> tuple[dict[str, str], Callable[[int], None]]:
+    """The environment for a node whose wall clock can be moved, and the
+    function that sets its offset in seconds."""
+    work = ng.root.parent / f"{slug}-shim"
+    work.mkdir()
+    (work / "shim.c").write_text(_L3_CLOCK_SHIM, encoding="ascii")
+    subprocess.run(["cc", "-shared", "-fPIC", "-o", str(work / "shim.so"),
+                    str(work / "shim.c"), "-ldl"], check=True, timeout=60)
+    offset = work / "offset"
+    offset.write_bytes(bytes(8))
+
+    def step(seconds: int) -> None:
+        with offset.open("r+b") as out:
+            out.write(seconds.to_bytes(8, "little", signed=True))
+
+    preload = " ".join(filter(None, (os.environ.get("LD_PRELOAD"),
+                                     str(work / "shim.so"))))
+    return {"LD_PRELOAD": preload, "L3_CLOCK_FILE": str(offset)}, step
+
+
+def _l3_checked_after_clock_step(
+        ng: Nginx, origin: Origin, mc: MemcachedServer, slug: str,
+        back: int, interval: float, directives: str = "") -> None:
+    """The wall clock steps back `back` seconds, so B's resident marker is
+    dated in the future. B must count one interval from the first request that
+    sees it and then check."""
+    uri = f"/mc/{slug}?v=al"
+    marker = l2_key(f"/mc/{slug}\x1fvarymark", prefix="mc:")
+    hdr = {"Accept-Language": "en"}
+    env, step = _l3_clock(ng, slug)
+
+    status, old, _ = fetch(ng.port, uri, hdr)
+    assert status == 200
+    assert wait_for(lambda: mc.exists(marker)), "A's marker never reached L2"
+    with _l3_node(ng, mc, slug, directives, env=env) as (b, proxy):
+        stored = time.monotonic()
+        assert fetch(b.port, uri, hdr)[1] == old
+        status, reply, _ = fetch_raw(ng.port, uri, method="PURGE")
+        assert status == 200 and json.loads(reply)["purged"] == 1, reply
+        step(-back)
+
+        proxy.gets.clear()
+        start = time.monotonic()
+        # A slower start would age a marker 3s ahead past a 5s interval, and
+        # the check below would no longer depend on the recorded first sight.
+        assert start - stored < 1.5, "inconclusive: too slow"
+        for _ in range(5):
+            status, got, headers = fetch(b.port, uri, hdr)
+            assert got == old and headers.get("x-cache") == "HIT", headers
+        assert time.monotonic() - start < interval, "inconclusive: too slow"
+        assert not proxy.gets, f"checked on first sight: {proxy.gets}"
+
+        time.sleep(max(0.0, start + interval + 0.3 - time.monotonic()))
+        status, got, headers = fetch(b.port, uri, hdr)
+        assert [key for _, key in proxy.gets][:1] == [marker], \
+            f"no marker check one interval after the clock step: {proxy.gets}"
+        assert status == 200 and got != old, (
+            f"B still serves the purged variant: {headers}")
+    drain_origin(origin)
+
+
+def test_L3_future_dated_marker_is_checked_after_one_interval(
+        ng: Nginx, origin: Origin, mc: MemcachedServer) -> None:
+    """A step of 30s, far more than the interval: the age is unknown until long
+    after the check is due, so waiting for the clock to catch up is too late.
+    """
+    _l3_checked_after_clock_step(ng, origin, mc, "l3clock", 30, 2.0)
+
+
+def test_L3_small_clock_step_is_checked_after_one_interval(
+        ng: Nginx, origin: Origin, mc: MemcachedServer) -> None:
+    """A step of 3s, less than the 5s interval: the clock has caught up when
+    the check is due and the marker looks young again. The recorded first sight
+    still counts; restarting from the marker's age would nearly double the
+    interval."""
+    _l3_checked_after_clock_step(
+        ng, origin, mc, "l3smallstep", 3, 5.0,
+        "cache_turbo_valid 30s; cache_turbo_vary_marker_revalidate 5;")
+
+
+def test_L3_overlapping_hits_share_one_marker_check(
+        ng: Nginx, origin: Origin, mc: MemcachedServer) -> None:
+    """Warm hits that arrive while the due marker GET is still unanswered are
+    served from L1 and send no GET of their own."""
+    interval = 2.0
+    uri = "/mc/l3overlap?v=al"
+    marker = l2_key("/mc/l3overlap\x1fvarymark", prefix="mc:")
+    hdr = {"Accept-Language": "en"}
+
+    status, old, _ = fetch(ng.port, uri, hdr)
+    assert status == 200
+    assert wait_for(lambda: mc.exists(marker)), "A's marker never reached L2"
+    with _l3_node(ng, mc, "l3overlap", timeout="10s") as (b, proxy):
+        assert fetch(b.port, uri, hdr)[1] == old
+        # The marker age is counted in whole seconds, so one extra second.
+        time.sleep(interval + 1.1)
+
+        def checks() -> int:
+            return sum(key == marker for _, key in proxy.gets)
+
+        replies: list[tuple[int, bytes, str]] = []
+        first_reply: list[tuple[int, bytes, str]] = []
+
+        def one(out: list[tuple[int, bytes, str]]) -> None:
+            status, got, headers = fetch(b.port, uri, hdr)
+            out.append((status, got, headers.get("x-cache", "")))
+
+        proxy.gets.clear()
+        proxy.hold_keys.add(marker)
+        first = threading.Thread(target=one, args=(first_reply,))
+        others = [threading.Thread(target=one, args=(replies,))
+                  for _ in range(20)]
+        try:
+            first.start()
+            assert wait_for(lambda: checks() == 1), f"no check: {proxy.gets}"
+            start = time.monotonic()
+            for thread in others:
+                thread.start()
+            for thread in others:
+                thread.join(8)
+            assert time.monotonic() - start < 0.8 * interval, \
+                "inconclusive: too slow, or a hit waited for the held GET"
+            assert first.is_alive(), "the marker GET was not held open"
+            assert checks() == 1, f"overlapping hits checked too: {proxy.gets}"
+            assert replies == [(200, old, "HIT")] * 20, replies
+        finally:
+            proxy.release.set()
+        first.join(8)
+        assert not first.is_alive(), "the first request did not finish"
+        assert len(first_reply) == 1 and first_reply[0][:2] == (200, old), \
+            f"first request: {first_reply}"
+    drain_origin(origin)
+
+
+def test_L3_future_dated_marker_is_no_excuse_for_a_miss(
+        ng: Nginx, origin: Origin, mc: MemcachedServer) -> None:
+    """Only a request answered from a fresh L1 object may put off the check of
+    a marker dated in the future. When the first request that sees it is a
+    miss or a stale hit, it must learn a peer's PURGE itself.
+
+    B's clock runs +7s and then +2s: "fr", stored first, is stale by then (1s
+    fresh, 7s more stale) and the marker, rewritten by "nl", is 5s ahead."""
+    cases = (("l3aheadmiss", "de"), ("l3aheadstale", "fr"),
+             ("l3aheadfail", "de"))
+    env, step = _l3_clock(ng, "l3ahead")
+
+    def get(port: int, slug: str, lang: str) -> tuple[bytes, str]:
+        status, got, headers = fetch(port, f"/mc/{slug}?v=al",
+                                     {"Accept-Language": lang})
+        assert status == 200, status
+        return got, headers.get("x-cache", "")
+
+    def marker(slug: str) -> str:
+        return l2_key(f"/mc/{slug}\x1fvarymark", prefix="mc:")
+
+    old = {slug: get(ng.port, slug, "de")[0] for slug, _ in cases}
+    for slug in old:
+        obj = l2_key(f"/mc/{slug}\x1fgen=0\x1flang2=de", prefix="mc:")
+        assert wait_for(lambda key=obj: mc.exists(key)), \
+            "A's variant never reached L2"
+    with _l3_node(ng, mc, "l3ahead",
+                  "cache_turbo_valid 1s; cache_turbo_stale_mult 8;",
+                  env=env) as (b, proxy):
+        old["l3aheadstale"] = get(b.port, "l3aheadstale", "fr")[0]
+        step(7)
+        for slug in old:
+            get(b.port, slug, "nl")
+            assert wait_for(lambda s=slug: get(b.port, s, "nl")[1] == "HIT"), \
+                f"{slug}: B never stored its variant"
+        start = time.monotonic()
+        for slug in old:
+            status, reply, _ = fetch_raw(ng.port, f"/mc/{slug}?v=al",
+                                         method="PURGE")
+            assert status == 200 and json.loads(reply)["purged"] == 1, reply
+            assert wait_for(lambda s=slug: (mc.get(marker(s)) or b"")[-1:]
+                            == b"\x01"), "A's PURGE did not reach L2"
+        step(2)
+
+        proxy.fail_keys.add(marker("l3aheadfail"))
+        for slug, lang in cases:
+            proxy.gets.clear()
+            got, state = get(b.port, slug, lang)
+            assert [key for _, key in proxy.gets][:1] == [marker(slug)], (
+                f"{slug}: a request not answered from a fresh L1 object made "
+                f"no marker check: {state!r} {proxy.gets}")
+            if slug != "l3aheadfail":
+                assert got != old[slug], f"{slug}: got the purged variant"
+
+        # The failed check of the last case is this interval's attempt.
+        proxy.gets.clear()
+        assert get(b.port, "l3aheadfail", "nl")[1] == "HIT"
+        assert not proxy.gets, f"the first sight was not recorded: {proxy.gets}"
+        assert time.monotonic() - start < 2.0, "inconclusive: too slow"
+    drain_origin(origin)
+
+
+def test_L3_unsent_marker_check_does_not_throttle(
+        ng: Nginx, origin: Origin, mc: MemcachedServer) -> None:
+    """A due hit whose marker GET is not sent, because the L2 server refuses
+    connections or is in connect backoff, must not use up the interval: the
+    first hit after the backoff sends its own GET. The same holds for a marker
+    dated in the future, which must not count as seen for the first time."""
+    interval = 5.0
+    backoff = 2.0
+    ahead, plain = "l3unsentahead", "l3unsent"
+    env, step = _l3_clock(ng, "l3unsent")
+
+    with _l3_node(ng, mc, "l3unsent",
+                  "cache_turbo_valid 30s; "
+                  f"cache_turbo_vary_marker_revalidate {interval:.0f};",
+                  env=env) as (b, proxy):
+        def warm(slug: str) -> bool:
+            status, _, headers = fetch(b.port, f"/mc/{slug}?v=al",
+                                       {"Accept-Language": "en"})
+            assert status == 200, status
+            return bool(headers.get("x-cache") == "HIT")
+
+        for slug, offset in ((ahead, 0), (plain, -30)):
+            step(offset)
+            assert not warm(slug), slug
+            assert wait_for(lambda s=slug: warm(s)), f"{slug} is no HIT"
+        proxy.gets.clear()
+        assert warm(ahead) and not proxy.gets, \
+            f"no first sight of a marker dated in the future: {proxy.gets}"
+        time.sleep(interval + 1.1)
+
+        proxy.stop()
+        proxy.gets.clear()
+        assert not warm("l3unsentcold"), "a HIT"
+        claimed = time.monotonic()
+        assert warm(ahead) and warm(plain), "a due hit was not served from L1"
+        refused = time.monotonic()
+        assert not proxy.gets, f"the L2 server was not down: {proxy.gets}"
+        proxy.start()
+
+        time.sleep(max(0.0, refused + backoff + 0.2 - time.monotonic()))
+        for slug in (ahead, plain):
+            proxy.gets.clear()
+            assert warm(slug), slug
+            # A check that finds the marker unchanged goes on to the object.
+            assert [key for _, key in proxy.gets][:1] == [
+                l2_key(f"/mc/{slug}\x1fvarymark", prefix="mc:")], (
+                f"{slug}: a check that was never sent throttled this hit: "
+                f"{proxy.gets}")
+        assert time.monotonic() - claimed < interval, "inconclusive: too slow"
+    drain_origin(origin)
+
+
+def test_L3_marker_retry_coalesced(
+        ng: Nginx, origin: Origin, redis: RedisServer) -> None:
+    """A warm marker whose L2 GET gets an error reply is checked once per
+    cache_turbo_vary_marker_revalidate interval, again in the next interval,
+    and recovers within one interval. The error is real: the marker key is
+    turned into a list, so GET answers WRONGTYPE."""
+    interval = 1.0
+    min_requests = 10
+    uri = "/c2revalidate/l3retry?v=al"
+    hdr = {"Accept-Language": "en"}
+
+    def warm(body: bytes) -> None:
+        status, got, headers = fetch(ng.port, uri, hdr)
+        assert status == 200 and got == body
+        assert headers.get("x-cache") == "HIT", headers
+
+    def sent() -> int:
+        return int(_redis_get_calls(redis))
+
+    try:
+        status, body, _ = fetch(ng.port, uri, hdr)
+        assert status == 200
+
+        def markers() -> list[str]:
+            # A marker: 36-byte L2 envelope, 76-byte blob header, [bits][gen].
+            return [k for k in redis.cli("KEYS", "c2:*").split()
+                    if redis.cli("TYPE", k).strip() == "string"
+                    and redis.cli("STRLEN", k).strip() == "114"]
+
+        assert wait_for(lambda: len(markers()) == 1), "no L2 marker"
+        key = markers()[0]
+        redis.cli("DEL", key)
+        redis.cli("RPUSH", key, "x")
+        time.sleep(interval + 1.1)
+
+        redis.cli("CONFIG", "RESETSTAT")
+        start = time.monotonic()
+        warm(body)
+        assert sent() == 1, "the marker had not aged: no check was sent"
+
+        # Only requests that END inside the interval opened by that check say
+        # anything about the throttle; too few of them is a failure, not a pass.
+        inside = 0
+        while time.monotonic() - start < 0.8 * interval:
+            warm(body)
+            count = sent()
+            if time.monotonic() - start < 0.95 * interval:
+                inside += 1
+                assert count == 1, (
+                    f"{count} marker GETs in one interval after {inside} "
+                    "more warm requests")
+        assert inside >= min_requests, (
+            f"inconclusive: only {inside} warm requests fell in the interval")
+
+        # The throttle must reopen after the interval, still failing.
+        time.sleep(max(0.0, start + interval + 0.3 - time.monotonic()))
+        warm(body)
+        assert sent() == 2, f"no retry in the next interval: {sent()}"
+
+        # Recovery control: a readable "gone" answer (a peer PURGE) must be
+        # seen within one interval, so the variant is refetched.
+        redis.cli("FLUSHDB")
+        before = origin.hits_for("l3retry")
+        start = time.monotonic()
+
+        def refetched() -> bool:
+            fetch(ng.port, uri, hdr)
+            return origin.hits_for("l3retry") > before
+
+        assert wait_for(refetched), "no recovery after the backend healed"
+        assert time.monotonic() - start < interval + 0.7
+    finally:
+        drain_origin(origin)
+        redis.cli("FLUSHDB")
 
 
 def test_cross_node_won_stale_body(ng: Nginx, origin: Origin,
