@@ -152,6 +152,13 @@ const ngx_http_cache_turbo_band_t  ngx_http_cache_turbo_bands[] = {
 };
 
 
+static ngx_conf_enum_t  ngx_http_cache_turbo_vary_language_enum[] = {
+    { ngx_string("tag"), NGX_HTTP_CACHE_TURBO_LANG_TAG },
+    { ngx_string("primary"), NGX_HTTP_CACHE_TURBO_LANG_PRIMARY },
+    { ngx_null_string, 0 }
+};
+
+
 static ngx_command_t  ngx_http_cache_turbo_commands[] = {
 
     { ngx_string("cache_turbo_zone"),
@@ -265,6 +272,13 @@ static ngx_command_t  ngx_http_cache_turbo_commands[] = {
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_cache_turbo_loc_conf_t, auto_vary),
       NULL },
+
+    { ngx_string("cache_turbo_vary_language"),
+      NGX_HTTP_LOC_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_TAKE1,
+      ngx_conf_set_enum_slot,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      offsetof(ngx_http_cache_turbo_loc_conf_t, vary_language),
+      &ngx_http_cache_turbo_vary_language_enum },
 
     { ngx_string("cache_turbo_vary_ignore"),
       NGX_HTTP_LOC_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_1MORE,
@@ -5739,6 +5753,7 @@ ngx_http_cache_turbo_create_loc_conf(ngx_conf_t *cf)
     conf->autotune = NGX_CONF_UNSET;
     conf->cc_mode = NGX_CONF_UNSET_UINT;
     conf->auto_vary = NGX_CONF_UNSET;
+    conf->vary_language = NGX_CONF_UNSET_UINT;
     conf->key_encoded_origin = NGX_CONF_UNSET;
     conf->serve_authorized = NGX_CONF_UNSET;
     conf->store_head = NGX_CONF_UNSET;

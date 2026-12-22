@@ -82,7 +82,8 @@ static int  failures;
 #define CHECK(cond, msg)                                                      \
     do {                                                                      \
         if (!(cond)) {                                                        \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, (msg));   \
+            (void) fprintf(stderr, "FAIL %s:%d: %s\n",                       \
+                           __FILE__, __LINE__, (msg));                        \
             failures++;                                                       \
         }                                                                     \
     } while (0)
@@ -472,10 +473,10 @@ main(void)
     base_key_still_folded();
 
     if (failures) {
-        fprintf(stderr, "test_variant_gen: %d failure(s)\n", failures);
+        (void) fprintf(stderr, "test_variant_gen: %d failure(s)\n", failures);
         return 1;
     }
 
-    printf("test_variant_gen: all assertions passed\n");
+    (void) printf("test_variant_gen: all assertions passed\n");
     return 0;
 }

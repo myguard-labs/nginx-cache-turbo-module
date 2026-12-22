@@ -1025,6 +1025,8 @@ ngx_http_cache_turbo_merge_cc_and_bypass(
      * stale-serve path -- the one privacy defect that path had.
      * Explicit `cache_turbo_auto_vary off;` still disables it. */
     ngx_conf_merge_value(conf->auto_vary, prev->auto_vary, 1);
+    ngx_conf_merge_uint_value(conf->vary_language, prev->vary_language,
+                              NGX_HTTP_CACHE_TURBO_LANG_TAG);
     /* P3-2: off by default -- an always-encoded origin is a deliberate
      * opt-in (it changes what gets captured, not just how it's keyed). */
     ngx_conf_merge_value(conf->key_encoded_origin, prev->key_encoded_origin,

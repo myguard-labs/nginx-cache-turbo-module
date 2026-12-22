@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 LAST = "Wed, 21 Oct 2015 07:28:00 GMT"
 RENEWAL_POLICY = {
@@ -131,7 +132,7 @@ class Origin(http.server.BaseHTTPRequestHandler):
         if self.path == "/changed" and count > 1:
             body = "B"
         if self.path.startswith("/lang"):
-            body = self.headers["Accept-Language"]
+            body = self.headers.get("Accept-Language", "")
         tag = f'"{body}"'
         validators = self.headers.get_all("If-None-Match", [])
         same = tag in validators
@@ -181,7 +182,7 @@ class CacheFixture(unittest.TestCase):
             self.port = sock.getsockname()[1]
         self.cmd = [str(self.nginx), "-p", str(self.home), "-c", "nginx.conf"]
 
-    def configure(self, extra="", default=False):
+    def configure(self, extra="", default=False, server=""):
         policy = "" if default else "cache_turbo_cache_control honor;"
         config = f"""
         load_module "{self.module}";
@@ -192,6 +193,7 @@ class CacheFixture(unittest.TestCase):
             cache_turbo_zone name=ct 16m;
             server {{
                 listen 127.0.0.1:{self.port};
+                {server}
                 location = /stats {{ cache_turbo_admin ct; }}
                 location / {{
                     cache_turbo ct;
@@ -206,8 +208,8 @@ class CacheFixture(unittest.TestCase):
             [*self.cmd, "-t"], text=True, capture_output=True, check=False
         )
 
-    def start(self, extra="", default=False):
-        check = self.configure(extra, default)
+    def start(self, extra="", default=False, server=""):
+        check = self.configure(extra, default, server)
         self.assertEqual(check.returncode, 0, check.stderr)
         thread = threading.Thread(target=self.origin.serve_forever, args=(0.02,))
         thread.start()
@@ -652,12 +654,158 @@ class Responses(CacheFixture):
 
 
 class Settings(CacheFixture):
+    def start(self, extra="", default=False, server=""):
+        if self._testMethodName.startswith("test_C1_"):
+            # A worker's sanitizer report or crash changes no response and no
+            # exit status seen here. Cleanups run last-in first-out, so this
+            # one reads the logs after nginx has exited.
+            self.addCleanup(self._assert_clean_logs)
+            report = f":log_path={self.home}/sanitizer"
+            self.enterContext(unittest.mock.patch.dict(os.environ, {
+                name: os.environ.get(name, "") + report
+                for name in ("ASAN_OPTIONS", "UBSAN_OPTIONS")}))
+        super().start(extra, default, server)
+
+    def _assert_clean_logs(self):
+        reports = [path.read_text(errors="replace")
+                   for path in self.home.glob("sanitizer.*")]
+        self.assertEqual(reports, [])
+        log = (self.home / "logs" / "error.log").read_text(errors="replace")
+        # "Can't open file": a worker could not write its report file.
+        for marker in ("[alert]", "[emerg]", "Sanitizer", "runtime error:",
+                       "Can't open file"):
+            self.assertNotIn(marker, log)
+
+    def ok(self, path, **headers):
+        """get() that requires a 200: an error answer has no X-Cache either."""
+        status, body, response = self.get(path, **headers)
+        self.assertEqual(status, 200, (path, headers, body))
+        return status, body, response
+
     def test_C1_language(self):
         self.start()
         self._languages()
 
-    def _languages(self):
-        for count, lang in enumerate(("pt-BR", "pt-PT"), 1):
+    def test_C1_script(self):
+        self.start()
+        self._languages(("zh-Hans", "zh-Hant"))
+
+    def test_C1_case_and_weights(self):
+        self.start()
+        self._shared("pt-BR,pt;q=0.9", "PT-br;q=0.5")
+        self.assertEqual(self.origin.calls["/lang"], 1)
+
+    def test_C1_long_tags(self):
+        self.start()
+        self._languages(("x" * 34 + "a", "x" * 34 + "b"))
+        tags = ["y" * 36, "z" * 36, "y" * 64, "y" * 65]
+        tags += ["en-x-" + "a" * 75 + end for end in "ab"]
+        for lang in tags:
+            _, body, response = self.ok("/lang-over", **{"Accept-Language": lang})
+            self.assertEqual((body, response["X-Cache"]), (lang.encode(), None))
+        for lang in tags:
+            _, body, response = self.ok(
+                "/lang-over", **{"Accept-Language": lang.upper() + ",de"})
+            self.assertEqual((body, response["X-Cache"]), (lang.encode(), "HIT"))
+        self.assertEqual(self.origin.calls["/lang-over"], len(tags))
+
+    def test_C1_control_byte(self):
+        """A byte below the space ends the tag, from the lowest to the highest."""
+        self.start()
+        for byte in ("\x01", "\x1f"):
+            with self.subTest(byte=byte):
+                self._shared("pt", "pt" + byte + "x")
+
+    def test_C1_leading_delimiters(self):
+        """An origin ignores these bytes, so the class must ignore them too."""
+        self.start()
+        for number, lead in enumerate(("\t", ",", "\t, ,\t", "," * 40)):
+            with self.subTest(lead=lead):
+                path = f"/lang-lead{number}"
+                bodies = []
+                for lang in ("pt-BR", "de-DE"):
+                    _, body, response = self.ok(
+                        path, **{"Accept-Language": lead + lang})
+                    self.assertIsNone(response["X-Cache"])
+                    self.assertTrue(body.endswith(lang.encode()), body)
+                    bodies.append(body)
+                _, body, response = self.ok(path)
+                self.assertEqual((body, response["X-Cache"]), (b"", None))
+                for lang, stored in zip(("PT-br", "de-DE"), bodies, strict=True):
+                    _, body, response = self.ok(path, **{"Accept-Language": lang})
+                    self.assertEqual((body, response["X-Cache"]), (stored, "HIT"))
+                self.assertEqual(self.origin.calls[path], 3)
+
+    def test_C1_leading_delimiters_long_tag(self):
+        """Skipped bytes do not count as part of a long tag."""
+        self.start()
+        self._shared("x" * 35, "\t," + "x" * 35)
+        self.ok("/lang-over", **{"Accept-Language": "y" * 36})
+        response = self.ok("/lang-over", **{"Accept-Language": "\t" + "y" * 36})[2]
+        self.assertEqual(response["X-Cache"], "HIT")
+
+    def test_C1_only_delimiters(self):
+        self.start()
+        self.assertEqual(self.ok("/lang")[1], b"")
+        for value in ("", ",", "\t", "\t, ,\t", "," * 40):
+            with self.subTest(value=value):
+                _, body, response = self.ok("/lang", **{"Accept-Language": value})
+                self.assertEqual((body, response["X-Cache"]), (b"", "HIT"))
+
+    def test_C1_coarse_keeps_leading_bytes(self):
+        """`primary` keeps the keys of earlier releases, odd bytes included."""
+        self.start("cache_turbo_vary_language primary;")
+        self.ok("/lang", **{"Accept-Language": "pt-BR"})
+        self.assertEqual(self.ok("/lang")[1], b"")
+        _, body, response = self.ok("/lang", **{"Accept-Language": "\tpt-PT"})
+        self.assertEqual((body, response["X-Cache"]), (b"pt-PT", None))
+        response = self.ok("/lang", **{"Accept-Language": "\tpt-BR"})[2]
+        self.assertEqual(response["X-Cache"], "HIT")
+        response = self.ok("/lang", **{"Accept-Language": ",pt-BR"})[2]
+        self.assertEqual(response["X-Cache"], "HIT")
+        self.assertEqual(self.origin.calls["/lang"], 3)
+
+    def test_C1_coarse(self):
+        self.start("cache_turbo_vary_language primary;")
+        for other in ("pt-PT", "pt", "PT,en", "pt;q=0.5"):
+            self._shared("pt-BR", other)
+        self.assertEqual(self.origin.calls["/lang"], 1)
+        self.assertEqual(self.ok("/lang", **{"Accept-Language": ""})[1], b"")
+
+    def test_C1_inheritance(self):
+        proxy = f"proxy_pass http://127.0.0.1:{self.origin.server_port};"
+        self.start(
+            f"""
+            location /lang-inherited {{ {proxy} }}
+            location /lang-override {{ cache_turbo_vary_language tag; {proxy} }}
+            """,
+            server="cache_turbo_vary_language primary;",
+        )
+        for path, shared in (("/lang", "HIT"), ("/lang-inherited", "HIT"),
+                             ("/lang-override", None)):
+            with self.subTest(path=path):
+                self.ok(path, **{"Accept-Language": "pt-BR"})
+                response = self.ok(path, **{"Accept-Language": "pt-PT"})[2]
+                self.assertEqual(response["X-Cache"], shared)
+
+    def test_C1_ignored_axis_with_key(self):
+        """The README recipe: the locale is in the key, the axis is ignored."""
+        self.start('cache_turbo_key "$host$request_uri|$http_accept_language";'
+                   "cache_turbo_vary_ignore Accept-Language;")
+        self._languages()
+
+    def test_C1_invalid_mode(self):
+        check = self.configure("cache_turbo_vary_language region;")
+        self.assertEqual(check.returncode, 1, check.stderr)
+        self.assertIn('invalid value "region"', check.stderr)
+
+    def _shared(self, first, second):
+        self.ok("/lang", **{"Accept-Language": first})
+        _, body, response = self.ok("/lang", **{"Accept-Language": second})
+        self.assertEqual((body, response["X-Cache"]), (first.encode(), "HIT"))
+
+    def _languages(self, pair=("pt-BR", "pt-PT")):
+        for count, lang in enumerate(pair, 1):
             headers = {"Accept-Language": lang}
             self.assertEqual(self.get("/lang", **headers)[:2], (200, lang.encode()))
             status, body, response = self.get("/lang", **headers)

@@ -69,7 +69,8 @@ class CallerOutcomeTests(unittest.TestCase):
         # test_min_uses_unique_key_flood_bounded and HG-CARD-BYPASS-FLOOD adds
         # test_bypass_flood_counts_match_origin; WS-CONF-ERR-ECHO-CAP adds
         # test_warm_sitemap_long_value_reason_visible; WS-PATH-READ-THREAD-RUNTIME
-        # adds test_warm_sitemap_path_read_off_loop.
+        # adds test_warm_sitemap_path_read_off_loop; CT1213-C1 adds 6 auto-Vary
+        # language tests, 651 -> 657.
         stats_roots = (
             "test_admin_wire_contract",
             "test_admin_stats_capacity",
@@ -82,7 +83,7 @@ class CallerOutcomeTests(unittest.TestCase):
         )
         for name in stats_roots:
             self.assertEqual(full.count(name), 1, name)
-        self.assertEqual(len([name for name in full if name not in stats_roots]), 651)
+        self.assertEqual(len([name for name in full if name not in stats_roots]), 657)
         # CI-ASAN-DEEP-SPLIT (c1274): PR ASan runs the 386-root prefix before
         # run_all's `if full_roster:` block; test_l2_outcome_counters is in the
         # moved tail, so the pr non-stats count is 386 - 7 = 379.

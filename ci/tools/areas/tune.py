@@ -9,6 +9,9 @@ star-imports this module, so every test stays reachable as
 
 from __future__ import annotations
 
+# C1: a node with an HTTP/2 listener, and a client that sends any field byte.
+from abort_fixture import AbortNode
+
 # Underscore-prefixed names are NOT re-exported by `import *`, so the
 # private helpers this module actually calls are imported explicitly.
 from test_runtime_base import *
@@ -16,6 +19,8 @@ from test_runtime_base import (
     _bump_conn,
     _config_test_result,
 )
+
+from areas.hostile_http2 import H2Conn
 
 # P4-3: the raw-socket reader. It lives in areas/l2.py beside the redis
 # forged-blob tests; header injection is a WIRE defect and a parsing client
@@ -754,14 +759,21 @@ def test_auto_vary_device(ng: Nginx, origin: Origin) -> None:
     assert origin.hits_for("/dev?v=ua") - base == 2, origin.hits_for("/dev?v=ua") - base
 
 
+def _ok(port: int, path: str, headers: dict | None = None):
+    """fetch() that requires a 200: an error page must not count as a variant."""
+    status, body, h = fetch(port, path, headers)
+    assert status == 200, (path, headers, status, body)
+    return status, body, h
+
+
 def test_auto_vary_language(ng: Nginx, origin: Origin) -> None:
     """v11 auto-Vary: `Vary: Accept-Language` splits by the LANG axis class
-    (S7: primary-subtag class, not the raw header)."""
+    (the first language tag, not the raw header)."""
     base = origin.hits_for("/lang?v=al")
     p = "/av/lang?v=al"
-    _, e1, _ = fetch(ng.port, p, {"Accept-Language": "en"})
-    _, e2, _ = fetch(ng.port, p, {"Accept-Language": "en"})
-    _, f1, _ = fetch(ng.port, p, {"Accept-Language": "fr"})
+    _, e1, _ = _ok(ng.port, p, {"Accept-Language": "en"})
+    _, e2, _ = _ok(ng.port, p, {"Accept-Language": "en"})
+    _, f1, _ = _ok(ng.port, p, {"Accept-Language": "fr"})
     assert e1 == e2, (e1, e2)
     assert e1 != f1, ("en and fr shared a slot", e1, f1)
     assert origin.hits_for("/lang?v=al") - base == 2, origin.hits_for("/lang?v=al") - base
@@ -954,7 +966,8 @@ def test_swr_preserves_auto_vary_language(ng: Nginx, origin: Origin) -> None:
 
 def test_auto_vary_language_primary_subtag_shares(ng: Nginx,
                                                     origin: Origin) -> None:
-    """S7: LANG folds to the primary-subtag CLASS, so `en-US,en;q=0.9` and
+    """S7: under `cache_turbo_vary_language primary` (/avprimary/) LANG folds
+    to the primary-subtag CLASS, so `en-US,en;q=0.9` and
     `en-GB,en;q=0.8` -- distinct raw headers, same primary subtag `en` -- now
     SHARE one slot -> a single origin hit. This is the actual fix: before S7
     the raw fold gave each browser locale string its own variant, blowing up
@@ -962,7 +975,7 @@ def test_auto_vary_language_primary_subtag_shares(ng: Nginx,
     Canary: $cache_turbo_status (echoed as X-CT-Status) is HIT on the second
     request, not just "body matches"."""
     base = origin.hits_for("/langshare?v=al")
-    p = "/av/langshare?v=al"
+    p = "/avprimary/langshare?v=al"
     s1, b1, h1 = fetch(ng.port, p, {"Accept-Language": "en-US,en;q=0.9"})
     s2, b2, h2 = fetch(ng.port, p, {"Accept-Language": "en-GB,en;q=0.8"})
     assert s1 == 200 and s2 == 200, (s1, s2)
@@ -986,13 +999,97 @@ def test_auto_vary_language_different_primary_splits(ng: Nginx,
     still SPLIT into distinct slots -- proves the fold isn't over-collapsing
     everything to one class."""
     base = origin.hits_for("/langsplit?v=al")
-    p = "/av/langsplit?v=al"
-    _, en1, _ = fetch(ng.port, p, {"Accept-Language": "en-US,en;q=0.9"})
-    _, en2, _ = fetch(ng.port, p, {"Accept-Language": "en-GB,en;q=0.8"})
-    _, de1, _ = fetch(ng.port, p, {"Accept-Language": "de-DE,de;q=0.9"})
+    p = "/avprimary/langsplit?v=al"
+    _, en1, _ = _ok(ng.port, p, {"Accept-Language": "en-US,en;q=0.9"})
+    _, en2, _ = _ok(ng.port, p, {"Accept-Language": "en-GB,en;q=0.8"})
+    _, de1, _ = _ok(ng.port, p, {"Accept-Language": "de-DE,de;q=0.9"})
     assert en1 == en2, ("en variants should still share", en1, en2)
     assert en1 != de1, ("en and de shared a slot", en1, de1)
     assert origin.hits_for("/langsplit?v=al") - base == 2, origin.hits_for("/langsplit?v=al") - base
+
+
+def test_auto_vary_language_first_tag(ng: Nginx, origin: Origin) -> None:
+    """C1: by default LANG folds to the whole FIRST tag. `en-US,en;q=0.9` and
+    `EN-us,fr;q=0.8` share one slot; `en-GB` and a bare `en` each get their
+    own, because the origin may answer them differently."""
+    base = origin.hits_for("/langtag?v=al")
+    p = "/av/langtag?v=al"
+    _, us1, h1 = _ok(ng.port, p, {"Accept-Language": "en-US,en;q=0.9"})
+    _, us2, h2 = _ok(ng.port, p, {"Accept-Language": "EN-us,fr;q=0.8"})
+    assert (h1.get("x-ct-status"), h2.get("x-ct-status")) == ("MISS", "HIT"), \
+        ("one first tag did not share a slot", h1, h2)
+    assert us1 == us2, (us1, us2)
+    bodies = {us1}
+    for lang in ("en-GB,en;q=0.9", "en"):
+        _, body, h = _ok(ng.port, p, {"Accept-Language": lang})
+        assert h.get("x-ct-status") == "MISS" and body not in bodies, \
+            (f"{lang!r} was served another tag's variant", h, body)
+        bodies.add(body)
+    assert origin.hits_for("/langtag?v=al") - base == 3, \
+        origin.hits_for("/langtag?v=al") - base
+
+
+def _check_language_leads(origin: Origin, prefix: str, name: str, get,
+                          leads: tuple[str, ...]) -> None:
+    """C1: `get(uri, lang)` returns the body (no header when lang is None). With
+    one of `leads` in front of the value, two languages and a request without
+    the header get three variants, and a language shares the slot of its plain
+    form. The origin ignores these bytes, so it answers in the real language."""
+    for lead in leads:
+        path = f"/{name}-{ord(lead)}?v=al"
+        uri = prefix + path
+        base = origin.hits_for(path)
+        pt = get(uri, lead + "pt-BR")
+        de = get(uri, lead + "de-DE")
+        none = get(uri, None)
+        assert len({pt, de, none}) == 3, \
+            (f"{lead!r} in front merged two variants", pt, de, none)
+        for lang, stored in (("pt-BR", pt), (lead + "de-DE", de), (None, none)):
+            assert get(uri, lang) == stored, (lead, lang, "is not in its slot")
+        assert origin.hits_for(path) - base == 3, \
+            (lead, origin.hits_for(path) - base)
+
+
+def test_auto_vary_language_leading_bytes(ng: Nginx, origin: Origin) -> None:
+    """C1: nginx strips only spaces in front of an HTTP/1 header value, so a
+    leading tab or comma reaches the module. It must not hide the tag."""
+    def get(uri: str, lang: str | None) -> str:
+        status, body, _ = fetch(ng.port, uri,
+                                {} if lang is None else {"Accept-Language": lang})
+        assert status == 200, (uri, lang, status)
+        return body
+
+    _check_language_leads(origin, "/av", "langlead", get, ("\t", ","))
+
+
+def test_auto_vary_language_leading_bytes_h2(ng: Nginx, origin: Origin) -> None:
+    """C1: over HTTP/2 nginx strips nothing, so a leading space arrives too."""
+    node = AbortNode(ng, "c1-lang-h2", "", "30s")
+    node.require_http2()
+
+    def get(uri: str, lang: str | None) -> bytes:
+        fields = [(":method", "GET"), (":scheme", "http"),
+                  (":authority", "localhost"), (":path", uri)]
+        if lang is not None:
+            fields.append(("accept-language", lang))
+        conn = H2Conn(node.h2_port)
+        try:
+            conn.request(1, tuple(fields))
+            stream = conn.wait(1, HTTP_TIMEOUT)
+        finally:
+            conn.close()
+        assert stream.status == 200 and stream.ended and stream.rst is None \
+            and stream.body, (uri, lang, stream)
+        return stream.body
+
+    try:
+        node.start()
+        _check_language_leads(origin, "/ab", "langlead-h2", get, (" ", "\t", ","))
+    finally:
+        node.stop()
+        # stop() judges the master's exit status only; a worker's sanitizer
+        # report is found in this node's own logs.
+        node.assert_clean_logs()
 
 
 def test_auto_vary_language_absent_splits_from_class(ng: Nginx,
@@ -1003,15 +1100,21 @@ def test_auto_vary_language_absent_splits_from_class(ng: Nginx,
     would collide a present-but-empty header with an absent one)."""
     base = origin.hits_for("/langabsent?v=al")
     p = "/av/langabsent?v=al"
-    s1, absent1, _h1 = fetch(ng.port, p)  # no Accept-Language header at all
-    s2, absent2, _h2 = fetch(ng.port, p)
-    s3, en1, _h3 = fetch(ng.port, p, {"Accept-Language": "en-US,en;q=0.9"})
+    s1, absent1, _h1 = _ok(ng.port, p)  # no Accept-Language header at all
+    s2, absent2, _h2 = _ok(ng.port, p)
+    s3, en1, _h3 = _ok(ng.port, p, {"Accept-Language": "en-US,en;q=0.9"})
     assert s1 == 200 and s2 == 200 and s3 == 200, (s1, s2, s3)
     assert absent1 == absent2, ("absent header should share its own slot",
                                  absent1, absent2)
     assert absent1 != en1, ("absent Accept-Language shared a slot with 'en'",
                              absent1, en1)
     assert origin.hits_for("/langabsent?v=al") - base == 2, origin.hits_for("/langabsent?v=al") - base
+    # C1: an empty header is the same empty class; a long tag is not.
+    _, empty, h4 = _ok(ng.port, p, {"Accept-Language": ""})
+    assert h4.get("x-ct-status") == "HIT" and empty == absent1, (h4, empty)
+    _, big, h5 = _ok(ng.port, p, {"Accept-Language": "x" * 36})
+    assert h5.get("x-ct-status") == "MISS" and big not in (absent1, en1), \
+        ("a long tag shared a slot", h5, big)
 
 
 def test_auto_vary_origin(ng: Nginx, origin: Origin) -> None:
@@ -1030,17 +1133,12 @@ def test_auto_vary_origin(ng: Nginx, origin: Origin) -> None:
 
 def test_auto_vary_origin_not_class_folded(ng: Nginx, origin: Origin) -> None:
     """S7 regression guard: ORIGIN must stay RAW and is NEVER class-folded like
-    LANG. Two distinct origins that share the same first 8 bytes (the LANG fold
-    length, NGX_HTTP_CACHE_TURBO_LANG_CLASS_MAX) and the same "scheme + first
-    label up to a '-'" shape -- i.e. exactly what a primary-subtag-style fold
-    would collapse -- must still split into distinct slots and cause TWO
-    origin hits. If ORIGIN were ever folded the way LANG is (cut at a
-    delimiter, lowercase, cap at 8 bytes), these two would collide into one
-    slot: both start with the identical 8-byte prefix "https://" and share the
-    same leading label "a-one" / "a-two" up to a hyphen-cut point that overlaps
-    ("a"), so a class-fold bug reusing the lang-style cut would alias them.
-    Folding https://a-one.example with https://a-two.example would serve one
-    origin's CORS headers to the other -- a real security bug, not just a
+    LANG. The first pair of origins shares the 8-byte prefix "https://" and the
+    label "a" up to a '-', which is what the `primary` language fold keeps
+    (NGX_HTTP_CACHE_TURBO_LANG_PRIMARY_MAX). The second pair differs
+    only after 43 bytes, so cutting a long value would merge it. Every origin
+    must get its own slot. If a fold were used for ORIGIN, one origin's CORS
+    headers would be served to another -- a real security bug, not just a
     cache-efficiency regression."""
     base = origin.hits_for("/orgnofold?v=or")
     p = "/av/orgnofold?v=or"
@@ -1049,14 +1147,19 @@ def test_auto_vary_origin_not_class_folded(ng: Nginx, origin: Origin) -> None:
     s1, b1, _h1 = fetch(ng.port, p, {"Origin": o1})
     s2, b2, _h2 = fetch(ng.port, p, {"Origin": o1})
     s3, b3, _h3 = fetch(ng.port, p, {"Origin": o2})
+    long = [fetch(ng.port, p, {"Origin": f"https://{'tenant-' * 5}{n}.example"})
+            for n in ("one", "two")]
     assert s1 == 200 and s2 == 200 and s3 == 200, (s1, s2, s3)
+    assert [x[0] for x in long] == [200, 200], long
     assert b1 == b2, ("same Origin should share a slot", b1, b2)
     assert b1 != b3, (
         ("ORIGIN got class-folded -- two distinct origins sharing an 8-byte "
          "prefix collapsed onto one slot; this is a CORS cross-origin leak"),
         b1, b3)
-    assert origin.hits_for("/orgnofold?v=or") - base == 2, (
-        ("ORIGIN must stay raw: two distinct origins => two origin hits, "
+    assert long[0][1] != long[1][1], (
+        "two long origins collapsed onto one slot", long)
+    assert origin.hits_for("/orgnofold?v=or") - base == 4, (
+        ("ORIGIN must stay raw: four distinct origins => four origin hits, "
          "not one folded class"), origin.hits_for("/orgnofold?v=or") - base)
 
 
@@ -1759,6 +1862,92 @@ def test_l2_memcached_purge_key_drops_l2(ng: Nginx, origin: Origin,
     assert origin.hits == origin_before + 1, \
         "origin not consulted after purge (L2 still served)"
     assert body_b != body_a, "post-purge body should be a fresh generation"
+
+
+def test_l1_vary_language_region_purge(ng: Nginx, origin: Origin) -> None:
+    """C1: with no L2, a PURGE of the base drops every region variant."""
+    p = "/cor5l1/region?v=al"
+    before = {}
+    for lang in ("pt-BR", "pt-PT"):
+        _, before[lang], _ = _ok(ng.port, p, {"Accept-Language": lang})
+        _, body, h = _ok(ng.port, p, {"Accept-Language": lang})
+        assert h.get("x-cache") == "HIT" and body == before[lang], (lang, h)
+    assert before["pt-BR"] != before["pt-PT"], "regions shared a variant"
+    status, reply, _ = fetch_raw(ng.port, p, method="PURGE")
+    assert status == 200, (status, reply)
+    for lang, old in before.items():
+        status, body, h = fetch(ng.port, p, {"Accept-Language": lang})
+        assert status == 200 and "x-cache" not in h and body != old, \
+            (lang, "survived PURGE", status, h)
+
+
+def test_l2_vary_language_region_purge(ng: Nginx, origin: Origin,
+                                       redis: RedisServer) -> None:
+    """C1 + Redis: each region has its own L2 object, both are members of the
+    per-base variant index, and one PURGE of the base removes both objects from
+    L2 and L1."""
+    import json
+    p = "/cor5lang/tag/p?v=al&k=purge"
+    base = "cor5lang:purge"
+    index = "ct:tag: " + l2_key(f"{base}\x1fvaridx", prefix="")
+    keys = {lang: l2_key(f"{base}\x1fgen=0\x1flang2={lang.lower()}")
+            for lang in ("pt-BR", "pt-PT")}
+    before = {}
+    for lang, key in keys.items():
+        _, before[lang], _ = _ok(ng.port, p, {"Accept-Language": lang})
+        assert wait_for(lambda key=key: redis.cli("EXISTS", key) == "1"), \
+            f"{lang} variant never reached Redis under {key}"
+    assert before["pt-BR"] != before["pt-PT"], "regions shared a variant"
+    assert wait_for(lambda: redis.cli("SCARD", index) == "2"), \
+        ("variant index is short", redis.cli("SMEMBERS", index))
+
+    status, reply, _ = fetch_raw(ng.port, p, method="PURGE")
+    assert status == 200 and json.loads(reply)["purged"] >= 2, (status, reply)
+    for lang, key in keys.items():
+        assert redis.cli("EXISTS", key) == "0", f"{lang} survived PURGE in L2"
+    for lang, old in before.items():
+        status, body, h = fetch(ng.port, p, {"Accept-Language": lang})
+        assert status == 200 and "x-cache" not in h and body != old, \
+            (lang, "survived PURGE", status, h)
+
+
+def test_l2_vary_language_upgrade_keys(ng: Nginx, origin: Origin,
+                                       redis: RedisServer) -> None:
+    """C1 upgrade: releases before cache_turbo_vary_language stored language
+    variants under "lang=<primary subtag>". Such an entry may hold any region's
+    body, so the default mode must never answer from it, not even for the bare
+    subtag; `primary` must keep using exactly that key.
+
+    /cor5lang/old/ and /cor5lang/coarse/ are both `primary`; /cor5lang/tag/ is
+    the default. All share the cache key and Redis prefix, but /old/ has its own
+    L1 zone, so only L2 can carry its entry to the other two."""
+    old, tag, coarse = (f"/cor5lang/{name}/p?v=al&k=upgrade"
+                        for name in ("old", "tag", "coarse"))
+    key = "cor5lang:upgrade"
+
+    _, first, h = _ok(ng.port, old, {"Accept-Language": "pt-PT"})
+    assert "x-cache" not in h, h
+    assert wait_for(lambda: redis.cli(
+        "EXISTS", l2_key(f"{key}\x1fgen=0\x1flang=pt")) == "1"), \
+        "primary mode no longer writes the key of earlier releases"
+    assert wait_for(lambda: redis.cli(
+        "EXISTS", l2_key(f"{key}\x1fvarymark")) == "1"), "marker never reached Redis"
+
+    for lang in ("pt", "pt-PT", "pt-BR"):
+        status, body, h = fetch(ng.port, tag, {"Accept-Language": lang})
+        assert status == 200 and "x-cache" not in h and body != first, \
+            (f"default mode answered {lang!r} from an old coarse entry", status, h)
+
+    # Positive control on the same L1 zone: the entry is readable from L2.
+    _, body, h = _ok(ng.port, coarse, {"Accept-Language": "pt-BR"})
+    assert h.get("x-cache") == "HIT" and body == first, (h, body)
+
+    # `primary` also keeps the old bytes of a value that starts oddly.
+    for lang, old_class in (("\tpt-BR", "\tpt"), (",pt-BR", "")):
+        _ok(ng.port, coarse, {"Accept-Language": lang})
+        assert wait_for(lambda old_class=old_class: redis.cli(
+            "EXISTS", l2_key(f"{key}\x1fgen=0\x1flang={old_class}")) == "1"), \
+            f"primary mode moved the key of {lang!r}"
 
 
 def test_l2_backend_inheritance_child_redis_over_parent_memcached(

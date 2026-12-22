@@ -797,7 +797,7 @@ to pre-declare the axes. It honours a safe whitelist:
 `Accept-Encoding` (bucketed br/gzip/identity/zstd — but only for a response the
 module actually stores encoded; the identity body it normally captures makes
 this axis a no-op, see the note below), `User-Agent` (mobile/desktop
-class), `Accept-Language` (primary-subtag class) and `Origin` (raw value,
+class), `Accept-Language` (first language tag) and `Origin` (raw value,
 unfolded: it's a CORS security boundary, collapsing distinct origins into one
 class would let one origin's response serve another's CORS headers). A response
 with `Vary: *`, or one that varies on `Cookie` or `Authorization`, is treated as
@@ -806,20 +806,35 @@ users). **Any other named header is also treated as uncacheable** — the module
 can't key on it, and caching a single representation for every value of that
 header would serve the wrong one (RFC 9110 §12.5.5).
 
-Auto-Vary uses the **primary subtag only** for `Accept-Language`. It takes
-the first header value, stops at the first comma, hyphen, or semicolon,
-and lowercases the first eight bytes of that prefix. An absent or empty
-value gives an empty class. Quality weights and later language ranges do
-not affect the class. `en-US,en;q=0.9` and `en-GB,en;q=0.8` both fall into
-`en`. Likewise, `pt-BR` and `pt-PT` share a class, as do `zh-Hans` and
-`zh-Hant`.
+Auto-Vary keys `Accept-Language` on the **first language tag** of the header,
+lowercased, so `pt-BR` and `pt-PT`, or `zh-Hans` and `zh-Hant`, are stored
+apart. Spaces, tabs and commas before the tag are skipped; the tag ends at a
+comma, a semicolon, or a byte with value 32 (space) or lower. A header that is
+absent, empty or has no tag in it gives an empty class.
 
-If the origin can serve different content within one class, keep
-`cache_turbo_auto_vary` enabled and add a locale value from a bounded set
-to the existing explicit `cache_turbo_key`. Match the origin's language
-selection and preserve every other key component. If the key cannot match
-the origin's locale selection, bypass caching on the affected routes with
+If the origin serves the same content to every region and script of a
+language, set `cache_turbo_vary_language primary;`. It keys on the first eight
+bytes before the first comma, hyphen or semicolon, so `en-US` and `en-GB` share
+one `en` variant.
+
+Neither mode looks at later ranges or quality weights. An origin that does can
+still give two clients of one class different content: `en;q=0.1,fr` is classed
+as `en`. In that case, add the locale the origin selects to the existing
+explicit `cache_turbo_key`, keeping every other key component, and name
+`Accept-Language` in `cache_turbo_vary_ignore`. If the key cannot match the
+origin's locale selection, bypass caching on the affected routes with
 `cache_turbo off;`.
+
+Clients choose the header, so neither mode limits how many variants one URL can
+collect; the zone size and TTLs bound what is kept. A key with a fixed set of
+locales, as above, also bounds the number of variants.
+
+**Upgrading:** in the default mode every `Accept-Language` variant gets a new
+key. Each one is fetched from the origin once after the upgrade, and the old
+entries expire. While nodes on old and new versions share an L2, they do not
+share language variants, so each version fetches its own copy; neither serves
+the other's. `primary` keeps the earlier keys and shares them with old nodes.
+Nodes that share an L2 should use one mode.
 
 > Don't double-partition the same axis. If you both turn on
 > `cache_turbo_auto_vary` *and* add the matching `cache_turbo_normalize_vary`
@@ -2826,6 +2841,7 @@ http {
 
             # ── Vary handling ───────────────────────────────────────────
             cache_turbo_auto_vary         on;        # default; off ignores response Vary
+            cache_turbo_vary_language     tag;       # or primary: one class per language
             cache_turbo_vary_ignore       X-Device;  # optional Vary axis ignore
             cache_turbo_vary_marker_revalidate 2;      # integer seconds; 0 disables
 
@@ -2942,7 +2958,8 @@ http {
 | `cache_turbo_normalize_strip NAME...` | `server`, `location` | — | Extra query args to drop from `$cache_turbo_normalized_args` (trailing `*` = prefix; a bare `*` matches every name = drop all), on top of the built-ins. |
 | `cache_turbo_normalize_max_args N` | `server`, `location` | `64` | Cap on how many kept (post-strip) query params `$cache_turbo_normalized_args` will sort. Above the cap normalization is **skipped** and the raw query string is keyed instead — the request is still served and still keys consistently, it just is not order-/junk-normalized. Bounds the O(n²) sort an unauthenticated request can trigger *before* the cache lookup. `0` = unlimited (no cap). |
 | `cache_turbo_normalize_vary TOKEN...` | `server`, `location` | off | Append a variant bucket to `$cache_turbo_normalized_args`: `encoding` (br/gzip/identity) and/or `device` (mobile/desktop). |
-| `cache_turbo_auto_vary on\|off` | `server`, `location` | `on` | Read the response's own `Vary` header and split the cache by the named request header automatically. Safe whitelist: `Accept-Encoding`, `User-Agent` (device class), `Accept-Language` (primary-subtag class), `Origin` (raw — CORS boundary, never folded). `Vary: *`/`Cookie`/`Authorization` — **or any other header not on the whitelist** — ⇒ uncacheable (so an un-split Vary axis can never serve the wrong representation). Two-level keying with node-local L1 markers and optional configured L2 marker recovery. See [Auto-Vary](#auto-vary-read-the-response-vary). |
+| `cache_turbo_auto_vary on\|off` | `server`, `location` | `on` | Read the response's own `Vary` header and split the cache by the named request header automatically. Safe whitelist: `Accept-Encoding`, `User-Agent` (device class), `Accept-Language` (first language tag, see `cache_turbo_vary_language`), `Origin` (raw — CORS boundary, never folded). `Vary: *`/`Cookie`/`Authorization` — **or any other header not on the whitelist** — ⇒ uncacheable (so an un-split Vary axis can never serve the wrong representation). Two-level keying with node-local L1 markers and optional configured L2 marker recovery. See [Auto-Vary](#auto-vary-read-the-response-vary). |
+| `cache_turbo_vary_language tag\|primary` | `server`, `location` | `tag` | How Auto-Vary classes `Accept-Language`: the whole first tag (`pt-br`), or only its primary subtag (`pt`). See [Auto-Vary](#auto-vary-read-the-response-vary). |
 | `cache_turbo_vary_marker_revalidate N` | `server`, `location` | `2` seconds | Integer seconds in the range `0` through `60`. A warm L1 auto-Vary marker at least N seconds old may be checked against L2; `0` disables the check. It has no effect without an L2 backend. To disable the check explicitly, use `cache_turbo_vary_marker_revalidate 0;`. This directive uses integer seconds, not nginx's generic time syntax (`2s` is invalid). |
 | `cache_turbo_vary_ignore HEADER...` | `server`, `location` | off (empty) | Drop the named header(s) from a response's `Vary` line **before** `cache_turbo_auto_vary`'s whitelist/unknown-axis check — the ignored token is treated as if the origin never listed it: it does not contribute to the variant key and is **not** promoted into the safe whitelist. Case-insensitive. Only takes effect when `cache_turbo_auto_vary` is also on. **Cache-correctness override, not a free win** — only ignore an axis you have verified does not select a different body for your traffic; see the warning in [Auto-Vary](#cache_turbo_vary_ignore--opt-out-of-one-axiss-refusal). `*`, `Cookie` and `Authorization` are rejected at config time — their veto cannot be disabled this way. |
 

@@ -2641,6 +2641,11 @@ typedef struct {
      * Auto-Vary is enabled by default. */
     ngx_flag_t               auto_vary;
 
+    /* cache_turbo_vary_language: how auto-Vary classes Accept-Language. */
+#define NGX_HTTP_CACHE_TURBO_LANG_TAG      0
+#define NGX_HTTP_CACHE_TURBO_LANG_PRIMARY  1
+    ngx_uint_t               vary_language;
+
     /* cache_turbo_key_encoded_origin (P3-2). An origin that always sends a
      * non-identity Content-Encoding (most Node/Python stacks with
      * compression middleware on) is otherwise 100% uncacheable, silently --

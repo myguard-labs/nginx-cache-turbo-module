@@ -594,9 +594,10 @@ ngx_int_t ngx_http_cache_turbo_redis_scan_del(ngx_http_request_t *r,
 #define NGX_HTTP_CACHE_TURBO_VARY_DEVICE    0x2
 /* auto-Vary (v11 other half): the same bits also drive the automatic variant
  * key derived from a response `Vary:` header (cache_turbo_auto_vary). LANG keys
- * on the Accept-Language PRIMARY SUBTAG CLASS (first language-range, cut at
- * '-', lowercased, capped at 8 bytes — e.g. `en-US,en;q=0.9` -> "en"; absent/
- * malformed folds to the empty class, it is not skipped); ORIGIN keys on the
+ * on the first Accept-Language tag, lowercased (`en-US,en;q=0.9` -> "en-us"), or
+ * with `cache_turbo_vary_language primary` on at most eight bytes of its primary
+ * subtag ("en"); a header without a tag folds to the empty class, it is not
+ * skipped (see lang_class in ngx_http_cache_turbo_vary.c); ORIGIN keys on the
  * raw Origin value (a CORS security boundary — folding it would let one
  * origin's response serve another's CORS headers, so it stays raw by design).
  * Only this safe whitelist is honoured — Vary: * / Cookie / Authorization make
