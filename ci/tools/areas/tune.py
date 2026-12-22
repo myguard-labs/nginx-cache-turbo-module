@@ -1071,8 +1071,8 @@ def test_auto_vary_language_leading_bytes_h2(ng: Nginx, origin: Origin) -> None:
             stream = conn.wait(1, HTTP_TIMEOUT)
         finally:
             conn.close()
-        assert stream.status == 200 and stream.ended and stream.body, \
-            (uri, lang, stream)
+        assert stream.status == 200 and stream.ended and stream.rst is None \
+            and stream.body, (uri, lang, stream)
         return stream.body
 
     try:
