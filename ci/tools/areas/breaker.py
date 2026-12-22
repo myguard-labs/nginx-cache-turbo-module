@@ -341,6 +341,7 @@ def test_breaker_l2_arming_site_gated_white_box(ng: Nginx, origin: Origin,
             f"serve-on-error window and the breaker fallback arms nothing, "
             f"making claim 1 fail for a reason unrelated to gating.")
         blobs[path] = (key, blob, stale_ttl)
+        base[path + " body"] = b0
 
     # Make L1 ABSENT and leave L2 PRESENT-but-past-its-window. See condition 3
     # in the docstring: expiring L1 is not enough, because the L1 SIE arm
@@ -366,13 +367,23 @@ def test_breaker_l2_arming_site_gated_white_box(ng: Nginx, origin: Origin,
     origin.fail = True
     try:
         # --- claim 1: breaker ON arms from L2, so the l2 counter must move ---
-        s_trip, _, _ = fetch(ng.port, "/brkil2on/dead")
+        # Both fallbacks arm from the ONE L2 buffer (no second copy), so the
+        # replayed bytes are asserted on each consumer, not only the status.
+        primed = base["/brkil2on/dead body"]
+        assert len(set(primed)) > 1, f"body cannot detect corruption: {primed!r}"
+        s_trip, b_trip, h_trip = fetch(ng.port, "/brkil2on/dead")
         assert s_trip == 200, (
             f"breaker ON: expected the L2 stale-if-error serve on the tripping "
             f"request, got {s_trip}")
-        s_on, _, h_on = fetch(ng.port, "/brkil2on/dead")
+        assert h_trip.get("x-cache") == "STALE-IF-ERROR", h_trip.get("x-cache")
+        assert b_trip == primed, \
+            f"SIE replayed {b_trip!r}, expected {primed!r}"
+        s_on, b_on, h_on = fetch(ng.port, "/brkil2on/dead")
         assert s_on == 200, \
             f"breaker ON: expected the L2 fallback after tripping, got {s_on}"
+        assert h_on.get("x-cache") == "STALE-BREAKER", h_on.get("x-cache")
+        assert b_on == primed, \
+            f"breaker replayed {b_on!r}, expected {primed!r}"
         armed_on = _armings(h_on, "breaker ON L2 fallback",
                             site="l2") - base["/brkil2on/dead"]
         assert armed_on > 0, (
