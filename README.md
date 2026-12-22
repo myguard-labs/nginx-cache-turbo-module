@@ -857,14 +857,18 @@ variant. With Redis or memcached configured, a cold/evicted L1 marker can
 fetch the shared L2 marker to recover an already-known variant. A warm L1
 marker normally resolves directly. With `cache_turbo_vary_marker_revalidate`
 enabled, an eligible marker at least that many seconds old triggers an L2
-marker `GET` before the L1 serve. The request can wait for the lookup and fall
-back to a usable L1 object if the check cannot launch or fails. If L1 cannot
-serve the object, the request can issue a separate L2 `GET` for it. The initial
-lookup can issue zero, one, or two L2 `GET`s. A request waiting for another
-worker to fill a cold key can issue additional object `GET`s as it polls L2.
-Without L2, the cold-marker miss is intentional and safe. `cache_turbo_auto_vary
-off` ignores response `Vary` and never reads markers; an object miss can still
-fetch from L2. Auto-Vary is on by default.
+marker `GET` before the L1 serve. Requests answered from a fresh L1 object share
+one check per interval, even while the checks fail; right after a successful
+check the first gap can be up to a second short. A check that cannot be sent,
+for example during the connect backoff, does not count. Once the marker is due,
+stale hits, refused objects and misses still make their own check. The request
+can wait for the lookup and fall back to a usable L1 object if the check cannot
+launch or fails. If L1 cannot serve the object, the request can issue a separate
+L2 `GET` for it. The initial lookup can issue zero, one, or two L2 `GET`s. A
+request waiting for another worker to fill a cold key can issue additional
+object `GET`s as it polls L2. Without L2, the cold-marker miss is intentional
+and safe. `cache_turbo_auto_vary off` ignores response `Vary` and never reads
+markers; an object miss can still fetch from L2. Auto-Vary is on by default.
 
 > **`Vary: Accept-Encoding` is collapsed automatically.** The module captures
 > the **identity** (uncompressed) body — its body filter runs *above*
@@ -2968,7 +2972,7 @@ http {
 | `cache_turbo_normalize_vary TOKEN...` | `server`, `location` | off | Append a variant bucket to `$cache_turbo_normalized_args`: `encoding` (br/gzip/identity) and/or `device` (mobile/desktop). |
 | `cache_turbo_auto_vary on\|off` | `server`, `location` | `on` | Read the response's own `Vary` header and split the cache by the named request header automatically. Safe whitelist: `Accept-Encoding`, `User-Agent` (device class), `Accept-Language` (first language tag, see `cache_turbo_vary_language`), `Origin` (raw — CORS boundary, never folded). `Vary: *`/`Cookie`/`Authorization` — **or any other header not on the whitelist** — ⇒ uncacheable (so an un-split Vary axis can never serve the wrong representation). Two-level keying with node-local L1 markers and optional configured L2 marker recovery. See [Auto-Vary](#auto-vary-read-the-response-vary). |
 | `cache_turbo_vary_language tag\|primary` | `server`, `location` | `tag` | How Auto-Vary classes `Accept-Language`: the whole first tag (`pt-br`), or only its primary subtag (`pt`). See [Auto-Vary](#auto-vary-read-the-response-vary). |
-| `cache_turbo_vary_marker_revalidate N` | `server`, `location` | `2` seconds | Integer seconds in the range `0` through `60`. A warm L1 auto-Vary marker at least N seconds old may be checked against L2; `0` disables the check. It has no effect without an L2 backend. To disable the check explicitly, use `cache_turbo_vary_marker_revalidate 0;`. This directive uses integer seconds, not nginx's generic time syntax (`2s` is invalid). |
+| `cache_turbo_vary_marker_revalidate N` | `server`, `location` | `2` seconds | Integer seconds in the range `0` through `60`. A warm L1 auto-Vary marker at least N seconds old may be checked against L2, once per N seconds for all requests answered from a fresh L1 object; `0` disables the check. It has no effect without an L2 backend. To disable the check explicitly, use `cache_turbo_vary_marker_revalidate 0;`. This directive uses integer seconds, not nginx's generic time syntax (`2s` is invalid). |
 | `cache_turbo_vary_ignore HEADER...` | `server`, `location` | off (empty) | Drop the named header(s) from a response's `Vary` line **before** `cache_turbo_auto_vary`'s whitelist/unknown-axis check — the ignored token is treated as if the origin never listed it: it does not contribute to the variant key and is **not** promoted into the safe whitelist. Case-insensitive. Only takes effect when `cache_turbo_auto_vary` is also on. **Cache-correctness override, not a free win** — only ignore an axis you have verified does not select a different body for your traffic; see the warning in [Auto-Vary](#cache_turbo_vary_ignore--opt-out-of-one-axiss-refusal). `*`, `Cookie` and `Authorization` are rejected at config time — their veto cannot be disabled this way. |
 
 **Spotting unknown-Host churn.** Requests whose Host matches no `server_name`

@@ -816,6 +816,14 @@ Changes with the nginx-cache-turbo-module (unreleased)
        name before the upgrade stays there until it expires or the L2 cache is
        cleared; a PURGE of that page may not remove it.
 
+    *) Bugfix: while L2 checks of a warm auto-Vary marker failed, every
+       request for that URL sent its own marker GET. Requests answered from a
+       fresh L1 object now share one check per
+       cache_turbo_vary_marker_revalidate interval, also while checks fail;
+       a check that cannot be sent does not count.
+       Stale hits, refused objects and misses still make their own check, so
+       that sharing one cannot undo a purge made on another node.
+
 
 Changes with the nginx-cache-turbo-module 1.1.0                 17 Aug 2026
 

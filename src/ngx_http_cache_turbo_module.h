@@ -719,7 +719,16 @@ typedef struct {
                                               * while now < this, ALL readers
                                               * serve stale and skip the dice;
                                               * only the claimer regenerates.
-                                              * Self-heals if a refresh dies. */
+                                              * Self-heals if a refresh dies.
+                                              *
+                                              * On an auto-Vary MARKER node,
+                                              * which never sets refreshing:
+                                              * the ngx_current_msec of the
+                                              * last L2 revalidation attempt,
+                                              * 0 = none since the last store
+                                              * (vary_marker_claim()). A check
+                                              * that is not sent puts the
+                                              * previous time back. */
 
     /* min_uses (v15) miss counter. A COUNTER node tracks how many times a key has
      * cold-missed without yet being cached, so cache_turbo_min_uses N can defer
@@ -3210,6 +3219,10 @@ typedef struct {
      * apply-vs-drop decision on); never cleared until consume() is done with
      * it. */
     unsigned                 vary_marker_revalidate_inflight:1;
+    /* L3: the attempt time this pass wrote to the marker node (0 = it holds no
+     * claim) and the one it replaced. See vary_marker_claim(). */
+    time_t                   vary_marker_claim;
+    time_t                   vary_marker_claim_prev;
     /* P3-5: the variant this request resolved to via the L2-backed marker
      * consult, persisted so it survives a park/resume boundary. A plain
      * rewrite of ctx->key_hash does NOT survive: ngx_http_cache_turbo_
