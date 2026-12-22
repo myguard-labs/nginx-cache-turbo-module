@@ -1564,9 +1564,9 @@ Decoded values such as `$uri` can hold a `0x1F` byte, which the module uses as
 its own delimiter. The module escapes it, so key text cannot match another
 entry's internal key. It leaves `0x1F` before `ae=` or `dev=` as it is, because
 `cache_turbo_normalize_vary` writes that form. If two locations share a zone and
-build the same key text, use `cache_turbo_normalize_vary` in both or in neither.
-Otherwise a request path that spells out the suffix can match an entry of the
-other location.
+build the same key text, give `cache_turbo_normalize_vary` the same tokens in
+both, or leave it out of both. Otherwise a request path that spells out the
+suffix can match an entry of the other location.
 
 ### Forwarded and original-target headers (trusted-hop template)
 
