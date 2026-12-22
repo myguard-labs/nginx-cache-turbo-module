@@ -560,7 +560,7 @@ awk -v source_name="$SRC_CANON" '
     /^static ngx_inline (uint32_t|uint64_t|ngx_uint_t|void)$/ {
         pending = 1; start = NR; buf = $0 ORS; next
     }
-    pending && /^ngx_http_cache_turbo_(shm_(key64|sketch_bump|sketch_estimate|admit|lookup|entry_removed|evict_one|alloc|alloc_evict|free_locked|drop_locked|purge_all|store_locked|freshen|decline_renewal|claim_locked|claim|resolve_miss|unstub|owns|count_miss_locked|count_miss|l2_neg_check|l2_neg_set|touch_lru|brk_probe_age|breaker_state|breaker_record|breaker_state_str|get_u32|get_u64|node_sie_live)|lru_(link_head|unlink|insert_new|enforce_cap)|sketch_(row_hash|rows|get|inc|halve)|blob_(alloc|node_release|acquire|release|renew_declined))\(/ {
+    pending && /^ngx_http_cache_turbo_(shm_(key64|sketch_bump|sketch_estimate|admit|lookup|entry_removed|evict_one|alloc|alloc_evict|free_locked|drop_locked|purge_all|store_locked|freshen|decline_renewal|claim_locked|claim|resolve_miss|unstub|owns|count_miss_locked|count_miss|l2_neg_check|l2_neg_set|touch_lru|brk_probe_age|breaker_state|breaker_record|breaker_state_str|get_u32|get_u64|node_sie_live)|lru_(link_head|unlink|insert_new|enforce_cap)|sketch_(row_hash|rows|get|inc|halve)|blob_(alloc|free_locked|copy_tags|set_tags|tags|node_release|acquire|release|renew_declined))\(/ {
         capture = 1
         pending = 0
         printf "#line %d \"%s\"\n", start, source_name
@@ -679,7 +679,7 @@ extract_304_defines() {
 extract_304_defines "$HDR_INT" BLOB_HDR_WIRE BLOBF_AUTH_SHAREABLE \
     BLOBF_ORIGIN_ENCODED BLOBF_HDRS_VETTED BLOBF_POLICY_KNOWN HROLE_OTHER \
     HROLE_CONTENT_TYPE HROLE_ETAG HROLE_LAST_MODIFIED HROLE_MAX
-extract_304_defines "$HDR" TTL_MAX STALE_MULTIPLIER
+extract_304_defines "$HDR" TTL_MAX STALE_MULTIPLIER MAX_TAGS MAX_TAG_LEN
 
 extract_304_function() {
     awk -v name="$2" -v src="$(realpath "$1")" '
@@ -699,7 +699,19 @@ extract_304_function "$UNIT_DIR/../../../src/ngx_http_cache_turbo_match.c" \
 SWRSRC="$UNIT_DIR/../../../src/ngx_http_cache_turbo_swr.c"
 extract_304_function "$SWRSRC" ngx_http_cache_turbo_stale_ttl
 extract_304_function "$SWRSRC" ngx_http_cache_turbo_add_ttl_clamped
-for fn in ngx_http_cache_turbo_header_role ngx_http_cache_turbo_304_matches \
+awk '
+    /^typedef struct \{$/ { buf = ""; capture = 1 }
+    capture { buf = buf $0 ORS }
+    capture && /^}/ {
+        if ($0 == "} ngx_http_cache_turbo_tags_t;") { printf "%s", buf; found++ }
+        capture = 0
+    }
+    END { if (found != 1) exit 1 }
+' "$FILTERSRC" >> "$OUT"
+for fn in ngx_http_cache_turbo_tags_indexable ngx_http_cache_turbo_tags_vary \
+          ngx_http_cache_turbo_body_filter_tag_split ngx_http_cache_turbo_tags_collect \
+          ngx_http_cache_turbo_tags_join ngx_http_cache_turbo_tags_index \
+          ngx_http_cache_turbo_header_role ngx_http_cache_turbo_304_matches \
           ngx_http_cache_turbo_304_validator ngx_http_cache_turbo_304_name_is \
           ngx_http_cache_turbo_304_connection_scan ngx_http_cache_turbo_304_connection_field \
           ngx_http_cache_turbo_304_check_vary \
@@ -894,6 +906,10 @@ for fn in \
     'ngx_http_cache_turbo_shm_breaker_record(' \
     'ngx_http_cache_turbo_shm_breaker_state_str(' \
     'ngx_http_cache_turbo_blob_alloc(' \
+    'ngx_http_cache_turbo_blob_free_locked(' \
+    'ngx_http_cache_turbo_blob_copy_tags(' \
+    'ngx_http_cache_turbo_blob_set_tags(' \
+    'ngx_http_cache_turbo_blob_tags(' \
     'ngx_http_cache_turbo_blob_node_release(' \
     'ngx_http_cache_turbo_blob_acquire(' \
     'ngx_http_cache_turbo_blob_release(' \

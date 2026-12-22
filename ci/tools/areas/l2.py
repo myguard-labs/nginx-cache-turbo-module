@@ -9,8 +9,11 @@ star-imports this module, so every test stays reachable as
 
 from __future__ import annotations
 
+import collections
+import concurrent.futures
 import contextlib
 import dataclasses
+import http.server
 import json
 import os
 import re
@@ -3270,6 +3273,311 @@ def test_l2_tag_add_batched_one_op(ng: Nginx, origin: Origin,
     assert conns < ntags, \
         f"tag_add was not batched: {conns} connections for {ntags} tags " \
         f"(pre-L9 cost ~{ntags + 2}; batched should be ~3)"
+
+
+class _TagRenewOrigin:
+    """An origin that answers a conditional request for an unchanged page with
+    a 304. `tags[path]` holds the X-Cache-Tags value of its 200 and of its 304,
+    None for no header. An answer for `held` waits for `release`."""
+
+    def __init__(self) -> None:
+        self.version: dict[str, int] = {}
+        self.tags: dict[str, tuple[str | None, str | None]] = {}
+        self.hits: collections.Counter[tuple[str, int]] = collections.Counter()
+        self.held = ""
+        self.arrived = threading.Event()
+        self.release = threading.Event()
+        self.answered = threading.Event()
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                version = outer.version.get(self.path, 1)
+                etag = f'"{version}"'
+                same = self.headers.get("If-None-Match") == etag
+                tags = outer.tags.get(self.path, (None, None))[same]
+                body = b"" if same else f"v{version}".encode()
+                outer.hits[self.path, 304 if same else 200] += 1
+                held = self.path == outer.held
+                if held:
+                    outer.arrived.set()
+                    outer.release.wait(30)
+                self.send_response(304 if same else 200)
+                self.send_header("ETag", etag)
+                if tags is not None:
+                    self.send_header("X-Cache-Tags", tags)
+                if not same:
+                    self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                if held:
+                    outer.answered.set()
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, args=(0.02,),
+                         daemon=True).start()
+
+    def stop(self) -> None:
+        self.release.set()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class _TagRenewNode(Nginx):
+    """One worker; pages are fresh for 1s and serveable for 8s, and a stale
+    page is refreshed by its first hit. /const/ has a constant tag, the other
+    locations take the tags from the origin."""
+
+    PREFIX = "tagrenew:"
+    lock_ttl = "1s"
+
+    def write_config(self, sr_off: bool = False) -> None:
+        del sr_off
+        for name in ("conf", "logs"):
+            (self.root / name).mkdir(parents=True, exist_ok=True)
+        load = f"load_module {self.module};\n" if self.module else ""
+        redis = (f"cache_turbo_redis 127.0.0.1:{self.redis_port} "
+                 f"prefix={self.PREFIX};")
+
+        def location(path: str, tag: str, extra: str = "") -> str:
+            return f"""
+        location {path} {{
+            cache_turbo            tr;
+            cache_turbo_key        $uri;
+            cache_turbo_valid      1s;
+            cache_turbo_stale_mult 8;
+            cache_turbo_beta       1000;
+            cache_turbo_keep_stale off;
+            cache_turbo_lock_ttl   {self.lock_ttl};
+            cache_turbo_tag        {tag};
+            {redis}
+            {extra}
+            proxy_pass http://127.0.0.1:{self.origin_port};
+        }}
+"""
+        (self.root / "conf" / "nginx.conf").write_text(f"""{load}\
+worker_processes 1;
+pid {self.root}/nginx.pid;
+error_log {self.root}/logs/error.log notice;
+
+events {{ worker_connections 64; }}
+
+http {{
+    access_log off;
+    cache_turbo_zone name=tr 1m;
+
+    server {{
+        listen 127.0.0.1:{self.port};
+{location("/", "$upstream_http_x_cache_tags")}
+{location("/hidden/", "$upstream_http_x_cache_tags",
+          "proxy_hide_header X-Cache-Tags;")}
+{location("/const/", "c1")}
+        location = /_cache {{
+            cache_turbo_admin tr;
+            {redis}
+        }}
+    }}
+}}
+""", encoding="ascii")
+
+
+class _TagRenewRig:
+    """The node, its origin and the tag index both write to."""
+
+    def __init__(self, node: Nginx, origin: _TagRenewOrigin,
+                 redis: RedisServer) -> None:
+        self.node = node
+        self.origin = origin
+        self.redis = redis
+
+    @staticmethod
+    def key(tag: str) -> str:
+        return tag_key(tag, prefix=_TagRenewNode.PREFIX)
+
+    def indexed(self, tag: str) -> bool:
+        return self.redis.cli("SCARD", self.key(tag)) == "1"
+
+    def get(self, path: str) -> str:
+        """The page body; a page is never refused."""
+        status, body, headers = fetch(self.node.port, path)
+        assert status == 200, f"{path}: {status} {headers}"
+        return str(body)
+
+    def renew(self, path: str) -> None:
+        """Read the page until the origin has answered one more 304 for it."""
+        before = self.origin.hits[path, 304]
+
+        def renewed() -> bool:
+            assert self.get(path) == "v1", path
+            return self.origin.hits[path, 304] > before
+
+        assert wait_for(renewed, timeout=6.0), \
+            f"{path} was not revalidated: {dict(self.origin.hits)}"
+
+    def expire_index(self, *tags: str) -> None:
+        """Drop the index entries of a page, as Redis does once the lifetime
+        of the first store is over."""
+        for tag in tags:
+            assert wait_for(lambda t=tag: self.indexed(t)), \
+                f"the store did not index {tag}"
+        self.redis.cli("DEL", *(self.key(tag) for tag in tags))
+
+    def purge(self, tag: str) -> int:
+        status, body, _ = fetch(self.node.port, f"/_cache?tag={tag}",
+                                method="POST")
+        assert status == 200, f"purge of {tag}: {status} {body}"
+        return int(json.loads(body)["purged"])
+
+
+@contextlib.contextmanager
+def _tag_renew_rig(ng: Nginx, redis: RedisServer, slug: str,
+                   lock_ttl: str = "1s") -> Iterator[_TagRenewRig]:
+    origin = _TagRenewOrigin()
+    node = _TagRenewNode(ng.binary, ng.module, ng.root.parent / slug,
+                         ng.port + PORT_OFFSETS["l2_tag_renew_node"],
+                         origin.port, ng.runner_raw, ng.single_process,
+                         redis.port)
+    node.lock_ttl = lock_ttl
+    try:
+        node.write_config()
+        node.config_test()
+        node.start()
+        yield _TagRenewRig(node, origin, redis)
+        node.stop()
+        node.assert_clean_logs()
+    finally:
+        node.stop()
+        origin.stop()
+
+
+def test_l2_tag_index_renewed_by_304(ng: Nginx, redis: RedisServer) -> None:
+    """A page kept alive by 304s must stay purgeable by its tags after the
+    index entry of its store has expired. The 304 need not repeat the tag
+    header, and a tag that only the 304 carries counts as well."""
+    # page -> tag header of its 200 and its 304, tag of the store, purged tag
+    pages: dict[str, tuple[str | None, str | None, str, str]] = {
+        "/silent": ("s1", None, "s1", "s1"),
+        "/hidden/page": ("h1", None, "h1", "h1"),
+        "/const/page": (None, None, "c1", "c1"),
+        "/changed-old": ("o1", "o2", "o1", "o1"),
+        "/changed-new": ("n1", "n2", "n1", "n2"),
+    }
+    with _tag_renew_rig(ng, redis, "tag-renew") as rig:
+        for path, (full, renewed, stored, _) in pages.items():
+            rig.origin.tags[path] = (full, renewed)
+            assert rig.get(path) == "v1"
+            rig.expire_index(stored)
+        for path in pages:
+            rig.renew(path)
+        wanted = {tag for page in pages.values() for tag in page[2:]}
+        wait_for(lambda: all(rig.indexed(tag) for tag in wanted))
+        lost = sorted(tag for tag in wanted if not rig.indexed(tag))
+        kept = {}
+        for path, (_, _, _, tag) in pages.items():
+            rig.origin.version[path] = 2
+            purged = rig.purge(tag)
+            body = rig.get(path)
+            if (purged, body) != (1, "v2"):
+                kept[path] = (tag, purged, body)
+        assert not lost and not kept, (
+            f"tags not indexed again by the 304: {lost}; "
+            f"pages that survived their purge: {kept}")
+
+
+def test_l2_tag_untagged_page_renewed_by_304(ng: Nginx,
+                                             redis: RedisServer) -> None:
+    """A page stored without tags is known to have none, so a 304 renews it;
+    it must not be fetched in full on every refresh."""
+    with _tag_renew_rig(ng, redis, "tag-renew-none") as rig:
+        assert rig.get("/untagged") == "v1"
+        rig.renew("/untagged")
+        rig.renew("/untagged")
+        assert rig.origin.hits["/untagged", 200] == 1, (
+            f"an untagged page was fetched again: {dict(rig.origin.hits)}")
+
+
+def test_l2_tag_unknown_tags_fetch_full_page(ng: Nginx,
+                                             redis: RedisServer) -> None:
+    """The L2 copy does not carry the tags. A page filled from L2 must be
+    refreshed by a full fetch, which brings them; after that a 304 will do.
+    Requests that arrive during that fetch get the old page and do not go to
+    the origin."""
+    path = "/froml2"
+    # The lease outlasts the held fetch, so no request may take it over.
+    with _tag_renew_rig(ng, redis, "tag-renew-l2", lock_ttl="3s") as rig:
+        rig.origin.tags[path] = ("l1", None)
+        assert rig.get(path) == "v1"
+        rig.expire_index("l1")
+        key = l2_key(path, prefix=_TagRenewNode.PREFIX)
+        assert wait_for(lambda: redis.cli("EXISTS", key) == "1"), \
+            "the page never reached L2"
+        rig.node.stop()
+        rig.node.start()                # an empty L1
+        rig.origin.hits.clear()
+        rig.origin.held = path          # the first hit may already refresh
+
+        status, body, headers = fetch(rig.node.port, path)
+        assert (status, body) == (200, "v1") and "x-cache" in headers, (
+            f"the page did not come from L2: {status} {headers}")
+
+        def refreshed() -> bool:
+            assert rig.get(path) == "v1"
+            return rig.origin.arrived.is_set()
+
+        assert wait_for(refreshed, timeout=6.0), "the page was not refreshed"
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            bodies = list(pool.map(rig.get, [path] * 16))
+        assert bodies == ["v1"] * 16, bodies
+        assert dict(rig.origin.hits) == {(path, 200): 1}, (
+            "a page with unknown tags was revalidated instead of fetched: "
+            f"{dict(rig.origin.hits)}")
+        rig.origin.release.set()
+        assert wait_for(lambda: rig.indexed("l1")), \
+            "the full fetch did not index the tag"
+        rig.renew(path)
+        assert rig.origin.hits[path, 200] == 1, dict(rig.origin.hits)
+
+
+def test_l2_tag_purge_during_304_wins(ng: Nginx, redis: RedisServer) -> None:
+    """A purge by tag that lands while a 304 is on its way must win: the page
+    is gone, and the late 304 writes no index entry for it."""
+    path = "/race"
+    with _tag_renew_rig(ng, redis, "tag-renew-race") as rig:
+        # The 304 carries the tag, so a late one has something to write.
+        rig.origin.tags[path] = ("r1", "r1")
+        assert rig.get(path) == "v1"
+        rig.expire_index("r1")
+        rig.renew(path)
+        assert wait_for(lambda: rig.indexed("r1")), \
+            "the 304 did not renew the tag index"
+
+        rig.origin.held = path
+
+        def waiting() -> bool:
+            assert rig.get(path) == "v1"
+            return rig.origin.arrived.is_set()
+
+        assert wait_for(waiting, timeout=6.0), "no 304 was held"
+        rig.origin.version[path] = 2
+        rig.origin.tags[path] = ("r2", None)
+        assert rig.purge("r1") == 1, "the purge missed the page"
+        assert not rig.indexed("r1"), "the purge left the tag set behind"
+        rig.origin.release.set()
+        assert rig.origin.answered.wait(10), "the held 304 was not sent"
+
+        assert rig.get(path) == "v2", "the late 304 brought the page back"
+        assert wait_for(lambda: rig.indexed("r2")), \
+            "the new page was not indexed"
+        assert not rig.indexed("r1"), \
+            "a 304 that lost to the purge wrote the tag index"
+        assert rig.get(path) == "v2"
 
 
 def _spawn_node(ng: Nginx, name: str, port_offset: int) -> Nginx:

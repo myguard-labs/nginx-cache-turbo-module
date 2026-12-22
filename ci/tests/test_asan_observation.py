@@ -94,9 +94,10 @@ import test_runtime_base as base
 # CT-KEY-DELIM-URI registers 9 key delimiter tests: 665 -> 674,
 # 9 of them in the PR tier too: 386 -> 395.
 # CT1213-L3 registers 10 marker retry tests in the full tier: 674 -> 684.
+# CT-TAG-304-RENEW registers 4 tag renewal tests in the full tier: 684 -> 688.
 ROSTER = {
-    "count": 684,
-    "sha256": "7fe5453fc2dcca6145aa39dd9b8277bd569f6e21a08ee6658b66d80caf48f5ec",
+    "count": 688,
+    "sha256": "3d84382649bd28f0a3af652470489d31417678a248e67ca4355bf38a0e17b78a",
 }
 # CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-395, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.

@@ -874,11 +874,82 @@ ngx_http_cache_turbo_blob_alloc(ngx_http_cache_turbo_zone_t *z, size_t len,
     ref->refs = 1;                       /* C1: the owning node's reference */
     ref->detached = 0;
     ref->renew_declined = 0;
+    ref->tags_known = 0;
+    ref->tags_len = 0;
+    ref->tags = NULL;
     /* P4-2-s3a: remember what shm_alloc() charged, so both free paths
      * (immediate here, deferred in blob_release) discharge exactly that. */
     ref->bytes = sizeof(ngx_http_cache_turbo_blobref_t) + len;
 
     return base + sizeof(ngx_http_cache_turbo_blobref_t);
+}
+
+
+/* Free a blob and its tag list. Only the thread that took refs from 1 to 0 may
+ * call this, with the zone mutex held: the header is then its own, and a list
+ * set after the blob was published is visible. */
+static void
+ngx_http_cache_turbo_blob_free_locked(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_blobref_t *ref, size_t bytes)
+{
+    if (ref->tags != NULL) {
+        ngx_http_cache_turbo_shm_free_locked(z, ref->tags, ref->tags_len);
+    }
+
+    ngx_http_cache_turbo_shm_free_locked(z, ref, bytes);
+}
+
+
+/* Give a blob its own copy of a tag list. Caller holds the zone mutex and a
+ * reference. Allocates without eviction: a tag list is not worth a page, and
+ * the page it belongs to must not become the victim. */
+static ngx_int_t
+ngx_http_cache_turbo_blob_copy_tags(ngx_http_cache_turbo_zone_t *z,
+    u_char *data, const ngx_str_t *tags)
+{
+    ngx_http_cache_turbo_blobref_t  *ref = CT_BLOBREF(data);
+
+    if (tags->len > 0) {
+        ref->tags = ngx_http_cache_turbo_shm_alloc(z, tags->len, 0);
+        if (ref->tags == NULL) {
+            return NGX_ERROR;
+        }
+
+        ngx_memcpy(ref->tags, tags->data, tags->len);
+        ref->tags_len = (uint32_t) tags->len;
+    }
+
+    ref->tags_known = 1;
+
+    return NGX_OK;
+}
+
+
+void
+ngx_http_cache_turbo_blob_set_tags(ngx_http_cache_turbo_zone_t *z,
+    u_char *data, const ngx_str_t *tags)
+{
+    ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
+
+    if (!CT_BLOBREF(data)->tags_known && !CT_BLOBREF(data)->detached) {
+        (void) ngx_http_cache_turbo_blob_copy_tags(z, data, tags);
+    }
+
+    ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
+}
+
+
+ngx_uint_t
+ngx_http_cache_turbo_blob_tags(const u_char *data, ngx_str_t *tags)
+{
+    const ngx_http_cache_turbo_blobref_t  *ref = CT_BLOBREF(data);
+
+    if (tags != NULL) {
+        tags->data = ref->tags;
+        tags->len = ref->tags_len;
+    }
+
+    return ref->tags_known;
 }
 
 
@@ -895,9 +966,9 @@ ngx_http_cache_turbo_blob_alloc(ngx_http_cache_turbo_zone_t *z, size_t len,
  * C1 ORDERING: `detached` is written BEFORE the decrement, while this thread
  * still holds the node's reference and the header is therefore guaranteed alive.
  * Once the decrement has run, a concurrent last server may already have freed
- * the header, so `ref` is not dereferenced again on either arm — `bytes` is
- * read up front, and the winner of the 1 -> 0 transition passes the address to
- * the slab without reading through it. */
+ * the header, so the losing arm does not dereference `ref` again. `bytes` is
+ * read up front; only the winner of the 1 -> 0 transition, who then owns the
+ * header, reads the tag list from it. */
 static void
 ngx_http_cache_turbo_blob_node_release(ngx_http_cache_turbo_zone_t *z,
     u_char *data)
@@ -908,7 +979,7 @@ ngx_http_cache_turbo_blob_node_release(ngx_http_cache_turbo_zone_t *z,
     ref->detached = 1;
 
     if (ngx_atomic_fetch_add(&ref->refs, -1) == 1) {
-        ngx_http_cache_turbo_shm_free_locked(z, ref, bytes);
+        ngx_http_cache_turbo_blob_free_locked(z, ref, bytes);
     }
 }
 
@@ -950,7 +1021,8 @@ ngx_http_cache_turbo_blob_release(ngx_http_cache_turbo_zone_t *z, u_char *data)
 {
     ngx_http_cache_turbo_blobref_t  *ref = CT_BLOBREF(data);
     /* Read while we still hold OUR reference, so both release paths obey one
-     * flat rule: after your own decrement, never dereference `ref` again. */
+     * rule: after a decrement that was not the last, never dereference `ref`
+     * again. The last one owns the header and may (blob_free_locked()). */
     size_t                           bytes = ref->bytes;
 
     if (ngx_atomic_fetch_add(&ref->refs, -1) != 1) {
@@ -958,7 +1030,7 @@ ngx_http_cache_turbo_blob_release(ngx_http_cache_turbo_zone_t *z, u_char *data)
     }
 
     ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
-    ngx_http_cache_turbo_shm_free_locked(z, ref, bytes);
+    ngx_http_cache_turbo_blob_free_locked(z, ref, bytes);
     ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
 }
 
@@ -2484,7 +2556,7 @@ ngx_int_t
 ngx_http_cache_turbo_shm_freshen(ngx_http_cache_turbo_zone_t *z,
     u_char *key_hash, uint32_t hash, const u_char *validated_blob,
     const ngx_str_t *headers, const u_char *body, size_t body_len,
-    time_t now, time_t fresh_ttl, time_t stale_ttl)
+    time_t now, time_t fresh_ttl, time_t stale_ttl, const ngx_str_t *tags)
 {
     ngx_http_cache_turbo_node_t  *ctn;
     u_char                       *replacement;
@@ -2493,6 +2565,13 @@ ngx_http_cache_turbo_shm_freshen(ngx_http_cache_turbo_zone_t *z,
     len = headers->len + body_len;
     ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
     replacement = ngx_http_cache_turbo_blob_alloc(z, len, 0);
+    if (replacement != NULL && tags != NULL
+        && ngx_http_cache_turbo_blob_copy_tags(z, replacement, tags) != NGX_OK)
+    {
+        /* Renewing without the tags would hide the page from their purge. */
+        ngx_http_cache_turbo_blob_node_release(z, replacement);
+        replacement = NULL;
+    }
     ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
     if (replacement == NULL) {
         return NGX_DECLINED;

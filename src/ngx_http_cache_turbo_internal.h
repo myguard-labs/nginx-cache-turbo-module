@@ -192,7 +192,15 @@ ngx_int_t ngx_http_cache_turbo_shm_store_if(ngx_http_cache_turbo_zone_t *z,
 ngx_int_t ngx_http_cache_turbo_shm_freshen(ngx_http_cache_turbo_zone_t *z,
     u_char *key_hash, uint32_t hash, const u_char *validated_blob,
     const ngx_str_t *headers, const u_char *body, size_t body_len,
-    time_t now, time_t fresh_ttl, time_t stale_ttl);
+    time_t now, time_t fresh_ttl, time_t stale_ttl, const ngx_str_t *tags);
+/* Remember the resolved tag list of a blob the caller has pinned. An empty list
+ * means "stored without tags". Best effort: without memory for the copy the
+ * list stays unknown, and the page is then refreshed by a full fetch. */
+void ngx_http_cache_turbo_blob_set_tags(ngx_http_cache_turbo_zone_t *z,
+    u_char *data, const ngx_str_t *tags);
+/* Whether the tag list of a pinned blob is known. A non-NULL `tags` receives
+ * it, valid as long as the pin; the caller then holds the zone mutex. */
+ngx_uint_t ngx_http_cache_turbo_blob_tags(const u_char *data, ngx_str_t *tags);
 /* A background 304 brought no body and did not renew `blob`. Mark that generation
  * so the next refresh is unconditional, and release its refresh lease. */
 void ngx_http_cache_turbo_shm_decline_renewal(ngx_http_cache_turbo_zone_t *z,
@@ -664,15 +672,27 @@ ngx_int_t ngx_http_cache_turbo_redis_scan_del(ngx_http_request_t *r,
  * ties it to one stored generation: every store or renewal allocates a new
  * buffer, which starts clear.
  *
+ * `tags` is the page's resolved cache_turbo_tag list, space-separated, in its
+ * own slab allocation. A 304 does not have to repeat the tag header, so the
+ * renewal takes the tags from here. It never reaches the L2 blob. tags_known
+ * with tags_len 0 is a page stored without tags; tags_known 0 is a page whose
+ * tags this zone has not seen (filled from L2, or no memory for the list).
+ * Written at most once per blob, under the mutex, then immutable. Unlike
+ * `bytes` it can be written after the blob is published, so whoever frees the
+ * blob reads it only after winning the 1 -> 0 transition.
+ *
  * `refs` is therefore the only field mutated outside shpool->mutex, and every
- * mutation of it is an ngx_atomic_fetch_add(). `detached`, `renew_declined` and
- * `bytes` are written under the mutex while the writer still holds a reference,
- * and read only by an owner (which pins the header) or by the thread that just
- * won the 1 -> 0 transition (which owns it outright). */
+ * mutation of it is an ngx_atomic_fetch_add(). `detached`, `renew_declined`,
+ * `bytes` and the tag fields are written under the mutex while the writer still
+ * holds a reference, and read only by an owner (which pins the header) or by
+ * the thread that just won the 1 -> 0 transition (which owns it outright). */
 typedef struct {
     ngx_atomic_t             refs;       /* owners: node + in-flight servers */
     uint32_t                 detached;   /* owning node dropped this buffer  */
     uint32_t                 renew_declined; /* a 304 failed to renew it    */
+    uint32_t                 tags_known; /* tags/tags_len are valid          */
+    uint32_t                 tags_len;   /* bytes at tags, 0 = no tags       */
+    u_char                  *tags;       /* own slab allocation, or NULL     */
     /* P4-2-s3a: total slab bytes charged for this allocation (header + blob),
      * recorded at alloc so the DEFERRED free path (blob_release, running from a
      * request-pool cleanup long after the owning node is gone) can discharge the
@@ -1563,7 +1583,8 @@ ngx_int_t ngx_http_cache_turbo_body_filter(ngx_http_request_t *r,
     ngx_chain_t *in);
 ngx_int_t ngx_http_cache_turbo_filter_chain_init(void);
 ngx_uint_t ngx_http_cache_turbo_304_renewable(
-    const ngx_http_cache_turbo_loc_conf_t *clcf, ngx_uint_t flags);
+    const ngx_http_cache_turbo_loc_conf_t *clcf, ngx_uint_t flags,
+    ngx_uint_t tags_known);
 
 
 /* ---- access.c (access/precontent request-handling group, MAINT-SPLIT step F) --

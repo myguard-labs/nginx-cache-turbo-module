@@ -38,8 +38,8 @@ ANCHOR = "test_hostile_l2_matrix"
 # A root added to or removed from the tail moves this pin and the full pin in
 # test_asan_observation.py together; a pr-only change moves ROSTER_PR there.
 MOVED = {
-    "count": 289,
-    "sha256": "3673580e75f2d46b421d60cd10ad2672db41abdf19294c75fd50459b8c53a0fd",
+    "count": 293,
+    "sha256": "8784b43500c6b33ae0517adb7a2af4a2c7c3e56ad9063519ec93f26f71ce9b40",
 }
 
 

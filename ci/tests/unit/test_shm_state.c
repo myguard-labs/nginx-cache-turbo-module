@@ -239,6 +239,7 @@ typedef struct {
     ngx_atomic_t        l2_hits, l2_misses, lock_waits;
     uint64_t            owner_seq;       /* CTXRDR-ADOPT-LEASE token source */
     ngx_atomic_t        min_uses_skips, l2_neg_skips, bypasses;
+    ngx_atomic_t        tag_index_drops, tag_cap_drops;
     ngx_atomic_t        breaker_state, breaker_fails, breaker_window_start;
     ngx_atomic_t        breaker_opened_at, breaker_probe, breaker_opens;
     ngx_atomic_t        breaker_epoch;
@@ -328,6 +329,9 @@ typedef struct {
     ngx_atomic_t             refs;       /* owners: node + in-flight servers */
     uint32_t                 detached;   /* owning node dropped this buffer  */
     uint32_t                 renew_declined; /* a 304 failed to renew it    */
+    uint32_t                 tags_known; /* tags/tags_len are valid          */
+    uint32_t                 tags_len;   /* bytes at tags, 0 = no tags       */
+    u_char                  *tags;       /* own slab allocation, or NULL     */
     ngx_uint_t               bytes;      /* charged slab bytes (hdr + blob)  */
 } ngx_http_cache_turbo_blobref_t;
 
@@ -347,6 +351,10 @@ typedef struct {
  * clcf->breaker_window). Kept deliberately tiny rather than mirroring the full
  * ~1300-line production loc_conf. */
 typedef struct {
+    void        *lengths;        /* NULL for a constant expression */
+} ngx_http_complex_value_t;
+
+typedef struct {
     ngx_int_t    enable;         /* ngx_flag_t in the real loc_conf; the shim
                                    * doesn't pull in ngx_conf_file.h, and the
                                    * predicate only tests truthiness. */
@@ -361,6 +369,8 @@ typedef struct {
     ngx_int_t stale_mult;
     ngx_uint_t honor_cc, ignore_cc;
     const struct test_l2_s *backend;
+    const ngx_http_complex_value_t *tag;
+    ngx_uint_t test_varidx_fail;
 } ngx_http_cache_turbo_loc_conf_t;
 
 /* P4-1a: the sketch constants live in ngx_http_cache_turbo_shm.c, not a
@@ -470,6 +480,7 @@ typedef struct ngx_http_request_s {
     struct ngx_http_request_s          *parent;
     void                               *ctx, *loc_conf;
     ngx_http_upstream_t                *upstream;
+    struct { void *log; }              *connection;
     ngx_http_cache_turbo_blob_href_t   *pool;
     struct {
         struct { ngx_list_part_t part; } headers;
@@ -491,6 +502,10 @@ typedef struct {
 struct test_l2_s {
     void (*unlock)(ngx_http_cache_turbo_loc_conf_t *,
                    ngx_http_cache_turbo_ctx_t *);
+    ngx_int_t (*tag_add)(ngx_http_cache_turbo_loc_conf_t *, u_char *,
+                         u_char *, size_t, time_t);
+    ngx_int_t (*tag_add_many)(ngx_http_cache_turbo_loc_conf_t *, u_char *,
+                              ngx_str_t *, ngx_uint_t, time_t);
 };
 
 #define ngx_http_get_module_ctx(r, module)       ((r)->ctx)
@@ -513,10 +528,14 @@ struct test_l1_s {
         u_char *, uint32_t);
     ngx_int_t (*freshen)(ngx_http_cache_turbo_zone_t *, u_char *, uint32_t,
         const u_char *, const ngx_str_t *, const u_char *, size_t, time_t,
-        time_t, time_t);
+        time_t, time_t, const ngx_str_t *);
 };
 
 #define NGX_HTTP_NOT_MODIFIED 304
+#ifndef NGX_LOG_WARN
+#define NGX_LOG_WARN 5
+#endif
+#define ngx_str_null(s) do { (s)->len = 0; (s)->data = NULL; } while (0)
 #define ngx_log_debug1(...) ((void) 0)
 #define ngx_log_debug2(...) ((void) 0)
 #define ngx_string(s) { sizeof(s) - 1, (u_char *) (s) }
@@ -590,8 +609,8 @@ static ngx_table_elt_t renew_policy_fields[32];
 
 static ngx_http_cache_turbo_blob_href_t renew_fields[16];
 static ngx_str_t renew_connection_names[16];
-static u_char renew_wire[1024];
-static int fail_renew_growth, fail_renew_wire;
+static u_char renew_wire[2][2048];
+static int fail_renew_growth, fail_renew_wire, fail_renew_join;
 static int renew_vary_refused, renew_vary_observed;
 static ngx_uint_t renew_policy_field_count;
 
@@ -622,7 +641,35 @@ ngx_array_push(ngx_array_t *a)
 static u_char *
 ngx_pnalloc(void *pool, size_t bytes)
 {
-    return fail_renew_wire || bytes > sizeof(renew_wire) ? NULL : renew_wire;
+    static unsigned  turn;
+
+    (void) pool;
+
+    /* One renewal takes two allocations: the header block, then the tags. */
+    turn ^= 1;
+    return fail_renew_wire || (fail_renew_join && fail_renew_join-- == 1)
+           || bytes > sizeof(renew_wire[0]) ? NULL : renew_wire[turn];
+}
+
+static ngx_str_t renew_tag_value;
+static int fail_renew_tag, drop_renew_tag;
+
+static ngx_int_t
+ngx_http_complex_value(ngx_http_request_t *r,
+    const ngx_http_complex_value_t *val, ngx_str_t *value)
+{
+    (void) r;
+    (void) val;
+
+    *value = renew_tag_value;
+    return fail_renew_tag ? NGX_ERROR : NGX_OK;
+}
+
+static ngx_uint_t
+ngx_http_cache_turbo_test_varidx_drop_requested(ngx_http_request_t *r)
+{
+    (void) r;
+    return drop_renew_tag;
 }
 
 static ngx_uint_t
@@ -6863,7 +6910,7 @@ test_304_renewal_inputs(void)
     CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, ctx.key_hash, hash,
                                           ctn->data, &piece, piece.data, piece.len,
                                           ngx_time(),
-                                          60, 120) == NGX_DECLINED,
+                                          60, 120, NULL) == NGX_DECLINED,
           "locked renewal declines a missing blob length");
     ctn->len = len;
     CHECK(ngx_http_cache_turbo_304_renew(&r, &ctx, &clcf, &g_zone, hash) == NGX_DECLINED
@@ -6950,7 +6997,7 @@ test_H2_declined_304(void)
     static const struct test_l1_s l1 = {
         ngx_http_cache_turbo_shm_lookup, ngx_http_cache_turbo_shm_freshen,
     };
-    static const struct test_l2_s l2 = { count_unlock };
+    static const struct test_l2_s l2 = { .unlock = count_unlock };
     test_shm_zone_t zone_ref = { .data = &g_zone };
     ngx_http_cache_turbo_loc_conf_t clcf = {
         .l1 = &l1, .max_size = 512, .valid = 60, .stale_mult = 2,
@@ -7018,7 +7065,7 @@ test_H2_declined_304(void)
     CHECK(leased(ctn), "an already marked generation keeps its lease");
 
     CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, pctx.key_hash, hash, old,
-              &piece, piece.data, piece.len, ngx_time(), 60, 120) == NGX_OK
+              &piece, piece.data, piece.len, ngx_time(), 60, 120, NULL) == NGX_OK
           && !ngx_http_cache_turbo_blob_renew_declined(ctn->data),
           "the next generation starts without the declined mark");
 
@@ -7071,7 +7118,7 @@ test_H2_second_declined_304(void)
     static const struct test_l1_s l1 = {
         ngx_http_cache_turbo_shm_lookup, ngx_http_cache_turbo_shm_freshen,
     };
-    static const struct test_l2_s l2 = { count_unlock };
+    static const struct test_l2_s l2 = { .unlock = count_unlock };
     test_shm_zone_t zone_ref = { .data = &g_zone };
     ngx_http_cache_turbo_loc_conf_t clcf = {
         .l1 = &l1, .max_size = 512, .valid = 60, .stale_mult = 2,
@@ -7474,7 +7521,7 @@ test_H2_publication_race(ngx_http_cache_turbo_node_t *ctn, uint32_t hash,
     }
     watchdog_arm("304 publication must release the mutex before publication");
     rc = ngx_http_cache_turbo_shm_freshen(&g_zone, ctn->key, hash, pinned,
-             metadata, pinned + metadata->len, body_len, ngx_time(), 90, 100);
+             metadata, pinned + metadata->len, body_len, ngx_time(), 90, 100, NULL);
     purge_test_force_release_refill();
     CHECK(pthread_join(competitor, NULL) == 0, "fixture: join the store thread");
     watchdog_disarm();
@@ -7535,18 +7582,18 @@ test_H2_immutable_publication(void)
 
     ctn->len = 0;
     CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, key, hash, blob,
-                 &metadata, body.data, body.len, ngx_time(), 30, 50) == NGX_DECLINED,
+                 &metadata, body.data, body.len, ngx_time(), 30, 50, NULL) == NGX_DECLINED,
           "publication requires a resident representation length");
     ctn->len = 64;
     ctn->kind = NGX_HTTP_CACHE_TURBO_NODE_COUNTER;
     CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, key, hash, blob,
-                 &metadata, body.data, body.len, ngx_time(), 30, 50) == NGX_DECLINED,
+                 &metadata, body.data, body.len, ngx_time(), 30, 50, NULL) == NGX_DECLINED,
           "publication requires a resident representation node");
     ctn->kind = NGX_HTTP_CACHE_TURBO_NODE_ENTRY;
 
     ngx_test_slab_fail_after(0);
     CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, key, hash, blob,
-                 &metadata, body.data, body.len, ngx_time(), 30, 50) == NGX_DECLINED,
+                 &metadata, body.data, body.len, ngx_time(), 30, 50, NULL) == NGX_DECLINED,
           "304 declines when the replacement allocation fails");
     ngx_test_slab_fail_after(-1);
     CHECK(find(0) == ctn && find(1) == neighbor && g_sh.used_bytes == used
@@ -7555,7 +7602,7 @@ test_H2_immutable_publication(void)
           "allocation failure preserves the entries, deadline and lease");
 
     CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, key, hash, blob,
-                 &metadata, body.data, body.len, ngx_time(), 30, 50) == NGX_OK,
+                 &metadata, body.data, body.len, ngx_time(), 30, 50, NULL) == NGX_OK,
           "renewal accepts the resident pin");
     installed = ctn->data;
     CHECK(installed != blob && ctn->len == 7
@@ -7575,7 +7622,7 @@ test_H2_immutable_publication(void)
     ctn->refresh_lock_until = ngx_time() + 70;
     used = g_sh.used_bytes;
     CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, key, hash, blob,
-                 &metadata, body.data, body.len, ngx_time(), 90, 100) == NGX_DECLINED,
+                 &metadata, body.data, body.len, ngx_time(), 90, 100, NULL) == NGX_DECLINED,
           "a losing publisher refuses to renew the replacement generation");
     CHECK(g_sh.used_bytes == used && ctn->data == installed
           && ctn->fresh_until == ngx_time() + 30 && ctn->stale_until == ngx_time() + 50
@@ -7585,10 +7632,377 @@ test_H2_immutable_publication(void)
     test_H2_publication_race(ctn, hash, &metadata);
     ngx_http_cache_turbo_shm_drop_locked(&g_zone, ctn);
     CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, key, hash, blob,
-                  &metadata, body.data, body.len, ngx_time(), 90, 0) == NGX_DECLINED,
+                  &metadata, body.data, body.len, ngx_time(), 90, 0, NULL) == NGX_DECLINED,
           "publication cannot recreate an entry after removal");
     CHECK(ngx_test_lock_balanced(), "renewal releases the zone lock");
     ngx_http_cache_turbo_blob_release(&g_zone, blob);
+}
+
+
+static ngx_uint_t
+blob_tags_are(u_char *blob, const char *want)
+{
+    ngx_str_t   tags;
+    ngx_uint_t  known;
+
+    ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(&g_zone));
+    known = ngx_http_cache_turbo_blob_tags(blob, &tags);
+    ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(&g_zone));
+
+    return known && tags.len == strlen(want)
+           && (tags.len == 0 || memcmp(tags.data, want, tags.len) == 0);
+}
+
+
+/* The tag list is a second slab allocation owned by its blob. It is freed with
+ * it, whichever owner leaves last, and also when it was set while a server
+ * already held a pin. */
+static void
+test_blob_tags_lifetime(void)
+{
+    const size_t                  hdr = sizeof(ngx_http_cache_turbo_blobref_t);
+    ngx_str_t                     ab = { 3, (u_char *) "a b" };
+    ngx_str_t                     c = { 1, (u_char *) "c" };
+    ngx_str_t                     none = { 0, NULL };
+    ngx_http_cache_turbo_node_t  *neighbor;
+    u_char                       *blob;
+    ngx_uint_t                    used, live, node_first;
+
+    printf("blob tag list: lifetime, accounting and failed allocation\n");
+    zone_reset();
+    neighbor = mk_charged_entry(1, 64);
+    REQUIRE(neighbor != NULL, "fixture: insert an evictable neighbor");
+    used = g_sh.used_bytes;
+    live = ngx_test_slab_live;
+
+    for (node_first = 0; node_first < 2; node_first++) {
+        blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1);
+        REQUIRE(blob != NULL, "fixture: allocate a blob");
+        CHECK(!ngx_http_cache_turbo_blob_tags(blob, NULL),
+              "the tags of a new blob are unknown");
+        ngx_http_cache_turbo_blob_acquire(blob);
+        ngx_http_cache_turbo_blob_set_tags(&g_zone, blob, &ab);
+        ngx_http_cache_turbo_blob_set_tags(&g_zone, blob, &c);
+        CHECK(blob_tags_are(blob, "a b"), "a known list is not replaced");
+        CHECK(g_sh.used_bytes == used + hdr + 64 + 3
+              && ngx_test_slab_live == live + 2,
+              "the list is charged to the zone");
+        if (node_first) {
+            ngx_http_cache_turbo_blob_node_release(&g_zone, blob);
+            CHECK(ngx_test_slab_live == live + 2 && blob_tags_are(blob, "a b"),
+                  "the last server keeps the list of a detached blob");
+            ngx_http_cache_turbo_blob_release(&g_zone, blob);
+        } else {
+            ngx_http_cache_turbo_blob_release(&g_zone, blob);
+            CHECK(ngx_test_slab_live == live + 2 && blob_tags_are(blob, "a b"),
+                  "a server leaving an attached blob keeps its list");
+            ngx_http_cache_turbo_blob_node_release(&g_zone, blob);
+        }
+        CHECK(g_sh.used_bytes == used && ngx_test_slab_live == live,
+              "the last owner frees the blob and its list");
+    }
+
+    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1);
+    REQUIRE(blob != NULL, "fixture: allocate a blob without tags");
+    ngx_http_cache_turbo_blob_set_tags(&g_zone, blob, &none);
+    CHECK(blob_tags_are(blob, "") && ngx_test_slab_live == live + 1,
+          "a page without tags is known to have none, at no cost");
+    ngx_http_cache_turbo_blob_node_release(&g_zone, blob);
+
+    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1);
+    REQUIRE(blob != NULL, "fixture: allocate a blob to detach");
+    ngx_http_cache_turbo_blob_acquire(blob);
+    ngx_test_slab_fail_after(0);
+    ngx_http_cache_turbo_blob_set_tags(&g_zone, blob, &ab);
+    ngx_test_slab_fail_after(-1);
+    CHECK(!ngx_http_cache_turbo_blob_tags(blob, NULL) && find(1) == neighbor
+          && g_sh.used_bytes == used + hdr + 64
+          && ngx_test_slab_live == live + 1,
+          "without memory the tags stay unknown and no page is evicted");
+    ngx_http_cache_turbo_blob_node_release(&g_zone, blob);
+    ngx_http_cache_turbo_blob_set_tags(&g_zone, blob, &ab);
+    CHECK(!ngx_http_cache_turbo_blob_tags(blob, NULL)
+          && ngx_test_slab_live == live + 1,
+          "a detached blob gets no list");
+    ngx_http_cache_turbo_blob_release(&g_zone, blob);
+    CHECK(g_sh.used_bytes == used && ngx_test_slab_live == live
+          && ngx_test_lock_balanced(),
+          "every allocation is returned and the zone is unlocked");
+}
+
+
+/* The replacement blob gets its tags in the same step, or is not published. */
+static void
+test_304_freshen_tags(void)
+{
+    ngx_http_cache_turbo_node_t  *ctn, *neighbor;
+    ngx_str_t                     piece = { 3, (u_char *) "new" };
+    ngx_str_t                     ab = { 3, (u_char *) "a b" };
+    ngx_str_t                     bc = { 3, (u_char *) "b c" };
+    ngx_uint_t                    used, live;
+    uint32_t                      hash;
+    u_char                       *old;
+
+    printf("304 replacement carries the tag list\n");
+    zone_reset();
+    ctn = mk_charged_entry(0, 64);
+    neighbor = mk_charged_entry(1, 64);
+    REQUIRE(ctn != NULL && neighbor != NULL, "fixture: insert two entries");
+    hash = ngx_crc32_short(mkkey(0), 32);
+    old = ctn->data;
+    ngx_http_cache_turbo_blob_set_tags(&g_zone, old, &ab);
+    ngx_http_cache_turbo_blob_acquire(old);
+    used = g_sh.used_bytes;
+    live = ngx_test_slab_live;
+
+    ngx_test_slab_fail_after(1);
+    CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, mkkey(0), hash, old,
+                 &piece, (u_char *) "body", 4, ngx_time(), 30, 50, &bc)
+          == NGX_DECLINED,
+          "no memory for the tags declines the renewal");
+    ngx_test_slab_fail_after(-1);
+    CHECK(ctn->data == old && blob_tags_are(old, "a b") && find(1) == neighbor
+          && g_sh.used_bytes == used && ngx_test_slab_live == live,
+          "the resident page and its tags stay, nothing leaks or is evicted");
+
+    CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, mkkey(0), hash, old,
+                 &piece, (u_char *) "body", 4, ngx_time(), 30, 50, &bc)
+          == NGX_OK && ctn->data != old && blob_tags_are(ctn->data, "b c")
+          && blob_tags_are(old, "a b"),
+          "the renewed page has the new list, the pinned one keeps its own");
+
+    CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, mkkey(0), hash, old,
+                 &piece, (u_char *) "body", 4, ngx_time(), 30, 50, &ab)
+          == NGX_DECLINED && blob_tags_are(ctn->data, "b c")
+          && ngx_test_slab_live == live + 2,
+          "a losing publisher frees its own list");
+
+    ngx_http_cache_turbo_blob_release(&g_zone, old);
+    CHECK(g_sh.used_bytes == used - 64 + 7 && ngx_test_slab_live == live
+          && ngx_test_lock_balanced(),
+          "the old page and its list are freed by the last reader");
+}
+
+
+static char renew_indexed[2100];
+static unsigned renew_index_calls;
+static time_t renew_index_ttl;
+
+static ngx_int_t
+index_one(ngx_http_cache_turbo_loc_conf_t *clcf, u_char *key, u_char *name,
+    size_t len, time_t ttl)
+{
+    size_t  used = strlen(renew_indexed);
+
+    (void) clcf;
+    CHECK(memcmp(key, mkkey(0), 32) == 0 && ngx_test_lock_depth == 0,
+          "the index write names the renewed key, outside the zone lock");
+    (void) snprintf(renew_indexed + used, sizeof(renew_indexed) - used,
+        "%s%.*s", used ? " " : "", (int) len, (const char *) name);
+    renew_index_calls++;
+    renew_index_ttl = ttl;
+    return NGX_OK;
+}
+
+static ngx_int_t
+index_many(ngx_http_cache_turbo_loc_conf_t *clcf, u_char *key,
+    ngx_str_t *names, ngx_uint_t n, time_t ttl)
+{
+    ngx_uint_t  i;
+    unsigned    calls = renew_index_calls;
+
+    for (i = 0; i < n; i++) {
+        (void) index_one(clcf, key, names[i].data, names[i].len, ttl);
+    }
+    renew_index_calls = calls + 1;
+    return NGX_OK;
+}
+
+static ngx_int_t
+freshen_after_purge(ngx_http_cache_turbo_zone_t *z, u_char *key, uint32_t hash,
+    const u_char *blob, const ngx_str_t *headers, const u_char *body,
+    size_t body_len, time_t now, time_t fresh_ttl, time_t stale_ttl,
+    const ngx_str_t *tags)
+{
+    ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
+    ngx_http_cache_turbo_shm_drop_locked(z, find(0));
+    ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
+
+    return ngx_http_cache_turbo_shm_freshen(z, key, hash, blob, headers, body,
+               body_len, now, fresh_ttl, stale_ttl, tags);
+}
+
+
+/* One 304 renewal whose tag expression evaluates to v. */
+static ngx_int_t
+renew_tagged(const char *v, ngx_http_request_t *r,
+    ngx_http_cache_turbo_ctx_t *ctx, ngx_http_cache_turbo_loc_conf_t *clcf,
+    uint32_t hash)
+{
+    renew_tag_value.data = (u_char *) v;
+    renew_tag_value.len = strlen(v);
+    renew_indexed[0] = '\0';
+    renew_index_calls = 0;
+    g_sh.tag_cap_drops = 0;
+    g_sh.tag_index_drops = 0;
+    return ngx_http_cache_turbo_304_renew(r, ctx, clcf, &g_zone, hash);
+}
+
+
+/* A 304 renews the tag index entry along with the page, from the tags the page
+ * was stored with plus those of the 304. */
+static void
+test_304_renew_tags(void)
+{
+    static const struct test_l1_s l1 = {
+        ngx_http_cache_turbo_shm_lookup, ngx_http_cache_turbo_shm_freshen,
+    };
+    static const struct test_l1_s l1_purged = {
+        ngx_http_cache_turbo_shm_lookup, freshen_after_purge,
+    };
+    static const struct test_l2_s l2 = { NULL, index_one, NULL };
+    static const struct test_l2_s l2_many = { NULL, index_one, index_many };
+    static const char sixteen[] =
+        "t0 t1 t2 t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13 t14 t15";
+    static char longtag[NGX_HTTP_CACHE_TURBO_MAX_TAG_LEN + 4];
+    static const struct {
+        const char  *stored, *value, *want;
+        ngx_uint_t   cap_drops;
+    } cases[] = {
+        { "a b", "", "a b", 0 },               /* 304 without the header */
+        { "a b", "c", "c a b", 0 },            /* 304 adds a tag */
+        { "a b", "b, a, ", "b a", 0 },         /* repeats them */
+        { "", "", "", 0 },                     /* page without tags */
+        { "", "c", "c", 0 },
+        { "ab", "a", "a ab", 0 },              /* a prefix is another tag */
+        { sixteen, sixteen, sixteen, 0 },      /* full, nothing dropped */
+        { "a", sixteen, sixteen, 1 },          /* a stored tag falls off */
+        { "", "t0 t1 t2 t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13 t14 t15 t16",
+          sixteen, 1 },
+        { "a", longtag, "b a", 0 },            /* over-long tag skipped */
+    };
+    ngx_http_complex_value_t variable = { .lengths = &variable };
+    ngx_http_complex_value_t constant = { .lengths = NULL };
+    ngx_http_cache_turbo_loc_conf_t clcf = {
+        .l1 = &l1, .max_size = 512, .valid = 7, .stale_mult = 2,
+        .backend = &l2, .tag = &variable,
+    };
+    ngx_http_cache_turbo_ctx_t ctx = { 0 };
+    ngx_table_elt_t etag = { ngx_string("ETag"), ngx_string("\"id\""), 1 };
+    ngx_http_cache_turbo_blob_href_t ref = {
+        (const u_char *) "ETag", 4, (const u_char *) "\"id\"", 4,
+        NGX_HTTP_CACHE_TURBO_HROLE_ETAG,
+    };
+    struct { void *log; } conn = { NULL };
+    ngx_http_upstream_t u = { 0 };
+    ngx_http_request_t r = { .upstream = &u, .pool = &ref };
+    ngx_http_cache_turbo_response_policy_t saved = renew_policy;
+    ngx_http_cache_turbo_node_t *ctn;
+    ngx_str_t stored;
+    u_char *blob;
+    uint32_t hash;
+    size_t i;
+
+    printf("304 renewal keeps and indexes the tags\n");
+    r.connection = (void *) &conn;
+    memset(longtag, 'x', sizeof(longtag) - 3);
+    memcpy(longtag + sizeof(longtag) - 3, " b", 3);
+    memcpy(ctx.key_hash, mkkey(0), 32);
+    hash = ngx_crc32_short(ctx.key_hash, 32);
+    u.headers_in.status_n = NGX_HTTP_NOT_MODIFIED;
+    u.headers_in.etag = &etag;
+    u.headers_in.headers.part.elts = &etag;
+    u.headers_in.headers.part.nelts = 1;
+    renew_policy.swr = 2;
+    renew_policy.sie = 5;
+
+#define renew_with(v) renew_tagged((v), &r, &ctx, &clcf, hash)
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        zone_reset();
+        ctn = mk_charged_entry(0, 64);
+        REQUIRE(ctn != NULL, "fixture: insert a tagged page");
+        stored.data = (u_char *) cases[i].stored;
+        stored.len = strlen(cases[i].stored);
+        ngx_http_cache_turbo_blob_set_tags(&g_zone, ctn->data, &stored);
+        clcf.backend = i % 2 ? &l2_many : &l2;
+
+        CHECK(renew_with(cases[i].value) == NGX_OK,
+              "a page with known tags is renewed");
+        CHECK(strcmp(renew_indexed, cases[i].want) == 0
+              && blob_tags_are(ctn->data, cases[i].want),
+              "the index and the renewed page have the stored and new tags");
+        CHECK(g_sh.tag_cap_drops == cases[i].cap_drops
+              && g_sh.tag_index_drops == 0,
+              "a drop is counted only when a tag was left out");
+        CHECK(renew_index_calls == 0 || renew_index_ttl == 12,
+              "the index entry lives as long as the renewed page");
+        CHECK(renew_with("") == NGX_OK
+              && strcmp(renew_indexed, cases[i].want) == 0,
+              "a second renewal still has them");
+    }
+    clcf.backend = &l2;
+
+    renew_policy.sie = -1;
+    CHECK(renew_with("a") == NGX_OK && renew_index_ttl == 9,
+          "without stale-if-error the stale window bounds the index entry");
+
+    drop_renew_tag = 1;
+    CHECK(renew_with("a") == NGX_OK && g_sh.tag_index_drops == 0,
+          "the drop fault needs its directive");
+    clcf.test_varidx_fail = 1;
+    CHECK(renew_with("a") == NGX_OK && renew_index_calls == 0
+          && g_sh.tag_index_drops == 1,
+          "an index write that is dropped is counted");
+    clcf.test_varidx_fail = 0;
+    drop_renew_tag = 0;
+
+    blob = ctn->data;
+    fail_renew_tag = 1;
+    CHECK(renew_with("a") == NGX_DECLINED && renew_index_calls == 0
+          && ctn->data == blob,
+          "an expression that fails declines the renewal");
+    fail_renew_tag = 0;
+    fail_renew_join = 2;
+    CHECK(renew_with("a") == NGX_DECLINED && fail_renew_join == 0
+          && renew_index_calls == 0 && ctn->data == blob
+          && CT_BLOBREF(blob)->refs == 1,
+          "no pool memory for the list declines the renewal");
+
+    clcf.l1 = &l1_purged;
+    CHECK(renew_with("a") == NGX_DECLINED && renew_index_calls == 0
+          && find(0) == NULL,
+          "a page purged during its refresh is not indexed again");
+    clcf.l1 = &l1;
+
+    zone_reset();
+    ctn = mk_charged_entry(0, 64);
+    REQUIRE(ctn != NULL, "fixture: insert a page whose tags are unknown");
+    blob = ctn->data;
+    CHECK(renew_with("a") == NGX_DECLINED && renew_index_calls == 0
+          && ctn->data == blob,
+          "a page with unknown tags is not renewed");
+    warm_validator = NULL;
+    ctx.refresh_conditional = 0;
+    ngx_http_cache_turbo_warm_inject_validators(&r, &ctx, &clcf, blob,
+                                                ctn->len);
+    CHECK(warm_validator == NULL && !ctx.refresh_conditional,
+          "and its refresh asks for the full page");
+    clcf.tag = &constant;
+    CHECK(renew_with("a") == NGX_OK && strcmp(renew_indexed, "a") == 0
+          && !ngx_http_cache_turbo_blob_tags(ctn->data, NULL),
+          "a constant expression is indexed without remembering it");
+    clcf.tag = NULL;
+    CHECK(renew_with("a") == NGX_OK && renew_index_calls == 0,
+          "a location without tags renews and writes no index");
+    clcf.tag = &variable;
+    clcf.backend = NULL;
+    CHECK(renew_with("a") == NGX_OK && renew_index_calls == 0,
+          "without a tag index the tags do not matter");
+#undef renew_with
+
+    CHECK(ngx_test_lock_balanced(), "every path leaves the zone unlocked");
+    renew_policy = saved;
 }
 
 
@@ -8307,6 +8721,8 @@ test_304_renewal(void)
     test_H2_merge_refusals();
     test_H2_window_rebase();
     test_H2_immutable_publication();
+    test_304_freshen_tags();
+    test_304_renew_tags();
 }
 
 int
@@ -8440,6 +8856,7 @@ main(void)
     test_blob_detach_defers_free_to_the_last_server();
     test_blob_release_does_not_free_while_still_attached();
     test_blob_multiple_servers_free_exactly_once();
+    test_blob_tags_lifetime();
     test_blob_alloc_propagates_slab_exhaustion();
     test_blob_concurrent_release_vs_lookup();
     test_304_renewal();
