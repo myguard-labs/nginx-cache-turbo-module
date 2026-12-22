@@ -9,9 +9,12 @@ star-imports this module, so every test stays reachable as
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
-from collections.abc import Callable
+import re
+import socket
+from collections.abc import Callable, Iterator
 
 from abort_fixture import (
     COLD_WAIT_POLL,
@@ -1648,6 +1651,12 @@ def test_l2_unserveable_giveup_still_single_flights(
         "no requests waited — single-flight did not engage on the expired-L2 burst"
 
     drain_origin(origin)
+
+    _cold_wait_late_timer_leg(ng, origin, redis)
+    _cold_wait_takeover_leg(ng, origin, redis)
+    _cold_wait_takeover_leg(ng, origin, redis, kept_node=True)
+    _cold_wait_lease_leg(ng, origin, redis)
+    _cold_wait_deadline_leg(ng, origin, redis)
 
 
 def _errlog_l2_promote_rc_in_window(ng: Nginx, start: int) -> list[int]:
@@ -3513,6 +3522,13 @@ def test_l2_vary_marker_cold_node_finds_peer_variant(
         b.stop()
         drain_origin(origin)
         redis.cli("FLUSHDB")
+
+    for leg in (_cold_wait_variant_switch_leg, _cold_wait_stale_answer_leg,
+                _cold_wait_revalidate_leg):
+        try:
+            leg(ng, origin, redis)
+        finally:
+            redis.cli("FLUSHDB")
 
 
 def _c2_purge_stops_peer(ng: Nginx, origin: Origin, redis: RedisServer,
@@ -5941,16 +5957,21 @@ def test_l2_abort_redis_lock_clean_http2(
     run_clean_test(ng, origin, _redis_lock_abort_site(redis), "http2")
 
 
-def _cold_wait_abort_site(origin: Origin) -> AbortSite:
+def _cold_wait_abort_site(origin: Origin,
+                          first_wake_on_grid: bool = False) -> AbortSite:
     """Cold-wait park, no L2: a slow leader holds the cold-miss claim, so the
-    next request for the key parks in cold_wait() (count++ and a 100ms timer)
-    and cold_wait_timeout() resumes it on every tick until the fill lands, then
+    next request for the key parks in cold_wait() (count++ and a short timer,
+    5 to 50ms) and cold_wait_timeout() resumes it until the fill lands, then
     serves from L1. Nothing is primed: the park needs a miss.
 
     One leader and one aborting waiter per key, keys one at a time, so a crash
     belongs to the key that caused it. The leader's 0.35s origin delay gives the
-    waiter about three polls, so "before" lands before its first wake and "after"
+    waiter several polls, so "before" lands before its first wake and "after"
     lands in a re-park, both well ahead of the fill.
+
+    first_wake_on_grid holds the first park for a whole COLD_WAIT_POLL (the
+    TEST_FAULTS switch in cold_wait()), for the arms that must abort before the
+    first wake; left alone, the first wake comes after a few milliseconds.
     """
     return AbortSite(
         name="cwait",
@@ -5965,14 +5986,688 @@ def _cold_wait_abort_site(origin: Origin) -> AbortSite:
         origin_proxy=True,
         proxy_delay=0.35,
         server_extra="location = /_ab_status { cache_turbo_admin abort; }",
+        main_extra=("env CT_TEST_COLD_FIRST_WAKE_ON_GRID=1;"
+                    if first_wake_on_grid else ""),
+        required_log=(r"TEST first cold wake held (?:100|[5-9]\d) ms"
+                      if first_wake_on_grid else ""),
         origin_hits=1,
     )
+
+
+def _cold_wait_l2_rig(ng: Nginx, origin: Origin, redis: RedisServer,
+                      slug: str, keys: int, extra: str = "",
+                      main_extra: str = "",
+                      lock_timeout: str = "5s") -> AbortRig:
+    """The cold-wait node with a shared Redis behind it, not yet entered."""
+    site = _cold_wait_abort_site(origin)
+    site = dataclasses.replace(site, directives=site.directives.replace(
+        "lock_timeout 5s;", f"lock_timeout {lock_timeout};"))
+    return AbortRig(ng, dataclasses.replace(
+        site,
+        directives=site.directives + f"""
+            cache_turbo_redis 127.0.0.1:{redis.port} prefix=ctcw: timeout=2s;
+            {extra}""",
+        main_extra=main_extra), slug, keys)
+
+
+def _cold_wait_prime_l2(rig: AbortRig, redis: RedisServer,
+                        delay: float) -> dict[str, bytes]:
+    """Fill every key, take its object and lock out of L2 again, empty L1 and
+    slow the origin down. Returns the L2 objects: writing one back is what a
+    peer's fill looks like to this node."""
+    rig.proxy.delay = 0.0
+    rig._prime()
+    blobs = {}
+    for uri in rig.uris:
+        key = l2_key(uri, "ctcw:")
+        assert wait_for(lambda key=key: redis.cli("EXISTS", key) == "1"), \
+            f"{uri}: never reached L2"
+        blob = redis.get_raw(key)
+        assert blob is not None
+        blobs[uri] = blob
+        redis.cli("DEL", key, lock_key(uri, "ctcw:"))
+    rig.node.restart()
+    rig.proxy.delay = delay * sanitizer_time_scale()
+    return blobs
+
+
+def _cold_wait_late_timer_leg(ng: Nginx, origin: Origin,
+                              redis: RedisServer) -> None:
+    """CT1213-P1: a waiter whose timers always fire late still asks L2 about
+    every 100 ms. timer_resolution 105ms moves the worker's clock in steps that
+    pass an L2 grid point each time, so nearly every wake was armed as a look at
+    L1 alone. The peer's object is put into L2 once the waiter is parked and the
+    local leader needs 0.8s, so only an L2 re-poll can answer before it.
+
+    Negative control (scratch src edit): drop the next_l2 check in
+    cold_wait_timeout() and the waiter is answered by the leader's fill."""
+    with _cold_wait_l2_rig(ng, origin, redis, "late", 1,
+                           "cache_turbo_auto_vary off;",
+                           "timer_resolution 105ms;") as rig:
+        blobs = _cold_wait_prime_l2(rig, redis, 0.8)
+        for uri in rig.uris:
+            anchor = ColdWaitAnchor(rig, uri, "/_ab_status")
+            waiter = Http1Client(rig.node.port, uri)
+            parked_at = anchor.wait_parked()
+            redis.set_raw(l2_key(uri, "ctcw:"), blobs[uri], 60_000)
+            status, headers, body = waiter.read_response()
+            answered = time.monotonic()
+            filled_at = anchor.wait_final_reply()
+            anchor.settle()
+            assert status == 200 and headers.get("x-cache") == "HIT", (
+                f"{uri}: {status} X-Cache={headers.get('x-cache')}")
+            assert answered < filled_at, (
+                f"{uri}: the waiter was answered {answered - parked_at:.3f}s "
+                f"after its park, not before the leader's fill at "
+                f"{filled_at - parked_at:.3f}s: its late wakes skipped L2")
+            assert body == rig.bodies[uri], f"{uri}: not the peer's object"
+            redis.cli("DEL", l2_key(uri, "ctcw:"), lock_key(uri, "ctcw:"))
+        rig.node.stop()
+        rig.node.assert_clean_logs()
+
+
+# Keys a leg may use before it gives up on reaching the case it is about.
+COLD_WAIT_MAX_KEYS = 8
+
+# nginx may arm the grid from a clock that lags the test's by one tick of the
+# coarse monotonic clock (10 ms at HZ=100) and by the millisecond it cuts off.
+COLD_WAIT_CLOCK_LAG = 0.012
+
+
+class _ColdWaitTally:
+    """Counts the keys of a cold-wait leg that really took the path under test.
+
+    A run that is slow at the wrong moment gets the same reply from the next
+    ordinary L2 re-poll. Such a key still has to pass the leg's checks, but it
+    proves nothing about the path and is not counted. keys() hands out the
+    planned keys, then more until one counts, and fails when none of them did.
+    """
+
+    def __init__(self, planned: int) -> None:
+        self.planned = planned
+        self.verified = 0
+        self.missed: list[str] = []
+
+    def keys(self, keys: list[str]) -> Iterator[str]:
+        for tried, key in enumerate(keys):
+            if tried >= self.planned and self.verified:
+                return
+            yield key
+        assert self.verified, (
+            f"none of {len(keys)} keys took the path under test, so this run "
+            f"proves nothing about it: {'; '.join(self.missed)}")
+
+    def count(self, key: str, ok: bool, why: str) -> None:
+        if ok:
+            self.verified += 1
+        else:
+            self.missed.append(f"{key}: {why}")
+
+
+@contextlib.contextmanager
+def _redis_monitor(
+        redis: RedisServer) -> Iterator[Callable[[], list[tuple[float, str]]]]:
+    """MONITOR the server for the block. Calling the result returns every GET
+    the server ran since then, in order, as (epoch seconds, key)."""
+    with socket.create_connection(("127.0.0.1", redis.port), 10) as mon:
+        mon.sendall(b"*1\r\n$7\r\nMONITOR\r\n")
+        assert mon.recv(5, socket.MSG_WAITALL) == b"+OK\r\n"
+        data = bytearray()
+
+        def gets() -> list[tuple[float, str]]:
+            end = uuid.uuid4().hex
+            redis.cli("ECHO", end)
+            while end.encode() not in data:
+                chunk = mon.recv(65536)
+                assert chunk, "Redis closed the MONITOR connection"
+                data.extend(chunk)
+            return [(float(m[1]), m[2].decode()) for m in re.finditer(
+                rb'\+([0-9.]+) \[[^\]]*\] "GET" "([^"]*)"', data)]
+
+        yield gets
+
+
+def _cold_waits(rig: AbortRig) -> int:
+    """The zone's count of requests that parked, read through the one worker."""
+    return int(json.loads(
+        fetch(rig.node.port, "/_ab_status")[1])["lock_waits"])
+
+
+def _parked_before(rig: AbortRig, waits: int, deadline: float) -> bool:
+    """Whether a request was seen parked, beyond the first `waits`, before the
+    deadline (time.monotonic()). One that is still in its first pass when the
+    fill lands or the lease ends is no waiter yet and may go to the origin."""
+    while time.monotonic() < deadline:
+        if _cold_waits(rig) > waits:
+            return time.monotonic() < deadline
+        time.sleep(0.002)
+    return False
+
+
+def _ahead_of_grid(sent: float, gets: list[tuple[float, str]],
+                   objects: set[str]) -> int:
+    """Index in gets of the waiter's first object GET that its L2 grid cannot
+    have sent, or -1. gets starts with the waiter's first GET.
+
+    The grid starts at the park, so not before `sent`, and each of its points
+    sends at most one GET, a late one included. The first GET is the pass that
+    parks. Number n (from 0) therefore leaves on grid point n or a later one if
+    it is a grid GET, which is n * COLD_WAIT_POLL after `sent` at the earliest.
+    An earlier one was sent between grid points. A slow host only makes GETs
+    later, so it can hide such a GET but never fake one."""
+    n = 0
+    for i, (at, key) in enumerate(gets):
+        if key not in objects:
+            continue
+        if at < sent + n * COLD_WAIT_POLL - COLD_WAIT_CLOCK_LAG:
+            return i
+        n += 1
+    return -1
+
+
+def _judge_off_grid(tally: _ColdWaitTally, key: str, sent: float,
+                    gets: list[tuple[float, str]], objects: set[str],
+                    answer: str) -> None:
+    """Count the key if the last GET, for `answer`, is the one that was sent
+    between two grid points: then no ordinary re-poll fetched the reply."""
+    gets = [g for g in gets if g[0] >= sent]
+    ahead = _ahead_of_grid(sent, gets, objects)
+    tally.count(key, ahead >= 0 and ahead == len(gets) - 1
+                and gets[ahead][1] == answer,
+                "no answering GET provably between grid points, GETs at "
+                + ", ".join(f"{(at - sent) * 1000:.0f}" for at, _ in gets)
+                + " ms")
+
+
+def _cold_wait_takeover_leg(ng: Nginx, origin: Origin, redis: RedisServer,
+                            kept_node: bool = False) -> None:
+    """CT1213-P1: a waiter that is about to take over a dead leader's fill asks
+    L2 first. After the waiter's 100 ms L2 re-poll came back empty, a peer's
+    object lands in L2 and the leader is reset, so the next look at L1 (about
+    150 ms) finds the claim gone. The object must be served, not fetched again.
+    The lock key is deleted because the dead leader's NX lock would otherwise
+    keep the waiter from the origin and hide the case.
+
+    Without kept_node the dead leader's stub is freed, so the waiter finds no
+    node. With it, min_uses 2 keeps the node (it carries the count) with no
+    lease on it: one throwaway request per key counts first, so the leader is
+    the second.
+
+    A key counts only if its last GET left ahead of the 200 ms re-poll
+    (_judge_off_grid).
+
+    Negative control (scratch src edit): drop the refreshing/refresh_lock_until
+    half of the re-ask condition in access_l1(). For kept_node, making that half
+    ask only about a lease still marked refreshing is enough. Dropping
+    !ctn->refreshing alone changes nothing: every release also zeroes
+    refresh_lock_until, so the expiry test is already true."""
+    extra = "cache_turbo_auto_vary off;"
+    if kept_node:
+        extra += " cache_turbo_min_uses 2;"
+    tally = _ColdWaitTally(3)
+    with _cold_wait_l2_rig(ng, origin, redis,
+                           "keptnode" if kept_node else "takeover",
+                           COLD_WAIT_MAX_KEYS, extra) as rig:
+        if kept_node:
+            rig.proxy.delay = 0.0
+            for uri in rig.uris:
+                assert fetch(rig.node.port, uri)[0] == 200
+        blobs = _cold_wait_prime_l2(rig, redis, 2.0)
+        for uri in tally.keys(rig.uris):
+            path = uri.removeprefix("/ab/")
+            marker = f"GET /{path} ".encode()
+            if kept_node:
+                delay, rig.proxy.delay = rig.proxy.delay, 0.0
+                assert fetch(rig.node.port, uri)[0] == 200
+                rig.proxy.delay = delay
+            base = origin.hits_for(path)
+            rig.proxy.watch([marker])
+            waits = _cold_waits(rig)
+            leader = Http1Client(rig.node.port, uri)
+            rig.proxy.wait_seen(marker)
+            with _redis_monitor(redis) as monitored:
+                sent = time.time()
+                waiter = Http1Client(rig.node.port, uri)
+                assert wait_for(lambda waits=waits: _cold_waits(rig) > waits,
+                                interval=0.002), \
+                    f"{uri}: the waiter never parked"
+                due = time.monotonic() + 0.115
+                redis.cli("DEL", lock_key(uri, "ctcw:"))
+                time.sleep(max(0.0, due - time.monotonic()))
+                redis.set_raw(l2_key(uri, "ctcw:"), blobs[uri], 60_000)
+                leader.abort_rst()
+                status, headers, body = waiter.read_response()
+                gets = monitored()
+            fetched = origin.hits_for(path) - base
+            assert fetched == 1, (
+                f"{uri}: {fetched} origin fetches, wanted the leader's alone: "
+                f"the waiter took over without asking L2 again")
+            assert status == 200 and headers.get("x-cache") == "HIT", (
+                f"{uri}: {status} X-Cache={headers.get('x-cache')}")
+            assert body == rig.bodies[uri], f"{uri}: not the peer's object"
+            _judge_off_grid(tally, uri, sent, gets, {l2_key(uri, "ctcw:")},
+                            l2_key(uri, "ctcw:"))
+            redis.cli("DEL", l2_key(uri, "ctcw:"), lock_key(uri, "ctcw:"))
+        rig.node.stop()
+        rig.node.assert_clean_logs()
+
+
+def _cold_wait_lease_leg(ng: Nginx, origin: Origin,
+                         redis: RedisServer) -> None:
+    """CT1213-P1: the local leader outlives its cache_turbo_lock_ttl lease, so
+    a waiter is about to take the fill over from a stub still marked
+    refreshing; it asks L2 first. The lease is counted in whole seconds: the
+    waiter is sent 425 ms before the second turns, which puts an L2 grid point
+    25 ms before the turn and a local look 25 ms after it. The peer's object is
+    published between that grid point and the turn. The NX lock key is deleted
+    so that it cannot keep a mistaken waiter from the origin.
+
+    A key is not judged unless, between the publish and the turn, the worker
+    answered a status request that shows the waiter parked. By then it has also
+    handled every L2 reply older than the publish; a miss it handles only after
+    the turn rightly goes to the origin. A judged key counts only if its last
+    GET left ahead of the grid point 75 ms after the turn (_judge_off_grid).
+
+    Negative control (scratch src edit): drop the refresh_lock_until test from
+    the re-ask condition in access_l1() and the waiter goes to the origin."""
+    tally = _ColdWaitTally(4)
+    with _cold_wait_l2_rig(ng, origin, redis, "lease", COLD_WAIT_MAX_KEYS,
+                           "cache_turbo_auto_vary off; "
+                           "cache_turbo_lock_ttl 1s;") as rig:
+        blobs = _cold_wait_prime_l2(rig, redis, 2.5)
+        for uri in tally.keys(rig.uris):
+            path = uri.removeprefix("/ab/")
+            marker = f"GET /{path} ".encode()
+            base = origin.hits_for(path)
+            rig.proxy.watch([marker])
+            waits = _cold_waits(rig)
+            time.sleep((1.15 - time.time() % 1.0) % 1.0)
+            turn = int(time.time()) + 1
+            leader = Http1Client(rig.node.port, uri)
+            rig.proxy.wait_seen(marker)
+            time.sleep(max(0.0, turn - 0.425 - time.time()))
+            with _redis_monitor(redis) as monitored:
+                sent = time.time()
+                waiter = Http1Client(rig.node.port, uri)
+                time.sleep(max(0.0, turn - 0.2 - time.time()))
+                redis.cli("DEL", lock_key(uri, "ctcw:"))
+                time.sleep(max(0.0, turn - 0.015 - time.time()))
+                redis.set_raw(l2_key(uri, "ctcw:"), blobs[uri], 60_000)
+                in_time = _cold_waits(rig) > waits and time.time() < turn
+                status, headers, body = waiter.read_response()
+                answered = time.monotonic()
+                filled_at = rig.proxy.wait_replied(marker)
+                assert leader.read_response()[0] == 200
+                gets = monitored()
+            if in_time:
+                fetched = origin.hits_for(path) - base
+                assert fetched == 1, (
+                    f"{uri}: {fetched} origin fetches, wanted the leader's "
+                    f"alone: the waiter took over an expired lease without "
+                    f"asking L2 again")
+                assert status == 200 and headers.get("x-cache") == "HIT", (
+                    f"{uri}: {status} X-Cache={headers.get('x-cache')}")
+                assert answered < filled_at, (
+                    f"{uri}: answered {answered - filled_at:.3f}s after the "
+                    f"leader's fill, not from the peer's object")
+                assert body == rig.bodies[uri], f"{uri}: not the peer's object"
+                _judge_off_grid(tally, uri, sent, gets,
+                                {l2_key(uri, "ctcw:")}, l2_key(uri, "ctcw:"))
+            else:
+                tally.count(uri, False, "not parked and published before the lease ran out")
+            redis.cli("DEL", l2_key(uri, "ctcw:"), lock_key(uri, "ctcw:"))
+        rig.node.stop()
+        rig.node.assert_clean_logs()
+
+
+def _cold_wait_prime_variant_only(
+        rig: AbortRig, redis: RedisServer,
+        headers: dict[str, str]) -> dict[str, tuple[str, bytes]]:
+    """Fill one auto-Vary variant of every URL, then take everything but the
+    variant objects out of L2 and restart the node: L2 holds the variant, no
+    node knows the marker. Returns {origin path: (L2 key, variant body)}."""
+    rig.proxy.delay = 0.0
+    paths = [uri.removeprefix("/ab/") + "?v=or" for uri in rig.uris]
+    primed = {}
+    for path in paths:
+        status, _, body = Http1Client(
+            rig.node.port, f"/ab/{path}", headers=headers).read_response()
+        assert status == 200, f"{path}: prime status {status}"
+        primed[path] = body
+
+    def objects() -> dict[str, str]:
+        found = {}
+        for key in redis.cli("KEYS", "ctcw:*").split():
+            if redis.cli("TYPE", key) != "string":
+                continue
+            blob = redis.get_raw(key) or b""
+            found.update({path: key for path, body in primed.items()
+                          if body in blob})
+        return found
+
+    assert wait_for(lambda: len(objects()) == len(paths)), \
+        f"L2 holds {objects()}, wanted one variant per URL"
+    rig.node.stop()
+    keep = objects()
+    for key in redis.cli("KEYS", "ctcw:*").split():
+        if key not in keep.values():
+            redis.cli("DEL", key)
+    rig.node.start()
+    return {path: (keep[path], body) for path, body in primed.items()}
+
+
+def _cold_wait_variant_switch_leg(ng: Nginx, origin: Origin,
+                                  redis: RedisServer) -> None:
+    """CT1213-P1: a marker that lands mid-wait moves the waiter to another key,
+    and its last L2 answer was for the old one.
+
+    L2 holds the waiter's variant but not the marker, as after the marker's
+    eviction. A slow leader for another variant holds the claim on the base key,
+    so the waiter parks there. The leader's fill lands about 25 ms past an L2
+    grid point, so the next wake (50 ms past it) looks at L1 alone, finds the
+    new marker and switches keys. It must ask L2 for that key, not the origin.
+    A key is not judged unless the waiter parked before the fill, and counts
+    only if that GET left ahead of the next grid point (_judge_off_grid).
+
+    Negative control (scratch src edit): drop the whole re-ask condition in
+    access_l1(). Dropping only its asked_key half is not enough, because the
+    new key has no stub and the takeover half then asks."""
+    lead = {"Origin": "https://lead.example"}
+    wait = {"Origin": "https://wait.example"}
+    scale = sanitizer_time_scale()
+    hold, past_grid = 0.6 * scale, 0.225
+    tally = _ColdWaitTally(3)
+    with _cold_wait_l2_rig(ng, origin, redis, "vary",
+                           COLD_WAIT_MAX_KEYS) as rig:
+        primed = _cold_wait_prime_variant_only(rig, redis, wait)
+        rig.proxy.delay = hold
+        for path in tally.keys(list(primed)):
+            variant, body_g = primed[path]
+            marker = f"GET /{path} ".encode()
+            base = origin.hits_for(path)
+            rig.proxy.watch([marker])
+            waits = _cold_waits(rig)
+            leader = Http1Client(rig.node.port, f"/ab/{path}", headers=lead)
+            fill_at = rig.proxy.wait_replied(marker)
+            time.sleep(max(0.0, fill_at - past_grid - time.monotonic()))
+            with _redis_monitor(redis) as monitored:
+                sent = time.time()
+                waiter = Http1Client(
+                    rig.node.port, f"/ab/{path}", headers=wait)
+                parked = _parked_before(rig, waits, fill_at)
+                status, headers, body = waiter.read_response()
+                gets = monitored()
+            assert leader.read_response()[0] == 200
+            if not parked:
+                tally.count(path, False, "not parked before the fill")
+                continue
+            fetched = origin.hits_for(path) - base
+            assert fetched == 1, (
+                f"{path}: {fetched} origin fetches, wanted the leader's alone: "
+                f"the waiter did not ask L2 for its own variant")
+            assert status == 200 and headers.get("x-cache") == "HIT", (
+                f"{path}: {status} X-Cache={headers.get('x-cache')}")
+            assert body == body_g, f"{path}: not the waiter's variant"
+            uri = f"/ab/{path.partition('?')[0]}"
+            _judge_off_grid(tally, path, sent, gets,
+                            {l2_key(uri, "ctcw:"), variant}, variant)
+        rig.node.stop()
+        rig.node.assert_clean_logs()
+
+
+def _cold_wait_deadline_leg(ng: Nginx, origin: Origin,
+                            redis: RedisServer) -> None:
+    """CT1213-P1: the wake on the lock_timeout deadline asks L2 once more, even
+    when timer_resolution 90ms makes it fire well past a 60 ms deadline and
+    before the first 100 ms grid point. The leader's GET and the waiter's two
+    (first pass, deadline) are counted on the server.
+
+    Negative control (scratch src edit): drop the `remaining` cap on to_l2 in
+    cold_wait() and the waiter asks only once."""
+    with _cold_wait_l2_rig(
+            ng, origin, redis, "deadline", 3,
+            "cache_turbo_auto_vary off;", "timer_resolution 90ms;",
+            "60ms") as rig:
+        rig.proxy.delay = 0.8 * sanitizer_time_scale()
+        for uri in rig.uris:
+            path = uri.removeprefix("/ab/")
+            marker = f"GET /{path} ".encode()
+            base = origin.hits_for(path)
+            rig.proxy.watch([marker])
+            gets = int(_redis_get_calls(redis))
+            leader = Http1Client(rig.node.port, uri)
+            rig.proxy.wait_seen(marker)
+            waiter = Http1Client(rig.node.port, uri)
+            assert waiter.read_response()[0] == 200
+            assert leader.read_response()[0] == 200
+            gets = int(_redis_get_calls(redis)) - gets
+            assert origin.hits_for(path) - base == 2, \
+                f"{uri}: the waiter did not give up to the origin"
+            assert gets == 3, (
+                f"{uri}: {gets} GETs, wanted 3: the leader's, the waiter's "
+                f"first and one at its deadline")
+        rig.node.stop()
+        rig.node.assert_clean_logs()
+
+
+def _cold_wait_stale_answer_leg(ng: Nginx, origin: Origin,
+                                redis: RedisServer) -> None:
+    """CT1213-P1: a marker lands while the waiter's GET for the base key is
+    still unanswered. The reply resumes it on its variant key holding the base
+    key's miss; it must ask L2 again rather than claim the fill itself. Redis
+    is paused from before an L2 grid point of the waiter until after the
+    leader's fill, so its GET spans the fill. The takeover half of the re-ask
+    in access_l1() cannot help: this pass already carries its own L2 answer.
+
+    A key is not judged unless the waiter parked before the fill, and Redis is
+    paused only after that. It counts only if the server ran the waiter's
+    base-key GET after the leader's reply was complete, and then its variant
+    GET. The one worker had stored the marker by then and sends no base-key GET
+    once it has, so the miss came back to a waiter that had already changed
+    keys. A re-poll on the grid cannot give that order: it would ask for the
+    variant in the first place.
+
+    Negative control (scratch src edit): drop the asked_key half of the re-ask
+    condition in access_l1() and the waiter goes to the origin."""
+    lead = {"Origin": "https://lead.example"}
+    wait = {"Origin": "https://wait.example"}
+    scale = sanitizer_time_scale()
+    tally = _ColdWaitTally(2)
+    with _cold_wait_l2_rig(ng, origin, redis, "inflight",
+                           COLD_WAIT_MAX_KEYS) as rig:
+        primed = _cold_wait_prime_variant_only(rig, redis, wait)
+        rig.proxy.delay = 0.8 * scale
+        for path in tally.keys(list(primed)):
+            variant, body_g = primed[path]
+            marker = f"GET /{path} ".encode()
+            base = origin.hits_for(path)
+            rig.proxy.watch([marker])
+            waits = _cold_waits(rig)
+            leader = Http1Client(rig.node.port, f"/ab/{path}", headers=lead)
+            fill_at = rig.proxy.wait_replied(marker)
+            time.sleep(max(0.0, fill_at - 0.45 * scale - time.monotonic()))
+            with _redis_monitor(redis) as monitored:
+                waiter = Http1Client(
+                    rig.node.port, f"/ab/{path}", headers=wait)
+                parked = _parked_before(rig, waits, fill_at)
+                time.sleep(max(0.0, fill_at - 0.25 * scale - time.monotonic()))
+                redis.cli("CLIENT", "PAUSE", str(int(500 * scale)), "ALL")
+                assert leader.read_response()[0] == 200
+                led = time.time()
+                status, headers, body = waiter.read_response()
+                gets = monitored()
+            if not parked:
+                tally.count(path, False, "not parked before the fill")
+                continue
+            fetched = origin.hits_for(path) - base
+            assert fetched == 1, (
+                f"{path}: {fetched} origin fetches, wanted the leader's alone: "
+                f"the waiter used the base key's L2 answer for its variant")
+            assert status == 200 and headers.get("x-cache") == "HIT", (
+                f"{path}: {status} X-Cache={headers.get('x-cache')}")
+            assert body == body_g, f"{path}: not the waiter's variant"
+            base_key = l2_key(f"/ab/{path.partition('?')[0]}", "ctcw:")
+            tally.count(
+                path, [k for at, k in gets if at > led] == [base_key, variant],
+                "no base-key GET was open across the leader's fill")
+        rig.node.stop()
+        rig.node.assert_clean_logs()
+
+
+def _cold_wait_revalidate_leg(ng: Nginx, origin: Origin,
+                              redis: RedisServer) -> None:
+    """CT1213-P1: a marker revalidation launched by a waiting request is
+    followed at once by the object GET, also when it left on a wake that was to
+    look at L1 alone. L2 holds the marker but no object; the waiter parks on its
+    variant key behind a slow leader, with a 1 s revalidation window. The
+    window counts whole seconds and a request revalidates once, so the waiter
+    is sent 125 ms before the second turns: the first wake to see the marker
+    aged is the local one, 150 ms after the park. MONITOR gives the order and
+    timing of the GETs. A key counts only if the object GET right behind the
+    revalidation left ahead of the next grid point (_ahead_of_grid), where a
+    grid wake would have sent it anyway.
+
+    Negative control (scratch src edit): drop the l2_neg_force assignment at
+    the end of access_l2_marker_consume() and a revalidation launched on a
+    local wake is followed by the object GET only on the next grid point, so
+    no key counts."""
+    wait = {"Origin": "https://wait.example"}
+    scale = sanitizer_time_scale()
+    tally = _ColdWaitTally(3)
+    with _cold_wait_l2_rig(
+            ng, origin, redis, "reval", COLD_WAIT_MAX_KEYS,
+            "cache_turbo_vary_marker_revalidate 1;",
+            lock_timeout="30s") as rig:
+        rig.proxy.delay = 0.0
+        keys = {}
+        for uri in rig.uris:
+            path = uri.removeprefix("/ab/") + "?v=or"
+            redis.cli("FLUSHDB")
+            status, _, body = Http1Client(
+                rig.node.port, f"/ab/{path}", headers=wait).read_response()
+            assert status == 200, f"{path}: prime status {status}"
+
+            def split(body: bytes = body) -> tuple[list[str], list[str]]:
+                objects, others = [], []
+                for key in redis.cli("KEYS", "ctcw:*").split():
+                    if (redis.cli("TYPE", key) != "string"
+                            or key.startswith("ctcw:lock:")):
+                        continue
+                    blob = redis.get_raw(key) or b""
+                    (objects if body in blob else others).append(key)
+                return objects, others
+
+            assert wait_for(lambda: [len(k) for k in split()] == [1, 1]), \
+                f"{path}: L2 holds {split()}, wanted the object and its marker"
+            (obj,), (mark,) = split()
+            keys[path] = (obj, mark, redis.get_raw(mark))
+        redis.cli("FLUSHDB")
+        rig.node.restart()
+        rig.proxy.delay = 1.8 * scale
+        for path in tally.keys(list(keys)):
+            obj, mark, blob = keys[path]
+            assert blob is not None
+            redis.set_raw(mark, blob, 60_000)
+            marker = f"GET /{path} ".encode()
+            base = origin.hits_for(path)
+            rig.proxy.watch([marker])
+            with _redis_monitor(redis) as monitored:
+                # The leader stamps the L1 marker early in a second.
+                time.sleep((1.15 - time.time() % 1.0) % 1.0)
+                turn = int(time.time()) + 1
+                leader = Http1Client(
+                    rig.node.port, f"/ab/{path}", headers=wait)
+                rig.proxy.wait_seen(marker)
+                time.sleep(max(0.0, turn - 0.125 - time.time()))
+                sent = time.time()
+                status, headers, _ = Http1Client(
+                    rig.node.port, f"/ab/{path}",
+                    headers=wait).read_response()
+                assert leader.read_response()[0] == 200
+                gets = [g for g in monitored() if g[0] >= sent]
+            assert origin.hits_for(path) - base == 1, \
+                f"{path}: the waiter went to the origin"
+            assert status == 200 and headers.get("x-cache") == "HIT", (
+                f"{path}: {status} X-Cache={headers.get('x-cache')}")
+            ahead = _ahead_of_grid(sent, gets, {obj})
+            tally.count(path, ahead > 1 and gets[ahead - 1][1] == mark,
+                        "no object GET right behind a revalidation between "
+                        "grid points, GETs at " + ", ".join(
+                            f"{(at - sent) * 1000:.0f}"
+                            f"{'m' if k == mark else ''}" for at, k in gets)
+                        + " ms (m: marker)")
+        rig.node.stop()
+        rig.node.assert_clean_logs()
+
+
+def _cold_wait_launch_fail_leg(ng: Nginx, origin: Origin,
+                               debug: bool) -> None:
+    """A cold waiter whose L2 GET cannot launch. The peer is the broadcast
+    address of /l2launchfail/ (connect() fails at once, no op is in flight),
+    so l2_done stays clear. The waiter's first pass tries one GET; after that
+    only the wakes on the 100 ms L2 grid may try again, never the local looks
+    at L1 between them.
+
+    Each launch attempt logs one "connect() to <peer> failed" line. The
+    lines carry no connection number, so the leader's are taken out by count:
+    its GET and lock attempt happen before the waiter is sent, and its one
+    write-through SET with the fill.
+
+    Negative control (scratch src edit, turns this leg red): drop the
+    `!ctx->waiting || ctx->l2_neg_force` condition in access_l2_get()."""
+    peer = f"127.255.255.255:{ng.port + PORT_OFFSETS['l2_launch_fail_peer']}"
+    base_site = _cold_wait_abort_site(origin)
+    site = dataclasses.replace(
+        base_site,
+        directives=base_site.directives + f"""
+            cache_turbo_auto_vary off;
+            cache_turbo_redis {peer} prefix=ctcw: timeout=250ms connect_backoff=0;""")
+    with AbortRig(ng, site, "nolaunch", 1, "debug" if debug else None) as rig:
+        uri = rig.uris[0]
+        base = origin.hits_for(f"{site.name}-")
+        anchor = rig.anchor(uri)
+        failed = f"connect() to {peer} failed"
+        leader_before = rig.node.diagnostics().count(failed)
+        assert leader_before == 2, (
+            f"{uri}: {leader_before} launch failures from the leader ahead of "
+            f"the waiter, wanted its GET and its lock")
+        sent = time.monotonic()
+        waiter = Http1Client(rig.node.port, uri)
+        parked_at = anchor.wait_parked()
+        status, headers, body = waiter.read_response()
+        elapsed = time.monotonic() - sent
+        anchor.settle()
+        assert status == 200, f"{uri}: status {status}"
+        assert headers.get("x-cache") == site.served, (
+            f"{uri}: X-Cache={headers.get('x-cache')}, wanted {site.served}")
+        assert body == rig.bodies[uri], f"{uri}: body {body!r} is not the fill"
+        anchor.assert_each_step_once()
+        rig.assert_no_origin_traffic(origin, base)
+
+        log = rig.node.diagnostics()
+        # Less the leader's SET, and the waiter's first pass.
+        retries = log.count(failed) - leader_before - 1 - 1
+        parked = anchor.times().final_reply_at - parked_at
+        # One grid point may slip on a late timer.
+        floor = max(2, int(parked / COLD_WAIT_POLL) - 1)
+        ceiling = int(elapsed / COLD_WAIT_POLL)
+        assert floor <= retries <= ceiling, (
+            f"{uri}: {retries} GET retries in a {elapsed:.3f}s request, wanted "
+            f"{floor} to {ceiling}, one per {COLD_WAIT_POLL}s")
+        if debug:
+            wakes = log.count(f'cold-miss wait wake "{uri}"')
+            assert wakes >= retries + 3, (
+                f"{uri}: {wakes} wakes for {retries} retries, so no local "
+                f"wake was there to leave the launch alone")
+        rig.node.stop()
+        rig.node.assert_clean_logs()
 
 
 def test_l2_abort_cold_wait_parks(ng: Nginx, origin: Origin) -> None:
     """The cold-wait anchor's own proof: the waiter parks on the timer, re-polls
     several times, is served the leader's fill from L1, and an L1 hit
-    afterwards neither waits nor reaches the origin."""
+    afterwards neither waits nor reaches the origin. A second
+    node then repeats the wait with an L2 whose GET cannot launch."""
     debug = binary_has_debug_log(str(ng.binary))
     site = _cold_wait_abort_site(origin)
     with AbortRig(ng, site, "parks", 1, "debug" if debug else None) as rig:
@@ -6002,6 +6697,15 @@ def test_l2_abort_cold_wait_parks(ng: Nginx, origin: Origin) -> None:
             assert waits >= 2 and wakes == waits, (
                 f"{uri}: {waits} parks and {wakes} wakes, wanted several, "
                 f"each woken once")
+            # CT1213-P1: the first look at L1 comes well before the 100 ms L2
+            # re-poll period. Read from the armed delay, not from a clock.
+            armed = re.search(
+                'cold-miss WAIT "' + re.escape(uri) + r'" poll=(\d+) ms', log)
+            assert armed, f"{uri}: no armed cold wait in the log"
+            first = int(armed[1])
+            assert first <= 20, (
+                f"{uri}: the first wake was armed {first} ms out, so a short "
+                f"fill would be served late")
 
         # Negative control: L1 now answers alone.
         waits_before = anchor.lock_waits()
@@ -6016,6 +6720,7 @@ def test_l2_abort_cold_wait_parks(ng: Nginx, origin: Origin) -> None:
         rig.assert_no_origin_traffic(origin, base)
         rig.node.stop()
         rig.node.assert_clean_logs()
+    _cold_wait_launch_fail_leg(ng, origin, debug)
 
 
 def test_l2_stale_park_resume_cold_wait(ng: Nginx, origin: Origin) -> None:
@@ -6070,7 +6775,7 @@ def test_l2_abort_cold_wait_before_first_wake(ng: Nginx, origin: Origin) -> None
     """A waiter that aborts before its first wake holds only the park
     reference, so no re-poll can hide a double finalize. The before arm needs
     only most aborts in that window; this one needs every abort there."""
-    site = _cold_wait_abort_site(origin)
+    site = _cold_wait_abort_site(origin, first_wake_on_grid=True)
     for kind in ("http1_rst", "h2_rst_stream"):
         result = run_abort_arm(ng, origin, site, kind, "before")
         assert_abort_clean(result)
@@ -6082,7 +6787,8 @@ def test_l2_abort_cold_wait_before_first_wake(ng: Nginx, origin: Origin) -> None
 
 
 def test_l2_abort_cold_wait_http1_rst_before(ng: Nginx, origin: Origin) -> None:
-    run_abort_test(ng, origin, _cold_wait_abort_site(origin), "http1_rst", "before")
+    run_abort_test(ng, origin, _cold_wait_abort_site(origin, True), "http1_rst",
+                   "before")
 
 
 def test_l2_abort_cold_wait_http1_rst_after(ng: Nginx, origin: Origin) -> None:
@@ -6094,7 +6800,8 @@ def test_l2_abort_cold_wait_http1_rst_boundary(ng: Nginx, origin: Origin) -> Non
 
 
 def test_l2_abort_cold_wait_http1_fin_before(ng: Nginx, origin: Origin) -> None:
-    run_abort_test(ng, origin, _cold_wait_abort_site(origin), "http1_fin", "before")
+    run_abort_test(ng, origin, _cold_wait_abort_site(origin, True), "http1_fin",
+                   "before")
 
 
 def test_l2_abort_cold_wait_http1_fin_after(ng: Nginx, origin: Origin) -> None:
@@ -6106,7 +6813,8 @@ def test_l2_abort_cold_wait_http1_fin_boundary(ng: Nginx, origin: Origin) -> Non
 
 
 def test_l2_abort_cold_wait_h2_rst_stream_before(ng: Nginx, origin: Origin) -> None:
-    run_abort_test(ng, origin, _cold_wait_abort_site(origin), "h2_rst_stream", "before")
+    run_abort_test(ng, origin, _cold_wait_abort_site(origin, True), "h2_rst_stream",
+                   "before")
 
 
 def test_l2_abort_cold_wait_h2_rst_stream_after(ng: Nginx, origin: Origin) -> None:
@@ -6118,7 +6826,8 @@ def test_l2_abort_cold_wait_h2_rst_stream_boundary(ng: Nginx, origin: Origin) ->
 
 
 def test_l2_abort_cold_wait_h2_close_before(ng: Nginx, origin: Origin) -> None:
-    run_abort_test(ng, origin, _cold_wait_abort_site(origin), "h2_close", "before")
+    run_abort_test(ng, origin, _cold_wait_abort_site(origin, True), "h2_close",
+                   "before")
 
 
 def test_l2_abort_cold_wait_h2_close_after(ng: Nginx, origin: Origin) -> None:

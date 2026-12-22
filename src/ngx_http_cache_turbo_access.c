@@ -69,6 +69,56 @@
  * pragma (GCC: an explicit attribute always wins over the pragma). */
 #pragma GCC visibility push(hidden)
 
+/* CT1213-P1: how soon a cold-miss waiter looks at L1 again. The delay is half
+ * the time already waited, held between these two bounds. L2 is not consulted
+ * on every look: its re-polls stay on a NGX_HTTP_CACHE_TURBO_LOCK_POLL_MS
+ * grid measured from the start of the wait. */
+#define NGX_HTTP_CACHE_TURBO_LOCAL_POLL_MIN_MS  5
+#define NGX_HTTP_CACHE_TURBO_LOCAL_POLL_MAX_MS  50
+
+/* CT1213-P1: what a cold-wait waiter remembers between two passes. Allocated
+ * with the pool cleanup of the first park and reached through
+ * ctx->cold_wait_ev.data, so it exists whenever a pass starts with
+ * ctx->waiting set. */
+typedef struct {
+    ngx_http_request_t          *r;
+    ngx_http_cache_turbo_ctx_t  *ctx;
+    ngx_msec_t                   next_l2;        /* next L2 re-poll due at   */
+    u_char                       asked_key[32];  /* key L2 last answered for */
+} ngx_http_cache_turbo_cold_wait_t;
+
+
+/* Make a cold-wait waiter consult L2 again on this or the next pass, so that a
+ * cross-node winner's write-through is picked up (per-box fills are caught by
+ * the L1 lookup itself).
+ *
+ * L13: that cross-node pickup is the ONE thing the negative memo would wrongly
+ * suppress -- we are here precisely because we expect a peer to publish the key
+ * mid-wait, which is the memo's blind spot. So force a real L2 GET
+ * (l2_neg_force) and clear the skipped-flag, rather than letting a memo armed
+ * moments ago short-circuit the wait into a guaranteed origin fetch.
+ *
+ * NGX_ERROR ("no L2 answer yet"), NOT NGX_DECLINED. Since L13-fix, NGX_DECLINED
+ * means "L2 definitively does not have this key" and is what licenses arming
+ * the negative memo. Seeding a pre-GET placeholder with it makes every
+ * cold-wait re-poll look like a fresh definitive miss: combined with the
+ * l2_neg_skipped reset, that re-arms the memo on each poll and slides
+ * l2_neg_until forward indefinitely, so a hot-but-absent key never re-consults
+ * L2. The real result overwrites this when the GET completes.
+ *
+ * Touches only the request's ctx, so it may run with the zone mutex held. */
+static ngx_inline void
+ngx_http_cache_turbo_cold_wait_ask_l2(ngx_http_cache_turbo_ctx_t *ctx)
+{
+    ctx->l2_done = 0;
+    ctx->l2_neg_skipped = 0;
+    ctx->l2_result = NGX_ERROR;
+    ctx->l2_blob = NULL;
+    ctx->l2_blob_len = 0;
+    ctx->l2_neg_force = 1;
+}
+
+
 /* Cold-miss single-flight helpers, defined at the tail of this file and called
  * from the access handler above them. Moved verbatim with their code from
  * ngx_http_cache_turbo_module.c (MAINT-SPLIT step F); they stay file-local
@@ -388,6 +438,8 @@ ngx_http_cache_turbo_access_prologue(ngx_http_request_t *r,
     ngx_http_cache_turbo_ctx_t   *ctx;
     ngx_http_cache_turbo_zone_t  *z;
 
+    ngx_http_cache_turbo_cold_wait_t  *cw;
+
     rc = ngx_http_cache_turbo_access_eligible(r, clcf);
     if (rc != NGX_OK) {
         return rc;
@@ -405,6 +457,13 @@ ngx_http_cache_turbo_access_prologue(ngx_http_request_t *r,
     z = clcf->shm_zone->data;
     *ctxp = ctx;
     *zp = z;
+
+    /* A resumed cold-wait waiter still carries the key its last L2 answer was
+     * for. Keep it for access_l1(): build_key() resets it to the base key. */
+    if (ctx->waiting) {
+        cw = ctx->cold_wait_ev.data;
+        ngx_memcpy(cw->asked_key, ctx->key_hash, 32);
+    }
 
     if (ngx_http_cache_turbo_build_key(r, clcf, ctx) != NGX_OK) {
         return NGX_ERROR;
@@ -1894,6 +1953,30 @@ ngx_http_cache_turbo_access_l1(ngx_http_request_t *r,
      * may already hold this object. The L2 GET is
      * async but logically synchronous — it parks the request and resumes it
      * when the reply lands (see ngx_http_cache_turbo_redis_get). */
+
+    /* CT1213-P1: a cold-wait waiter normally keeps its last L2 answer until the
+     * next L2 grid point. That answer is no use here in two cases, so ask again
+     * now:
+     *   - a marker that landed mid-wait moved this request to another variant
+     *     key, and the answer describes the old key;
+     *   - the fill it waited for has ended without an object, so this pass will
+     *     claim the regeneration (same test as claim_locked()). A peer may have
+     *     published since the last re-poll. A waiter that lost the cross-node
+     *     lock (lock_done) never claims, and one whose L2 answer belongs to
+     *     this very pass (l2_neg_force) has nothing newer to learn.
+     * While a marker GET is outstanding, l2_done/l2_result are the marker's and
+     * marker_consume() deals with them. */
+    if (ctx->waiting && !ctx->vary_marker_l2_tried
+        && (ngx_memcmp(((ngx_http_cache_turbo_cold_wait_t *)
+                            ctx->cold_wait_ev.data)->asked_key,
+                       ctx->key_hash, 32) != 0
+            || (!ctx->l2_neg_force && !ctx->lock_done
+                && (ctn == NULL || !ctn->refreshing
+                    || now >= ctn->refresh_lock_until))))
+    {
+        ngx_http_cache_turbo_cold_wait_ask_l2(ctx);
+    }
+
     ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
 
     /* COR-5(b): the expired-entry arm falls through to L2 rather than
@@ -2521,6 +2604,12 @@ ngx_http_cache_turbo_access_l2_marker_consume(ngx_http_request_t *r,
     ctx->l2_blob = NULL;
     ctx->l2_blob_len = 0;
 
+    /* A cold-wait waiter launches the object GET only when told to. The marker
+     * GET may have left on a wake that was to look at L1 alone. */
+    if (ctx->waiting) {
+        ctx->l2_neg_force = 1;
+    }
+
     return NGX_OK;
 }
 
@@ -2545,7 +2634,7 @@ ngx_http_cache_turbo_access_l2_neg_memo(ngx_http_request_t *r,
      * it as an L2 miss directly. Marking l2_done keeps the rest of the handler
      * (and the l2_misses metric below) on exactly the path a real miss takes,
      * so a memoed miss and a fetched miss are indistinguishable downstream. */
-    if (clcf->backend && !ctx->l2_done && !ctx->l2_neg_force
+    if (clcf->backend && !ctx->l2_done && !ctx->waiting
         && clcf->l2_negative_ttl > 0
         && clcf->l1->l2_neg_check(z, ctx->key_hash, hash) == NGX_DECLINED)
     {
@@ -2604,7 +2693,12 @@ ngx_http_cache_turbo_access_l2_get(ngx_http_request_t *r,
         return NGX_DECLINED;
     }
 
-    if (clcf->backend && !ctx->l2_done) {
+    /* A cold-wait waiter asks L2 only on a wake that cold_wait() marked as a
+     * re-poll (l2_neg_force). Its other wakes look at L1 alone, including when
+     * an earlier GET could not be launched and left l2_done clear. */
+    if (clcf->backend && !ctx->l2_done
+        && (!ctx->waiting || ctx->l2_neg_force))
+    {
         ngx_int_t  rc = clcf->backend->get(r, clcf, ctx);
         if (rc == NGX_AGAIN) {
             ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
@@ -3898,8 +3992,11 @@ ngx_http_cache_turbo_cold_wait(ngx_http_request_t *r,
 {
     ngx_msec_t       now = ngx_current_msec;
     ngx_msec_int_t   remaining;
-    ngx_msec_t       delay;
+    ngx_msec_t       delay, elapsed, to_l2;
+    ngx_uint_t       l2_due;
     ngx_int_t        sie_rc;
+
+    ngx_http_cache_turbo_cold_wait_t  *cw;
 
     if (!ctx->waiting) {
         ctx->waiting = 1;
@@ -4001,40 +4098,61 @@ ngx_http_cache_turbo_cold_wait(ngx_http_request_t *r,
         return NGX_DECLINED;
     }
 
-    /* Re-consult L2 on the next re-entry so a cross-node winner's write-through
-     * is picked up (per-box fills are caught by the L1 lookup itself).
-     *
-     * L13: that cross-node pickup is the ONE thing the negative memo would
-     * wrongly suppress -- we are here precisely because we expect a peer to
-     * publish the key mid-wait, which is the memo's blind spot. So force a real
-     * L2 GET on every cold-wait re-poll (l2_neg_force) and clear the
-     * skipped-flag, rather than letting a memo armed moments ago short-circuit
-     * the wait into a guaranteed origin fetch. */
-    ctx->l2_done = 0;
-    ctx->l2_neg_skipped = 0;
-    ctx->l2_neg_force = 1;
-    /* ⚠ NGX_ERROR ("no L2 answer yet"), NOT NGX_DECLINED. Since L13-fix,
-     * NGX_DECLINED means "L2 definitively does not have this key" and is what
-     * licenses arming the negative memo. Seeding a pre-GET placeholder with it
-     * makes every cold-wait re-poll look like a fresh definitive miss: combined
-     * with the l2_neg_skipped reset above, that re-arms the memo on each poll and
-     * slides l2_neg_until forward indefinitely, so a hot-but-absent key never
-     * re-consults L2. The real result overwrites this when the GET completes. */
-    ctx->l2_result = NGX_ERROR;
+    /* Next wake: back off from MIN to MAX, but land exactly on the next L2
+     * grid point, and on the deadline, when either comes first. Those two
+     * wakes re-consult L2; the grid keeps the number of GETs independent of
+     * how often L1 is polled. */
+    elapsed = clcf->lock_timeout - (ngx_msec_t) remaining;
+
+    delay = ngx_min(ngx_max(elapsed / 2,
+                            NGX_HTTP_CACHE_TURBO_LOCAL_POLL_MIN_MS),
+                    NGX_HTTP_CACHE_TURBO_LOCAL_POLL_MAX_MS);
+
+    to_l2 = NGX_HTTP_CACHE_TURBO_LOCK_POLL_MS
+            - elapsed % NGX_HTTP_CACHE_TURBO_LOCK_POLL_MS;
+    to_l2 = ngx_min(to_l2, (ngx_msec_t) remaining);
+
+    l2_due = (delay >= to_l2);
+    if (l2_due) {
+        delay = to_l2;
+
+    } else if (delay > to_l2 / 2) {
+        /* A look scheduled just short of the grid point would pass it if the
+         * timer fired a little late, and the L2 re-poll would slip a whole
+         * period. Look half way instead. */
+        delay = (to_l2 + 1) / 2;
+    }
+
+#if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
+    && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
+    /* The abort tests must reach a waiter before its first wake, which a few
+     * milliseconds do not allow. The variable (nginx "env" directive) holds the
+     * first park until the first grid point. */
+    if (ctx->cold_wait_ev.handler == NULL
+        && getenv("CT_TEST_COLD_FIRST_WAKE_ON_GRID") != NULL)
+    {
+        delay = to_l2;
+        l2_due = 1;
+        /* Notice level: the abort arms require this line, and they run
+         * without debug logging. */
+        ngx_log_error(NGX_LOG_NOTICE, r->connection->log, 0,
+                      "cache_turbo: TEST first cold wake held %M ms", delay);
+    }
+#endif
+
+    /* The blob of an earlier reply has been acted on; never act on it twice. */
     ctx->l2_blob = NULL;
     ctx->l2_blob_len = 0;
 
-    delay = NGX_HTTP_CACHE_TURBO_LOCK_POLL_MS;
-    if (delay > (ngx_msec_t) remaining) {
-        delay = (ngx_msec_t) remaining;
+    if (l2_due) {
+        ngx_http_cache_turbo_cold_wait_ask_l2(ctx);
+
+    } else {
+        ctx->l2_neg_force = 0;
     }
 
     if (ctx->cold_wait_ev.handler == NULL) {
         ngx_pool_cleanup_t  *cln;
-
-        ctx->cold_wait_ev.handler = ngx_http_cache_turbo_cold_wait_timeout;
-        ctx->cold_wait_ev.data = r;
-        ctx->cold_wait_ev.log = r->connection->log;
 
         /* Cancel a still-pending poll timer at request teardown. Without this,
          * a request torn down while parked here (client abort, or worker exit
@@ -4044,7 +4162,8 @@ ngx_http_cache_turbo_cold_wait(ngx_http_request_t *r,
          * same one-shot path that first arms the timer; the timeout handler runs
          * ngx_del_timer implicitly via its finalize, so a normal wake leaves
          * timer_set == 0 and the cleanup is a no-op. */
-        cln = ngx_pool_cleanup_add(r->pool, 0);
+        cln = ngx_pool_cleanup_add(r->pool,
+                                   sizeof(ngx_http_cache_turbo_cold_wait_t));
         if (cln == NULL) {
             /* Never arm the timer without its teardown cancellation: under the
              * memory exhaustion that makes this fail, a subsequent teardown is
@@ -4053,16 +4172,30 @@ ngx_http_cache_turbo_cold_wait(ngx_http_request_t *r,
             return NGX_ERROR;
         }
         cln->handler = ngx_http_cache_turbo_cold_wait_cleanup;
-        cln->data = ctx;
+
+        cw = cln->data;
+        cw->r = r;
+        cw->ctx = ctx;
+
+        ctx->cold_wait_ev.handler = ngx_http_cache_turbo_cold_wait_timeout;
+        ctx->cold_wait_ev.data = cw;
+        ctx->cold_wait_ev.log = r->connection->log;
     }
+
+    cw = ctx->cold_wait_ev.data;
+    cw->next_l2 = now + to_l2;
+
     CT_PARK_ENTER_SLOT(r, &ctx->cold_wait_ev)
     ngx_add_timer(&ctx->cold_wait_ev, delay);
     r->main->count++;
     r->write_event_handler = ngx_http_cache_turbo_parked_handler;
-    /* We are now genuinely parked: any subsequent re-entry is a re-poll, so the
-     * V-HANG-2 give-up at the top of this function may trust an
-     * l2_present_unserveable observed from here on. Never cleared. */
-    ctx->wait_polled = 1;
+    /* Parked for a real L2 re-poll: from the next re-entry on, the V-HANG-2
+     * give-up at the top of this function may trust l2_present_unserveable.
+     * A wake that only looks at L1 has learned nothing new about L2 and must
+     * not arm it. Never cleared. */
+    if (l2_due) {
+        ctx->wait_polled = 1;
+    }
     CT_PARK_TEST_STALE_COLD_WAIT(r, &ctx->cold_wait_ev)
     ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "cache_turbo: cold-miss WAIT \"%V\" poll=%M ms",
@@ -4078,11 +4211,25 @@ ngx_http_cache_turbo_cold_wait(ngx_http_request_t *r,
 static void
 ngx_http_cache_turbo_cold_wait_timeout(ngx_event_t *ev)
 {
-    ngx_http_request_t  *r = ev->data;
-    ngx_connection_t    *c = r->connection;
+    ngx_http_cache_turbo_cold_wait_t  *cw = ev->data;
+
+    ngx_http_request_t          *r = cw->r;
+    ngx_connection_t            *c = r->connection;
+    ngx_http_cache_turbo_ctx_t  *ctx = cw->ctx;
+
     CT_PARK_CHECK_SLOT(r, ev, "cold_wait")
     ngx_log_debug1(NGX_LOG_DEBUG_HTTP, c->log, 0,
                    "cache_turbo: cold-miss wait wake \"%V\"", &r->uri);
+
+    /* CT1213-P1: a wake that was to look at L1 alone can run late (busy worker,
+     * timer_resolution). If the next L2 re-poll has come due meanwhile, do it
+     * now. A wake on time changes nothing here. */
+    if (!ctx->l2_neg_force
+        && (ngx_msec_int_t) (ngx_current_msec - cw->next_l2) >= 0)
+    {
+        ngx_http_cache_turbo_cold_wait_ask_l2(ctx);
+        ctx->wait_polled = 1;
+    }
 
     ngx_http_cache_turbo_unpark(r);
     ngx_http_core_run_phases(r);
@@ -4103,16 +4250,17 @@ ngx_http_cache_turbo_parked_handler(ngx_http_request_t *r)
 
 
 /* Pool cleanup: delete a still-armed cold-wait poll timer at request teardown.
- * The timer's ev.data points at r; once the request pool is being destroyed that
- * pointer is dangling, so a timer left in the event tree would fire the handler
- * on freed memory. Deleting it here makes teardown safe on every path that
- * bypasses the normal timer wake (worker exit under cold-key churn, connection
- * reset). A normal wake already ran ngx_del_timer, so timer_set is 0 and this
- * is a no-op. */
+ * The timer's ev.data points at the wait record, which lives in the request
+ * pool; once that pool is being destroyed the pointer is dangling, so a timer
+ * left in the event tree would fire the handler on freed memory. Deleting it
+ * here makes teardown safe on every path that bypasses the normal timer wake
+ * (worker exit under cold-key churn, connection reset). A normal wake already
+ * ran ngx_del_timer, so timer_set is 0 and this is a no-op. */
 static void
 ngx_http_cache_turbo_cold_wait_cleanup(void *data)
 {
-    ngx_http_cache_turbo_ctx_t  *ctx = data;
+    ngx_http_cache_turbo_cold_wait_t  *cw = data;
+    ngx_http_cache_turbo_ctx_t        *ctx = cw->ctx;
 
     if (ctx->cold_wait_ev.timer_set) {
         ngx_del_timer(&ctx->cold_wait_ev);
@@ -4394,7 +4542,7 @@ ngx_http_cache_turbo_test_park_check_slot(ngx_http_request_t *r, void *key,
 
 
 /* The cold-wait stale-resume injection: with X-CT-Test-Stale-Park on the
- * request, its first park also fires a decoy poll timer (own event, data r)
+ * request, its first park also fires a decoy poll timer (own event, same data)
  * stamped one generation behind the live park. The check must log the alert
  * and drop it; the live timer then resumes the request as usual. A marker
  * slot keyed by `once` limits it to one decoy per request, so the alert
@@ -4451,7 +4599,7 @@ ngx_http_cache_turbo_test_park_stale_cold_wait(ngx_http_request_t *r,
         return;
     }
 
-    decoy->data = r;
+    decoy->data = ev->data;
     decoy->log = ev->log;
 
     slot = ngx_http_cache_turbo_test_park_slot_add(r, decoy);
