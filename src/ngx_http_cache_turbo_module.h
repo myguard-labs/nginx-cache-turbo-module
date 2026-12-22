@@ -3020,7 +3020,8 @@ typedef struct {
      * and re-checks L1/L2 until the winner fills the entry or lock_timeout
      * elapses. waiting marks this request as already in the wait loop (re-entry
      * must not re-claim); wait_deadline is the give-up time (ngx_current_msec
-     * clock); cold_wait_ev is the per-request poll timer (data = r). */
+     * clock); cold_wait_ev is the per-request poll timer (data = the
+     * ngx_http_cache_turbo_cold_wait_t record in access.c). */
     unsigned                 waiting:1;   /* in the cold-miss wait loop       */
     /* V-HANG-2: a cold-wait re-poll saw L2 HOLD this key but reject it as
      * unserveable (past its stored stale window). The fill we are waiting for

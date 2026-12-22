@@ -1077,7 +1077,10 @@ class FileAnchor:
             f"{len(self.closes)} times, wanted once each")
 
 
-# NGX_HTTP_CACHE_TURBO_LOCK_POLL_MS: a cold-wait waiter wakes this often.
+# NGX_HTTP_CACHE_TURBO_LOCK_POLL_MS: the grid on which a cold-wait waiter asks
+# L2 again. It looks at L1 sooner than that, first after a few milliseconds, so
+# "one COLD_WAIT_POLL before the first wake" holds only for a site that sets the
+# CT_TEST_COLD_FIRST_WAKE_ON_GRID test switch (see AbortSite.required_log).
 COLD_WAIT_POLL = 0.1
 
 
@@ -1085,7 +1088,7 @@ class ColdWaitAnchor:
     """A waiter parked on the cold-wait poll timer behind a slow leader.
 
     The waiter itself sends nothing to any backend: it parks on a timer and
-    re-checks L1 every COLD_WAIT_POLL until the leader's fill lands. So the
+    re-checks L1, at least every COLD_WAIT_POLL, until the leader's fill lands. So the
     events come from elsewhere:
 
         leader        a clean HTTP/1 client for the same key, started here. Its
@@ -1097,7 +1100,8 @@ class ColdWaitAnchor:
                       count++ and the timer. Polling brackets the park between
                       the start of the last poll that had not moved and the end
                       of the first that had.
-        first wake    one poll after the park. Bracketed the same way, so
+        first wake    one poll after the park when the test switch holds it
+                      there, sooner otherwise. Bracketed the same way, so
                       "before" must land before the earliest possible wake and
                       "after" after the latest.
         final reply   the leader's reply released to nginx: the fill. The
@@ -1171,7 +1175,7 @@ class ColdWaitAnchor:
 
     def earliest_wake(self) -> float:
         """The first moment the park can end by itself: one poll after the
-        earliest the waiter could have parked."""
+        earliest the waiter could have parked, given the test switch."""
         return self.park_lo + COLD_WAIT_POLL
 
     def times(self) -> ParkTimes:
@@ -1672,6 +1676,9 @@ class AbortSite:
                  location the anchor reads. {proxy_port} is replaced as in
                  `directives`; nothing else is, so its braces stay literal.
     main_extra   config added at the main level, e.g. a thread_pool
+    required_log a regex the node's log must match at least once per judged
+                 key after an abort arm: the proof that a test switch the
+                 arm's timing depends on really took effect. Empty: none.
     origin_hits  requests per key the origin is expected to see during an arm
     method       request method; the admin purges are POSTs
     target       uri -> the request target actually sent. None sends the uri
@@ -1695,6 +1702,7 @@ class AbortSite:
     proxy_delay: float | None = None
     server_extra: str = ""
     main_extra: str = ""
+    required_log: str = ""
     origin_hits: int = 0
     method: str = "GET"
     target: Callable[[str], str] | None = None
@@ -2044,6 +2052,13 @@ def run_abort_arm(ng: Nginx, origin: Origin, site: AbortSite, kind: str,
         result = ArmResult(arm, landings, rig.node.fatal_lines() + held, gaps)
         print(f"abort-arm {result.describe()}", flush=True)
         if not result.fatal:
+            # getattr: the accounting tests drive this with a bare stand-in site.
+            needed = getattr(site, "required_log", "")
+            if needed:
+                seen = len(re.findall(needed, rig.node.diagnostics()))
+                assert seen >= len(rig.uris), (
+                    f"{arm}: {seen} log lines match {needed!r}, wanted "
+                    f"{len(rig.uris)}: the arm's test switch did not take effect")
             rig.assert_no_origin_traffic(origin, base)
             _check_stimulus(result, timing)
         return result

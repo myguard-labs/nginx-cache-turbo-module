@@ -82,6 +82,14 @@ class Paths(unittest.TestCase):
         )
         self.assertIsNotNone(match)
         self.assertIn("ngx_add_timer", wait)
+        floor = re.search(
+            r"^#define\s+NGX_HTTP_CACHE_TURBO_LOCAL_POLL_MIN_MS\s+(\d+)",
+            source("access.c"),
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(floor, "Cold wait has no local first-poll floor")
+        self.assertLess(int(floor[1]), 100)
+        self.assertIn("NGX_HTTP_CACHE_TURBO_LOCAL_POLL_MIN_MS", wait)
         if int(match[1]) >= 100:
             self.assertNotIn(
                 "delay = NGX_HTTP_CACHE_TURBO_LOCK_POLL_MS;",
