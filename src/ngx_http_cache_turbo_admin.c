@@ -9,6 +9,7 @@
  */
 
 #include "ngx_http_cache_turbo_module.h"
+#include "ngx_http_cache_turbo_internal.h"
 #include "ngx_http_cache_turbo_stats_schema.h"
 #include "ngx_http_cache_turbo_negotiate.h"
 
@@ -522,7 +523,11 @@ ngx_http_cache_turbo_admin_purge_key(ngx_http_request_t *r,
     uint32_t   hash;
 
     /* SEC-2: must match build_key's digest so ?key=<rendered key>
-     * resolves to the same slot. */
+     * resolves to the same slot, so the key text is escaped as it is there. */
+    if (ngx_http_cache_turbo_key_escape(r->pool, arg) != NGX_OK) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
     if (ngx_http_cache_turbo_digest(arg->data, arg->len, key_hash) != NGX_OK) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }

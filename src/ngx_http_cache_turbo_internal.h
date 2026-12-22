@@ -606,9 +606,9 @@ ngx_int_t ngx_http_cache_turbo_redis_scan_del(ngx_http_request_t *r,
 #define NGX_HTTP_CACHE_TURBO_VARY_ORIGIN    0x8
 
 /* Worst-case suffix bytes: "\x1Fae=identity" (12) + "\x1Fdev=desktop" (12). The
- * delimiter is the raw 0x1F (US) byte, which a query string can never contain
- * (clients percent-encode control bytes), so the suffix cannot collide with a
- * real arg value. */
+ * delimiter is the raw 0x1F (US) byte. A key built from decoded values can hold
+ * it too; ngx_http_cache_turbo_key_escape() covers that and leaves this suffix
+ * form as it is. */
 #define NGX_HTTP_CACHE_TURBO_VARY_SUFFIX_MAX  32
 
 /* R3-1: default cap on the number of kept (post-strip) query params
@@ -1404,6 +1404,9 @@ ngx_uint_t ngx_http_cache_turbo_breaker_from_origin(ngx_uint_t upstream,
 ngx_uint_t ngx_http_cache_turbo_breaker_is_origin_failure(ngx_uint_t status);
 ngx_uint_t ngx_http_cache_turbo_breaker_should_record(ngx_uint_t served,
     ngx_uint_t from_origin, ngx_uint_t is_main, ngx_uint_t threshold);
+/* Make a rendered key text safe to frame (0x1f); see module.c. build_key() and
+ * the admin ?key= purge must both use it, or their digests differ. */
+ngx_int_t ngx_http_cache_turbo_key_escape(ngx_pool_t *pool, ngx_str_t *key);
 ngx_int_t ngx_http_cache_turbo_build_key(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx);
 void ngx_http_cache_turbo_emit_surrogate_key(ngx_http_request_t *r,

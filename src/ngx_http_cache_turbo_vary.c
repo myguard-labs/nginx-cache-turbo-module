@@ -462,9 +462,9 @@ ngx_http_cache_turbo_device_class(ngx_http_request_t *r)
 
 /* Write the Vary suffix selected by the loc_conf bitmask into buf (>= MAX) and
  * return its byte length. Buckets are emitted in a FIXED order (ae then dev)
- * regardless of the directive's token order, so the key is deterministic. The
- * 0x1F (US) delimiter can never appear in a query string, so the suffix cannot
- * collide with a real arg value. Returns 0 when vary is UNSET/off. */
+ * regardless of the directive's token order, so the key is deterministic.
+ * build_key() escapes 0x1F (US) in the key text but leaves this "ae=" / "dev="
+ * form as it is (key_escape in module.c). Returns 0 when vary is UNSET/off. */
 size_t
 ngx_http_cache_turbo_vary_suffix(ngx_http_request_t *r, ngx_int_t vary,
     u_char *buf)
@@ -637,9 +637,11 @@ ngx_http_cache_turbo_lang_class(ngx_http_request_t *r,
  * device, and language (see lang_class) are all bucketed to a class;
  * origin alone folds its raw value (CORS security boundary — see lang_class's
  * docstring for why LANG is classed but ORIGIN is not). 0x1F (US) separates the
- * parts. md5 fills the low 16 bytes; the high 16 are zeroed first (the slot
- * layout matches build_key, so a base and a variant only ever differ by the
- * folded bytes). */
+ * parts. It can appear in a key built from decoded values, so build_key()
+ * escapes it there (key_escape in module.c) and the suffix cannot collide with
+ * the base material. md5 fills the low 16 bytes; the high 16 are zeroed first
+ * (the slot layout matches build_key, so a base and a variant only ever differ
+ * by the folded bytes). */
 ngx_int_t
 ngx_http_cache_turbo_variant_hash(ngx_http_request_t *r, ngx_str_t *base,
     ngx_int_t bits, ngx_uint_t gen, u_char out[32])

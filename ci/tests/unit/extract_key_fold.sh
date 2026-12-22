@@ -13,6 +13,9 @@
 #                                         cookie (S231-PERF-KEYFOLD)
 #                                         (the last three stay in
 #                                         ../../../src/ngx_http_cache_turbo_module.c)
+#   ngx_http_cache_turbo_key_esc_needed,
+#   ngx_http_cache_turbo_key_escape       0x1f escaping of the base key text
+#                                         (module.c, with its two defines)
 #
 # S231-PERF-KEYFOLD replaced the old per-cookie realloc-and-copy-the-whole-key
 # with a two-pass size-then-append over a single allocation. The digest that
@@ -93,5 +96,29 @@ if [ "$(grep -c 'ngx_pnalloc' "$OUT")" -ne 1 ]; then
     rm -f "$OUT"
     exit 1
 fi
+
+# The key escape comes after the guard above: its own ngx_pnalloc is not part
+# of the fold. The two KEY_ESC defines are taken from the source so that the
+# test always runs the shipped width.
+defines="$(grep -E '^#define NGX_HTTP_CACHE_TURBO_KEY_ESC(_LEN)? ' "$SRC" || true)"
+if [ "$(printf '%s\n' "$defines" | grep -c '^#define')" -ne 2 ]; then
+    echo "✗ failed to extract the two KEY_ESC defines from $SRC" >&2
+    rm -f "$OUT"
+    exit 1
+fi
+printf '%s\n\n' "$defines" >> "$OUT"
+
+for fn in \
+    ngx_http_cache_turbo_key_esc_needed \
+    ngx_http_cache_turbo_key_escape
+do
+    body="$(extract_fn "$fn" "$SRC")"
+    if [ -z "$body" ]; then
+        echo "✗ failed to extract $fn from $SRC" >&2
+        rm -f "$OUT"
+        exit 1
+    fi
+    printf '%s\n' "$body" >> "$OUT"
+done
 
 echo "✓ extracted key-fold functions → $(basename "$OUT")"

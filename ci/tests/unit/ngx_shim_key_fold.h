@@ -43,6 +43,8 @@ typedef unsigned char   u_char;
 
 #define ngx_inline  inline
 #define ngx_memcpy(dst, src, n)   memcpy((dst), (src), (n))
+#define ngx_memcmp(a, b, n)       memcmp((a), (b), (n))
+#define ngx_memset(buf, c, n)     memset((buf), (c), (n))
 #define ngx_cpymem(dst, src, n)   (((u_char *) memcpy((dst), (src), (n))) + (n))
 
 typedef struct {
@@ -68,7 +70,7 @@ ngx_shim_alloc(ngx_pool_t *pool, size_t size)
     void  *p;
 
     if (pool->used + size > NGX_SHIM_POOL_SIZE) {
-        fprintf(stderr, "shim pool exhausted (%zu + %zu > %d)\n",
+        (void) fprintf(stderr, "shim pool exhausted (%zu + %zu > %d)\n",
                 pool->used, size, NGX_SHIM_POOL_SIZE);
         abort();
     }
@@ -78,15 +80,24 @@ ngx_shim_alloc(ngx_pool_t *pool, size_t size)
     return p;
 }
 
+/* Set to make ngx_pnalloc return NULL, as an exhausted nginx pool would. */
+static int  ngx_shim_pnalloc_fail;
+
 static void *
 ngx_pnalloc(ngx_pool_t *pool, size_t size)
 {
+    if (ngx_shim_pnalloc_fail) {
+        return NULL;
+    }
+
     return ngx_shim_alloc(pool, size);
 }
 
 static void *
 ngx_palloc(ngx_pool_t *pool, size_t size)
 {
+    /* Aligned like nginx: only ngx_pnalloc hands out odd addresses. */
+    pool->used = (pool->used + 15) & ~(size_t) 15;
     return ngx_shim_alloc(pool, size);
 }
 
@@ -170,7 +181,7 @@ static void
 ngx_shim_last_log_mark(ngx_shim_log_t *log)
 {
     (void) log;
-    snprintf(ngx_shim_last_log, sizeof(ngx_shim_last_log), "logged");
+    (void) snprintf(ngx_shim_last_log, sizeof(ngx_shim_last_log), "logged");
 }
 
 /* ---- the REAL digest, via EVP --------------------------------------------

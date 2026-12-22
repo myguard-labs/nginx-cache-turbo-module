@@ -79,6 +79,17 @@ def run_all(ng: Nginx, origin: Origin,
     test_malformed_get_body_framing_rejected_before_cache(ng, origin)
     test_origin_target_identity_never_cross_served(ng, origin)  # HG-DIFF-ORIGIN-IDENTITY
     test_native_stack_origin_target_identity(ng, origin)  # HG-DIFF-NATIVE-STACK
+    test_key_delim_language_variant(ng)
+    test_key_delim_device_variant(ng)
+    test_key_delim_vary_marker(ng)
+    test_key_delim_purge(ng)
+    test_key_delim_admin_key_purge(ng)
+    test_key_delim_header_value(ng)
+    test_key_delim_literal_percent_distinct(ng)
+    if redis is not None:
+        test_key_delim_l2_names(ng, redis)
+    if ng.fault_injection:
+        test_key_delim_alloc_failure(ng)
     test_compressed_edge_identity_capture(ng)
     test_header_fidelity(ng)
     test_downstream_charset_conversion_repeats_on_hit(ng)

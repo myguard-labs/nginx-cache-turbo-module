@@ -10,6 +10,8 @@ typedef intptr_t       ngx_int_t;
 typedef uintptr_t      ngx_uint_t;
 typedef unsigned char  u_char;
 
+#define ngx_inline                       inline
+
 #define NGX_OK                           0
 #define NGX_ERROR                       -1
 #define NGX_HTTP_INTERNAL_SERVER_ERROR 500
@@ -19,8 +21,10 @@ typedef struct {
     u_char  *data;
 } ngx_str_t;
 
+typedef struct { int unused; } ngx_pool_t;
+
 typedef struct ngx_http_request_s ngx_http_request_t;
-struct ngx_http_request_s { int unused; };
+struct ngx_http_request_s { ngx_pool_t *pool; };
 
 typedef struct ngx_http_cache_turbo_zone_s ngx_http_cache_turbo_zone_t;
 struct ngx_http_cache_turbo_zone_s { int unused; };
@@ -42,6 +46,24 @@ struct ngx_http_cache_turbo_loc_conf_s {
 };
 
 extern int ngx_test_digest_fail;
+extern int ngx_test_escape_fail;
+/* When .data is set, the escape stub rewrites the key to this text. */
+extern ngx_str_t ngx_test_escaped;
+extern ngx_pool_t *ngx_test_escape_pool;
+
+/* Stand-in for the module's key escape; test_key_fold.c runs the real one. */
+static ngx_inline ngx_int_t
+ngx_http_cache_turbo_key_escape(ngx_pool_t *pool, ngx_str_t *key)
+{
+    ngx_test_escape_pool = pool;
+    if (ngx_test_escape_fail) {
+        return NGX_ERROR;
+    }
+    if (ngx_test_escaped.data != NULL) {
+        *key = ngx_test_escaped;
+    }
+    return NGX_OK;
+}
 
 static ngx_int_t
 ngx_http_cache_turbo_digest(const void *data, size_t len, u_char out[32])

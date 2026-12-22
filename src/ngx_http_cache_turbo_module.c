@@ -1014,6 +1014,98 @@ ngx_http_cache_turbo_key_fold_all(ngx_http_request_t *r,
 }
 
 
+/*
+ * 0x1f is the module's own framing byte. It opens a folded key cookie (tag plus
+ * a 4-byte name length, below) and every suffix vary.c hashes after the base
+ * key: "gen=" (variants), "varymark" (the vary marker) and "varidx" (the
+ * variant index). A key built from a decoded variable can hold that byte too: a
+ * client writes %1F in the path and $uri carries it raw. Left alone, such a base
+ * key could spell out the variant, marker or cookie-folded key of another page.
+ *
+ * So a 0x1f in the key text is written as 0x1f followed by four more. Read as a
+ * fold, that is a cookie name of 0x1f1f1f1f bytes in either byte order; nginx
+ * caps a configuration token at 4096, so no fold produces it, and it is not the
+ * start of a suffix either. Doubling the byte would be shorter but not enough:
+ * the tag of a fold with a 31-byte cookie name is followed by 0x1f as well.
+ *
+ * One form stays as it is: 0x1f before "ae=" or "dev=", which is how
+ * $cache_turbo_normalized_args appends its cache_turbo_normalize_vary buckets.
+ * No fold or base-key suffix starts that way, so it is not ambiguous, and
+ * escaping it would drop every stored entry of those sites on upgrade.
+ *
+ * The result can be read back in only one way, so different key texts stay
+ * different, and a key without the byte is returned untouched (same digest, no
+ * allocation). key->data may be shared configuration memory: never written.
+ */
+#define NGX_HTTP_CACHE_TURBO_KEY_ESC      0x1f
+#define NGX_HTTP_CACHE_TURBO_KEY_ESC_LEN  5
+
+
+/* p is the byte after a 0x1f in the key text. */
+static ngx_inline ngx_uint_t
+ngx_http_cache_turbo_key_esc_needed(u_char *p, u_char *last)
+{
+    if (last - p >= 3 && ngx_memcmp(p, "ae=", 3) == 0) {
+        return 0;
+    }
+
+    return !(last - p >= 4 && ngx_memcmp(p, "dev=", 4) == 0);
+}
+
+
+ngx_int_t
+ngx_http_cache_turbo_key_escape(ngx_pool_t *pool, ngx_str_t *key)
+{
+    size_t   n;
+    u_char  *k, *last, *p, *w;
+
+    if (key->len == 0) {
+        return NGX_OK;
+    }
+
+    last = key->data + key->len;
+    n = 0;
+
+    for (p = key->data;
+         (p = memchr(p, NGX_HTTP_CACHE_TURBO_KEY_ESC,
+                     (size_t) (last - p))) != NULL;
+         /* void */ )
+    {
+        p++;
+        n += ngx_http_cache_turbo_key_esc_needed(p, last);
+    }
+
+    if (n == 0) {
+        return NGX_OK;
+    }
+
+    k = ngx_pnalloc(pool,
+                    key->len + n * (NGX_HTTP_CACHE_TURBO_KEY_ESC_LEN - 1));
+    if (k == NULL) {
+        return NGX_ERROR;
+    }
+
+    w = k;
+
+    for (p = key->data; p < last; /* void */ ) {
+        *w++ = *p;
+
+        if (*p++ == NGX_HTTP_CACHE_TURBO_KEY_ESC
+            && ngx_http_cache_turbo_key_esc_needed(p, last))
+        {
+            ngx_memset(w, NGX_HTTP_CACHE_TURBO_KEY_ESC,
+                       NGX_HTTP_CACHE_TURBO_KEY_ESC_LEN - 1);
+            w += NGX_HTTP_CACHE_TURBO_KEY_ESC_LEN - 1;
+        }
+    }
+
+    key->data = k;
+    key->len = (size_t) (w - k);
+
+    return NGX_OK;
+}
+
+
 /* Build the cache key string and its hash into the request ctx. */
 ngx_int_t
 ngx_http_cache_turbo_build_key(ngx_http_request_t *r,
@@ -1050,6 +1142,12 @@ ngx_http_cache_turbo_build_key(ngx_http_request_t *r,
         ctx->cache_key.len = klen;
     }
 
+    /* Both arms: current cores refuse control bytes in the request line and in
+     * Host, but nothing here should depend on that. */
+    if (ngx_http_cache_turbo_key_escape(r->pool, &ctx->cache_key) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
     /*
      * Preset key cookies (tier 3): fold the VALUE of a preset's key cookie into
      * the key, so segment variants (Magento's customer group / currency / store
@@ -1068,7 +1166,8 @@ ngx_http_cache_turbo_build_key(ngx_http_request_t *r,
      * 0x1f inside header field values (only SP/CR/LF/NUL are special in
      * ngx_http_parse_header_line) — so a plain delimiter WOULD be forgeable from
      * the request. The 4-byte lengths are memcpy'd, not text, so they are not
-     * confusable with content either. Including the name keeps two presets'
+     * confusable with content either. Where the base key ends is settled by
+     * the escape above. Including the name keeps two presets'
      * key cookies from ever producing the same fold from different cookies.
      */
     {

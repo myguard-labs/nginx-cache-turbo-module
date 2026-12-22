@@ -70,7 +70,8 @@ class CallerOutcomeTests(unittest.TestCase):
         # test_bypass_flood_counts_match_origin; WS-CONF-ERR-ECHO-CAP adds
         # test_warm_sitemap_long_value_reason_visible; WS-PATH-READ-THREAD-RUNTIME
         # adds test_warm_sitemap_path_read_off_loop; CT1213-C1 adds 6 auto-Vary
-        # language tests, 651 -> 657.
+        # language tests, 651 -> 657;
+        # CT-KEY-DELIM-URI adds 9 key delimiter tests, 657 -> 666.
         stats_roots = (
             "test_admin_wire_contract",
             "test_admin_stats_capacity",
@@ -83,12 +84,12 @@ class CallerOutcomeTests(unittest.TestCase):
         )
         for name in stats_roots:
             self.assertEqual(full.count(name), 1, name)
-        self.assertEqual(len([name for name in full if name not in stats_roots]), 657)
-        # CI-ASAN-DEEP-SPLIT (c1274): PR ASan runs the 386-root prefix before
+        self.assertEqual(len([name for name in full if name not in stats_roots]), 666)
+        # CI-ASAN-DEEP-SPLIT (c1274): PR ASan runs the 395-root prefix before
         # run_all's `if full_roster:` block; test_l2_outcome_counters is in the
-        # moved tail, so the pr non-stats count is 386 - 7 = 379.
-        self.assertEqual(len(pr), 386)
-        self.assertEqual(len([name for name in pr if name not in stats_roots]), 379)
+        # moved tail, so the pr non-stats count is 395 - 7 = 388.
+        self.assertEqual(len(pr), 395)
+        self.assertEqual(len([name for name in pr if name not in stats_roots]), 388)
 
     def test_manifest_rejects_unsupported_inactive_branch(self):
         source = b"def run_all():\n    if redis is not None:\n        arbitrary()\n"
