@@ -2810,7 +2810,7 @@ def test_key_delim_l2_names(ng: Nginx, redis: RedisServer) -> None:
             # tag, name length, value length (native uint32), name, value
             ("/l2c/a%1Fb", {"Cookie": "seg=blue"},
              "/l2c/a" + "\x1f" * 5 + "b\x1f"
-             + struct.pack("=II", 3, 4).decode("ascii") + "segblue"),
+             + struct.pack("<II", 3, 4).decode("ascii") + "segblue"),
         )
         for path, headers, text in cases:
             _kd_prime(node.port, path, headers)
