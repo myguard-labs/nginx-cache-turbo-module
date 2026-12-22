@@ -1,6 +1,6 @@
 /*
  * libFuzzer harness for the origin Cache-Control / Surrogate-Control parser:
- * cc_token, cc_has, cc_parse_delta, cc_delta and cc_delta_all.
+ * cc_token, cc_has, cc_parse_delta and cc_delta.
  *
  * Why this target: the response header values are attacker-controlled bytes
  * from the origin. The tokenizer walks them with pointer arithmetic around a
@@ -11,26 +11,17 @@
  * overflow.
  *
  * Input layout:
- *   byte 0       directive selector (index into kNames) | bit 7: header name
- *                (0 = Cache-Control, 1 = Surrogate-Control)
- *   bytes 1..    header field-line values separated by 0xFF. The first byte
- *                of each field-line is a tag: low 2 bits pick the stored key
- *                (Cache-Control, Surrogate-Control, "cache-CONTROL", X-Other),
- *                bit 2 clears the table hash (a deleted element). The rest is
- *                the value. Field-lines are spread over list parts of 3
- *                elements so the part->next walk is exercised.
+ *   byte 0       directive selector (low 7 bits, index into kNames).
+ *   bytes 1..    field values separated by 0xFF. The first byte of each
+ *                nonempty field is reserved to keep existing inputs readable.
  *
- * Oracle (independent reference model written below, not a copy of the
- * production code; contract read from the source comments of
- * cc_parse_delta / cc_delta / cc_delta_all):
+ * Oracle (independent reference model for the production parser contract):
  *   - cc_parse_delta: one optional surrounding quote pair, then 1+ ASCII
  *     digits and nothing else -> the decimal value, saturating at
  *     NGX_MAX_TIME_T_VALUE; anything else (empty, sign, space, escape,
  *     digit-prefixed junk) -> -1, the only negative result.
  *   - cc_token/cc_has/cc_delta: the first full-token, case-insensitive match
  *     of the directive; cc_delta is -1 when absent/bare/empty-valued.
- *   - cc_delta_all: the first field-line (hash != 0, key equal ignoring case)
- *     whose cc_delta is >= 0, else -1.
  *
  * Bodies are sliced by extract_cache_control.sh into
  * generated_cache_control.inc. Build: ci/fuzz/build.sh.
@@ -168,106 +159,49 @@ dup_exact(const uint8_t *s, size_t n)
     return b;
 }
 
-#define PART_ELTS  3
 #define MAX_LINES  1100
-
-typedef struct {
-    ngx_list_part_t  part;
-    ngx_table_elt_t  elts[PART_ELTS];
-} fuzz_part_t;
 
 int
 LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
-    static const char *const kKeys[4] = {
-        "Cache-Control", "Surrogate-Control", "cache-CONTROL", "X-Other"
-    };
-    const char     *hname, *name;
-    size_t          hnlen, nlen, pos, nlines = 0, nparts = 0, i;
-    fuzz_part_t    *parts[MAX_LINES / PART_ELTS + 2];
-    u_char         *bufs[2 * MAX_LINES];
-    size_t          nbufs = 0;
-    ngx_list_t      list;
-    ngx_table_elt_t lines[MAX_LINES];
-    time_t          got;
-    long long       want;
+    const char  *name;
+    size_t       nlen, pos, nlines = 0, i;
+    ngx_str_t    lines[MAX_LINES];
+    time_t       got;
+    long long    want;
 
     if (size < 1) {
         return 0;
     }
     name = kNames[(data[0] & 0x7f) % NNAMES];
     nlen = strlen(name);
-    hname = (data[0] & 0x80) ? "Surrogate-Control" : "Cache-Control";
-    hnlen = strlen(hname);
     data++;
     size--;
 
-    /* Split into field-lines. */
+    /* Keep the established input framing for the checked-in corpus. */
     pos = 0;
     while (nlines < MAX_LINES) {
-        size_t        end = pos;
-        const uint8_t *chunk = data + pos;
-        uint8_t        tag = 0;
-        size_t         clen, vstart = 0;
-        const char    *key;
-        ngx_table_elt_t *e = &lines[nlines];
+        size_t      end = pos;
+        ngx_str_t  *line = &lines[nlines++];
 
         while (end < size && data[end] != 0xFF) {
             end++;
         }
-        clen = end - pos;
-        if (clen > 0) {
-            tag = chunk[0];
-            vstart = 1;
+        if (pos < end) {
+            pos++;  /* reserved field tag */
         }
-        key = kKeys[tag & 3];
-        e->hash = (tag & 4) ? 0 : 1;
-        e->key.len = strlen(key);
-        e->key.data = dup_exact((const uint8_t *) key, e->key.len);
-        bufs[nbufs++] = e->key.data;
-        e->value.len = clen - vstart;
-        e->value.data = dup_exact(chunk + vstart, e->value.len);
-        bufs[nbufs++] = e->value.data;
-        nlines++;
-        if (end >= size) {
+        line->len = end - pos;
+        line->data = dup_exact(data + pos, line->len);
+
+        if (end == size) {
             break;
         }
         pos = end + 1;
     }
 
-    /* Build the chained list: every part is heap-allocated; the head part
-     * header is copied into list.part (as ngx_list_init does in place). */
-    memset(&list, 0, sizeof(list));
-    {
-        ngx_list_part_t *prev = NULL;
-
-        for (i = 0; i < nlines; i += PART_ELTS) {
-            fuzz_part_t *fp = (fuzz_part_t *) calloc(1, sizeof(*fp));
-            size_t       k, m = nlines - i < PART_ELTS ? nlines - i : PART_ELTS;
-
-            if (fp == NULL) {
-                abort();
-            }
-            for (k = 0; k < m; k++) {
-                fp->elts[k] = lines[i + k];
-            }
-            fp->part.elts = fp->elts;
-            fp->part.nelts = m;
-            parts[nparts++] = fp;
-            if (prev == NULL) {
-                list.part = fp->part;
-                prev = &list.part;
-            } else {
-                prev->next = &fp->part;
-                prev = &fp->part;
-            }
-        }
-        list.last = prev;
-    }
-
     /* Per-value checks over every line. */
     for (i = 0; i < nlines; i++) {
-        u_char       *v = lines[i].value.data, *e = v + lines[i].value.len;
+        u_char       *v = lines[i].data, *e = v + lines[i].len;
         u_char       *cur = v, *q;
         size_t        vlen, steps = 0;
         ngx_int_t     valued = -1;
@@ -320,7 +254,7 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                     break;
                 }
                 if (cur < v || cur > e || q < v || q > e
-                    || ++steps > lines[i].value.len + 1
+                    || ++steps > lines[i].len + 1
                     || q != nrv || vlen != nrvlen || valued != nreq
                     || cur != v + rpos + rres)
                 {
@@ -337,42 +271,16 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         }
 
         /* parse_delta directly on the raw value: contract is -1 or >= 0. */
-        got = ngx_http_cache_turbo_cc_parse_delta(v, lines[i].value.len);
+        got = ngx_http_cache_turbo_cc_parse_delta(v, lines[i].len);
         if (got < -1 || (long long) got != ref_delta_value(v,
-                                                           lines[i].value.len))
+                                                           lines[i].len))
         {
             TRAP();
         }
     }
 
-    /* delta_all reference: first matching, hashed, key-equal line with
-     * delta >= 0. */
-    want = -1;
     for (i = 0; i < nlines; i++) {
-        long long  t;
-
-        if (lines[i].hash == 0 || lines[i].key.len != hnlen
-            || strncasecmp((const char *) lines[i].key.data, hname, hnlen) != 0)
-        {
-            continue;
-        }
-        t = ref_delta(lines[i].value.data,
-                      lines[i].value.data + lines[i].value.len, name);
-        if (t >= 0) {
-            want = t;
-            break;
-        }
-    }
-    got = ngx_http_cache_turbo_cc_delta_all(&list, hname, hnlen, name, nlen);
-    if (got < -1 || (long long) got != want) {
-        TRAP();
-    }
-
-    for (i = 0; i < nbufs; i++) {
-        free(bufs[i]);
-    }
-    for (i = 0; i < nparts; i++) {
-        free(parts[i]);
+        free(lines[i].data);
     }
     return 0;
 }

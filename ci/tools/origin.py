@@ -198,6 +198,8 @@ class Origin:
         # places as _path_hits, so it is exact.
         self._method_hits: collections.Counter[tuple[str, str]] = collections.Counter()
         self._lock = threading.Lock()
+        # (path, status) counts for the "dec304" conditional origin, under _lock
+        self.dec304_hits: collections.Counter[tuple[str, int]] = collections.Counter()
         # SWR-LIFECYCLE: one-shot, path-scoped coordination for a background
         # refresh that must be in flight when its stale-reading parent is
         # disconnected. The handler consumes an arm before waiting, so the
@@ -1134,6 +1136,33 @@ class Origin:
                     except BrokenPipeError:
                         pass
                     return True, None
+                if "dec304" in self.path:
+                    # CT1213-H2b: a conditional origin that counts 200 and 304
+                    # answers per path. "reqhdr" omits the required header on
+                    # the 304; "targeted" sets the TTL in CDN-Cache-Control.
+                    status = (304 if self.headers.get("If-None-Match")
+                              == '"dec304etag"' else 200)
+                    with origin._lock:
+                        origin.dec304_hits[self.path, status] += 1
+                    body = f"gen-{n} dec304\n".encode()
+                    self.send_response(status)
+                    self.send_header("ETag", '"dec304etag"')
+                    if "targeted" in self.path:
+                        self.send_header("CDN-Cache-Control", "max-age=2")
+                        self.send_header("Cache-Control", "max-age=60")
+                    else:
+                        self.send_header("Cache-Control", "max-age=2")
+                    if status == 200:
+                        if "reqhdr" in self.path:
+                            self.send_header("X-Opt", "yes")
+                        self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    if status == 200:
+                        try:
+                            self.wfile.write(body)
+                        except BrokenPipeError:
+                            pass
+                    return True, None
                 if "vld304" in self.path:
                     # P1-4 safety probe: behave like a REAL conditional origin
                     # -- answer 304 (no body) whenever the request carries the
@@ -1147,6 +1176,8 @@ class Origin:
                     if self.headers.get("If-None-Match") == '"vld304etag"':
                         self.send_response(304)
                         self.send_header("ETag", '"vld304etag"')
+                        if "vld304-sie" in self.path:
+                            self.send_header("Cache-Control", "stale-if-error=30")
                         self.end_headers()
                         return True, None
                     body = f"gen-{n} vld304\n".encode()

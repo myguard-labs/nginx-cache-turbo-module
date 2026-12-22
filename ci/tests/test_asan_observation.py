@@ -88,15 +88,17 @@ import test_runtime_base as base
 # registered test: 656 -> 657.
 # CT1213-H5 registers test_conditional_inm_mismatch_beats_ims: 657 -> 658.
 # CT1213 crash-route removes one PR root: 658 -> 657.
+# CT1213-H2b registers test_sie_added_on_304 and test_declined_304_refresh in
+# both tiers: 657 -> 659.
 ROSTER = {
-    "count": 657,
-    "sha256": "c185340589bde1268bada653063629883c41ecb8e403fcab8c2f40529d4e3ca6",
+    "count": 659,
+    "sha256": "fd12953a0b84eb880f28126a10568f08a0c01b9f7ab647b50dc295375c7b1f91",
 }
-# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-384, the prefix before
+# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-386, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.
 ROSTER_PR = {
-    "count": 384,
-    "sha256": "00fa8e94b17b7dad88d09bf907498dfe27fa29c6e7fca50811b6a70e894a2d3f",
+    "count": 386,
+    "sha256": "6fb2b195f879c0503334ae4560370ee3b6b4c55fd762c549769fb0c0688f6041",
 }
 ROSTERS = {"full": ROSTER, "pr": ROSTER_PR}
 

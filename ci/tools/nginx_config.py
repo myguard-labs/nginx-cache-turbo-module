@@ -3492,6 +3492,28 @@ def _conf_07(origin_port) -> str:
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
 
+        # CT1213-H2b: refreshes whose 304 cannot (or can) renew the entry. The
+        # 16s serveable window (max-age=2 x 8) outlasts the test's poll deadline.
+        location /dec304/ {{
+            cache_turbo                   main;
+            cache_turbo_key               $uri;
+            cache_turbo_cache_control     honor;
+            cache_turbo_valid             1s;
+            cache_turbo_stale_mult        8;
+            cache_turbo_keep_stale        off;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+        location /dec304opt/ {{
+            cache_turbo                   main;
+            cache_turbo_key               $uri;
+            cache_turbo_cache_control     honor;
+            cache_turbo_valid             1s;
+            cache_turbo_stale_mult        8;
+            cache_turbo_keep_stale        off;
+            cache_turbo_require_header    X-Opt;
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+
         # P1-4 negative control: same shape as /swrval/ but the origin path
         # never carries "vldecho"/"cond" so the stored entry has NEITHER
         # validator -- the background refresh must stay an unconditional GET,

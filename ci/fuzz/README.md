@@ -30,8 +30,10 @@ its own `extract_*.sh` slicer (no hand-maintained copy):
   `extract_auto_classify.sh` into `generated_auto_classify.inc`.
 - **`fuzz_cache_control`** → the origin `Cache-Control` / `Surrogate-Control`
   parser: `cc_token` (quoted-string / quoted-pair aware directive scan),
-  `cc_has`, `cc_parse_delta` (saturating delta-seconds), `cc_delta` and
-  `cc_delta_all` (every field-line walk over an `ngx_list_t`). Bug classes: an
+  `cc_has`, `cc_parse_delta` (saturating delta-seconds) and `cc_delta`.
+  Live selection across repeated response fields is covered by the
+  Surrogate-Control and CDN-Cache-Control split-header tests in
+  [the runtime policy suite](../tools/areas/policy.py). Bug classes: an
   OOB-read at/over `last` on exact-sized, non-NUL-terminated values and an
   integer overflow in the delta accumulator. Sliced by `extract_cache_control.sh`
   into `generated_cache_control.inc`; shim is `ngx_shim_cc.h`; corpus is
