@@ -70,7 +70,8 @@ Changes with the nginx-cache-turbo-module (unreleased)
        pages after start/reload and every interval, over loopback to the
        server block's own http or https listener, anonymously and through
        the normal cache path (paced, capped by cache_turbo_warm_max,
-       redirects never followed). Only the <loc> text is read, a DOCTYPE
+       redirects never followed). All sitemaps share one rate, the lowest
+       of those being crawled. Only the <loc> text is read, a DOCTYPE
        refuses the document, and a <loc> of any other host is dropped, so a
        sitemap can never steer a fetch to a foreign host. Gzip sitemaps are
        inflated under the same 10 MiB cap. The README also shows a systemd

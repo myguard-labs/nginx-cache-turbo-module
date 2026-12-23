@@ -2793,12 +2793,27 @@ that only exists when a sitemap is configured.
   detected by body (see the directive row).
 - **Limits and pacing.** `cache_turbo_warm_max` (default `32`) bounds the
   pages plus child sitemaps of one crawl; everything past it is counted as
-  `dropped_cap` and the crawl ends with `result=cap`. Every loopback request,
-  sitemaps included, starts at least `1000 / cache_turbo_warm_rate` ms after
-  the previous one (default `1` per second). One request is in flight at a
-  time. A fetch has one 60 s deadline covering connect, handshake, send and the
-  whole response, a response head of at most 16 KiB, and a body of at most
-  10 MiB for a sitemap and 64 MiB for a page (read and discarded).
+  `dropped_cap` and the crawl ends with `result=cap`. A fetch has one 60 s
+  deadline covering connect, handshake, send and the whole response, a
+  response head of at most 16 KiB, and a body of at most 10 MiB for a sitemap
+  and 64 MiB for a page (read and discarded).
+- **One rate for the whole nginx.** All sitemaps together share one limit,
+  even sitemaps of unrelated server blocks and cache zones. Every loopback
+  request, a sitemap fetch included, starts at least
+  `1000 / cache_turbo_warm_rate` ms (rounded up, default `1` per second)
+  after the previous one of any sitemap, also across a reload. The lowest
+  rate among the sitemaps being crawled counts, so one low rate slows all of
+  them while its sitemap is crawled. Waiting sitemaps take turns. Each sitemap
+  has one request in flight at a time, so several sitemaps can have requests
+  in flight together. Reading a path-form sitemap from disk is not a request
+  and does not count.
+- **What the application sees.** The crawler's requests come from this nginx
+  itself: on a wildcard listener `$remote_addr` is `127.0.0.1` (or `::1`), and
+  so is an `X-Real-IP` or `X-Forwarded-For` header built from it. If your
+  application gives that address extra rights or debug output, that output is
+  cached for the pages the crawler visits. To avoid this, do not trust the
+  address for those pages, or treat the fixed `User-Agent` `cache-turbo-warm`
+  as an ordinary visitor.
 - **Logs.** Each crawl writes a `[notice]` "started" and a `[notice]` "ended:
   result=... sitemaps= fetched= fresh= failed= dropped_cap= dropped_doc=
   time=" line. A failure to get or parse the sitemap (non-200, too large,
@@ -2922,7 +2937,7 @@ http {
             # cache_turbo_warm_dir         /etc/myapp/warm;  # ?url_file= reads only beneath it (unset: refused)
             # cache_turbo_warm_sitemap     https://example.com/sitemap.xml;  # same-host URL or path under warm_dir (unset)
             # cache_turbo_warm_interval    0;        # re-crawl period, 0 = only after start/reload
-            # cache_turbo_warm_rate        1;        # warm crawl requests/s cap, 1..1000
+            # cache_turbo_warm_rate        1;        # warm crawl requests/s cap, all sitemaps together, 1..1000
 
             # ── per-request opt-outs ────────────────────────────────────
             # Derive bypass/no-store variables from trusted auth state.
@@ -3052,7 +3067,7 @@ http {
 | `cache_turbo_warm_dir dir` | `server`, `location` | unset (`?url_file=` refused) | The only directory `POST /_cache?url_file=<path>` may read a URL list from. A `%` in `<path>` not followed by two hex digits (a trailing `%`, `%4`, `%zz`) is refused with `403`; `<path>` is then percent-decoded once and must be relative to `dir`: an empty path or component, an absolute path, a `..` component or a control byte is refused with `403` and an error-log line before any file access. The file is opened one component at a time without following symlinks, so a symlink anywhere in `<path>` is refused with `403` too. The opened file must be a regular file with exactly one hard link: a hard link (link count not 1, even when every name is inside `dir`) is refused with `403` and an error-log line, without reading it. The module does not check file ownership: keep `dir` and its subdirectories writable only by trusted users. The worker user needs read and search (`r-x`) permission on `dir` and on every subdirectory used in `<path>`, since each one is opened as a directory. A relative `dir` resolves against the nginx prefix. An existing non-directory fails `nginx -t`, and so does a path that cannot be a directory because one of its components is a regular file (for example a trailing slash after a file, `/etc/warm/list.txt/`) or because its name is too long for the system (a component longer than the file-name limit, 255 bytes on Linux); a missing directory, a permission error at config time and a symlink loop are accepted and make each `?url_file=` a clean `500` until repaired. Unset, `?url_file=` answers `403` `{"error":"warm url_file: disabled (cache_turbo_warm_dir not set)"}`. |
 | `cache_turbo_warm_sitemap path \| URL` | `server`, `location` | unset | Sitemap for the in-process warm crawler, which fetches the listed pages through this server block's own listener so they are cached before a visitor asks (details, limits and log levels: [Sitemap warm crawler](#sitemap-warm-crawler)). A URL must be `http://` or `https://` with a path, and its host must equal, case-insensitively, a literal `server_name` of the same server block (wildcard and regex names never match); userinfo (`@`), a fragment (`#`), `%` or brackets in the authority, a port outside `1`-`65535`, and a path (query included) the crawler could never fetch, over 2048 bytes or holding a byte outside `0x21`-`0x7e` (percent-encode non-ASCII), fail `nginx -t`. Any other value is a file path relative to `cache_turbo_warm_dir`, refused like `?url_file=` (absolute, `..`, empty component, control byte), and needs `cache_turbo_warm_dir` set and a literal `server_name` in the block (its `<loc>`s may be on any of them). A gzip sitemap is detected by its body, not its name: a body that starts with the gzip magic (`1f 8b`), top level or index child, `.gz` or not, is inflated before parsing, under the same 10 MiB cap on the inflated document; a gzip body that inflates past it (a gzip bomb), is corrupt or truncated, fails its CRC or length check, or carries more than one gzip member or trailing bytes is refused at `[error]` (`GZIP_TOO_LARGE` or `GZIP_CORRUPT`). Gzip sitemaps need zlib inflate support, which the module compiles out in two builds: an nginx built without zlib (no `http_gzip_module` or `http_gunzip_module`), and a dynamic module for an nginx built with `--with-zlib=<source>` and without `http_gunzip_module` (that binary links only zlib's deflate side, so a module that called `inflate` could not be loaded at all). There, a path or URL path ending in `.gz` fails `nginx -t`, and a gzip body found at crawl time is refused at `[error]` (`GZIP_NO_ZLIB`). Builds that link the system zlib (`-lz`, the usual package build) keep gzip support. |
 | `cache_turbo_warm_interval time` | `server`, `location` | `0` | Re-crawl period of the sitemap warm crawler; `0` crawls only after start/reload. A value above about 24.8 days (the 32-bit millisecond timer limit) re-crawls every 24.8 days. A bad or negative value fails `nginx -t`. No effect without `cache_turbo_warm_sitemap`. |
-| `cache_turbo_warm_rate N` | `server`, `location` | `1` | Requests per second cap of the sitemap warm crawler, `1` to `1000`; `0`, negatives and non-numeric values fail `nginx -t`. No effect without `cache_turbo_warm_sitemap`. |
+| `cache_turbo_warm_rate N` | `server`, `location` | `1` | Requests per second cap of the sitemap warm crawler, shared by all sitemaps of the nginx (the lowest rate among those being crawled counts), `1` to `1000`; `0`, negatives and non-numeric values fail `nginx -t`. No effect without `cache_turbo_warm_sitemap`. |
 | `cache_turbo_normalize_strip NAME...` | `server`, `location` | — | Extra query args to drop from `$cache_turbo_normalized_args` (trailing `*` = prefix; a bare `*` matches every name = drop all), on top of the built-ins. |
 | `cache_turbo_normalize_max_args N` | `server`, `location` | `64` | Cap on how many kept (post-strip) query params `$cache_turbo_normalized_args` will sort. Above the cap normalization is **skipped** and the raw query string is keyed instead — the request is still served and still keys consistently, it just is not order-/junk-normalized. Bounds the O(n²) sort an unauthenticated request can trigger *before* the cache lookup. `0` = unlimited (no cap). |
 | `cache_turbo_normalize_vary TOKEN...` | `server`, `location` | off | Append a variant bucket to `$cache_turbo_normalized_args`: `encoding` (br/gzip/identity) and/or `device` (mobile/desktop). |

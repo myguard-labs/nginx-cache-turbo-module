@@ -22,12 +22,17 @@
  *     pool of the declaring block's aio threads when it has one, else in
  *     the event loop), then fetches its pages one at a time. A sitemap
  *     index is followed one level deep (a nested index is logged and not
- *     followed). Every loopback request
- *     starts at least 1000 / cache_turbo_warm_rate ms after the previous
- *     one. cache_turbo_warm_max bounds the pages plus child sitemaps of one
+ *     followed). cache_turbo_warm_max bounds the pages plus child sitemaps of one
  *     crawl; the rest is counted as dropped_cap in the end line. A page
  *     answered from the cache (X-Cache: HIT) is counted as fresh: it costs
  *     one loopback request, never an origin request.
+ *   - All crawls together share one rate: a loopback request, a sitemap fetch
+ *     included, starts at least 1000 / cache_turbo_warm_rate ms after the
+ *     previous one of any crawl, with the lowest rate among the running
+ *     crawls. The shared lease record keeps the time, so the rate also holds
+ *     across a reload and a change of owner. Waiting crawls take turns. A
+ *     crawl waits for its own request only: as many requests as there are
+ *     running crawls can be in flight.
  *   - No crawl starts once the worker is exiting; every scheduler timer is
  *     cancelable, so a crawler never delays a graceful quit or reload.
  *   - master_process off: no crawler (one [notice] at process start).

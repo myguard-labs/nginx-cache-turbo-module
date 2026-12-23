@@ -2,9 +2,10 @@
  * Copyright (C) 2026 Thijs Eilander
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Shared scaffolding for test_crawl_lease.c and test_crawl_read.c: the nginx
+ * Shared scaffolding for test_crawl_lease.c, test_crawl_read.c and
+ * test_crawl_pace.c: the nginx
  * process globals the crawl code reads, the unexpected-call stubs, the check
- * macro, the crawler state the tests link, and the event helpers. Both
+ * macro, the crawler state the tests link, and the event helpers. The
  * tests include it right after src/ngx_http_cache_turbo_crawl.c. Everything
  * here is the same text the two tests carried before; only the shared copy
  * moved. The event helpers are ngx_inline so a file that does not use
@@ -49,6 +50,13 @@ ngx_module_t               ngx_http_cache_turbo_module;
         (void) fprintf(stderr, "FAIL unexpected call: %s\n", what);          \
         abort();                                                             \
     } while (0)
+
+
+/* The tests set ngx_current_msec themselves. */
+void
+ngx_time_update(void)
+{
+}
 
 
 ngx_shm_zone_t *
@@ -181,6 +189,11 @@ crawl_test_link_crawler(void)
     test_crawler.beat.data = &test_crawler;
     test_crawler.beat.log = &test_log;
     test_crawler.beat.cancelable = 1;
+    ngx_queue_init(&test_crawler.turns);
+    test_crawler.pace.handler = ngx_http_cache_turbo_crawl_pace;
+    test_crawler.pace.data = &test_crawler;
+    test_crawler.pace.log = &test_log;
+    test_crawler.pace.cancelable = 1;
     ngx_http_cache_turbo_crawler = &test_crawler;
 }
 

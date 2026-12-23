@@ -4924,6 +4924,94 @@ def test_warm_crawl_lifecycle(ng: Nginx) -> None:
             conn.close()
 
 
+def test_warm_crawl_shared_rate(ng: Nginx) -> None:
+    """CT-CRAWL-RATE-MINUSES: twelve sitemaps, each in its own server block
+    with cache_turbo_warm_rate 10 and one cache zone, share that rate. In any
+    second the nginx sees at most 11 crawler requests (10, plus one for log
+    jitter) and the origin no more, sitemap fetches included, and every page
+    is fetched. T1: a start crawl sends 36 requests in all and each page
+    reaches the origin once. T2: a reload in the middle of the crawl keeps the
+    rate across the old and the new worker, and the new crawls all finish."""
+    front = ng.port + PORT_OFFSETS["warm_crawl_front"]
+    origin = ng.port + PORT_OFFSETS["warm_crawl_origin"]
+    sites, limit = 12, 11
+    extra = ("    cache_turbo_zone name=wz 4m;\n"
+             "    log_format f '$msec $request_time $host$request_uri';\n"
+             + "".join(
+                 f"    server {{\n        listen 127.0.0.1:{front};\n"
+                 f"        server_name s{i}.test;\n"
+                 "        access_log front.log f;\n"
+                 "        cache_turbo_warm_sitemap "
+                 f"http://s{i}.test:{front}/s{i}.xml;\n"
+                 "        cache_turbo_warm_rate 10;\n"
+                 f"        location / {{ proxy_pass http://127.0.0.1:{origin}; }}\n"
+                 "        location /p/ { cache_turbo wz; cache_turbo_key $uri; "
+                 "cache_turbo_valid 60s; "
+                 f"proxy_pass http://127.0.0.1:{origin}; }}\n    }}\n"
+                 for i in range(sites)))
+    pages = sorted(f"/p/{i}/{k}" for i in range(sites) for k in (1, 2))
+    files = {f"s{i}.xml": (
+        '<?xml version="1.0" encoding="UTF-8"?><urlset xmlns='
+        '"http://www.sitemaps.org/schemas/sitemap/0.9">'
+        + "".join(f"<url><loc>http://s{i}.test:{front}/p/{i}/{k}</loc></url>"
+                  for k in (1, 2)) + "</urlset>") for i in range(sites)}
+
+    def busiest(times: list[float]) -> int:
+        times = sorted(times)
+        return max(sum(1 for t in times if start <= t < start + 1.0)
+                   for start in times)
+
+    def front_times(node) -> list[float]:
+        # when each request arrived: $msec is the time it was logged, and
+        # slow answers on a loaded host would bunch those up
+        path = node.root / "front.log"
+        return [float(f[0]) - float(f[1]) for f in
+                (line.split() for line in
+                 (path.read_text().splitlines() if path.exists() else []))]
+
+    def rate_held(node, label: str) -> None:
+        seen = busiest(front_times(node))
+        assert seen <= limit, f"{label}: {seen} crawler requests in one second"
+        seen = busiest([t for t, _ in node.hits()])
+        assert seen <= limit, f"{label}: {seen} origin requests in one second"
+
+    def t1(node):
+        assert node.wait(lambda: len(node.ends()) >= sites, 30), \
+            f"T1: ends {node.ends()}"
+        time.sleep(0.5)
+        end = node.ends()
+        assert len(end) == sites and all(
+            "result=done" in e and "fetched=2 " in e for e in end), \
+            f"T1: ends {end}"
+        assert sorted(node.pages()) == pages, f"T1: pages {node.pages()}"
+        assert len(front_times(node)) == len(node.hits()) == 3 * sites, \
+            f"T1: {len(front_times(node))} requests, {len(node.hits())} at origin"
+        rate_held(node, "T1")
+        node.no_alert()
+
+    _wc_run(ng, "", files, t1, http_extra=extra)
+
+    def t2(node):
+        assert node.wait(lambda: len(front_times(node)) >= 15, 20), \
+            "T2: the first crawl did not get going"
+        os.kill(node.master, signal.SIGHUP)
+
+        def done() -> int:
+            return sum("result=done" in e for e in node.ends())
+
+        assert node.wait(lambda: done() >= sites, 30), f"T2: ends {node.ends()}"
+        time.sleep(0.5)
+        end = node.ends()
+        assert done() == sites and len(end) == 2 * sites, f"T2: ends {end}"
+        assert sorted(set(node.pages())) == pages, f"T2: pages {node.pages()}"
+        assert len({s[0] for s in node.starts()}) == 2, \
+            f"T2: one worker did both crawls: {node.starts()}"
+        rate_held(node, "T2")
+        node.no_alert()
+
+    _wc_run(ng, "", files, t2, http_extra=extra)
+
+
 def test_warm_fetch_anonymous_after_client_cookie(ng: Nginx) -> None:
     """WS-FETCH: the warm fetch is anonymous. Generation 1 has no trigger;
     a client GET with Cookie and Authorization reaches the origin carrying
