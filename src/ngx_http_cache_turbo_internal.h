@@ -1436,6 +1436,8 @@ ngx_uint_t ngx_http_cache_turbo_breaker_should_record(ngx_uint_t served,
 /* Make a rendered key text safe to frame (0x1f); see module.c. build_key() and
  * the admin ?key= purge must both use it, or their digests differ. */
 ngx_int_t ngx_http_cache_turbo_key_escape(ngx_pool_t *pool, ngx_str_t *key);
+/* Is this the page shown after a refusal? build_key() then extends the key. */
+ngx_uint_t ngx_http_cache_turbo_refused(ngx_http_request_t *r);
 ngx_int_t ngx_http_cache_turbo_build_key(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx);
 void ngx_http_cache_turbo_emit_surrogate_key(ngx_http_request_t *r,
@@ -1624,6 +1626,9 @@ ngx_uint_t ngx_http_cache_turbo_304_renewable(
  * the compiler was previously required to inline. */
 ngx_int_t ngx_http_cache_turbo_access_handler(ngx_http_request_t *r);
 ngx_int_t ngx_http_cache_turbo_precontent_handler(ngx_http_request_t *r);
+
+/* POST_READ: keeps the method name apart from the one error_page sets. */
+ngx_int_t ngx_http_cache_turbo_method_handler(ngx_http_request_t *r);
 
 /* CT-PARKED-REENTRY: r->write_event_handler while a phase handler has parked
  * the request (r->main->count++, NGX_AGAIN/NGX_DONE). The phase engine leaves

@@ -1018,9 +1018,10 @@ ngx_http_cache_turbo_key_fold_all(ngx_http_request_t *r,
  * 0x1f is the module's own framing byte. It opens a folded key cookie (tag plus
  * a 4-byte name length, below) and every suffix vary.c hashes after the base
  * key: "gen=" (variants), "varymark" (the vary marker) and "varidx" (the
- * variant index). A key built from a decoded variable can hold that byte too: a
- * client writes %1F in the path and $uri carries it raw. Left alone, such a base
- * key could spell out the variant, marker or cookie-folded key of another page.
+ * variant index); "err=" (below) opens the key of a page shown after a refusal.
+ * A key built from a decoded variable can hold that byte too: a client writes
+ * %1F in the path and $uri carries it raw. Left alone, such a base key could
+ * spell out the variant, marker or cookie-folded key of another page.
  *
  * So a 0x1f in the key text is written as 0x1f followed by four more. Read as a
  * fold, that is a cookie name of 0x1f1f1f1f bytes in either byte order; nginx
@@ -1106,6 +1107,73 @@ ngx_http_cache_turbo_key_escape(ngx_pool_t *pool, ngx_str_t *key)
 }
 
 
+/*
+ * Give the page shown after a refusal a key of its own: the key of the URL, then
+ * 0x1f "err=" and the location, URI and arguments the page comes from, each ended
+ * by NUL (which none of them can hold) and escaped like the key text. No fold and
+ * no other suffix starts that way, so no request can spell this key out.
+ */
+#define NGX_HTTP_CACHE_TURBO_KEY_ERR      "\x1f" "err="
+#define NGX_HTTP_CACHE_TURBO_KEY_ERR_LEN                                      \
+    (sizeof(NGX_HTTP_CACHE_TURBO_KEY_ERR) - 1)
+
+
+static ngx_int_t
+ngx_http_cache_turbo_key_refused(ngx_http_request_t *r, ngx_str_t *key)
+{
+    u_char                    *p;
+    ngx_str_t                  page, text, *part[3];
+    ngx_uint_t                 i;
+    ngx_http_core_loc_conf_t  *clcf;
+
+    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+
+    part[0] = &clcf->name;
+    part[1] = &r->uri;
+    part[2] = &r->args;
+
+    page.len = clcf->name.len + r->uri.len + r->args.len + 3;
+    page.data = ngx_pnalloc(r->pool, page.len);
+    if (page.data == NULL) {
+        return NGX_ERROR;
+    }
+
+    p = page.data;
+
+    for (i = 0; i < 3; i++) {
+        if (part[i]->len) {         /* else data may be NULL */
+            p = ngx_cpymem(p, part[i]->data, part[i]->len);
+        }
+
+        *p++ = '\0';
+    }
+
+    if (ngx_http_cache_turbo_key_escape(r->pool, &page) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    text.len = key->len + NGX_HTTP_CACHE_TURBO_KEY_ERR_LEN + page.len;
+    text.data = ngx_pnalloc(r->pool, text.len);
+    if (text.data == NULL) {
+        return NGX_ERROR;
+    }
+
+    p = text.data;
+
+    if (key->len) {
+        p = ngx_cpymem(p, key->data, key->len);
+    }
+
+    p = ngx_cpymem(p, NGX_HTTP_CACHE_TURBO_KEY_ERR,
+                   NGX_HTTP_CACHE_TURBO_KEY_ERR_LEN);
+    ngx_memcpy(p, page.data, page.len);
+
+    *key = text;
+
+    return NGX_OK;
+}
+
+
 /* Build the cache key string and its hash into the request ctx. */
 ngx_int_t
 ngx_http_cache_turbo_build_key(ngx_http_request_t *r,
@@ -1145,6 +1213,12 @@ ngx_http_cache_turbo_build_key(ngx_http_request_t *r,
     /* Both arms: current cores refuse control bytes in the request line and in
      * Host, but nothing here should depend on that. */
     if (ngx_http_cache_turbo_key_escape(r->pool, &ctx->cache_key) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    if (ngx_http_cache_turbo_refused(r)
+        && ngx_http_cache_turbo_key_refused(r, &ctx->cache_key) != NGX_OK)
+    {
         return NGX_ERROR;
     }
 
@@ -5994,6 +6068,12 @@ ngx_http_cache_turbo_init(ngx_conf_t *cf)
     ngx_http_core_main_conf_t  *cmcf;
 
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
+
+    h = ngx_array_push(&cmcf->phases[NGX_HTTP_POST_READ_PHASE].handlers);
+    if (h == NULL) {
+        return NGX_ERROR;
+    }
+    *h = ngx_http_cache_turbo_method_handler;
 
     /* Cache lookup/serve runs after ACCESS. Serving a HIT from ACCESS and
      * returning NGX_DONE would short-circuit allow/deny and auth handlers. */

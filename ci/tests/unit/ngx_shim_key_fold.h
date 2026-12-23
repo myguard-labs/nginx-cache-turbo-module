@@ -82,11 +82,13 @@ ngx_shim_alloc(ngx_pool_t *pool, size_t size)
 
 /* Set to make ngx_pnalloc return NULL, as an exhausted nginx pool would. */
 static int  ngx_shim_pnalloc_fail;
+/* With the flag set, this many calls still succeed first. */
+static int  ngx_shim_pnalloc_skip;
 
 static void *
 ngx_pnalloc(ngx_pool_t *pool, size_t size)
 {
-    if (ngx_shim_pnalloc_fail) {
+    if (ngx_shim_pnalloc_fail && ngx_shim_pnalloc_skip-- <= 0) {
         return NULL;
     }
 
@@ -159,14 +161,25 @@ static ngx_shim_connection_t  ngx_shim_connection = { &ngx_shim_conn_log };
 
 /* Request type: fold_size reaches r->connection->log, fold_all reaches
  * r->pool. */
+/* key_refused reads the location name, the URI and the arguments. */
+typedef struct {
+    ngx_str_t  name;
+} ngx_http_core_loc_conf_t;
+
 typedef struct ngx_http_request_s {
-    ngx_shim_connection_t  *connection;
-    ngx_pool_t             *pool;
+    ngx_shim_connection_t     *connection;
+    ngx_pool_t                *pool;
+    ngx_http_core_loc_conf_t  *core_conf;
+    ngx_str_t                  uri;
+    ngx_str_t                  args;
 } ngx_http_request_t;
+
+#define ngx_http_get_module_loc_conf(r, module)  ((r)->core_conf)
 
 static ngx_pool_t  ngx_shim_request_pool;
 static ngx_http_request_t  ngx_shim_request =
-    { &ngx_shim_connection, &ngx_shim_request_pool };
+    { &ngx_shim_connection, &ngx_shim_request_pool, NULL, { 0, NULL },
+      { 0, NULL } };
 
 /* Production calls ngx_log_error(level, log, err, fmt, ...) as a macro; the
  * sliced body's one call site passes %V (ngx_str_t*) and %uz (size_t) — the

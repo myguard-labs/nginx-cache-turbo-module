@@ -161,6 +161,10 @@ static ngx_int_t xaccel_result = NGX_DECLINED, veto_result = NGX_OK;
 static ngx_uint_t vetoes;
 static ngx_int_t ngx_http_cache_turbo_after_xaccel(ngx_http_request_t *r)
 { (void) r; return xaccel_result; }
+/* The page after a refusal: the answer after_refusal gives. */
+static ngx_int_t refusal_result = NGX_OK;
+static ngx_int_t ngx_http_cache_turbo_after_refusal(ngx_http_request_t *r)
+{ (void) r; return refusal_result; }
 static ngx_int_t ngx_http_cache_turbo_veto_request(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *c)
 { (void) r; (void) c; vetoes++; return veto_result; }
@@ -859,6 +863,22 @@ static void after_xaccel_checks(void)
         CHECK(vetoes == cases[i].vetoes && prologue_calls == 0, cases[i].name);
     }
     xaccel_result = NGX_DECLINED; veto_result = NGX_OK;
+
+    /* A refusal that cannot be noted ends the request before the prologue. */
+    {
+        ngx_http_cache_turbo_loc_conf_t conf = {0};
+        ngx_http_request_t r = {0};
+
+        r.conf = &conf;
+        conf.enable = 1;
+        conf.shm_zone = &zone;
+        refusal_result = NGX_ERROR;
+        vetoes = 0; prologue_calls = 0;
+        CHECK(ngx_http_cache_turbo_access_handler(&r)
+              == NGX_HTTP_INTERNAL_SERVER_ERROR, "refusal-note-failed");
+        CHECK(vetoes == 0 && prologue_calls == 0, "refusal-note-failed");
+        refusal_result = NGX_OK;
+    }
 }
 
 

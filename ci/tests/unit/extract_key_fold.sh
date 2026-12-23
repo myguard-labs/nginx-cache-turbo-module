@@ -16,6 +16,8 @@
 #   ngx_http_cache_turbo_key_esc_needed,
 #   ngx_http_cache_turbo_key_escape       0x1f escaping of the base key text
 #                                         (module.c, with its two defines)
+#   ngx_http_cache_turbo_key_refused      key of the page shown after a
+#                                         refusal (module.c, with its defines)
 #
 # S231-PERF-KEYFOLD replaced the old per-cookie realloc-and-copy-the-whole-key
 # with a two-pass size-then-append over a single allocation. The digest that
@@ -120,5 +122,23 @@ do
     fi
     printf '%s\n' "$body" >> "$OUT"
 done
+
+# KEY_ERR and KEY_ERR_LEN, the second one over two lines.
+defines="$(awk '/^#define NGX_HTTP_CACHE_TURBO_KEY_ERR(_LEN)? / { on = 1 }
+                on { print; if ($0 !~ /\\$/) on = 0 }' "$SRC")"
+if [ "$(printf '%s\n' "$defines" | grep -c '^#define')" -ne 2 ]; then
+    echo "✗ failed to extract the two KEY_ERR defines from $SRC" >&2
+    rm -f "$OUT"
+    exit 1
+fi
+printf '%s\n\n' "$defines" >> "$OUT"
+
+body="$(extract_fn ngx_http_cache_turbo_key_refused "$SRC")"
+if [ -z "$body" ]; then
+    echo "✗ failed to extract ngx_http_cache_turbo_key_refused from $SRC" >&2
+    rm -f "$OUT"
+    exit 1
+fi
+printf '%s\n' "$body" >> "$OUT"
 
 echo "✓ extracted key-fold functions → $(basename "$OUT")"

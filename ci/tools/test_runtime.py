@@ -111,6 +111,23 @@ def run_all(ng: Nginx, origin: Origin,
     test_xaccel_no_stale_replay(ng)
     if ng.fault_injection:
         test_xaccel_mark_alloc_failure(ng)
+        test_refused_note_alloc_failure(ng)
+    test_refused_by_backend_l1(ng)
+    test_refused_by_nginx_l1(ng)
+    test_refused_concurrent_l1(ng)
+    if redis is not None:
+        test_refused_by_backend_redis(ng, redis)
+        test_refused_by_nginx_redis(ng, redis)
+        test_refused_concurrent_redis(ng, redis)
+    if mc is not None:
+        test_refused_by_backend_memcached(ng, mc)
+        test_refused_by_nginx_memcached(ng, mc)
+        test_refused_concurrent_memcached(ng, mc)
+    test_refused_other_error_pages_keep_key(ng)
+    test_refused_http2_plain_requests(ng)
+    test_refused_http2_methods(ng)
+    test_refused_proxy_cache_replay(ng)
+    test_refused_stale_refresh(ng)
     test_cookie_key_purge_one_variant(ng)
     test_cookie_key_purge_auto_vary(ng)
     test_cookie_index_duplicates(ng)
