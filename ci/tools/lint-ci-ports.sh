@@ -96,6 +96,8 @@ SEQ_LITERAL='$(seq '
 BAND_WIDTH=64
 
 OFFSET_RE='TEST_BASE_PORT[[:space:]]*\+[[:space:]]*([0-9]+)'
+# A whole range end: $((TEST_BASE_PORT + N)) with nothing more in the brackets.
+BOUND_RE='\$\(\([[:space:]]*\$?TEST_BASE_PORT[[:space:]]*\+[[:space:]]*([0-9]+)[[:space:]]*\)\)'
 
 # --- Check 1: every `seq` in a sweep step must derive from $TEST_BASE_PORT,
 # never a bare numeric literal, and must stop exactly at the band edge. ---
@@ -142,8 +144,13 @@ for f in "${files[@]}"; do
                 # range must be the band edge.
                 rest="$span"
                 while [[ "$rest" =~ $OFFSET_RE ]]; do
+                    if ! [[ "$rest" =~ $BOUND_RE ]]; then
+                        echo "lint-ci-ports: $f:$lineno: sweep range end is not exactly \$((TEST_BASE_PORT + N)): $trimmed" >&2
+                        status=1
+                        break
+                    fi
                     offset="${BASH_REMATCH[1]}"
-                    rest="${rest#*"${BASH_REMATCH[0]}"}"
+                    rest="${rest/"${BASH_REMATCH[0]}"/}"
                     if [[ "$offset" -ne $((BAND_WIDTH - 1)) && "$((offset + 1))" != "${line_width[${f}:${lineno}]:-}" ]]; then
                         echo "lint-ci-ports: $f:$lineno: sweep reaches \$TEST_BASE_PORT+$offset, past this job's ${BAND_WIDTH}-wide band (expected +$((BAND_WIDTH - 1))): $trimmed" >&2
                         status=1

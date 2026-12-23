@@ -213,6 +213,8 @@ ports_ 1 sharded-band-literal 'hardcodes a port .*19800'
 ports_ 1 sharded-line-literal 'hardcodes a port .*19800'
 # Nor only the first offset of a sweep range.
 ports_ 1 sharded-sweep-upper "sweep reaches \\\$TEST_BASE_PORT\\+200"
+# The whole end counts: +127+1 is one port past the band.
+ports_ 1 sharded-sweep-sum 'sweep range end is not exactly'
 # A literal after an arithmetic lower bound is still a literal.
 ports_ 1 sharded-sweep-literal 'sweep uses a hardcoded port literal'
 # An offset in a comment is not part of the range.
