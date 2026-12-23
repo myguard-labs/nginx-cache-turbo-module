@@ -201,9 +201,9 @@ ports_() {
 ports_ 0 sharded-ok 'OK \(2 distinct port bands'
 ports_ 1 sharded-overlap 'overlaps .*19600-19727'
 # A job with one band may not sweep the width of another job's groups.
-ports_ 1 sharded-foreign-sweep 'sweep reaches \$TEST_BASE_PORT\+127'
+ports_ 1 sharded-foreign-sweep "sweep reaches \\\$TEST_BASE_PORT\\+127"
 # Nor the width of another band of its own job.
-ports_ 1 sharded-step-sweep 'sweep reaches \$TEST_BASE_PORT\+127'
+ports_ 1 sharded-step-sweep "sweep reaches \\\$TEST_BASE_PORT\\+127"
 ports_ 1 sharded-overlap-indent4 'overlaps .*19600-19727'
 # A literal port between two bands is nobody's band; one inside a band is, also
 # when the job names an unrelated port after it.
@@ -977,7 +977,7 @@ case_ 0 "atomic-ordering: a backslash-continued // comment covers the next line"
 # before lexing, so a token split by a continuation is seen whole and the
 # finding is reported at the logical line's FIRST physical line. Went red on the
 # per-physical-line lexer, which reported ok over a compiling weak ordering.
-bsl='\'
+bsl="\\"
 : > "$checkerroot/src/control.c"
 printf '%s\n' 'int v;' 'void t(void){ __atomic_store_n(&v, 1, __ATOMIC_REL'"$bsl" 'EASE); }' \
     >> "$checkerroot/src/control.c"
@@ -1154,7 +1154,7 @@ case_ 0 "park-contract: the live tree satisfies its own registry" \
 # raised false findings on the converse shapes. A finding is reported at the
 # logical line's FIRST physical line. Each fixture is the ledger base plus its
 # own lines, so the line numbers below are offsets from base_n.
-bsl='\'
+bsl="\\"
 base_n="$(wc -l < "$checkerroot/ledger.base")"
 splice_fixture() {
     cp "$checkerroot/ledger.base" "$checkerroot/src/control.c"
