@@ -2504,12 +2504,16 @@ config.
 cache hit and every storable miss once, also with admission off. The question is
 asked only when storing a new entry would evict a resident one; a zone with free
 memory refuses nothing. The candidate's estimated frequency is then compared
-with that of the entry on the probation tail. If the candidate is **strictly
-colder**, the store is refused and the resident entry stays. A large response
-that needs several entries gone is compared with each of them. A page that keeps
-being missed is counted each time, so it gets in once it is asked for as often
-as the entry it would replace. Without this policy eviction is 100% recency and
-a one-hit wonder *always* displaces a resident entry.
+with that of the entry on the probation tail (the entry eviction would take,
+which during an open breaker can be a newer one; past 64 entries waiting for
+that second chance, the tail is compared). If the candidate is
+**strictly colder**, the store is refused and the resident entry stays. A large
+response that needs several entries gone is compared with each of them. A page
+that keeps being missed is counted each time, so it gets in once it is asked for
+as often as the entry it would replace. The exception is `cache_turbo_lock off`:
+two misses for one page at the same moment can count as one, and so can a miss
+that replaces an expired entry still in the zone. Without this policy eviction is
+100% recency and a one-hit wonder *always* displaces a resident entry.
 
 **Which stores it judges.** Only keys that have no node in the zone yet:
 

@@ -117,6 +117,7 @@ typedef struct {
  * (not sliced) since it is a single #define, same pattern as the SEG_* ids
  * above; extract_shm.sh only slices function bodies. */
 #define NGX_HTTP_CACHE_TURBO_LRU_CAP_MAX_EVICT  8
+#define NGX_HTTP_CACHE_TURBO_ASK_SKIP_MAX       64
 #define NGX_HTTP_CACHE_TURBO_PURGE_BATCH         512
 
 /* P6/O4.1 breaker states. CLOSED == 0 is load-bearing for the same reason
@@ -6258,6 +6259,172 @@ test_p4_1b_admits_hotter_and_tied_candidate(void)
 }
 
 
+/* Breaker OPEN: eviction passes over a live stale-if-error entry it has not
+ * spared yet, so admission must compare with the entry taken instead. Asking
+ * marks nothing. When every entry would be passed over, the tail is compared,
+ * and a tie admits. */
+static void
+test_p4_1b_compares_with_the_entry_eviction_takes(void)
+{
+    ngx_http_cache_turbo_node_t  *old, *hot;
+    uint32_t                      cand = 0xdeadbeefu;
+    ngx_uint_t                    i;
+
+    printf("P4-1b: admission and eviction name the same victim\n");
+    zone_reset();
+    sketch_attach();
+    g_sh.admission = 1;
+    g_sh.breaker_state = NGX_HTTP_CACHE_TURBO_BREAKER_OPEN;
+
+    old = mk_live_sie_entry(0, /* live */ 1);          /* tail, never asked */
+    hot = mk_live_sie_entry(1, /* live */ 0);          /* newer, asked often */
+    REQUIRE(old != NULL && hot != NULL, "fixture: entries not created");
+    old->hash_crc32 = ngx_crc32_short(mkkey(0), 32);
+    hot->hash_crc32 = ngx_crc32_short(mkkey(1), 32);
+    for (i = 0; i < 10; i++) {
+        test_sketch_bump(hot->hash_crc32);
+    }
+    for (i = 0; i < 5; i++) {
+        test_sketch_bump(cand);
+    }
+
+    CHECK(ngx_http_cache_turbo_shm_admit(&g_zone, cand) == 0,
+          "P4-1b: the candidate is colder than the entry eviction would take");
+    CHECK(g_sh.admission_refused == 1, "P4-1b: the refusal must be counted");
+    CHECK(old->sie_spared == 0, "P4-1b: asking must not spare an entry");
+
+    /* The old entry already spared: it is the victim again, and colder. */
+    old->sie_spared = 1;
+    CHECK(ngx_http_cache_turbo_shm_admit(&g_zone, cand) == 1,
+          "P4-1b: a spared tail entry is compared");
+
+    /* Every entry would be passed over: compare with the tail. */
+    zone_reset();
+    sketch_attach();
+    g_sh.admission = 1;
+    g_sh.breaker_state = NGX_HTTP_CACHE_TURBO_BREAKER_OPEN;
+    old = mk_live_sie_entry(0, 1);
+    hot = mk_live_sie_entry(1, 1);
+    REQUIRE(old != NULL && hot != NULL, "fixture: live entries not created");
+    old->hash_crc32 = ngx_crc32_short(mkkey(0), 32);
+    hot->hash_crc32 = ngx_crc32_short(mkkey(1), 32);
+    for (i = 0; i < 5; i++) {
+        test_sketch_bump(old->hash_crc32);
+        test_sketch_bump(cand);
+    }
+    for (i = 0; i < 10; i++) {
+        test_sketch_bump(hot->hash_crc32);
+    }
+
+    CHECK(ngx_http_cache_turbo_shm_admit(&g_zone, cand) == 1,
+          "P4-1b: all passed over: tie with the tail admits");
+    CHECK(old->sie_spared == 0 && hot->sie_spared == 0,
+          "P4-1b: asking must not spare an entry");
+    CHECK(ngx_http_cache_turbo_shm_evict_one(&g_zone) == 1 && find(0) == NULL,
+          "P4-1b: eviction takes the tail that was compared");
+}
+
+
+/* A live or dead stale-if-error entry with its own key, newest in the queue,
+ * asked for `freq` times. */
+static ngx_http_cache_turbo_node_t *
+mk_adm_entry(ngx_uint_t n, int live, ngx_uint_t freq)
+{
+    ngx_http_cache_turbo_node_t  *ctn;
+    ngx_uint_t                    i;
+
+    ctn = mk_live_sie_entry(0, live);
+    if (ctn == NULL) {
+        return NULL;
+    }
+    ngx_rbtree_delete(&g_sh.rbtree, &ctn->node);
+    ctn->key[1] = (u_char) (n + 1);
+    ctn->node.key = ngx_http_cache_turbo_shm_key64(ctn->key);
+    ngx_rbtree_insert(&g_sh.rbtree, &ctn->node);
+    ctn->hash_crc32 = ngx_crc32_short(ctn->key, 32);
+    for (i = 0; i < freq; i++) {
+        test_sketch_bump(ctn->hash_crc32);
+    }
+
+    return ctn;
+}
+
+/* Breaker OPEN, `spares` unspared live entries at the old end, the first one
+ * asked for `tail_freq` times and the rest not at all, then one dead entry
+ * asked for `next_freq` times. The candidate has 5. */
+static ngx_http_cache_turbo_node_t *
+adm_spare_queue(ngx_uint_t spares, ngx_uint_t tail_freq, ngx_uint_t next_freq,
+    uint32_t cand)
+{
+    ngx_http_cache_turbo_node_t  *tail;
+    ngx_uint_t                    i;
+
+    zone_reset();
+    sketch_attach();
+    g_sh.admission = 1;
+    g_sh.breaker_state = NGX_HTTP_CACHE_TURBO_BREAKER_OPEN;
+    for (i = 0; i < 5; i++) {
+        test_sketch_bump(cand);
+    }
+
+    tail = mk_adm_entry(0, 1, tail_freq);
+    for (i = 1; i < spares; i++) {
+        (void) mk_adm_entry(i, 1, 0);
+    }
+    (void) mk_adm_entry(spares, 0, next_freq);
+
+    return tail;
+}
+
+/* The question stops after ASK_SKIP_MAX entries; eviction does not. */
+static void
+test_p4_1b_asking_walks_a_bounded_way(void)
+{
+    ngx_http_cache_turbo_node_t       *tail;
+    ngx_http_cache_turbo_candidate_t   cand;
+    uint32_t                           hash = 0xdeadbeefu;
+    void                              *p;
+
+    printf("P4-1b: admission's walk is bounded\n");
+
+    /* At the bound: the entry eviction takes (hot) is compared. */
+    tail = adm_spare_queue(NGX_HTTP_CACHE_TURBO_ASK_SKIP_MAX, 0, 10, hash);
+    REQUIRE(tail != NULL, "fixture: entries not created");
+    CHECK(ngx_http_cache_turbo_shm_admit(&g_zone, hash) == 0,
+          "P4-1b: at the bound, the entry eviction takes is compared");
+    CHECK(tail->sie_spared == 0, "P4-1b: asking must not spare an entry");
+
+    /* Past it: the tail (cold) is compared, not the hot entry behind. */
+    tail = adm_spare_queue(NGX_HTTP_CACHE_TURBO_ASK_SKIP_MAX + 1, 0, 10, hash);
+    REQUIRE(tail != NULL, "fixture: entries not created");
+    CHECK(ngx_http_cache_turbo_shm_admit(&g_zone, hash) == 1,
+          "P4-1b: past the bound the tail is compared");
+
+    /* A store that needs two evictions: the first one spares what it passes,
+     * so the second question names what eviction would take next, the hot
+     * tail, and refuses. */
+    tail = adm_spare_queue(NGX_HTTP_CACHE_TURBO_ASK_SKIP_MAX + 1, 10, 0, hash);
+    REQUIRE(tail != NULL, "fixture: entries not created");
+    CHECK(ngx_http_cache_turbo_shm_admit(&g_zone, hash) == 0,
+          "P4-1b: past the bound a hot tail refuses");
+
+    tail = adm_spare_queue(2, 10, 0, hash);
+    REQUIRE(tail != NULL, "fixture: entries not created");
+    cand.hash = hash;
+    cand.refused = 0;
+    ngx_test_slab_failures_remaining = 2;
+    p = ngx_http_cache_turbo_shm_alloc(&g_zone, 128, 1, &cand);
+    ngx_test_slab_failures_remaining = 0;
+    CHECK(p == NULL && cand.refused == 1,
+          "P4-1b: the second question names the spared tail");
+    CHECK(g_sh.evictions == 1 && tail->sie_spared == 1
+          && ngx_queue_last(&g_sh.lru) == &tail->lru,
+          "P4-1b: one eviction, and the hot tail stays");
+    CHECK(ngx_http_cache_turbo_shm_evict_one(&g_zone) == 1,
+          "P4-1b: eviction still makes progress");
+}
+
+
 /* PERF-AUD2-08: admission decisions must stay SOUND across a stripe crossing
  * -- the whole point of making the halve incremental is that nothing reading
  * the sketch during a partial pass gets a wrong-direction answer. Seat a
@@ -6500,8 +6667,8 @@ test_p4_1b_fails_open_three_ways(void)
  * test uses, so a regression fails in bounded time instead of hanging CI:
  *
  *   (a) shm_admit() itself terminates and is side-effect-free on the LRU. It
- *       walks nothing -- it reads ONE tail node -- so a loop appearing inside
- *       it would be a new construct, and the watchdog catches it.
+ *       walks nothing here -- with the breaker closed it reads ONE tail node
+ *       -- so a loop that does not end would be caught by the watchdog.
  *
  *   (b) An allocation in a full zone that asks for every victim ends at the
  *       first refusal: one slab attempt, nothing evicted, and not counted as a
@@ -9152,6 +9319,8 @@ main(void)
     test_p4_1b_admission_off_by_default();
     test_p4_1b_refuses_colder_candidate();
     test_p4_1b_admits_hotter_and_tied_candidate();
+    test_p4_1b_compares_with_the_entry_eviction_takes();
+    test_p4_1b_asking_walks_a_bounded_way();
     test_p4_1b_admission_sound_across_halve_boundary();
     test_p4_1b_admission_sound_across_full_wrap();
     test_p4_1b_fails_open_three_ways();

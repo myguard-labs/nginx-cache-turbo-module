@@ -1617,13 +1617,67 @@ ngx_http_cache_turbo_shm_node_sie_live(ngx_http_cache_turbo_node_t *ctn,
 }
 
 
+/* How many entries a question from admission may pass over before the tail is
+ * the answer. */
+#define NGX_HTTP_CACHE_TURBO_ASK_SKIP_MAX  64
+
+
+/* The entry eviction takes from the queue `head`, which is not empty: the
+ * oldest one, except that while the breaker is OPEN a live stale-if-error entry
+ * not yet spared is passed over. If all of them are, it is the oldest after all.
+ * `spare` marks each entry passed over, and the walk is complete: eviction.
+ * Without it (admission only asks) nothing is marked, so a refused store would
+ * repeat the walk; it stops after ASK_SKIP_MAX entries and answers with the
+ * tail. That answer can differ from what eviction takes only when more than
+ * ASK_SKIP_MAX entries at the old end still have their spare; the first
+ * eviction marks them, so later answers agree. With the breaker closed this
+ * returns the tail at once. Caller holds the shpool mutex. */
+static ngx_http_cache_turbo_node_t *
+ngx_http_cache_turbo_shm_victim(ngx_http_cache_turbo_zone_t *z,
+    ngx_queue_t *head, ngx_flag_t spare)
+{
+    ngx_queue_t                  *q;
+    ngx_http_cache_turbo_node_t  *ctn;
+    ngx_flag_t                    breaker_open;
+    ngx_uint_t                    passed;
+    time_t                        now;
+
+    breaker_open = ngx_http_cache_turbo_brk_state(ngx_http_cache_turbo_zone_sh(z)->breaker_state)
+                   == NGX_HTTP_CACHE_TURBO_BREAKER_OPEN;
+    now = ngx_time();
+    passed = 0;
+
+    for (q = ngx_queue_last(head); q != head; q = ngx_queue_prev(q)) {
+        ctn = ngx_queue_data(q, ngx_http_cache_turbo_node_t, lru);
+
+        if (breaker_open && !ctn->sie_spared
+            && ngx_http_cache_turbo_shm_node_sie_live(ctn, now))
+        {
+            if (spare) {
+                ctn->sie_spared = 1;
+
+            } else if (++passed > NGX_HTTP_CACHE_TURBO_ASK_SKIP_MAX) {
+                break;
+            }
+            continue;
+        }
+
+        return ctn;
+    }
+
+    return ngx_queue_data(ngx_queue_last(head), ngx_http_cache_turbo_node_t,
+                          lru);
+}
+
+
 /* P4-1b: W-TinyLFU ADMISSION. Answer "should this NEW key be admitted?".
  * Returns 1 = admit, 0 = refuse. Caller holds the shpool mutex.
  *
  * The decision, and only this: a candidate is refused when the frequency
  * sketch says it is STRICTLY COLDER than the entry the zone would have to
- * give up to make room for it -- the probation tail, which is exactly the
- * node ngx_http_cache_turbo_shm_evict_one() takes first. Without this, a
+ * give up to make room for it -- the probation entry shm_victim() names. That
+ * is the node ngx_http_cache_turbo_shm_evict_one() takes, except when the
+ * breaker is OPEN and the question stops early (see shm_victim()). Without this, a
  * one-hit wonder ALWAYS displaces a resident entry: eviction here is 100%
  * recency and there is no other place that says no.
  *
@@ -1663,7 +1717,6 @@ ngx_http_cache_turbo_shm_node_sie_live(ngx_http_cache_turbo_node_t *ctn,
 static ngx_int_t
 ngx_http_cache_turbo_shm_admit(ngx_http_cache_turbo_zone_t *z, uint32_t hash)
 {
-    ngx_queue_t                  *q;
     ngx_http_cache_turbo_node_t  *victim;
     ngx_uint_t                    cand_freq, victim_freq;
     uint32_t                      rows[NGX_HTTP_CACHE_TURBO_SKETCH_ROWS];
@@ -1685,8 +1738,8 @@ ngx_http_cache_turbo_shm_admit(ngx_http_cache_turbo_zone_t *z, uint32_t hash)
         return 1;
     }
 
-    q = ngx_queue_last(&ngx_http_cache_turbo_zone_sh(z)->lru);
-    victim = ngx_queue_data(q, ngx_http_cache_turbo_node_t, lru);
+    victim = ngx_http_cache_turbo_shm_victim(z,
+                 &ngx_http_cache_turbo_zone_sh(z)->lru, 0);
 
     /* PERF-AUD2-11: derive each hash's 4 row-hashes once and pass the array
      * in, rather than letting sketch_estimate() recompute them internally --
@@ -1768,96 +1821,32 @@ static ngx_int_t
 ngx_http_cache_turbo_shm_evict_one(ngx_http_cache_turbo_zone_t *z)
 {
     ngx_queue_t                  *queues[2];
-    ngx_queue_t                  *head;
-    ngx_queue_t                  *q;
-    ngx_queue_t                  *prev;
-    ngx_queue_t                  *fallback;
     ngx_http_cache_turbo_node_t  *ctn;
-    ngx_flag_t                     breaker_open;
-    time_t                        now;
     ngx_uint_t                    i;
 
-    breaker_open = ngx_http_cache_turbo_brk_state(ngx_http_cache_turbo_zone_sh(z)->breaker_state)
-                   == NGX_HTTP_CACHE_TURBO_BREAKER_OPEN;
-    now = ngx_time();
-
-    /* Probation tail first (that ordering IS the scan resistance), protected
-     * tail second. Walking each queue tail-to-head (oldest candidate first),
-     * and within a queue skipping over an already-spared-once live-SIE node
-     * to the next-oldest. Bounded by n_entries per queue -- each node is
-     * visited at most twice total across the whole function (once to spare
-     * it, once more to take it on a LATER call) -- so this always
-     * terminates, satisfying the same contract the caller relies on. */
+    /* Probation first (that ordering IS the scan resistance), protected
+     * second. The walk here is not cut short as admission's question is, so
+     * after more than ASK_SKIP_MAX entries still to be spared the two can name
+     * different nodes, once. shm_victim() names a node from any non-empty queue, even when
+     * every node in it still had its spare to give, so a store always makes
+     * progress; each node is passed over at most once, which bounds the
+     * walks. */
     queues[0] = &ngx_http_cache_turbo_zone_sh(z)->lru;
     queues[1] = &ngx_http_cache_turbo_zone_sh(z)->lru_protected;
 
     for (i = 0; i < 2; i++) {
-        head = queues[i];
-
-        if (ngx_queue_empty(head)) {
+        if (ngx_queue_empty(queues[i])) {
             continue;
         }
 
-        /* fallback remembers the OLDEST (tail) candidate in this queue: if
-         * every candidate turns out to need sparing on THIS pass (a queue
-         * that is entirely fresh live-SIE nodes -- the exact state a real
-         * outage's first eviction ever sees), sparing everyone once and then
-         * reporting "nothing evictable" would still wedge alloc_evict() on
-         * the very first store, identical to the rejected unconditional-skip
-         * design just delayed by one full queue walk. So once every
-         * candidate has been offered its one-time spare, this call falls
-         * back to taking the tail anyway -- it is guaranteed sie_spared by
-         * then, exactly the state a LATER call would evict it in, just
-         * reached within this same call instead of a subsequent one. */
-        fallback = ngx_queue_last(head);
-
-        for (q = ngx_queue_last(head); q != head; q = prev) {
-            ctn = ngx_queue_data(q, ngx_http_cache_turbo_node_t, lru);
-
-            if (breaker_open && !ctn->sie_spared
-                && ngx_http_cache_turbo_shm_node_sie_live(ctn, now))
-            {
-                /* Live-SIE candidate, breaker OPEN, not yet spared: spare it
-                 * once and try the next-oldest node in this same queue. */
-                ctn->sie_spared = 1;
-                prev = ngx_queue_prev(q);
-                continue;
-            }
-
-            /* Evictable: not SIE-live, breaker CLOSED/HALF_OPEN, or already
-             * spared once before. */
-            ngx_http_cache_turbo_lru_unlink(z, ctn);
-            ngx_http_cache_turbo_shm_entry_removed(z, ctn);
-            ngx_rbtree_delete(&ngx_http_cache_turbo_zone_sh(z)->rbtree, &ctn->node);
-
-            /* C3: this generic LRU walk evicts ANY kind, markers included --
-             * see the `markers` field comment in module.h. */
-            if (ctn->kind == NGX_HTTP_CACHE_TURBO_NODE_MARKER) {
-                (void) ngx_atomic_fetch_add(
-                    &ngx_http_cache_turbo_zone_sh(z)->markers, -1);
-            }
-
-            if (ctn->data) {
-                ngx_http_cache_turbo_blob_node_release(z, ctn->data);
-            }
-            ngx_http_cache_turbo_shm_free_locked(z, ctn,
-                sizeof(ngx_http_cache_turbo_node_t));
-
-            (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->evictions, 1);
-            return 1;
-        }
-
-        /* Every node in this queue was freshly spared this call, none was
-         * already-spared -- take the fallback (the tail, now sie_spared)
-         * rather than leaving a full queue of reclaimable memory unreported. */
-        ctn = ngx_queue_data(fallback, ngx_http_cache_turbo_node_t, lru);
+        ctn = ngx_http_cache_turbo_shm_victim(z, queues[i], 1);
 
         ngx_http_cache_turbo_lru_unlink(z, ctn);
         ngx_http_cache_turbo_shm_entry_removed(z, ctn);
         ngx_rbtree_delete(&ngx_http_cache_turbo_zone_sh(z)->rbtree, &ctn->node);
 
-        /* C3: fallback-take arm of the same generic walk -- see the sibling
-         * comment on the probation-tail take above. */
+        /* C3: this generic LRU walk evicts ANY kind, markers included --
+         * see the `markers` field comment in module.h. */
         if (ctn->kind == NGX_HTTP_CACHE_TURBO_NODE_MARKER) {
             (void) ngx_atomic_fetch_add(
                 &ngx_http_cache_turbo_zone_sh(z)->markers, -1);

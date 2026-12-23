@@ -152,10 +152,11 @@ def _adm_stat(port: int, zone: str, name: str) -> int:
     return int(json.loads(body)[name])
 
 
-def _adm_fill(port: int, zone: str) -> list[str]:
-    """Store one-hit pages until the zone has evicted one, then ask twice more
-    for each page still held. Returns those pages, oldest first; each has then
-    been asked for three times."""
+def _adm_fill(port: int, zone: str, ask_again: bool = True) -> list[str]:
+    """Store one-hit pages until the zone has evicted one. Returns the pages
+    still held, in the order stored. With ask_again each is asked twice more,
+    so it has been asked for three times; that can reorder the LRU, which moves
+    a hit entry at most once a second."""
     pages: list[str] = []
     while _adm_stat(port, zone, "evictions") == 0:
         assert len(pages) < 60, "the zone never filled"
@@ -163,7 +164,7 @@ def _adm_fill(port: int, zone: str) -> list[str]:
         _adm_get(port, pages[-1])
     held = pages[_adm_stat(port, zone, "evictions"):]
     assert len(held) >= 5, f"only {len(held)} pages fit"
-    for _ in range(2):
+    for _ in range(2 if ask_again else 0):
         for path in held:
             assert _adm_get(port, path) == "HIT", f"{path} is not held"
     return held
@@ -197,6 +198,9 @@ def test_admission_full_zone_frequency_decides(ng: Nginx) -> None:
         _adm_get(node.port, "/adm/once")
         assert _adm_stat(node.port, "adm", "evictions") == evicted
         assert _adm_stat(node.port, "adm", "admission_refused") == 1
+        # A hit moves an entry at most once a second. Let one pass so that
+        # these all move, which leaves held[-1] the newest.
+        time.sleep(1.1)
         for path in held:
             assert _adm_get(node.port, path) == "HIT", f"{path} pushed out"
         assert {p: origin.hits[p] for p in held} == fetched
@@ -223,7 +227,8 @@ def test_admission_off_full_zone(ng: Nginx) -> None:
     """With admission off every miss is stored, in a full zone too: one fetch
     for each new page, and the oldest entry is the one that goes."""
     with _adm_node(ng) as (node, origin):
-        held = _adm_fill(node.port, "plain")
+        # no hits on the held pages: the LRU order stays the store order
+        held = _adm_fill(node.port, "plain", ask_again=False)
         for path in ("/plain/once", "/plain/often"):
             _adm_get(node.port, path)
             assert _adm_get(node.port, path) == "HIT", f"{path} not stored"
