@@ -524,13 +524,21 @@ class DelayProxy:
                 self._server.close()
             except Exception as error:
                 errors.append(error)
-        for timer in tuple(self._timers):
-            try:
-                timer.cancel()
-            except Exception as error:
-                errors.append(error)
-            else:
-                self._timers.discard(timer)
+        refused: set[asyncio.TimerHandle] = set()
+
+        def cancel_pending_timers() -> None:
+            for timer in tuple(self._timers):
+                if timer in refused:
+                    continue
+                try:
+                    timer.cancel()
+                except Exception as error:
+                    refused.add(timer)
+                    errors.append(error)
+                else:
+                    self._timers.discard(timer)
+
+        cancel_pending_timers()
         # Give callbacks queued before listener close a turn to register their
         # ownership. Recheck after every pass; this is no promise about future
         # accepts, whose synchronous callback still retains task and writer.
@@ -549,6 +557,9 @@ class DelayProxy:
                 if self._tasks and loop.time() >= deadline:
                     errors.append(TimeoutError("DelayProxy task drainage timed out"))
                     break
+            # A task may have read a reply, and scheduled its release, after
+            # the cancellation above.
+            cancel_pending_timers()
             for writer in tuple(self._writers):
                 try:
                     await self._close_writer(writer, deadline)
