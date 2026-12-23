@@ -49,6 +49,7 @@ src/*.c|src/*.h	none	@warning-baseline
 # --- runtime areas: an edited area file runs just that area -----------------
 ci/tools/areas/admin.py	build	@area admin
 ci/tools/areas/breaker.py	build	@area breaker
+ci/tools/areas/cookie.py	build	@area cookie
 ci/tools/areas/core.py	build	@area core
 ci/tools/areas/faults.py	build	@area faults
 ci/tools/areas/http.py	build	@area http

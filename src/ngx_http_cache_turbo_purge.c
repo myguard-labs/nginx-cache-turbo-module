@@ -315,6 +315,8 @@ ngx_http_cache_turbo_purge_request(ngx_http_request_t *r,
         return drc;
     }
 
+    /* Not attached to the request: that would run the cache's header filter on
+     * the PURGE reply. */
     ctx = ngx_pcalloc(r->pool, sizeof(ngx_http_cache_turbo_ctx_t));
     if (ctx == NULL) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;

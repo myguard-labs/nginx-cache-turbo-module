@@ -97,15 +97,16 @@ import test_runtime_base as base
 # CT1222A-XACCEL registers 13 X-Accel-Redirect tests in both tiers:
 # 684 -> 697 and 395 -> 408.
 # CT-TAG-304-RENEW registers 4 tag renewal tests in the full tier: 697 -> 701.
+# The cookie index adds 5 tests to both tiers: 701 -> 706 and 408 -> 413.
 ROSTER = {
-    "count": 701,
-    "sha256": "a4ba6bdcf2f6ed0c656898899e4abb6fd5ee31af82a625dd328e07020cbb754f",
+    "count": 706,
+    "sha256": "d4afe75649aa5289cd2aa1d678503a3937de607bd526b38609de387018a823eb",
 }
-# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-408, the prefix before
+# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-413, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.
 ROSTER_PR = {
-    "count": 408,
-    "sha256": "30b19bc8e7344b3613efb9854614beb1c2e8411fb1f786be0a26745620dd4c01",
+    "count": 413,
+    "sha256": "9f2a54bdffcecda27f61acb4f54751934e35970071443194e2dc42002e00b306",
 }
 ROSTERS = {"full": ROSTER, "pr": ROSTER_PR}
 

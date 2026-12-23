@@ -56,6 +56,23 @@ Changes with the nginx-cache-turbo-module (unreleased)
        own key would allow caching. try_files, error_page and index
        redirects are cached as before.
 
+    *) Bugfix: PURGE with a key cookie (cache_turbo_key_cookie, or a preset
+       such as magento) deleted the anonymous page, answered {"purged":1}
+       and left the copy of that cookie in the cache. It now removes the
+       entry of the request's cookies.
+
+    *) Bugfix: if the request's cookies could not be read because memory ran
+       out, the key was built as for a request without cookies. The request
+       is now refused, and PURGE answers 500 without deleting anything.
+
+    *) Bugfix: a request with many cookies cost CPU that grew with the square
+       of their number, also on cache hits.
+
+    *) Change: the cookie value rules of the presets now look at every cookie
+       with a matching name, so a guest value sent first can no longer hide a
+       logged-in value sent after it. The cache key still takes the first
+       value.
+
     *) Bugfix: when Redis refused the SREM that drops purged members from
        a tag set (for example an ACL user without +srem), a purge by tag
        removed the keys but the tag set could keep listing them, and the
