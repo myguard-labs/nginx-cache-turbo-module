@@ -1523,6 +1523,9 @@ ngx_http_cache_turbo_is_cookie_name_byte(u_char c)
 void ngx_http_cache_turbo_response_policy(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_list_t *headers,
     ngx_http_cache_turbo_response_policy_t *out);
+/* Release, once, the cross-node lock of a claim that will never write L2. */
+void ngx_http_cache_turbo_l2_unlock_failed(
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx);
 ngx_int_t ngx_http_cache_turbo_sie_rewrite(ngx_http_request_t *r,
     ngx_http_cache_turbo_ctx_t *ctx);
 ngx_int_t ngx_http_cache_turbo_sie_snap_body_len(ngx_http_cache_turbo_ctx_t *ctx,

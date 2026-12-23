@@ -94,15 +94,17 @@ import test_runtime_base as base
 # CT-KEY-DELIM-URI registers 9 key delimiter tests: 665 -> 674,
 # 9 of them in the PR tier too: 386 -> 395.
 # CT1213-L3 registers 10 marker retry tests in the full tier: 674 -> 684.
+# CT1222A-XACCEL registers 13 X-Accel-Redirect tests in both tiers:
+# 684 -> 697 and 395 -> 408.
 ROSTER = {
-    "count": 684,
-    "sha256": "7fe5453fc2dcca6145aa39dd9b8277bd569f6e21a08ee6658b66d80caf48f5ec",
+    "count": 697,
+    "sha256": "e24259cb842b202e7437eca30d83a05f2c67086f3b10148ffb4b5defc794a360",
 }
-# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-395, the prefix before
+# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-408, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.
 ROSTER_PR = {
-    "count": 395,
-    "sha256": "579206b88d456a5296ac91c1a32dcd14ba1b912853c307aee92c53205ef9d145",
+    "count": 408,
+    "sha256": "30b19bc8e7344b3613efb9854614beb1c2e8411fb1f786be0a26745620dd4c01",
 }
 ROSTERS = {"full": ROSTER, "pr": ROSTER_PR}
 

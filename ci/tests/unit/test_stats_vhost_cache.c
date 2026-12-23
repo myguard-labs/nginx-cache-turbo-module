@@ -53,6 +53,8 @@ typedef struct {
     ngx_uint_t scan_resistant_pct, min_uses, lock;
     time_t min_uses_window;
     test_l1_t *l1;
+    ngx_uint_t enable;
+    void *shm_zone;
 } ngx_http_cache_turbo_loc_conf_t;
 /* Origin classifier surface: only what the sliced transport_failure /
  * breaker_from_origin / account_origin bodies read. The positional
@@ -154,6 +156,14 @@ static ngx_int_t ngx_http_cache_turbo_access_prologue(ngx_http_request_t *r,
   if (prologue_no_ctx) { return NGX_ERROR; }
   *x = &context; *z = &zone; *h = 42;
   return phase_id == -1 ? phase_rc : NGX_OK; }
+/* X-Accel-Redirect: the answer after_xaccel gives and the vetoes asked for. */
+static ngx_int_t xaccel_result = NGX_DECLINED, veto_result = NGX_OK;
+static ngx_uint_t vetoes;
+static ngx_int_t ngx_http_cache_turbo_after_xaccel(ngx_http_request_t *r)
+{ (void) r; return xaccel_result; }
+static ngx_int_t ngx_http_cache_turbo_veto_request(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *c)
+{ (void) r; (void) c; vetoes++; return veto_result; }
 static void ngx_http_cache_turbo_head_store_warm(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *c, ngx_http_cache_turbo_ctx_t *x)
 { (void) r; (void) c; (void) x; warms++; }
@@ -816,9 +826,46 @@ static void l2_failed(void)
     prologue_no_ctx = 0;
 }
 
+/* After X-Accel-Redirect the handler returns before the prologue: one veto
+ * where the cache is on, none where it is off, 500 on either failure. */
+static void after_xaccel_checks(void)
+{
+    static const struct {
+        ngx_int_t xaccel, veto; ngx_uint_t on, zone; ngx_int_t rc;
+        ngx_uint_t vetoes; const char *name;
+    } cases[] = {
+        { NGX_OK, NGX_OK, 1, 1, NGX_DECLINED, 1, "xaccel-vetoes-once" },
+        { NGX_OK, NGX_OK, 0, 1, NGX_DECLINED, 0, "xaccel-cache-off" },
+        { NGX_OK, NGX_OK, 1, 0, NGX_DECLINED, 0, "xaccel-no-zone" },
+        { NGX_OK, NGX_ERROR, 1, 1, NGX_HTTP_INTERNAL_SERVER_ERROR, 1,
+          "xaccel-veto-failed" },
+        { NGX_ERROR, NGX_OK, 1, 1, NGX_HTTP_INTERNAL_SERVER_ERROR, 0,
+          "xaccel-mark-failed" },
+    };
+    size_t i;
+    int site = -1;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        ngx_http_cache_turbo_loc_conf_t conf = {0};
+        ngx_http_request_t r = {0};
+
+        r.conf = &conf;
+        conf.enable = cases[i].on;
+        conf.shm_zone = cases[i].zone ? &zone : NULL;
+        xaccel_result = cases[i].xaccel; veto_result = cases[i].veto;
+        vetoes = 0; prologue_calls = 0;
+        CHECK(ngx_http_cache_turbo_access_handler(&r) == cases[i].rc,
+              cases[i].name);
+        CHECK(vetoes == cases[i].vetoes && prologue_calls == 0, cases[i].name);
+    }
+    xaccel_result = NGX_DECLINED; veto_result = NGX_OK;
+}
+
+
 int main(void)
 {
     blocks(); vhost_only(); routing(); gates(); origin(); origin_retry(); l2_failed();
+    after_xaccel_checks();
     (void) printf("vhost cache accounting: %u checks passed; 20 sites, %d vhost-only sites, "
                   "5 complete bodies, origin classifier\n", checks,
                   (int) (sizeof(vsites) / sizeof(vsites[0])));

@@ -3071,6 +3071,8 @@ typedef struct {
     unsigned                 cold_winner:1;
     unsigned                 cold_stored:1;
     ngx_http_cache_turbo_zone_t *cold_zone;
+    /* Location the claim was made in: its backend holds the cross-node lock. */
+    ngx_http_cache_turbo_loc_conf_t *cold_clcf;
     /* CTXRDR-ADOPT-LEASE: the owner token claim() issued to THIS request when it
      * won the lease (node->refresh_owner). cold_winner says we won a lease once;
      * only this token says whether the lease live in the zone right now is still
@@ -4059,7 +4061,8 @@ struct ngx_cache_turbo_backend_s {
      * before the write-through is visible).
      *
      * `unlock` (CT-ALLOC-FAIL-LOCK-HELD) is only for a winner that will never
-     * write L2 because an error ended its store: fire-and-forget delete of
+     * write L2 because an error ended its store or X-Accel-Redirect sent the
+     * request on: fire-and-forget delete of
      * the lock key only while it still holds ctx's owner value, so a lock
      * that expired and was re-taken by another node is left alone. Callers
      * check ownership and latch ctx->lock_released first. */
