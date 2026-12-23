@@ -709,6 +709,7 @@ awk '
     END { if (found != 1) exit 1 }
 ' "$FILTERSRC" >> "$OUT"
 for fn in ngx_http_cache_turbo_tags_indexable ngx_http_cache_turbo_tags_vary \
+          ngx_http_cache_turbo_tag_too_long \
           ngx_http_cache_turbo_body_filter_tag_split ngx_http_cache_turbo_tags_collect \
           ngx_http_cache_turbo_tags_join ngx_http_cache_turbo_tags_index \
           ngx_http_cache_turbo_header_role ngx_http_cache_turbo_304_matches \

@@ -9,6 +9,10 @@ Changes with the nginx-cache-turbo-module (unreleased)
        there, such as one loaded from L2, is refreshed with a full fetch
        instead of a conditional request.
 
+    *) Bugfix: a cache_turbo_tag value with 16 tags followed by a repeat of
+       one of them was counted and logged as a dropped tag, and purges by tag
+       then reported that they were not complete.
+
     *) Change: auto-Vary now keys Accept-Language on the whole first language
        tag, so pt-BR and pt-PT or zh-Hans and zh-Hant no longer share a
        variant. These variants get new keys: each is fetched from the origin

@@ -3172,6 +3172,19 @@ ngx_http_cache_turbo_body_filter_rollback_store(
 }
 
 
+/* CR297-TAGLEN: an over-long tag cannot be indexed, so say which page a purge
+ * by that tag will miss. */
+static void
+ngx_http_cache_turbo_tag_too_long(ngx_http_request_t *r, size_t toklen)
+{
+    ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+        "cache_turbo: tag of length %uz for \"%V\" exceeds "
+        "NGX_HTTP_CACHE_TURBO_MAX_TAG_LEN=%ui -- this tag is NOT "
+        "indexed and a purge of it will NOT invalidate this entry",
+        toklen, &r->uri, (ngx_uint_t) NGX_HTTP_CACHE_TURBO_MAX_TAG_LEN);
+}
+
+
 /* Tokenise the cache_turbo_tag value into `seen`, deduped within the value and
  * capped at NGX_HTTP_CACHE_TURBO_MAX_TAGS entries of at most MAX_TAG_LEN bytes
  * each. Returns the tag count.
@@ -3220,12 +3233,7 @@ ngx_http_cache_turbo_body_filter_tag_split(ngx_http_request_t *r, u_char **sp,
             continue;          /* empty: skip, nothing to warn about */
         }
         if (toklen > NGX_HTTP_CACHE_TURBO_MAX_TAG_LEN) {
-            ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
-                "cache_turbo: tag of length %uz for \"%V\" exceeds "
-                "NGX_HTTP_CACHE_TURBO_MAX_TAG_LEN=%ui -- this tag is NOT "
-                "indexed and a purge of it will NOT invalidate this entry",
-                toklen, &r->uri,
-                (ngx_uint_t) NGX_HTTP_CACHE_TURBO_MAX_TAG_LEN);
+            ngx_http_cache_turbo_tag_too_long(r, toklen);
             continue;          /* over-long: skip */
         }
 
@@ -3266,7 +3274,7 @@ static ngx_uint_t
 ngx_http_cache_turbo_tags_vary(const ngx_http_cache_turbo_loc_conf_t *clcf)
 {
     return ngx_http_cache_turbo_tags_indexable(clcf)
-           && clcf->tag->lengths != NULL;
+           && clcf->tag != NULL && clcf->tag->lengths != NULL;
 }
 
 
@@ -3285,7 +3293,7 @@ ngx_http_cache_turbo_tags_collect(ngx_http_request_t *r,
     ngx_str_t   tagval;
     u_char     *s, *e, *tok;
     size_t      toklen;
-    ngx_uint_t  k;
+    ngx_uint_t  k, left;
 
     if (ngx_http_complex_value(r, clcf->tag, &tagval) != NGX_OK) {
         return NGX_ERROR;
@@ -3298,15 +3306,47 @@ ngx_http_cache_turbo_tags_collect(ngx_http_request_t *r,
      * rationale behind the count and length caps. */
     tags->n = ngx_http_cache_turbo_body_filter_tag_split(r, &s, e, tags->tag);
 
-    /* s < e means the tokeniser stopped early because the cap was reached, not
-     * because the value ran out. Skip trailing separators first so a value
-     * ending in ", " does not report a phantom drop. */
-    while (s < e && (*s == ' ' || *s == '\t' || *s == ','
-                     || *s == '\r' || *s == '\n'))
-    {
-        s++;
+    /* s < e means the tokeniser stopped at the cap. Only a valid tag that is
+     * not in the list is a drop. The origin controls the value, so the walk
+     * is bounded; what lies past the bound counts as a drop. */
+    tags->truncated = 0;
+    left = 4 * NGX_HTTP_CACHE_TURBO_MAX_TAGS;
+
+    while (s < e) {
+        if (*s == ' ' || *s == '\t' || *s == ',' || *s == '\r' || *s == '\n') {
+            s++;
+            continue;
+        }
+
+        tok = s;
+        while (s < e && *s != ' ' && *s != '\t' && *s != ','
+               && *s != '\r' && *s != '\n')
+        {
+            s++;
+        }
+        toklen = (size_t) (s - tok);
+
+        if (left-- == 0) {
+            tags->truncated = 1;
+            break;
+        }
+        if (toklen > NGX_HTTP_CACHE_TURBO_MAX_TAG_LEN) {
+            ngx_http_cache_turbo_tag_too_long(r, toklen);
+            continue;
+        }
+
+        for (k = 0; k < tags->n; k++) {
+            if (tags->tag[k].len == toklen
+                && ngx_memcmp(tags->tag[k].data, tok, toklen) == 0)
+            {
+                break;
+            }
+        }
+        if (k == tags->n) {
+            tags->truncated = 1;
+            break;
+        }
     }
-    tags->truncated = s < e;
 
     if (kept == NULL || kept->len == 0) {
         return NGX_OK;

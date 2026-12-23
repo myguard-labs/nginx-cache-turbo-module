@@ -282,8 +282,7 @@ typedef struct {
  * struct in this file. The sliced production bodies now reach shm state only
  * through ngx_http_cache_turbo_zone_sh() / _zone_pool(), so the mirror has to
  * carry the same array-plus-resolver shape or nothing compiles. N is pinned at
- * 1 here for the same reason it is in production: stripe_of() is a provable
- * identity at N == 1, so every test still exercises exactly one pool and one
+ * 1 here for the same reason it is in production, so every test still exercises exactly one pool and one
  * mutex, and this harness stays behaviour-identical to the pre-seam one. */
 typedef struct {
     ngx_http_cache_turbo_shctx_t  *sh;
@@ -296,16 +295,6 @@ typedef struct {
     ngx_http_cache_turbo_stripe_t  stripes[NGX_HTTP_CACHE_TURBO_STRIPES];
     ngx_uint_t                     nstripes;
 } ngx_http_cache_turbo_zone_t;
-
-static ngx_inline ngx_http_cache_turbo_stripe_t *
-ngx_http_cache_turbo_stripe_of(ngx_http_cache_turbo_zone_t *z, uint32_t key)
-{
-    if (z->nstripes <= 1) {
-        return &z->stripes[0];
-    }
-
-    return &z->stripes[key % (uint32_t) z->nstripes];
-}
 
 static ngx_inline ngx_http_cache_turbo_stripe_t *
 ngx_http_cache_turbo_zone_stripe(ngx_http_cache_turbo_zone_t *z)
@@ -7865,6 +7854,9 @@ test_304_renew_tags(void)
     static const char sixteen[] =
         "t0 t1 t2 t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13 t14 t15";
     static char longtag[NGX_HTTP_CACHE_TURBO_MAX_TAG_LEN + 4];
+    /* sixteen tags, then: repeats, an over-long tag, a new tag after repeats,
+     * and more repeats than the walk past the cap looks at */
+    static char repeated[128], full_long[256], late_new[128], flood[512];
     static const struct {
         const char  *stored, *value, *want;
         ngx_uint_t   cap_drops;
@@ -7879,6 +7871,10 @@ test_304_renew_tags(void)
         { "a", sixteen, sixteen, 1 },          /* a stored tag falls off */
         { "", "t0 t1 t2 t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13 t14 t15 t16",
           sixteen, 1 },
+        { "", repeated, sixteen, 0 },          /* repeats past the cap */
+        { "", full_long, sixteen, 0 },         /* over-long past the cap */
+        { "", late_new, sixteen, 1 },          /* a new tag after repeats */
+        { "", flood, sixteen, 1 },             /* past the walk bound */
         { "a", longtag, "b a", 0 },            /* over-long tag skipped */
     };
     ngx_http_complex_value_t variable = { .lengths = &variable };
@@ -7907,6 +7903,14 @@ test_304_renew_tags(void)
     r.connection = (void *) &conn;
     memset(longtag, 'x', sizeof(longtag) - 3);
     memcpy(longtag + sizeof(longtag) - 3, " b", 3);
+    (void) snprintf(repeated, sizeof(repeated), "%s t0, t15 t0, ", sixteen);
+    (void) snprintf(full_long, sizeof(full_long), "%s %.*s t1", sixteen,
+                    NGX_HTTP_CACHE_TURBO_MAX_TAG_LEN + 1, longtag);
+    (void) snprintf(late_new, sizeof(late_new), "%s t0 t1 t16", sixteen);
+    memcpy(flood, sixteen, sizeof(sixteen));
+    for (i = 0; i < 4 * NGX_HTTP_CACHE_TURBO_MAX_TAGS + 1; i++) {
+        memcpy(flood + sizeof(sixteen) - 1 + 3 * i, " t0", sizeof(" t0"));
+    }
     memcpy(ctx.key_hash, mkkey(0), 32);
     hash = ngx_crc32_short(ctx.key_hash, 32);
     u.headers_in.status_n = NGX_HTTP_NOT_MODIFIED;
