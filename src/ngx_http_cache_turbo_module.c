@@ -1195,15 +1195,20 @@ ngx_http_cache_turbo_build_key(ngx_http_request_t *r,
     }
 
     if (clcf->backend_key_cookies != 0) {
+        ngx_int_t   rc;
         ngx_str_t   kcname, kcval;
         ngx_uint_t  cursor = 0;
 
         /* EVERY present key cookie is folded, not just the first: a preset may
          * declare several, and a cookie the key ignores is one two different
          * users can differ in while sharing an entry. */
-        while (ngx_http_cache_turbo_key_cookie(r, clcf, &cursor, &kcname,
-                                               &kcval))
+        while ((rc = ngx_http_cache_turbo_key_cookie(r, clcf, ctx, &cursor,
+                                                     &kcname, &kcval)) != 0)
         {
+            if (rc == NGX_ERROR) {
+                return NGX_ERROR;
+            }
+
             if (ngx_http_cache_turbo_key_cookie_queue(&slots, &kcname, &kcval)
                 != NGX_OK)
             {
@@ -1240,9 +1245,15 @@ ngx_http_cache_turbo_build_key(ngx_http_request_t *r,
         ngx_uint_t   i;
 
         for (i = 0; i < clcf->key_cookies->nelts; i++) {
+            ngx_int_t  rc;
             ngx_str_t  kcval;
 
-            if (!ngx_http_cache_turbo_cookie_lookup(r, &nm[i], &kcval)) {
+            rc = ngx_http_cache_turbo_cookie_lookup(r, ctx, &nm[i], &kcval);
+            if (rc == NGX_ERROR) {
+                return NGX_ERROR;
+            }
+
+            if (rc == 0) {
                 continue;
             }
 

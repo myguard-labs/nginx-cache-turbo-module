@@ -2,6 +2,7 @@
  * libFuzzer harness for the cache-turbo Cookie index, Cookie Aho-Corasick scan
  * and query-string argument parser:
  *   ngx_http_cache_turbo_cookie_index_parse_one()  (+ cookie_index_add)
+ *   ngx_http_cache_turbo_cookie_index_find()
  *   ngx_http_cache_turbo_cookie_ac_scan_one()
  *   ngx_http_cache_turbo_argparse_tail_count()
  *   ngx_http_cache_turbo_argparse_build()          (+ hexval, qs_first_mangled)
@@ -50,11 +51,11 @@
  *     capacity * sizeof(span) with nspans == capacity (the computed size).
  *     With a failing pool the result must be NGX_ERROR iff more than
  *     NGX_HTTP_CACHE_TURBO_ARGS_MAX pairs exist, NGX_OK otherwise.
- *   cookie index: pair count, every name/value pointer+length, the bare flag
- *     and first-occurrence-wins duplicate handling equal the reference; an
+ *   cookie index: pair count, every name/value pointer+length and the bare
+ *     flag equal the reference, with every duplicate kept in header order; an
  *     expanded array's allocation is exactly cap * sizeof(pair). With a
- *     failing pool the result must be NGX_ERROR iff more than 16 distinct
- *     names exist.
+ *     failing pool the result must be NGX_ERROR iff more than 16 pairs exist.
+ *   cookie_index_find: a name yields the value of its first occurrence.
  *   cookie_ac_scan_one: equals "any held needle occurs before the first NUL"
  *     (or 1 for a non-empty value when the empty needle is held), and 0 for
  *     NULL data, zero length and an empty automaton.
@@ -72,12 +73,13 @@
 
 #define FAIL(msg)                                                            \
     do {                                                                     \
-        fprintf(stderr, "fuzz_cookie_args: %s\n", msg);                      \
+        (void) fprintf(stderr, "fuzz_cookie_args: %s\n", msg);               \
         __builtin_trap();                                                    \
     } while (0)
 
 #define MAX_HDRS      8
 #define INLINE_PAIRS  16
+#define FIND_NAMES    64     /* names looked up per input; the lookup is linear */
 #define NO_VALUE      ((size_t) -1)
 
 static const char *const kNeedles[] = {
@@ -392,16 +394,6 @@ check_index(u_char *const *hv, const size_t *hl, size_t nh, int pool_fail)
                     v++;
                 }
             }
-            for (i = 0; i < nref; i++) {
-                if (ref_nameq(hv[ref[i].hdr] + ref[i].noff, ref[i].nlen,
-                              p + a, nl))
-                {
-                    break;
-                }
-            }
-            if (i < nref) {
-                continue;               /* first occurrence wins */
-            }
             ref[nref].hdr = h;
             ref[nref].noff = a;
             ref[nref].nlen = nl;
@@ -473,6 +465,24 @@ check_index(u_char *const *hv, const size_t *hl, size_t nh, int pool_fail)
         }
     }
     (void) sink;
+
+    for (i = 0; i < nref && i < FIND_NAMES; i++) {
+        ngx_str_t  name = idx.pairs[i].name, val;
+
+        for (j = 0; j < i; j++) {
+            if (ref_nameq(hv[ref[j].hdr] + ref[j].noff, ref[j].nlen,
+                          name.data, name.len))
+            {
+                break;                  /* first occurrence wins */
+            }
+        }
+        if (ngx_http_cache_turbo_cookie_index_find(&idx, &name, &val) != 1
+            || val.data != hv[ref[j].hdr] + ref[j].voff
+            || val.len != ref[j].vlen)
+        {
+            FAIL("cookie_index_find did not return the first occurrence");
+        }
+    }
 
 done:
     ngx_fuzz_pool_reset(&pool);

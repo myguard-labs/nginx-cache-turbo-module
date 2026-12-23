@@ -10,6 +10,7 @@
 #     NGX_HTTP_CACHE_TURBO_ARGS_MAX + argspan_t / argparse_t typedef block
 #     cookie_index_add()          - helper of index_parse_one
 #     cookie_index_parse_one()    - request Cookie header -> name/value index
+#     cookie_index_find()         - value of the first cookie with a name
 #     cookie_ac_scan_one()        - Aho-Corasick scan of one Cookie value
 #     hexval(), qs_first_mangled() - helpers of argparse_build
 #     argparse_tail_count()       - exact remaining-span count
@@ -30,7 +31,7 @@ OUT="$FUZZ_DIR/generated_cookie_args.inc"
 # shellcheck source=ci/fuzz/atomic_out.sh
 . "$FUZZ_DIR/atomic_out.sh"
 TYPES="cookie_ac_node_t cookie_ac_t cookie_pair_t cookie_index_t"
-FUNCS="cookie_index_add cookie_index_parse_one cookie_ac_scan_one hexval qs_first_mangled argparse_tail_count argparse_build"
+FUNCS="cookie_index_add cookie_index_parse_one cookie_index_find cookie_ac_scan_one hexval qs_first_mangled argparse_tail_count argparse_build"
 
 for f in "$SRC" "$HDR"; do
     if [ ! -f "$f" ]; then

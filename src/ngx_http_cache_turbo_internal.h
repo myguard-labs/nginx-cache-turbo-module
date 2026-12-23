@@ -1387,8 +1387,8 @@ void ngx_http_cache_turbo_build_strip_bitmap(ngx_http_cache_turbo_loc_conf_t *cl
 ngx_int_t ngx_http_cache_turbo_auto_skip(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf);
 ngx_int_t ngx_http_cache_turbo_key_cookie(ngx_http_request_t *r,
-    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_uint_t *cursor, ngx_str_t *name_out,
-    ngx_str_t *val_out);
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
+    ngx_uint_t *cursor, ngx_str_t *name_out, ngx_str_t *val_out);
 char *ngx_http_cache_turbo_compile_auto_presets(ngx_conf_t *cf,
     ngx_http_cache_turbo_loc_conf_t *clcf);
 ngx_int_t ngx_http_cache_turbo_auto_header_present(ngx_http_request_t *r,
@@ -1398,7 +1398,7 @@ ngx_int_t ngx_http_cache_turbo_ascii_caseeq(const u_char *a, const u_char *b,
 ngx_int_t ngx_http_cache_turbo_req_header_named(ngx_http_request_t *r,
     u_char *name, size_t len);
 ngx_int_t ngx_http_cache_turbo_cookie_lookup(ngx_http_request_t *r,
-    ngx_str_t *name, ngx_str_t *val_out);
+    ngx_http_cache_turbo_ctx_t *ctx, ngx_str_t *name, ngx_str_t *val_out);
 ngx_int_t ngx_http_cache_turbo_bypass_uri_match(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf);
 ngx_uint_t ngx_http_cache_turbo_bypass_stale_uri_match(ngx_http_request_t *r,

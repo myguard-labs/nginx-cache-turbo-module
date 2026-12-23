@@ -55,7 +55,7 @@ its own `extract_*.sh` slicer (no hand-maintained copy):
   whitelisted axes must leave `nocache` set and `bits` 0).
 
 - **`fuzz_cookie_args`** → the client Cookie index and query-string parsers in
-  `match.c`: `cookie_index_parse_one` (+ its `cookie_index_add` helper),
+  `match.c`: `cookie_index_parse_one` (+ its `cookie_index_add` helper), `cookie_index_find`,
   `cookie_ac_scan_one`, `argparse_tail_count` and `argparse_build` (+ `hexval`,
   `qs_first_mangled`). Inputs are exact-sized, non-NUL-terminated Cookie header
   values (`;` without a space, empty names, `=` inside values, quoted values,
@@ -145,7 +145,7 @@ unasserted feeder.
 
 | function | owner | note |
 |---|---|---|
-| `cookie_index_add`, `cookie_index_parse_one` | `fuzz_cookie_args` | `!FUZZ_SHIM_AUTO`: not compiled into `fuzz_auto_classify` |
+| `cookie_index_add`, `cookie_index_parse_one`, `cookie_index_find` | `fuzz_cookie_args` | `!FUZZ_SHIM_AUTO`: not compiled into `fuzz_auto_classify` |
 | `cookie_ac_scan_one` | `fuzz_cookie_args` | `!FUZZ_SHIM_AUTO`: not compiled into `fuzz_auto_classify` |
 | `argparse_tail_count`, `argparse_build` (+ `hexval`, `qs_first_mangled`) | `fuzz_cookie_args` | always compiled, so `fuzz_auto_classify` also runs them as the front half of `auto_skip` with no assertion on their output; the span/size bound oracle lives only here |
 | `hexdecode`, `body_filter_tag_split`, `warm`, `warm_uri_is_safe`, `warm_raw_is_safe`, `warm_file_finish` | `fuzz_control_inputs` | not in `match.c`; compiled into no other target |

@@ -24,6 +24,7 @@ import traceback
 
 from areas.admin import *
 from areas.breaker import *
+from areas.cookie import *
 from areas.core import *
 from areas.faults import *
 from areas.hostile_bounds import *
@@ -109,6 +110,12 @@ def run_all(ng: Nginx, origin: Origin,
     test_xaccel_no_stale_replay(ng)
     if ng.fault_injection:
         test_xaccel_mark_alloc_failure(ng)
+    test_cookie_key_purge_one_variant(ng)
+    test_cookie_key_purge_auto_vary(ng)
+    test_cookie_index_duplicates(ng)
+    test_cookie_index_cost(ng)
+    if ng.fault_injection:
+        test_cookie_index_alloc_failure(ng)
     test_compressed_edge_identity_capture(ng)
     test_header_fidelity(ng)
     test_downstream_charset_conversion_repeats_on_hit(ng)
