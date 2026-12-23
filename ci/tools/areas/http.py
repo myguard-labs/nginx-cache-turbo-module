@@ -2689,7 +2689,9 @@ def test_refresh_redirect_burst(ng: Nginx) -> None:
 
             with concurrent.futures.ThreadPoolExecutor(20) as pool:
                 answers = list(pool.map(visit, range(20)))
-            time.sleep(0.3)
+            wait_for(lambda n=name: _rr_refreshed(backend, n, "login"),
+                     timeout=5.0)
+            time.sleep(0.3)  # a fetch too many would come now
             print(f"{name}: fetches {sorted(backend.hits)}")
             assert sorted(backend.hits) == sorted([name, "login"]), \
                 f"{name}: {backend.hits}"
