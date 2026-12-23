@@ -210,6 +210,9 @@ run_until(ngx_msec_t to)
         if (due < nsites) {
             s = &sites[due];
             handler = s->handler;
+            if (handler == NULL) {
+                abort();    /* the loop above picks sites with a fetch only */
+            }
             s->handler = NULL;
             ngx_memzero(&result, sizeof(ngx_http_cache_turbo_fetch_result_t));
             result.outcome = NGX_HTTP_CACHE_TURBO_FETCH_OK;

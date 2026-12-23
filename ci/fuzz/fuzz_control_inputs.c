@@ -68,7 +68,7 @@
 
 #define FAIL(msg)                                                            \
     do {                                                                     \
-        fprintf(stderr, "fuzz_control_inputs: %s\n", msg);                   \
+        (void) fprintf(stderr, "fuzz_control_inputs: %s\n", msg);             \
         __builtin_trap();                                                    \
     } while (0)
 
@@ -518,7 +518,7 @@ check_warm_result(const u_char *v, size_t n, size_t warm_max, ngx_int_t rc,
             FAIL("a failing pool must return 500 with no reply");
         }
     } else {
-        snprintf(want, sizeof(want), "{\"warmed\":%lu}\n",
+        (void) snprintf(want, sizeof(want), "{\"warmed\":%lu}\n",
                  (unsigned long) w->succ);
         if (w->succ > warm_max) {
             FAIL("reference exceeded warm_max (model bug)");

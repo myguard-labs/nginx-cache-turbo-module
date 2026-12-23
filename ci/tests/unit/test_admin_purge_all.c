@@ -17,7 +17,7 @@ static void                          *saved_data;
 #define CHECK(cond, msg)                                                     \
     do {                                                                     \
         if (!(cond)) {                                                       \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, msg);   \
+            (void) fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, msg); \
             failures++;                                                      \
         }                                                                    \
     } while (0)
@@ -90,7 +90,7 @@ invoke_saved_callback(ngx_http_request_t *r,
     const ngx_http_cache_turbo_redis_walk_t *walk)
 {
     if (saved_callback == NULL) {
-        fprintf(stderr, "FAIL %s:%d: parked purge stored no callback\n",
+        (void) fprintf(stderr, "FAIL %s:%d: parked purge stored no callback\n",
                 __FILE__, __LINE__);
         failures++;
         return NGX_ERROR;
@@ -220,6 +220,6 @@ main(void)
     check_response(&request, NGX_HTTP_OK, "{\"purged\":7}\n",
                    "idle L1-only purge must send HTTP 200");
 
-    fprintf(stderr, "admin purge-all contract: %d failures\n", failures);
+    (void) fprintf(stderr, "admin purge-all contract: %d failures\n", failures);
     return failures ? 1 : 0;
 }
