@@ -2503,30 +2503,41 @@ config.
 4-row count-min sketch of 4-bit counters, ~0.05% of the zone). It counts every
 cache hit and every storable miss once, also with admission off. The question is
 asked only when storing a new entry would evict a resident one; a zone with free
-memory refuses nothing. The candidate's estimated frequency is then compared
-with that of the entry on the probation tail (the entry eviction would take,
-which during an open breaker can be a newer one; past 64 entries waiting for
-that second chance, the tail is compared). If the candidate is
-**strictly colder**, the store is refused and the resident entry stays. A large
-response that needs several entries gone is compared with each of them. A page
-that keeps being missed is counted each time, so it gets in once it is asked for
-as often as the entry it would replace. The exception is `cache_turbo_lock off`:
-two misses for one page at the same moment can count as one, and so can a miss
-that replaces an expired entry still in the zone. Without this policy eviction is
-100% recency and a one-hit wonder *always* displaces a resident entry.
+memory refuses nothing.
+
+The estimated frequency of the new page is compared with that of the entry that
+would be evicted to make room, normally the one on the probation tail (the least
+recently used). If the new page is **strictly colder**, the store is refused and
+the resident entry stays. A large response that needs several entries gone is
+compared with each of them.
+
+While the breaker is open, eviction passes over an entry that can still be
+served stale-if-error, once, and takes a newer one, so the comparison is with
+that newer one. If it would have to pass over more than 64 entries, the
+comparison is with the tail.
+
+A page that keeps being missed is counted each time, so it gets in once it is
+asked for as often as the entry it would replace. With `cache_turbo_lock off`,
+two kinds of miss can go uncounted: the second of two simultaneous misses for one
+page, and a miss that replaces an expired entry still in the zone. Without this
+policy eviction is 100% recency and a one-hit wonder *always* displaces a
+resident entry.
 
 **Which stores it judges.** Only keys that have no node in the zone yet:
 
-- pages in a location with `cache_turbo_lock off` and `cache_turbo_min_uses 1`;
+- pages in a location with `cache_turbo_lock off` and `cache_turbo_min_uses 1`,
+  unless an L2 negative memo was left for them (below);
 - auto-Vary variants;
 - entries copied up from the L2 (Redis or memcached) tier. A refused copy is
   still served from L2.
 
-With `cache_turbo_lock` on, the default, a miss first creates a lock marker
-under the key, and with `cache_turbo_min_uses` above 1 a miss counter. Creating
-either one can evict an entry without the question being asked, and the response
-that follows is stored in it unjudged. This keeps single-flight: one request
-fetches from the origin for all that wait.
+A key may already have a node. With `cache_turbo_lock` on, the default, a miss
+first creates a lock marker under the key, and with `cache_turbo_min_uses` above
+1 a miss counter. With `cache_turbo_l2_negative_ttl` set, an L2 miss leaves a
+memo node under the key, also with the lock off and `min_uses` 1. Creating any of
+the three can evict an entry without the question being asked, and the response
+that follows is stored in that node unjudged. The lock marker keeps
+single-flight: one request fetches from the origin for all that wait.
 
 It **fails open** in every ambiguous direction — a refused store is the
 expensive mistake, an admitted one merely costs a slot:

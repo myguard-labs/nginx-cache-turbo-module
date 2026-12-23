@@ -1706,8 +1706,7 @@ test_s8_promote_on_second_hit(void)
     CHECK(g_sh.n_protected == 0, "a COUNTER was counted as protected");
 
     /* Same via the real l2_neg_check path, which is how a memo is touched in
-     * production -- proves the gate is in the shared helper, not bolted onto
-     * one call site. */
+     * production. */
     ngx_test_advance_time(2);
     CHECK(ngx_http_cache_turbo_shm_l2_neg_check(&g_zone, KEY(1)) == NGX_DECLINED,
           "fixture: memo should still be live");
@@ -2236,6 +2235,49 @@ test_count_miss_window_restarts(void)
           == NGX_DECLINED, "miss 2 of 3 must stay below the threshold");
     CHECK(ctn->miss_count == 2 && ctn->last_access == t0,
           "without a window an old miss still counts and last_access stays");
+
+    ngx_test_now = t0;
+}
+
+/* A live L2 negative memo is checked before the miss is counted, in the same
+ * request. The check must re-head the memo without restarting the window. */
+static void
+test_count_miss_window_with_l2_memo(void)
+{
+    ngx_http_cache_turbo_node_t  *ctn;
+    time_t                        t0;
+
+    printf("count_miss(): an L2 memo check leaves the window alone\n");
+    zone_reset();
+    t0 = ngx_test_now;
+
+    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(0), 2, 10)
+          == NGX_DECLINED, "miss 1 of 2 must stay below the threshold");
+    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, NULL, KEY(0), 60);
+    ctn = find(0);
+    REQUIRE(ctn != NULL, "memo window fixture: counter node missing");
+
+    /* A newer node takes the head of the list. */
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(1), 2, 10);
+    REQUIRE(ngx_queue_head(&g_sh.lru) != &ctn->lru,
+            "memo window fixture: the memo is still at the head");
+
+    ngx_test_now = t0 + 30;
+    CHECK(ngx_http_cache_turbo_shm_l2_neg_check(&g_zone, KEY(0))
+          == NGX_DECLINED, "the memo must still be live");
+    CHECK(ngx_queue_head(&g_sh.lru) == &ctn->lru,
+          "a consulted memo must be moved to the head of its list");
+    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(0), 2, 10)
+          == NGX_DECLINED, "a miss past the window must restart the count "
+          "with a live memo");
+    CHECK(ctn->miss_count == 1, "the restarted count must be 1");
+
+    ngx_test_now = t0 + 35;
+    CHECK(ngx_http_cache_turbo_shm_l2_neg_check(&g_zone, KEY(0))
+          == NGX_DECLINED, "the memo must still be live");
+    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(0), 2, 10)
+          == NGX_OK, "two misses inside one window must reach min_uses 2 "
+          "with memo checks");
 
     ngx_test_now = t0;
 }
@@ -9316,6 +9358,7 @@ main(void)
     test_lease_owner_identity();
     test_count_miss_semantics();
     test_count_miss_window_restarts();
+    test_count_miss_window_with_l2_memo();
     test_hash_crc32_invariant_check();
     test_resolve_miss_merged();
     test_c4_crc32_collision_separates_on_widened_key();

@@ -1461,10 +1461,8 @@ ngx_http_cache_turbo_lru_enforce_cap(ngx_http_cache_turbo_zone_t *z,
 /* Re-splice a node on access, and promote it on its second touch (S8).
  * Recency only: nothing is counted in the frequency sketch here.
  *
- * Shared by all three re-splice sites (fresh HIT and stale HIT through
- * touch_lru(), memo consult directly) so the promotion rule cannot drift
- * between them -- a rule duplicated three times is a rule that is wrong at one
- * of them.
+ * Shared by fresh and stale HITs through touch_lru(), so the promotion rule
+ * cannot drift between them.
  *
  * `protected_pct` of 0 means the feature is OFF: the node then simply re-heads
  * within probation, which is byte-for-byte the pre-S8 behaviour.
@@ -3928,8 +3926,8 @@ ngx_http_cache_turbo_shm_count_miss_locked(ngx_http_cache_turbo_zone_t *z,
          * not yet cached. Count it; cross the threshold => store-eligible.
          *
          * P3-6: test the window against the previous counted miss, then stamp
-         * this one. Nothing else moves last_access for a counter that is only
-         * being missed: without the stamp the window keeps measuring from the
+         * this one. Nothing else writes last_access for a counter that is only
+         * being missed (l2_neg_check() leaves it alone): without the stamp the window keeps measuring from the
          * first miss, and once it has passed, every later miss restarts the
          * count and the key can never be stored. */
         if (min_uses_window > 0) {
@@ -4078,23 +4076,15 @@ ngx_http_cache_turbo_shm_l2_neg_check(ngx_http_cache_turbo_zone_t *z,
     {
         rc = NGX_DECLINED;
 
-        /* P1/Codex #2: a consulted memo is in USE -- re-head it on the same 1s
-         * granularity as a served ENTRY. Without this a memo node keeps the
-         * last_access it was created with and sinks to the LRU tail no matter how
-         * often it is read, making it a PREFERRED eviction victim ahead of colder
-         * entries. Eviction of a memo is legitimate under real slab pressure (a
-         * body is worth more than a memo, and losing one only costs an RTT), but
-         * it should be evicted on its true recency. */
-        /* The recency half only: this request's miss is counted later.
+        /* A consulted memo is in use: move it to the head of its LRU list, or
+         * a memo that is read often sinks to the tail and is evicted early.
          *
-         * S8: routed through the shared helper so the memo re-splice cannot
-         * drift from the two HIT sites. The pct argument is 0 because a memo is
-         * a COUNTER and the helper's kind gate would refuse to promote it
-         * anyway -- passing 0 states that intent locally, and means this site
-         * needs no access to the location config. If the kind gate were ever
-         * dropped, the promote-on-second-hit test asserts BOTH this path and
-         * the gate, so the regression is caught either way. */
-        ngx_http_cache_turbo_lru_relink(z, ctn, now, 0);
+         * Not lru_relink(): that writes last_access, which count_miss_locked()
+         * reads later in this request as the time of the previous counted miss.
+         * So there is no 1 s gate here; the move is a list splice under the
+         * mutex already held. A memo is a COUNTER, never promoted. */
+        ngx_http_cache_turbo_lru_unlink(z, ctn);
+        ngx_http_cache_turbo_lru_link_head(z, ctn);
     }
 
     ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
