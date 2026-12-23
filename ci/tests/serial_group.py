@@ -34,6 +34,7 @@ PARALLEL = {
     "test_admin_fixture_contract.py::test_shutdown_normal_and_already_exited":
         (1, "stops own child"),
     "test_asan_observation.py::_free_port": (1, "binds port 0"),
+    "test_asan_observation.py::_free_bands": (1, "binds ports it then frees again"),
     "test_asan_observation.py::GuardSignalForwarding": (11, "signal calls are mocks or own child"),
     "test_backend_outage_log.py::OutageServer": (1, "no collected test"),
     "test_drop_reply_memcached_stop.py::DropReplyMemcachedStopTest": (3, "binds port 0"),
@@ -42,8 +43,9 @@ PARALLEL = {
     "test_phase_accounting.py::_free_port": (1, "binds port 0"),
     "test_precommit_tests.py": (6, "text of launchers that AreaShards runs"),
     "test_precommit_tests.py::RunNamedShardTmp": (1, "binds port 0"),
+    "test_precommit_tests.py::SiblingFenceSteps": (2, "kills the group of its own step"),
     "test_runtime_shards.py": (2, "planted code: its own run kills itself or its child"),
-    "test_runtime_shards.py::GroupedRun": (2, "binds free ports; send_signal is a mock"),
+    "test_runtime_shards.py::GroupedRun": (1, "send_signal is a mock"),
     "test_shutdown_capture.py::ShutdownCapture": (3, "killpg is a mock"),
     "test_stats_endpoint.py::main": (1, "no collected test"),
     "test_stats_scrapers.py::_main_run": (1, "signals only its own worker process"),
@@ -55,6 +57,15 @@ PARALLEL = {
     "test_stats_vhost_registry.py::owned_group_alive": (1, "no collected test"),
     "test_stats_vhost_registry.py::kill_and_reap": (1, "no collected test"),
     "test_stats_vhost_registry.py::Server": (5, "no collected test"),
+}
+
+# Outside SERIAL, a .bind() must take port 0, written as a literal in the call.
+# These units bind another way: unit -> (number of such lines, why).
+FIXED = {
+    "test_drop_reply_memcached_stop.py::DropReplyMemcachedStopTest":
+        (2, "rebinds the address that a port 0 bind gave"),
+    "test_asan_observation.py::_free_bands": (1, "binds ports the test found free"),
+    "test_stats_endpoint.py::main": (1, "no collected test"),
 }
 
 

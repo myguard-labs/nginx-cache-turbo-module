@@ -54,6 +54,7 @@ from test_runtime_base import (
     _check_port_registry,
     _consume_outcome,
     _instrument,
+    _not_run_roots,
     _OutcomeJournal,
     _start_tls_fixtures,
 )
@@ -1040,6 +1041,9 @@ def _run_with_outcome(directory, ng, origin, refs, timings, report=None, *, obse
                 data = None
             decision = _consume_outcome(data, receipt, expected_run=run_id,
                                         expected_source=source_id, expected_roots=roots)
+            missing = _not_run_roots(data or b"", roots or []) if data else []
+            if missing:
+                print(f"OUTCOME NOT RUN ({len(missing)}): {' '.join(missing)}", flush=True)
         if not completed and decision == "SUCCESS":
             decision = "UNKNOWN"
         if not completed:

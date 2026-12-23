@@ -598,6 +598,28 @@ def _consume_outcome(data, receipt, *, expected_run, expected_source, expected_r
 
 
 
+def _not_run_roots(data: bytes, expected_roots: list[str]) -> list[str]:
+    """The expected tests that a journal shows no entry for, in roster order.
+
+    This only words a report; _consume_outcome alone decides the outcome.
+    """
+    entered = collections.Counter()
+    for line in data.split(b"\n"):
+        try:
+            _, _, _, parent, name, event = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if parent is None and event == "entry" and isinstance(name, str):
+            entered[name] += 1
+    missing = []
+    for name in expected_roots:
+        if entered[name]:
+            entered[name] -= 1
+        else:
+            missing.append(name)
+    return missing
+
+
 _LIFECYCLE_DEPTH = threading.local()
 
 

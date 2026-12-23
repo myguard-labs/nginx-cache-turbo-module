@@ -12,7 +12,7 @@ from collections import Counter
 from pathlib import Path
 
 import pytest
-from serial_group import PARALLEL, SERIAL, serial_key
+from serial_group import FIXED, PARALLEL, SERIAL, serial_key
 
 TESTS = Path(__file__).resolve().parent
 ROOT = TESTS.parents[1]
@@ -25,7 +25,11 @@ SHARED = re.compile(
 )
 
 
-def unit_counts(name, text):
+# A bind that does not take a literal port 0.
+FIXED_BIND = re.compile(r"\.bind\((?!\(\s*[^,()]+,\s*0\s*\)\))")
+
+
+def unit_counts(name, text, pattern=SHARED):
     """Matching lines of one file as {"file::unit" or "file": count}."""
     spans = []
     for node in ast.parse(text).body:
@@ -34,12 +38,12 @@ def unit_counts(name, text):
             spans.append((first, node.end_lineno, f"{name}::{node.name}"))
     counts = Counter()
     for number, line in enumerate(text.splitlines(), 1):
-        if SHARED.search(line):
+        if pattern.search(line):
             counts[next((key for first, last, key in spans if first <= number <= last), name)] += 1
     return counts
 
 
-def unreviewed(sources, parallel=PARALLEL):
+def unreviewed(sources, parallel=PARALLEL, fixed=FIXED):
     """Problems for {filename: source}; empty when every match is accounted for."""
     problems = []
     for name, text in sorted(sources.items()):
@@ -52,6 +56,14 @@ def unreviewed(sources, parallel=PARALLEL):
             if counts[key] != listed:
                 problems.append(
                     f"{key}: {counts[key]} lines signal, bind, chdir or time, {listed} listed")
+        # The count above stays the same when port 0 becomes a fixed port.
+        binds = unit_counts(name, text, FIXED_BIND)
+        units = set(binds) | {key for key in fixed if key.partition("::")[0] == name}
+        for key in sorted(units - set(SERIAL)):
+            listed = fixed.get(key, (0, ""))[0]
+            if binds[key] != listed:
+                problems.append(
+                    f"{key}: {binds[key]} lines bind something other than port 0, {listed} listed")
     return problems
 
 
@@ -81,6 +93,19 @@ def test_a_line_that_leaves_the_serial_class_is_reported():
     assert unreviewed({name: serial}, listed)
 
 
+def test_an_exempt_bind_that_takes_a_fixed_port_is_reported():
+    # The line count per unit stays the same, only the port changes.
+    name = "test_new.py"
+    listed = {f"{name}::Server": (1, "binds port 0")}
+    free = "class Server:\n    def start(self):\n        s.bind(('127.0.0.1', 0))\n"
+    assert not unreviewed({name: free}, listed, {})
+    for fixed in ("8080", "port", "PORT + 1"):
+        planted = free.replace(", 0))", f", {fixed}))")
+        assert unreviewed({name: planted}, listed, {}), fixed
+    reviewed = {f"{name}::Server": (1, "why")}
+    assert not unreviewed({name: free.replace(", 0))", ", port))")}, listed, reviewed)
+
+
 def test_listed_entries_exist():
     for key, reason in SERIAL.items():
         name, _, classname = key.partition("::")
@@ -88,7 +113,7 @@ def test_listed_entries_exist():
         classes = {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
         assert not classname or classname in classes, key
         assert reason, key
-    for key, (count, reason) in PARALLEL.items():
+    for key, (count, reason) in [*PARALLEL.items(), *FIXED.items()]:
         assert (TESTS / key.partition("::")[0]).is_file() and count > 0 and reason, key
 
 

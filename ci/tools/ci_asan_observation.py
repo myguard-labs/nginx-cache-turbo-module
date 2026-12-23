@@ -360,6 +360,15 @@ def _replay(logs, codes):
         sys.stdout.flush()
 
 
+def _last_test(index):
+    """The breadcrumb of one group: "name cursor" while it runs, then "DONE name"."""
+    path = os.environ.get(BREADCRUMB, "").replace(GROUP, str(index))
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace").strip() or "unknown"
+    except OSError:
+        return "unknown"
+
+
 def run_groups(mode, binary, log, command, shards, tier="full", module=None):
     """Run one guard per group at the same time and join their receipts.
 
@@ -385,6 +394,9 @@ def run_groups(mode, binary, log, command, shards, tier="full", module=None):
         _replay(logs, [code for _, code in waits])
         for index, (_, code) in enumerate(waits, 1):
             print(f"{_label(mode)} GUARD group={index}/{shards} wait={code}", flush=True)
+            if code:  # A killed or hung group may have no other line that names it.
+                print(f"{_label(mode)} GUARD group={index}/{shards} last test: "
+                      f"{_last_test(index)}", flush=True)
         failed = [code for _, code in waits if code]
         if failed:
             return _status(failed[0])

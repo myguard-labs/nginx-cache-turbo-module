@@ -66,6 +66,18 @@ fi
 
 status=0
 
+# "file<TAB>line<TAB>width" rows: the width of the band a line declares or adds
+# to. A step that runs the suite with --shards N owns N bands of BAND_WIDTH ports.
+if ! band_rows="$(python3 ci/tools/port_bands.py "${files[@]}")"; then
+    echo "lint-ci-ports: cannot read the band widths -- refusing to report OK" >&2
+    exit 2
+fi
+declare -A line_width # "file:line" -> width
+while IFS=$'\t' read -r bfile bline bwidth; do
+    [ -n "$bwidth" ] || continue
+    line_width["$bfile:$bline"]="$bwidth"
+done <<<"$band_rows"
+
 # The literal text this lint searches for. Kept in a variable so the two match
 # sites cannot drift apart, and so neither has to single-quote "$(seq " inline --
 # which SC2016 reads as an unexpanded expression, and CI's validation step runs
@@ -82,15 +94,6 @@ SEQ_LITERAL='$(seq '
 # $((TEST_BASE_PORT + 200)) passed clean while reaching three neighbouring
 # bands.
 BAND_WIDTH=64
-
-# The CI band range, DERIVED from the bands the workflows actually declare
-# rather than hardcoded -- a hand-typed range is the AUD-CIPORT4 defect one
-# level up. Used only by check 3's fourth signal, to decide whether a bare
-# port literal is squatting on CI territory or is some unrelated service.
-# Falls back to a no-op empty range if nothing is declared; the empty-scan
-# guard below is what refuses to report OK in that case.
-BAND_MIN=""
-BAND_MAX=""
 
 # --- Check 1: every `seq` in a sweep step must derive from $TEST_BASE_PORT,
 # never a bare numeric literal, and must stop exactly at the band edge. ---
@@ -131,7 +134,7 @@ for f in "${files[@]}"; do
                 # variable and still sweeps three neighbouring bands off the
                 # end of this job's own (AUD-CIPORT2).
                 offset="${BASH_REMATCH[1]}"
-                if [[ "$offset" -ne $((BAND_WIDTH - 1)) ]]; then
+                if [[ "$offset" -ne $((BAND_WIDTH - 1)) && "$((offset + 1))" != "${line_width[${f}:${lineno}]:-}" ]]; then
                     echo "lint-ci-ports: $f:$lineno: sweep reaches \$TEST_BASE_PORT+$offset, past this job's ${BAND_WIDTH}-wide band (expected +$((BAND_WIDTH - 1))): $trimmed" >&2
                     status=1
                 fi
@@ -222,14 +225,14 @@ for f in "${files[@]}"; do
             port="${BASH_REMATCH[1]}"
             job_declares_band[$key]="$port"
             start="$port"
-            end="$((port + BAND_WIDTH - 1))"
+            end="$((port + ${line_width[${f}:${lineno}]:-$BAND_WIDTH} - 1))"
             # A lane job that runs several suites in sequence (CI-L3/L5) sets its
             # band at STEP level, so the same job repeats the same TEST_BASE_PORT
             # line once per step. That is ONE band, not an overlap with itself.
             # Two different jobs (or files) declaring the same port still collide.
             new_band=1
-            [[ -n "${band_seen[$key:$port]:-}" ]] && new_band=0
-            band_seen[$key:$port]=1
+            [[ -n "${band_seen[${key}:${port}]:-}" ]] && new_band=0
+            band_seen[${key}:${port}]=1
             for i in "${!interval_starts[@]}"; do
                 [[ "$new_band" -eq 1 ]] || break
                 other_start="${interval_starts[$i]}"
@@ -306,12 +309,10 @@ for f in "${files[@]}"; do
             # five" case, so gating on a port LITERAL in the CI band
             # range is what actually closes it. A literal outside that range is
             # somebody's unrelated service and is not our business.
-            if [[ "$code" =~ (--port|TEST_NGINX_PORT|PORT=)[[:space:]:=]*\"?(1[89][0-9][0-9][0-9])\"? ]]; then
-                # Recorded unconditionally here and range-filtered at check 3.
-                # BAND_MIN/BAND_MAX are derived from the FULL declared set, so
-                # they are not known until every file has been scanned; testing
-                # them at this point would compare against a partial range.
-                job_binds_literal[$key]="${BASH_REMATCH[2]}|${code#"${code%%[![:space:]]*}"}"
+            if [[ "$code" =~ (--port|TEST_NGINX_PORT|PORT=)[[:space:]:=]*\"?(1[89][0-9][0-9][0-9]|2[0-9][0-9][0-9][0-9])\"? ]]; then
+                # Every literal is recorded here and filtered at check 3: the
+                # bands are not all known until every file has been scanned.
+                job_binds_literal[$key]+="${BASH_REMATCH[2]}|${code#"${code%%[![:space:]]*}"}"$'\n'
             fi
             # Test::Nginx takes its port from the environment, not argv, so the
             # band is passed as TEST_NGINX_PORT: <band> rather than --port.
@@ -363,29 +364,35 @@ done
 # that declares a band but does NOT sweep it, and has no explicit marker
 # either, gets no free pass -- that is exactly the "band declared, never
 # passed" defect check 3 exists to catch.
-# Both ends come from the declared set, widened by one band so the top band's
-# own ports count as in-range.
-for _p in "${job_declares_band[@]}"; do
-    [[ -z "$BAND_MIN" || "$_p" -lt "$BAND_MIN" ]] && BAND_MIN="$_p"
-    [[ -z "$BAND_MAX" || "$_p" -gt "$BAND_MAX" ]] && BAND_MAX="$_p"
+# A literal port counts only when it lies inside a declared band; keep the
+# first such one of each job. A port between two bands is nobody's band.
+declare -A job_band_literal
+for key in "${!job_binds_literal[@]}"; do
+    while IFS= read -r lit_entry; do
+        [[ -n "$lit_entry" ]] || continue
+        lit_port="${lit_entry%%|*}"
+        for i in "${!interval_starts[@]}"; do
+            if [[ "$lit_port" -ge "${interval_starts[$i]}" && "$lit_port" -le "${interval_ends[$i]}" ]]; then
+                job_band_literal[$key]="$lit_entry"
+                break 2
+            fi
+        done
+    done <<< "${job_binds_literal[$key]}"
 done
-[[ -n "$BAND_MAX" ]] && BAND_MAX=$((BAND_MAX + BAND_WIDTH - 1))
 
 declare -A all_key_seen
-for key in "${!job_declares_band[@]}" "${!job_has_sweep[@]}" "${!job_passes_port[@]}" "${!job_binds_literal[@]}"; do
+for key in "${!job_declares_band[@]}" "${!job_has_sweep[@]}" "${!job_passes_port[@]}" "${!job_band_literal[@]}"; do
     [ -n "$key" ] && all_key_seen["$key"]=1
 done
 all_keys=("${!all_key_seen[@]}")
 
 for key in "${all_keys[@]}"; do
     label="${job_starts_suite[$key]:-<no matching invocation line found -- see job_declares_band/job_has_sweep/job_passes_port>}"
-    lit_entry="${job_binds_literal[$key]:-}"
+    lit_entry="${job_band_literal[$key]:-}"
     lit_port="${lit_entry%%|*}"
     lit_line="${lit_entry#*|}"
-    if [[ -n "$lit_entry" && -n "$BAND_MIN" \
-          && "$lit_port" -ge "$BAND_MIN" && "$lit_port" -le "$BAND_MAX" \
-          && -z "${job_declares_band[$key]:-}" ]]; then
-        echo "lint-ci-ports: ${key%%:*}: job '${key#*:}' hardcodes a port in the CI band range ($BAND_MIN-$BAND_MAX) instead of declaring TEST_BASE_PORT -- a literal cannot be checked for band overlap and collides the moment another job is assigned that band: $lit_line" >&2
+    if [[ -n "$lit_entry" && -z "${job_declares_band[$key]:-}" ]]; then
+        echo "lint-ci-ports: ${key%%:*}: job '${key#*:}' hardcodes a port inside a declared CI band instead of declaring TEST_BASE_PORT -- a literal cannot be checked for band overlap and collides the moment another job is assigned that band: $lit_line" >&2
         status=1
     elif [[ -z "${job_declares_band[$key]:-}" ]]; then
         echo "lint-ci-ports: ${key%%:*}: job '${key#*:}' binds a port (sweeps and/or passes --port/TEST_NGINX_PORT/TEST_NGINX_RANDOMIZE) but declares no TEST_BASE_PORT -- it would silently take a default port and collide with a banded runtime job: $label" >&2

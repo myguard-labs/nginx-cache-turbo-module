@@ -322,7 +322,6 @@ class JoinedReceipt(unittest.TestCase):
 CONTROL = r"""
 control = os.environ["OBS_GROUP_CONTROL"]
 spec = sys.argv[sys.argv.index("--shard") + 1]
-Fixture.next_pid += 100 * int(spec.split("/")[0])
 if spec.startswith("2/"):
     import signal
     real_split = rt.split
@@ -342,14 +341,22 @@ if spec.startswith("2/"):
             vars(rt)[group[3]] = noop
             run_all(*args, **kwargs)
         rt.run_all = without_one
+    elif control == "hung test":
+        import time
+        plant(group[3], lambda *args: time.sleep(120))
     elif control == "killed runtime":
         plant(group[3], lambda *args: os.kill(os.getpid(), signal.SIGKILL))
-    elif control in ("killed owner", "killed guard"):
+    elif control in ("killed owner", "killed guard", "guard lost in a test"):
         # runtime, its shell, the lifecycle owner, the guard
         victim = os.getppid()
         for _ in range(1 if control == "killed owner" else 2):
             victim = int(open(f"/proc/{victim}/stat").read().rsplit(")", 1)[1].split()[1])
-        plant(group[3], lambda *args: os.kill(victim, signal.SIGKILL))
+        def kill(*args):
+            os.kill(victim, signal.SIGKILL)
+            if control == "guard lost in a test":
+                import time
+                time.sleep(8)  # Still in this test when the group is reported.
+        plant(group[3], kill)
     elif control == "smaller group":
         rt.split = lambda *a: [part[1:] for part in real_split(*a)]
     elif control == "runs group 1":
@@ -410,27 +417,11 @@ class GroupedRun(unittest.TestCase):
         return dict(
             os.environ, GITHUB_SHA=self.head, GITHUB_JOB=MODES[mode][0], GITHUB_RUN_ID="1114",
             GITHUB_RUN_ATTEMPT="2", RUNNER_NAME="local-control", MODE_FLAGS=MODES[mode][1],
-            TEST_BASE_PORT=str(self._free_bands() - base.PORT_OFFSETS["origin"]),
+            TEST_BASE_PORT=str(asan_tests._free_bands(3) - base.PORT_OFFSETS["origin"]),
             GITHUB_OUTPUT=str(workspace / "output"), OBS_TEST_TOOLS=str(TOOLS),
             OBS_TEST_CONTROL="success", OBS_GROUP_CONTROL=control,
             CT_TEST_BREADCRUMB="artifacts/group-@GROUP@/current-test.txt",
             PATH=f"{directory}:{os.environ['PATH']}", PYTHONDONTWRITEBYTECODE="1")
-
-    @staticmethod
-    def _free_bands():
-        """A port that is free together with the same port of the next two groups."""
-        import socket
-
-        for _ in range(100):
-            port = asan_tests._free_port()
-            try:
-                with contextlib.ExitStack() as stack:
-                    for index in range(3):
-                        stack.enter_context(socket.socket()).bind(("127.0.0.1", port + 64 * index))
-            except (OSError, OverflowError):
-                continue
-            return port
-        raise RuntimeError("no free ports for three groups")
 
     def _call(self, stage, mode, env, directory, *command, tier="full", shards=3):
         return subprocess.run(
@@ -439,9 +430,9 @@ class GroupedRun(unittest.TestCase):
              "artifacts/group-@GROUP@/suite.log", *command],
             cwd=directory, env=env, text=True, capture_output=True, timeout=90, check=False)
 
-    def _run(self, mode, env, directory, tier="full"):
+    def _run(self, mode, env, directory, tier="full", soft="60"):
         script = COMMAND if tier == "full" else COMMAND.replace("--shard", "--roster pr --shard")
-        return self._call("run", mode, env, directory, "bash", "ci/tools/ci-hang-guard.sh", "60",
+        return self._call("run", mode, env, directory, "bash", "ci/tools/ci-hang-guard.sh", soft,
                           "artifacts/group-@GROUP@", "--", "bash", "-c", script, tier=tier)
 
     def test_three_groups_give_one_joined_receipt(self):
@@ -508,6 +499,27 @@ class GroupedRun(unittest.TestCase):
             result = self._call("gate", mode, env, directory, tier=tier)
             self.assertEqual(result.returncode, code, result.stdout)
             self.assertNotIn(" OBSERVED ", result.stdout)
+
+    def test_a_bad_group_names_its_test(self):
+        third = runtime_split.split(_roots("full"), runtime_split.read_times("debug"), 3)[1][3]
+        for control, marker in (
+            ("failing test", "GUARD group=2/3 last test: DONE " + third),
+            ("missing test", "OUTCOME NOT RUN (1): " + third),
+            ("killed runtime", "GUARD group=2/3 last test: " + third + " "),
+            ("guard lost in a test", "GUARD group=2/3 last test: " + third + " "),
+            ("hung test", "GUARD group=2/3 last test: " + third + " "),
+        ):
+            with self.subTest(control), tempfile.TemporaryDirectory() as directory:
+                env = self._workspace(directory, "debug", control)
+                soft = "60"
+                if control == "hung test":
+                    soft = "10"
+                    env.update(CT_HANG_HARD_SECONDS="15", CT_HANG_QUIT="0")
+                result = self._run("debug", env, directory, soft=soft)
+                text = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, text[-3000:])
+                self.assertIn(marker, text)
+                self.assertFalse(Path(env["GITHUB_OUTPUT"]).exists())
 
     def test_one_bad_group_makes_the_run_red(self):
         for control, marker in (

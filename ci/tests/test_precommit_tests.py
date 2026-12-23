@@ -11,6 +11,8 @@ purpose-built map whose commands just echo a marker, so "ran / did not run" is
 observable without any build. Real-map cases use --dry-run only.
 """
 
+import ast
+import builtins
 import contextlib
 import fnmatch
 import os
@@ -21,13 +23,20 @@ import socket
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from typing import ClassVar
 from unittest import mock
 
+import yaml
+
 REPO = pathlib.Path(__file__).resolve().parent.parent.parent
 SELECTOR = REPO / "ci" / "tools" / "precommit-tests.sh"
+sys.path[:0] = [str(REPO / "ci/tools"), str(REPO / "ci/linter")]
+import port_bands
+import workflow_policy
+
 LINT = REPO / "ci" / "tools" / "lint-precommit-map.py"
 REAL_MAP = REPO / "ci" / "tools" / "precommit-test-map.tsv"
 
@@ -2157,6 +2166,82 @@ class RunNamedShardTmp(unittest.TestCase):
                       self.log.read_text(), r.stderr)
 
 
+class SiblingFenceSteps(unittest.TestCase):
+    """The workflow's own band-derive and fence steps, run as bash -e."""
+
+    WORKFLOW = REPO / ".github/workflows/build-test.yml"
+    DERIVE = "Derive sibling port bands from the workflow files"
+    FENCE = "Fence sibling port bands off from RANDOMIZE"
+
+    def step(self, name):
+        steps = yaml.safe_load(self.WORKFLOW.read_text())["jobs"]["build"]["steps"]
+        return next(step for step in steps if step.get("name") == name)
+
+    def run_step(self, name, root):
+        step = self.step(name)
+        env = clean_git_env()
+        env.update({key: str(value) for key, value in step["env"].items()})
+        with tempfile.TemporaryFile("w+") as out:
+            proc = subprocess.Popen(["bash", "-e", "-c", step["run"]], cwd=root, env=env,
+                                    stdout=out, stderr=out, start_new_session=True)
+            try:
+                status = proc.wait(timeout=90)
+            finally:
+                # The fence leaves its binder running; take the group with it.
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+            out.seek(0)
+            return status, out.read()
+
+    def test_derive_lists_the_sibling_bands_of_the_real_workflows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / ".github").symlink_to(REPO / ".github")
+            (root / "ci").symlink_to(REPO / "ci")
+            status, out = self.run_step(self.DERIVE, root)
+            self.assertEqual(status, 0, out)
+            bases = [int(x) for x in (root / "sibling-bands.txt").read_text().split()]
+            self.assertTrue(bases, out)
+            self.assertNotIn(self.step(self.DERIVE)["env"]["TEST_BASE_PORT"], bases)
+
+    def test_derive_fails_when_there_is_no_sibling_band(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "ci").symlink_to(REPO / "ci")
+            status, out = self.run_step(self.DERIVE, root)
+            self.assertNotEqual(status, 0, out)
+
+    def test_fence_fails_on_an_empty_or_missing_list(self):
+        for content in ("", None):
+            with self.subTest(content=content), tempfile.TemporaryDirectory() as tmp:
+                if content is not None:
+                    (pathlib.Path(tmp) / "sibling-bands.txt").write_text(content)
+                status, out = self.run_step(self.FENCE, tmp)
+                self.assertNotEqual(status, 0, out)
+                self.assertIn("no sibling bands", out)
+
+    def test_inline_python_imports_the_modules_it_uses(self):
+        """A heredoc that reads sys.x without importing sys dies at run time."""
+        seen = 0
+        for path in sorted((REPO / ".github/workflows").glob("*.y*ml")):
+            for block in re.findall(r"<<'(PY|PYTHON)'[^\n]*\n(.*?)\n[ \t]*\1\b",
+                                    path.read_text(), re.DOTALL):
+                tree = ast.parse(textwrap.dedent(block[1]))
+                seen += 1
+                bound = {alias.asname or alias.name.split(".")[0]
+                         for node in ast.walk(tree)
+                         if isinstance(node, (ast.Import, ast.ImportFrom))
+                         for alias in node.names}
+                bound |= {node.id for node in ast.walk(tree)
+                          if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
+                bound |= set(dir(builtins))
+                used = {node.value.id for node in ast.walk(tree)
+                        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)}
+                with self.subTest(path.name, block=seen):
+                    self.assertEqual(used - bound, set())
+        self.assertGreater(seen, 0)
+
+
 class PortBands(unittest.TestCase):
     """The default shard bands (all SHARD_MAX of them) stay clear of every CI
     band, the ci/t pinned ports and every other port literal in ci/."""
@@ -2179,15 +2264,58 @@ class PortBands(unittest.TestCase):
         self.assertLess(hi, 32768)
         self.assertGreaterEqual(lo, 1024)
 
+    @staticmethod
+    def overlapping(ci, lo, hi):
+        """The (base, width) bands of ci that share a port with lo..hi."""
+        return sorted((base, width) for base, width in ci if base <= hi and lo < base + width)
+
     def test_clear_of_ci_bands(self):
         lo, hi, _ = self.bands()
-        ci = set()
-        for wf in sorted((REPO / ".github/workflows").glob("*.y*ml")):
-            for m in re.finditer(r'TEST_BASE_PORT:\s*"?(\d+)', wf.read_text()):
-                ci.add(int(m.group(1)))
+        ci = {(base, width) for _, _, base, width in port_bands.workflow_bands(
+            sorted((REPO / ".github/workflows").glob("*.y*ml")))}
         self.assertTrue(ci, "no CI bands found")
-        for b in sorted(ci):
-            self.assertTrue(b + 63 < lo or b > hi, f"CI band {b}-{b + 63} overlaps {lo}-{hi}")
+        self.assertEqual(self.overlapping(ci, lo, hi), [])
+
+    def test_a_wide_band_that_starts_below_the_shard_bands_overlaps(self):
+        lo, hi, width = self.bands()
+        below = lo - width
+        self.assertEqual(self.overlapping([(below, width)], lo, hi), [])
+        self.assertEqual(self.overlapping([(below, 2 * width)], lo, hi), [(below, 2 * width)])
+
+    def test_bands_do_not_depend_on_the_indentation(self):
+        for path in sorted((REPO / ".github/workflows").glob("*.y*ml")):
+            text = path.read_text()
+            head, key, body = text.partition("\njobs:\n")
+            deeper = "".join("  " + line if line.startswith(" ") else line
+                             for line in body.splitlines(True))
+            with self.subTest(path.name):
+                self.assertEqual(port_bands.bands(head + key + deeper), port_bands.bands(text))
+
+    def test_a_step_value_that_is_no_number_is_not_the_job_band(self):
+        text = ("jobs:\n  a:\n    env:\n      TEST_BASE_PORT: 19600\n    steps:\n"
+                "      - env:\n          TEST_BASE_PORT: ${{ vars.PORT }}\n"
+                "        run: ci/tools/test_runtime.py --shards 2\n")
+        self.assertEqual(port_bands.bands(text), [("a", 19600, 64)])
+
+    def test_a_shard_count_on_a_continued_line_is_read(self):
+        run = "ci/tools/test_runtime.py --shards \\\n  10\n"
+        text = ("jobs:\n  a:\n    env:\n      TEST_BASE_PORT: 19600\n    steps:\n"
+                "      - run: |\n          ci/tools/test_runtime.py --shards \\\n"
+                "            10\n")
+        self.assertEqual(port_bands.bands(text), [("a", 19600, 640)])
+        self.assertEqual(port_bands.line_widths(text), {4: 640})
+        groups, errors = workflow_policy._job_bands(
+            "a", {"env": {"TEST_BASE_PORT": 19600}, "steps": [{"run": run}]})
+        self.assertEqual(groups, {19600: 10})
+        self.assertNotIn("without a literal count", " ".join(errors))
+
+    def test_both_band_readers_agree(self):
+        paths = sorted((REPO / ".github/workflows").glob("*.y*ml"))
+        plain = sorted((pathlib.Path(path).name + ":" + job, base, width)
+                       for path, job, base, width in port_bands.workflow_bands(paths))
+        with contextlib.chdir(REPO):
+            parsed = sorted(workflow_policy.port_bands())
+        self.assertEqual(plain, parsed)
 
     def test_clear_of_pinned_and_documented_ports(self):
         lo, hi, _ = self.bands()

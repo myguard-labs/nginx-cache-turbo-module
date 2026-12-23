@@ -172,6 +172,44 @@ policy_ 1 bypass-commented-job-key ports
 # build-test.yml sat in exactly this shape until 2026-08-02.
 policy_ 1 verify-after-bind ports
 
+# A step that runs the suite in N groups owns N 64-port bands. The base ports of
+# sharded-overlap differ, so a check that compares bases alone stays green.
+policy_ 0 sharded-ok ports
+policy_ 1 sharded-overlap ports
+policy_msg_ sharded-overlap ports 'ports 19664\.\.19727'
+policy_msg_ sharded-narrow-sweep ports 'no step sweeps all 128 ports'
+policy_msg_ sharded-narrow-verify ports 'never runs .* 128'
+# A verifier of the full width after the first binder guards nothing.
+policy_msg_ sharded-late-verify ports 'never runs .* 128'
+# A step value that is not a number must not fall back to the job's base.
+policy_msg_ sharded-override ports 'literal TEST_BASE_PORT'
+policy_msg_ sharded-overlap-indent4 ports 'ports 19664\.\.19727'
+
+# ci/tools/lint-ci-ports.sh reads the same widths.
+ports_() {
+    local want="$1" fixture="$2" want_re="$3" out got
+    out="$(bash ci/tools/lint-ci-ports.sh \
+        "ci/linter/fixtures/policy/$fixture/.github/workflows/ci.yml" 2>&1)"; got=$?
+    if [ "$got" -eq "$want" ] && printf '%s\n' "$out" | grep -qE "$want_re"; then
+        echo "ok   lint-ci-ports: $fixture (exit $want)"
+    else
+        echo "FAIL lint-ci-ports: $fixture: expected exit $want matching /$want_re/, got $got" >&2
+        printf '%s\n' "$out" | sed 's/^/       | /' >&2
+        rc=1
+    fi
+}
+ports_ 0 sharded-ok 'OK \(2 distinct port bands'
+ports_ 1 sharded-overlap 'overlaps .*19600-19727'
+# A job with one band may not sweep the width of another job's groups.
+ports_ 1 sharded-foreign-sweep 'sweep reaches \$TEST_BASE_PORT\+127'
+# Nor the width of another band of its own job.
+ports_ 1 sharded-step-sweep 'sweep reaches \$TEST_BASE_PORT\+127'
+ports_ 1 sharded-overlap-indent4 'overlaps .*19600-19727'
+# A literal port between two bands is nobody's band; one inside a band is, also
+# when the job names an unrelated port after it.
+ports_ 0 sharded-gap-literal 'OK \(2 distinct port bands'
+ports_ 1 sharded-band-literal 'hardcodes a port .*19800'
+
 # A job whose only binder is `prove` (not ci/tools/test_runtime.py) used to be
 # exempt from the "declare TEST_BASE_PORT" requirement, even though `prove` is
 # already a BINDERS member and the ordering check already treats it as one.
@@ -939,7 +977,7 @@ case_ 0 "atomic-ordering: a backslash-continued // comment covers the next line"
 # before lexing, so a token split by a continuation is seen whole and the
 # finding is reported at the logical line's FIRST physical line. Went red on the
 # per-physical-line lexer, which reported ok over a compiling weak ordering.
-bsl=$'\\'
+bsl='\'
 : > "$checkerroot/src/control.c"
 printf '%s\n' 'int v;' 'void t(void){ __atomic_store_n(&v, 1, __ATOMIC_REL'"$bsl" 'EASE); }' \
     >> "$checkerroot/src/control.c"
@@ -1052,7 +1090,7 @@ case_ 2 "resume-order: an awk crash is exit 2, not a finding" \
 printf '#!/bin/sh\nexit 137\n' > "$ro_fake/awk"
 case_ 2 "resume-order: any other nonzero awk exit is exit 2" \
     env PATH="$ro_fake:$PATH" ci/linter/lint-resume-order.sh --scan "$ro_fx/good-order.c"
-rm -rf "$ro_fake"
+rm -rf "${ro_fake:?}"
 
 # park-contract: the r->main->count++ park registry (ci/park-sites.tsv). Each
 # fixture is a miniature tree (src/, ci/park-sites.tsv, ci/tools/areas/) driven
@@ -1104,7 +1142,7 @@ case_ 2 "park-contract: an awk crash is exit 2, not a finding" \
 printf '#!/bin/sh\nexit 137\n' > "$pk_fake/awk"
 case_ 2 "park-contract: any other nonzero awk exit is exit 2" \
     env PATH="$pk_fake:$PATH" ci/linter/lint-park-contract.sh --root "$pk_fx/park-good"
-rm -rf "$pk_fake"
+rm -rf "${pk_fake:?}"
 case_ 0 "park-contract: the live tree satisfies its own registry" \
     ci/linter/lint-park-contract.sh --root "$ROOT"
 
@@ -1116,13 +1154,16 @@ case_ 0 "park-contract: the live tree satisfies its own registry" \
 # raised false findings on the converse shapes. A finding is reported at the
 # logical line's FIRST physical line. Each fixture is the ledger base plus its
 # own lines, so the line numbers below are offsets from base_n.
-bsl=$'\\'
+bsl='\'
 base_n="$(wc -l < "$checkerroot/ledger.base")"
 splice_fixture() {
     cp "$checkerroot/ledger.base" "$checkerroot/src/control.c"
     printf '%s\n' "$@" >> "$checkerroot/src/control.c"
 }
-at_() { echo "src/control.c:$((base_n + $1)):"; }
+at_() {
+    local off="$1"
+    echo "src/control.c:$((base_n + off)):"
+}
 
 # shm-lock: a continued // comment hides an unlock, so the yield is still locked.
 splice_fixture 'void t(void){' 'ngx_shmtx_lock(&m);' '// note '"$bsl" 'ngx_shmtx_unlock(&m);' \
