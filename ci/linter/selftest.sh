@@ -211,10 +211,11 @@ ports_ 0 sharded-gap-literal 'OK \(2 distinct port bands'
 ports_ 1 sharded-band-literal 'hardcodes a port .*19800'
 # Every literal of a line counts, not only the first one.
 ports_ 1 sharded-line-literal 'hardcodes a port .*19800'
-# Nor only the first offset of a sweep range.
-ports_ 1 sharded-sweep-upper "sweep reaches \\\$TEST_BASE_PORT\\+200"
-# The whole end counts: +127+1 is one port past the band.
-ports_ 1 sharded-sweep-sum 'sweep range end is not exactly'
+# A sweep range has one accepted form, whole: not another start, not +127+1, not
+# a digit after the closing brackets.
+ports_ 1 sharded-sweep-upper 'sweep range is not exactly'
+ports_ 1 sharded-sweep-sum 'sweep range is not exactly'
+ports_ 1 sharded-sweep-tail 'sweep range is not exactly'
 # A literal after an arithmetic lower bound is still a literal.
 ports_ 1 sharded-sweep-literal 'sweep uses a hardcoded port literal'
 # An offset in a comment is not part of the range.

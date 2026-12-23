@@ -95,9 +95,11 @@ SEQ_LITERAL='$(seq '
 # bands.
 BAND_WIDTH=64
 
-OFFSET_RE='TEST_BASE_PORT[[:space:]]*\+[[:space:]]*([0-9]+)'
-# A whole range end: $((TEST_BASE_PORT + N)) with nothing more in the brackets.
-BOUND_RE='\$\(\([[:space:]]*\$?TEST_BASE_PORT[[:space:]]*\+[[:space:]]*([0-9]+)[[:space:]]*\)\)'
+# The one accepted sweep range, whole: "$TEST_BASE_PORT" $((TEST_BASE_PORT + N)),
+# and the bracket that closes seq. Bash can compute any other number from a range
+# this lint only half reads.
+# shellcheck disable=SC2016 # the dollar signs are part of the text matched
+RANGE_RE='^"\$TEST_BASE_PORT"[[:space:]]+\$\(\([[:space:]]*TEST_BASE_PORT[[:space:]]*\+[[:space:]]*([0-9]+)[[:space:]]*\)\)[[:space:]]*\)[[:space:]]*$'
 
 # --- Check 1: every `seq` in a sweep step must derive from $TEST_BASE_PORT,
 # never a bare numeric literal, and must stop exactly at the band edge. ---
@@ -136,33 +138,18 @@ for f in "${files[@]}"; do
                 # reason about, which is the same failure with a nicer face.
                 echo "lint-ci-ports: $f:$lineno: sweep range does not derive from \$TEST_BASE_PORT: $trimmed" >&2
                 status=1
-            elif [[ "$span" =~ $OFFSET_RE ]]; then
-                # Mentioning $TEST_BASE_PORT is not the same as staying inside
-                # ITS band: $((TEST_BASE_PORT + 200)) derives from the right
-                # variable and still sweeps three neighbouring bands off the
-                # end of this job's own (AUD-CIPORT2). Every offset in the
-                # range must be the band edge.
-                rest="$span"
-                while [[ "$rest" =~ $OFFSET_RE ]]; do
-                    if ! [[ "$rest" =~ $BOUND_RE ]]; then
-                        echo "lint-ci-ports: $f:$lineno: sweep range end is not exactly \$((TEST_BASE_PORT + N)): $trimmed" >&2
-                        status=1
-                        break
-                    fi
-                    offset="${BASH_REMATCH[1]}"
-                    rest="${rest/"${BASH_REMATCH[0]}"/}"
-                    if [[ "$offset" -ne $((BAND_WIDTH - 1)) && "$((offset + 1))" != "${line_width[${f}:${lineno}]:-}" ]]; then
-                        echo "lint-ci-ports: $f:$lineno: sweep reaches \$TEST_BASE_PORT+$offset, past this job's ${BAND_WIDTH}-wide band (expected +$((BAND_WIDTH - 1))): $trimmed" >&2
-                        status=1
-                        break
-                    fi
-                done
-            else
-                # $TEST_BASE_PORT is present but not as "+ N" -- e.g. summed
-                # via an intermediate variable this lint cannot resolve. Can't
-                # prove the band width is respected, so don't report OK on it.
-                echo "lint-ci-ports: $f:$lineno: sweep upper bound is not a recognizable \$TEST_BASE_PORT + N offset: $trimmed" >&2
+            elif [[ ! "$span" =~ $RANGE_RE ]]; then
+                echo "lint-ci-ports: $f:$lineno: sweep range is not exactly \"\$TEST_BASE_PORT\" \$((TEST_BASE_PORT + N)): $trimmed" >&2
                 status=1
+            else
+                # $((TEST_BASE_PORT + 200)) derives from the right variable and still
+                # sweeps the bands of other jobs (AUD-CIPORT2): the end must be the edge
+                # of this job's own band.
+                offset="${BASH_REMATCH[1]}"
+                if [[ "$offset" -ne $((BAND_WIDTH - 1)) && "$((offset + 1))" != "${line_width[${f}:${lineno}]:-}" ]]; then
+                    echo "lint-ci-ports: $f:$lineno: sweep reaches \$TEST_BASE_PORT+$offset, past this job's ${BAND_WIDTH}-wide band (expected +$((BAND_WIDTH - 1))): $trimmed" >&2
+                    status=1
+                fi
             fi
         fi
     done < <(grep -n -F "$SEQ_LITERAL" "$f")
