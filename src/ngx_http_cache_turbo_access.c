@@ -119,6 +119,53 @@ ngx_http_cache_turbo_cold_wait_ask_l2(ngx_http_cache_turbo_ctx_t *ctx)
 }
 
 
+/* Drop the answer of a consumed marker GET. The marker GET and the object GET
+ * share l2_done, l2_result and l2_blob, so every return that goes on to the
+ * object GET must clear them. If it does not, the object phase takes the
+ * two-byte marker for the page, stores it in L1 and sends it to visitors. */
+static ngx_inline void
+ngx_http_cache_turbo_marker_answer_drop(ngx_http_cache_turbo_ctx_t *ctx)
+{
+    ctx->l2_done = 0;
+    ctx->l2_result = 0;
+    ctx->l2_blob = NULL;
+    ctx->l2_blob_len = 0;
+
+    /* A cold-wait waiter launches the object GET only when told to. The marker
+     * GET may have left on a wake that was to look at L1 alone. */
+    if (ctx->waiting) {
+        ctx->l2_neg_force = 1;
+    }
+}
+
+
+/* Is this validated L2 blob an auto-Vary marker, exactly as
+ * ngx_http_cache_turbo_marker_store_key() writes it? The marker consumer
+ * accepts only such a blob; the object path refuses it. A real page nearly
+ * always stores a header, and a two-byte text body starts above 0x0F, so
+ * neither matches. `bh` must come from blob_validate() on `blob`. */
+static ngx_inline ngx_uint_t
+ngx_http_cache_turbo_blob_is_marker(const ngx_http_cache_turbo_blob_hdr_t *bh,
+    const u_char *blob)
+{
+    u_char  bits;
+
+    if (bh->status != NGX_HTTP_OK || bh->flags != 0 || bh->sie_ttl != 0
+        || bh->headers_len != 0 || bh->body_len != 2)
+    {
+        return 0;
+    }
+
+    bits = blob[NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE];
+
+    return bits != 0
+           && (bits & ~(NGX_HTTP_CACHE_TURBO_VARY_ENCODING
+                        | NGX_HTTP_CACHE_TURBO_VARY_DEVICE
+                        | NGX_HTTP_CACHE_TURBO_VARY_LANG
+                        | NGX_HTTP_CACHE_TURBO_VARY_ORIGIN)) == 0;
+}
+
+
 /* Cold-miss single-flight helpers, defined at the tail of this file and called
  * from the access handler above them. Moved verbatim with their code from
  * ngx_http_cache_turbo_module.c (MAINT-SPLIT step F); they stay file-local
@@ -2454,6 +2501,7 @@ ngx_http_cache_turbo_access_l2_marker_consume(ngx_http_request_t *r,
      * after it: it is simply a no-op tie or the L2 answer confirms what L1
      * already had. */
     if (!ctx->vary_marker_l1_miss && !revalidate) {
+        ngx_http_cache_turbo_marker_answer_drop(ctx);
         return NGX_OK;
     }
 
@@ -2465,8 +2513,7 @@ ngx_http_cache_turbo_access_l2_marker_consume(ngx_http_request_t *r,
          * framing (magic/version/status/TTL ordering), NOT that this blob IS
          * a marker -- an ordinary captured response happens to satisfy every
          * check blob_validate performs. Require the exact shape
-         * marker_store() writes (headers_len==0: markers are memzero'd and
-         * never set it; body_len==2: the [bits][gen] pair) before trusting
+         * marker_store() writes (blob_is_marker()) before trusting
          * the two body bytes below as an axis bitmask + purge generation
          * rather than the first two content bytes of an unrelated cached
          * response that happened to land under this key (a marker_hash/
@@ -2474,7 +2521,7 @@ ngx_http_cache_turbo_access_l2_marker_consume(ngx_http_request_t *r,
          * cache_turbo_redis backends sharing one keyspace). A blob that
          * fails this is treated exactly like a corrupt/short marker: bits
          * stay 0, fall through to the ordinary base-key object GET. */
-        && bh.headers_len == 0 && bh.body_len == 2)
+        && ngx_http_cache_turbo_blob_is_marker(&bh, ctx->l2_blob))
     {
         bits = ctx->l2_blob[NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE];
         if (ctx->l2_blob_len >= NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE + 2) {
@@ -2632,16 +2679,7 @@ ngx_http_cache_turbo_access_l2_marker_consume(ngx_http_request_t *r,
      * after this one sees a clean slate and fills l2_done/l2_result/l2_blob
      * in for the (now correctly keyed, whether base or variant) object
      * itself -- same contract as a request that never had a marker miss. */
-    ctx->l2_done = 0;
-    ctx->l2_result = 0;
-    ctx->l2_blob = NULL;
-    ctx->l2_blob_len = 0;
-
-    /* A cold-wait waiter launches the object GET only when told to. The marker
-     * GET may have left on a wake that was to look at L1 alone. */
-    if (ctx->waiting) {
-        ctx->l2_neg_force = 1;
-    }
+    ngx_http_cache_turbo_marker_answer_drop(ctx);
 
     return NGX_OK;
 }
@@ -3056,7 +3094,9 @@ ngx_http_cache_turbo_access_l2(ngx_http_request_t *r,
 
         if (ngx_http_cache_turbo_blob_validate(ctx->l2_blob, ctx->l2_blob_len,
                                                &bh, NULL, NULL,
-                                               NULL, NULL, NULL, 0) == NGX_OK)
+                                               NULL, NULL, NULL, 0) == NGX_OK
+            /* A marker under an object key is not a page: a plain miss. */
+            && !ngx_http_cache_turbo_blob_is_marker(&bh, ctx->l2_blob))
         {
             time_t  age, rem_fresh, rem_stale;
 
@@ -3083,7 +3123,7 @@ ngx_http_cache_turbo_access_l2(ngx_http_request_t *r,
                 }
             }
         }
-        /* corrupt/short/expired blob: treat as a miss, fall through to origin */
+        /* corrupt/short/expired/marker blob: a miss, fall through to origin */
     }
     return NGX_DECLINED;
 }

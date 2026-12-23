@@ -98,9 +98,10 @@ import test_runtime_base as base
 # 684 -> 697 and 395 -> 408.
 # CT-TAG-304-RENEW registers 4 tag renewal tests in the full tier: 697 -> 701.
 # The cookie index adds 5 tests to both tiers: 701 -> 706 and 408 -> 413.
+# The marker fix adds 3 tests: 706 -> 709.
 ROSTER = {
-    "count": 706,
-    "sha256": "d4afe75649aa5289cd2aa1d678503a3937de607bd526b38609de387018a823eb",
+    "count": 709,
+    "sha256": "675e8bc77d9f4d8b5645eafae3e453a435eb64b2c47a1d744c7b706f1d194767",
 }
 # CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-413, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.

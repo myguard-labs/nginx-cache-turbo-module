@@ -770,6 +770,8 @@ def run_all(ng: Nginx, origin: Origin,
                 ng, origin, redis)
             test_c2_vary_marker_revalidate_negative_control_knob_zero(
                 ng, origin, redis)
+            test_l2_redis_restart_burst_never_serves_marker(ng, origin, redis)
+            test_l2_marker_under_object_key_is_a_miss(ng, origin, redis)
             test_L3_marker_retry_coalesced(ng, origin, redis)
             test_multinode_lock(ng, origin, redis)
             test_cross_node_won_stale_body(ng, origin, redis)  # S231-PERF-BGSNAP
@@ -836,6 +838,7 @@ def run_all(ng: Nginx, origin: Origin,
             test_l2_shutdown_memcached_get_hit_http1(ng, origin, mc)  # CT-PARKED-SHUTDOWN
             test_l2_memcached_cross_instance_fill(ng, origin, mc)  # v13
             test_l2_memcached_cold_purge_reports_incomplete(ng, origin, mc)
+            test_l2_memcached_restart_burst_never_serves_marker(ng, origin, mc)
             test_L3_throttled_miss_does_not_revive_purged_object(ng, origin, mc)
             test_L3_throttled_miss_does_not_undo_peer_purge(ng, origin, mc)
             test_L3_stale_hit_does_not_undo_peer_purge(ng, origin, mc)
