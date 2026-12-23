@@ -95,6 +95,8 @@ SEQ_LITERAL='$(seq '
 # bands.
 BAND_WIDTH=64
 
+OFFSET_RE='TEST_BASE_PORT[[:space:]]*\+[[:space:]]*([0-9]+)'
+
 # --- Check 1: every `seq` in a sweep step must derive from $TEST_BASE_PORT,
 # never a bare numeric literal, and must stop exactly at the band edge. ---
 for f in "${files[@]}"; do
@@ -118,8 +120,12 @@ for f in "${files[@]}"; do
             # Extract the seq(1) argument list.
             args="${line#*"\$(seq "}"
             args="${args%%)*}"
+            # The whole range: up to the end of the command, without a comment.
+            span="${line#*"$SEQ_LITERAL"}"
+            span="${span%%;*}"
+            span="${span%%[[:space:]]#*}"
             trimmed="${line#"${line%%[![:space:]]*}"}"
-            if [[ "$args" =~ [0-9]{4,5} ]]; then
+            if [[ "$span" =~ [0-9]{4,5} ]]; then
                 echo "lint-ci-ports: $f:$lineno: sweep uses a hardcoded port literal instead of \$TEST_BASE_PORT: $trimmed" >&2
                 status=1
             elif [[ "$args" != *TEST_BASE_PORT* ]]; then
@@ -128,16 +134,22 @@ for f in "${files[@]}"; do
                 # reason about, which is the same failure with a nicer face.
                 echo "lint-ci-ports: $f:$lineno: sweep range does not derive from \$TEST_BASE_PORT: $trimmed" >&2
                 status=1
-            elif [[ "$line" =~ TEST_BASE_PORT[[:space:]]*\+[[:space:]]*([0-9]+) ]]; then
+            elif [[ "$span" =~ $OFFSET_RE ]]; then
                 # Mentioning $TEST_BASE_PORT is not the same as staying inside
                 # ITS band: $((TEST_BASE_PORT + 200)) derives from the right
                 # variable and still sweeps three neighbouring bands off the
-                # end of this job's own (AUD-CIPORT2).
-                offset="${BASH_REMATCH[1]}"
-                if [[ "$offset" -ne $((BAND_WIDTH - 1)) && "$((offset + 1))" != "${line_width[${f}:${lineno}]:-}" ]]; then
-                    echo "lint-ci-ports: $f:$lineno: sweep reaches \$TEST_BASE_PORT+$offset, past this job's ${BAND_WIDTH}-wide band (expected +$((BAND_WIDTH - 1))): $trimmed" >&2
-                    status=1
-                fi
+                # end of this job's own (AUD-CIPORT2). Every offset in the
+                # range must be the band edge.
+                rest="$span"
+                while [[ "$rest" =~ $OFFSET_RE ]]; do
+                    offset="${BASH_REMATCH[1]}"
+                    rest="${rest#*"${BASH_REMATCH[0]}"}"
+                    if [[ "$offset" -ne $((BAND_WIDTH - 1)) && "$((offset + 1))" != "${line_width[${f}:${lineno}]:-}" ]]; then
+                        echo "lint-ci-ports: $f:$lineno: sweep reaches \$TEST_BASE_PORT+$offset, past this job's ${BAND_WIDTH}-wide band (expected +$((BAND_WIDTH - 1))): $trimmed" >&2
+                        status=1
+                        break
+                    fi
+                done
             else
                 # $TEST_BASE_PORT is present but not as "+ N" -- e.g. summed
                 # via an intermediate variable this lint cannot resolve. Can't
@@ -309,11 +321,14 @@ for f in "${files[@]}"; do
             # five" case, so gating on a port LITERAL in the CI band
             # range is what actually closes it. A literal outside that range is
             # somebody's unrelated service and is not our business.
-            if [[ "$code" =~ (--port|TEST_NGINX_PORT|PORT=)[[:space:]:=]*\"?(1[89][0-9][0-9][0-9]|2[0-9][0-9][0-9][0-9])\"? ]]; then
-                # Every literal is recorded here and filtered at check 3: the
-                # bands are not all known until every file has been scanned.
+            rest="$code"
+            while [[ "$rest" =~ (--port|TEST_NGINX_PORT|PORT=)[[:space:]:=]*\"?(1[89][0-9][0-9][0-9]|2[0-9][0-9][0-9][0-9])\"? ]]; do
+                # Every literal of the line is recorded here and filtered at
+                # check 3: the bands are not all known until every file has
+                # been scanned.
                 job_binds_literal[$key]+="${BASH_REMATCH[2]}|${code#"${code%%[![:space:]]*}"}"$'\n'
-            fi
+                rest="${rest#*"${BASH_REMATCH[0]}"}"
+            done
             # Test::Nginx takes its port from the environment, not argv, so the
             # band is passed as TEST_NGINX_PORT: <band> rather than --port.
             if [[ "$code" == *TEST_NGINX_PORT*TEST_BASE_PORT* ]]; then

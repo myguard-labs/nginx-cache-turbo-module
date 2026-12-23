@@ -1041,7 +1041,7 @@ def _run_with_outcome(directory, ng, origin, refs, timings, report=None, *, obse
                 data = None
             decision = _consume_outcome(data, receipt, expected_run=run_id,
                                         expected_source=source_id, expected_roots=roots)
-            missing = _not_run_roots(data or b"", roots or []) if data else []
+            missing = _not_run_roots(data, roots or []) if data is not None else []
             if missing:
                 print(f"OUTCOME NOT RUN ({len(missing)}): {' '.join(missing)}", flush=True)
         if not completed and decision == "SUCCESS":

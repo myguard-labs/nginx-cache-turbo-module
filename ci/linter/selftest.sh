@@ -209,6 +209,14 @@ ports_ 1 sharded-overlap-indent4 'overlaps .*19600-19727'
 # when the job names an unrelated port after it.
 ports_ 0 sharded-gap-literal 'OK \(2 distinct port bands'
 ports_ 1 sharded-band-literal 'hardcodes a port .*19800'
+# Every literal of a line counts, not only the first one.
+ports_ 1 sharded-line-literal 'hardcodes a port .*19800'
+# Nor only the first offset of a sweep range.
+ports_ 1 sharded-sweep-upper "sweep reaches \\\$TEST_BASE_PORT\\+200"
+# A literal after an arithmetic lower bound is still a literal.
+ports_ 1 sharded-sweep-literal 'sweep uses a hardcoded port literal'
+# An offset in a comment is not part of the range.
+ports_ 0 sharded-sweep-comment 'OK \(2 distinct port bands'
 
 # A job whose only binder is `prove` (not ci/tools/test_runtime.py) used to be
 # exempt from the "declare TEST_BASE_PORT" requirement, even though `prove` is

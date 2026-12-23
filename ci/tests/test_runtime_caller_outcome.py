@@ -258,10 +258,13 @@ class CallerOutcomeTests(unittest.TestCase):
             mock.patch.object(pathlib.Path, "read_bytes", read),
             mock.patch.object(runtime, "_instrument"),
             mock.patch.object(runtime, "run_all"),
+            contextlib.redirect_stdout(io.StringIO()) as output,
         ):
             self.assertEqual(
                 runtime._run_with_outcome(directory, ng, object(), refs, None)[0], "UNKNOWN"
             )
+            # An unreadable journal is no evidence: it names no test as not run.
+            self.assertNotIn("NOT RUN", output.getvalue())
         with (
             tempfile.TemporaryDirectory() as directory,
             mock.patch.object(runtime, "_instrument", side_effect=LookupError("instrument")),
@@ -407,7 +410,11 @@ class CallerOutcomeTests(unittest.TestCase):
         ]
         roots = ["test_probe", "test_broken", "test_later", "test_last", "test_later"]
         line = "OUTCOME NOT RUN ({}): {}"
+        def idle(*args, **kwargs):
+            pass
+
         for body, want in (
+            (idle, line.format(5, " ".join(roots))),
             (skip, line.format(4, "test_broken test_later test_last test_later")),
             (run, line.format(3, "test_later test_last test_later")),
         ):
