@@ -12,6 +12,7 @@
 #   ../../src/ngx_http_cache_turbo_purge.c
 #     hexdecode()                   - tag-purge member hex -> bytes
 #   ../../src/ngx_http_cache_turbo_filters.c
+#     tag_too_long()                - its warning for an over-long tag
 #     body_filter_tag_split()       - origin Surrogate-Key/Cache-Tag tokeniser
 #   ../../src/ngx_http_cache_turbo_admin.c
 #     warm_uri_is_safe(), warm_raw_is_safe(), warm()  - warm list splitter
@@ -105,6 +106,7 @@ slice_func() {
 
 slice_func "$MATCH" hexval
 slice_func "$PURGE" hexdecode
+slice_func "$FILTERS" tag_too_long
 slice_func "$FILTERS" body_filter_tag_split
 slice_func "$ADMIN" warm_uri_is_safe
 slice_func "$ADMIN" warm_raw_is_safe
