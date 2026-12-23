@@ -1,4 +1,5 @@
-/* L2 marker self-heal is best-effort once the request key is resolved. */
+/* L2 marker rules: self-heal is best-effort once the request key is resolved,
+ * a consumed answer is dropped, and only a marker counts as one. */
 #include "ngx_shim_access_marker_resolve.h"
 
 #include <stdio.h>
@@ -22,7 +23,8 @@ static int failures;
 #define CHECK(cond, msg)                                                     \
     do {                                                                     \
         if (!(cond)) {                                                       \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, msg);   \
+            (void) fprintf(stderr, "FAIL %s:%d: %s\n",                      \
+                           __FILE__, __LINE__, msg);                         \
             failures++;                                                      \
         }                                                                    \
     } while (0)
@@ -41,6 +43,64 @@ reset_faults(void)
     ngx_test_store_gen = 0;
     ngx_test_store_ttl = 0;
     ngx_test_store_retain_ttl = 0;
+}
+
+static void
+test_answer_drop(void)
+{
+    ngx_http_cache_turbo_ctx_t  ctx;
+    u_char                      blob[1];
+
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.l2_done = 1;
+    ctx.l2_result = NGX_ERROR;
+    ctx.l2_blob = blob;
+    ctx.l2_blob_len = sizeof(blob);
+    ngx_http_cache_turbo_marker_answer_drop(&ctx);
+    CHECK(ctx.l2_done == 0 && ctx.l2_result == 0 && ctx.l2_blob == NULL
+              && ctx.l2_blob_len == 0,
+          "a consumed marker answer must leave nothing for the object GET");
+    CHECK(ctx.l2_neg_force == 0,
+          "a request that does not wait must keep the negative memo");
+
+    ctx.l2_done = 1;
+    ctx.waiting = 1;
+    ngx_http_cache_turbo_marker_answer_drop(&ctx);
+    CHECK(ctx.l2_done == 0 && ctx.l2_neg_force == 1,
+          "a cold-wait waiter must be told to launch the object GET");
+}
+
+static void
+test_is_marker(void)
+{
+    static const struct {
+        ngx_http_cache_turbo_blob_hdr_t  bh;    /* hlen, blen, status, sie, fl */
+        u_char                           bits;
+        ngx_uint_t                       want;
+        const char                      *msg;
+    } cases[] = {
+        { { 0, 2, 200, 0, 0 }, 0x01, 1, "the lowest axis is a marker" },
+        { { 0, 2, 200, 0, 0 }, 0x0F, 1, "all four axes are a marker" },
+        { { 0, 2, 200, 0, 0 }, 0x00, 0, "no axis is not a marker" },
+        { { 0, 2, 200, 0, 0 }, 0x10, 0, "an unknown axis is not a marker" },
+        { { 0, 2, 200, 0, 0 }, 0x11, 0, "a known and an unknown axis" },
+        { { 0, 2, 200, 0, 0 }, 'O', 0, "a two-byte text page" },
+        { { 9, 2, 200, 0, 0 }, 0x01, 0, "a page with a header" },
+        { { 0, 1, 200, 0, 0 }, 0x01, 0, "a one-byte body" },
+        { { 0, 3, 200, 0, 0 }, 0x01, 0, "a three-byte body" },
+        { { 0, 2, 404, 0, 0 }, 0x01, 0, "another status" },
+        { { 0, 2, 200, 1, 0 }, 0x01, 0, "a serve-on-error window" },
+        { { 0, 2, 200, 0, 1 }, 0x01, 0, "a flag" },
+    };
+    u_char      blob[NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE + 2];
+    ngx_uint_t  i;
+
+    memset(blob, 0xFF, sizeof(blob));
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        blob[NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE] = cases[i].bits;
+        CHECK((ngx_http_cache_turbo_blob_is_marker(&cases[i].bh, blob) != 0)
+                  == (cases[i].want != 0), cases[i].msg);
+    }
 }
 
 int
@@ -127,6 +187,10 @@ main(void)
               && hash == 0xdecafbadU,
           "variant-key failure must not publish key bytes or hash");
 
-    fprintf(stderr, "access marker resolve policy: %d failures\n", failures);
+    test_answer_drop();
+    test_is_marker();
+
+    (void) fprintf(stderr, "access marker resolve policy: %d failures\n",
+                   failures);
     return failures ? 1 : 0;
 }

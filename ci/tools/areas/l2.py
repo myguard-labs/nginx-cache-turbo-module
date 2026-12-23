@@ -26,6 +26,7 @@ from abort_fixture import (
     AbortRig,
     AbortSite,
     ColdWaitAnchor,
+    DelayProxy,
     FileAnchor,
     H2Client,
     Http1Client,
@@ -3542,6 +3543,7 @@ def test_l2_tag_unknown_tags_fetch_full_page(ng: Nginx,
         assert wait_for(lambda: rig.indexed("l1")), \
             "the full fetch did not index the tag"
         rig.renew(path)
+        rig.renew(path)
         assert rig.origin.hits[path, 200] == 1, dict(rig.origin.hits)
 
 
@@ -3558,6 +3560,7 @@ def test_l2_tag_purge_during_304_wins(ng: Nginx, redis: RedisServer) -> None:
         assert wait_for(lambda: rig.indexed("r1")), \
             "the 304 did not renew the tag index"
 
+        before = rig.origin.hits[path, 304]
         rig.origin.held = path
 
         def waiting() -> bool:
@@ -3565,6 +3568,8 @@ def test_l2_tag_purge_during_304_wins(ng: Nginx, redis: RedisServer) -> None:
             return rig.origin.arrived.is_set()
 
         assert wait_for(waiting, timeout=6.0), "no 304 was held"
+        assert rig.origin.hits[path, 304] > before, \
+            "the held response was not a 304"
         rig.origin.version[path] = 2
         rig.origin.tags[path] = ("r2", None)
         assert rig.purge("r1") == 1, "the purge missed the page"
@@ -8701,3 +8706,161 @@ def test_l2_audit_tag_walk_aborted_on_page_two_counts_page_one(
             rig.node.wait_worker()
         finally:
             db("FLUSHDB")
+
+
+class _SlowL2Node(Nginx):
+    """A fresh one-worker node, so that equal requests park side by side in one
+    event loop. Its L2 timeouts outlast the proxy's reply delay."""
+
+    def write_config(self, sr_off: bool = False) -> None:
+        super().write_config(sr_off)
+        conf = self.root / "conf" / "nginx.conf"
+        text, count = re.subn(r"worker_processes \d+;", "worker_processes 1;",
+                              conf.read_text(encoding="ascii"))
+        assert count == 1, "the worker_processes line changed"
+        assert "timeout=250ms" in text, "the L2 timeouts changed"
+        conf.write_text(text.replace("timeout=250ms", "timeout=5s"),
+                        encoding="ascii")
+
+
+def _restart_burst(ng: Nginx, origin: Origin, slug: str, uri: str,
+                   origin_uri: str, marker_get: bytes, *, vary: bool,
+                   redis: RedisServer | None = None,
+                   mc: MemcachedServer | None = None) -> None:
+    """Prime `uri` on `ng`, then send 20 equal requests at once to a node with
+    an empty L1 whose L2 replies are late, then one more. Every visitor must
+    get the primed page, and the origin at most one request.
+
+    The first request to resume stores the marker in L1. The others resume
+    with their own marker answer in hand and an L1 that already has one: that
+    answer is a marker, never the page."""
+    headers = {"Accept-Language": "en"}
+    status, primed, _ = fetch(ng.port, uri, headers)
+    assert status == 200 and len(primed) > 2, (status, primed)
+    if redis is not None:
+        upstream = redis.port
+        marker_key = l2_key(f"{uri}\x1fvarymark")
+        object_key = l2_key(f"{uri}\x1fgen=0\x1flang2=en" if vary else uri)
+        stored = redis.get_raw
+    else:
+        assert mc is not None
+        upstream = mc.port
+        marker_key = l2_key(f"{uri.partition('?')[0]}\x1fvarymark", "mc:")
+        object_key = l2_key(uri.partition("?")[0]
+                            + ("\x1fgen=0\x1flang2=en" if vary else ""), "mc:")
+        stored = mc.get
+    assert wait_for(lambda: stored(object_key) is not None), \
+        "the primed page never reached L2"
+    if vary:
+        assert wait_for(lambda: stored(marker_key) is not None), \
+            "the marker never reached L2"
+    else:
+        assert stored(marker_key) is None, "the control page has a marker"
+
+    get = marker_get + marker_key.encode()
+    proxy = DelayProxy(ng.port + PORT_OFFSETS["abort_proxy"], upstream)
+    node = _SlowL2Node(ng.binary, ng.module, ng.root.parent / f"server-{slug}",
+                       ng.port + PORT_OFFSETS["l2_memcached_cold_reader"],
+                       ng.origin_port, ng.runner_raw, ng.single_process,
+                       proxy.port if redis is not None else ng.redis_port,
+                       memcached_port=(proxy.port if mc is not None
+                                       else ng.memcached_port))
+    burst = 20
+    barrier = threading.Barrier(burst)
+
+    def visit(_: int) -> tuple[int, str]:
+        barrier.wait(30)
+        code, body, _ = fetch(node.port, uri, headers)
+        return code, body
+
+    proxy.start()
+    try:
+        proxy.watch([get])
+        proxy.delay = 0.4 * sanitizer_time_scale()
+        node.write_config()
+        node.config_test()
+        node.start()
+        before = origin.hits_for(origin_uri)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=burst) as pool:
+            answers = list(pool.map(visit, range(burst)))
+        parked = proxy.sighting(get).count
+        assert parked >= 2, \
+            f"only {parked} marker GET: no two requests were parked together"
+        answers.append(fetch(node.port, uri, headers)[:2])
+        wrong = [a for a in answers if a != (200, primed)]
+        assert not wrong, (f"{len(wrong)} of {len(answers)} answers are not "
+                           f"the primed page: {wrong[:3]}")
+        fetched = origin.hits_for(origin_uri) - before
+        assert fetched <= 1, f"the burst sent {fetched} requests to the origin"
+        node.stop()
+        node.assert_clean_logs()
+    finally:
+        node.stop()
+        proxy.stop()
+
+
+def test_l2_redis_restart_burst_never_serves_marker(
+        ng: Nginx, origin: Origin, redis: RedisServer) -> None:
+    """Equal requests to a restarted node all get the page, not the marker."""
+    get = b"$3\r\nGET\r\n$67\r\n"
+    try:
+        _restart_burst(ng, origin, "marker-burst-redis",
+                       "/cor5/marker-burst?v=al", "/marker-burst?v=al", get,
+                       vary=True, redis=redis)
+        _restart_burst(ng, origin, "marker-burst-redis-plain",
+                       "/cor5/marker-burst-plain", "/marker-burst-plain", get,
+                       vary=False, redis=redis)
+    finally:
+        redis.cli("FLUSHDB")
+
+
+def test_l2_memcached_restart_burst_never_serves_marker(
+        ng: Nginx, origin: Origin, mc: MemcachedServer) -> None:
+    """The same restart with Memcached as the shared cache."""
+    _restart_burst(ng, origin, "marker-burst-mc", "/mc/marker-burst?v=al",
+                   "/marker-burst?v=al", b"get ", vary=True, mc=mc)
+    _restart_burst(ng, origin, "marker-burst-mc-plain",
+                   "/mc/marker-burst-plain", "/marker-burst-plain", b"get ",
+                   vary=False, mc=mc)
+
+
+def test_l2_marker_under_object_key_is_a_miss(
+        ng: Nginx, origin: Origin, redis: RedisServer) -> None:
+    """A marker found under a page's own key is not a page: the origin answers
+    and that answer is cached. A two-byte page without headers is served."""
+    try:
+        primer = "/cor5/marker-as-page-primer?v=al"
+        marker_key = l2_key(f"{primer}\x1fvarymark")
+        assert fetch(ng.port, primer, {"Accept-Language": "en"})[0] == 200
+        assert wait_for(lambda: redis.get_raw(marker_key) is not None), \
+            "the marker never reached L2"
+        marker = redis.get_raw(marker_key)
+        assert marker is not None and marker[-2:] == b"\x04\x00", marker
+
+        redis.set_raw(l2_key("/cor5/marker-as-page"), marker, 60000)
+        before = origin.hits_for("/marker-as-page")
+        status, page, headers = fetch(ng.port, "/cor5/marker-as-page")
+        assert status == 200 and page != "\x04\x00" \
+            and "x-cache" not in headers, (status, page, headers)
+        assert origin.hits_for("/marker-as-page") == before + 1
+        assert wait_for(lambda: (redis.get_raw(l2_key("/cor5/marker-as-page"))
+                                 or b"").endswith(page.encode())), \
+            "the page did not replace the marker in L2"
+        status, again, headers = fetch(ng.port, "/cor5/marker-as-page")
+        assert (status, again, headers.get("x-cache")) == (200, page, "HIT")
+        assert origin.hits_for("/marker-as-page") == before + 1
+
+        # The same shape with text in it: no header block, two body bytes.
+        full = make_ctb5_blob(b"OK")
+        bare = full[:12] + bytes(8) + full[20:76] + b"OK"
+        key = l2_key("/cor5/two-byte-page")
+        redis.set_raw(key, bare, 60000)
+        before = origin.hits_for("/two-byte-page")
+        for source in ("L2", "L1"):
+            status, page, headers = fetch(ng.port, "/cor5/two-byte-page")
+            assert (status, page, headers.get("x-cache")) == \
+                (200, "OK", "HIT"), (source, status, page, headers)
+            redis.cli("DEL", key)
+        assert origin.hits_for("/two-byte-page") == before
+    finally:
+        redis.cli("FLUSHDB")

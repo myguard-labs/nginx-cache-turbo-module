@@ -1,4 +1,4 @@
-/* Minimal nginx/module surface for the extracted L2 marker-resolution helper. */
+/* Minimal nginx/module surface for the extracted L2 marker helpers. */
 #ifndef NGX_CACHE_TURBO_UNIT_SHIM_ACCESS_MARKER_RESOLVE_H
 #define NGX_CACHE_TURBO_UNIT_SHIM_ACCESS_MARKER_RESOLVE_H
 
@@ -15,6 +15,15 @@ typedef unsigned char  u_char;
 #define NGX_ERROR            -1
 #define NGX_LOG_WARN          4
 #define NGX_LOG_DEBUG_HTTP    0
+#define NGX_HTTP_OK           200
+
+#define ngx_inline            inline
+
+#define NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE  76
+#define NGX_HTTP_CACHE_TURBO_VARY_ENCODING  0x1
+#define NGX_HTTP_CACHE_TURBO_VARY_DEVICE    0x2
+#define NGX_HTTP_CACHE_TURBO_VARY_LANG      0x4
+#define NGX_HTTP_CACHE_TURBO_VARY_ORIGIN    0x8
 
 typedef struct {
     size_t   len;
@@ -36,7 +45,21 @@ typedef struct {
     ngx_uint_t  vary_gen;
     ngx_int_t   vary_marker_l2_bits;
     ngx_uint_t  vary_marker_l2_gen;
+    ngx_uint_t  l2_done;
+    ngx_int_t   l2_result;
+    u_char     *l2_blob;
+    size_t      l2_blob_len;
+    ngx_uint_t  waiting;
+    ngx_uint_t  l2_neg_force;
 } ngx_http_cache_turbo_ctx_t;
+
+typedef struct {
+    uint32_t  headers_len;
+    uint32_t  body_len;
+    uint32_t  status;
+    uint32_t  sie_ttl;
+    uint32_t  flags;
+} ngx_http_cache_turbo_blob_hdr_t;
 
 typedef struct { int unused; } ngx_http_cache_turbo_loc_conf_t;
 typedef struct { int unused; } ngx_http_cache_turbo_zone_t;

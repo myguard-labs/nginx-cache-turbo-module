@@ -809,22 +809,14 @@ ngx_http_cache_turbo_cookie_value(u_char *data, size_t len, const char *name,
 
 
 #if !defined(NGX_HTTP_CACHE_TURBO_FUZZ_SHIM_AUTO)
+/* Append one pair, duplicates included: a search for an existing name here
+ * would make the index quadratic in a count the client chooses. */
 static ngx_int_t
 ngx_http_cache_turbo_cookie_index_add(ngx_http_request_t *r,
     ngx_http_cache_turbo_cookie_index_t *idx, u_char *name, size_t nlen,
     u_char *value, size_t vlen, ngx_uint_t bare)
 {
     ngx_http_cache_turbo_cookie_pair_t  *p, *expanded;
-    ngx_uint_t                           i;
-
-    for (i = 0; i < idx->npairs; i++) {
-        p = &idx->pairs[i];
-        if (p->name.len == nlen
-            && ngx_strncmp(p->name.data, name, nlen) == 0)
-        {
-            return NGX_OK;              /* first occurrence wins */
-        }
-    }
 
     if (idx->npairs == idx->cap) {
         if (idx->cap > NGX_MAX_SIZE_T_VALUE
@@ -936,10 +928,18 @@ ngx_http_cache_turbo_cookie_index_parse_one(ngx_http_request_t *r,
 }
 
 
+/*
+ * The request's cookies, parsed once per ctx. NULL means they could not be
+ * read (no ctx, or no memory), which is never the same as "no cookies": a key
+ * builder must refuse to build the key, a bypass rule must bypass.
+ *
+ * ctx is an argument because PURGE builds its key with a ctx that is not
+ * attached to the request.
+ */
 static ngx_http_cache_turbo_cookie_index_t *
-ngx_http_cache_turbo_cookie_index(ngx_http_request_t *r)
+ngx_http_cache_turbo_cookie_index(ngx_http_request_t *r,
+    ngx_http_cache_turbo_ctx_t *ctx)
 {
-    ngx_http_cache_turbo_ctx_t          *ctx;
     ngx_http_cache_turbo_cookie_index_t *idx;
 #if (nginx_version >= 1023000)
     ngx_table_elt_t                     *ck;
@@ -948,7 +948,6 @@ ngx_http_cache_turbo_cookie_index(ngx_http_request_t *r)
     ngx_uint_t                           i;
 #endif
 
-    ctx = ngx_http_get_module_ctx(r, ngx_http_cache_turbo_module);
     if (ctx == NULL) {
         return NULL;
     }
@@ -990,18 +989,14 @@ ngx_http_cache_turbo_cookie_index(ngx_http_request_t *r)
 }
 
 
+/* Value of the cookie with exactly this name; the first occurrence wins. */
 static ngx_int_t
-ngx_http_cache_turbo_cookie_index_lookup(ngx_http_request_t *r,
-    ngx_str_t *name, ngx_str_t *val_out)
+ngx_http_cache_turbo_cookie_index_find(
+    ngx_http_cache_turbo_cookie_index_t *idx, ngx_str_t *name,
+    ngx_str_t *val_out)
 {
-    ngx_http_cache_turbo_cookie_index_t *idx;
     ngx_http_cache_turbo_cookie_pair_t  *p;
     ngx_uint_t                           i;
-
-    idx = ngx_http_cache_turbo_cookie_index(r);
-    if (idx == NULL) {
-        return 0;
-    }
 
     p = idx->pairs;
     for (i = 0; i < idx->npairs; i++) {
@@ -1017,6 +1012,28 @@ ngx_http_cache_turbo_cookie_index_lookup(ngx_http_request_t *r,
 }
 
 
+/* 1 = found, 0 = absent, NGX_ERROR = the cookies could not be read. */
+static ngx_int_t
+ngx_http_cache_turbo_cookie_index_lookup(ngx_http_request_t *r,
+    ngx_http_cache_turbo_ctx_t *ctx, ngx_str_t *name, ngx_str_t *val_out)
+{
+    ngx_http_cache_turbo_cookie_index_t  *idx;
+
+    idx = ngx_http_cache_turbo_cookie_index(r, ctx);
+    if (idx == NULL) {
+        return NGX_ERROR;
+    }
+
+    return ngx_http_cache_turbo_cookie_index_find(idx, name, val_out);
+}
+
+
+/*
+ * Cookie value rules of the enabled presets: 1 = bypass. Every pair is tested,
+ * duplicates too, so a guest value sent first cannot hide a member value sent
+ * after it. Unreadable cookies bypass: the request goes to the origin and its
+ * response is not stored.
+ */
 static ngx_int_t
 ngx_http_cache_turbo_cookie_pred_index_match(ngx_http_request_t *r,
     ngx_array_t *preds)
@@ -1030,7 +1047,8 @@ ngx_http_cache_turbo_cookie_pred_index_match(ngx_http_request_t *r,
         return 0;
     }
 
-    idx = ngx_http_cache_turbo_cookie_index(r);
+    idx = ngx_http_cache_turbo_cookie_index(r,
+              ngx_http_get_module_ctx(r, ngx_http_cache_turbo_module));
     if (idx == NULL) {
         return 1;                       /* fail closed */
     }
@@ -2555,13 +2573,16 @@ ngx_http_cache_turbo_compile_auto_presets(ngx_conf_t *cf,
  *
  * *name_out is set to the matched preset name so the key can record WHICH cookie
  * produced the value (two presets with key cookies must not produce the same key
- * suffix from different cookies). Returns 1 when a key cookie was found.
+ * suffix from different cookies). Returns 1 when a key cookie was found, 0 when
+ * there are no more, and NGX_ERROR when the cookies could not be read; the
+ * caller must then not build a key.
  */
 ngx_int_t
 ngx_http_cache_turbo_key_cookie(ngx_http_request_t *r,
-    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_uint_t *cursor, ngx_str_t *name_out,
-    ngx_str_t *val_out)
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
+    ngx_uint_t *cursor, ngx_str_t *name_out, ngx_str_t *val_out)
 {
+    ngx_int_t    rc;
     ngx_str_t   *names;
     ngx_uint_t   i;
 
@@ -2573,7 +2594,13 @@ ngx_http_cache_turbo_key_cookie(ngx_http_request_t *r,
     names = clcf->auto_key_cookies->elts;
 
     for (i = *cursor; i < clcf->auto_key_cookies->nelts; i++) {
-        if (ngx_http_cache_turbo_cookie_index_lookup(r, &names[i], val_out)) {
+        rc = ngx_http_cache_turbo_cookie_index_lookup(r, ctx, &names[i],
+                                                      val_out);
+        if (rc == NGX_ERROR) {
+            return NGX_ERROR;
+        }
+
+        if (rc == 1) {
             *name_out = names[i];
             *cursor = i + 1;
             return 1;
@@ -2656,13 +2683,14 @@ ngx_http_cache_turbo_bypass_stale_uri_match(ngx_http_request_t *r,
  * — an attacker must not hide the real cookie in a second header to pick a
  * bucket). NAME comes from config (an ngx_str_t) rather than the preset's
  * NUL-terminated C string, so it is matched by explicit length. Returns 1 and
- * fills *val_out when found.
+ * fills *val_out when found, 0 when absent, and NGX_ERROR when the cookies
+ * could not be read; the caller must then not build a key.
  */
 ngx_int_t
-ngx_http_cache_turbo_cookie_lookup(ngx_http_request_t *r, ngx_str_t *name,
-    ngx_str_t *val_out)
+ngx_http_cache_turbo_cookie_lookup(ngx_http_request_t *r,
+    ngx_http_cache_turbo_ctx_t *ctx, ngx_str_t *name, ngx_str_t *val_out)
 {
-    return ngx_http_cache_turbo_cookie_index_lookup(r, name, val_out);
+    return ngx_http_cache_turbo_cookie_index_lookup(r, ctx, name, val_out);
 }
 
 #pragma GCC visibility pop

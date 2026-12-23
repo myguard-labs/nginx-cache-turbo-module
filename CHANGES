@@ -1,5 +1,11 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Bugfix: with a shared L2 cache, visitors could get two bytes of
+       internal data in place of a page whose response has a Vary header. It
+       took two requests for the same page at the same time on a node with an
+       empty local cache, for example just after a restart; the wrong answer
+       was then cached. Such data under a page's key in L2 is now a miss.
+
     *) Bugfix: an origin 304 renewed a cached page but not its tag index
        entries, which expire with the lifetime of the first store, so a
        purge by tag could miss a page kept alive by 304s. A renewal now
@@ -55,6 +61,23 @@ Changes with the nginx-cache-turbo-module (unreleased)
        by X-Accel-Redirect is now fetched on every request, also when its
        own key would allow caching. try_files, error_page and index
        redirects are cached as before.
+
+    *) Bugfix: PURGE with a key cookie (cache_turbo_key_cookie, or a preset
+       such as magento) deleted the anonymous page, answered {"purged":1}
+       and left the copy of that cookie in the cache. It now removes the
+       entry of the request's cookies.
+
+    *) Bugfix: if the request's cookies could not be read because memory ran
+       out, the key was built as for a request without cookies. The request
+       is now refused, and PURGE answers 500 without deleting anything.
+
+    *) Bugfix: a request with many cookies cost CPU that grew with the square
+       of their number, also on cache hits.
+
+    *) Change: the cookie value rules of the presets now look at every cookie
+       with a matching name, so a guest value sent first can no longer hide a
+       logged-in value sent after it. The cache key still takes the first
+       value.
 
     *) Bugfix: when Redis refused the SREM that drops purged members from
        a tag set (for example an ACL user without +srem), a purge by tag
