@@ -1560,6 +1560,86 @@ ngx_http_cache_turbo_redis_del(ngx_http_cache_turbo_loc_conf_t *clcf,
 }
 
 
+/*
+ * The backend's del_cb (contract in ngx_cache_turbo_backend_s): delete the
+ * object and its single-flight lock, as redis_del does, and report the
+ * replies. Both go out in one operation, so `done` has one answer for the
+ * pair. They stay two commands because a Redis Cluster refuses one DEL whose
+ * keys hash to different slots, and the verb stays DEL because an ACL that
+ * allows redis_del need not allow UNLINK.
+ */
+static ngx_int_t
+ngx_http_cache_turbo_redis_del_cb(ngx_http_cache_turbo_loc_conf_t *clcf,
+    u_char *key_hash, void (*done)(void *data, ngx_int_t rc),
+    size_t done_data_size, void **done_data)
+{
+    ngx_str_t                         object[2], lock[2];
+    ngx_http_cache_turbo_redis_op_t  *op;
+
+    *done_data = NULL;                    /* only a launch produces one */
+
+    if (!clcf->redis_enable) {
+        return NGX_OK;
+    }
+
+    op = ngx_http_cache_turbo_redis_op_create(clcf);
+    if (op == NULL) {
+        return NGX_ERROR;
+    }
+
+    ngx_str_set(&object[0], "DEL");
+    ngx_str_set(&lock[0], "DEL");
+
+    object[1].data = ngx_pnalloc(op->pool, clcf->redis_prefix.len + 64);
+    lock[1].data = ngx_pnalloc(op->pool, clcf->redis_prefix.len
+                                         + sizeof("lock:") - 1 + 64);
+    if (object[1].data == NULL || lock[1].data == NULL) {
+        goto failed;
+    }
+
+    object[1].len = ngx_http_cache_turbo_redis_key(&clcf->redis_prefix,
+                                                   key_hash, object[1].data);
+    lock[1].len = ngx_http_cache_turbo_redis_lockkey(&clcf->redis_prefix,
+                                                     key_hash, lock[1].data);
+
+    op->send = ngx_create_temp_buf(op->pool,
+                   ngx_http_cache_turbo_redis_encode_len(object, 2)
+                   + ngx_http_cache_turbo_redis_encode_len(lock, 2));
+    if (op->send == NULL) {
+        goto failed;
+    }
+
+    op->send->last = ngx_http_cache_turbo_redis_encode_into(op->send->last,
+                                                            object, 2);
+    op->send->last = ngx_http_cache_turbo_redis_encode_into(op->send->last,
+                                                            lock, 2);
+
+    op->expected_replies = 2;
+    op->drain_cb = done;
+
+    if (done_data_size > 0) {
+        op->drain_data = ngx_pcalloc(op->pool, done_data_size);
+        if (op->drain_data == NULL) {
+            goto failed;
+        }
+    }
+
+    if (ngx_http_cache_turbo_redis_launch(op, clcf,
+            ngx_http_cache_turbo_redis_read_drain) != NGX_OK)
+    {
+        goto failed;
+    }
+
+    *done_data = op->drain_data;
+    return NGX_DONE;
+
+failed:
+
+    ngx_destroy_pool(op->pool);
+    return NGX_ERROR;
+}
+
+
 /* Keys per pipelined UNLINK. UNLINK is variadic and returns a SINGLE integer
  * reply regardless of how many keys it names, so one chunk costs one reply —
  * read_drain frames `nchunks` of them (STAB-1 expected_replies). */
@@ -5883,6 +5963,7 @@ ngx_cache_turbo_backend_t  ngx_http_cache_turbo_redis_backend = {
     ngx_http_cache_turbo_redis_scan_del,
     ngx_http_cache_turbo_redis_lock,
     ngx_http_cache_turbo_redis_unlock,
+    ngx_http_cache_turbo_redis_del_cb,
 };
 
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \

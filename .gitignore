@@ -67,6 +67,9 @@ ci/tests/unit/generated_admin_purge_key.inc
 ci/tests/unit/test_error_helpers
 ci/tests/unit/test_error_helpers.san
 ci/tests/unit/generated_error_helpers.inc
+ci/tests/unit/test_l2_del_cb
+ci/tests/unit/test_l2_del_cb.san
+ci/tests/unit/generated_l2_del_cb.inc
 ci/tests/unit/test_l2_backoff
 ci/tests/unit/test_breaker_retry
 ci/tests/unit/test_breaker_retry.san

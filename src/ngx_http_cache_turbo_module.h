@@ -4092,6 +4092,22 @@ struct ngx_cache_turbo_backend_s {
         ngx_http_cache_turbo_ctx_t *ctx, time_t ttl);
     void       (*unlock)(ngx_http_cache_turbo_loc_conf_t *clcf,
         ngx_http_cache_turbo_ctx_t *ctx);
+
+    /* del, but the caller learns what the server answered. NGX_DONE = sent,
+     * and `done` fires exactly once, later, from the event loop and never
+     * inside this call: with NGX_OK when the server confirmed every delete
+     * (a key that was not there counts as deleted), with NGX_ERROR on a
+     * refusal, a malformed reply, a lost connection or a timeout. NGX_OK =
+     * L2 is off and nothing was sent; NGX_ERROR = not sent. `done` never
+     * fires for these two, and *done_data is NULL.
+     *
+     * On NGX_DONE *done_data is `done_data_size` zeroed bytes for the caller
+     * to fill; `done` gets the same pointer. They belong to the operation,
+     * not to any request: they are valid until `done` returns, and `done`
+     * still fires when the request that asked is gone. */
+    ngx_int_t  (*del_cb)(ngx_http_cache_turbo_loc_conf_t *clcf,
+        u_char *key_hash, void (*done)(void *data, ngx_int_t rc),
+        size_t done_data_size, void **done_data);
 };
 
 

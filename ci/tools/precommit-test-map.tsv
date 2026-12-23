@@ -25,7 +25,7 @@ src/ngx_http_cache_turbo_fetch.c|src/ngx_http_cache_turbo_fetch.h	build	make -C 
 src/ngx_http_cache_turbo_filters.c	none	ut marker_rollback marker_rollback -pthread
 src/ngx_http_cache_turbo_filters.c	build	@area breaker
 src/ngx_http_cache_turbo_match.c	build	@area policy
-src/ngx_http_cache_turbo_memcached.c	none	ut error_helpers error_helpers
+src/ngx_http_cache_turbo_memcached.c	none	ut error_helpers error_helpers && ut l2_del_cb l2_del_cb
 src/ngx_http_cache_turbo_module.c	none	ut breaker_retry breaker_retry && ut cc_delta cc_delta && ut key_fold key_fold -lssl -lcrypto && ut tok_sort tok_sort
 src/ngx_http_cache_turbo_module.c	build	@area core
 src/ngx_http_cache_turbo_module.c	none	python3 ci/tests/unit/test_stats_vhost_cache.py
@@ -33,7 +33,7 @@ src/ngx_http_cache_turbo_presets.c	none	bash ci/tests/unit/check_constants.sh
 src/ngx_http_cache_turbo_probe.c	build	@area http
 src/ngx_http_cache_turbo_purge.c	none	ut purge_digest_order purge_digest_order && ut error_helpers error_helpers
 src/ngx_http_cache_turbo_purge.c	build	@area admin
-src/ngx_http_cache_turbo_redis.c	none	ut error_helpers error_helpers
+src/ngx_http_cache_turbo_redis.c	none	ut error_helpers error_helpers && ut l2_del_cb l2_del_cb
 src/ngx_http_cache_turbo_shm.c	none	ut marker_rollback marker_rollback -pthread && ut bg_slots bg_slots
 src/ngx_http_cache_turbo_shm.c	build	@make-check
 src/ngx_http_cache_turbo_shm.c	build	@area admission
@@ -112,6 +112,7 @@ ci/tests/unit/test_admin_purge_key.c|ci/tests/unit/extract_admin_purge_key.sh|ci
 ci/tests/unit/test_admin_purge_all.c|ci/tests/unit/extract_admin_purge_all.sh|ci/tests/unit/ngx_shim_admin_purge_all.h	none	ut admin_purge_all admin_purge_all
 ci/tests/unit/test_purge_digest_order.c|ci/tests/unit/extract_purge_digest_order.sh|ci/tests/unit/ngx_shim_purge_digest_order.h	none	ut purge_digest_order purge_digest_order
 ci/tests/unit/test_error_helpers.c|ci/tests/unit/extract_error_helpers.sh|ci/tests/unit/ngx_shim_error_helpers.h	none	ut error_helpers error_helpers
+ci/tests/unit/test_l2_del_cb.c|ci/tests/unit/extract_l2_del_cb.sh|ci/tests/unit/ngx_shim_l2_del_cb.h|ci/tests/unit/ngx_shim_l2_del_cb_ops.h|ci/tests/unit/check_l2_del_cb_control.sh	none	ut l2_del_cb l2_del_cb
 src/ngx_http_cache_turbo_l2_backoff.h|ci/tests/unit/test_l2_backoff.c	none	ut l2_backoff -
 ci/tests/unit/test_bg_slots.c|ci/tests/unit/extract_bg_slots.sh	none	ut bg_slots bg_slots
 ci/tests/unit/test_breaker_retry.c|ci/tests/unit/extract_breaker_retry.sh	none	ut breaker_retry breaker_retry

@@ -211,6 +211,20 @@ bash "$DIR/extract_error_helpers.sh"
 ASAN_OPTIONS=detect_leaks=1 "$DIR/test_error_helpers.san"
 bash "$DIR/check_error_helpers_control.sh"
 
+# --- L2 delete with an answer (del_cb of both drivers) -------------------
+# Every reply, cut and timeout, split at every byte: the result, and that the
+# completion fires once with its data still valid (ASan).
+bash "$DIR/extract_l2_del_cb.sh"
+# shellcheck disable=SC2086
+"$CC" $CFLAGS "$DIR/test_l2_del_cb.c" -o "$DIR/test_l2_del_cb"
+"$DIR/test_l2_del_cb"
+# shellcheck disable=SC2086
+"$CC" $CFLAGS -fsanitize=address,undefined -fno-omit-frame-pointer \
+	-fno-sanitize-recover=all "$DIR/test_l2_del_cb.c" \
+	-o "$DIR/test_l2_del_cb.san"
+ASAN_OPTIONS=detect_leaks=1 "$DIR/test_l2_del_cb.san"
+bash "$DIR/check_l2_del_cb_control.sh"
+
 # --- breaker retry-attempt accounting ------------------------------------
 # Exercise the production request-state walker directly. The current/final
 # attempt is handled by the filter caller and must never be counted twice.
