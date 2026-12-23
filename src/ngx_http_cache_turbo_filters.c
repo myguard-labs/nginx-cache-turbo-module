@@ -1959,6 +1959,20 @@ ngx_http_cache_turbo_header_filter(ngx_http_request_t *r)
     case NGX_OK: {
         ngx_int_t  rc = ngx_http_next_header_filter(r);
 
+        if (rc > NGX_OK) {
+            /* The range filter refused the Range (416) and sent nothing. A
+             * caller writing its own error page (dropped origin connection)
+             * ignores rc, so send the refusal here, with an empty body. */
+            r->headers_out.status = (ngx_uint_t) rc;
+            r->headers_out.status_line.len = 0;
+            ngx_http_clear_content_length(r);
+            r->headers_out.content_length_n = 0;
+            ngx_http_clear_last_modified(r);
+            ngx_http_clear_etag(r);
+            ctx->sie_body_len = 0;
+            rc = ngx_http_next_header_filter(r);
+        }
+
         /* The range filter's body half runs above this module and would cut
          * the origin's error body; the SIE emit slices the snapshot. */
         ngx_http_set_ctx(r, NULL, ngx_http_range_body_filter_module);

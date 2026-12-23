@@ -2039,6 +2039,34 @@ def _range_get(port: int, path: str, value: str | None = None):
         conn.close()
 
 
+def _assert_refused_keepalive(port: int, path: str, page: bytes,
+                              what: str) -> None:
+    """A range past the page is a framed 416, and the same connection then
+    serves the next request."""
+    import http.client
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=HTTP_TIMEOUT)
+    try:
+        conn.connect()
+        sock = conn.sock
+        past = {"Range": "bytes=80000-80001"}
+        for method, headers in (("GET", past), ("HEAD", past), ("GET", {})):
+            conn.request(method, path, headers=headers)
+            resp = conn.getresponse()
+            body = resp.read()
+            got = {k.lower(): v for k, v in resp.getheaders()}
+            seen = f"{what} {method} {headers}: {resp.status} {got}"
+            assert got.get("x-cache") == "STALE-IF-ERROR", seen
+            if headers:
+                assert resp.status == 416, seen
+                assert got.get("content-range") == f"bytes */{len(page)}", seen
+                assert (got.get("content-length"), body) == ("0", b""), seen
+            else:
+                assert (resp.status, body) == (200, page), seen
+            assert conn.sock is sock, f"{seen}: connection not kept"
+    finally:
+        conn.close()
+
+
 def _assert_parts(reply, page: bytes, spans, what: str) -> None:
     """A multipart/byteranges reply carrying exactly page[a:b+1] per span."""
     status, body, headers = reply
@@ -2146,6 +2174,7 @@ def test_range_sie_bytes(ng: Nginx) -> None:
                 assert status == (200 if "," in value else 206), what
                 assert body == want, f"{what}: wrong bytes ({len(body)})"
             assert _range_get(port, f"/p{size}")[:2] == (200, page)
+            _assert_refused_keepalive(port, f"/p{size}", page, f"SIE {mode}")
 
 
 def test_cache_control_malformed_refused(ng: Nginx) -> None:

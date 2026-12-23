@@ -15,6 +15,7 @@ Changes with the nginx-cache-turbo-module (unreleased)
     *) Bugfix: a request for one byte range answered by stale-if-error got
        the first bytes of the page, whatever the range. It now gets the
        requested bytes; a request for several ranges gets the whole page.
+       A range outside the page now gets a 416 instead of a broken answer.
 
     *) Bugfix: a Cache-Control, CDN-Cache-Control or Surrogate-Control
        response header with an unclosed quote is no longer stored, and a
