@@ -452,6 +452,10 @@ def run_all(ng: Nginx, origin: Origin,
     test_warm_url_file_populates(ng, origin)
     test_warm_url_file_no_trailing_newline(ng, origin)
     test_warm_url_file_bound_enforced(ng, origin)
+    test_warm_url_file_comma_line(ng, origin)
+    test_warm_url_file_encoded_comma(ng, origin)
+    test_warm_url_file_comma_crlf(ng, origin)
+    test_warm_url_query_comma_splits(ng, origin)
     test_warm_url_file_missing(ng)
     test_admin_audit_log_lines(ng, origin)
     if ng.fault_injection:

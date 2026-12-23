@@ -47,7 +47,7 @@
  * endpoints, defined below it (kept next to warm_uri_is_safe, its own
  * helper). */
 static ngx_int_t ngx_http_cache_turbo_warm(ngx_http_request_t *r,
-    ngx_str_t *urls, ngx_int_t warm_max);
+    ngx_str_t *urls, ngx_int_t warm_max, ngx_uint_t split_commas);
 static ngx_int_t ngx_http_cache_turbo_warm_file(ngx_http_request_t *r,
     ngx_str_t *path, ngx_int_t warm_max);
 
@@ -746,7 +746,7 @@ ngx_http_cache_turbo_admin_purge_dispatch(ngx_http_request_t *r,
          * how many warm subrequests were fired, not how many actually
          * stored. Sends its own JSON, so return its rc directly. */
         ngx_http_cache_turbo_audit_action(r, NGX_HTTP_CACHE_TURBO_AUDIT_WARM);
-        return ngx_http_cache_turbo_warm(r, &arg, clcf->warm_max);
+        return ngx_http_cache_turbo_warm(r, &arg, clcf->warm_max, 1);
 
     } else if (r->args.len
                && ngx_http_arg(r, (u_char *) "url_file", 8, &arg) == NGX_OK)
@@ -1193,8 +1193,9 @@ ngx_http_cache_turbo_warm_raw_is_safe(ngx_str_t *raw)
 
 
 /*
- * POST /_cache?url=<path[,path,...]> — warm each comma- (or newline-, so the
- * same parser also drives ?url_file=) separated path. Each path is percent-
+ * POST /_cache?url=<path[,path,...]> — warm each comma- or newline-separated
+ * path. The same parser drives ?url_file= with split_commas = 0: there only a
+ * newline separates, and a comma is part of the path. Each path is percent-
  * decoded (so an encoded URL still resolves) and an optional "?query" suffix
  * is passed through as the subrequest args. Only absolute paths ('/'...) are
  * accepted; anything else is skipped. Fires at most warm_max subrequests
@@ -1210,7 +1211,7 @@ ngx_http_cache_turbo_warm_raw_is_safe(ngx_str_t *raw)
  */
 static ngx_int_t
 ngx_http_cache_turbo_warm(ngx_http_request_t *r, ngx_str_t *urls,
-    ngx_int_t warm_max)
+    ngx_int_t warm_max, ngx_uint_t split_commas)
 {
     u_char     *p, *last, *sep, *raw_end, *q, *dst, *s;
     ngx_int_t   rc;
@@ -1223,7 +1224,7 @@ ngx_http_cache_turbo_warm(ngx_http_request_t *r, ngx_str_t *urls,
     last = p + urls->len;
 
     while (p < last && posted < (ngx_uint_t) warm_max) {
-        sep = ngx_strlchr(p, last, ',');
+        sep = split_commas ? ngx_strlchr(p, last, ',') : NULL;
         q = ngx_strlchr(p, last, '\n');
         if (q != NULL && (sep == NULL || q < sep)) {
             sep = q;
@@ -1379,7 +1380,7 @@ ngx_http_cache_turbo_warm_file_finish(ngx_http_request_t *r, ngx_str_t *list,
                    NGX_HTTP_INTERNAL_SERVER_ERROR, &body);
     }
 
-    return ngx_http_cache_turbo_warm(r, list, warm_max);
+    return ngx_http_cache_turbo_warm(r, list, warm_max, 0);
 }
 #endif
 

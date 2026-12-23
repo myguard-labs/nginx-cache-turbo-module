@@ -11,8 +11,8 @@
  * UPSTREAM-controlled Surrogate-Key / Cache-Tag value into at most
  * NGX_HTTP_CACHE_TURBO_MAX_TAGS entries of at most MAX_TAG_LEN bytes (empty
  * tags, separator runs, thousands of tags, over-long tags); warm() splits an
- * admin-supplied URL list (query string or ?url_file= contents) on ',' and
- * '\n', trims a CR, splits the "?query" suffix, percent-decodes the path into an
+ * admin-supplied URL list on '\n', and on ',' too for the query string (not
+ * for ?url_file= contents), trims a CR, splits the "?query" suffix, percent-decodes the path into an
  * exact-sized allocation and gates the decoded path and the RAW span (which is
  * spliced onto the wire) before firing a bounded number of subrequests;
  * warm_file_finish rejects a list holding a line over WARM_LINE_MAX_LEN. Bug
@@ -53,7 +53,7 @@
  *     ".." segment, every raw span has no byte <= 0x20 or 0x7f.
  *   warm_file_finish: a list with any '\n'-delimited line over
  *     WARM_LINE_MAX_LEN gets the 500 error reply and fires nothing; otherwise
- *     it equals warm().
+ *     it equals warm() with split_commas = 0.
  *
  * Bodies are sliced by extract_control_inputs.sh into
  * generated_control_inputs.inc. Build: ci/fuzz/build.sh.
@@ -411,7 +411,7 @@ ref_raw_safe(const u_char *p, size_t n)
 
 static void
 ref_warm(const u_char *v, size_t n, size_t warm_max, unsigned pattern,
-    size_t fail_at, ref_warm_t *out)
+    size_t fail_at, int split_commas, ref_warm_t *out)
 {
     size_t  pos = 0, e, ulen, rend, qpos, plen, nreq = 0, calls = 0, k;
     u_char *dec;
@@ -420,7 +420,7 @@ ref_warm(const u_char *v, size_t n, size_t warm_max, unsigned pattern,
     memset(out, 0, sizeof(*out));
     while (pos < n && out->succ < warm_max) {
         e = pos;
-        while (e < n && v[e] != ',' && v[e] != '\n') {
+        while (e < n && v[e] != '\n' && !(split_commas && v[e] == ',')) {
             e++;
         }
         if (e > pos) {
@@ -595,13 +595,17 @@ check_warm(const uint8_t *in, size_t n, size_t warm_max, unsigned pattern,
     urls.len = n;
     ngx_fuzz_warm_pattern = pattern;
 
-    ref_warm(list, n, warm_max, pattern, fail_at, &w);
+    ref_warm(list, n, warm_max, pattern, fail_at, 1, &w);
 
-    /* warm() itself */
+    /* warm() as ?url= calls it */
     warm_reset();
-    rc = ngx_http_cache_turbo_warm(&r, &urls, (ngx_int_t) warm_max);
+    rc = ngx_http_cache_turbo_warm(&r, &urls, (ngx_int_t) warm_max, 1);
     check_warm_result(list, n, warm_max, rc, &w);
     ngx_fuzz_pool_reset(&pool);
+    ref_warm_free(&w);
+
+    /* a list file: commas do not split */
+    ref_warm(list, n, warm_max, pattern, fail_at, 0, &w);
 
     /* warm_file_finish(): the per-line length gate in front of warm() */
     line_start = 0;

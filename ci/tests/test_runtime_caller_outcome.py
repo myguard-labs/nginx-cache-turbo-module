@@ -82,6 +82,7 @@ class CallerOutcomeTests(unittest.TestCase):
         # The refused-page fix: 710 -> 725.
         # The refresh-redirect tests: 725 -> 729.
         # The shared crawl rate adds 1 test: 729 -> 730.
+        # The list-file comma fix adds 4 tests: 730 -> 734.
         stats_roots = (
             "test_admin_wire_contract",
             "test_admin_stats_capacity",
@@ -94,12 +95,12 @@ class CallerOutcomeTests(unittest.TestCase):
         )
         for name in stats_roots:
             self.assertEqual(full.count(name), 1, name)
-        self.assertEqual(len([name for name in full if name not in stats_roots]), 730)
-        # CI-ASAN-DEEP-SPLIT (c1274): PR ASan runs the 437-root prefix before
+        self.assertEqual(len([name for name in full if name not in stats_roots]), 734)
+        # CI-ASAN-DEEP-SPLIT (c1274): PR ASan runs the 441-root prefix before
         # run_all's `if full_roster:` block; test_l2_outcome_counters is in the
-        # moved tail, so the pr non-stats count is 437 - 7 = 430.
-        self.assertEqual(len(pr), 437)
-        self.assertEqual(len([name for name in pr if name not in stats_roots]), 430)
+        # moved tail, so the pr non-stats count is 441 - 7 = 434.
+        self.assertEqual(len(pr), 441)
+        self.assertEqual(len([name for name in pr if name not in stats_roots]), 434)
 
     def test_manifest_rejects_unsupported_inactive_branch(self):
         source = b"def run_all():\n    if redis is not None:\n        arbitrary()\n"

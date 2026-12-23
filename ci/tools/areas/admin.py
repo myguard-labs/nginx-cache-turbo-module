@@ -2465,6 +2465,73 @@ def test_warm_url_file_bound_enforced(ng: Nginx, origin: Origin) -> None:
         f"origin saw {origin.hits_for(tag) - base} hits, expected exactly 3"
 
 
+def _warm_listed(ng: Nginx, origin: Origin, name: str, data: bytes,
+                 paths: list[str]) -> None:
+    """Warm list file `data` and require one origin fetch of each of `paths`,
+    no other fetch, and a HIT for each path afterwards."""
+    tag = paths[0].split("/")[2].rsplit("-", 1)[0]
+    (ng.root / "warm-lists").mkdir(exist_ok=True)
+    list_path = ng.root / "warm-lists" / name
+    list_path.write_bytes(data)
+
+    base = origin.hits_for(tag)
+    s, body, _ = fetch(ng.port, f"/_cache_wc?url_file={name}", method="POST")
+    assert s == 200, f"warm url_file status {s}: {body!r}"
+    assert json.loads(body)["warmed"] == len(paths), f"warmed count: {body}"
+    assert wait_for(lambda: origin.hits_for(tag) >= base + len(paths)), \
+        "url_file warm subrequests never reached origin"
+    time.sleep(0.5)                     # let any (wrongly) extra subrequests land
+    assert origin.hits_for(tag) == base + len(paths), \
+        f"origin saw {origin.hits_for(tag) - base} hits, expected {len(paths)}"
+    for u in paths:
+        _, _, h = fetch(ng.port, u)
+        assert h.get("x-cache") == "HIT", f"{u} not warmed (X-Cache={h.get('x-cache')})"
+    assert origin.hits_for(tag) == base + len(paths), "a warmed GET hit origin"
+
+
+def test_warm_url_file_comma_line(ng: Nginx, origin: Origin) -> None:
+    """A comma is part of the path in a list file, also before a '/'."""
+    tag = f"wcfc-{time.time()}"
+    paths = [f"/wc/{tag}-1,2", f"/wc/{tag}-a,/wc/{tag}-b"]
+    _warm_listed(ng, origin, "warm-list-comma.txt",
+                 "".join(f"{u}\n" for u in paths).encode(), paths)
+
+
+def test_warm_url_file_encoded_comma(ng: Nginx, origin: Origin) -> None:
+    """%2C in a list line decodes into the path, one URL."""
+    tag = f"wcfe-{time.time()}"
+    uri = f"/wc/{tag}-1%2C2"
+    _warm_listed(ng, origin, "warm-list-comma-enc.txt",
+                 f"{uri}\n".encode(), [uri])
+
+
+def test_warm_url_file_comma_crlf(ng: Nginx, origin: Origin) -> None:
+    """CRLF line ends still separate, and the commas stay in each path."""
+    tag = f"wcfr-{time.time()}"
+    paths = [f"/wc/{tag}-1,2", f"/wc/{tag}-3,4"]
+    _warm_listed(ng, origin, "warm-list-comma-crlf.txt",
+                 "".join(f"{u}\r\n" for u in paths).encode(), paths)
+
+
+def test_warm_url_query_comma_splits(ng: Nginx, origin: Origin) -> None:
+    """In ?url= the comma stays a separator: two URLs, two origin fetches."""
+    tag = f"wcq-{time.time()}"
+    a, b_uri = f"/wc/{tag}-a", f"/wc/{tag}-b"
+    base = origin.hits_for(tag)
+    s, body, _ = fetch(ng.port, f"/_cache_wc?url={a},{b_uri}", method="POST")
+    assert s == 200, f"warm url status {s}: {body!r}"
+    assert json.loads(body)["warmed"] == 2, f"warmed count: {body}"
+    assert wait_for(lambda: origin.hits_for(tag) >= base + 2), \
+        "?url= warm subrequests never reached origin"
+    time.sleep(0.5)
+    assert origin.hits_for(tag) == base + 2, \
+        f"origin saw {origin.hits_for(tag) - base} hits, expected 2"
+    for u in (a, b_uri):
+        _, _, h = fetch(ng.port, u)
+        assert h.get("x-cache") == "HIT", f"{u} not warmed (X-Cache={h.get('x-cache')})"
+    assert origin.hits_for(tag) == base + 2, "a warmed GET hit origin"
+
+
 def test_warm_url_file_empty(ng: Nginx, origin: Origin) -> None:
     """P5-2-p0: a zero-byte url_file is a legitimate "warm nothing" list, not
     an error -- must return a clean {"warmed":0}, HTTP 200, and never crash

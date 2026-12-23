@@ -149,11 +149,12 @@ ngx_http_cache_turbo_admin_purge_tag(ngx_http_request_t *r,
 
 static ngx_int_t
 ngx_http_cache_turbo_warm(ngx_http_request_t *r, ngx_str_t *urls,
-    ngx_int_t warm_max)
+    ngx_int_t warm_max, ngx_uint_t split_commas)
 {
     (void) r;
     (void) urls;
     (void) warm_max;
+    (void) split_commas;
     abort();
 }
 

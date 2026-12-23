@@ -732,8 +732,9 @@ Changes with the nginx-cache-turbo-module (unreleased)
        configurable via cache_turbo_warm_max N (default 32, matching the
        previous hardcoded ceiling; max 4096), and warming can be driven from
        an external list with POST /_cache?url_file=<path> (one path per
-       line) in addition to the existing ?url=<path[,path,...]> query
-       string. Both sources fire at most cache_turbo_warm_max subrequests.
+       line, commas included) in addition to the existing
+       ?url=<path[,path,...]> query string, where a comma separates paths.
+       Both sources fire at most cache_turbo_warm_max subrequests.
        The file read is itself bounded -- max 64 KiB, max 2048 bytes per
        line -- and any violation (missing file, not a regular file, over
        size, an overlong line) is a clean 500 with a JSON error body rather
