@@ -198,6 +198,17 @@ class Peer:
                     pass
 
 
+def flatten(tree, prefix=()):
+    """Nested counter dicts as {path: count}."""
+    flat = {}
+    for key, value in tree.items():
+        if isinstance(value, dict):
+            flat.update(flatten(value, prefix + (key,)))
+        else:
+            flat[prefix + (key,)] = value
+    return flat
+
+
 class CacheServer(Server):
     """Reuse maintained master lifecycle and fatal sanitizer/LSan checks."""
 
@@ -274,11 +285,50 @@ class CacheServer(Server):
         for label in labels[:capacity]:
             self.expected.setdefault(label, {"hit": 0, "miss": 0})
 
-    def exports(self, drops=0):
-        """Independent integer/delta oracle, then exact public metric bytes."""
+    def stats(self):
         status, body, _ = raw(self.port, "/stats", host="s0.test")
         require(status == 200, "cache-native-json-status", status)
-        values = json.loads(body)
+        return json.loads(body)
+
+    def counter_pairs(self, values, drops):
+        """The exported counters and the oracle's, as two flat dicts."""
+        rows = {row["vhost"]: row for row in values["vhosts"]}
+        actual = {"requests": {label: row["requests"] for label, row in rows.items()},
+                  "errors": self.backend_errors(values),
+                  "zone": {"hit": values["hits"], "miss": values["misses"]},
+                  "drops": values["vhost_registry_drops"]}
+        wanted = {"requests": self.expected, "errors": self.expected_errors(),
+                  "zone": self.zone, "drops": drops}
+        if self.nodes is not None:
+            actual["nodes"] = {label: row["key_nodes_created"] for label, row in rows.items()}
+            actual["zone_nodes"] = values["key_nodes_created"]
+            wanted["nodes"], wanted["zone_nodes"] = self.nodes, self.zone_nodes
+        return flatten(actual), flatten(wanted)
+
+    def await_counters(self, drops):
+        """A counter can move after the client has the last byte: the vhost hit
+        is counted once serve() has sent the response, and a held request's old
+        worker can still be there while the new worker answers /stats. So poll,
+        with a deadline, until every counter is exactly the expected one, then
+        return one more read for the caller to check exactly. Counters only
+        grow, so one above its expected value fails at once."""
+        deadline = time.monotonic() + SETTLE_DEADLINE
+        while True:
+            values = self.stats()
+            actual, wanted = self.counter_pairs(values, drops)
+            above = {key: (actual[key], value) for key, value in wanted.items()
+                     if actual.get(key, 0) > value}
+            require(not above, "cache-native-counter-above-expected", above)
+            if actual == wanted:
+                time.sleep(0.02)
+                return self.stats()
+            if time.monotonic() > deadline:
+                return values
+            time.sleep(0.02)
+
+    def exports(self, drops=0):
+        """Independent integer/delta oracle, then exact public metric bytes."""
+        values = self.await_counters(drops)
         actual = {row["vhost"]: row["requests"] for row in values["vhosts"]}
         require(len(actual) == len(values["vhosts"]), "cache-native-unique-vhosts")
         require(actual == self.expected, "cache-native-exact-vhost-delta",
@@ -327,22 +377,6 @@ class CacheServer(Server):
     def expect_error(self, label, backend, reason, count=1):
         bucket = self.errors.setdefault(label, {}).setdefault(backend, {})
         bucket[reason] = bucket.get(reason, 0) + count
-
-    def settle(self):
-        """Backend ops finish after the response (write-through SET): wait for the
-        exact expected counters, then check the whole export, so a missing or an
-        extra increment fails here with both sides shown."""
-        deadline = time.monotonic() + SETTLE_DEADLINE
-        while True:
-            status, body, _ = raw(self.port, "/stats", host="s0.test")
-            require(status == 200, "cache-native-json-status", status)
-            actual = self.backend_errors(json.loads(body))
-            if actual == self.expected_errors() or time.monotonic() > deadline:
-                break
-            time.sleep(0.02)
-        require(actual == self.expected_errors(), "cache-native-backend-errors-delta",
-                {"actual": actual, "expected": self.expected_errors()})
-        return self.exports()
 
     def record_action(self, action):
         self.actions.append(action)
@@ -689,7 +723,7 @@ def backend_errors(args):
         server.configure(["alpha", "beta"], 4, extra={"alpha": alpha, "beta": beta},
                          origin_extra='location /o503/ { return 503 "origin-503"; } ')
         server.start()
-        server.settle()
+        server.exports()
 
         def step(label, name, status=200, backend=None, reason=None, count=0, origin=None, also=(),
                  acked=None):
@@ -709,7 +743,7 @@ def backend_errors(args):
             if origin:
                 server.expect_error(label, "origin", origin)
             # The write-through SET finishes after the response, so the export
-            # is only checked once settle() has the exact backend counters.
+            # is polled by exports() until the backend counters are exact.
             server.zone["miss"] += 1
             server.expected[label]["miss"] += 1
             if acked:
@@ -729,7 +763,7 @@ def backend_errors(args):
                         (name, peer_ack.commands, peer_ack.closed))
                 require(peer_ack.acknowledged(command) == 1, "cache-native-set-acknowledged",
                         (name, peer_ack.commands, peer_ack.acked))
-            server.settle()
+            server.exports()
 
         # Redis faults on alpha: each miss = GET + write-through SET.
         step("alpha", "rconn", backend="redis", reason="connect", count=2)
