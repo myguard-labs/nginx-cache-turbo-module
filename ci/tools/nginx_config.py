@@ -404,13 +404,17 @@ def _redis_loc_00(origin_port, redis_port) -> str:
         # sibling repeat-GET test still needs the SHORT window (it asserts
         # expiry within one test), which is why this is a separate location and
         # not a bump of /l2neg/.
+        # connect_backoff=0: the test stops Redis, and the default 2s backoff
+        # armed by those failures is per worker and per Redis address. It outlived
+        # the test and made the next L2 tests skip their writes. Off, each outage
+        # request and the post-recovery one really dial Redis.
         location /l2negout/ {{
             cache_turbo                  l2negoutz;
             cache_turbo_key              $uri;
             cache_turbo_valid            30s;
             cache_turbo_min_uses         4;
             cache_turbo_l2_negative_ttl  60;
-            cache_turbo_redis            127.0.0.1:{redis_port} prefix=ct: timeout=250ms;
+            cache_turbo_redis            127.0.0.1:{redis_port} prefix=ct: timeout=250ms connect_backoff=0;
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
 

@@ -41,6 +41,7 @@ from areas.policy import *
 from areas.tune import *
 from areas.xaccel import *
 from ci_asan_observation import REQUESTED, SESSION, RuntimeObservation
+from runtime_split import read_times, split
 
 # Underscore-prefixed names are NOT re-exported by `import *`, so the
 # private helpers this module actually calls are imported explicitly.
@@ -963,8 +964,32 @@ def _expected_roots(source: bytes, config: dict[str, bool]) -> list[str]:
     return roots
 
 
+def _requested_roots(args) -> list[str]:
+    """The roster of the fixtures this command line asks for, before any of them starts."""
+    redis = bool(args.redis_server)
+    return _expected_roots(pathlib.Path(__file__).read_bytes(), {
+        "fault_injection": args.fault_injection, "mc": bool(args.memcached_server),
+        "redis": redis, "redis_auth": redis, "redis_tls": redis,
+        "redis_tls_untrusted": redis, "redis_tls_expired": redis,
+        "full_roster": args.roster == "full",
+    })
+
+
+def _shard_roots(args) -> tuple[list[str], list[str]]:
+    """Return this group's roots and the whole roster they were cut from."""
+    index, count = args.shard
+    profile = ("debug" if args.module else "single" if args.single_process
+               else "multi" if args.sanitizer else "debug")
+    roster = _requested_roots(args)
+    return split(roster, read_times(profile), count)[index - 1], roster
+
+
+def _in_another_group(*_args) -> None:
+    """Stand in for a root that another --shard group runs."""
+
+
 def _run_with_outcome(directory, ng, origin, refs, timings, report=None, *, observation=None,
-                      full_roster=True):
+                      full_roster=True, shard=None):
     """Record and consume one optional process-local outcome without masking errors."""
     journal = None
     path = status = None
@@ -985,6 +1010,9 @@ def _run_with_outcome(directory, ng, origin, refs, timings, report=None, *, obse
             config["fault_injection"] = ng.fault_injection
             config["full_roster"] = full_roster
             roots = _expected_roots(source, config)
+            if shard is not None:
+                group = set(shard[0])
+                roots = [name for name in roots if name in group]
         pathlib.Path(directory).mkdir(parents=True, exist_ok=True)
         run_dir = pathlib.Path(tempfile.mkdtemp(prefix="outcome-", dir=directory))
         path, status = run_dir / "journal", run_dir / "status"
@@ -994,6 +1022,11 @@ def _run_with_outcome(directory, ng, origin, refs, timings, report=None, *, obse
     completed = False
     try:
         _instrument(origin, timings, globals(), journal)
+        if shard is not None:
+            # run_all keeps its calls, order and fixture conditions. A root that
+            # no group owns would run in every group, and the join refuses that.
+            for name in set(shard[1]) - set(shard[0]):
+                globals()[name] = _in_another_group
         run_all(ng, origin, *refs, full_roster=full_roster)
         completed = True
     finally:
@@ -1041,8 +1074,11 @@ def main() -> int:
 
     try:
         if os.environ.get(SESSION):
-            roots = _expected_roots(pathlib.Path(__file__).read_bytes(),
-                                    {**REQUESTED, "full_roster": args.roster == "full"})
+            if args.shard:
+                roots = _shard_roots(args)[0]
+            else:
+                roots = _expected_roots(pathlib.Path(__file__).read_bytes(),
+                                        {**REQUESTED, "full_roster": args.roster == "full"})
             observation = RuntimeObservation(args, roots)
             code = _main(args, report, observation=observation)
             if code == 0:
@@ -1076,6 +1112,10 @@ def _main(args, report, *, observation=None) -> int:
         raise FileNotFoundError(module)
 
     _check_port_registry(PORT_OFFSETS)
+    shard = _shard_roots(args) if args.shard else None
+    if shard:
+        print(f"SHARD {args.shard[0]}/{args.shard[1]}: {len(shard[0])} of {len(shard[1])} tests, "
+              f"{shard[0][0]} .. {shard[0][-1]}, ports from {args.port}", flush=True)
 
     origin_port = args.port + PORT_OFFSETS["origin"]
     redis_port = args.port + PORT_OFFSETS["redis"] if args.redis_server else None
@@ -1195,7 +1235,8 @@ def _main(args, report, *, observation=None) -> int:
                         args.outcome_dir, ng, origin,
                         (redis, redis_auth, redis_tls, mc,
                          redis_tls_untrusted, redis_tls_expired), timings, report,
-                        observation=observation, full_roster=args.roster == "full")
+                        observation=observation, full_roster=args.roster == "full",
+                        shard=shard)
                 else:
                     _instrument(origin, timings, globals() if args.timings else None)
                     run_all(ng, origin, redis, redis_auth, redis_tls, mc,
@@ -1236,6 +1277,9 @@ def _main(args, report, *, observation=None) -> int:
             print(f"FIXTURE SUMMARY: {len(fixture_skips)} skipped: "
                   f"{', '.join(fixture_skips)}", flush=True)
 
+    if shard:
+        print(f"OK: group {args.shard[0]}/{args.shard[1]}, {len(shard[0])} tests")
+        return 0
     print("OK: miss/hit, POST passthrough uncached (origin do_POST harness), "
           "header fidelity, max_size, "
           "cacheability floor (Set-Cookie/CC-private/CC-no-store/Authorization "

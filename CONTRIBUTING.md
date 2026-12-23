@@ -304,6 +304,12 @@ This passes `-DNGX_HTTP_CACHE_TURBO_TEST_FAULTS=1` automatically. A production
 build (without this flag) will reject the test directives emitted by the test
 config builder and cannot run the suite.
 
+`test_runtime.py --shard I/N` runs one of N groups of the suite; the groups are
+balanced with the test times in `ci/tools/runtime-timings.tsv`. To refresh them,
+save the log of a CI run with `--timings` and run
+`python3 ci/tools/runtime_split.py update debug LOG` (`single` or `multi` for the
+logs of the ASan jobs).
+
 ## Pull requests
 
 - **One feature or issue per PR.** The title says what it does. If a PR

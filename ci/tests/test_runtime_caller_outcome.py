@@ -323,6 +323,7 @@ class CallerOutcomeTests(unittest.TestCase):
             timings=False,
             outcome_dir="/tmp",
             roster="full",
+            shard=None,
         )
         ng, origin, mc = mock.Mock(unsafe=True), mock.Mock(), mock.Mock()
         redis, auth, tls, untrusted, expired = (mock.Mock() for _ in range(5))
@@ -411,6 +412,7 @@ class CallerOutcomeTests(unittest.TestCase):
                 timings=mode == "timings",
                 outcome_dir=None if mode in ("disabled", "cleanup_disabled") else "/tmp",
                 roster="pr" if mode in ("disabled", "timings") else "full",
+                shard=None,
             )
             ng, origin = mock.Mock(unsafe=True), mock.Mock()
             if mode == "setup":
