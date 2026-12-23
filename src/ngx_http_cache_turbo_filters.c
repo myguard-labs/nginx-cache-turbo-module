@@ -59,6 +59,29 @@ static ngx_uint_t ngx_http_cache_turbo_header_role(const u_char *nm,
     size_t nl);
 
 
+/* The tags of one response, deduped and capped. `truncated` is set when tags
+ * past the cap were left out. */
+typedef struct {
+    ngx_str_t   tag[NGX_HTTP_CACHE_TURBO_MAX_TAGS];
+    ngx_uint_t  n;
+    ngx_uint_t  truncated;
+} ngx_http_cache_turbo_tags_t;
+
+
+static ngx_uint_t ngx_http_cache_turbo_tags_indexable(
+    const ngx_http_cache_turbo_loc_conf_t *clcf);
+static ngx_uint_t ngx_http_cache_turbo_tags_vary(
+    const ngx_http_cache_turbo_loc_conf_t *clcf);
+static ngx_int_t ngx_http_cache_turbo_tags_collect(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *clcf, const ngx_str_t *kept,
+    ngx_http_cache_turbo_tags_t *tags);
+static ngx_int_t ngx_http_cache_turbo_tags_join(ngx_http_request_t *r,
+    const ngx_http_cache_turbo_tags_t *tags, ngx_str_t *out);
+static void ngx_http_cache_turbo_tags_index(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *z,
+    u_char *key, time_t retain_ttl, ngx_http_cache_turbo_tags_t *tags);
+
+
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
     && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
 /* Does this request carry `<name>: 1`? Shared by the COR-5 fault-injection
@@ -1370,14 +1393,18 @@ ngx_http_cache_turbo_304_headers(ngx_http_request_t *r,
 /* Whether a stored blob proves the freshness policy a matching 304 renews.
  * Targeted TTL fields are stripped at capture, so an old or imported blob
  * cannot show that they never governed freshness. Background refresh asks the
- * same question first: a validator whose 304 is declined brings no body. */
+ * same question first: a validator whose 304 is declined brings no body.
+ *
+ * A page whose tags are not known here is not renewed either: the 304 need not
+ * repeat them, and a purge of a tag the index lost would miss the page. */
 ngx_uint_t
 ngx_http_cache_turbo_304_renewable(const ngx_http_cache_turbo_loc_conf_t *clcf,
-    ngx_uint_t flags)
+    ngx_uint_t flags, ngx_uint_t tags_known)
 {
-    return !clcf->honor_cc
-           || ((flags & NGX_HTTP_CACHE_TURBO_BLOBF_POLICY_KNOWN)
-               && (flags & NGX_HTTP_CACHE_TURBO_BLOBF_HDRS_VETTED));
+    return (!clcf->honor_cc
+            || ((flags & NGX_HTTP_CACHE_TURBO_BLOBF_POLICY_KNOWN)
+                && (flags & NGX_HTTP_CACHE_TURBO_BLOBF_HDRS_VETTED)))
+           && (!ngx_http_cache_turbo_tags_vary(clcf) || tags_known);
 }
 
 
@@ -1394,9 +1421,10 @@ ngx_http_cache_turbo_304_renew(ngx_http_request_t *r,
     u_char                            *blob;
     size_t                             len;
     ngx_int_t                          rc;
-    ngx_uint_t                         role;
-    ngx_str_t                          headers;
+    ngx_uint_t                         role, tags_known, indexable;
+    ngx_str_t                          headers, kept, joined, *keep;
     time_t                             now, fresh_ttl, stale_ttl, sie_ttl;
+    ngx_http_cache_turbo_tags_t        tags;
     ngx_http_cache_turbo_response_policy_t policy;
 
     validator = ngx_http_cache_turbo_304_validator(r, &role);
@@ -1417,6 +1445,7 @@ ngx_http_cache_turbo_304_renew(ngx_http_request_t *r,
     blob = ctn->data;
     len = ctn->len;
     ngx_http_cache_turbo_blob_acquire(blob);
+    tags_known = ngx_http_cache_turbo_blob_tags(blob, &kept);
     ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
 
     rc = NGX_DECLINED;
@@ -1426,7 +1455,7 @@ ngx_http_cache_turbo_304_renew(ngx_http_request_t *r,
         == NGX_OK
         && ngx_http_cache_turbo_304_matches(validator, role, refs, bh.nheaders))
     {
-        if (!ngx_http_cache_turbo_304_renewable(clcf, bh.flags)) {
+        if (!ngx_http_cache_turbo_304_renewable(clcf, bh.flags, tags_known)) {
             goto release;
         }
 
@@ -1438,6 +1467,26 @@ ngx_http_cache_turbo_304_renew(ngx_http_request_t *r,
             goto release;
         }
 
+        /* The renewed page keeps its tags and gains those of the 304. They
+         * have to be complete before the page is renewed. */
+        keep = NULL;
+        indexable = ngx_http_cache_turbo_tags_indexable(clcf);
+        if (indexable) {
+            ngx_uint_t  vary = ngx_http_cache_turbo_tags_vary(clcf);
+
+            if (ngx_http_cache_turbo_tags_collect(r, clcf,
+                                       vary ? &kept : NULL, &tags) != NGX_OK
+                || (vary && ngx_http_cache_turbo_tags_join(r, &tags, &joined)
+                            != NGX_OK))
+            {
+                goto release;
+            }
+
+            if (vary) {
+                keep = &joined;
+            }
+        }
+
         now = ngx_time();
         bh.created = now;
         bh.fresh_ttl = (uint32_t) fresh_ttl;
@@ -1446,7 +1495,14 @@ ngx_http_cache_turbo_304_renew(ngx_http_request_t *r,
         ngx_http_cache_turbo_blob_hdr_write(headers.data, &bh);
         rc = clcf->l1->freshen(z, ctx->key_hash, hash, blob, &headers,
                                body_start, bh.body_len, now, fresh_ttl,
-                               stale_ttl);
+                               stale_ttl, keep);
+
+        /* The index entry expires with the object it was written for, so it is
+         * renewed with it. Not after a lost race: a purged page stays out. */
+        if (rc == NGX_OK && indexable) {
+            ngx_http_cache_turbo_tags_index(r, clcf, z, ctx->key_hash,
+                                      ngx_max(stale_ttl, sie_ttl), &tags);
+        }
     }
 
 release:
@@ -3116,6 +3172,19 @@ ngx_http_cache_turbo_body_filter_rollback_store(
 }
 
 
+/* CR297-TAGLEN: an over-long tag cannot be indexed, so say which page a purge
+ * by that tag will miss. */
+static void
+ngx_http_cache_turbo_tag_too_long(ngx_http_request_t *r, size_t toklen)
+{
+    ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+        "cache_turbo: tag of length %uz for \"%V\" exceeds "
+        "NGX_HTTP_CACHE_TURBO_MAX_TAG_LEN=%ui -- this tag is NOT "
+        "indexed and a purge of it will NOT invalidate this entry",
+        toklen, &r->uri, (ngx_uint_t) NGX_HTTP_CACHE_TURBO_MAX_TAG_LEN);
+}
+
+
 /* Tokenise the cache_turbo_tag value into `seen`, deduped within the value and
  * capped at NGX_HTTP_CACHE_TURBO_MAX_TAGS entries of at most MAX_TAG_LEN bytes
  * each. Returns the tag count.
@@ -3164,12 +3233,7 @@ ngx_http_cache_turbo_body_filter_tag_split(ngx_http_request_t *r, u_char **sp,
             continue;          /* empty: skip, nothing to warn about */
         }
         if (toklen > NGX_HTTP_CACHE_TURBO_MAX_TAG_LEN) {
-            ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
-                "cache_turbo: tag of length %uz for \"%V\" exceeds "
-                "NGX_HTTP_CACHE_TURBO_MAX_TAG_LEN=%ui -- this tag is NOT "
-                "indexed and a purge of it will NOT invalidate this entry",
-                toklen, &r->uri,
-                (ngx_uint_t) NGX_HTTP_CACHE_TURBO_MAX_TAG_LEN);
+            ngx_http_cache_turbo_tag_too_long(r, toklen);
             continue;          /* over-long: skip */
         }
 
@@ -3194,44 +3258,189 @@ ngx_http_cache_turbo_body_filter_tag_split(ngx_http_request_t *r, u_char **sp,
 }
 
 
-/* Tag index (v2c): for each tag in the cache_turbo_tag expression, SADD this
- * object's L2 key to the tag set so it can be purged by tag later. Tags live
- * only in L2; skip when Redis is off. The memcached backend has no tag support
- * (tag_add == NULL, v13).
- *
- * cache_turbo_surrogate_key (emit the same tags downstream for a fronting CDN)
- * is handled separately in the HEADER filter -- headers are already sent by
- * the time this body-filter store runs, so the emit MUST happen before
- * next_header_filter, not here. */
-static void
-ngx_http_cache_turbo_body_filter_tag_index(ngx_http_request_t *r,
-    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *z,
-    u_char *store_key, time_t retain_ttl)
+/* Whether this location writes a tag index. Tags live only in L2; there is none
+ * when Redis is off, and the memcached backend has no tag support
+ * (tag_add == NULL, v13). */
+static ngx_uint_t
+ngx_http_cache_turbo_tags_indexable(const ngx_http_cache_turbo_loc_conf_t *clcf)
 {
-    ngx_str_t  tagval;
-    u_char    *s, *e;
-    ngx_uint_t ntags, k;
-    ngx_int_t  tagidx_rc;
-    /* Bounded and deduped by _tag_split(); see that helper for the PERF-2
-     * rationale behind the count and length caps. */
-    ngx_str_t  seen[NGX_HTTP_CACHE_TURBO_MAX_TAGS];
+    return clcf->backend && clcf->backend->tag_add && clcf->tag;
+}
 
-    if (ngx_http_complex_value(r, clcf->tag, &tagval) != NGX_OK
-        || tagval.len == 0)
-    {
-        return;
+
+/* Whether the indexed tags can differ per response. A constant expression gives
+ * the full list on every 304, so nothing has to be remembered for it. */
+static ngx_uint_t
+ngx_http_cache_turbo_tags_vary(const ngx_http_cache_turbo_loc_conf_t *clcf)
+{
+    return ngx_http_cache_turbo_tags_indexable(clcf)
+           && clcf->tag != NULL && clcf->tag->lengths != NULL;
+}
+
+
+/* Evaluate cache_turbo_tag for this response and add the tags of `kept`, a
+ * space-separated list from _tags_join(), or NULL. The tags point into the
+ * evaluated value and into `kept`.
+ *
+ * The kept tags are merged after the split rather than appended to its input:
+ * the tokeniser stops at the cap even when only duplicates follow, which would
+ * count a drop where nothing was dropped. */
+static ngx_int_t
+ngx_http_cache_turbo_tags_collect(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *clcf, const ngx_str_t *kept,
+    ngx_http_cache_turbo_tags_t *tags)
+{
+    ngx_str_t   tagval;
+    u_char     *s, *e, *tok;
+    size_t      toklen;
+    ngx_uint_t  k, left;
+
+    if (ngx_http_complex_value(r, clcf->tag, &tagval) != NGX_OK) {
+        return NGX_ERROR;
     }
 
     s = tagval.data;
     e = tagval.data + tagval.len;
 
-    ntags = ngx_http_cache_turbo_body_filter_tag_split(r, &s, e, seen);
+    /* Bounded and deduped by _tag_split(); see that helper for the PERF-2
+     * rationale behind the count and length caps. */
+    tags->n = ngx_http_cache_turbo_body_filter_tag_split(r, &s, e, tags->tag);
+
+    /* s < e means the tokeniser stopped at the cap. Only a valid tag that is
+     * not in the list is a drop. The origin controls the value, so the walk
+     * is bounded; what lies past the bound counts as a drop. */
+    tags->truncated = 0;
+    left = 4 * NGX_HTTP_CACHE_TURBO_MAX_TAGS;
+
+    while (s < e) {
+        if (*s == ' ' || *s == '\t' || *s == ',' || *s == '\r' || *s == '\n') {
+            s++;
+            continue;
+        }
+
+        tok = s;
+        while (s < e && *s != ' ' && *s != '\t' && *s != ','
+               && *s != '\r' && *s != '\n')
+        {
+            s++;
+        }
+        toklen = (size_t) (s - tok);
+
+        if (left-- == 0) {
+            tags->truncated = 1;
+            break;
+        }
+        if (toklen > NGX_HTTP_CACHE_TURBO_MAX_TAG_LEN) {
+            ngx_http_cache_turbo_tag_too_long(r, toklen);
+            continue;
+        }
+
+        for (k = 0; k < tags->n; k++) {
+            if (tags->tag[k].len == toklen
+                && ngx_memcmp(tags->tag[k].data, tok, toklen) == 0)
+            {
+                break;
+            }
+        }
+        if (k == tags->n) {
+            tags->truncated = 1;
+            break;
+        }
+    }
+
+    if (kept == NULL || kept->len == 0) {
+        return NGX_OK;
+    }
+
+    s = kept->data;
+    e = kept->data + kept->len;
+
+    while (s < e) {
+        tok = s;
+        while (s < e && *s != ' ') {
+            s++;
+        }
+        toklen = (size_t) (s - tok);
+        if (s < e) {
+            s++;
+        }
+
+        for (k = 0; k < tags->n; k++) {
+            if (tags->tag[k].len == toklen
+                && ngx_memcmp(tags->tag[k].data, tok, toklen) == 0)
+            {
+                break;
+            }
+        }
+        if (k < tags->n) {
+            continue;
+        }
+
+        if (tags->n == NGX_HTTP_CACHE_TURBO_MAX_TAGS) {
+            tags->truncated = 1;
+            break;
+        }
+
+        tags->tag[tags->n].data = tok;
+        tags->tag[tags->n].len = toklen;
+        tags->n++;
+    }
+
+    return NGX_OK;
+}
+
+
+/* The tags as one space-separated string in r->pool, empty without tags. */
+static ngx_int_t
+ngx_http_cache_turbo_tags_join(ngx_http_request_t *r,
+    const ngx_http_cache_turbo_tags_t *tags, ngx_str_t *out)
+{
+    u_char      *p;
+    ngx_uint_t   k;
+
+    ngx_str_null(out);
+
+    if (tags->n == 0) {
+        return NGX_OK;
+    }
+
+    for (k = 0; k < tags->n; k++) {
+        out->len += tags->tag[k].len + 1;
+    }
+    out->len--;                          /* no separator after the last */
+
+    out->data = ngx_pnalloc(r->pool, out->len);
+    if (out->data == NULL) {
+        return NGX_ERROR;
+    }
+
+    p = out->data;
+    for (k = 0; k < tags->n; k++) {
+        if (k > 0) {
+            *p++ = ' ';
+        }
+        p = ngx_cpymem(p, tags->tag[k].data, tags->tag[k].len);
+    }
+
+    return NGX_OK;
+}
+
+
+/* Tag index (v2c): SADD this object's L2 key to the set of each of its tags so
+ * it can be purged by tag later. Caller checked _tags_indexable(). */
+static void
+ngx_http_cache_turbo_tags_index(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *z,
+    u_char *key, time_t retain_ttl, ngx_http_cache_turbo_tags_t *tags)
+{
+    ngx_int_t   tagidx_rc;
+    ngx_uint_t  k;
 
     /* L9: index the whole deduped set in ONE pipelined op
      * (one pool, one connection, one round trip) rather than
      * one op per tag -- a MAX_TAGS response fired up to 16.
-     * seen[] is already deduped and cap-bound by the loop
-     * above, which is exactly tag_add_many's contract. Fall
+     * tag[] is already deduped and cap-bound by _tags_collect(),
+     * which is exactly tag_add_many's contract. Fall
      * back to per-tag calls on a backend that predates the
      * batched slot.
      *
@@ -3247,7 +3456,7 @@ ngx_http_cache_turbo_body_filter_tag_index(ngx_http_request_t *r,
      * per-node pending bit to arm and no natural re-issue point --
      * purge-by-tag has no per-object hit path to piggyback on), so this
      * is deliberately observability only: count it and log it. */
-    if (ntags > 0) {
+    if (tags->n > 0) {
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
     && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
         /* COR-5(b) fault-injection hook reused verbatim for the L9 tag
@@ -3264,15 +3473,15 @@ ngx_http_cache_turbo_body_filter_tag_index(ngx_http_request_t *r,
 #endif
         {
             if (clcf->backend->tag_add_many) {
-                tagidx_rc = clcf->backend->tag_add_many(clcf, store_key,
-                                                        seen, ntags,
+                tagidx_rc = clcf->backend->tag_add_many(clcf, key,
+                                                        tags->tag, tags->n,
                                                         retain_ttl);
             } else {
                 tagidx_rc = NGX_OK;
-                for (k = 0; k < ntags; k++) {
-                    if (clcf->backend->tag_add(clcf, store_key,
-                                               seen[k].data,
-                                               seen[k].len,
+                for (k = 0; k < tags->n; k++) {
+                    if (clcf->backend->tag_add(clcf, key,
+                                               tags->tag[k].data,
+                                               tags->tag[k].len,
                                                retain_ttl) != NGX_OK)
                     {
                         tagidx_rc = NGX_ERROR;
@@ -3300,16 +3509,8 @@ ngx_http_cache_turbo_body_filter_tag_index(ngx_http_request_t *r,
      * being purgeable on the dropped tags.
      *
      * Warn, once per affected response, only when tags were
-     * actually dropped -- s < e means the tokeniser stopped early
-     * because the cap was reached, not because the value ran out.
-     * Skip trailing separators first so a value ending in ", "
-     * does not report a phantom drop. */
-    while (s < e && (*s == ' ' || *s == '\t' || *s == ','
-                     || *s == '\r' || *s == '\n'))
-    {
-        s++;
-    }
-    if (s < e) {
+     * actually dropped. */
+    if (tags->truncated) {
         /* TAG-CAP-SILENT-DROP: this WARN alone left the drop invisible to
          * every counter the degraded purge report (SILENT-INDEX-DROP(c),
          * purge.c) reads -- a purge of a tag past the cap reported clean
@@ -3326,6 +3527,36 @@ ngx_http_cache_turbo_body_filter_tag_index(ngx_http_request_t *r,
             "(raise NGX_HTTP_CACHE_TURBO_MAX_TAGS or emit fewer "
             "tags)", (ngx_uint_t) NGX_HTTP_CACHE_TURBO_MAX_TAGS,
             &r->uri);
+    }
+}
+
+
+/* The tag index write of a store. `stored_data` is the caller's pinned L1 copy,
+ * or NULL when there is none; its tags are remembered beside it for a later
+ * 304, also when there are none. Caller checked _tags_indexable().
+ *
+ * cache_turbo_surrogate_key (emit the same tags downstream for a fronting CDN)
+ * is handled separately in the HEADER filter -- headers are already sent by
+ * the time this body-filter store runs, so the emit MUST happen before
+ * next_header_filter, not here. */
+static void
+ngx_http_cache_turbo_body_filter_tag_index(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *z,
+    u_char *store_key, time_t retain_ttl, u_char *stored_data)
+{
+    ngx_str_t                    joined;
+    ngx_http_cache_turbo_tags_t  tags;
+
+    if (ngx_http_cache_turbo_tags_collect(r, clcf, NULL, &tags) != NGX_OK) {
+        return;
+    }
+
+    ngx_http_cache_turbo_tags_index(r, clcf, z, store_key, retain_ttl, &tags);
+
+    if (stored_data != NULL && ngx_http_cache_turbo_tags_vary(clcf)
+        && ngx_http_cache_turbo_tags_join(r, &tags, &joined) == NGX_OK)
+    {
+        ngx_http_cache_turbo_blob_set_tags(z, stored_data, &joined);
     }
 }
 
@@ -3576,8 +3807,10 @@ ngx_http_cache_turbo_body_filter_store_tail(ngx_http_request_t *r,
     if (ngx_http_cache_turbo_body_filter_store(r, clcf, ctx, z, store_key,
                                                hash, blob, blob_len, ttl,
                                                stale_window,
-                                               clcf->auto_vary
-                                               && ctx->vary_bits > 0
+                                               (clcf->auto_vary
+                                                && ctx->vary_bits > 0)
+                                               || ngx_http_cache_turbo_tags_vary(
+                                                      clcf)
                                                ? &stored_data : NULL,
                                                &stored)
         == NGX_DECLINED)
@@ -3596,10 +3829,6 @@ ngx_http_cache_turbo_body_filter_store_tail(ngx_http_request_t *r,
             ngx_http_cache_turbo_body_filter_rollback_store(r, clcf, z,
                 store_key, hash, stored_data);
             return NGX_DECLINED;
-        }
-
-        if (stored_data != NULL) {
-            ngx_http_cache_turbo_blob_release(z, stored_data);
         }
     }
 
@@ -3665,9 +3894,13 @@ ngx_http_cache_turbo_body_filter_store_tail(ngx_http_request_t *r,
         ngx_http_cache_turbo_l2_unlock_failed(clcf, ctx);
     }
 
-    if (clcf->backend && clcf->backend->tag_add && clcf->tag) {
+    if (ngx_http_cache_turbo_tags_indexable(clcf)) {
         ngx_http_cache_turbo_body_filter_tag_index(r, clcf, z, store_key,
-                                                   retain_ttl);
+                                                   retain_ttl, stored_data);
+    }
+
+    if (stored_data != NULL) {
+        ngx_http_cache_turbo_blob_release(z, stored_data);
     }
 
     return NGX_OK;

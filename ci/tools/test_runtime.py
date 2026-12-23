@@ -697,6 +697,10 @@ def run_all(ng: Nginx, origin: Origin,
             test_l2_tag_cap_and_dedup(ng, origin, redis)  # PERF-2 tag cap/dedup
             test_l2_tag_cap_purge_reports_degraded(ng, origin, redis)  # TAG-CAP-SILENT-DROP
             test_l2_tag_add_batched_one_op(ng, origin, redis)  # L9 one op for N tags
+            test_l2_tag_index_renewed_by_304(ng, redis)
+            test_l2_tag_untagged_page_renewed_by_304(ng, redis)
+            test_l2_tag_unknown_tags_fetch_full_page(ng, redis)
+            test_l2_tag_purge_during_304_wins(ng, redis)
             test_cor5_redis_variant_purge(ng, origin, redis)  # COR-5 variant index
             test_l2_vary_language_region_purge(ng, origin, redis)  # C1
             test_l2_vary_language_upgrade_keys(ng, origin, redis)  # C1

@@ -172,6 +172,10 @@ extern ngx_uint_t ngx_test_store_stored;
 extern u_char    *ngx_test_store_data;
 extern unsigned   ngx_test_store_calls;
 extern ngx_int_t  ngx_test_varidx_rc;
+/* cache_turbo_tag with a variable expression, and what its index write saw. */
+extern ngx_uint_t  ngx_test_tags;
+extern unsigned    ngx_test_tag_index_calls, ngx_test_tag_index_releases;
+extern u_char     *ngx_test_tag_index_data;
 extern unsigned   ngx_test_varidx_calls;
 extern u_char     ngx_test_variant_key[32];
 
@@ -280,6 +284,20 @@ ngx_http_cache_turbo_shm_unstub(ngx_http_cache_turbo_zone_t *z,
     (void) z; (void) key_hash; (void) hash; (void) owner;
 }
 
+static ngx_uint_t
+ngx_http_cache_turbo_tags_indexable(const ngx_http_cache_turbo_loc_conf_t *clcf)
+{
+    (void) clcf;
+    return ngx_test_tags;
+}
+
+static ngx_uint_t
+ngx_http_cache_turbo_tags_vary(const ngx_http_cache_turbo_loc_conf_t *clcf)
+{
+    (void) clcf;
+    return ngx_test_tags;
+}
+
 static ngx_int_t
 ngx_http_cache_turbo_body_filter_store(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
@@ -321,9 +339,12 @@ ngx_http_cache_turbo_autotune_record_cost(ngx_http_cache_turbo_zone_t *z,
 static void
 ngx_http_cache_turbo_body_filter_tag_index(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *z,
-    u_char *store_key, time_t retain_ttl)
+    u_char *store_key, time_t retain_ttl, u_char *stored_data)
 {
     (void) r; (void) clcf; (void) z; (void) store_key; (void) retain_ttl;
+    ngx_test_tag_index_calls++;
+    ngx_test_tag_index_data = stored_data;
+    ngx_test_tag_index_releases = ngx_test_release_calls;
 }
 
 #endif
