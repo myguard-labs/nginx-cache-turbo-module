@@ -1,4 +1,4 @@
-# sync-sha: 8257a677d97104d27343bf6054d3e784d945cda3883c3a62905f9eee729cbee0
+# sync-sha: b69ab2a6fbf7970d0f444539a673558c49f17522bdf39552edb62b1d826e8217
 name: Static
 
 # Lane L-static (CI-L5): lint, validation, security scanners, fuzz smoke
@@ -232,10 +232,14 @@ jobs:
         # ci/coverage/gate/vendor/changed-coverage, so it never skips here; its
         # only skip is the host-only drift test against /opt/myguard.
         # prometheus_client is pinned so test_openmetrics_strict_parser runs here.
+        # Four workers, not one per CPU: several jobs share each runner host.
+        # Tests that must not overlap stay on one worker (ci/tests/serial_group.py).
+        # No worker restart: with loadgroup a crashed worker would hang the run.
         run: |
           python3 -m venv --system-site-packages "$RUNNER_TEMP/pytest-venv"
-          "$RUNNER_TEMP/pytest-venv/bin/python" -m pip install --quiet pytest==9.1.0 prometheus_client==0.26.0
-          "$RUNNER_TEMP/pytest-venv/bin/python" -m pytest -q -p no:cacheprovider ci/tests/*.py
+          "$RUNNER_TEMP/pytest-venv/bin/python" -m pip install --quiet \
+            pytest==9.1.0 pytest-xdist==3.8.0 execnet==2.1.2 prometheus_client==0.26.0
+          "$RUNNER_TEMP/pytest-venv/bin/python" -m pytest -q -n4 --dist=loadgroup --max-worker-restart=0 -p ci.tests.serial_group -p no:cacheprovider ci/tests/*.py
 
       - name: README metrics table matches the stats contract
         # Ungated on purpose: README.md selects no CI flags in ci_impact.py

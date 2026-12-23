@@ -10,7 +10,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 FILES = ("parse", "evaluate", "consumer", "seal", "capture")
 SELECTOR = "ci/tests/*.py"
-NEUTRAL_OPTIONS = ("-q", "-qq", "-v", "-vv")
+NEUTRAL_OPTIONS = ("-q", "-qq", "-v", "-vv",
+                   "-n4", "--dist=loadgroup", "--max-worker-restart=0")
 
 
 def selected_nodes(root, paths):
