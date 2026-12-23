@@ -22,6 +22,7 @@
  *     digit-prefixed junk) -> -1, the only negative result.
  *   - cc_token/cc_has/cc_delta: the first full-token, case-insensitive match
  *     of the directive; cc_delta is -1 when absent/bare/empty-valued.
+ *     A comma or a semicolon outside quotes ends a token.
  *
  * Bodies are sliced by extract_cache_control.sh into
  * generated_cache_control.inc. Build: ci/fuzz/build.sh.
@@ -59,7 +60,9 @@ ref_find(const u_char *p, const u_char *last, const char *name,
     while (pos < n) {
         size_t  a, b, i, q = 0, esc = 0;
 
-        while (pos < n && (p[pos] == ' ' || p[pos] == '\t' || p[pos] == ',')) {
+        while (pos < n && (p[pos] == ' ' || p[pos] == '\t' || p[pos] == ','
+                           || p[pos] == ';'))
+        {
             pos++;
         }
         a = pos;
@@ -74,7 +77,7 @@ ref_find(const u_char *p, const u_char *last, const char *name,
                 }
             } else if (p[b] == '"') {
                 q = 1;
-            } else if (p[b] == ',') {
+            } else if (p[b] == ',' || p[b] == ';') {
                 break;
             }
         }

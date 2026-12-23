@@ -1920,6 +1920,265 @@ def test_range_on_sie_serve(ng: Nginx, origin: Origin) -> None:
         drain_origin(origin)
 
 
+class _PageOrigin:
+    """/p<n> serves n distinct bytes; /cc?<value> sends it as Cache-Control.
+    `mode` makes it fail: "503" answers an error page, "drop" hangs up."""
+
+    def __init__(self, port: int) -> None:
+        import collections
+        import http.server
+        import threading
+        import urllib.parse
+
+        self.hits = collections.Counter()
+        self.mode = ""
+        self.headers: dict[str, str] = {}
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                outer.hits[self.path] += 1
+                if outer.mode == "drop":
+                    self.close_connection = True
+                    return
+                status, extra = 200, dict(outer.headers)
+                if outer.mode == "503":
+                    status, extra, body = 503, {}, b"x" * 5000
+                elif self.path.startswith("/cc"):
+                    name, _, value = self.path.partition("?")[2].partition("=")
+                    extra = {name: urllib.parse.unquote(value)}
+                    body = b"cc"
+                elif self.path == "/probe":
+                    body = b"ok"
+                else:
+                    body = _page(int(self.path.split("/p")[1].split("-")[0]))
+                self.send_response(status)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                for name, value in extra.items():
+                    self.send_header(name, value)
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", port),
+                                                      Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _page(size: int) -> bytes:
+    """No 8-byte window repeats, so a slice from the wrong offset differs."""
+    return b"".join(b"%07d." % i for i in range(size // 8 + 1))[:size]
+
+
+@contextlib.contextmanager
+def _page_node(ng: Nginx, location: str, redis_port: int | None = None):
+    """A private one-worker nginx in front of a _PageOrigin. Yields (origin,
+    port_a, port_b, root); b has its own zone, so it fills from L2."""
+    import pathlib
+    import tempfile
+
+    from areas.admin import _stop_admin_server, _wf_start
+
+    ports = [ng.port + PORT_OFFSETS[k]
+             for k in ("range_node_a", "range_node_b")]
+    origin_port = ng.port + PORT_OFFSETS["range_origin"]
+    load = f"load_module {ng.module};\n" if ng.module else ""
+    l2 = (f"cache_turbo_redis 127.0.0.1:{redis_port} prefix=rng:;\n"
+          if redis_port else "")
+    with tempfile.TemporaryDirectory(prefix="ct-page-") as directory:
+        root = pathlib.Path(directory)
+        root.chmod(0o755)
+        servers = "".join(f"""
+    server {{
+        listen 127.0.0.1:{port};
+        location / {{
+            cache_turbo {zone};
+            cache_turbo_key $request_uri;
+            {l2}{location}
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+    }}""" for zone, port in zip(("za", "zb"), ports, strict=True))
+        conf = f"""{load}pid {root}/nginx.pid;
+daemon off;
+worker_processes 1;
+error_log {root}/error.log debug;
+events {{}}
+http {{
+    access_log off;
+    cache_turbo_zone name=za 16m;
+    cache_turbo_zone name=zb 16m;{servers}
+}}
+"""
+        origin = _PageOrigin(origin_port)
+        process = None
+        try:
+            process = _wf_start(ng, root, conf, ports[0])
+            yield origin, ports[0], ports[1], root
+        finally:
+            if process is not None:
+                _stop_admin_server(process)
+            origin.close()
+
+
+def _range_get(port: int, path: str, value: str | None = None):
+    import http.client
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=HTTP_TIMEOUT)
+    try:
+        conn.request("GET", path, headers={"Range": value} if value else {})
+        resp = conn.getresponse()
+        return (resp.status, resp.read(),
+                {k.lower(): v for k, v in resp.getheaders()})
+    finally:
+        conn.close()
+
+
+def _assert_parts(reply, page: bytes, spans, what: str) -> None:
+    """A multipart/byteranges reply carrying exactly page[a:b+1] per span."""
+    status, body, headers = reply
+    assert status == 206, f"{what}: {status}"
+    kind, _, boundary = headers["content-type"].partition("; boundary=")
+    assert kind == "multipart/byteranges", f"{what}: {headers}"
+    want = b"".join(
+        b"\r\n--%s\r\nContent-Type: text/plain\r\n"
+        b"Content-Range: bytes %d-%d/%d\r\n\r\n%s"
+        % (boundary.encode(), a, b, len(page), page[a:b + 1])
+        for a, b in spans) + b"\r\n--%s--\r\n" % boundary.encode()
+    assert body == want, f"{what}: wrong multipart body ({len(body)} bytes)"
+
+
+def _range_cases(size: int):
+    yield "bytes=0-3,5-", ((0, 3), (5, size - 1))
+    yield ("bytes=10-19,32760-32767,-8",
+           ((10, 19), (32760, 32767), (size - 8, size - 1)))
+
+
+def _check_ranges(port: int, path: str, size: int, state: str) -> None:
+    page = _page(size)
+    for value, spans in _range_cases(size):
+        reply = _range_get(port, path, value)
+        assert reply[2].get("x-cache") == state, f"{path}: {reply[2]}"
+        _assert_parts(reply, page, spans, f"{state} {size} {value}")
+    status, body, _ = _range_get(port, path, "bytes=5-")
+    assert (status, body) == (206, page[5:]), f"{state} {size} one range"
+    status, body, _ = _range_get(port, path, "bytes=80000-80001")
+    assert status == 416, f"{state} {size} unsatisfiable: {status}"
+    status, body, _ = _range_get(port, path)
+    assert (status, body) == (200, page), f"{state} {size} no range: {status}"
+
+
+def test_range_multipart_pages(ng: Nginx) -> None:
+    """Several ranges on a HIT and a STALE page larger than one 32 KB buffer
+    answer 206; a request without them still leaves in 32 KB buffers."""
+    import subprocess
+
+    with _page_node(ng, "cache_turbo_valid 3s;\n"
+                        "cache_turbo_stale_mult 8;\n"
+                        "cache_turbo_breaker off;") as node:
+        origin, port, _, root = node
+        sizes = (32768, 32769, 70000)
+        for size in sizes:
+            _range_get(port, f"/p{size}")
+            _check_ranges(port, f"/p{size}", size, "HIT")
+
+        built = subprocess.run([str(ng.binary), "-V"], capture_output=True,
+                               text=True).stderr
+        if "--with-debug" in built:
+            log = root / "error.log"
+            start = log.stat().st_size
+            assert _range_get(port, "/p70000")[1] == _page(70000)
+            text = log.read_bytes()[start:]
+            assert text.count(b"size: 32768 file") == 2, \
+                "a plain HIT must leave in 32 KB buffers"
+
+        time.sleep(4.5)
+        origin.mode = "503"
+        for size in sizes:
+            _check_ranges(port, f"/p{size}", size, "STALE")
+
+
+def test_range_multipart_l2_fill(ng: Nginx, redis: RedisServer) -> None:
+    """The same on pages filled from L2: node b's zone has never seen them."""
+    with _page_node(ng, "cache_turbo_valid 60s;", redis.port) as node:
+        origin, a, b, _ = node
+        for n, size in enumerate((32768, 32769, 70000)):
+            for k, (value, spans) in enumerate(_range_cases(size)):
+                path = f"/p{size}-{n}{k}"
+                key = l2_key(path, prefix="rng:")
+                _range_get(a, path)
+                for _ in range(100):
+                    if redis.cli("EXISTS", key).strip() == "1":
+                        break
+                    time.sleep(0.05)
+                reply = _range_get(b, path, value)
+                assert origin.hits[path] == 1, f"{path} was not filled from L2"
+                _assert_parts(reply, _page(size), spans, f"L2 {size} {value}")
+
+
+def test_range_sie_bytes(ng: Nginx) -> None:
+    """A stale-if-error answer slices the stored page, not the error body: one
+    range gets its own bytes, several get the whole page."""
+    with _page_node(ng, "cache_turbo_cache_control honor;\n"
+                        "cache_turbo_stale_mult 1;\n"
+                        "cache_turbo_breaker off;") as node:
+        origin, port, _, _ = node
+        origin.headers = {"Cache-Control": "max-age=1, stale-if-error=60"}
+        size = 70000
+        page = _page(size)
+        assert _range_get(port, f"/p{size}")[1] == page
+        time.sleep(2.3)
+        for mode in ("503", "drop"):
+            origin.mode = mode
+            for value, want in (
+                    ("bytes=100-199", page[100:200]),
+                    ("bytes=40000-40009", page[40000:40010]),
+                    ("bytes=-50", page[-50:]),
+                    ("bytes=0-3,5-", page)):
+                status, body, headers = _range_get(port, f"/p{size}", value)
+                what = f"SIE {mode} {value}: {status} {headers}"
+                assert headers.get("x-cache") == "STALE-IF-ERROR", what
+                assert status == (200 if "," in value else 206), what
+                assert body == want, f"{what}: wrong bytes ({len(body)})"
+            assert _range_get(port, f"/p{size}")[:2] == (200, page)
+
+
+def test_cache_control_malformed_refused(ng: Nginx) -> None:
+    """An open quote or a semicolon must not hide private or max-age=0; a
+    quoted semicolon or comma is not a separator."""
+    import urllib.parse
+
+    cc, cdn = "Cache-Control", "CDN-Cache-Control"
+    cases = (
+        (cc, 'foo="x, private', 2),
+        (cc, 'foo="x', 2),
+        (cc, 'foo="x\\", private', 2),
+        (cdn, 'foo="x, no-store', 2),
+        (cc, "private; max-age=0", 2),
+        (cc, "public; max-age=0", 2),
+        (cc, "max-age=60;no-store", 2),
+        (cc, 'ext="a;b", max-age=60', 1),
+        (cc, 'ext="a\\"; private", max-age=60', 1),
+        (cc, "max-age=60;", 1),
+    )
+    with _page_node(ng, "cache_turbo_valid 60s;") as node:
+        origin, port, _, _ = node
+        wrong = []
+        for n, (name, value, fetches) in enumerate(cases):
+            path = f"/cc{n}?{name}={urllib.parse.quote(value)}"
+            for _ in range(2):
+                assert _range_get(port, path)[:2] == (200, b"cc")
+            if origin.hits[path] != fetches:
+                wrong.append(f"{name}: {value} -> {origin.hits[path]} fetches,"
+                             f" want {fetches}")
+        assert not wrong, "; ".join(wrong)
+
+
 def test_explicit_raw_key_distinct_sessionids(
         ng: Nginx, origin: Origin) -> None:
     """Explicit raw-key compatibility: an operator-supplied

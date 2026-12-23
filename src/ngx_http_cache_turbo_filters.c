@@ -357,6 +357,11 @@ ngx_http_cache_turbo_header_filter_record_breaker(ngx_http_request_t *r,
  *   NGX_DECLINED -- no SIE serve happened (gate not met, or sie_rewrite()
  *                returned neither OK nor ERROR); the caller continues into the
  *                auto-Vary / capture phases as before. */
+/* nginx's own symbol: it must not inherit this file's hidden visibility. */
+extern __attribute__((visibility("default")))
+ngx_module_t  ngx_http_range_body_filter_module;
+
+
 static ngx_int_t
 ngx_http_cache_turbo_header_filter_try_sie(ngx_http_request_t *r,
     ngx_http_cache_turbo_ctx_t *ctx, ngx_http_cache_turbo_loc_conf_t *clcf)
@@ -1951,8 +1956,14 @@ ngx_http_cache_turbo_header_filter(ngx_http_request_t *r)
     switch (ngx_http_cache_turbo_header_filter_try_sie(r, ctx, clcf)) {
     case NGX_ERROR:
         return NGX_ERROR;
-    case NGX_OK:
-        return ngx_http_next_header_filter(r);
+    case NGX_OK: {
+        ngx_int_t  rc = ngx_http_next_header_filter(r);
+
+        /* The range filter's body half runs above this module and would cut
+         * the origin's error body; the SIE emit slices the snapshot. */
+        ngx_http_set_ctx(r, NULL, ngx_http_range_body_filter_module);
+        return rc;
+    }
     default:
         break;
     }
@@ -2275,6 +2286,13 @@ ngx_http_cache_turbo_body_filter_sie_emit(ngx_http_request_t *r,
     }
     eb->pos = ctx->sie_body;
     eb->last = ctx->sie_body + ctx->sie_body_len;
+
+    /* One range: the header filter set the offset and length to send. */
+    if (r == r->main && r->headers_out.status == NGX_HTTP_PARTIAL_CONTENT) {
+        eb->pos += r->headers_out.content_offset;
+        eb->last = eb->pos + r->headers_out.content_length_n;
+    }
+
     eb->memory = (ctx->sie_body_len > 0) ? 1 : 0;
     eb->last_buf = (r == r->main) ? 1 : 0;
     eb->last_in_chain = 1;

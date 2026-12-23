@@ -1411,8 +1411,8 @@ ngx_http_cache_turbo_status_ttl(ngx_http_cache_turbo_loc_conf_t *clcf,
 
 /*
  * Locate the next Cache-Control directive matching `name` in [*cursor,last),
- * advancing *cursor past the inspected token. A comma separates tokens only
- * outside a quoted-string; quoted-pairs escape the following byte. An
+ * advancing *cursor past the inspected token. A comma or a semicolon (a common
+ * origin mistake) separates tokens only outside a quoted-string; quoted-pairs escape the following byte. An
  * unbalanced quote therefore consumes the rest of the field instead of
  * activating directive-looking fragments inside malformed quoted text.
  *
@@ -1432,7 +1432,9 @@ ngx_http_cache_turbo_cc_token(u_char **cursor, u_char *last, const char *name,
     ngx_uint_t  quoted, escaped;
 
     while (s < last) {
-        while (s < last && (*s == ' ' || *s == '\t' || *s == ',')) {
+        while (s < last
+               && (*s == ' ' || *s == '\t' || *s == ',' || *s == ';'))
+        {
             s++;
         }
         tok = s;
@@ -1449,7 +1451,7 @@ ngx_http_cache_turbo_cc_token(u_char **cursor, u_char *last, const char *name,
                 }
             } else if (*s == '"') {
                 quoted = 1;
-            } else if (*s == ',') {
+            } else if (*s == ',' || *s == ';') {
                 break;
             }
             s++;
@@ -3335,10 +3337,23 @@ ngx_http_cache_turbo_serve(ngx_http_request_t *r, u_char *copy, size_t len,
     } else {
         ngx_chain_t  *links, *cl, **ll;
         ngx_buf_t    *bufs;
-        size_t        off, nbufs, idx;
+        size_t        off, nbufs, idx, chunk;
 
-        nbufs = (body_len + NGX_HTTP_CACHE_TURBO_SERVE_CHUNK - 1)
-                / NGX_HTTP_CACHE_TURBO_SERVE_CHUNK;
+        /* nginx's range filter builds a multipart answer only from a body held
+         * in one buffer. A comma in Range is what can ask for several. */
+        chunk = NGX_HTTP_CACHE_TURBO_SERVE_CHUNK;
+
+        if (r->allow_ranges
+            && r->headers_in.range != NULL
+            && ngx_strlchr(r->headers_in.range->value.data,
+                           r->headers_in.range->value.data
+                           + r->headers_in.range->value.len, ',')
+               != NULL)
+        {
+            chunk = body_len;
+        }
+
+        nbufs = (body_len - 1) / chunk + 1;
 
         if (nbufs > NGX_MAX_SIZE_T_VALUE / sizeof(ngx_buf_t)
             || nbufs - 1 > NGX_MAX_SIZE_T_VALUE / sizeof(ngx_chain_t))
@@ -3367,8 +3382,8 @@ ngx_http_cache_turbo_serve(ngx_http_request_t *r, u_char *copy, size_t len,
         while (idx < nbufs) {
             size_t  n = body_len - off;
 
-            if (n > NGX_HTTP_CACHE_TURBO_SERVE_CHUNK) {
-                n = NGX_HTTP_CACHE_TURBO_SERVE_CHUNK;
+            if (n > chunk) {
+                n = chunk;
             }
 
             b = &bufs[idx];
@@ -3387,7 +3402,7 @@ ngx_http_cache_turbo_serve(ngx_http_request_t *r, u_char *copy, size_t len,
                 ll = &cl->next;
             }
 
-            off += NGX_HTTP_CACHE_TURBO_SERVE_CHUNK;
+            off += chunk;
             idx++;
 
         }
@@ -3659,12 +3674,33 @@ ngx_http_cache_turbo_response_require_header(
 }
 
 
+/* True if a quoted-string in [v,e) is never closed. */
+static ngx_int_t
+ngx_http_cache_turbo_cc_open_quote(u_char *v, u_char *e)
+{
+    ngx_uint_t  quoted = 0;
+
+    for (/* void */; v < e; v++) {
+        if (quoted && *v == '\\') {
+            v++;
+
+        } else if (*v == '"') {
+            quoted = !quoted;
+        }
+    }
+
+    return quoted;
+}
+
+
 static ngx_inline void
 ngx_http_cache_turbo_response_cc_refuse(u_char *v, u_char *e,
     ngx_http_cache_turbo_response_policy_t *out)
 {
+    /* An open quote swallows every later directive, so do not store. */
     if (out->cacheable
-        && (ngx_http_cache_turbo_cc_has(v, e, "no-store",
+        && (ngx_http_cache_turbo_cc_open_quote(v, e)
+            || ngx_http_cache_turbo_cc_has(v, e, "no-store",
                 sizeof("no-store") - 1)
             || ngx_http_cache_turbo_cc_has(v, e, "no-cache",
                 sizeof("no-cache") - 1)
@@ -4268,6 +4304,10 @@ ngx_http_cache_turbo_sie_rewrite(ngx_http_request_t *r,
     {
         return NGX_ERROR;
     }
+
+    /* The range filter would cut a multipart answer from the error body, not
+     * from the snapshot: more than one range gets the whole page. */
+    r->single_range = 1;
 
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
     && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
