@@ -180,6 +180,7 @@ static void ngx_http_cache_turbo_cold_mark_winner(ngx_http_request_t *r,
     uint64_t owner);
 static void ngx_http_cache_turbo_cold_cleanup(void *data);
 static ngx_int_t ngx_http_cache_turbo_after_xaccel(ngx_http_request_t *r);
+static ngx_int_t ngx_http_cache_turbo_after_refusal(ngx_http_request_t *r);
 static ngx_int_t ngx_http_cache_turbo_cold_adopt_own_stub(
     ngx_http_request_t *r, ngx_http_cache_turbo_ctx_t *ctx,
     ngx_http_cache_turbo_zone_t *z);
@@ -3979,6 +3980,12 @@ ngx_http_cache_turbo_access_handler(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
+    /* The page shown after a refusal gets a key of its own. Asked before the
+     * enable test for the same reasons. */
+    if (ngx_http_cache_turbo_after_refusal(r) != NGX_OK) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
     /* Prologue: enablement, method/subrequest/auth vetoes, ctx + key, auto-
      * classify, request no-cache, auto-Vary key prep, bypass, autotune. NGX_OK
      * => proceed with ctx/z/hash set; otherwise that is our return value. */
@@ -4535,6 +4542,31 @@ ngx_http_cache_turbo_cold_cleanup(void *data)
 }
 
 
+/* Give up the cold-miss claims of earlier passes: nothing will be stored under
+ * their keys. The cross-node lock goes first: a waiter that takes over the local
+ * stub asks for that lock next. */
+static void
+ngx_http_cache_turbo_cold_give_up(ngx_http_request_t *r)
+{
+    ngx_pool_cleanup_t          *c;
+    ngx_http_cache_turbo_ctx_t  *prev;
+
+    for (c = r->pool->cleanup; c; c = c->next) {
+        if (c->handler != ngx_http_cache_turbo_cold_cleanup) {
+            continue;
+        }
+
+        prev = c->data;
+
+        if (prev->cold_winner && !prev->cold_stored) {
+            ngx_http_cache_turbo_l2_unlock_failed(prev->cold_clcf, prev);
+            ngx_http_cache_turbo_cold_cleanup(prev);
+            prev->cold_stored = 1;
+        }
+    }
+}
+
+
 /* Does nothing: its place in r->pool's cleanup list is the mark that this
  * request was sent on by X-Accel-Redirect. */
 static void
@@ -4556,8 +4588,7 @@ ngx_http_cache_turbo_xaccel_mark(void *data)
  * sees it and leaves a mark in r->pool for the passes after that.
  *
  * A cold-miss claim of an earlier pass is given up here, because nothing will
- * be stored under its key. The cross-node lock goes first: a waiter that takes
- * over the local stub asks for that lock next.
+ * be stored under its key.
  *
  * NGX_OK = yes, NGX_DECLINED = no, NGX_ERROR = yes, but the mark could not be
  * allocated.
@@ -4565,9 +4596,8 @@ ngx_http_cache_turbo_xaccel_mark(void *data)
 static ngx_int_t
 ngx_http_cache_turbo_after_xaccel(ngx_http_request_t *r)
 {
-    ngx_pool_cleanup_t          *c;
-    ngx_http_upstream_t         *u;
-    ngx_http_cache_turbo_ctx_t  *prev;
+    ngx_pool_cleanup_t   *c;
+    ngx_http_upstream_t  *u;
 
     if (!r->internal || r != r->main) {
         return NGX_DECLINED;
@@ -4589,19 +4619,7 @@ ngx_http_cache_turbo_after_xaccel(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
-    for (c = r->pool->cleanup; c; c = c->next) {
-        if (c->handler != ngx_http_cache_turbo_cold_cleanup) {
-            continue;
-        }
-
-        prev = c->data;
-
-        if (prev->cold_winner && !prev->cold_stored) {
-            ngx_http_cache_turbo_l2_unlock_failed(prev->cold_clcf, prev);
-            ngx_http_cache_turbo_cold_cleanup(prev);
-            prev->cold_stored = 1;
-        }
-    }
+    ngx_http_cache_turbo_cold_give_up(r);
 
     c = ngx_pool_cleanup_add(r->pool, 0);
     if (c == NULL) {
@@ -4609,6 +4627,248 @@ ngx_http_cache_turbo_after_xaccel(ngx_http_request_t *r)
     }
 
     c->handler = ngx_http_cache_turbo_xaccel_mark;
+
+    return NGX_OK;
+}
+
+
+/* A note about this request, kept as the data of a cleanup in r->pool. */
+typedef struct {
+    /* A location pass that got to this module, so past the access rules. A
+     * redirect lowers r->uri_changes by one, so it numbers the passes. 0: the
+     * request was refused and shows an error page. */
+    ngx_uint_t            pass;
+    /* A redirect from this pass is not a refusal but the same for everyone. */
+    ngx_uint_t            common;
+    /* r->upstream when the pass got here: the answer of an earlier pass. */
+    ngx_http_upstream_t  *upstream;
+} ngx_http_cache_turbo_note_t;
+
+
+/* Does nothing: it only marks the cleanups that hold a note. */
+static void
+ngx_http_cache_turbo_note(void *data)
+{
+    (void) data;
+}
+
+
+/* With recursive_error_pages on, r->error_page is not set. Two other traces are
+ * left. nginx keeps the error in r->err_status, unless error_page has a "="
+ * without a status. And error_page sets the method name to nginx's own "GET",
+ * unless it is HEAD or the target is a named location; the handler below makes
+ * sure that no request starts out with that pointer. */
+#define ngx_http_cache_turbo_error_page_seen(r)                               \
+    ((r)->error_page                                                          \
+     || (r)->err_status != 0                                                  \
+     || (r)->method_name.data == ngx_http_core_get_method.data)
+
+
+/*
+ * POST_READ handler: runs once, before the first location pass.
+ *
+ * An HTTP/2 or HTTP/3 request can point its method name at a "GET" in a table
+ * of nginx, and an optimized build keeps equal strings only once. The name then
+ * has the same address as ngx_http_core_get_method from the start. Such a
+ * request gets the same name at another address. The array is writable, so the
+ * linker does not merge it.
+ */
+ngx_int_t
+ngx_http_cache_turbo_method_handler(ngx_http_request_t *r)
+{
+    static u_char  get[] = "GET";
+
+    if (r->method_name.data == ngx_http_core_get_method.data) {
+        r->method_name.data = get;
+    }
+
+    return NGX_DECLINED;
+}
+
+
+static ngx_http_cache_turbo_note_t *
+ngx_http_cache_turbo_note_add(ngx_http_request_t *r, ngx_uint_t pass)
+{
+    ngx_pool_cleanup_t           *c;
+    ngx_http_cache_turbo_note_t  *note;
+
+    c = ngx_pool_cleanup_add(r->pool, sizeof(ngx_http_cache_turbo_note_t));
+    if (c == NULL) {
+        return NULL;
+    }
+
+    c->handler = ngx_http_cache_turbo_note;
+
+    note = c->data;
+    note->pass = pass;
+    note->common = 0;
+    note->upstream = r->upstream;
+
+    return note;
+}
+
+
+static ngx_http_cache_turbo_note_t *
+ngx_http_cache_turbo_note_find(ngx_http_request_t *r, ngx_uint_t pass)
+{
+    ngx_pool_cleanup_t           *c;
+    ngx_http_cache_turbo_note_t  *note;
+
+    for (c = r->pool->cleanup; c; c = c->next) {
+        if (c->handler == ngx_http_cache_turbo_note) {
+            note = c->data;
+
+            if (note->pass == pass) {
+                return note;
+            }
+        }
+    }
+
+    return NULL;
+}
+
+
+/* Does this request, or the request this subrequest belongs to, show the page
+ * that follows a refusal? */
+ngx_uint_t
+ngx_http_cache_turbo_refused(ngx_http_request_t *r)
+{
+    return r->internal && ngx_http_cache_turbo_note_find(r, 0) != NULL;
+}
+
+
+/*
+ * Did error_page start this pass because the visitor was refused?
+ *
+ * nginx does not keep the refused status when error_page changes it. What is
+ * left to see, in the first pass after the redirect:
+ *   - the backend answered 401 or 403: r->upstream still holds that answer.
+ *     After any other answer, such as 404, the page keeps the key of the URL,
+ *     which keeps later visitors away from the backend;
+ *   - proxy_cache replayed an error: a cache hit without a status;
+ *   - nginx made the error itself (deny, auth_basic, return): no r->upstream,
+ *     or one left by an earlier pass.
+ * The last two do not tell a refusal from another error, so all of them count.
+ * That costs no backend request: none was made for the error. The exception is
+ * a pass that got past the access rules and looked for a file: a missing file
+ * is missing for everyone.
+ *
+ * A named location counts too when the pass before it never got here: try_files
+ * runs later than this handler.
+ */
+static ngx_uint_t
+ngx_http_cache_turbo_is_refusal(ngx_http_request_t *r)
+{
+    ngx_http_upstream_t          *u;
+    ngx_http_core_loc_conf_t     *clcf;
+    ngx_http_cache_turbo_note_t  *before;
+
+    /* the pass before this one */
+    before = ngx_http_cache_turbo_note_find(r, r->uri_changes + 1);
+
+    u = r->upstream;
+
+    if (u != NULL) {
+#if (NGX_HTTP_CACHE)
+        if (u->headers_in.status_n == 0
+            && u->cache_status == NGX_HTTP_CACHE_HIT)
+        {
+            return 1;
+        }
+#endif
+        if (u->headers_in.status_n == NGX_HTTP_UNAUTHORIZED
+            || u->headers_in.status_n == NGX_HTTP_FORBIDDEN)
+        {
+            return 1;
+        }
+
+        /* Trust another answer only if the pass before this one made it. An
+         * earlier pass can have left it: a 404 whose error page is refused. */
+        if (before == NULL) {
+            return 1;
+        }
+
+        return before->upstream == u && !before->common;
+    }
+
+    if (before != NULL && before->common) {
+        return 0;
+    }
+
+    if (ngx_http_cache_turbo_error_page_seen(r)) {
+        return 1;
+    }
+
+    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+
+    return before == NULL && clcf->name.len && clcf->name.data[0] == '@';
+}
+
+
+/*
+ * Notice that error_page sent this request on after a refusal, and note it.
+ *
+ * A key that names the requested URL does not change on an internal redirect.
+ * Under that key a login page would be stored as the page itself, and a visitor
+ * who was just refused would be given the stored page. build_key() therefore
+ * extends the key of such a request.
+ *
+ * A cold-miss claim of an earlier pass is given up: nothing will be stored
+ * under its key.
+ *
+ * NGX_OK = continue, NGX_ERROR = the note could not be allocated.
+ */
+static ngx_int_t
+ngx_http_cache_turbo_after_refusal(ngx_http_request_t *r)
+{
+    ngx_http_core_loc_conf_t     *clcf;
+    ngx_http_core_srv_conf_t     *cscf;
+    ngx_http_cache_turbo_note_t  *note;
+
+    /* With a ctx this is the same pass again, resumed after a wait. */
+    if (r != r->main
+        || ngx_http_get_module_ctx(r, ngx_http_cache_turbo_module) != NULL)
+    {
+        return NGX_OK;
+    }
+
+    if (ngx_http_cache_turbo_refused(r)) {
+        ngx_http_cache_turbo_cold_give_up(r);
+        return NGX_OK;
+    }
+
+    if (r->internal && ngx_http_cache_turbo_is_refusal(r)) {
+        ngx_http_cache_turbo_cold_give_up(r);
+
+        if (ngx_http_cache_turbo_note_add(r, 0) == NULL) {
+            return NGX_ERROR;
+        }
+
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                       "cache_turbo: error page after a refusal \"%V\""
+                       " -> own key", &r->uri);
+
+        return NGX_OK;
+    }
+
+    /* Note this pass where error_page or a named location can follow, or where
+     * the next pass finds an old r->upstream. Without the note that next pass
+     * only gets a key of its own. A redirect from here is common if nginx looks
+     * for a file (no content handler), or if no error_page can follow: there is
+     * none, or it was used already. */
+    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+    cscf = ngx_http_get_module_srv_conf(r, ngx_http_core_module);
+
+    if (clcf->error_pages != NULL || cscf->named_locations != NULL
+        || r->upstream != NULL)
+    {
+        note = ngx_http_cache_turbo_note_add(r, r->uri_changes);
+        if (note != NULL) {
+            note->common = (r->content_handler == NULL
+                            || clcf->error_pages == NULL
+                            || r->error_page);
+        }
+    }
 
     return NGX_OK;
 }

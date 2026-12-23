@@ -366,12 +366,99 @@ test_escape_alloc_failure(void)
           "a failed escape must leave the key as it was");
 }
 
+/* --- key of the page shown after a refusal ------------------------------ */
+static ngx_int_t
+refused_rc(ngx_str_t *key, const char *location, ngx_str_t uri, ngx_str_t args)
+{
+    ngx_http_core_loc_conf_t  clcf;
+    ngx_int_t                 rc;
+
+    clcf.name = S(location);
+    ngx_shim_request.core_conf = &clcf;
+    ngx_shim_request.uri = uri;
+    ngx_shim_request.args = args;
+
+    rc = ngx_http_cache_turbo_key_refused(&ngx_shim_request, key);
+
+    ngx_shim_request.core_conf = NULL;
+    return rc;
+}
+
+static void
+run_refused(ngx_str_t *key, const char *location, ngx_str_t uri,
+    ngx_str_t args)
+{
+    CHECK(refused_rc(key, location, uri, args) == NGX_OK,
+          "key_refused should succeed");
+}
+
+/* The exact bytes, and the three parts cannot run into each other. */
+static void
+test_refused_key(void)
+{
+    static const char  want[] = "host/page\x1f" "err=/login\0/l\0q=1\0";
+    static const struct { const char *location, *uri, *args; }  part[] = {
+        { "/l", "/a", "" },
+        { "/l/a", "", "" },
+        { "/l", "", "/a" },
+        { "", "/l/a", "" },
+    };
+    ngx_str_t  key[4], one = S("host/page"), empty = { 0, NULL };
+    size_t     i, j;
+
+    ngx_shim_request_pool.used = 0;
+    run_refused(&one, "/login", S("/l"), S("q=1"));
+    CHECK(one.len == sizeof(want) - 1 && memcmp(one.data, want, one.len) == 0,
+          "refused key is key, tag, location, URI and arguments");
+
+    one = empty;
+    run_refused(&one, "", empty, empty);
+    CHECK(one.len == 8 && memcmp(one.data, "\x1f" "err=\0\0\0", 8) == 0,
+          "empty parts and an empty key are accepted");
+
+    for (i = 0; i < 4; i++) {
+        key[i] = S("k");
+        run_refused(&key[i], part[i].location, S(part[i].uri), S(part[i].args));
+        for (j = 0; j < i; j++) {
+            CHECK(key[i].len != key[j].len
+                  || memcmp(key[i].data, key[j].data, key[i].len) != 0,
+                  "bytes moved between the parts must give another key");
+        }
+    }
+}
+
+/* Each allocation in turn: an error, and the key stays as it was. The 0x1f in
+ * the URI makes the escape allocate too. */
+static void
+test_refused_alloc_failure(void)
+{
+    ngx_str_t  key;
+    ngx_int_t  rc;
+    int        n;
+
+    for (n = 0; n < 3; n++) {
+        ngx_shim_request_pool.used = 0;
+        key = S("host/page");
+
+        ngx_shim_pnalloc_skip = n;
+        ngx_shim_pnalloc_fail = 1;
+        rc = refused_rc(&key, "/l", S("/a\x1f" "b"), S(""));
+        ngx_shim_pnalloc_fail = 0;
+
+        CHECK(rc == NGX_ERROR, "a failed allocation must be an error");
+        CHECK(key.len == 9 && memcmp(key.data, "host/page", 9) == 0,
+              "a failed refused key must leave the key as it was");
+    }
+
+    ngx_shim_pnalloc_skip = 0;
+}
+
 /* Enumerate key texts built from the bytes that could be read as framing, and
  * every form each one is hashed in. No two may be the same byte string. */
 #define ENUM_DEPTH      4
-#define ENUM_TOKENS     8
-#define ENUM_FORMS      6
-#define ENUM_TEXTS      (1 + 8 + 64 + 512 + 4096)
+#define ENUM_TOKENS     9
+#define ENUM_FORMS      9
+#define ENUM_TEXTS      (1 + 9 + 81 + 729 + 6561)
 #define ENUM_TEXT_MAX   (ENUM_DEPTH * 39)
 
 /* 31 bytes: the fold's name length is then itself the framing byte. */
@@ -388,7 +475,8 @@ typedef struct {
 } enum_out_t;
 
 static const char  *enum_form_name[ENUM_FORMS] =
-    { "bare", "marker", "index", "gen", "fold", "fold+gen" };
+    { "bare", "marker", "index", "gen", "fold", "fold+gen",
+      "refused", "refused uri", "refused+fold" };
 
 static u_char  enum_text[ENUM_TEXTS][ENUM_TEXT_MAX];
 static size_t  enum_text_len[ENUM_TEXTS];
@@ -447,6 +535,7 @@ test_escape_enumeration(void)
         { "ae=", 3 },
         { "dev=", 4 },
         { "a", 1 },
+        { "err=", 4 },
         { enum_fold_body, sizeof(enum_fold_body) - 1 },
     };
     ngx_str_t    name = S(ENUM_NAME), val = S("");
@@ -513,6 +602,21 @@ test_escape_enumeration(void)
         run_fold_ex(&key, &name, &val, 1, digest, &folded);
         enum_add(&out[count++], &folded, "", t, 4);
         enum_add(&out[count++], &folded, "\x1f" "gen=0", t, 5);
+
+        /* The page after a refusal in location /l, on this key text. */
+        folded = key;
+        run_refused(&folded, "/l", S(""), S(""));
+        enum_add(&out[count++], &folded, "", t, 6);
+
+        run_fold_ex(&folded, &name, &val, 1, digest, &folded);
+        enum_add(&out[count++], &folded, "", t, 8);
+
+        /* The same text as the URI of the page shown instead. */
+        key.data = enum_text[t];
+        key.len = enum_text_len[t];
+        folded = S("");
+        run_refused(&folded, "", key, S(""));
+        enum_add(&out[count++], &folded, "", t, 7);
     }
 
     qsort(out, count, sizeof(*out), enum_cmp);
@@ -555,6 +659,8 @@ main(void)
     test_name_length_width();
     test_escape_unchanged();
     test_escape_alloc_failure();
+    test_refused_key();
+    test_refused_alloc_failure();
     test_escape_enumeration();
 
     (void) fprintf(stderr, "%d checks, %d failures\n", checks, failures);

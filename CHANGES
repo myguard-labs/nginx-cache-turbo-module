@@ -1,5 +1,14 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Bugfix: the page error_page shows after a refusal (401 or 403, deny,
+       auth_basic, return) was stored under the key of the URL asked for. With
+       a key built from $request_uri, an allowed visitor could then get the
+       login page in place of the page. It now has its own key, the key of the
+       URL plus the location, URI and arguments the page comes from, and a
+       refused visitor is not given the stored page. PURGE of the URL does not
+       remove that page; it leaves the cache when it expires. See the README
+       for the limits.
+
     *) Bugfix: with cache_turbo_zone admission=on a new page could be refused
        for good, even with free memory. A new page is now refused only when
        storing it would evict an entry that is asked for more often, and every

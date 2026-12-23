@@ -624,6 +624,9 @@ accidentally serve Alice's logged-in page to Bob:
   (an anonymously-primed copy is never handed to a credentialed request)
 - answer sent by `X-Accel-Redirect` → never cached and never served from cache;
   the internal location it names is fetched on every request
+- page shown by `error_page` after a refusal → cached under its own key, not
+  as the page that was asked for; the exceptions are listed in [The page shown
+  after a refusal](#the-page-shown-after-a-refusal)
 - response sets a cookie (`Set-Cookie`) → not cached
 - response says `Cache-Control: private | no-store | no-cache | max-age=0 |
   s-maxage=0` → not cached
@@ -1582,6 +1585,45 @@ entry's internal key. It leaves `0x1F` before `ae=` or `dev=` as it is, because
 build the same key text, give `cache_turbo_normalize_vary` the same tokens in
 both, or leave it out of both. Otherwise a request path that spells out the
 suffix can match an entry of the other location.
+
+### The page shown after a refusal
+
+When a visitor is refused (401 or 403 from the backend, `deny`, `auth_basic`,
+`return`) and `error_page` shows a login page, that page is cached under its own
+key: the key of the URL plus the location, URI and arguments the page comes
+from. Apart from the cases under Limits below, a visitor who is allowed does not
+get it in place of the page, and the request that was refused does not get the
+stored page in its place. Other errors, such as a 404 for a missing file or from
+the backend, keep the key of the URL.
+
+`PURGE` of the URL removes the page stored for that URL, not the page shown
+after a refusal, and neither does `PURGE` of the login page's own address. That
+copy leaves the cache when it expires.
+
+Limits:
+
+- With `recursive_error_pages on` and an `error_page` to a URI that has a `=`
+  without a status (`error_page 403 = /login`), a refused `HEAD` request is
+  still looked up under the key of the URL. It can get the status and headers of
+  the stored page, not its body. With `=200`, or without the `=`, the refusal is
+  noticed.
+- An error page reached from a location with a content handler that fails
+  without a backend answer (lua, njs, `try_files ... =404` next to
+  `proxy_pass`) counts as a refusal, so it gets its own key and `PURGE` of the
+  URL does not remove it. The same is true when the location of an error page
+  moves the request on with `rewrite ... last`, or, with
+  `recursive_error_pages on`, with `try_files` next to `proxy_pass`.
+- With `recursive_error_pages on` and an `error_page` to a named location that
+  has a `=` without a status (`error_page 403 = @login`), a refusal by such a
+  content handler (`try_files ... =403` next to `proxy_pass`, or 403 from lua or
+  njs content) is not noticed unless an error of the backend came first: the
+  page keeps the key of the URL. Refuse in the access phase, or write `=200`.
+- An error replayed by `proxy_cache`, also a 404, counts as a refusal, because
+  its status is not known. Its error page gets its own key, and `PURGE` of the
+  URL does not remove it.
+- A location without a content handler that decides per visitor (for example
+  `try_files /ok$cookie_x =403`) has its error page kept under the key of the
+  URL, so an allowed visitor can get it in place of the page.
 
 ### Forwarded and original-target headers (trusted-hop template)
 

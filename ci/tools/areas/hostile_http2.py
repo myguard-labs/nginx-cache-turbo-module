@@ -554,8 +554,9 @@ class Stream:
 class H2Conn:
     """h2c prior-knowledge client: raw frames, literal-only HPACK."""
 
-    def __init__(self, port: int) -> None:
-        self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    def __init__(self, port: int, source: str = "127.0.0.1") -> None:
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=5,
+                                             source_address=(source, 0))
         self.buf = b""
         self.eof = False
         self.goaway: int | None = None
