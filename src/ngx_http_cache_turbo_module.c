@@ -5133,6 +5133,29 @@ ngx_http_cache_turbo_warm_inject_validators(ngx_http_request_t *sr,
     wctx->refresh_conditional = (rc == NGX_OK);
 }
 
+/* Marks a warm subrequest for its whole life. An internal redirect (error_page,
+ * X-Accel-Redirect, a named location) clears r->ctx but keeps
+ * r->post_subrequest, so the body filter can still tell it is ours. */
+static ngx_int_t
+ngx_http_cache_turbo_warm_done(ngx_http_request_t *r, void *data, ngx_int_t rc)
+{
+    (void) r;
+    (void) data;
+
+    return rc;
+}
+
+static ngx_http_post_subrequest_t  ngx_http_cache_turbo_warm_mark = {
+    ngx_http_cache_turbo_warm_done, NULL
+};
+
+ngx_uint_t
+ngx_http_cache_turbo_is_warm(ngx_http_request_t *r)
+{
+    return r->post_subrequest == &ngx_http_cache_turbo_warm_mark;
+}
+
+
 /* Non-static: called from admin.c's warm dispatch too. */
 ngx_int_t
 ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
@@ -5226,7 +5249,8 @@ ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
         return NGX_ERROR;
     }
 
-    if (ngx_http_subrequest(r, uri, args->len ? args : NULL, &sr, NULL,
+    if (ngx_http_subrequest(r, uri, args->len ? args : NULL, &sr,
+                            &ngx_http_cache_turbo_warm_mark,
                             NGX_HTTP_SUBREQUEST_BACKGROUND)
         != NGX_OK)
     {
@@ -5268,12 +5292,10 @@ ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
 
     /* Seed the ctx FIRST, before anything below that can fail. A background
      * subrequest cannot be unwound once ngx_http_subrequest() has posted it, so
-     * an early return here leaves `sr` live but ctx-less -- and the body filter
-     * treats a NULL ctx as "not ours" and FORWARDS the body
-     * (ngx_http_cache_turbo_body_filter, ctx == NULL arm). A warm subrequest
-     * whose body is forwarded rather than captured is the documented s84
-     * shutdown-hang condition. Allocating the ctx up front means every failure
-     * arm below leaves a subrequest that is still recognisably ours.
+     * an early return here leaves `sr` live but ctx-less -- its body is still
+     * dropped (ngx_http_cache_turbo_is_warm()), but nothing captures it.
+     * Allocating the ctx up front means every failure arm below leaves a
+     * subrequest that still stores its response.
      *
      * P3-7: NOTE this and the injected failure below are exactly the "return
      * before the subrequest completes" arms the bg_inflight decrement must
@@ -5321,12 +5343,9 @@ ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
      *
      * P3-7: this is the fault-injectable arm for the bg_inflight leak test,
      * deliberately NOT the ctx-alloc arm just above. ctx is already seeded by
-     * this point, so a forced failure here still leaves the subrequest
-     * recognisably ours to the body filter and finalizes normally -- unlike
-     * forcing wctx == NULL, which reintroduces the ctx-less "body forwarded,
-     * main->count never dropped" condition s84 already fixed (see the
-     * comment on the ctx alloc above). Injecting THAT would test a
-     * known-fixed hang, not this feature's own decrement. */
+     * this point, so a forced failure here still leaves a subrequest that
+     * captures and stores -- unlike forcing wctx == NULL (see the comment on
+     * the ctx alloc above). */
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
     && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
     if (clcf->test_warm_ctx_fail) {

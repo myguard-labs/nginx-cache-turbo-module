@@ -4309,6 +4309,10 @@ ngx_int_t ngx_http_cache_turbo_warm_one(ngx_http_request_t *r,
     ngx_str_t *uri, ngx_str_t *args, u_char *snap, size_t snap_len,
     ngx_http_cache_turbo_ctx_t **ctx_out, ngx_str_t *unparsed_uri_src);
 
+/* 1 when r is a subrequest posted by warm_one(), also after an internal
+ * redirect has cleared its ctx. */
+ngx_uint_t ngx_http_cache_turbo_is_warm(ngx_http_request_t *r);
+
 
 /* ---- admin.c (admin request handler) ---- */
 ngx_int_t ngx_http_cache_turbo_admin_handler(ngx_http_request_t *r);

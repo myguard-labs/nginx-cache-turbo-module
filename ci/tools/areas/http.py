@@ -10,12 +10,20 @@ star-imports this module, so every test stays reachable as
 from __future__ import annotations
 
 import collections.abc
+import concurrent.futures
 import contextlib
 import http.client
+import http.server
 import math
+import pathlib
+import select
 import socket
 import struct
+import threading
+import time
 from typing import TYPE_CHECKING
+
+from abort_fixture import http2_style
 
 # Underscore-prefixed names are NOT re-exported by `import *`, so the
 # private helpers this module actually calls are imported explicitly.
@@ -28,6 +36,8 @@ from test_runtime_base import (
     _errlog_window_start,
     _fetch_keepalive,
 )
+
+from areas.hostile_http2 import H2Conn
 
 if TYPE_CHECKING:
     # Star imports do not re-export names test_runtime_base merely imported
@@ -2384,6 +2394,340 @@ def test_background_update_off_regenerates_inline(ng: Nginx,
         time.sleep(0.1)
     assert got_fresh_inline, \
         "bg-off winner should serve a freshly regenerated body inline"
+
+
+# A background refresh that ends in another location. Each entry of _RR_FORMS is
+# (location, answer to the refresh, directives, where the refresh ends).
+_RR_FORMS = (
+    ("u401", 401, "error_page 401 = /login;", "login"),
+    ("u403", 403, "error_page 403 = /login;", "login"),
+    ("u404", 404, "error_page 404 = /login;", "login"),
+    ("k403", 403, "error_page 403 /login;", "login"),
+    ("o403", 403, "error_page 403 =200 /login;", "login"),
+    ("n401", 401, "error_page 401 = @login;", "login"),
+    ("n403", 403, "error_page 403 = @login;", "login"),
+    ("n404", 404, "error_page 404 = @login;", "login"),
+    ("p403", 403, "error_page 403 =200 @login;", "login"),
+    ("f403", 403, "error_page 403 = /err.html;", ""),
+    ("x200", 200, "", "login"),         # X-Accel-Redirect: /login
+    ("c403", 403, "", ""),              # control: no redirect
+)
+
+
+class _RrBackend:
+    """Answers pages until `refuse` is set, then what _RR_FORMS says. Every
+    request is recorded under the name of its first path element."""
+
+    def __init__(self) -> None:
+        self.hits: list[str] = []
+        self.serial = 0
+        self.refuse = False
+        backend = self
+        answers = {name: status for name, status, _, _ in _RR_FORMS}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                name = self.path.split("/")[1]
+                if self.headers.get("X-Login"):
+                    name = "login"
+                backend.hits.append(name)
+                backend.serial += 1
+                status, body, extra = 200, f"page {backend.serial}", {}
+                if name == "login":
+                    body = "LOGIN " + "x" * 20000
+                elif name == "inc":
+                    body = "included"
+                elif name == "ssi":
+                    body = f'[<!--#include virtual="/inc" -->] {body}'
+                elif backend.refuse:
+                    status, body = answers[name], "refused"
+                    if name == "x200":
+                        extra["X-Accel-Redirect"] = "/login"
+                data = body.encode("ascii")
+                self.send_response(status)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(data)))
+                for key, value in extra.items():
+                    self.send_header(key, value)
+                self.end_headers()
+                with contextlib.suppress(OSError):
+                    self.wfile.write(data)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0),
+                                                      Handler)
+        self.server.daemon_threads = True
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever,
+                         daemon=True).start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _rr_config(root: pathlib.Path, port: int, h2_port: int, style: str | None,
+               module: pathlib.Path | None, backend: int) -> str:
+    load = f"load_module {module};\n" if module else ""
+    up = f"proxy_pass http://127.0.0.1:{backend};"
+    pages = "\n".join(
+        f"        location /{name}/ {{ {line} {up} }}"
+        for name, _, line, _ in _RR_FORMS)
+    h2 = "" if style is None else (
+        f"listen 127.0.0.1:{h2_port}{' http2' if style == 'listen' else ''};"
+        f" {'http2 on;' if style == 'on' else ''}"
+        " http2_max_concurrent_streams 1;")
+    return f"""{load}worker_processes 1;
+pid {root}/nginx.pid;
+error_log {root}/logs/error.log info;
+events {{ worker_connections 256; }}
+http {{
+    access_log off;
+    cache_turbo_zone name=rr 4m;
+    server {{
+        listen 127.0.0.1:{port};
+        {h2}
+        root {root}/w;
+        cache_turbo rr;
+        cache_turbo_key $uri;
+        cache_turbo_valid 6s;
+        cache_turbo_stale_mult 8;
+        cache_turbo_beta 100000;
+        cache_turbo_lock_ttl 60s;
+        cache_turbo_background_update_max 100;
+        proxy_intercept_errors on;
+{pages}
+        location /ssi/ {{ ssi on; {up} }}
+        location /inc {{ {up} }}
+        location /login {{ {up} }}
+        location @login {{ proxy_set_header X-Login 1; {up} }}
+        location = /err.html {{ }}
+        location = /_rr {{ cache_turbo_admin rr; }}
+    }}
+}}
+"""
+
+
+@contextlib.contextmanager
+def _rr_node(ng: Nginx):
+    """One-worker nginx plus its own backend, on the ports of the range tests:
+    both live only inside their own test. Yields (node, backend, h2 port)."""
+    backend = _RrBackend()
+    root = ng.root.parent / "refresh-redirect"
+    h2_port = ng.port + PORT_OFFSETS["range_node_b"]
+    node = Nginx(ng.binary, ng.module, root,
+                 ng.port + PORT_OFFSETS["range_node_a"], ng.origin_port,
+                 ng.runner_raw, ng.single_process)
+
+    def write_config(sr_off: bool = False) -> None:
+        del sr_off
+        for name in ("conf", "logs", "w"):
+            (root / name).mkdir(parents=True, exist_ok=True)
+        (root / "w" / "err.html").write_text("ERROR FILE", encoding="ascii")
+        (root / "conf" / "nginx.conf").write_text(
+            _rr_config(root, node.port, h2_port, http2_style(str(ng.binary)),
+                       node.module, backend.port), encoding="ascii")
+
+    node.write_config = write_config  # type: ignore[method-assign]
+    try:
+        node.write_config()
+        node.config_test()
+        node.start()
+        yield node, backend, h2_port
+        node.stop()
+        node.assert_clean_logs()
+    finally:
+        node.stop()
+        backend.close()
+
+
+def _rr_stale_pages(node: Nginx, backend: _RrBackend,
+                    names: collections.abc.Iterable[str]) -> dict[str, str]:
+    """Store /NAME/a for every name, let all of them become stale and make the
+    backend refuse from now on. Returns the stored bodies."""
+    pages = {}
+    for name in names:
+        status, body, _ = fetch(node.port, f"/{name}/a")
+        assert status == 200 and "page" in body, f"{name}: {status} {body!r}"
+        pages[name] = body
+    # One full second past cache_turbo_valid. The pages stay stale for 42s, so
+    # that a hang in every case still leaves the last one a stale page.
+    time.sleep(7.1)
+    backend.hits.clear()
+    backend.refuse = True
+    return pages
+
+
+def _rr_get(conn: http.client.HTTPConnection, name: str, where: str):
+    """One GET on an open connection; a missing answer is the failure."""
+    try:
+        conn.request("GET", f"/{name}/a")
+        reply = conn.getresponse()
+        return reply.status, reply.read().decode(), reply.getheader("X-Cache")
+    except TimeoutError:
+        raise AssertionError(f"{name}: no answer to {where}") from None
+
+
+def _rr_refreshed(backend: _RrBackend, name: str, end: str) -> bool:
+    return backend.hits.count(name) == 1 \
+        and (not end or backend.hits.count(end) == 1)
+
+
+def test_refresh_redirect_keeps_connection(ng: Nginx) -> None:
+    """The refresh of a stale page ends in another location (error_page to a
+    URI, a named location or a file, X-Accel-Redirect). The visitor gets the
+    stale page and nothing else, and the connection answers further requests.
+    The page and the other location are each fetched once."""
+    with _rr_node(ng) as (node, backend, _):
+        pages = _rr_stale_pages(node, backend, [f[0] for f in _RR_FORMS])
+        hung = []
+        for name, _, _, end in _RR_FORMS:
+            backend.hits.clear()
+            conn = http.client.HTTPConnection(
+                "127.0.0.1", node.port, timeout=3.0 * sanitizer_time_scale())
+            try:
+                want = (200, pages[name], "STALE")
+                got = _rr_get(conn, name, "the first request")
+                assert got == want, f"{name}: {got}"
+                assert wait_for(lambda n=name, e=end:
+                                _rr_refreshed(backend, n, e), timeout=5.0), \
+                    f"{name}: refresh did not run: {backend.hits}"
+                time.sleep(0.1)
+                assert not select.select([conn.sock], [], [], 0)[0], \
+                    f"{name}: bytes after the stale page: " \
+                    f"{conn.sock.recv(200)!r}"
+                try:
+                    for turn in ("the second request", "the third request"):
+                        got = _rr_get(conn, name, turn)
+                        assert got == want, f"{name}: {turn}: {got}"
+                except AssertionError as exc:
+                    hung.append(str(exc))
+                assert _rr_refreshed(backend, name, end) \
+                    and len(backend.hits) == (2 if end else 1), \
+                    f"{name}: fetched more than once: {backend.hits}"
+            finally:
+                conn.close()
+        assert not hung, "; ".join(hung)
+        assert wait_for(lambda: _admin_stat(node, "bg_inflight", "/_rr") == 0,
+                        timeout=5.0), "a refresh slot was never given back"
+
+
+def test_refresh_redirect_http2(ng: Nginx) -> None:
+    """Same over HTTP/2, one stream at a time: a stream that never closes makes
+    nginx refuse the next one."""
+    if http2_style(str(ng.binary)) is None:
+        print("SKIP: this nginx has no HTTP/2")
+        return
+    with _rr_node(ng) as (node, backend, h2_port):
+        pages = _rr_stale_pages(node, backend, [f[0] for f in _RR_FORMS])
+        refused = []
+        for name, _, _, end in _RR_FORMS:
+            backend.hits.clear()
+            conn = H2Conn(h2_port)
+            fields = ((":method", "GET"), (":scheme", "http"),
+                      (":path", f"/{name}/a"), (":authority", "127.0.0.1"))
+            try:
+                conn.request(1, fields)
+                first = conn.wait(1, 5.0 * sanitizer_time_scale())
+                assert first.ended and first.rst is None \
+                    and (first.status, first.body.decode()) \
+                    == (200, pages[name]), f"{name}: {first}"
+                assert wait_for(lambda n=name, e=end:
+                                _rr_refreshed(backend, n, e), timeout=5.0), \
+                    f"{name}: refresh did not run: {backend.hits}"
+                # The stream closes a moment after the refresh ends.
+                deadline = time.monotonic() + 2.0 * sanitizer_time_scale()
+                sid = 1
+                while True:
+                    sid += 2
+                    conn.request(sid, fields)
+                    stream = conn.wait(sid, 5.0 * sanitizer_time_scale())
+                    if stream.rst is None or time.monotonic() > deadline:
+                        break
+                    time.sleep(0.05)
+                if not stream.ended or stream.rst is not None \
+                        or (stream.status, stream.body.decode()) \
+                        != (200, pages[name]):
+                    refused.append(f"{name}: {stream}")
+                assert first.body.decode() == pages[name] \
+                    and not conn.unsolicited, f"{name}: {conn.unsolicited}"
+                assert _rr_refreshed(backend, name, end) \
+                    and len(backend.hits) == (2 if end else 1), \
+                    f"{name}: fetched more than once: {backend.hits}"
+            finally:
+                conn.close()
+        assert not refused, "; ".join(refused)
+
+
+def test_refresh_redirect_burst(ng: Nginx) -> None:
+    """20 visitors at once on a stale page whose refresh ends in an error page:
+    one fetch of the page, one of the error page, and all 20 connections keep
+    working."""
+    with _rr_node(ng) as (node, backend, _):
+        names = ("u403", "n403")
+        pages = _rr_stale_pages(node, backend, names)
+        for name in names:
+            backend.hits.clear()
+            gate = threading.Barrier(20)
+
+            def visit(_, name: str = name, gate: threading.Barrier = gate):
+                conn = http.client.HTTPConnection(
+                    "127.0.0.1", node.port,
+                    timeout=5.0 * sanitizer_time_scale())
+                try:
+                    conn.connect()
+                    gate.wait(20)
+                    first = _rr_get(conn, name, "the first request")
+                    try:
+                        return first, _rr_get(conn, name, "the second request")
+                    except AssertionError as exc:
+                        return first, str(exc)
+                finally:
+                    conn.close()
+
+            with concurrent.futures.ThreadPoolExecutor(20) as pool:
+                answers = list(pool.map(visit, range(20)))
+            time.sleep(0.3)
+            print(f"{name}: fetches {sorted(backend.hits)}")
+            assert sorted(backend.hits) == sorted([name, "login"]), \
+                f"{name}: {backend.hits}"
+            want = (200, pages[name], "STALE")
+            assert all(a[0] == want for a in answers), f"{name}: {answers}"
+            lost = [a[1] for a in answers if a[1] != want]
+            assert not lost, f"{name}: {lost}"
+
+
+def test_refresh_ssi_page_keeps_include(ng: Nginx) -> None:
+    """Control: an SSI include is a subrequest too, and its output stays in the
+    page while the page is stale and after the refresh."""
+    with _rr_node(ng) as (node, backend, _):
+        stored = _rr_stale_pages(node, backend, ["ssi"])["ssi"]
+        assert stored.startswith("[included] page "), stored
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", node.port, timeout=5.0 * sanitizer_time_scale())
+        try:
+            got = _rr_get(conn, "ssi", "the first request")
+            assert got == (200, stored, "STALE"), got
+            assert wait_for(lambda: backend.hits.count("ssi") == 1,
+                            timeout=5.0), backend.hits
+            deadline = time.monotonic() + 3.0 * sanitizer_time_scale()
+            turns = 1
+            while True:
+                got = _rr_get(conn, "ssi", "a later request")
+                turns += 1
+                if got[2] == "HIT" or time.monotonic() > deadline:
+                    break
+                time.sleep(0.02)
+            assert got[2] == "HIT" and got[1] != stored \
+                and got[1].startswith("[included] page "), got
+            # One include per visitor's page, none for the refresh.
+            assert backend.hits.count("ssi") == 1 \
+                and backend.hits.count("inc") == turns, backend.hits
+        finally:
+            conn.close()
+
 
 
 def test_swr_refresh_injects_stored_validators(ng: Nginx,

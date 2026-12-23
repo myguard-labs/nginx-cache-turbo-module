@@ -2005,7 +2005,12 @@ ngx_http_cache_turbo_header_filter(ngx_http_request_t *r)
  * connection" at shutdown (proven via gdb core dump, s84). The body is already
  * captured into ctx->body above; nothing downstream needs it. Consuming the
  * buffers (pos=last, mark consumed) lets the upstream see the output as fully
- * written so the sr finalizes with r->buffered == 0. */
+ * written so the sr finalizes with r->buffered == 0.
+ *
+ * The test is is_warm(), not ctx->warm: an error_page or X-Accel-Redirect
+ * answer to the refresh clears the ctx, and the redirected body has no client
+ * either. Queued on r->postponed it would block the client's next request on
+ * the same connection. */
 static ngx_int_t
 ngx_http_cache_turbo_forward_body(ngx_http_request_t *r, ngx_chain_t *in)
 {
@@ -2014,7 +2019,7 @@ ngx_http_cache_turbo_forward_body(ngx_http_request_t *r, ngx_chain_t *in)
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_cache_turbo_module);
 
-    if (ctx == NULL || !ctx->warm) {
+    if (!ngx_http_cache_turbo_is_warm(r)) {
         /* S231-SIE-MIDBODY: this IS the pre-flush oracle -- the moment any
          * non-empty buffer is handed to the real next body filter, those
          * bytes may already be on the wire to the client and the mid-body

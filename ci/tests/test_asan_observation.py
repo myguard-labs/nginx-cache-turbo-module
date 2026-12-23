@@ -102,9 +102,10 @@ import test_runtime_base as base
 # The range and Cache-Control fixes add their tests: 709 -> 713 and 413 -> 416.
 # The admission fix adds 5 tests: 713 -> 718 and 416 -> 421.
 # The refused-page fix adds 15 tests: 718 -> 733 and 421 -> 436.
+# The refresh redirect fix adds 4 to the full roster: 733 -> 737.
 ROSTER = {
-    "count": 733,
-    "sha256": "3cec9d0f8e37f8d7805203f60c52a873aef14ffac6748868176a0f6befaf3281",
+    "count": 737,
+    "sha256": "7e708e8d47aa9b1eee20e634cc3e0bb5bf5fe38f3f005362d9b64a70a3fed37c",
 }
 # CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-436, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.

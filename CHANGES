@@ -1,5 +1,10 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Bugfix: a client connection could stop answering after a stale page
+       was served, when the background refresh of that page ended in another
+       location (error_page or X-Accel-Redirect). The answer of such a
+       refresh is now dropped, and the connection stays usable.
+
     *) Bugfix: the page error_page shows after a refusal (401 or 403, deny,
        auth_basic, return) was stored under the key of the URL asked for. With
        a key built from $request_uri, an allowed visitor could then get the
