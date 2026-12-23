@@ -563,7 +563,7 @@ awk -v source_name="$SRC_CANON" '
     /^static ngx_inline (uint32_t|uint64_t|ngx_uint_t|void)$/ {
         pending = 1; start = NR; buf = $0 ORS; next
     }
-    pending && /^ngx_http_cache_turbo_(shm_(key64|sketch_bump|sketch_estimate|admit|lookup|entry_removed|evict_one|alloc|alloc_evict|free_locked|drop_locked|purge_all|store_locked|freshen|decline_renewal|claim_locked|claim|resolve_miss|unstub|owns|count_miss_locked|count_miss|l2_neg_check|l2_neg_set|touch_lru|brk_probe_age|breaker_state|breaker_record|breaker_state_str|get_u32|get_u64|node_sie_live|victim)|lru_(link_head|unlink|insert_new|enforce_cap)|sketch_(row_hash|rows|get|inc|halve|count)|blob_(alloc|free_locked|copy_tags|set_tags|tags|node_release|acquire|release|renew_declined))\(/ {
+    pending && /^ngx_http_cache_turbo_(shm_(key64|sketch_bump|sketch_estimate|admit|lookup|entry_removed|evict_one|alloc|alloc_evict|free_locked|drop_locked|purge_all|store_locked|freshen|decline_renewal|claim_locked|claim|resolve_miss|unstub|owns|count_miss_locked|count_miss|l2_neg_check|l2_neg_set|touch_lru|brk_probe_age|breaker_state|breaker_record|breaker_state_str|get_u32|get_u64|node_sie_live|victim)|lru_(link_head|unlink|insert_new|enforce_cap|relink)|sketch_(row_hash|rows|get|inc|halve|count)|blob_(alloc|free_locked|copy_tags|set_tags|tags|node_release|acquire|release|renew_declined))\(/ {
         capture = 1
         pending = 0
         printf "#line %d \"%s\"\n", start, source_name
@@ -877,6 +877,7 @@ for fn in \
     'ngx_http_cache_turbo_lru_unlink(' \
     'ngx_http_cache_turbo_lru_insert_new(' \
     'ngx_http_cache_turbo_lru_enforce_cap(' \
+    'ngx_http_cache_turbo_lru_relink(' \
     'ngx_http_cache_turbo_shm_touch_lru(' \
     'ngx_http_cache_turbo_sketch_row_hash(' \
     'ngx_http_cache_turbo_sketch_rows(' \
@@ -995,9 +996,10 @@ if ! sed -n '/^ngx_http_cache_turbo_shm_unstub(/,/^}/p' "$OUT" \
     exit 1
 fi
 
-# ⚠ P4-1a-ORDER: the sketch bump must stay BEFORE touch_lru()'s coarse
-# `now - last_access < 1` gate. The gate returns early for a key touched within
-# the last second, so a bump moved AFTER it counts at most one access per key
+# ⚠ P4-1a-ORDER: touch_lru()'s sketch bump must stay BEFORE its call to
+# lru_relink(), which holds the coarse `now - last_access < 1` gate. The gate
+# returns early for a key touched within the last second, so a bump moved AFTER
+# it counts at most one access per key
 # per second -- undercounting hot keys by exactly the factor that makes them
 # hot, and leaving the estimate unable to separate a key served 500 times a
 # second from one served once.
@@ -1011,13 +1013,13 @@ fi
 # explanation rather than the code.
 if ! sed -n '/^ngx_http_cache_turbo_shm_touch_lru(/,/^}/p' "$OUT" \
    | sed -E 's;/\*.*;;; s;^[[:space:]]*\*.*;;' \
-   | grep -nE 'sketch_bump|last_access < 1' \
+   | grep -nE 'sketch_bump|lru_relink|last_access < 1' \
    | head -n2 \
    | awk -F: 'NR==1 && $2 !~ /sketch_bump/ { bad=1 }
-              NR==2 && $2 !~ /last_access < 1/ { bad=1 }
+              NR==2 && $2 !~ /lru_relink/ { bad=1 }
               END { exit (bad || NR < 2) }'; then
     echo "✗ P4-1a-ORDER regression: touch_lru()'s sketch bump is no longer" >&2
-    echo "  the first statement before the last_access early-out gate." >&2
+    echo "  ahead of lru_relink() and its last_access early-out gate." >&2
     echo "  After the gate it undercounts hot keys by their hotness." >&2
     exit 1
 fi

@@ -1459,10 +1459,12 @@ ngx_http_cache_turbo_lru_enforce_cap(ngx_http_cache_turbo_zone_t *z,
 
 
 /* Re-splice a node on access, and promote it on its second touch (S8).
+ * Recency only: nothing is counted in the frequency sketch here.
  *
- * Shared by all three re-splice sites (fresh HIT, stale HIT, memo consult) so
- * the promotion rule cannot drift between them -- a rule duplicated three
- * times is a rule that is wrong at one of them.
+ * Shared by all three re-splice sites (fresh HIT and stale HIT through
+ * touch_lru(), memo consult directly) so the promotion rule cannot drift
+ * between them -- a rule duplicated three times is a rule that is wrong at one
+ * of them.
  *
  * `protected_pct` of 0 means the feature is OFF: the node then simply re-heads
  * within probation, which is byte-for-byte the pre-S8 behaviour.
@@ -1470,46 +1472,10 @@ ngx_http_cache_turbo_lru_enforce_cap(ngx_http_cache_turbo_zone_t *z,
  * Returns with the node re-headed on whichever queue it now belongs to.
  * Caller holds the shpool mutex.
  */
-void
-ngx_http_cache_turbo_shm_touch_lru(ngx_http_cache_turbo_zone_t *z,
-    ngx_http_cache_turbo_node_t *ctn, time_t now, ngx_uint_t protected_pct,
-    uint32_t hash)
+static void
+ngx_http_cache_turbo_lru_relink(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_node_t *ctn, time_t now, ngx_uint_t protected_pct)
 {
-    /* P4-1a: record the access in the frequency sketch BEFORE the coarse gate
-     * below.
-     *
-     * ⚠ The order is load-bearing, not stylistic. The gate returns early when
-     * this node was touched within the last second, so a bump placed AFTER it
-     * would count at most one access per key per second -- which undercounts
-     * hot keys by exactly the factor that makes them hot, and would leave the
-     * sketch unable to distinguish a key served 500 times a second from one
-     * served once. The whole point of the estimate is that ratio.
-     *
-     * ⚠ COST, accepted deliberately. This reintroduces a shared-cacheline
-     * write on the hot path, which is what the P1 gate was added to remove
-     * (see the rationale in module.h's last_access field block). The write is
-     * to the SKETCH ARRAY, not to the node -- so it does not dirty the node
-     * cacheline readers are walking, and it lands in one of `sketch_width`
-     * slots rather than on a single hot word. It is still a real write under
-     * the shpool mutex the caller already holds, and it is taken on purpose:
-     * stage 2's admission test is worth nothing on undercounted data.
-     *
-     * C4: the sketch is (deliberately, see shm_admit) keyed on the real
-     * 32-bit crc32 short hash, not on the node's widened rbtree key --
-     * `ctn->node.key` no longer equals crc32(key) once the rbtree key is
-     * derived from key_hash instead. Every caller of this function already
-     * has the real hash in scope (it is how it found `ctn` in the first
-     * place), so it is threaded straight through rather than recomputed.
-     *
-     * PERF-AUD2-11: derive the 4 row-hashes once here rather than letting
-     * sketch_bump() recompute them internally from `hash`. */
-    {
-        uint32_t  rows[NGX_HTTP_CACHE_TURBO_SKETCH_ROWS];
-
-        ngx_http_cache_turbo_sketch_rows(hash, rows);
-        ngx_http_cache_turbo_shm_sketch_bump(z, rows);
-    }
-
     /* P1 coarse gate: at most one LRU write per node per second. Deliberately
      * the SAME gate that governed the flat re-splice -- S8 adds no second
      * clock, so a hot key still serializes readers at most once/second. */
@@ -1563,6 +1529,52 @@ ngx_http_cache_turbo_shm_touch_lru(ngx_http_cache_turbo_zone_t *z,
     if (protected_pct > 0) {
         ngx_http_cache_turbo_lru_enforce_cap(z, protected_pct);
     }
+}
+
+
+/* A HIT: count it in the frequency sketch, then re-splice the node
+ * (lru_relink()). Caller holds the shpool mutex. */
+void
+ngx_http_cache_turbo_shm_touch_lru(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_node_t *ctn, time_t now, ngx_uint_t protected_pct,
+    uint32_t hash)
+{
+    /* P4-1a: record the access in the frequency sketch BEFORE the coarse gate
+     * in lru_relink().
+     *
+     * ⚠ The order is load-bearing, not stylistic. The gate returns early when
+     * this node was touched within the last second, so a bump placed AFTER it
+     * would count at most one access per key per second -- which undercounts
+     * hot keys by exactly the factor that makes them hot, and would leave the
+     * sketch unable to distinguish a key served 500 times a second from one
+     * served once. The whole point of the estimate is that ratio.
+     *
+     * ⚠ COST, accepted deliberately. This reintroduces a shared-cacheline
+     * write on the hot path, which is what the P1 gate was added to remove
+     * (see the rationale in module.h's last_access field block). The write is
+     * to the SKETCH ARRAY, not to the node -- so it does not dirty the node
+     * cacheline readers are walking, and it lands in one of `sketch_width`
+     * slots rather than on a single hot word. It is still a real write under
+     * the shpool mutex the caller already holds, and it is taken on purpose:
+     * stage 2's admission test is worth nothing on undercounted data.
+     *
+     * C4: the sketch is (deliberately, see shm_admit) keyed on the real
+     * 32-bit crc32 short hash, not on the node's widened rbtree key --
+     * `ctn->node.key` no longer equals crc32(key) once the rbtree key is
+     * derived from key_hash instead. Every caller of this function already
+     * has the real hash in scope (it is how it found `ctn` in the first
+     * place), so it is threaded straight through rather than recomputed.
+     *
+     * PERF-AUD2-11: derive the 4 row-hashes once here rather than letting
+     * sketch_bump() recompute them internally from `hash`. */
+    {
+        uint32_t  rows[NGX_HTTP_CACHE_TURBO_SKETCH_ROWS];
+
+        ngx_http_cache_turbo_sketch_rows(hash, rows);
+        ngx_http_cache_turbo_shm_sketch_bump(z, rows);
+    }
+
+    ngx_http_cache_turbo_lru_relink(z, ctn, now, protected_pct);
 }
 
 
@@ -4073,14 +4085,16 @@ ngx_http_cache_turbo_shm_l2_neg_check(ngx_http_cache_turbo_zone_t *z,
          * entries. Eviction of a memo is legitimate under real slab pressure (a
          * body is worth more than a memo, and losing one only costs an RTT), but
          * it should be evicted on its true recency. */
-        /* S8: routed through the shared helper so the memo re-splice cannot
+        /* The recency half only: this request's miss is counted later.
+         *
+         * S8: routed through the shared helper so the memo re-splice cannot
          * drift from the two HIT sites. The pct argument is 0 because a memo is
          * a COUNTER and the helper's kind gate would refuse to promote it
          * anyway -- passing 0 states that intent locally, and means this site
          * needs no access to the location config. If the kind gate were ever
          * dropped, the promote-on-second-hit test asserts BOTH this path and
          * the gate, so the regression is caught either way. */
-        ngx_http_cache_turbo_shm_touch_lru(z, ctn, now, 0, hash);
+        ngx_http_cache_turbo_lru_relink(z, ctn, now, 0);
     }
 
     ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));

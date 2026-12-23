@@ -5580,6 +5580,54 @@ test_sketch_estimate(uint32_t hash)
 }
 
 
+/* A request with a live L2 negative memo passes l2_neg_check() and then counts
+ * its miss. The memo check must move the node in the LRU without counting. */
+static void
+test_neg_memo_request_is_counted_once(void)
+{
+    ngx_http_cache_turbo_node_t  *ctn, *other;
+    static u_char                 body[64];
+
+    printf("L13: a request with a live negative memo is counted once\n");
+    zone_reset();
+    sketch_attach();
+
+    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, NULL, KEY(1), 60);
+    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, NULL, KEY(2), 60);
+    ctn = find(1);
+    other = find(2);
+    REQUIRE(ctn != NULL && other != NULL, "fixture: memos not created");
+    CHECK(ngx_queue_head(&g_sh.lru) == &other->lru,
+          "fixture: the newer memo should head the queue");
+
+    ngx_test_advance_time(2);
+    CHECK(ngx_http_cache_turbo_shm_l2_neg_check(&g_zone, KEY(1)) == NGX_DECLINED,
+          "fixture: memo should be live");
+    CHECK(ngx_queue_head(&g_sh.lru) == &ctn->lru,
+          "a consulted memo must be re-headed");
+    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(1), 4, 0)
+              == NGX_DECLINED,
+          "fixture: the miss should be below the threshold");
+    CHECK(test_sketch_estimate(HASH(1)) == 1,
+          "memo check and a miss below min_uses must count once");
+
+    zone_reset();
+    sketch_attach();
+    ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, NULL, KEY(1), 60);
+    ngx_test_advance_time(2);
+    CHECK(ngx_http_cache_turbo_shm_l2_neg_check(&g_zone, KEY(1)) == NGX_DECLINED,
+          "fixture: memo should be live");
+    ngx_shmtx_lock(&g_pool.mutex);
+    CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(1), body,
+              sizeof(body), 60, 60, 0, NULL, NULL, 1) == NGX_OK,
+          "fixture: the store should succeed");
+    ngx_shmtx_unlock(&g_pool.mutex);
+    CHECK(test_sketch_estimate(HASH(1)) == 1,
+          "memo check and a store must count once");
+    CHECK(ngx_test_lock_balanced(), "memo path left the zone mutex held");
+}
+
+
 /* A NULL sketch must be a supported state end-to-end: bump is a silent no-op
  * and estimate answers 0 ("no evidence"), never a crash and never a nonzero
  * that stage 2 could mistake for a real observation. */
@@ -9325,6 +9373,7 @@ main(void)
     test_p4_1b_admission_sound_across_full_wrap();
     test_p4_1b_fails_open_three_ways();
     test_p4_1b_admission_never_spins();
+    test_neg_memo_request_is_counted_once();
     test_adm_one_hit_page_is_refused();
     test_adm_repeated_misses_win();
     test_adm_refused_body_frees_node();

@@ -3524,9 +3524,9 @@ void ngx_http_cache_turbo_blob_release(ngx_http_cache_turbo_zone_t *z,
     u_char *data);
 
 /* S8: re-splice a node on access, promoting it to the PROTECTED segment on its
- * second touch. THE single implementation of the promotion rule -- all three
- * re-splice sites (fresh HIT, stale HIT, L13 memo consult) call this, so the
- * rule cannot drift between them.
+ * second touch, for a HIT (fresh or stale): it also counts the access in the
+ * frequency sketch. The L13 memo consult in shm.c shares the re-splice and
+ * promotion rule without the count.
  *
  * `protected_pct` is the effective cache_turbo_scan_resistant setting: 0 means
  * the feature is OFF and the node simply re-heads within probation, which is
