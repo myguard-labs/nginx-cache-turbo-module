@@ -9,7 +9,7 @@ OUT="$DIR/generated_admin_purge_all.inc"
 
 awk '
     /^static ngx_int_t$/ { pending = 1; buf = $0 ORS; next }
-    pending && /^ngx_http_cache_turbo_(all_purge_(reply|complete)|admin_purge_(all|dispatch))\(/ {
+    pending && /^ngx_http_cache_turbo_(all_purge_(reply|complete)|admin_purge(d_reply|_all|_dispatch))\(/ {
         capture = 1; pending = 0; printf "%s", buf; print; next
     }
     pending { pending = 0; buf = "" }
@@ -22,6 +22,7 @@ awk '
 for fn in \
 	ngx_http_cache_turbo_all_purge_reply \
 	ngx_http_cache_turbo_all_purge_complete \
+	ngx_http_cache_turbo_admin_purged_reply \
 	ngx_http_cache_turbo_admin_purge_all \
 	ngx_http_cache_turbo_admin_purge_dispatch; do
 	if ! grep -qF "$fn(" "$OUT"; then

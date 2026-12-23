@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Extract the real PURGE request + auto-Vary helper so digest preflight ordering
-# is tested against production code rather than a mirrored state machine.
+# Extract the real PURGE request path (the wait for the L2 delete, the auto-Vary
+# helper, the reply) so it is tested against production code rather than a
+# mirrored state machine. Its private types come along with it.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -8,20 +9,40 @@ SRC="$DIR/../../../src/ngx_http_cache_turbo_purge.c"
 OUT="$DIR/generated_purge_digest_order.inc"
 
 awk '
-    /^(static )?ngx_int_t$/ { pending = 1; buf = $0 ORS; next }
-    pending && /^ngx_http_cache_turbo_purge_(auto_vary|request)\(/ {
-        capture = 1; pending = 0; printf "%s", buf; print; next
-    }
-    pending { pending = 0; buf = "" }
-    capture {
-        print
-        if ($0 == "}") { capture = 0 }
-    }
+    /^\/\* Decode len hex chars/ { exit }
+    capture { print }
+    /^#pragma GCC visibility push\(hidden\)$/ { capture = 1 }
 ' "$SRC" >"$OUT"
 
-for fn in ngx_http_cache_turbo_purge_auto_vary \
+# The end of the variant walk: the terminal half of tag_purge_complete, which
+# builds the reply. Its page half needs the whole walk and stays out.
+{
+	printf '%s\n' 'static ngx_int_t' \
+		'ngx_http_cache_turbo_tag_purge_terminal(ngx_http_request_t *r,' \
+		'    ngx_http_cache_turbo_tagpurge_t *tp,' \
+		'    const ngx_http_cache_turbo_redis_walk_t *walk)' \
+		'{' '    u_char     *p;' '    ngx_str_t   body;' ''
+	awk '
+        /^ngx_http_cache_turbo_tag_purge_complete\(/ { fn = 1 }
+        fn && /\/\* ---- terminal ---- \*\// { emit = 1 }
+        emit { print }
+        emit && /^}/ { exit }
+    ' "$SRC"
+} >>"$OUT"
+if ! grep -q 'tp->base_failed' "$OUT"; then
+	echo "✗ failed to extract the walk terminal from $SRC" >&2
+	rm -f "$OUT"
+	exit 1
+fi
+
+for fn in ngx_http_cache_turbo_l2_del_gone \
+	ngx_http_cache_turbo_l2_del_done \
+	ngx_http_cache_turbo_l2_del_wait \
+	ngx_http_cache_turbo_l2_del_error \
+	ngx_http_cache_turbo_purge_auto_vary \
+	ngx_http_cache_turbo_purge_finish \
 	ngx_http_cache_turbo_purge_request; do
-	if ! grep -qF "$fn(" "$OUT"; then
+	if ! grep -q "^$fn(" "$OUT"; then
 		echo "✗ failed to extract $fn from $SRC" >&2
 		rm -f "$OUT"
 		exit 1

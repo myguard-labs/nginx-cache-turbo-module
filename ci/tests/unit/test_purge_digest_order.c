@@ -65,13 +65,75 @@ test_del(ngx_http_cache_turbo_loc_conf_t *clcf, u_char *key_hash)
     return l2_del_result;
 }
 
+/* The confirmed delete of the base key. Counts and records like test_del, so
+ * a case sees every L2 delete in order whatever call made it. */
+static int        l2_del_cb_calls;
+static ngx_int_t  l2_launch_result = NGX_DONE;
+static ngx_int_t  l2_answer = NGX_OK;
+static void     (*l2_done)(void *data, ngx_int_t rc);
+static union {
+    void       *align;
+    u_char      bytes[128];
+} l2_done_data;
+
+static ngx_int_t
+test_del_cb(ngx_http_cache_turbo_loc_conf_t *clcf, u_char *key_hash,
+    void (*done)(void *data, ngx_int_t rc), size_t done_data_size,
+    void **done_data)
+{
+    (void) test_del(clcf, key_hash);
+    l2_del_cb_calls++;
+    *done_data = NULL;
+    if (l2_launch_result != NGX_DONE) {
+        return l2_launch_result;
+    }
+    if (done_data_size > sizeof(l2_done_data)) {
+        return NGX_ERROR;
+    }
+    memset(&l2_done_data, 0, sizeof(l2_done_data));
+    l2_done = done;
+    *done_data = &l2_done_data;
+    return NGX_DONE;
+}
+
+/* The server's answer, from the event loop. The operation frees its memory
+ * when the callback returns. */
+static void
+answer_del(ngx_int_t rc)
+{
+    void  (*done)(void *data, ngx_int_t rc) = l2_done;
+
+    l2_done = NULL;
+    done(&l2_done_data, rc);
+    memset(&l2_done_data, 0xA5, sizeof(l2_done_data));
+}
+
+/* A whole PURGE: the request, then the answer it parked for. */
+static ngx_int_t
+run_purge(ngx_http_request_t *r, ngx_http_cache_turbo_loc_conf_t *clcf)
+{
+    ngx_int_t  rc = ngx_http_cache_turbo_purge_request(r, clcf);
+
+    if (l2_done != NULL) {
+        CHECK(rc == NGX_DONE && r->send_calls == 0 && r->finalize_calls == 0
+                  && r->count == 1
+                  && r->write_event_handler
+                         == ngx_http_cache_turbo_parked_handler,
+              "PURGE must park without a reply until L2 answers");
+        answer_del(l2_answer);
+    }
+    return rc;
+}
+
+static void  *l2_walk_data;
+
 static ngx_int_t
 test_purge_tag(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, u_char *name, size_t name_len,
     ngx_http_cache_turbo_redis_members_pt cb, void *data)
 {
     (void) clcf;
-    (void) data;
+    l2_walk_data = data;
     CHECK(cb == ngx_http_cache_turbo_tag_purge_complete,
           "variant purge must preserve the completion callback");
     l2_purge_tag_calls++;
@@ -130,6 +192,12 @@ reset_case(ngx_http_request_t *r, ngx_pool_t *pool,
     r->main = r;
     r->count = 1;
     r->connection = connection;
+    connection->data = r;
+    l2_del_cb_calls = 0;
+    l2_launch_result = NGX_DONE;
+    l2_answer = NGX_OK;
+    l2_done = NULL;
+    l2_walk_data = NULL;
     r->uri.data = (u_char *) "/asset.css";
     r->uri.len = sizeof("/asset.css") - 1;
     ngx_test_digest_call = 0;
@@ -193,7 +261,7 @@ check_redis_walk_failure(size_t fail_alloc_call, const char *name)
     static const char                incomplete[] = "{\"l2\":\"incomplete\"}\n";
     ngx_cache_turbo_l1_backend_t    l1 = { test_lookup, test_purge_key };
     ngx_cache_turbo_backend_t       redis = { test_del, test_purge_tag,
-                                               test_tagkey };
+                                               test_tagkey, test_del_cb };
     ngx_http_cache_turbo_zone_t     zone = { 0 };
     ngx_shm_zone_t                  shm_zone = { &zone };
     ngx_http_cache_turbo_loc_conf_t clcf;
@@ -209,7 +277,7 @@ check_redis_walk_failure(size_t fail_alloc_call, const char *name)
         l2_purge_tag_result = NGX_ERROR;
     }
 
-    rc = ngx_http_cache_turbo_purge_request(&request, &clcf);
+    rc = run_purge(&request, &clcf);
 
     CHECK(l1_purge_calls == 2 && l2_del_calls == 2,
           "walk setup failure must follow the base and marker deletes");
@@ -236,10 +304,11 @@ check_redis_walk_failure(size_t fail_alloc_call, const char *name)
 static void
 check_redis_walk_allocations(void)
 {
-    /* The request context is allocated before the three walk allocations. */
-    check_redis_walk_failure(2, "walk context allocation");
-    check_redis_walk_failure(3, "tag buffer allocation");
-    check_redis_walk_failure(4, "SSCAN key allocation");
+    /* The request context, the purge state and the cleanup record come before
+     * the three walk allocations. */
+    check_redis_walk_failure(4, "walk context allocation");
+    check_redis_walk_failure(5, "tag buffer allocation");
+    check_redis_walk_failure(6, "SSCAN key allocation");
 }
 
 static void
@@ -247,7 +316,8 @@ test_L1_marker_store_outcome(ngx_int_t store_result, ngx_uint_t status,
     const char *body)
 {
     ngx_cache_turbo_l1_backend_t    l1 = { test_lookup, test_purge_key };
-    ngx_cache_turbo_backend_t       memcached = { test_del, NULL, NULL };
+    ngx_cache_turbo_backend_t       memcached = { test_del, NULL, NULL,
+                                                   test_del_cb };
     ngx_http_cache_turbo_zone_t     zone = { 0 };
     ngx_shm_zone_t                  shm_zone = { &zone };
     ngx_http_cache_turbo_loc_conf_t clcf;
@@ -261,7 +331,7 @@ test_L1_marker_store_outcome(ngx_int_t store_result, ngx_uint_t status,
     marker_present = 1;
     ngx_test_marker_store_result = store_result;
 
-    rc = ngx_http_cache_turbo_purge_request(&request, &clcf);
+    rc = run_purge(&request, &clcf);
 
     CHECK(l1_purge_calls == 1 && l2_del_calls == 1 && l1_lookup_calls == 1
               && marker_stores_at_l2_del == 0,
@@ -280,13 +350,199 @@ test_L1_marker_store_outcome(ngx_int_t store_result, ngx_uint_t status,
               : "launched generation SET must preserve the HTTP 200 purge count");
 }
 
+typedef struct {
+    const char  *name;
+    ngx_int_t    launch;        /* what del_cb returns */
+    ngx_int_t    answer;        /* what the server says, for NGX_DONE */
+    ngx_uint_t   auto_vary;
+    ngx_int_t    walk;          /* what purge_tag returns */
+    ngx_uint_t   status;        /* 0: parked on the walk, no reply yet */
+    const char  *body;
+    ngx_uint_t   base_failed;
+    int          errors;        /* lines at NGX_LOG_ERR */
+} l2_case_t;
+
+#define NOT_SENT  "{\"error\":\"l2 delete not sent\"}\n"
+#define FAILED    "{\"error\":\"l2 delete failed\"}\n"
+
+/* The reply follows what L2 said about the base delete, and the variants are
+ * purged whatever it said. */
+static void
+check_l2_answers(void)
+{
+    static const l2_case_t  cases[] = {
+        { "confirmed", NGX_DONE, NGX_OK, 0, NGX_DONE, 200,
+          "{\"purged\":1}\n", 0, 0 },
+        { "L2 off", NGX_OK, NGX_OK, 0, NGX_DONE, 200,
+          "{\"purged\":1}\n", 0, 0 },
+        { "not sent", NGX_ERROR, NGX_OK, 0, NGX_DONE, 503, NOT_SENT, 0, 1 },
+        { "refused", NGX_DONE, NGX_ERROR, 0, NGX_DONE, 503, FAILED, 0, 1 },
+        { "confirmed, walk parks", NGX_DONE, NGX_OK, 1, NGX_DONE, 0, NULL,
+          0, 0 },
+        { "not sent, walk parks", NGX_ERROR, NGX_OK, 1, NGX_DONE, 0, NULL,
+          1, 1 },
+        { "refused, walk parks", NGX_DONE, NGX_ERROR, 1, NGX_DONE, 0, NULL,
+          1, 1 },
+        { "not sent, no walk", NGX_ERROR, NGX_OK, 1, NGX_ERROR, 503, NOT_SENT,
+          0, 1 },
+        { "refused, no walk", NGX_DONE, NGX_ERROR, 1, NGX_ERROR, 503, FAILED,
+          0, 1 },
+    };
+    ngx_cache_turbo_l1_backend_t      l1 = { test_lookup, test_purge_key };
+    ngx_cache_turbo_backend_t         redis = { test_del, test_purge_tag,
+                                                 test_tagkey, test_del_cb };
+    ngx_cache_turbo_backend_t         memcached = { test_del, NULL, NULL,
+                                                     test_del_cb };
+    ngx_http_cache_turbo_zone_t       zone = { 0 };
+    ngx_shm_zone_t                    shm_zone = { &zone };
+    ngx_http_cache_turbo_loc_conf_t   clcf;
+    ngx_http_request_t                request;
+    ngx_connection_t                  connection;
+    ngx_pool_t                        pool;
+    ngx_http_cache_turbo_tagpurge_t  *tp;
+    const l2_case_t                  *t;
+    ngx_int_t                         rc;
+    size_t                            i;
+    int                               before;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        t = &cases[i];
+        before = failures;
+        reset_case(&request, &pool, &connection, &clcf, &l1, &redis,
+                   &shm_zone);
+        clcf.auto_vary = t->auto_vary;
+        l2_launch_result = t->launch;
+        l2_answer = t->answer;
+        l2_purge_tag_result = t->walk;
+
+        rc = run_purge(&request, &clcf);
+
+        CHECK(rc == NGX_DONE && request.count == 1,
+              "PURGE must end the phase and leave one reference");
+        CHECK(l2_del_cb_calls == 1 && deleted_keys[0][0] == 0x80
+                  && memcmp(deleted_keys[0], purged_keys[0], 32) == 0,
+              "the base delete must be the one that waits for its answer");
+        CHECK(l2_purge_tag_calls == (int) t->auto_vary,
+              "the variant walk must not depend on the base delete");
+        CHECK(ngx_test_warning_calls == t->errors
+                  && (t->errors == 0
+                      || ngx_test_warning_level == NGX_LOG_ERR),
+              "a failed L2 delete must be logged once, as an error");
+        if (t->status == 0) {
+            tp = l2_walk_data;
+            CHECK(request.send_calls == 0 && request.finalize_calls == 0
+                      && request.write_event_handler
+                             == ngx_http_cache_turbo_parked_handler,
+                  "a parked walk must own the reply");
+            CHECK(tp != NULL && tp->base_failed == t->base_failed,
+                  "the walk must know whether the base delete failed");
+        } else {
+            CHECK(request.send_calls == 1 && request.finalize_calls == 1
+                      && request.finalized_rc == NGX_OK
+                      && request.sent_status == t->status,
+                  "the reply must be sent once with the status of the delete");
+            CHECK(request.sent_body.len == strlen(t->body)
+                      && memcmp(request.sent_body.data, t->body,
+                                request.sent_body.len) == 0,
+                  "the body must name what happened to the delete");
+            CHECK(request.posted_calls == (t->launch == NGX_DONE),
+                  "a late reply must run the posted requests, once");
+            CHECK(pool.cleanup == NULL || pool.cleanup->handler == NULL,
+                  "an answered delete must leave no cleanup armed");
+        }
+        if (failures != before) {
+            (void) fprintf(stderr, "L2 answer case: %s\n", t->name);
+        }
+    }
+
+    /* A failed base delete still moves the Memcached generation on. */
+    reset_case(&request, &pool, &connection, &clcf, &l1, &memcached,
+               &shm_zone);
+    marker_present = 1;
+    l2_answer = NGX_ERROR;
+    (void) run_purge(&request, &clcf);
+    CHECK(request.sent_status == NGX_HTTP_SERVICE_UNAVAILABLE
+              && ngx_test_marker_store_calls == 1
+              && ngx_test_marker_store_generation == 8,
+          "a refused Memcached delete must answer 503 and orphan the variants");
+
+    /* The client left while the delete was in flight: its pool ran the
+     * cleanup, and the answer must not touch the request. */
+    reset_case(&request, &pool, &connection, &clcf, &l1, &redis, &shm_zone);
+    rc = ngx_http_cache_turbo_purge_request(&request, &clcf);
+    CHECK(rc == NGX_DONE && pool.cleanup != NULL
+              && pool.cleanup->handler != NULL,
+          "a parked PURGE must arm its cleanup");
+    pool.cleanup->handler(pool.cleanup->data);
+    memset(&request, 0xA5, sizeof(request));
+    memset(&pool, 0xA5, sizeof(pool));
+    answer_del(NGX_OK);
+    CHECK(request.send_calls == (ngx_uint_t) 0xA5A5A5A5A5A5A5A5
+              && l2_purge_tag_calls == 0,
+          "an answer after the client left must do nothing");
+
+    /* No memory for the cleanup record: the delete must not be launched. */
+    reset_case(&request, &pool, &connection, &clcf, &l1, &redis, &shm_zone);
+    clcf.auto_vary = 0;
+    pool.fail_alloc_call = 3;
+    (void) run_purge(&request, &clcf);
+    CHECK(l2_del_calls == 0
+              && request.sent_status == NGX_HTTP_SERVICE_UNAVAILABLE
+              && request.finalize_calls == 1,
+          "a delete that cannot be tracked must not be sent");
+
+    /* No memory for the purge state: neither tier is touched. */
+    reset_case(&request, &pool, &connection, &clcf, &l1, &redis, &shm_zone);
+    pool.fail_alloc_call = 2;
+    rc = ngx_http_cache_turbo_purge_request(&request, &clcf);
+    CHECK(rc == NGX_HTTP_INTERNAL_SERVER_ERROR && l1_purge_calls == 0
+              && l2_del_calls == 0,
+          "PURGE without its state must stop before either tier");
+}
+
+/* The reply that ends a variant walk: a failed base delete makes it partial
+ * although the walk itself was complete. */
+static void
+test_walk_terminal_base_failed(void)
+{
+    ngx_http_cache_turbo_redis_walk_t  walk = { NGX_OK };
+    ngx_http_cache_turbo_tagpurge_t    tp;
+    ngx_http_request_t                 request;
+    ngx_pool_t                         pool;
+    ngx_uint_t                         base_failed;
+
+    for (base_failed = 0; base_failed < 2; base_failed++) {
+        const char  *want = base_failed
+                            ? "{\"purged\":3,\"l2\":\"incomplete\"}\n"
+                            : "{\"purged\":3}\n";
+
+        memset(&request, 0, sizeof(request));
+        memset(&pool, 0, sizeof(pool));
+        memset(&tp, 0, sizeof(tp));
+        request.pool = &pool;
+        tp.purged = 3;
+        tp.base_failed = base_failed;
+
+        (void) ngx_http_cache_turbo_tag_purge_terminal(&request, &tp, &walk);
+        CHECK(request.send_calls == 1
+                  && request.sent_status
+                     == (base_failed ? NGX_HTTP_INTERNAL_SERVER_ERROR
+                                     : NGX_HTTP_OK)
+                  && request.sent_body.len == strlen(want)
+                  && memcmp(request.sent_body.data, want, strlen(want)) == 0,
+              "a complete walk answers 200, or 500 l2:incomplete when the "
+              "base delete failed");
+    }
+}
+
 int
 main(void)
 {
     ngx_cache_turbo_l1_backend_t    l1 = { test_lookup, test_purge_key };
     ngx_cache_turbo_backend_t       redis = { test_del, test_purge_tag,
-                                               test_tagkey };
-    ngx_cache_turbo_backend_t       memcached = { test_del, NULL, NULL };
+                                               test_tagkey, test_del_cb };
+    ngx_cache_turbo_backend_t       memcached = { test_del, NULL, NULL,
+                                                   test_del_cb };
     ngx_http_cache_turbo_zone_t     zone;
     ngx_shm_zone_t                  shm_zone = { &zone };
     ngx_http_cache_turbo_loc_conf_t clcf;
@@ -315,7 +571,7 @@ main(void)
 
     reset_case(&request, &pool, &connection, &clcf, &l1, &redis, &shm_zone);
     ngx_test_digest_fail_call = 1;
-    rc = ngx_http_cache_turbo_purge_request(&request, &clcf);
+    rc = run_purge(&request, &clcf);
     CHECK(rc == NGX_HTTP_INTERNAL_SERVER_ERROR,
           "marker digest failure must return HTTP 500");
     CHECK(ngx_test_digest_call == 1,
@@ -325,7 +581,7 @@ main(void)
 
     reset_case(&request, &pool, &connection, &clcf, &l1, &redis, &shm_zone);
     ngx_test_digest_fail_call = 2;
-    rc = ngx_http_cache_turbo_purge_request(&request, &clcf);
+    rc = run_purge(&request, &clcf);
     CHECK(rc == NGX_HTTP_INTERNAL_SERVER_ERROR,
           "variant-index digest failure must return HTTP 500");
     CHECK(ngx_test_digest_call == 2,
@@ -334,7 +590,7 @@ main(void)
                       "index digest failure must not enter auto-Vary lookup");
 
     reset_case(&request, &pool, &connection, &clcf, &l1, &redis, &shm_zone);
-    rc = ngx_http_cache_turbo_purge_request(&request, &clcf);
+    rc = run_purge(&request, &clcf);
     CHECK(rc == NGX_DONE, "successful Redis variant purge must park");
     CHECK(ngx_test_digest_call == 2,
           "Redis purge must derive marker and index exactly once before mutation");
@@ -358,7 +614,7 @@ main(void)
     check_redis_walk_failure(0, "SSCAN launch");
 
     reset_case(&request, &pool, &connection, &clcf, &l1, &memcached, &shm_zone);
-    rc = ngx_http_cache_turbo_purge_request(&request, &clcf);
+    rc = run_purge(&request, &clcf);
     CHECK(rc == NGX_DONE && request.sent_status == NGX_HTTP_INTERNAL_SERVER_ERROR,
           "Memcached PURGE without a local marker must report incomplete");
     CHECK(request.send_calls == 1 && request.finalize_calls == 1
@@ -369,7 +625,7 @@ main(void)
           "cold Memcached PURGE must delete the base without guessing a generation");
 
     reset_case(&request, &pool, &connection, &clcf, &l1, NULL, &shm_zone);
-    rc = ngx_http_cache_turbo_purge_request(&request, &clcf);
+    rc = run_purge(&request, &clcf);
     CHECK(rc == NGX_DONE && request.sent_status == NGX_HTTP_OK,
           "L1-only PURGE without a marker must still succeed");
     CHECK(l1_purge_calls == 1 && l1_lookup_calls == 1
@@ -378,7 +634,7 @@ main(void)
 
     reset_case(&request, &pool, &connection, &clcf, &l1, NULL, &shm_zone);
     marker_present = 1;
-    rc = ngx_http_cache_turbo_purge_request(&request, &clcf);
+    rc = run_purge(&request, &clcf);
     CHECK(rc == NGX_DONE, "successful L1-only purge must send synchronously");
     CHECK(ngx_test_digest_call == 1,
           "L1-only purge must not re-digest inside marker_store");
@@ -394,9 +650,10 @@ main(void)
     reset_case(&request, &pool, &connection, &clcf, &l1, NULL, &shm_zone);
     marker_present = 1;
     ngx_test_marker_store_result = NGX_ERROR;
-    rc = ngx_http_cache_turbo_purge_request(&request, &clcf);
-    CHECK(rc == NGX_HTTP_INTERNAL_SERVER_ERROR,
-          "post-delete marker-store failure must return HTTP 500");
+    rc = run_purge(&request, &clcf);
+    CHECK(rc == NGX_DONE && request.finalize_calls == 1
+              && request.finalized_rc == NGX_HTTP_INTERNAL_SERVER_ERROR,
+          "post-delete marker-store failure must end in HTTP 500");
     CHECK(l1_purge_calls == 1 && l1_lookup_calls == 1,
           "marker-store failure occurs only after the base was purged");
     CHECK(ngx_test_marker_store_calls == 1,
@@ -416,25 +673,8 @@ main(void)
                                  "{\"l2\":\"incomplete\"}\n");
     test_L1_marker_store_outcome(NGX_OK, NGX_HTTP_OK, "{\"purged\":2}\n");
 
-    /* Single-key PURGE whose L2 delete was dropped before the wire must
-     * answer 503, log at ERR, and neither park nor run the variant purge. */
-    reset_case(&request, &pool, &connection, &clcf, &l1, &redis, &shm_zone);
-    l2_del_result = NGX_ERROR;
-    rc = ngx_http_cache_turbo_purge_request(&request, &clcf);
-    CHECK(rc == NGX_DONE, "dropped L2 delete must finish the request");
-    CHECK(request.send_calls == 1
-              && request.sent_status == NGX_HTTP_SERVICE_UNAVAILABLE,
-          "dropped L2 delete must answer HTTP 503");
-    CHECK(request.sent_body.len == sizeof("{\"error\":\"l2 delete not sent\"}\n") - 1
-              && memcmp(request.sent_body.data, "{\"error\":\"l2 delete not sent\"}\n",
-                        request.sent_body.len) == 0,
-          "dropped L2 delete must preserve its JSON error body");
-    CHECK(request.finalize_calls == 1,
-          "dropped L2 delete must finalize the request once");
-    CHECK(ngx_test_warning_calls == 1 && ngx_test_warning_level == NGX_LOG_ERR,
-          "dropped L2 delete must be logged at NGX_LOG_ERR");
-    CHECK(l2_del_calls == 1 && l2_purge_tag_calls == 0,
-          "dropped L2 delete must not continue into variant enumeration");
+    check_l2_answers();
+    test_walk_terminal_base_failed();
 
     /* Appended-case control: reset_case() must restore the configured backend
      * after the L1-only fixture above instead of leaking that case's mode. */

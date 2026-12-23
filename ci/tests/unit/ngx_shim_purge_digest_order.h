@@ -43,10 +43,16 @@ typedef struct {
     (str)->len = sizeof(text) - 1; (str)->data = (u_char *) text
 
 typedef struct {
-    u_char  storage[4096];
-    size_t  used;
-    size_t  alloc_calls;
-    size_t  fail_alloc_call;
+    void  (*handler)(void *data);
+    void   *data;
+} ngx_pool_cleanup_t;
+
+typedef struct {
+    u_char               storage[4096];
+    size_t               used;
+    size_t               alloc_calls;
+    size_t               fail_alloc_call;
+    ngx_pool_cleanup_t  *cleanup;
 } ngx_pool_t;
 
 typedef struct ngx_http_request_s ngx_http_request_t;
@@ -58,7 +64,8 @@ typedef struct ngx_http_cache_turbo_redis_walk_s
     ngx_http_cache_turbo_redis_walk_t;
 
 typedef struct {
-    void  *log;
+    void                *log;
+    ngx_http_request_t  *data;
 } ngx_connection_t;
 
 struct ngx_http_request_s {
@@ -72,6 +79,7 @@ struct ngx_http_request_s {
     ngx_str_t            sent_body;
     ngx_uint_t           finalize_calls;
     ngx_int_t            finalized_rc;
+    ngx_uint_t           posted_calls;
     ngx_http_event_handler_pt  write_event_handler;
 };
 
@@ -114,11 +122,8 @@ typedef struct {
     void  *data;
 } ngx_shm_zone_t;
 
-typedef struct {
-    u_char  marker[32];
-    u_char  variant_index[1 + 64];
-    size_t  variant_index_len;
-} ngx_http_cache_turbo_purge_vary_keys_t;
+typedef ngx_int_t (*ngx_http_cache_turbo_l2_del_reply_pt)(
+    ngx_http_request_t *r, void *data, ngx_int_t rc);
 
 typedef ngx_int_t (*ngx_http_cache_turbo_redis_members_pt)(
     ngx_http_request_t *r, void *data, ngx_str_t *members,
@@ -138,6 +143,9 @@ typedef struct {
         ngx_http_cache_turbo_redis_members_pt cb, void *data);
     size_t (*tagkey)(ngx_str_t *prefix, u_char *name, size_t name_len,
         u_char *buf);
+    ngx_int_t (*del_cb)(ngx_http_cache_turbo_loc_conf_t *clcf,
+        u_char *key_hash, void (*done)(void *data, ngx_int_t rc),
+        size_t done_data_size, void **done_data);
 } ngx_cache_turbo_backend_t;
 
 struct ngx_http_cache_turbo_loc_conf_s {
@@ -157,7 +165,13 @@ typedef struct {
     ngx_str_t                         sscan_key;
     unsigned                          is_auto_vary:1;
     ngx_uint_t                        pending_at_launch;
+    ngx_uint_t                        base_failed;
+    ngx_uint_t                        purged;
 } ngx_http_cache_turbo_tagpurge_t;
+
+struct ngx_http_cache_turbo_redis_walk_s {
+    ngx_int_t  status;
+};
 
 static int     ngx_test_digest_call;
 static int     ngx_test_digest_fail_call;
@@ -219,6 +233,21 @@ ngx_pcalloc(ngx_pool_t *pool, size_t size)
         memset(p, 0, size);
     }
     return p;
+}
+
+/* One per request is all the purge path takes. */
+static ngx_pool_cleanup_t *
+ngx_pool_cleanup_add(ngx_pool_t *pool, size_t size)
+{
+    ngx_pool_cleanup_t  *cln = ngx_palloc(pool, sizeof(*cln));
+
+    if (cln == NULL || size != 0 || pool->cleanup != NULL) {
+        return NULL;
+    }
+    cln->handler = NULL;
+    cln->data = NULL;
+    pool->cleanup = cln;
+    return cln;
 }
 
 static uint32_t
@@ -362,16 +391,17 @@ ngx_http_cache_turbo_build_key(ngx_http_request_t *r,
 static u_char *
 ngx_sprintf(u_char *buf, const char *fmt, ...)
 {
-    va_list     ap;
-    ngx_uint_t  purged;
-    int         n;
+    va_list      ap;
+    ngx_uint_t   purged;
+    const char  *tail = strstr(fmt, "%ui");
+    int          n;
 
-    (void) fmt;
     va_start(ap, fmt);
     purged = va_arg(ap, ngx_uint_t);
     va_end(ap);
-    n = snprintf((char *) buf, 64, "{\"purged\":%lu}\n",
-                 (unsigned long) purged);
+    /* every format of the extracted code is {"purged":%ui<tail> */
+    n = snprintf((char *) buf, 64, "{\"purged\":%lu%s",
+                 (unsigned long) purged, tail != NULL ? tail + 3 : "");
     return buf + n;
 }
 
@@ -390,6 +420,14 @@ ngx_http_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
 {
     r->finalize_calls++;
     r->finalized_rc = rc;
+    /* the real one installs its own handlers */
+    r->write_event_handler = NULL;
+}
+
+static void
+ngx_http_run_posted_requests(ngx_connection_t *c)
+{
+    c->data->posted_calls++;
 }
 
 static ngx_int_t

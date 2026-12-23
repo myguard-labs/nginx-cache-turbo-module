@@ -59,6 +59,126 @@ typedef struct {
     size_t  variant_index_len;
 } ngx_http_cache_turbo_purge_vary_keys_t;
 
+/* What a PURGE still needs once the L2 delete is answered. Lives in r->pool. */
+typedef struct {
+    ngx_http_cache_turbo_loc_conf_t         *clcf;
+    ngx_http_cache_turbo_zone_t             *zone;
+    ngx_uint_t                               purged;
+    ngx_http_cache_turbo_purge_vary_keys_t   vary_keys;
+} ngx_http_cache_turbo_purge_state_t;
+
+/* A request parked on an L2 delete. Lives in the memory of the delete, which
+ * outlives the request; r is NULL once the request is gone. */
+typedef struct {
+    ngx_http_request_t                   *r;
+    ngx_pool_cleanup_t                   *cln;
+    ngx_http_cache_turbo_l2_del_reply_pt  reply;
+    void                                 *data;
+} ngx_http_cache_turbo_l2_del_wait_t;
+
+
+/* r->pool cleanup: the request ended while its L2 delete was in flight. */
+static void
+ngx_http_cache_turbo_l2_del_gone(void *data)
+{
+    ngx_http_cache_turbo_l2_del_wait_t  *w = data;
+
+    w->r = NULL;
+}
+
+
+/* The L2 delete was answered, or failed. Runs once, from the event loop. */
+static void
+ngx_http_cache_turbo_l2_del_done(void *data, ngx_int_t rc)
+{
+    ngx_http_cache_turbo_l2_del_wait_t  *w = data;
+    ngx_http_request_t                  *r = w->r;
+    ngx_connection_t                    *c;
+
+    if (r == NULL) {
+        return;
+    }
+
+    w->cln->handler = NULL;
+    c = r->connection;
+
+    rc = w->reply(r, w->data, rc);
+    if (rc == NGX_DONE) {
+        /* parked again, on the variant walk, which finalizes */
+        return;
+    }
+
+    ngx_http_finalize_request(r, rc);
+    ngx_http_run_posted_requests(c);
+}
+
+
+/* Delete key_hash from L2 and park r until the server has answered.
+ *
+ * NGX_DONE: parked. `reply` runs later, once, with NGX_OK (confirmed) or
+ * NGX_ERROR (refused, lost or timed out); r is finalized with what it returns,
+ * unless that is NGX_DONE (parked again). It does not run when r ends first.
+ * NGX_OK: L2 is off. NGX_DECLINED: the delete was not sent. `reply` does not
+ * run for these two.
+ *
+ * r->main->count is left alone: a content handler must take a reference before
+ * it returns NGX_DONE, a phase handler must not (see S231-VARY-LEAK below). */
+ngx_int_t
+ngx_http_cache_turbo_l2_del_wait(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *clcf, u_char *key_hash,
+    ngx_http_cache_turbo_l2_del_reply_pt reply, void *data)
+{
+    void                                *p;
+    ngx_int_t                            rc;
+    ngx_pool_cleanup_t                  *cln;
+    ngx_http_cache_turbo_l2_del_wait_t  *w;
+
+    /* Allocated before the launch: a delete in flight cannot be called back.
+     * Without a handler the pool ignores it. */
+    cln = ngx_pool_cleanup_add(r->pool, 0);
+    if (cln == NULL) {
+        return NGX_DECLINED;
+    }
+
+    rc = clcf->backend->del_cb(clcf, key_hash, ngx_http_cache_turbo_l2_del_done,
+                               sizeof(*w), &p);
+    if (rc != NGX_DONE) {
+        return rc == NGX_OK ? NGX_OK : NGX_DECLINED;
+    }
+
+    w = p;
+    w->r = r;
+    w->cln = cln;
+    w->reply = reply;
+    w->data = data;
+
+    cln->handler = ngx_http_cache_turbo_l2_del_gone;
+    cln->data = w;
+
+    /* CT-PARKED-REENTRY: a client event must not run the phases again. */
+    r->write_event_handler = ngx_http_cache_turbo_parked_handler;
+
+    return NGX_DONE;
+}
+
+
+/* The 503 of a purge whose L2 delete was not sent (NGX_DECLINED) or not
+ * confirmed (NGX_ERROR): L1 is purged, but the L2 copy may refill it. */
+ngx_int_t
+ngx_http_cache_turbo_l2_del_error(ngx_http_request_t *r, ngx_int_t rc)
+{
+    ngx_str_t  body;
+
+    if (rc == NGX_DECLINED) {
+        ngx_str_set(&body, "{\"error\":\"l2 delete not sent\"}\n");
+    } else {
+        ngx_str_set(&body, "{\"error\":\"l2 delete failed\"}\n");
+    }
+
+    return ngx_http_cache_turbo_send_json(r, NGX_HTTP_SERVICE_UNAVAILABLE,
+                                          &body);
+}
+
 
 /* COR-5 helper: invalidate every auto-Vary variant of the base URI just
  * purged. Variants are stored under variant keys (base material + the
@@ -77,11 +197,15 @@ typedef struct {
  * NGX_HTTP_INTERNAL_SERVER_ERROR means the Redis walk could not start or
  * the shared generation could not be established from a local marker.
  * For the synchronous path, returns NGX_OK with *purged updated in place,
- * or NGX_ERROR if the marker update failed. */
+ * or NGX_ERROR if the marker update failed.
+ *
+ * base_failed: the L2 delete of the base failed, so a walk that parks must not
+ * report success. */
 static ngx_int_t
 ngx_http_cache_turbo_purge_auto_vary(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *z,
-    ngx_http_cache_turbo_purge_vary_keys_t *keys, ngx_uint_t *purged)
+    ngx_http_cache_turbo_purge_vary_keys_t *keys, ngx_uint_t base_failed,
+    ngx_uint_t *purged)
 {
     ngx_int_t                     rc, bits = 0;
     ngx_uint_t                    mgen = 0;
@@ -143,6 +267,7 @@ ngx_http_cache_turbo_purge_auto_vary(ngx_http_request_t *r,
         tp->clcf = clcf;
         tp->zone = z;
         tp->is_auto_vary = 1;
+        tp->base_failed = base_failed;
 
         /* c-1: snapshot the outstanding-drop gap before launching SSCAN.
          * varidx_drops counts every index write ever dropped before the
@@ -293,22 +418,82 @@ ngx_http_cache_turbo_purge_auto_vary(ngx_http_request_t *r,
 }
 
 
+/* Second half of a PURGE, after the L2 delete of the base (del_rc as in
+ * ngx_http_cache_turbo_l2_del_wait). Sends the reply and returns the code to
+ * finalize r with, or NGX_DONE when r is parked on the variant walk. */
+static ngx_int_t
+ngx_http_cache_turbo_purge_finish(ngx_http_request_t *r, void *data,
+    ngx_int_t del_rc)
+{
+    ngx_http_cache_turbo_purge_state_t  *st = data;
+    ngx_int_t                            rc = NGX_OK;
+    ngx_str_t                            body;
+    u_char                              *p;
+
+    if (del_rc != NGX_OK) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      del_rc == NGX_DECLINED
+                      ? "cache_turbo: PURGE could not send the L2 delete"
+                      : "cache_turbo: PURGE got no confirmation of the L2 "
+                        "delete");
+    }
+
+    /* COR-5: a PURGE of the base URI must also invalidate every auto-Vary
+     * variant; see ngx_http_cache_turbo_purge_auto_vary() for the L2
+     * strategy split. A parked walk owns the reply and finalization. A failed
+     * base delete does not skip this: the variants must leave L1 anyway. */
+    if (st->clcf->auto_vary) {
+        rc = ngx_http_cache_turbo_purge_auto_vary(r, st->clcf, st->zone,
+                                                   &st->vary_keys,
+                                                   del_rc != NGX_OK,
+                                                   &st->purged);
+        if (rc == NGX_DONE) {
+            return NGX_DONE;
+        }
+        if (rc == NGX_OK) {
+            /* the synchronous generation bump counted itself into `purged`;
+             * keep the audit equal to the reply */
+            ngx_http_cache_turbo_audit_count(r, st->purged);
+        }
+    }
+
+    if (del_rc != NGX_OK) {
+        return ngx_http_cache_turbo_l2_del_error(r, del_rc);
+    }
+
+    if (rc == NGX_HTTP_INTERNAL_SERVER_ERROR) {
+        ngx_str_set(&body, "{\"l2\":\"incomplete\"}\n");
+        return ngx_http_cache_turbo_send_json(r,
+                   NGX_HTTP_INTERNAL_SERVER_ERROR, &body);
+    }
+    if (rc != NGX_OK) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    p = ngx_pnalloc(r->pool, sizeof("{\"purged\":4294967295}\n"));
+    if (p == NULL) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+    body.data = p;
+    body.len = ngx_sprintf(p, "{\"purged\":%ui}\n", st->purged) - p;
+
+    return ngx_http_cache_turbo_send_json(r, NGX_HTTP_OK, &body);
+}
+
+
 /* PURGE <uri> (v14): drop this URI's entry from L1 (+ L2) and answer
  * {"purged":N}. Reuses the request's own key (built via the configured
  * cache_turbo_key), so the purged slot matches what a GET would look up. The
- * location must be gated with allow/deny. */
+ * location must be gated with allow/deny. With L2 the reply waits until the
+ * server has confirmed the delete. */
 ngx_int_t
 ngx_http_cache_turbo_purge_request(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf)
 {
     uint32_t                                  hash;
     ngx_int_t                                 drc;
-    ngx_uint_t                                purged;
-    ngx_str_t                                 body;
-    u_char                                   *p;
     ngx_http_cache_turbo_ctx_t               *ctx;
-    ngx_http_cache_turbo_purge_vary_keys_t    vary_keys;
-    ngx_http_cache_turbo_zone_t              *z;
+    ngx_http_cache_turbo_purge_state_t       *st;
 
     drc = ngx_http_discard_request_body(r);
     if (drc != NGX_OK) {
@@ -321,6 +506,10 @@ ngx_http_cache_turbo_purge_request(ngx_http_request_t *r,
     if (ctx == NULL) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
+    st = ngx_pcalloc(r->pool, sizeof(ngx_http_cache_turbo_purge_state_t));
+    if (st == NULL) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
     if (ngx_http_cache_turbo_build_key(r, clcf, ctx) != NGX_OK) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
@@ -330,89 +519,51 @@ ngx_http_cache_turbo_purge_request(ngx_http_request_t *r,
      * object; an EVP failure must leave the cache completely untouched. */
     if (clcf->auto_vary) {
         if (ngx_http_cache_turbo_marker_hash(&ctx->cache_key,
-                                             vary_keys.marker) != NGX_OK)
+                                             st->vary_keys.marker) != NGX_OK)
         {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
 
-        vary_keys.variant_index_len = 0;
         if (clcf->backend && clcf->backend->purge_tag
             && ngx_http_cache_turbo_variant_index_name(
-                   &ctx->cache_key, vary_keys.variant_index,
-                   &vary_keys.variant_index_len) != NGX_OK)
+                   &ctx->cache_key, st->vary_keys.variant_index,
+                   &st->vary_keys.variant_index_len) != NGX_OK)
         {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
     }
 
-    z = clcf->shm_zone->data;
+    st->clcf = clcf;
+    st->zone = clcf->shm_zone->data;
     hash = ngx_crc32_short(ctx->key_hash, 32);
 
-    purged = (ngx_uint_t) clcf->l1->purge_key(z, ctx->key_hash, hash);
-    ngx_http_cache_turbo_audit_count(r, purged);
+    st->purged = (ngx_uint_t) clcf->l1->purge_key(st->zone, ctx->key_hash,
+                                                  hash);
+    ngx_http_cache_turbo_audit_count(r, st->purged);
 
     ngx_log_debug3(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "cache_turbo: PURGE \"%V\" key=%ui purged=%ui",
-                   &r->uri, (ngx_uint_t) hash, purged);
+                   &r->uri, (ngx_uint_t) hash, st->purged);
 
-    /* Drop from L2 too, so a purge can't be silently refilled from Redis. */
+    /* Drop from L2 too, so a purge can't be silently refilled from Redis, and
+     * wait for the answer. The phase engine drops no reference for NGX_DONE,
+     * so parking takes none. */
+    drc = NGX_OK;
     if (clcf->backend) {
-        if (clcf->backend->del(clcf, ctx->key_hash) != NGX_OK) {
-            ngx_str_t  errbody;
-
-            /* The object/lock DEL was dropped before the wire (backoff
-             * window, failed connect, alloc failure): L1 is purged but the
-             * L2 copy may still refill it, so do not report success. */
-            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                          "cache_turbo: PURGE could not send the L2 delete");
-            ngx_str_set(&errbody,
-                        "{\"error\":\"l2 delete not sent\"}\n");
-            drc = ngx_http_cache_turbo_send_json(r,
-                      NGX_HTTP_SERVICE_UNAVAILABLE, &errbody);
-            ngx_http_finalize_request(r, drc);
+        drc = ngx_http_cache_turbo_l2_del_wait(r, clcf, ctx->key_hash,
+                  ngx_http_cache_turbo_purge_finish, st);
+        if (drc == NGX_DONE) {
             return NGX_DONE;
         }
     }
-
-    /* COR-5: a PURGE of the base URI must also invalidate every auto-Vary
-     * variant; see ngx_http_cache_turbo_purge_auto_vary() for the L2
-     * strategy split. A parked walk owns the reply and finalization. */
-    if (clcf->auto_vary) {
-        ngx_int_t  rc;
-
-        rc = ngx_http_cache_turbo_purge_auto_vary(r, clcf, z, &vary_keys,
-                                                   &purged);
-        if (rc == NGX_DONE) {
-            return NGX_DONE;
-        }
-        if (rc == NGX_HTTP_INTERNAL_SERVER_ERROR) {
-            ngx_str_set(&body, "{\"l2\":\"incomplete\"}\n");
-            drc = ngx_http_cache_turbo_send_json(r,
-                      NGX_HTTP_INTERNAL_SERVER_ERROR, &body);
-            ngx_http_finalize_request(r, drc);
-            return NGX_DONE;
-        }
-        if (rc != NGX_OK) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
-        }
-
-        /* the synchronous generation bump counted itself into `purged`;
-         * keep the audit equal to the reply */
-        ngx_http_cache_turbo_audit_count(r, purged);
-    }
-
-    p = ngx_pnalloc(r->pool, sizeof("{\"purged\":4294967295}\n"));
-    if (p == NULL) {
-        return NGX_HTTP_INTERNAL_SERVER_ERROR;
-    }
-    body.data = p;
-    body.len = ngx_sprintf(p, "{\"purged\":%ui}\n", purged) - p;
 
     /* PRECONTENT phase (after ACCESS/allow-deny): send the reply, finalize, and
      * return NGX_DONE so the phase engine stops here instead of falling through
      * to the content handler / proxy_pass (same pattern as serve()). */
-    drc = ngx_http_cache_turbo_send_json(r, NGX_HTTP_OK, &body);
-    ngx_http_finalize_request(r, drc);
+    drc = ngx_http_cache_turbo_purge_finish(r, st, drc);
+    if (drc != NGX_DONE) {
+        ngx_http_finalize_request(r, drc);
+    }
     return NGX_DONE;
 }
 
@@ -1008,10 +1159,13 @@ ngx_http_cache_turbo_tag_purge_complete(ngx_http_request_t *r, void *data,
     /* walk == NULL means the transport failed before any page landed, which is
      * an abandoned enumeration and takes the same INCOMPLETE reply as an
      * explicitly-abandoned walk. Dereferencing it here would be a NULL-deref on
-     * a dead Redis connection. */
+     * a dead Redis connection.
+     *
+     * base_failed: every variant is gone, but the base object may still be in
+     * L2, so the purge as a whole is just as incomplete. */
     ngx_http_cache_turbo_audit_count(r, tp->purged);
 
-    if (walk == NULL || walk->status != NGX_OK) {
+    if (walk == NULL || walk->status != NGX_OK || tp->base_failed) {
         p = ngx_pnalloc(r->pool,
                 sizeof("{\"purged\":4294967295,\"l2\":\"incomplete\"}\n"));
         if (p == NULL) {

@@ -681,6 +681,12 @@ def run_all(ng: Nginx, origin: Origin,
             test_l2_abort_scan_walk_h2_close_boundary(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
             test_l2_abort_scan_walk_clean_http1(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
             test_l2_abort_scan_walk_clean_http2(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
+            test_l2_abort_admin_purge_key_http1_rst_before(ng, origin, redis)  # CT1222W-PURGE-KEY-L2-FAIL
+            test_l2_abort_admin_purge_key_h2_close_boundary(ng, origin, redis)  # CT1222W-PURGE-KEY-L2-FAIL
+            test_l2_abort_admin_purge_key_clean_http1(ng, origin, redis)  # CT1222W-PURGE-KEY-L2-FAIL
+            test_l2_abort_admin_purge_key_http1_fin_before(ng, origin, redis)  # CT1222W-PURGE-KEY-L2-FAIL
+            test_l2_abort_admin_purge_key_h2_rst_stream_before(ng, origin, redis)  # CT1222W-PURGE-KEY-L2-FAIL
+            test_l2_reentry_admin_purge_key_poke(ng, origin, redis)  # CT1222W-PURGE-KEY-L2-FAIL
             if ng.fault_injection:  # TEST_FAULTS park tripwire
                 test_l2_stale_park_resume_redis_get(ng, origin, redis)  # BP-B2
             test_l2_reentry_redis_get_poke(ng, origin, redis)  # CT-PARKED-REENTRY
@@ -846,6 +852,11 @@ def run_all(ng: Nginx, origin: Origin,
             test_all_purge_reports_l2_unavailable_when_backend_is_down(ng, redis)
             test_purge_all_escapes_redis_prefix_glob(ng, redis)
             test_admin_purge_key_l2_failure_redis(ng, origin, redis)
+            test_purge_l2_refused_redis(ng, origin, redis)
+            test_purge_l2_down(ng, origin)
+            test_purge_l2_late_answer(ng, origin, redis)
+            test_purge_l2_client_gone(ng, origin, redis)
+            test_purge_l2_wait_origin_fetches(ng, origin, redis)
             test_purge_all_clears_l2(ng, origin, redis)  # last L2: empties L2
             test_lock_redis_outage_fallback(ng, origin, redis)  # NGX_ERROR lock fallback (stops/restarts redis)
         if redis_auth is not None:
@@ -867,6 +878,7 @@ def run_all(ng: Nginx, origin: Origin,
         if mc is not None:
             test_l2_memcached_write_through(ng, origin, mc)        # v13
             test_admin_purge_key_l2_failure_memcached(ng, origin, mc)
+            test_purge_l2_refused_memcached(ng, origin)
             test_l2_abort_memcached_get_parks(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
             test_l2_abort_memcached_get_http1_rst_before(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
             test_l2_abort_memcached_get_http1_rst_after(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF

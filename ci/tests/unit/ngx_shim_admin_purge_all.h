@@ -120,13 +120,12 @@ ngx_http_arg(ngx_http_request_t *r, u_char *name, size_t len, ngx_str_t *value)
 static ngx_int_t
 ngx_http_cache_turbo_admin_purge_key(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *z,
-    ngx_str_t *arg, ngx_uint_t *purged)
+    ngx_str_t *arg)
 {
     (void) r;
     (void) clcf;
     (void) z;
     (void) arg;
-    (void) purged;
     abort();
 }
 

@@ -4197,6 +4197,10 @@ typedef struct {
      * the defect this exists to catch. */
     ngx_uint_t                         pending_at_launch;
 
+    /* PURGE with auto-Vary: the L2 delete of the base object failed, so the
+     * reply is "l2":"incomplete" however well the walk went. */
+    ngx_uint_t                         base_failed;
+
     /* TODO-REDIS-PAGINATION: pre-built tag set key ("<prefix>tag:<name>"),
      * allocated from the transport pool (op->pool) and reused across every
      * page delivery instead of rebuilding it anew. Derived solely from
@@ -4385,7 +4389,7 @@ ngx_int_t ngx_http_cache_turbo_audit_preaccess_handler(ngx_http_request_t *r);
 #define CT_PARK_CHECK(r, op, site, drop)
 #define CT_PARK_TEST_STALE(r, op)
 #define CT_PARK_ENTER_SLOT(r, key)
-#define CT_PARK_CHECK_SLOT(r, key, site)
+#define CT_PARK_CHECK_SLOT(r, key, site, ...)
 #define CT_PARK_TEST_STALE_COLD_WAIT(r, ev)
 #endif
 

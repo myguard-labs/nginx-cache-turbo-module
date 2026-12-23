@@ -5693,20 +5693,21 @@ def _purge_del_error_leg(ng: Nginx,
         closed = peer.garbage_closed
         before = _l2_outcomes(ng)
         s, pb, _ = fetch_raw(ng.port, uri, method="PURGE")
-        assert s == 200, f"PURGE against a garbage-replying peer: {s} {pb}"
+        assert s == 503 and json.loads(pb) == {"error": "l2 delete failed"}, \
+            f"PURGE against a garbage-replying peer: {s} {pb}"
         assert wait_for(lambda: peer.count(b"DEL") > dels
                         and peer.garbage_sent > garbage), \
             "purge DEL leg: the DEL never reached the peer or was not failed"
-        # A written garbage reply is not yet an accounted one. nginx closes a
-        # failed DEL's connection in redis_op_done() only after its first
-        # statement, redis_l2_account(), so the peer seeing both DEL
-        # connections (object key and lock key) closed proves both failed
-        # DELs were accounted before the zero settle below reads the zone.
+        # A written garbage reply is not yet an accounted one. Both DELs go
+        # out in one operation on one connection, and nginx closes a failed
+        # connection in redis_op_done() only after its first statement,
+        # redis_l2_account(), so the peer seeing it closed proves the failure
+        # was accounted before the zero settle below reads the zone.
         assert wait_for(lambda: peer.count(b"DEL") >= dels + 2
-                        and peer.garbage_sent >= garbage + 2
-                        and peer.garbage_closed >= closed + 2), \
-            f"purge DEL leg: nginx did not close both garbage-answered DEL " \
-            f"connections, so the failed DELs were never processed and " \
+                        and peer.garbage_sent > garbage
+                        and peer.garbage_closed > closed), \
+            f"purge DEL leg: nginx did not close the garbage-answered DEL " \
+            f"connection, so the failed DEL was never processed and " \
             f"accounted (DELs {peer.count(b'DEL') - dels}, garbage replies " \
             f"{peer.garbage_sent - garbage}, closed by nginx " \
             f"{peer.garbage_closed - closed})"
@@ -7941,6 +7942,8 @@ ABORT_SSCAN_DB = "9"
 ABORT_SSCAN_PREFIX = "ctabtag:"
 ABORT_SCAN_DB = "10"
 ABORT_SCAN_PREFIX = "ctabscan:"
+ABORT_KEY_DB = "11"
+ABORT_KEY_PREFIX = "ctabkey:"
 # Keys per walked tag or keyspace: one page, so a page purge that dropped none
 # shows, and the walk's command count stays fixed.
 ABORT_WALK_KEYS = 4
@@ -8079,6 +8082,44 @@ def _scan_walk_abort_site(redis: RedisServer) -> AbortSite:
         target=lambda uri: "/_ab_scan?all=1",
         verify=verify,
         server_extra=_walk_admin("/_ab_scan", ABORT_SCAN_DB, ABORT_SCAN_PREFIX),
+    )
+
+
+def _admin_purge_key_abort_site(redis: RedisServer) -> AbortSite:
+    """Admin ?key= purge: the request parks until Redis answers the delete.
+
+    Each request purges its own key, written to L2 when its anchor is built.
+    One op connection: SELECT, then DEL of the object key and of the lock key,
+    then the answer.
+    """
+    def db(*args: str) -> str:
+        return redis.cli("-n", ABORT_KEY_DB, *args)
+
+    def anchor(rig: AbortRig, uri: str) -> WalkAnchor:
+        db("SET", l2_key(uri, ABORT_KEY_PREFIX), "v", "EX", "300")
+        return WalkAnchor(
+            rig.proxy,
+            [_resp("SELECT", ABORT_KEY_DB), b"$3\r\nDEL\r\n"], sends=[1, 2])
+
+    def verify(rig: AbortRig, uri: str, status: int, body: bytes) -> None:
+        assert status == 200 and json.loads(body) == {"purged": 0}, (
+            f"{uri}: purge answered {status} {body!r}")
+        assert db("EXISTS", l2_key(uri, ABORT_KEY_PREFIX)) == "0", (
+            f"{uri}: the purge answered but the L2 key is still there")
+
+    return AbortSite(
+        name="pkey",
+        upstream=redis.port,
+        directives="",
+        anchor=anchor,
+        stored=lambda uri: True,
+        forget=lambda uri: db("DEL", l2_key(uri, ABORT_KEY_PREFIX)),
+        arrange=lambda rig: None,
+        prime=False,
+        method="POST",
+        target=lambda uri: f"/_ab_key?key={uri}",
+        verify=verify,
+        server_extra=_walk_admin("/_ab_key", ABORT_KEY_DB, ABORT_KEY_PREFIX),
     )
 
 
@@ -8264,6 +8305,35 @@ def test_l2_abort_scan_walk_clean_http2(
     run_clean_test(ng, origin, _scan_walk_abort_site(redis), "http2")
 
 
+def test_l2_abort_admin_purge_key_http1_rst_before(
+        ng: Nginx, origin: Origin, redis: RedisServer) -> None:
+    run_abort_test(ng, origin, _admin_purge_key_abort_site(redis),
+                   "http1_rst", "before")
+
+
+def test_l2_abort_admin_purge_key_h2_close_boundary(
+        ng: Nginx, origin: Origin, redis: RedisServer) -> None:
+    run_abort_test(ng, origin, _admin_purge_key_abort_site(redis),
+                   "h2_close", "boundary")
+
+
+def test_l2_abort_admin_purge_key_clean_http1(
+        ng: Nginx, origin: Origin, redis: RedisServer) -> None:
+    run_clean_test(ng, origin, _admin_purge_key_abort_site(redis), "http1")
+
+
+def test_l2_abort_admin_purge_key_http1_fin_before(
+        ng: Nginx, origin: Origin, redis: RedisServer) -> None:
+    run_abort_test(ng, origin, _admin_purge_key_abort_site(redis),
+                   "http1_fin", "before")
+
+
+def test_l2_abort_admin_purge_key_h2_rst_stream_before(
+        ng: Nginx, origin: Origin, redis: RedisServer) -> None:
+    run_abort_test(ng, origin, _admin_purge_key_abort_site(redis),
+                   "h2_rst_stream", "before")
+
+
 def test_l2_abort_admin_warm_http1_rst_before(ng: Nginx, origin: Origin) -> None:
     run_abort_test(ng, origin, _admin_warm_abort_site(ng), "http1_rst", "before")
 
@@ -8412,6 +8482,13 @@ def test_l2_reentry_admin_warm_poke(ng: Nginx, origin: Origin) -> None:
     """BP-D1: the admin warm ?url_file= park (warm_file_start, TEST_FAULTS
     .delay-fstat sleep in the thread task) with a client event while parked."""
     run_reentry_test(ng, origin, _admin_warm_abort_site(ng), "poke")
+
+
+def test_l2_reentry_admin_purge_key_poke(
+        ng: Nginx, origin: Origin, redis: RedisServer) -> None:
+    """BP-D1: the admin ?key= purge parked on the L2 delete, on a connection
+    whose write event is active, then a client event."""
+    run_reentry_test(ng, origin, _admin_purge_key_abort_site(redis), "poke")
 
 
 def test_l2_reentry_purge_walk_rst(

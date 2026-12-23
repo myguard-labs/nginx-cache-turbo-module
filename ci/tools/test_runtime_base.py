@@ -1925,6 +1925,8 @@ class DirtyMemcached:
         self._lock = threading.Lock()
         self._running = False
         self.accepts = 0
+        # when set, every delete gets these bytes and removes nothing
+        self.delete_reply: bytes | None = None
 
     def start(self) -> None:
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1985,6 +1987,8 @@ class DirtyMemcached:
                         conn.sendall(b"VALUE " + parts[1] + b" 0 "
                                      + str(len(val)).encode() + b"\r\n" + val
                                      + b"\r\nEND\r\n" + self.trailer)
+                elif cmd == b"delete" and self.delete_reply is not None:
+                    conn.sendall(self.delete_reply)
                 elif cmd == b"delete":
                     with self._lock:
                         hit = self._store.pop(parts[1], None) is not None
