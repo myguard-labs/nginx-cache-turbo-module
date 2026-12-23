@@ -708,6 +708,7 @@ def run_all(ng: Nginx, origin: Origin,
             test_l2_shutdown_redis_lock_http1(ng, origin, redis)  # CT-PARKED-SHUTDOWN
             test_l2_shutdown_redis_lock_early_teardown(ng, origin, redis)  # CT-SHUTDOWN-OWN-TIMEOUT-ARM
             test_l2_shutdown_redis_purge_walk_own_timeout(ng, origin, redis)  # CT-SHUTDOWN-OWN-TIMEOUT-ARM
+            test_l2_shutdown_redis_purge_all_own_timeout(ng, origin, redis)
             test_l2_shutdown_redis_get_hit_http1(ng, origin, redis)  # CT-PARKED-SHUTDOWN
             test_l2_negative_ttl_skips_repeat_get(ng, origin, redis)   # L13
             test_l2_negative_ttl_expires(ng, origin, redis)            # L13
@@ -857,6 +858,10 @@ def run_all(ng: Nginx, origin: Origin,
             test_purge_l2_late_answer(ng, origin, redis)
             test_purge_l2_client_gone(ng, origin, redis)
             test_purge_l2_wait_origin_fetches(ng, origin, redis)
+            test_purge_l2_all_refused_redis(ng, origin, redis)
+            test_purge_l2_all_pages_redis(ng, origin, redis)
+            test_purge_l2_all_lost_redis(ng, redis)
+            test_purge_l2_all_client_gone(ng, redis)
             test_purge_all_clears_l2(ng, origin, redis)  # last L2: empties L2
             test_lock_redis_outage_fallback(ng, origin, redis)  # NGX_ERROR lock fallback (stops/restarts redis)
         if redis_auth is not None:

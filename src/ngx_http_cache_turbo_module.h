@@ -2858,13 +2858,13 @@ typedef struct {
      * on real pool exhaustion, which is not reproducible on demand. */
     ngx_flag_t               test_warm_ctx_fail;
     /* GRIND-C6-READSCAN: force the ?all=1 SCAN-del walk's per-page
-     * ngx_http_cache_turbo_redis_del_many() call to report NGX_ERROR, so the
+     * ngx_http_cache_turbo_redis_del_many_cb() to report NGX_ERROR, so the
      * "this page's UNLINK never launched" branch in read_scan is reachable
      * deterministically. Mirrors test_scan_max_pages/test_scan_page_hold_ms:
      * real Redis stays reachable (the SCAN side of the walk is unaffected),
-     * only the del_many outcome is overridden, matching how test_varidx_fail
+     * only the del_many_cb outcome is overridden, matching how test_varidx_fail
      * forces one specific transport write to fail without taking the peer
-     * down. 0/unset = no override (real del_many return value is used). */
+     * down. 0/unset = no override (real del_many_cb result is used). */
     ngx_flag_t               test_scan_del_fail;
     /* STATS-SCRAPE-ORDER: on an admin location, move the zone and the first
      * vhost slot's key_nodes_created (zone first, as lru_insert_new() does)
@@ -3676,18 +3676,9 @@ void ngx_http_cache_turbo_autotune_force(ngx_http_cache_turbo_zone_t *z);
 size_t ngx_http_cache_turbo_redis_key(ngx_str_t *prefix, u_char *key_hash,
     u_char *buf);
 
-/* PERF-1/2: drop many L2 keys in ONE connection. Pipelines chunked variadic
- * UNLINK commands (each UNLINK deletes up to a fixed cap of keys and returns a
- * single integer reply) instead of one fire-and-forget connection per key, so a
- * large tag/all purge can no longer open thousands of sockets at once. Key
- * bytes are copied into the op pool, so the caller's array need not outlive the
- * call. No-op when L2 is disabled or nkeys == 0. */
-ngx_int_t ngx_http_cache_turbo_redis_del_many(ngx_http_cache_turbo_loc_conf_t *clcf,
-    ngx_str_t *keys, ngx_uint_t nkeys);
-
 /* TODO-REDIS-PAGINATION: SREM `members` from the set `setkey`, pipelined and
- * chunked exactly like del_many. The paginated tag purge calls this per page so
- * an ABANDONED walk leaves behind a tag set containing only the members it
+ * chunked exactly like del_many_cb. The paginated tag purge calls this per page
+ * so an ABANDONED walk leaves behind a tag set containing only the members it
  * never reached -- without it the retained set key is useless, because every
  * retry restarts at cursor 0, re-walks the same pages and never converges.
  * On a COMPLETE walk it is what empties the set, since there is no terminal DEL
@@ -3698,16 +3689,19 @@ ngx_int_t ngx_http_cache_turbo_redis_del_many(ngx_http_cache_turbo_loc_conf_t *c
  * built no set key has nothing to SREM from and the paginated tag walk treats
  * a non-NGX_OK return as "abandon the walk". */
 /*
- * TODO-UNLINK-REPLY-WINDOW: del_many, but AWAITING the server's REPLY.
+ * PERF-1/2, TODO-UNLINK-REPLY-WINDOW: drop many L2 keys in ONE connection and
+ * report the server's REPLY. Pipelines chunked variadic UNLINK commands (each
+ * deletes up to a fixed cap of keys and returns a single integer reply), so a
+ * large tag/all purge does not open one socket per key. Key bytes are copied
+ * into the op pool, so the caller's array need not outlive the call.
  *
- * del_many is fire-and-forget: it reports only whether the UNLINK was LAUNCHED.
- * A delete that leaves the box and then fails at Redis -- a `-ERR`, a
- * connection dropped mid-flight, a read timeout -- is indistinguishable from a
- * success to its caller. For the paginated tag purge that is a data-loss
- * window, not a cosmetic one: tag membership is the ONLY pointer to an L2
- * object, so SREMing a page whose UNLINK silently failed strands a live object
- * that is unreachable by every later purge of that tag and occupies L2 until
- * its own TTL, behind an HTTP reply that claimed the purge succeeded.
+ * Knowing that the UNLINK was LAUNCHED is not enough: one that then fails at
+ * Redis -- a `-ERR`, a connection dropped mid-flight, a read timeout -- would
+ * look like a success to the caller. For the paginated tag purge that is a
+ * data-loss window, not a cosmetic one: tag membership is the ONLY pointer to
+ * an L2 object, so SREMing a page whose UNLINK silently failed strands a live
+ * object that is unreachable by every later purge of that tag and occupies L2
+ * until its own TTL, behind an HTTP reply that claimed the purge succeeded.
  *
  * Returns:
  *   NGX_DONE  - launched; `done` fires EXACTLY ONCE, later, from the event

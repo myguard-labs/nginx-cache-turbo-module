@@ -876,6 +876,7 @@ test_redis_sscan_resume_rearms_read_event(void)
 
     /* Resume the parked walk with a successful page verdict: sscan_advance
      * rotates in the next page and must put the read event back. */
+    op.sscan_key.len = 1;          /* a tag walk has a set key */
     ngx_http_cache_turbo_redis_sscan_resume(&op, NGX_OK);
 
     /* THE assertion this test exists for. */
@@ -921,6 +922,7 @@ test_redis_sscan_resume_rearms_read_event(void)
     CHECK(op.suspended == 1 && read.active == 0,
           "the ready == 0 case must suspend and disarm exactly as the other");
 
+    op.sscan_key.len = 1;          /* a tag walk has a set key */
     ngx_http_cache_turbo_redis_sscan_resume(&op, NGX_OK);
 
     CHECK(ngx_test_add_event_calls == 1,
@@ -1001,6 +1003,7 @@ test_redis_sscan_resume_rearms_read_event(void)
     read.active = 0;
     read.ready = 1;
 
+    op.sscan_key.len = 1;          /* a tag walk has a set key */
     ngx_http_cache_turbo_redis_sscan_resume(&op, NGX_OK);
 
     CHECK(ngx_test_redis_done_calls == 1,
@@ -1437,6 +1440,7 @@ test_redis_sscan_suspended_walk_ignores_stray_events(void)
     ngx_test_members_calls = 0;
     ngx_test_redis_done_calls = 0;
 
+    op.sscan_key.len = 1;          /* a tag walk has a set key */
     ngx_http_cache_turbo_redis_sscan_resume(&op, NGX_ERROR);
 
     CHECK(op.suspended == 0,
@@ -1736,6 +1740,7 @@ test_redis_walk_detach_on_request_teardown(void)
 
     /* ---- EXIT 3: the deferred teardown actually happens at the resume --- */
 
+    op.sscan_key.len = 1;          /* a tag walk has a set key */
     ngx_http_cache_turbo_redis_sscan_resume(&op, NGX_OK);
 
     CHECK(ngx_test_redis_done_calls == 1,
@@ -1787,6 +1792,7 @@ test_redis_walk_detach_on_request_teardown(void)
     op.resume_cursor_buf[0] = '1';
     op.resume_cursor_buf[1] = '7';
 
+    op.sscan_key.len = 1;          /* a tag walk has a set key */
     ngx_http_cache_turbo_redis_sscan_resume(&op, NGX_OK);
 
     CHECK(ngx_test_redis_done_calls == 1,
@@ -3485,6 +3491,7 @@ test_redis_detached_walk_counts_nothing(void)
                   "detaching a suspended walk must defer its teardown");
         }
 
+        op.sscan_key.len = 1;          /* a tag walk has a set key */
         ngx_http_cache_turbo_redis_sscan_resume(&op, NGX_OK);
         CHECK(ngx_test_redis_done_calls == 1 && op.accounted == 1,
               "the resumed walk must end once and latch its accounting");

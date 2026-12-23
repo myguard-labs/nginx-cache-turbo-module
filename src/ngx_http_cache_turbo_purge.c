@@ -641,9 +641,10 @@ ngx_http_cache_turbo_tag_purge_page_settle(
     ngx_uint_t  i;
 
     if (verdict == NGX_OK) {
-        /* #491 moved this count from inside the member loop to after del_many,
-         * so `purged` reflects only pages whose objects were actually removed
-         * rather than pages merely attempted. TODO-UNLINK-REPLY-WINDOW makes
+        /* #491 moved this count from inside the member loop to after the
+         * delete, so `purged` reflects only pages whose objects were actually
+         * removed rather than pages merely attempted.
+         * TODO-UNLINK-REPLY-WINDOW makes
          * that STRICTLY STRONGER and the strengthening is deliberate: `rc` here
          * is the UNLINK's REPLY, so "removed" now means the server acknowledged
          * the delete, not that it was written to a socket. #491's version still
@@ -931,8 +932,8 @@ ngx_http_cache_turbo_tag_purge_complete(ngx_http_request_t *r, void *data,
          * O(1) in page count. Pre-pagination it was one allocation for one
          * (whole-set) delivery and did not matter; now it does.
          *
-         * Destroying it right after del_many is safe because del_many COPIES
-         * the key bytes into its own op pool before returning (encode_into's
+         * Destroying it right after del_many_cb is safe: it COPIES the key
+         * bytes into its own op pool before returning (encode_into's
          * ngx_cpymem). members[] point into the walk's per-page reply buffer,
          * not into this pool, so they are unaffected either way. */
         tmp = ngx_create_pool(ngx_pagesize, r->connection->log);

@@ -6314,29 +6314,14 @@ def test_purge_all_escapes_redis_prefix_glob(ng: Nginx,
     assert s == 200 and "purged" in json.loads(b), \
         f"glob-prefix all-purge failed: {s} {b}"
 
-    # !! The 200 does NOT mean the keys are gone yet. The SCAN loop hands each
-    # page to redis_del_many(), which opens its OWN connection and pipelines
-    # UNLINKs fire-and-forget (redis.c: launch(..., read_drain)); the SCAN loop
-    # never waits for those replies, and smembers_finish() emits this response
-    # as soon as the CURSOR completes. So an UNLINK can still be in flight here.
-    # Asserting EXISTS immediately is a race that only loses on a slow build --
-    # which is why it went red under ASan (instrumented nginx is ~10-20x slower)
-    # while passing every plain run. Poll for absence instead of sampling once.
+    # The walk waits for each page's UNLINK reply before it answers, so a 200
+    # means the matched keys are gone. The polls below only give margin.
     assert wait_for(lambda: redis.cli("-n", "0", "EXISTS", owned) == "0",
                     timeout=10.0), \
         "literal glob-prefix key was not purged (waited 10s after the 200)"
 
-    # !! `owned` disappearing does NOT mean the purge has finished. del_many()
-    # runs ONCE PER SCAN PAGE (redis.c:2584), each opening its own connection,
-    # and there is no completion ordering between them. With the escaping defect
-    # restored, `ct*:*` can put `owned` and `foreign` on DIFFERENT pages -- so a
-    # single EXISTS sample here can observe foreign==1 simply because the page
-    # that would delete it has an UNLINK still in flight, and the cleanup DEL
-    # below then erases the evidence. That is a green run with the regression
-    # present, which is the exact failure mode this whole PR exists to remove.
-    #
-    # So assert the forbidden transition NEVER happens across a drain window
-    # wider than the 250ms redis op timeout, rather than sampling once.
+    # Assert the forbidden transition NEVER happens across a window wider than
+    # the 250ms redis op timeout, rather than sampling once.
     assert not wait_for(lambda: redis.cli("-n", "0", "EXISTS", foreign) == "0",
                         timeout=1.5), \
         "glob prefix widened SCAN and deleted an unrelated key"
@@ -6530,67 +6515,44 @@ def test_scan_walk_page_cap_reports_incomplete(ng: Nginx,
 
 def test_scan_walk_del_many_failure_reports_incomplete(
         ng: Nginx, redis: RedisServer) -> None:
-    """GRIND-C6-READSCAN: read_scan (the ?all=1 whole-keyspace walk) used to
-    discard ngx_http_cache_turbo_redis_del_many()'s return value outright --
-    a page whose UNLINK never LAUNCHED (OOM, armed connect backoff) let the
-    walk carry on to cursor "0" and report a clean purge, even though that
-    page's objects were never dropped from L2.
+    """GRIND-C6-READSCAN: an ?all=1 page whose UNLINK is never sent (OOM,
+    armed connect backoff) must end the walk as incomplete, not as a clean
+    purge over objects that are still in L2.
 
-    This is a narrower fault than the by-tag SSCAN purge's equivalent bug
-    (PR #490): there is no tag set here whose membership gets stripped, so a
-    failed page leaves nothing stranded-and-invisible -- the keys stay
-    enumerable on the next SCAN of the same cursor range. But the response
-    still claimed a complete purge over objects that were never touched,
-    which is the same class of under-reporting AUD-SCAN1 already refuses for
-    the page-cap/deadline/malformed-reply paths. The fix mirrors read_sscan's
-    contract: abandon the walk on a non-OK del_many and report INCOMPLETE.
-
-    Two claims, and the first keeps the second from being vacuous:
-
-      1. NEGATIVE CONTROL -- the same request shape against /_cache_scanwalk
-         (del_many succeeds normally) completes at 200 with no "l2" key. If
-         del_many's return value were still ignored, this would look
-         identical to claim 2's outcome would look under the OLD code (also
-         200) -- so claim 2 is what actually discriminates the fix.
-      2. Against /_cache_scandelfail (cache_turbo_test_scan_del_fail forces
-         every page's del_many to report NGX_ERROR while the SCAN side of the
-         walk keeps talking to a live Redis) the request must NOT report
-         success: 500, "l2":"incomplete". reason is "error" (the same label
-         the other non-abort/non-deadline failure paths use), distinct from
-         "page-cap"/"deadline" so this path is not mistaken for either.
-
-    MUTATION THIS CATCHES: reverting to
-    `ngx_http_cache_turbo_redis_del_many(op->clcf, keys, nkeys);` with the
-    return value discarded makes claim 2 answer 200 with no "l2" key --
-    indistinguishable from claim 1 -- and this test goes red."""
+      1. Control: the same request against /_cache_scanwalk completes at 200
+         with no "l2" key, so claim 2 is what tells the two apart.
+      2. /_cache_scandelfail (cache_turbo_test_scan_del_fail) makes every
+         page's UNLINK fail to launch while SCAN keeps talking to a live
+         Redis: 500, "l2":"incomplete", reason "error" (not "page-cap" or
+         "deadline"), and the keys are still there."""
     redis.cli("-n", "7", "FLUSHDB")
 
-    # 1. control: identical request shape, del_many succeeds for real.
+    # 1. control: identical request shape, the UNLINK is sent for real.
     _scan_fill(redis, 5, "delfail-ctrl")
     s_ok, ok = _scan_purge(ng, "/_cache_scanwalk")
-    assert s_ok == 200, f"control purge with a working del_many failed: {s_ok} {ok}"
+    assert s_ok == 200, f"control purge with a working UNLINK failed: {s_ok} {ok}"
     assert "l2" not in ok, f"control purge reported an L2 problem: {ok}"
     redis.cli("-n", "7", "FLUSHDB")
 
-    # 2. the claim: del_many's launch fails on every page.
+    # 2. the claim: the UNLINK launch fails on every page.
     _scan_fill(redis, 5, "delfail-over")
     s, over = _scan_purge(ng, "/_cache_scandelfail")
     assert s == 500, \
         f"a purge whose UNLINK never launched must not report success: {s} {over}"
     assert over.get("l2") == "incomplete" and over.get("reason") == "error", \
-        f"del_many failure did not disclose the incomplete walk: {over}"
+        f"the failed UNLINK did not disclose the incomplete walk: {over}"
     assert over.get("scan_pages", 0) >= 1, \
         f"walk aborted before consuming even one page: {over}"
     assert isinstance(over.get("purged"), int), \
         f"failure body dropped the L1 purge count: {over}"
 
-    # The walk never dropped anything (del_many always failed to launch), so
+    # The walk never dropped anything (no UNLINK was sent), so
     # every key this fixture wrote must still be present -- proving the
     # INCOMPLETE report is honest, not merely present.
     assert int(redis.cli("-n", "7", "EVAL",
                          "return #redis.call('KEYS','ctscan:delfail-over:*')",
                          "0") or 0) == 5, \
-        "del_many-failure purge unexpectedly removed keys it never UNLINKed"
+        "a purge without UNLINK unexpectedly removed keys it never UNLINKed"
 
     redis.cli("-n", "7", "FLUSHDB")
 
@@ -8040,14 +8002,16 @@ def _sscan_walk_abort_site(redis: RedisServer,
     )
 
 
-def _scan_walk_abort_site(redis: RedisServer) -> AbortSite:
+def _scan_walk_abort_site(redis: RedisServer,
+                          timeout: str = "2s") -> AbortSite:
     """SCAN all-purge walk: POST ?all=1 on an admin location. redis_scan_del()
     takes r->main->count++ and walk_finish() resumes, as for SSCAN.
 
     An all-purge empties the whole prefix, so each request's keys are written
     when its anchor is built, not up front: a later request would otherwise walk
-    an empty keyspace. One page: SELECT, SCAN, answer; the page's UNLINK goes
-    out on a second op connection, with its own SELECT, after the answer.
+    an empty keyspace. One page: SCAN on one op connection, then the page's
+    UNLINK on a second, which the walk waits for before it answers. Both
+    connections open with SELECT.
     """
     def db(*args: str) -> str:
         return redis.cli("-n", ABORT_SCAN_DB, *args)
@@ -8058,8 +8022,9 @@ def _scan_walk_abort_site(redis: RedisServer) -> AbortSite:
         return WalkAnchor(
             rig.proxy,
             [_resp("SELECT", ABORT_SCAN_DB),
-             _resp_args("SCAN", "0", "MATCH", f"{ABORT_SCAN_PREFIX}*")],
-            sends=[2, 1, 1], trailing=[b"$6\r\nUNLINK\r\n"])
+             _resp_args("SCAN", "0", "MATCH", f"{ABORT_SCAN_PREFIX}*"),
+             b"$6\r\nUNLINK\r\n"],
+            sends=[2, 1, 1])
 
     def verify(rig: AbortRig, uri: str, status: int, body: bytes) -> None:
         assert status == 200, f"{uri}: status {status} {body!r}"
@@ -8081,7 +8046,8 @@ def _scan_walk_abort_site(redis: RedisServer) -> AbortSite:
         method="POST",
         target=lambda uri: "/_ab_scan?all=1",
         verify=verify,
-        server_extra=_walk_admin("/_ab_scan", ABORT_SCAN_DB, ABORT_SCAN_PREFIX),
+        server_extra=_walk_admin("/_ab_scan", ABORT_SCAN_DB, ABORT_SCAN_PREFIX,
+                                 timeout),
     )
 
 
@@ -8558,6 +8524,14 @@ def test_l2_shutdown_redis_purge_walk_own_timeout(
     # then serve a purge and a GET and quit gracefully with no open socket.
     run_walk_timeout_test(
         ng, _sscan_walk_abort_site(redis, timeout=walk_timeout_ms()))
+
+
+def test_l2_shutdown_redis_purge_all_own_timeout(
+        ng: Nginx, origin: Origin, redis: RedisServer) -> None:
+    # CT1222W-PURGE-KEY-L2-FAIL: the same for an ?all=1 walk suspended on a
+    # page's UNLINK: a reload frees the request while the reply is held.
+    run_walk_timeout_test(
+        ng, _scan_walk_abort_site(redis, timeout=walk_timeout_ms()))
 
 
 def test_l2_shutdown_memcached_get_http1(

@@ -451,6 +451,16 @@ static void ngx_http_cache_turbo_redis_sscan_resume(void *opaque, ngx_int_t rc);
 static void ngx_http_cache_turbo_redis_sscan_advance(
     ngx_http_cache_turbo_redis_op_t *op, ngx_str_t cursor);
 
+/* sscan_resume takes this for an ?all=1 SCAN walk (no tag key). No case here
+ * drives one, so reaching it is a test fault. */
+static void
+ngx_http_cache_turbo_redis_scan_advance(ngx_http_cache_turbo_redis_op_t *op,
+    ngx_str_t cursor)
+{
+    (void) op; (void) cursor;
+    abort();
+}
+
 /* NIT-E: forced ngx_del_event failure; NGX_OK (the reset default) disables. */
 extern ngx_int_t   ngx_test_del_event_result;
 /* GRIND-C7: the re-arm oracle. ngx_test_add_event_calls counts genuine

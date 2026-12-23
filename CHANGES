@@ -20,6 +20,11 @@ Changes with the nginx-cache-turbo-module (unreleased)
        so the page was not refreshed again until cache_turbo_lock_ttl ran
        out. The lock is now given back.
 
+    *) Bugfix: POST ?all=1 on the admin endpoint answered 200 although Redis
+       refused to delete the keys (an ACL user without UNLINK, a read-only
+       replica). It now waits for Redis to answer each delete and answers 500
+       with "l2":"incomplete" when one is refused, lost or timed out.
+
     *) Bugfix: a client connection could stop answering after a stale page
        was served, when the background refresh of that page ended in another
        location (error_page or X-Accel-Redirect). The answer of such a

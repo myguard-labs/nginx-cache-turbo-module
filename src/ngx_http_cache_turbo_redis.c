@@ -197,8 +197,8 @@ typedef struct {
     /* AUD-SCAN1: pool the reply buffer (and, on the SCAN walk, everything else
      * that only has to live for one page) is allocated from. It is op->pool for
      * every op except scan_del, where it is a per-page pool that is destroyed
-     * once del_many has copied the page's keys out. Without that the whole walk
-     * accumulated in op->pool: a keys array and a rebuilt SCAN command per
+     * once del_many_cb has copied the page's keys out. Without that the whole
+     * walk accumulated in op->pool: a keys array and a rebuilt SCAN command per
      * page, plus a reply buffer that only ever doubled — bounded per page, but
      * never released until the walk ended. */
     ngx_pool_t                  *rpool;
@@ -1652,11 +1652,11 @@ failed:
  * until every key is covered. Each chunk is one command producing one reply, so
  * read_drain frames `emitted` of them (STAB-1 expected_replies).
  *
- * Factored out of del_many (TODO-REDIS-PAGINATION) so the SSCAN tag walk can
- * also emit `SREM <tagkey> <members...>` per page without a second copy of the
- * chunking, sizing and launch dance. `lead` is the fixed prefix ("UNLINK", or
- * "SREM" + the set key); keys are appended after it. Key bytes are copied by
- * encode_into, so the caller's arrays need not outlive the call.
+ * Shared by del_many_cb and srem_many (TODO-REDIS-PAGINATION) so the SSCAN tag
+ * walk can also emit `SREM <tagkey> <members...>` per page without a second
+ * copy of the chunking, sizing and launch dance. `lead` is the fixed prefix
+ * ("UNLINK", or "SREM" + the set key); keys are appended after it. Key bytes
+ * are copied by encode_into, so the caller's arrays need not outlive the call.
  *
  * `keep_empty` decides what a zero-length element means. For UNLINK it is
  * garbage and is dropped, because "" is not a key anything could have stored.
@@ -1797,33 +1797,16 @@ ngx_http_cache_turbo_redis_cmd_many(ngx_http_cache_turbo_loc_conf_t *clcf,
 }
 
 
-ngx_int_t
-ngx_http_cache_turbo_redis_del_many(ngx_http_cache_turbo_loc_conf_t *clcf,
-    ngx_str_t *keys, ngx_uint_t nkeys)
-{
-    ngx_str_t  lead[1];
-
-    lead[0].data = (u_char *) "UNLINK";
-    lead[0].len = sizeof("UNLINK") - 1;
-
-    /* Fire-and-forget: a launch and a nothing-to-send are both success. */
-    return ngx_http_cache_turbo_redis_cmd_many(clcf, lead, 1, keys, nkeys, 0,
-                                               NULL, 0, NULL) == NGX_ERROR
-               ? NGX_ERROR : NGX_OK;
-}
-
-
 /*
- * TODO-UNLINK-REPLY-WINDOW: del_many, but AWAITING the server's reply.
+ * TODO-UNLINK-REPLY-WINDOW: UNLINK many keys and report the server's reply.
  *
- * del_many is fire-and-forget: it reports only whether the UNLINK was LAUNCHED.
- * A delete that leaves the box and then fails at Redis -- a `-ERR`, a
- * connection dropped mid-flight, a read timeout -- is indistinguishable from a
- * success to its caller. For the paginated tag purge that is a data-loss
- * window, not a cosmetic one: tag membership is the ONLY pointer to an L2
- * object, so SREMing a page whose UNLINK silently failed strands a live object
- * that is unreachable by every later purge of that tag and occupies L2 until
- * its own TTL, behind an HTTP reply that claimed the purge succeeded.
+ * Knowing that the UNLINK was LAUNCHED is not enough: one that then fails at
+ * Redis -- a `-ERR`, a connection dropped mid-flight, a read timeout -- would
+ * look like a success to the caller. For the paginated tag purge that is a
+ * data-loss window, not a cosmetic one: tag membership is the ONLY pointer to
+ * an L2 object, so SREMing a page whose UNLINK silently failed strands a live
+ * object that is unreachable by every later purge of that tag and occupies L2
+ * until its own TTL, behind an HTTP reply that claimed the purge succeeded.
  *
  * `done` is invoked EXACTLY ONCE, later and from the event loop, with NGX_OK
  * only when every pipelined reply framed cleanly and none was a RESP error.
@@ -1937,7 +1920,7 @@ ngx_http_cache_turbo_redis_srem_done(void *data, ngx_int_t rc)
 
 /*
  * TODO-REDIS-PAGINATION: drop `members` from the set `setkey`, pipelined and
- * chunked exactly like del_many.
+ * chunked exactly like del_many_cb.
  *
  * The SSCAN tag walk needs this for one reason: an ABANDONED walk keeps the tag
  * set key so the purge stays retryable, but retaining the key is worthless if
@@ -2674,10 +2657,12 @@ ngx_http_cache_turbo_redis_scan_del(ngx_http_request_t *r,
      * walk_finish into cb(r, ...) + ngx_http_finalize_request(r, rc) on it: a
      * use-after-free.
      *
-     * Unlike the SSCAN walk this one has no *leak* arm to close: the SCAN-del
-     * walk has no per-page awaited sub-operation, so it never suspends, and
-     * walk_detach's unsuspended arm tears it down inline. That is the only
-     * state this walk can be detached in.
+     * While a page's UNLINK is in flight the walk is suspended, and the
+     * UNLINK's completion holds the op. walk_detach then leaves the op alone
+     * and sscan_resume frees it when that completion runs, which it always
+     * does. The completion's data lives in the UNLINK op's pool, not in
+     * r->pool, so it needs no mirror like the tag purge's. At any other time
+     * walk_detach frees the op at once.
      *
      * Registering it before the launch is deliberate: a failed launch reaches
      * op_fail -> walk_finish, which would otherwise leave a cleanup pointing at
@@ -2783,7 +2768,7 @@ ngx_http_cache_turbo_redis_sscan_cmd(ngx_pool_t *pool, ngx_str_t *tagkey,
  * SCAN_MAX_PAGES cap, the scan_deadline wall-clock ceiling with the
  * signed-difference msec-wrap idiom, resumable frame_scan/parse_scan framing)
  * with two differences: the command is SSCAN over one key rather than SCAN over
- * the keyspace, and the per-page action is the CALLER'S, not del_many. The
+ * the keyspace, and the per-page action is the CALLER'S, not an UNLINK. The
  * callback is therefore invoked once PER PAGE with that page's members and
  * walk==NULL, then exactly once at the end with no members and walk!=NULL:
  * accumulating every page's members to hand over in one final call would
@@ -4364,39 +4349,26 @@ ngx_http_cache_turbo_redis_parse_scan(ngx_http_cache_turbo_redis_op_t *op,
 
 
 /*
- * SCAN reply reader: accumulate, parse one [cursor, keys] page, DEL every key,
- * then either finish (cursor back to "0") or post the write event to issue the
- * next SCAN with the returned cursor. Posting (not recursing) keeps the stack
- * bounded for an arbitrarily large keyspace.
+ * Go on after a SCAN page whose keys are gone from Redis, given the cursor that
+ * came with it: finish at cursor "0", at the page cap or at the deadline, else
+ * send the next SCAN. read_scan calls this directly when the page held no keys;
+ * sscan_resume calls it once Redis has confirmed the page's UNLINK.
  *
- * AUD-SCAN1: the stack was bounded, the POOL was not. Each page is now owned by
- * its own pool (op->rpool), rotated here: the next SCAN command and the next
- * reply buffer are allocated from a FRESH pool and the previous one is then
- * destroyed, so the walk's live allocation is O(1) in page count instead of
- * accumulating a keys array, a rebuilt command and a never-shrinking reply
- * buffer per page for the entire keyspace. Two orderings make that safe, both
- * already relied on before this change: del_many copies the page's keys before
- * we move on, and scan_cmd/encode copies the cursor bytes (which point into the
- * OLD reply buffer) into the new command — so the new command is built first
- * and the old pool destroyed only afterwards.
+ * sscan_advance is the same step for the tag walk, which sends another command
+ * and counts its pages there. read_scan counts this walk's pages, because a
+ * page whose UNLINK fails counts too.
  *
- * The walk is also bounded by SCAN_MAX_PAGES. Reaching it abandons the walk and
- * reports the purge INCOMPLETE; it must never look like a completed purge.
+ * `cursor` may point into op->rbuf: scan_cmd copies it before the buffer goes.
  */
 static void
-ngx_http_cache_turbo_redis_read_scan(ngx_event_t *rev)
+ngx_http_cache_turbo_redis_scan_advance(
+    ngx_http_cache_turbo_redis_op_t *op, ngx_str_t cursor)
 {
-    ngx_str_t                         cursor, *keys;
-    ngx_uint_t                        nkeys, max_pages;
-    ngx_int_t                         rc;
-    ngx_buf_t                        *send;
-    u_char                           *rbuf;
-    ngx_pool_t                       *np, *old;
-    ngx_connection_t                 *c;
-    ngx_http_cache_turbo_redis_op_t  *op;
-
-    c = rev->data;
-    op = c->data;
+    ngx_uint_t         max_pages;
+    ngx_buf_t         *send;
+    u_char            *rbuf;
+    ngx_pool_t        *np, *old;
+    ngx_connection_t  *c = op->peer.connection;
 
     max_pages = NGX_HTTP_CACHE_TURBO_REDIS_SCAN_MAX_PAGES;
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
@@ -4406,7 +4378,194 @@ ngx_http_cache_turbo_redis_read_scan(ngx_event_t *rev)
     {
         max_pages = (ngx_uint_t) op->clcf->test_scan_max_pages;
     }
+
+    /* S231-L2-SCANTIME: hold this page boundary so the deadline check
+     * below is reachable regardless of runner speed. Placed BEFORE the
+     * cursor==0 completion return on purpose: that return is what makes
+     * the deadline unreachable on a walk that finishes, so the hold has to
+     * precede it to bound a walk of any size. ngx_current_msec is the
+     * CACHED clock, so this also forces the event loop's time to advance
+     * across the walk. 0/unset = no hold. */
+    if (op->clcf->test_scan_page_hold_ms > 0) {
+        ngx_msleep((ngx_msec_t) op->clcf->test_scan_page_hold_ms);
+        ngx_time_update();
+    }
 #endif
+
+    if (cursor.len == 1 && cursor.data[0] == '0') {
+        /* whole keyspace walked: emit the response via the callback */
+        op->scan_status = NGX_OK;
+        ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
+        return;
+    }
+
+    if (op->scan_pages >= max_pages) {
+        /* Non-termination guard: a server that never hands back cursor "0"
+         * would otherwise walk forever (the per-page read timeout does not
+         * bound the walk — each page's write re-arms it). Abandon, and let
+         * the callback report the purge INCOMPLETE. Truncating silently
+         * would swap a memory bug for a correctness bug. */
+        ngx_log_error(NGX_LOG_ERR, c->log, 0,
+                      "cache_turbo: L2 all-purge abandoned after %ui SCAN "
+                      "pages without the cursor returning to 0; purge is "
+                      "INCOMPLETE", op->scan_pages);
+        op->scan_status = NGX_ABORT;
+        ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
+        return;
+    }
+
+    /* S231-L2-SCANTIME: wall-clock ceiling on the WHOLE walk, checked here
+     * alongside the page cap. The page cap is a memory guard; this is the
+     * time guard — each page's read re-arms redis_timeout, so a server
+     * that always returns a non-zero cursor just under that timeout
+     * otherwise parks the request for up to SCAN_MAX_PAGES pages (hours).
+     * ngx_current_msec wraps, so compare with the signed-difference idiom,
+     * never a plain '>'. 0 = disabled (page-cap only, legacy behaviour). */
+    if (op->clcf->redis_scan_deadline > 0
+        && (ngx_msec_int_t) (ngx_current_msec
+                              - (op->scan_start
+                                 + op->clcf->redis_scan_deadline)) > 0)
+    {
+        ngx_log_error(NGX_LOG_ERR, c->log, 0,
+                      "cache_turbo: L2 all-purge abandoned after %ui SCAN "
+                      "pages, wall-clock deadline %Mms exceeded; purge is "
+                      "INCOMPLETE", op->scan_pages,
+                      op->clcf->redis_scan_deadline);
+        op->scan_status = NGX_ABORT;
+        op->scan_deadline_hit = 1;
+        ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
+        return;
+    }
+
+    /* Issue the next SCAN with the returned cursor, out of a FRESH page
+     * pool. encode copies the cursor bytes (which point into the old rbuf)
+     * into the new send buffer, so the old pool is safe to drop right
+     * after — and must be dropped, or the walk grows without bound. */
+    np = ngx_create_pool(ngx_pagesize, ngx_cycle->log);
+    if (np == NULL) {
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+        ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
+        return;
+    }
+
+    send = ngx_http_cache_turbo_redis_scan_cmd(np, op->clcf, &cursor);
+    rbuf = send ? ngx_pnalloc(np,
+                ngx_min(ngx_pagesize * 4, op->reply_max)) : NULL;
+    if (rbuf == NULL) {
+        ngx_destroy_pool(np);
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+        ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
+        return;
+    }
+
+    old = op->rpool;
+    op->rpool = np;
+    op->send = send;
+    op->command = send;                /* old buffer dies with `old` */
+    op->rbuf = rbuf;
+    op->rcap = ngx_min(ngx_pagesize * 4, op->reply_max);
+    op->rlen = 0;
+    /* S231-L2-FRAMEQUAD part 4: frame_off/frame_remain/frame_depth are
+     * resume state indexed into the OLD op->rbuf being replaced right
+     * here. Carrying them forward would resume the next page's frame
+     * walk at a byte offset and element-remaining count that belong to a
+     * buffer this SCAN page never even wrote -- reset before the new
+     * page's first fill() so read_scan's next frame_scan() call starts a
+     * fresh walk exactly like a brand-new op would. */
+    op->frame_off = 0;
+    op->frame_depth = 0;
+    ngx_destroy_pool(old);
+
+    /* The wait for the UNLINK took the read event off the poller. `ready` is
+     * still set from the page just read, and ngx_handle_read_event adds nothing
+     * while it is: see sscan_advance. Without a wait the event is still active
+     * and this changes nothing. */
+    c->read->ready = 0;
+
+    if (ngx_handle_read_event(c->read, 0) != NGX_OK) {
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
+        ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
+        return;
+    }
+
+    ngx_post_event(c->write, &ngx_posted_events);
+}
+
+
+/*
+ * Completion of a SCAN page's UNLINK. `data` holds the walk op and lives in the
+ * UNLINK op's pool, so it is valid even when the request is gone. The walk op
+ * is too: walk_detach leaves a suspended walk for sscan_resume to free.
+ */
+static void
+ngx_http_cache_turbo_redis_scan_unlinked(void *data, ngx_int_t rc)
+{
+    ngx_http_cache_turbo_redis_op_t  *op;
+
+    op = *(ngx_http_cache_turbo_redis_op_t **) data;
+
+    if (rc != NGX_OK && !op->detached) {
+        ngx_log_error(NGX_LOG_ERR, op->peer.connection->log, 0,
+                      "cache_turbo: L2 all-purge abandoned at SCAN page "
+                      "%ui: redis did not confirm the UNLINK; purge is "
+                      "INCOMPLETE", op->scan_pages);
+    }
+
+    ngx_http_cache_turbo_redis_sscan_resume(op, rc);
+}
+
+
+/*
+ * SCAN reply reader: accumulate, parse one [cursor, keys] page, UNLINK its
+ * keys and wait for the reply. scan_advance then finishes (cursor back to "0")
+ * or posts the write event to issue the next SCAN with the returned cursor.
+ * Posting (not recursing) keeps the stack bounded for an arbitrarily large
+ * keyspace.
+ *
+ * AUD-SCAN1: the stack was bounded, the POOL was not. Each page is now owned
+ * by its own pool (op->rpool), rotated in scan_advance: the next SCAN command
+ * and the next reply buffer are allocated from a FRESH pool and the previous
+ * one is then destroyed, so the walk's live allocation is O(1) in page count
+ * instead of accumulating a keys array, a rebuilt command and a
+ * never-shrinking reply buffer per page for the entire keyspace. Two orderings
+ * make that safe, both already relied on before this change: del_many_cb
+ * copies the page's keys before we move on, and scan_cmd/encode copies the
+ * cursor bytes (which point into the OLD reply buffer) into the new command —
+ * so the new command is built first and the old pool destroyed only
+ * afterwards.
+ *
+ * The walk is also bounded by SCAN_MAX_PAGES. Reaching it abandons the walk and
+ * reports the purge INCOMPLETE; it must never look like a completed purge.
+ */
+static void
+ngx_http_cache_turbo_redis_read_scan(ngx_event_t *rev)
+{
+    ngx_str_t                         cursor, *keys;
+    ngx_uint_t                        nkeys;
+    ngx_int_t                         rc;
+    void                             *done_data;
+    ngx_connection_t                 *c;
+    ngx_http_cache_turbo_redis_op_t  *op;
+
+    c = rev->data;
+    op = c->data;
+
+    /* The page's UNLINK is in flight and holds this op: only sscan_resume may
+     * go on with the walk or end it. The connection is disarmed for that time,
+     * but ngx_del_event can refuse, so an event can still get here. Same rule
+     * as in read_sscan, which has the details. */
+    if (op->suspended) {
+        if (rev->timedout) {
+            rev->timedout = 0;
+            op->resume_doomed = 1;
+            ngx_http_cache_turbo_l2_reason(op,
+                NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT);
+        }
+        return;
+    }
 
     if (rev->timedout) {
         ngx_log_error(NGX_LOG_INFO, c->log, NGX_ETIMEDOUT,
@@ -4457,51 +4616,36 @@ ngx_http_cache_turbo_redis_read_scan(ngx_event_t *rev)
         }
 
         /* PERF-1: drop the whole page in one pipelined UNLINK connection rather
-         * than a fresh fire-and-forget connection per key (an FD/timer storm on
-         * a large keyspace). Keys point into rbuf; del_many copies them before
-         * the next SCAN resets rbuf.
+         * than a fresh connection per key (an FD/timer storm on a large
+         * keyspace). Keys point into rbuf; del_many_cb copies them.
          *
-         * There is no tag set here (this is the whole-keyspace ?all=1 walk,
-         * not the by-tag SSCAN walk), so a page whose UNLINK never launched
-         * strands nothing invisible -- the keys stay enumerable on the next
-         * SCAN of this same cursor range. But letting the walk carry on to
-         * cursor "0" would still report a clean purge over objects that were
-         * never dropped, which is exactly the under-reporting AUD-SCAN1
-         * already refuses for the page-cap/deadline/malformed-reply paths.
-         * Mirror read_sscan's contract: abandon the walk and let the terminal
-         * callback report INCOMPLETE rather than clean. scan_status is
-         * already NGX_ERROR here (it only becomes NGX_OK at cursor "0"). */
+         * The walk waits for the reply before it goes on. A read-only replica
+         * or a user without +unlink answers every SCAN and refuses every
+         * UNLINK, so walking on to cursor "0" would report a clean purge with
+         * all of L2 still there. A page that was not dropped ends the walk as
+         * INCOMPLETE: scan_status is NGX_ERROR until cursor "0". */
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
     && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
-        /* GRIND-C6-READSCAN: force this page's del_many to report failure
-         * deterministically, without taking Redis down (which would also
-         * kill the SCAN side of the walk and prove nothing about this
-         * specific branch). Skip the real call rather than launch-then-
-         * override: del_many's UNLINK is fire-and-forget over a live
-         * connection, so calling it for real and only overwriting the
-         * return value would still delete every key in this page while
-         * claiming the walk never dropped them -- exactly the dishonesty
-         * this fault is meant to simulate, not exempt itself from. */
+        /* GRIND-C6-READSCAN: report a launch failure for this page without
+         * taking Redis down, which would also end the SCAN side of the walk.
+         * The real call is skipped, not overridden: the UNLINK would still
+         * delete the page's keys. */
         if (op->clcf->test_scan_del_fail) {
             rc = NGX_ERROR;
-        } else {
-            rc = ngx_http_cache_turbo_redis_del_many(op->clcf, keys, nkeys);
-        }
-#else
-        rc = ngx_http_cache_turbo_redis_del_many(op->clcf, keys, nkeys);
+        } else
 #endif
+        {
+            rc = ngx_http_cache_turbo_redis_del_many_cb(op->clcf, keys, nkeys,
+                     ngx_http_cache_turbo_redis_scan_unlinked, sizeof(op),
+                     &done_data);
+        }
 
-        /* The SCAN side of this page DID land (we have a parsed cursor/keys
-         * reply in hand) even when del_many's launch failed, so this page
-         * counts toward scan_pages either way. Without this the very first
-         * page's del_many failure reports walk->pages == 0 at walk_finish,
-         * which admin.c's all_purge_complete() reads as "the walk never
-         * ran" (l2:"unavailable") rather than "it ran and stopped early"
-         * (l2:"incomplete") -- a milder, wrong report for a purge that DID
-         * enumerate a page and then fail to drop it. */
+        /* This page was read, so it counts even when its UNLINK fails. With 0
+         * pages all_purge_complete() reports "unavailable" (the walk never
+         * ran), which is wrong for a walk that stopped here. */
         op->scan_pages++;
 
-        if (rc != NGX_OK) {
+        if (rc == NGX_ERROR) {
             ngx_log_error(NGX_LOG_ERR, c->log, 0,
                           "cache_turbo: L2 all-purge abandoned at SCAN page "
                           "%ui: UNLINK never launched; purge is INCOMPLETE",
@@ -4510,109 +4654,41 @@ ngx_http_cache_turbo_redis_read_scan(ngx_event_t *rev)
             return;
         }
 
-
-#if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
-    && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
-        /* S231-L2-SCANTIME: hold this page boundary so the deadline check
-         * below is reachable regardless of runner speed. Placed BEFORE the
-         * cursor==0 completion return on purpose: that return is what makes
-         * the deadline unreachable on a walk that finishes, so the hold has to
-         * precede it to bound a walk of any size. ngx_current_msec is the
-         * CACHED clock, so this also forces the event loop's time to advance
-         * across the walk. 0/unset = no hold. */
-        if (op->clcf->test_scan_page_hold_ms > 0) {
-            ngx_msleep((ngx_msec_t) op->clcf->test_scan_page_hold_ms);
-            ngx_time_update();
-        }
-#endif
-
-        if (cursor.len == 1 && cursor.data[0] == '0') {
-            /* whole keyspace walked: emit the response via the callback */
-            op->scan_status = NGX_OK;
-            ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
+        if (rc == NGX_OK) {                /* no keys on this page */
+            ngx_http_cache_turbo_redis_scan_advance(op, cursor);
             return;
         }
 
-        if (op->scan_pages >= max_pages) {
-            /* Non-termination guard: a server that never hands back cursor "0"
-             * would otherwise walk forever (the per-page read timeout does not
-             * bound the walk — each page's write re-arms it). Abandon, and let
-             * the callback report the purge INCOMPLETE. Truncating silently
-             * would swap a memory bug for a correctness bug. */
+        /* NGX_DONE: scan_unlinked will run once, from a later event, and holds
+         * this op until then. So from here on nothing may free the op: a fault
+         * is noted in resume_doomed and sscan_resume ends the walk. */
+        *(ngx_http_cache_turbo_redis_op_t **) done_data = op;
+        op->suspended = 1;
+
+        /* First of all take the read timer and event away: they would call
+         * this function during the wait. */
+        if (ngx_http_cache_turbo_redis_walk_disarm_conn(c) != NGX_OK) {
             ngx_log_error(NGX_LOG_ERR, c->log, 0,
-                          "cache_turbo: L2 all-purge abandoned after %ui SCAN "
-                          "pages without the cursor returning to 0; purge is "
-                          "INCOMPLETE", op->scan_pages);
-            op->scan_status = NGX_ABORT;
-            ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
+                          "cache_turbo: L2 all-purge abandoned: the SCAN "
+                          "connection could not be disarmed for the wait; "
+                          "purge is INCOMPLETE");
+            op->resume_doomed = 1;
             return;
         }
 
-        /* S231-L2-SCANTIME: wall-clock ceiling on the WHOLE walk, checked here
-         * alongside the page cap. The page cap is a memory guard; this is the
-         * time guard — each page's read re-arms redis_timeout, so a server
-         * that always returns a non-zero cursor just under that timeout
-         * otherwise parks the request for up to SCAN_MAX_PAGES pages (hours).
-         * ngx_current_msec wraps, so compare with the signed-difference idiom,
-         * never a plain '>'. 0 = disabled (page-cap only, legacy behaviour). */
-        if (op->clcf->redis_scan_deadline > 0
-            && (ngx_msec_int_t) (ngx_current_msec
-                                  - (op->scan_start
-                                     + op->clcf->redis_scan_deadline)) > 0)
-        {
+        /* A real cursor is a decimal u64. Refuse a longer one: cut short it
+         * would be a different cursor. */
+        if (cursor.len > sizeof(op->resume_cursor_buf)) {
             ngx_log_error(NGX_LOG_ERR, c->log, 0,
-                          "cache_turbo: L2 all-purge abandoned after %ui SCAN "
-                          "pages, wall-clock deadline %Mms exceeded; purge is "
-                          "INCOMPLETE", op->scan_pages,
-                          op->clcf->redis_scan_deadline);
-            op->scan_status = NGX_ABORT;
-            op->scan_deadline_hit = 1;
-            ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
+                          "cache_turbo: L2 all-purge abandoned: SCAN cursor of "
+                          "%uz bytes is not a cursor", cursor.len);
+            op->resume_doomed = 1;
             return;
         }
 
-        /* Issue the next SCAN with the returned cursor, out of a FRESH page
-         * pool. encode copies the cursor bytes (which point into the old rbuf)
-         * into the new send buffer, so the old pool is safe to drop right
-         * after — and must be dropped, or the walk grows without bound. */
-        np = ngx_create_pool(ngx_pagesize, ngx_cycle->log);
-        if (np == NULL) {
-            ngx_http_cache_turbo_l2_reason(op,
-                NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
-            ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
-            return;
-        }
-
-        send = ngx_http_cache_turbo_redis_scan_cmd(np, op->clcf, &cursor);
-        rbuf = send ? ngx_pnalloc(np,
-                    ngx_min(ngx_pagesize * 4, op->reply_max)) : NULL;
-        if (rbuf == NULL) {
-            ngx_destroy_pool(np);
-            ngx_http_cache_turbo_l2_reason(op,
-                NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER);
-            ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
-            return;
-        }
-
-        old = op->rpool;
-        op->rpool = np;
-        op->send = send;
-        op->command = send;                /* old buffer dies with `old` */
-        op->rbuf = rbuf;
-        op->rcap = ngx_min(ngx_pagesize * 4, op->reply_max);
-        op->rlen = 0;
-        /* S231-L2-FRAMEQUAD part 4: frame_off/frame_remain/frame_depth are
-         * resume state indexed into the OLD op->rbuf being replaced right
-         * here. Carrying them forward would resume the next page's frame
-         * walk at a byte offset and element-remaining count that belong to a
-         * buffer this SCAN page never even wrote -- reset before the new
-         * page's first fill() so read_scan's next frame_scan() call starts a
-         * fresh walk exactly like a brand-new op would. */
-        op->frame_off = 0;
-        op->frame_depth = 0;
-        ngx_destroy_pool(old);
-
-        ngx_post_event(c->write, &ngx_posted_events);
+        ngx_memcpy(op->resume_cursor_buf, cursor.data, cursor.len);
+        op->resume_cursor.data = op->resume_cursor_buf;
+        op->resume_cursor.len = cursor.len;
         return;
     }
 }
@@ -4625,7 +4701,7 @@ ngx_http_cache_turbo_redis_read_scan(ngx_event_t *rev)
  * back to "0") or post the write event to issue the next SSCAN.
  *
  * TODO-REDIS-PAGINATION. This is read_scan's structure with the per-page action
- * delegated to the caller instead of being del_many: see redis_sscan() above
+ * delegated to the caller instead of being del_many_cb: see redis_sscan() above
  * for why the members are consumed PER PAGE rather than accumulated (an
  * accumulating walk is the unbounded buffer this replaced SMEMBERS to remove),
  * and for the weakened completeness contract that follows from SSCAN.
@@ -4845,7 +4921,7 @@ ngx_http_cache_turbo_redis_walk_detach(void *data)
  * rotation, so there is exactly one copy of them.
  *
  * ⚠ This is the SSCAN walk's advance and issues sscan_cmd against
- * op->sscan_key. The SCAN-del keyspace walk keeps its own copy in read_scan and
+ * op->sscan_key. The SCAN-del keyspace walk has its own, scan_advance, and
  * must NOT be routed here: the two walks differ in the command they re-issue,
  * and sending SCAN on a tag-purge connection would walk the whole keyspace
  * instead of the tag set.
@@ -5013,7 +5089,9 @@ ngx_http_cache_turbo_redis_sscan_advance(
 
 
 /*
- * TODO-UNLINK-REPLY-WINDOW: resume a walk suspended by its page callback.
+ * TODO-UNLINK-REPLY-WINDOW: resume a walk suspended by its page callback, or
+ * the ?all=1 walk suspended by read_scan. What follows is written for the tag
+ * walk; the ?all=1 walk has no members to SREM and no tag key to keep.
  *
  * `rc` is the callback's verdict on the page it was still handling when it
  * returned NGX_AGAIN: NGX_OK if the page is now fully handled (its UNLINK was
@@ -5065,6 +5143,11 @@ ngx_http_cache_turbo_redis_sscan_resume(void *opaque, ngx_int_t rc)
          * implicitly is how a later edit turns a failed purge into a 200. */
         op->scan_status = NGX_ERROR;
         ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
+        return;
+    }
+
+    if (op->sscan_key.len == 0) {          /* the ?all=1 walk has no set key */
+        ngx_http_cache_turbo_redis_scan_advance(op, op->resume_cursor);
         return;
     }
 
@@ -5188,7 +5271,7 @@ ngx_http_cache_turbo_redis_read_sscan(ngx_event_t *rev)
         /* Drop this page NOW. walk == NULL marks it a page delivery: the
          * callback purges and returns NGX_DONE without touching the response.
          * Members point into op->rbuf and must not outlive this call, exactly
-         * as del_many's keys must not outlive read_scan's.
+         * as del_many_cb's keys must not outlive read_scan's.
          *
          * NGX_ERROR means the callback could NOT drop this page (only an
          * allocation failure can cause that). Abandon the walk rather than

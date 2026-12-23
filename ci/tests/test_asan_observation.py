@@ -111,9 +111,10 @@ import test_runtime_base as base
 # The Expires tests add 5: 749 -> 754 and 441 -> 446.
 # The purge tests for a failed L2 delete: 754 -> 756 and 446 -> 446.
 # The purge tests for a failed L2 delete: 756 -> 768 and 446 -> 446.
+# The purge tests for a failed L2 delete: 768 -> 773 and 446 -> 446.
 ROSTER = {
-    "count": 768,
-    "sha256": "61da5fe8e4380d323837f1cb4967026af05859b719903ad14726af4eab00e0ce",
+    "count": 773,
+    "sha256": "d1990e9476c2df60127823991d369bff5fb678a8f112510dcfaf8796a4b17559",
 }
 # CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-446, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.
