@@ -2594,8 +2594,18 @@ def test_cold_lock_off_stampedes(ng: Nginx, origin: Origin) -> None:
     not some other serialisation)."""
     uri = "/coldoff/sf"
     base = origin.hits
-    with concurrent.futures.ThreadPoolExecutor(max_workers=40) as pool:
-        results = list(pool.map(lambda _: fetch(ng.port, uri), range(40)))
+
+    # Start all readers together. A reader that arrives after the first fill is a
+    # HIT, so slowly starting threads would hide the stampede this test counts.
+    readers = 40
+    barrier = threading.Barrier(readers)
+
+    def _burst_reader(_i: int) -> tuple[int, bytes, dict]:
+        barrier.wait()
+        return fetch(ng.port, uri)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=readers) as pool:
+        results = list(pool.map(_burst_reader, range(readers)))
     assert {r[0] for r in results} == {200}, \
         f"cold(off) burst returned {set(r[0] for r in results)}"
     regens = origin.hits - base

@@ -13,6 +13,9 @@ ngx_uint_t         ngx_test_store_stored;
 u_char            *ngx_test_store_data;
 unsigned           ngx_test_store_calls;
 ngx_int_t          ngx_test_varidx_rc;
+ngx_uint_t         ngx_test_tags;
+unsigned           ngx_test_tag_index_calls, ngx_test_tag_index_releases;
+u_char            *ngx_test_tag_index_data;
 unsigned           ngx_test_varidx_calls;
 u_char             ngx_test_variant_key[32];
 unsigned           ngx_test_release_calls;
@@ -135,6 +138,7 @@ store_tail_scenario(ngx_http_cache_turbo_zone_t *zone,
     ngx_test_store_calls = 0;
     ngx_test_varidx_rc = varidx_rc;
     ngx_test_varidx_calls = 0;
+    ngx_test_tag_index_calls = 0;
 }
 
 static void
@@ -240,6 +244,36 @@ test_store_tail_stores(ngx_http_request_t *request,
     CHECK(sh.stores == 0, "a rolled-back store must not count stores");
     CHECK(ctx.refresh_outcome == 0,
           "a rolled-back warm store must not mark its refresh successful");
+
+    /* A tagged page keeps its pin until its tags are recorded, with and
+     * without auto-Vary, and drops it once. */
+    ngx_test_tags = 1;
+    store_tail_scenario(&zone, &sh, &clcf, &ctx, NGX_OK, 1, 0, NGX_OK);
+    ngx_test_store_data = blob_a;
+    rc = ngx_http_cache_turbo_body_filter_store_tail(request, &clcf, &ctx);
+    CHECK(rc == NGX_OK && ngx_test_tag_index_calls == 1
+          && ngx_test_tag_index_data == blob_a
+          && ngx_test_tag_index_releases == 0,
+          "the tag index write must get the pinned blob");
+    CHECK(ngx_test_release_calls == 1 && ngx_test_released_data == blob_a,
+          "a tagged store must release its pin exactly once");
+    store_tail_scenario(&zone, &sh, &clcf, &ctx, NGX_OK, 1, 1, NGX_OK);
+    rc = ngx_http_cache_turbo_body_filter_store_tail(request, &clcf, &ctx);
+    CHECK(rc == NGX_OK && ngx_test_tag_index_calls == 1
+          && ngx_test_tag_index_data == blob_a
+          && ngx_test_tag_index_releases == 0 && ngx_test_release_calls == 1,
+          "a tagged auto-Vary store must keep its pin for the tag index");
+    store_tail_scenario(&zone, &sh, &clcf, &ctx, NGX_OK, 1, 1, NGX_ERROR);
+    rc = ngx_http_cache_turbo_body_filter_store_tail(request, &clcf, &ctx);
+    CHECK(rc == NGX_DECLINED && ngx_test_tag_index_calls == 0
+          && ngx_test_release_calls == 1,
+          "a rolled-back tagged store must write no tag index");
+    store_tail_scenario(&zone, &sh, &clcf, &ctx, NGX_OK, 0, 0, NGX_OK);
+    rc = ngx_http_cache_turbo_body_filter_store_tail(request, &clcf, &ctx);
+    CHECK(rc == NGX_OK && ngx_test_tag_index_calls == 1
+          && ngx_test_tag_index_data == NULL && ngx_test_release_calls == 0,
+          "a failed tagged store has no pin to use or release");
+    ngx_test_tags = 0;
 
     (void) pthread_mutex_destroy(&zone.mutex);
 }

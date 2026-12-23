@@ -96,9 +96,10 @@ import test_runtime_base as base
 # CT1213-L3 registers 10 marker retry tests in the full tier: 674 -> 684.
 # CT1222A-XACCEL registers 13 X-Accel-Redirect tests in both tiers:
 # 684 -> 697 and 395 -> 408.
+# CT-TAG-304-RENEW registers 4 tag renewal tests in the full tier: 697 -> 701.
 ROSTER = {
-    "count": 697,
-    "sha256": "e24259cb842b202e7437eca30d83a05f2c67086f3b10148ffb4b5defc794a360",
+    "count": 701,
+    "sha256": "a4ba6bdcf2f6ed0c656898899e4abb6fd5ee31af82a625dd328e07020cbb754f",
 }
 # CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-408, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.

@@ -790,6 +790,13 @@ entry it started with. A missing, ambiguous, or
 different validator, incompatible metadata, or insufficient space leaves the
 existing entry and its freshness window as they were.
 
+A renewed page keeps its `cache_turbo_tag` tags, gains any the `304` adds, and
+is indexed again for purge-by-tag. A page keeps at most 16 tags, and the tags
+named by the `304` go first. When the tag expression uses variables, the
+tags are remembered beside the page in the L1 zone, up to about 2 KB per page.
+If they are not known there, as for a page loaded from L2, the background
+refresh fetches the full response instead of revalidating.
+
 ### Auto-Vary (read the response `Vary`)
 
 **On by default** (`cache_turbo_auto_vary off;` reverts to the old Vary-blind

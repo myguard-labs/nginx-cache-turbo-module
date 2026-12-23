@@ -74,6 +74,7 @@ class CallerOutcomeTests(unittest.TestCase):
         # CT-KEY-DELIM-URI adds 9 key delimiter tests, 657 -> 666.
         # CT1213-L3 adds 10 marker retry tests, 666 -> 676.
         # CT1222A-XACCEL adds 13 X-Accel-Redirect tests, 676 -> 689.
+        # CT-TAG-304-RENEW adds 4 tag renewal tests, 689 -> 693.
         stats_roots = (
             "test_admin_wire_contract",
             "test_admin_stats_capacity",
@@ -86,7 +87,7 @@ class CallerOutcomeTests(unittest.TestCase):
         )
         for name in stats_roots:
             self.assertEqual(full.count(name), 1, name)
-        self.assertEqual(len([name for name in full if name not in stats_roots]), 689)
+        self.assertEqual(len([name for name in full if name not in stats_roots]), 693)
         # CI-ASAN-DEEP-SPLIT (c1274): PR ASan runs the 408-root prefix before
         # run_all's `if full_roster:` block; test_l2_outcome_counters is in the
         # moved tail, so the pr non-stats count is 408 - 7 = 401.

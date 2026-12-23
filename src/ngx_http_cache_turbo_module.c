@@ -4965,7 +4965,9 @@ ngx_http_cache_turbo_warm_inject_validators(ngx_http_request_t *sr,
         return;
     }
 
-    if (!ngx_http_cache_turbo_304_renewable(clcf, bh.flags)) {
+    if (!ngx_http_cache_turbo_304_renewable(clcf, bh.flags,
+                                    ngx_http_cache_turbo_blob_tags(snap, NULL)))
+    {
         return;
     }
 

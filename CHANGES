@@ -1,5 +1,18 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Bugfix: an origin 304 renewed a cached page but not its tag index
+       entries, which expire with the lifetime of the first store, so a
+       purge by tag could miss a page kept alive by 304s. A renewal now
+       indexes the page's tags again, including tags the 304 adds. With a
+       variable cache_turbo_tag expression the tags are remembered in the
+       L1 zone (up to about 2 KB per page); a page whose tags are not known
+       there, such as one loaded from L2, is refreshed with a full fetch
+       instead of a conditional request.
+
+    *) Bugfix: a cache_turbo_tag value with 16 tags followed by a repeat of
+       one of them was counted and logged as a dropped tag, and purges by tag
+       then reported that they were not complete.
+
     *) Change: auto-Vary now keys Accept-Language on the whole first language
        tag, so pt-BR and pt-PT or zh-Hans and zh-Hant no longer share a
        variant. These variants get new keys: each is fetched from the origin
