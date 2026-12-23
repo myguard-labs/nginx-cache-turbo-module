@@ -49,6 +49,13 @@ Changes with the nginx-cache-turbo-module (unreleased)
        line never contains the key, tag, url, url_file path, query string,
        cookies or request headers; it needs "error_log ... notice;".
 
+    *) Security: an answer sent by X-Accel-Redirect is no longer cached or
+       served from cache. Before, such an answer could be stored and served
+       to a visitor the backend had not checked. The internal location named
+       by X-Accel-Redirect is now fetched on every request, also when its
+       own key would allow caching. try_files, error_page and index
+       redirects are cached as before.
+
     *) Bugfix: when Redis refused the SREM that drops purged members from
        a tag set (for example an ACL user without +srem), a purge by tag
        removed the keys but the tag set could keep listing them, and the

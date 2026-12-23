@@ -815,10 +815,10 @@ ngx_http_cache_turbo_header_filter_snapshot(ngx_http_request_t *r,
  * cross-node lock this request won (SET NX answered +OK) guards a fill that
  * will never reach L2. Release it by owner, at most once per ctx, so the next
  * cold miss on any node goes to the origin instead of waiting lock_timeout.
- * Only error paths and a background 304 that renewed nothing call this: a
- * winner that stores, or that declines to store by policy, keeps the
- * PX-expiry-only release. */
-static void
+ * Only error paths, a background 304 that renewed nothing and a request sent on
+ * by X-Accel-Redirect call this: a winner that stores, or that declines to
+ * store by policy, keeps the PX-expiry-only release. */
+void
 ngx_http_cache_turbo_l2_unlock_failed(ngx_http_cache_turbo_loc_conf_t *clcf,
     ngx_http_cache_turbo_ctx_t *ctx)
 {

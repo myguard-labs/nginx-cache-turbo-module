@@ -622,6 +622,8 @@ accidentally serve Alice's logged-in page to Bob:
 - request had an `Authorization` header → not cached **and not served from
   cache**
   (an anonymously-primed copy is never handed to a credentialed request)
+- answer sent by `X-Accel-Redirect` → never cached and never served from cache;
+  the internal location it names is fetched on every request
 - response sets a cookie (`Set-Cookie`) → not cached
 - response says `Cache-Control: private | no-store | no-cache | max-age=0 |
   s-maxage=0` → not cached

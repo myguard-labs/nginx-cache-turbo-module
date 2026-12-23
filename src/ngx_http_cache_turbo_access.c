@@ -132,6 +132,7 @@ static void ngx_http_cache_turbo_cold_mark_winner(ngx_http_request_t *r,
     ngx_http_cache_turbo_ctx_t *ctx, ngx_http_cache_turbo_zone_t *z,
     uint64_t owner);
 static void ngx_http_cache_turbo_cold_cleanup(void *data);
+static ngx_int_t ngx_http_cache_turbo_after_xaccel(ngx_http_request_t *r);
 static ngx_int_t ngx_http_cache_turbo_cold_adopt_own_stub(
     ngx_http_request_t *r, ngx_http_cache_turbo_ctx_t *ctx,
     ngx_http_cache_turbo_zone_t *z);
@@ -269,20 +270,14 @@ ngx_http_cache_turbo_request_has_body(ngx_http_request_t *r)
 }
 
 
+/* Give this pass a context that only vetoes: no key, no lookup, no store.
+ * Counted as a bypass. */
 static ngx_int_t
-ngx_http_cache_turbo_decline_ambiguous_request(ngx_http_request_t *r,
+ngx_http_cache_turbo_veto_request(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf)
 {
     ngx_http_cache_turbo_ctx_t   *ctx;
     ngx_http_cache_turbo_zone_t  *z;
-    ngx_uint_t                    has_body, has_override;
-
-    has_body = ngx_http_cache_turbo_request_has_body(r);
-    has_override = ngx_http_cache_turbo_request_has_method_override(r);
-
-    if (!has_body && !has_override) {
-        return NGX_OK;
-    }
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_cache_turbo_module);
     if (ctx == NULL) {
@@ -309,6 +304,27 @@ ngx_http_cache_turbo_decline_ambiguous_request(ngx_http_request_t *r,
         (void) ngx_atomic_fetch_add(&clcf->vhost_binding->slot->misses, 1);
     }
     (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->bypasses, 1);
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_cache_turbo_decline_ambiguous_request(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *clcf)
+{
+    ngx_uint_t  has_body, has_override;
+
+    has_body = ngx_http_cache_turbo_request_has_body(r);
+    has_override = ngx_http_cache_turbo_request_has_method_override(r);
+
+    if (!has_body && !has_override) {
+        return NGX_OK;
+    }
+
+    if (ngx_http_cache_turbo_veto_request(r, clcf) != NGX_OK) {
+        return NGX_ERROR;
+    }
 
     if (has_body) {
         ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
@@ -3899,6 +3915,30 @@ ngx_http_cache_turbo_access_handler(ngx_http_request_t *r)
 
     clcf = ngx_http_get_module_loc_conf(r, ngx_http_cache_turbo_module);
 
+    /* An answer reached through X-Accel-Redirect is never looked up or stored.
+     * Asked before the enable test: a location with the cache off can redirect
+     * on to one with the cache on. A failed allocation ends the request, since
+     * a later pass could not tell. */
+    rc = ngx_http_cache_turbo_after_xaccel(r);
+    if (rc == NGX_ERROR) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    if (rc == NGX_OK) {
+        if (!clcf->enable || clcf->shm_zone == NULL) {
+            return NGX_DECLINED;
+        }
+
+        if (ngx_http_cache_turbo_veto_request(r, clcf) != NGX_OK) {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                       "cache_turbo: after X-Accel-Redirect \"%V\""
+                       " -> no lookup, no store", &r->uri);
+        return NGX_DECLINED;
+    }
+
     /* Prologue: enablement, method/subrequest/auth vetoes, ctx + key, auto-
      * classify, request no-cache, auto-Vary key prep, bypass, autotune. NGX_OK
      * => proceed with ctx/z/hash set; otherwise that is our return value. */
@@ -4310,6 +4350,8 @@ ngx_http_cache_turbo_cold_mark_winner(ngx_http_request_t *r,
      * out-of-slab claim that could not create a node). 0 is inert everywhere:
      * such a winner stores normally but never clears anyone's lease. */
     ctx->cold_owner = owner;
+    ctx->cold_clcf = ngx_http_get_module_loc_conf(r,
+                                                  ngx_http_cache_turbo_module);
 
     cln = ngx_pool_cleanup_add(r->pool, 0);
     if (cln == NULL) {
@@ -4416,6 +4458,13 @@ ngx_http_cache_turbo_cold_adopt_own_stub(ngx_http_request_t *r,
             ctx->cold_zone = z;
             ctx->cold_owner = prev->cold_owner;
 
+            /* The cross-node lock belongs to the same claim. */
+            ctx->cold_clcf = prev->cold_clcf;
+            ctx->lock_done = prev->lock_done;
+            ctx->lock_result = prev->lock_result;
+            ctx->lock_released = prev->lock_released;
+            ctx->lock_owner_rand = prev->lock_owner_rand;
+
             prev->cold_stored = 1;   /* the old ctx no longer owns anything */
             c->data = ctx;           /* ...and this cleanup now speaks for us */
 
@@ -4443,6 +4492,85 @@ ngx_http_cache_turbo_cold_cleanup(void *data)
     hash = ngx_crc32_short(ctx->key_hash, 32);
     ngx_http_cache_turbo_shm_unstub(ctx->cold_zone, ctx->key_hash, hash,
                                     ctx->cold_owner);
+}
+
+
+/* Does nothing: its place in r->pool's cleanup list is the mark that this
+ * request was sent on by X-Accel-Redirect. */
+static void
+ngx_http_cache_turbo_xaccel_mark(void *data)
+{
+    (void) data;
+}
+
+
+/*
+ * Was this request sent on by X-Accel-Redirect, in this pass or an earlier one?
+ *
+ * The backend answered that header for this one visitor, often after a login
+ * check. The next visitor needs a check of his own, so the answer must stay out
+ * of the cache, and a cached page must not take its place.
+ *
+ * An internal redirect clears r->ctx but keeps r->upstream until a content
+ * handler creates a new one. The first pass after the header therefore still
+ * sees it and leaves a mark in r->pool for the passes after that.
+ *
+ * A cold-miss claim of an earlier pass is given up here, because nothing will
+ * be stored under its key. The cross-node lock goes first: a waiter that takes
+ * over the local stub asks for that lock next.
+ *
+ * NGX_OK = yes, NGX_DECLINED = no, NGX_ERROR = yes, but the mark could not be
+ * allocated.
+ */
+static ngx_int_t
+ngx_http_cache_turbo_after_xaccel(ngx_http_request_t *r)
+{
+    ngx_pool_cleanup_t          *c;
+    ngx_http_upstream_t         *u;
+    ngx_http_cache_turbo_ctx_t  *prev;
+
+    if (!r->internal || r != r->main) {
+        return NGX_DECLINED;
+    }
+
+    for (c = r->pool->cleanup; c; c = c->next) {
+        if (c->handler == ngx_http_cache_turbo_xaccel_mark) {
+            return NGX_OK;
+        }
+    }
+
+    u = r->upstream;
+
+    if (u == NULL
+        || u->headers_in.x_accel_redirect == NULL
+        || (u->conf != NULL
+            && (u->conf->ignore_headers & NGX_HTTP_UPSTREAM_IGN_XA_REDIRECT)))
+    {
+        return NGX_DECLINED;
+    }
+
+    for (c = r->pool->cleanup; c; c = c->next) {
+        if (c->handler != ngx_http_cache_turbo_cold_cleanup) {
+            continue;
+        }
+
+        prev = c->data;
+
+        if (prev->cold_winner && !prev->cold_stored) {
+            ngx_http_cache_turbo_l2_unlock_failed(prev->cold_clcf, prev);
+            ngx_http_cache_turbo_cold_cleanup(prev);
+            prev->cold_stored = 1;
+        }
+    }
+
+    c = ngx_pool_cleanup_add(r->pool, 0);
+    if (c == NULL) {
+        return NGX_ERROR;
+    }
+
+    c->handler = ngx_http_cache_turbo_xaccel_mark;
+
+    return NGX_OK;
 }
 
 
