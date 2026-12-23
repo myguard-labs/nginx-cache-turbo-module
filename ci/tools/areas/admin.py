@@ -79,7 +79,7 @@ def test_min_uses_lock_merged_concurrent_claim(ng: Nginx, origin: Origin) -> Non
     readers = 24
     barrier = threading.Barrier(readers)
 
-    def _burst_reader(_i: int) -> tuple[int, bytes, dict]:
+    def _burst_reader(_i: int) -> tuple[int, str, dict]:
         barrier.wait()
         return fetch(ng.port, uri)
 
@@ -1689,6 +1689,163 @@ def test_admin_purge_key(ng: Nginx) -> None:
     assert json.loads(b)["purged"] == 1, f"purge count: {b}"
     _, _, h2 = fetch(ng.port, "/c/purgeme")
     assert "x-cache" not in h2, "entry should be gone after purge (a MISS)"
+
+
+@contextlib.contextmanager
+def _keyl2_server(ng: Nginx, directive: str, l2_port: int,
+                  prefix: str) -> collections.abc.Iterator[int]:
+    """Private one-worker nginx with one zone, a location cached through a
+    healthy L2 (/c/), one without L2 (/n/) and admin locations whose L2 is
+    healthy, absent, unreachable at launch (broadcast peer: connect() fails
+    synchronously) or refused with a long connect_backoff."""
+    import subprocess
+    import tempfile
+
+    load = f"load_module {ng.module};\n" if ng.module else ""
+    with tempfile.TemporaryDirectory(prefix="admin-keyl2-") as directory:
+        root = pathlib.Path(directory)
+        root.chmod(0o755)
+        (root / "logs").mkdir()
+        port = ng.port + PORT_OFFSETS["admin_authn"]
+        marker = root.name
+
+        def l2(host: str, peer: int, backoff: str = "0") -> str:
+            return (f"{directive} {host}:{peer} prefix={prefix} "
+                    f"timeout=250ms connect_backoff={backoff}; ")
+
+        cached = ("cache_turbo k; cache_turbo_key $uri; "
+                  "cache_turbo_valid 60s; cache_turbo_lock off; "
+                  "cache_turbo_auto_vary off; "
+                  f"proxy_pass http://127.0.0.1:{ng.origin_port}/; ")
+        admins = {
+            "ok": l2("127.0.0.1", l2_port),
+            "nol2": "",
+            "unsent": l2("127.255.255.255",
+                         ng.port + PORT_OFFSETS["l2_launch_fail_peer"]),
+            "backoff": l2("127.0.0.1", ng.port + PORT_OFFSETS["redis_dead"],
+                          "60s"),
+        }
+        locations = "".join(
+            f"location = /_{name} {{ add_header X-Keyl2 {marker} always; "
+            f"cache_turbo_admin k; {conf}}} "
+            for name, conf in admins.items())
+        (root / "nginx.conf").write_text(
+            f"{load}pid {root}/nginx.pid;\ndaemon off;\n"
+            f"error_log {root}/error.log notice;\n"
+            "events {}\nhttp { access_log off; cache_turbo_zone name=k 4m; "
+            f"server {{ listen 127.0.0.1:{port}; {locations}"
+            f"location /c/ {{ {cached}{l2('127.0.0.1', l2_port)}}} "
+            f"location /n/ {{ {cached}}} }} }}\n")
+        command = ng.runner + [str(ng.binary), "-p", directory, "-c",
+                               str(root / "nginx.conf")]
+        process = spawn_group(command, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(100):
+                try:
+                    _, _, probe = fetch(port, "/_nol2")
+                except OSError:
+                    time.sleep(0.05)
+                    continue
+                assert process.poll() is None, \
+                    f"isolated keyl2 nginx exited early rc={process.returncode}"
+                if probe.get("x-keyl2") == marker:
+                    break
+                time.sleep(0.05)
+            else:
+                raise AssertionError("isolated keyl2 nginx did not start")
+            yield port
+        finally:
+            process.terminate()
+            try:
+                rc = process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                raise
+            assert rc == 0, f"isolated keyl2 nginx exit rc={rc}"
+
+
+def _keyl2_check(ng: Nginx, origin: Origin, directive: str, l2_port: int,
+                 prefix: str,
+                 in_l2: collections.abc.Callable[[str], bool]) -> None:
+    """?key= answers 503 when the L2 delete was not sent (L1 still dropped),
+    and 200 as before with a healthy L2 or none."""
+    error = '{"error":"l2 delete not sent"}\n'
+    tag = f"kl{time.time_ns()}"
+
+    def key(uri: str) -> str:
+        return l2_key(uri, prefix)
+
+    def prime(port: int, uri: str) -> None:
+        fetch(port, uri)
+        _, _, h = fetch(port, uri)
+        assert h.get("x-cache") == "HIT", f"{uri} not cached: {h}"
+        if uri.startswith("/c/"):
+            stored = key(uri)
+            assert wait_for(lambda: in_l2(stored)), f"{uri} not in L2"
+
+    def purge(port: int, admin: str, uri: str) -> tuple[int, str, dict]:
+        return fetch(port, f"/_{admin}?key={uri}", method="POST")
+
+    with _keyl2_server(ng, directive, l2_port, prefix) as port:
+        # healthy L2 and no L2: the reply is unchanged, L2 copy removed
+        for admin in ("ok", "nol2"):
+            uri = f"/n/{tag}-{admin}"
+            prime(port, uri)
+            s, b, _ = purge(port, admin, uri)
+            assert (s, b) == (200, '{"purged":1}\n'), (admin, s, b)
+
+        # the refused connect itself is asynchronous; the backoff it arms is
+        # what later deletes see
+        assert wait_for(
+            lambda: purge(port, "backoff", f"/n/{tag}-arm")[0] == 503), \
+            "?key= never answered 503 inside the L2 connect backoff"
+
+        for admin in ("unsent", "backoff"):
+            uri = f"/n/{tag}-l1-{admin}"
+            prime(port, uri)
+            before = origin.hits_for(uri[2:])
+            s, b, h = purge(port, admin, uri)
+            assert (s, b) == (503, error), (admin, s, b)
+            assert h.get("content-type") == "application/json", h
+            fetch(port, uri)
+            assert origin.hits_for(uri[2:]) == before + 1, \
+                f"{admin}: a failed L2 delete must still drop the L1 entry"
+
+            # the L2 copy survives and refills, which is why it is a 503
+            uri = f"/c/{tag}-l2-{admin}"
+            prime(port, uri)
+            before = origin.hits_for(uri[2:])
+            s, b, _ = purge(port, admin, uri)
+            assert (s, b) == (503, error), (admin, s, b)
+            assert in_l2(key(uri)), f"{admin}: L2 copy should be untouched"
+            fetch(port, uri)
+            assert origin.hits_for(uri[2:]) == before, \
+                f"{admin}: expected the refill from L2"
+
+            # the retry against a healthy L2 removes it
+            s, _, _ = purge(port, "ok", uri)
+            assert s == 200, (admin, s)
+            gone = key(uri)
+            assert wait_for(lambda k=gone: not in_l2(k)), "retry left L2 copy"
+            fetch(port, uri)
+            assert origin.hits_for(uri[2:]) == before + 1, \
+                f"{admin}: retry did not purge"
+
+
+def test_admin_purge_key_l2_failure_redis(ng: Nginx, origin: Origin,
+                                          redis: RedisServer) -> None:
+    """CT1222W-PURGE-KEY-L2-FAIL, Redis L2."""
+    _keyl2_check(ng, origin, "cache_turbo_redis", redis.port, "ctkeyl2:",
+                 lambda k: redis.cli("EXISTS", k) == "1")
+
+
+def test_admin_purge_key_l2_failure_memcached(ng: Nginx, origin: Origin,
+                                              mc: MemcachedServer) -> None:
+    """CT1222W-PURGE-KEY-L2-FAIL, memcached L2."""
+    _keyl2_check(ng, origin, "cache_turbo_memcached", mc.port, "ctkeyl2m:",
+                 lambda k: mc.get(k) is not None)
 
 
 def test_admin_all_zero_does_not_purge(ng: Nginx) -> None:

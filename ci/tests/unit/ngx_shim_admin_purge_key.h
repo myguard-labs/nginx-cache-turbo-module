@@ -14,6 +14,7 @@ typedef unsigned char  u_char;
 
 #define NGX_OK                           0
 #define NGX_ERROR                       -1
+#define NGX_DECLINED                    -5
 #define NGX_HTTP_INTERNAL_SERVER_ERROR 500
 
 typedef struct {
@@ -37,7 +38,7 @@ typedef struct {
 } ngx_cache_turbo_l1_backend_t;
 
 typedef struct {
-    void (*del)(ngx_http_cache_turbo_loc_conf_t *clcf, u_char *key_hash);
+    ngx_int_t (*del)(ngx_http_cache_turbo_loc_conf_t *clcf, u_char *key_hash);
 } ngx_cache_turbo_backend_t;
 
 struct ngx_http_cache_turbo_loc_conf_s {

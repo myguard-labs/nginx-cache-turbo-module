@@ -85,6 +85,7 @@ class CallerOutcomeTests(unittest.TestCase):
         # The list-file comma fix adds 4 tests: 730 -> 734.
         # The refresh slot tests: 734 -> 741.
         # The Expires tests: 741 -> 746.
+        # The purge tests for a failed L2 delete: {f0} -> {f1} and {p0} -> {p1}.: 746 -> 748.
         stats_roots = (
             "test_admin_wire_contract",
             "test_admin_stats_capacity",
@@ -97,7 +98,7 @@ class CallerOutcomeTests(unittest.TestCase):
         )
         for name in stats_roots:
             self.assertEqual(full.count(name), 1, name)
-        self.assertEqual(len([name for name in full if name not in stats_roots]), 746)
+        self.assertEqual(len([name for name in full if name not in stats_roots]), 748)
         # CI-ASAN-DEEP-SPLIT (c1274): PR ASan runs the 446-root prefix before
         # run_all's `if full_roster:` block; test_l2_outcome_counters is in the
         # moved tail, so the pr non-stats count is 446 - 7 = 439.

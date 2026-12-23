@@ -512,8 +512,9 @@ ngx_http_cache_turbo_admin_purge_all(ngx_http_request_t *r,
 
 /* ?key=<string> single-key purge (POST/PUT/DELETE). Always synchronous;
  * returns NGX_OK with *purged set so the caller emits the common
- * {"purged":N} reply, or 500 before touching either tier when key derivation
- * fails. */
+ * {"purged":N} reply, NGX_DECLINED with *purged set when L1 is purged but the
+ * L2 delete was not sent, or 500 before touching either tier when key
+ * derivation fails. */
 static ngx_int_t
 ngx_http_cache_turbo_admin_purge_key(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *z,
@@ -537,11 +538,12 @@ ngx_http_cache_turbo_admin_purge_key(ngx_http_request_t *r,
 
     /* L2-aware purge (issue P6): also drop the entry from Redis, so a
      * purge that cleared L1 cannot be silently refilled from L2 on the
-     * next miss. Fire-and-forget; needs cache_turbo_redis on this admin
-     * location (inherit it from server/http level). Reported "purged"
-     * still reflects the L1 removal only. */
-    if (clcf->backend) {
-        clcf->backend->del(clcf, key_hash);
+     * next miss. Needs cache_turbo_redis or cache_turbo_memcached on this
+     * admin location (inherit it from server/http level). The reply does not
+     * wait for L2: only a DEL that could not be sent is reported. Reported
+     * "purged" still reflects the L1 removal only. */
+    if (clcf->backend && clcf->backend->del(clcf, key_hash) != NGX_OK) {
+        return NGX_DECLINED;
     }
 
     return NGX_OK;
@@ -726,6 +728,15 @@ ngx_http_cache_turbo_admin_purge_dispatch(ngx_http_request_t *r,
         rc = ngx_http_cache_turbo_admin_purge_key(r, clcf, z, &arg,
                                                    &purged);
         ngx_http_cache_turbo_audit_count(r, purged);
+        if (rc == NGX_DECLINED) {
+            /* same reply as PURGE: the L2 copy may still refill L1 */
+            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                          "cache_turbo: ?key= purge could not send "
+                          "the L2 delete");
+            ngx_str_set(&body, "{\"error\":\"l2 delete not sent\"}\n");
+            return ngx_http_cache_turbo_send_json(r,
+                       NGX_HTTP_SERVICE_UNAVAILABLE, &body);
+        }
         if (rc != NGX_OK) {
             return rc;
         }

@@ -18,6 +18,7 @@ static int l1_calls;
 static int l2_calls;
 static u_char l1_key[32];
 static u_char l2_key[32];
+static ngx_int_t ngx_test_del_rc = NGX_OK;
 
 #define CHECK(cond, msg)                                                     \
     do {                                                                     \
@@ -37,12 +38,13 @@ test_purge_key(ngx_http_cache_turbo_zone_t *z, u_char *key_hash, uint32_t hash)
     return 7;
 }
 
-static void
+static ngx_int_t
 test_del(ngx_http_cache_turbo_loc_conf_t *clcf, u_char *key_hash)
 {
     (void) clcf;
     memcpy(l2_key, key_hash, sizeof(l2_key));
     l2_calls++;
+    return ngx_test_del_rc;
 }
 
 int
@@ -129,6 +131,24 @@ main(void)
           "admin purge must hash the escaped text for L1");
     CHECK(memcmp(l2_key, l1_key, sizeof(l2_key)) == 0,
           "admin purge must hash the escaped text for L2");
+
+    ngx_test_del_rc = NGX_ERROR;
+    l1_calls = 0;
+    l2_calls = 0;
+    purged = 99;
+    rc = ngx_http_cache_turbo_admin_purge_key(&request, &clcf, &zone, &key,
+                                               &purged);
+    CHECK(rc == NGX_DECLINED, "an unsent L2 delete must be reported");
+    CHECK(l1_calls == 1 && l2_calls == 1 && purged == 7,
+          "an unsent L2 delete must still leave L1 purged and counted");
+
+    clcf.backend = NULL;
+    l1_calls = 0;
+    l2_calls = 0;
+    rc = ngx_http_cache_turbo_admin_purge_key(&request, &clcf, &zone, &key,
+                                               &purged);
+    CHECK(rc == NGX_OK && l1_calls == 1 && l2_calls == 0,
+          "no L2 configured must purge L1 and succeed");
 
     (void) fprintf(stderr, "admin purge digest: %d failures\n", failures);
     return failures ? 1 : 0;

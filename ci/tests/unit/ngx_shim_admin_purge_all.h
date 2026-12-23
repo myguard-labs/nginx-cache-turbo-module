@@ -18,10 +18,14 @@ typedef unsigned char  u_char;
 #define NGX_ERROR                       -1
 #define NGX_AGAIN                       -2
 #define NGX_DONE                        -4
+#define NGX_DECLINED                    -5
 #define NGX_ABORT                       -6
 #define NGX_HTTP_OK                    200
 #define NGX_HTTP_BAD_REQUEST           400
 #define NGX_HTTP_INTERNAL_SERVER_ERROR 500
+#define NGX_HTTP_SERVICE_UNAVAILABLE   503
+#define NGX_LOG_ERR                      4
+#define ngx_log_error(level, log, err, fmt)  ((void) (log))
 
 /* Keep exact response fixtures independent of production fault diagnostics,
  * even when a caller supplies a target-wide test-faults compile flag. */
@@ -43,6 +47,7 @@ typedef struct {
 typedef struct ngx_http_request_s ngx_http_request_t;
 struct ngx_http_request_s {
     ngx_pool_t  *pool;
+    struct { void *log; } *connection;
     ngx_str_t    args;
     ngx_uint_t   send_calls;
     ngx_uint_t   sent_status;
