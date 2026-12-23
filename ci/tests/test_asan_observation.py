@@ -100,15 +100,16 @@ import test_runtime_base as base
 # The cookie index adds 5 tests to both tiers: 701 -> 706 and 408 -> 413.
 # The marker fix adds 3 tests: 706 -> 709.
 # The range and Cache-Control fixes add their tests: 709 -> 713 and 413 -> 416.
+# The admission fix adds 5 tests: 713 -> 718 and 416 -> 421.
 ROSTER = {
-    "count": 713,
-    "sha256": "b6e0092bd4ce9f1d34f0adcc41528cf92d1d43714511e350dd3ebaec30e3e447",
+    "count": 718,
+    "sha256": "7661e420fbd217af987d2ac0fec01b33118b380d80bbb76b2a5ffc70c1f56478",
 }
-# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-416, the prefix before
+# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-421, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.
 ROSTER_PR = {
-    "count": 416,
-    "sha256": "cb1648578c4336129d7fef519c7fb41a16756cad5fdfd4194c6ba7601d36522b",
+    "count": 421,
+    "sha256": "aba7361f5ee24b7f3288dbdc621f9a2bac1d076cec06bda1d05fbe916cd1fc4b",
 }
 ROSTERS = {"full": ROSTER, "pr": ROSTER_PR}
 

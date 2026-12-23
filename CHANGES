@@ -1,5 +1,14 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Bugfix: with cache_turbo_zone admission=on a new page could be refused
+       for good, even with free memory. A new page is now refused only when
+       storing it would evict an entry that is asked for more often, and every
+       storable miss is counted, so a page that keeps being requested gets in.
+
+    *) Bugfix: cache_turbo_min_uses_window ran from the first counted miss, so
+       a page whose misses once fell outside the window could never be stored.
+       It now runs from the previous counted miss.
+
     *) Bugfix: a request for several byte ranges of a cached page over
        32 KB closed the connection ("range in overlapped buffers").
 

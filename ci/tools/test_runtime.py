@@ -23,6 +23,7 @@ import secrets
 import traceback
 
 from areas.admin import *
+from areas.admission import *
 from areas.breaker import *
 from areas.cookie import *
 from areas.core import *
@@ -116,6 +117,11 @@ def run_all(ng: Nginx, origin: Origin,
     test_cookie_index_cost(ng)
     if ng.fault_injection:
         test_cookie_index_alloc_failure(ng)
+    test_admission_new_page_stored_while_room(ng)
+    test_admission_full_zone_frequency_decides(ng)
+    test_admission_full_zone_auto_vary(ng)
+    test_admission_off_full_zone(ng)
+    test_min_uses_window_counts_again(ng)
     test_compressed_edge_identity_capture(ng)
     test_header_fidelity(ng)
     test_downstream_charset_conversion_repeats_on_hit(ng)

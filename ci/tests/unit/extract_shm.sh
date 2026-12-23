@@ -560,7 +560,7 @@ awk -v source_name="$SRC_CANON" '
     /^static ngx_inline (uint32_t|uint64_t|ngx_uint_t|void)$/ {
         pending = 1; start = NR; buf = $0 ORS; next
     }
-    pending && /^ngx_http_cache_turbo_(shm_(key64|sketch_bump|sketch_estimate|admit|lookup|entry_removed|evict_one|alloc|alloc_evict|free_locked|drop_locked|purge_all|store_locked|freshen|decline_renewal|claim_locked|claim|resolve_miss|unstub|owns|count_miss_locked|count_miss|l2_neg_check|l2_neg_set|touch_lru|brk_probe_age|breaker_state|breaker_record|breaker_state_str|get_u32|get_u64|node_sie_live)|lru_(link_head|unlink|insert_new|enforce_cap)|sketch_(row_hash|rows|get|inc|halve)|blob_(alloc|free_locked|copy_tags|set_tags|tags|node_release|acquire|release|renew_declined))\(/ {
+    pending && /^ngx_http_cache_turbo_(shm_(key64|sketch_bump|sketch_estimate|admit|lookup|entry_removed|evict_one|alloc|alloc_evict|free_locked|drop_locked|purge_all|store_locked|freshen|decline_renewal|claim_locked|claim|resolve_miss|unstub|owns|count_miss_locked|count_miss|l2_neg_check|l2_neg_set|touch_lru|brk_probe_age|breaker_state|breaker_record|breaker_state_str|get_u32|get_u64|node_sie_live)|lru_(link_head|unlink|insert_new|enforce_cap)|sketch_(row_hash|rows|get|inc|halve|count)|blob_(alloc|free_locked|copy_tags|set_tags|tags|node_release|acquire|release|renew_declined))\(/ {
         capture = 1
         pending = 0
         printf "#line %d \"%s\"\n", start, source_name
@@ -880,6 +880,7 @@ for fn in \
     'ngx_http_cache_turbo_sketch_get(' \
     'ngx_http_cache_turbo_sketch_inc(' \
     'ngx_http_cache_turbo_sketch_halve(' \
+    'ngx_http_cache_turbo_sketch_count(' \
     'ngx_http_cache_turbo_shm_sketch_bump(' \
     'ngx_http_cache_turbo_shm_sketch_estimate(' \
     'ngx_http_cache_turbo_shm_lookup(' \
@@ -1017,30 +1018,26 @@ if ! sed -n '/^ngx_http_cache_turbo_shm_touch_lru(/,/^}/p' "$OUT" \
     exit 1
 fi
 
-# ⚠ P4-1b-ADMIT-ORDER: the admission test must stay in store_locked()'s
-# NEW-ENTRY path, and STRICTLY BEFORE the alloc_evict() call there. That
-# ordering is the whole termination argument: called before the loop, a refusal
-# REMOVES an alloc_evict() call; called inside or after it, a refusal that
-# undoes a store after eviction has already run turns "evict then decide" into
-# a policy that can burn victims for a candidate it then rejects, and a caller
-# that retried would drive evict_one() repeatedly on the same decision.
+# ⚠ P4-1b-ADMIT-ORDER: shm_alloc()'s evict loop must ask admission before it
+# takes a victim, and only there. Asked after evict_one(), a refusal has already
+# cost an entry; asked in store_locked() before any allocation, a zone with free
+# memory turns new pages away. The refusal must leave the loop in the same
+# block, which is what bounds it.
 #
-# This remains a source-order check because it pins the relative placement of
-# two calls, while the sliced runtime tests exercise the resulting behaviour.
-# Comments are stripped first: the prose beside the calls names both functions.
-admit_order=$(sed -n '/^ngx_http_cache_turbo_shm_store_locked(/,/^}/p' "$SRC" \
-   | sed -E 's;/\*.*;;; s;^[[:space:]]*\*.*;;' \
-   | grep -nE 'ngx_http_cache_turbo_shm_admit\(|ngx_http_cache_turbo_shm_alloc_evict\(' \
-   | head -n2)
-if ! printf '%s\n' "$admit_order" \
-   | awk -F: 'NR==1 && $2 !~ /shm_admit\(/ { bad=1 }
-              NR==2 && $2 !~ /alloc_evict\(/ { bad=1 }
-              END { exit (bad || NR < 2) }'; then
-    echo "✗ P4-1b-ADMIT-ORDER regression: store_locked()'s admission test is" >&2
-    echo "  no longer the first of the pair (admit, alloc_evict). Got:" >&2
-    printf '%s\n' "$admit_order" >&2
-    echo "  The termination argument in shm_admit() depends on the refusal" >&2
-    echo "  happening BEFORE any eviction loop is entered." >&2
+# A source-order check, because it pins where the calls stand; the unit tests
+# exercise the result. Comments are stripped first: they name both functions.
+strip_comments() { sed -E 's;/\*.*;;; s;^[[:space:]]*\*.*;;'; }
+admit_order=$(sed -n '/^ngx_http_cache_turbo_shm_alloc(/,/^}/p' "$SRC" \
+   | strip_comments \
+   | grep -oE 'while \(p == NULL|shm_admit\(|return NULL;|shm_evict_one\(' \
+   | tr '\n' ' ')
+admit_calls=$(strip_comments < "$SRC" \
+   | grep -cE '[^[:space:]].*ngx_http_cache_turbo_shm_admit\(' || true)
+if [ "$admit_order" != 'while (p == NULL shm_admit( return NULL; shm_evict_one( ' ] \
+   || [ "$admit_calls" != 1 ]; then
+    echo "✗ P4-1b-ADMIT-ORDER regression: shm_alloc()'s evict loop must ask" >&2
+    echo "  shm_admit(), leave on a refusal, then evict, and be its only" >&2
+    echo "  caller. Got: $admit_order(calls: $admit_calls)" >&2
     exit 1
 fi
 

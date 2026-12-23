@@ -701,6 +701,15 @@ typedef struct {
     ngx_uint_t               bytes;      /* charged slab bytes (hdr + blob)  */
 } ngx_http_cache_turbo_blobref_t;
 
+
+/* A new page asking for memory in a zone with admission=on. shm_alloc() sets
+ * `refused` when the page is asked for less often than the entry it would have
+ * to evict. */
+typedef struct {
+    uint32_t                 hash;      /* crc32 of the page's key           */
+    ngx_uint_t               refused;
+} ngx_http_cache_turbo_candidate_t;
+
 #define CT_BLOBREF(data)                                                       \
     ((ngx_http_cache_turbo_blobref_t *)                                        \
         ((u_char *) (data) - sizeof(ngx_http_cache_turbo_blobref_t)))

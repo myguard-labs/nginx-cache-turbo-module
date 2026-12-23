@@ -324,6 +324,11 @@ typedef struct {
     ngx_uint_t               bytes;      /* charged slab bytes (hdr + blob)  */
 } ngx_http_cache_turbo_blobref_t;
 
+typedef struct {
+    uint32_t                 hash;
+    ngx_uint_t               refused;
+} ngx_http_cache_turbo_candidate_t;
+
 #define CT_BLOBREF(data)                                                       \
     ((ngx_http_cache_turbo_blobref_t *)                                        \
         ((u_char *) (data) - sizeof(ngx_http_cache_turbo_blobref_t)))
@@ -388,9 +393,10 @@ typedef struct {
  * else (extract_shm.sh), so the tests below exercise the shipped bodies rather
  * than a hand-copy. Forward declarations only; bodies come from the slice. */
 static void *ngx_http_cache_turbo_shm_alloc(ngx_http_cache_turbo_zone_t *z,
-    size_t size, ngx_uint_t evict);
+    size_t size, ngx_uint_t evict, ngx_http_cache_turbo_candidate_t *cand);
 static u_char *ngx_http_cache_turbo_blob_alloc(
-    ngx_http_cache_turbo_zone_t *z, size_t len, ngx_uint_t evict);
+    ngx_http_cache_turbo_zone_t *z, size_t len, ngx_uint_t evict,
+    ngx_http_cache_turbo_candidate_t *cand);
 static void ngx_http_cache_turbo_blob_node_release(
     ngx_http_cache_turbo_zone_t *z, u_char *data);
 static ngx_int_t ngx_http_cache_turbo_shm_store_locked(
@@ -398,7 +404,7 @@ static ngx_int_t ngx_http_cache_turbo_shm_store_locked(
     u_char *key_hash, uint32_t hash,
     u_char *data, size_t len, time_t fresh_ttl, time_t stale_ttl,
     ngx_uint_t lookup_resolved, ngx_http_cache_turbo_node_t *ctn,
-    ngx_http_cache_turbo_node_t **out_ctn);
+    ngx_http_cache_turbo_node_t **out_ctn, ngx_uint_t gated);
 
 /* evict_one/alloc_evict are `static` in the sliced production source. Forward-
  * declare them so the S8 hang test can drive the eviction path directly --
@@ -1329,7 +1335,7 @@ mk_live_sie_entry(int keyn, int live)
     ctn->kind = NGX_HTTP_CACHE_TURBO_NODE_ENTRY;
     ctn->seg  = NGX_HTTP_CACHE_TURBO_SEG_PROBATION;
 
-    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, CTB5_HDR_LEN, 1);
+    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, CTB5_HDR_LEN, 1, NULL);
     if (blob == NULL) {
         tests_run++;
         tests_failed++;
@@ -2176,6 +2182,63 @@ test_count_miss_semantics(void)
     ctn->kind = NGX_HTTP_CACHE_TURBO_NODE_COUNTER;
 }
 
+
+/* The min_uses window runs from the previous counted miss. */
+static void
+test_count_miss_window_restarts(void)
+{
+    ngx_http_cache_turbo_node_t  *ctn;
+    time_t                        t0;
+
+    printf("count_miss(): the window runs from the previous counted miss\n");
+    zone_reset();
+    t0 = ngx_test_now;
+
+    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(0), 2, 10)
+          == NGX_DECLINED, "miss 1 of 2 must stay below the threshold");
+    ctn = find(0);
+    REQUIRE(ctn != NULL, "window fixture: counter node missing");
+
+    /* One second past the window: the old miss is dropped, this one counts. */
+    ngx_test_now = t0 + 11;
+    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(0), 2, 10)
+          == NGX_DECLINED, "a miss past the window must restart the count");
+    CHECK(ctn->miss_count == 1, "the restarted count must be 1");
+
+    /* Exactly the window after the last counted miss still belongs to it. */
+    ngx_test_now = t0 + 21;
+    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(0), 2, 10)
+          == NGX_OK, "two misses inside one window must reach min_uses 2, "
+          "whatever came before them");
+    CHECK(ctn->miss_count == 2, "the second miss of the window must count");
+
+    /* Every gap inside the window: a run longer than the window still adds
+     * up, because each counted miss starts a new window. */
+    zone_reset();
+    ngx_test_now = t0;
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(1), 3, 10);
+    ngx_test_now = t0 + 8;
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(1), 3, 10);
+    ngx_test_now = t0 + 16;
+    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(1), 3, 10)
+          == NGX_OK, "three misses 8 s apart must satisfy min_uses 3 with a "
+          "10 s window");
+
+    /* Window off: the count lasts and the LRU stamp is left alone. */
+    zone_reset();
+    ngx_test_now = t0;
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(2), 3, 0);
+    ctn = find(2);
+    REQUIRE(ctn != NULL, "window-off fixture: counter node missing");
+    ngx_test_now = t0 + 1000;
+    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(2), 3, 0)
+          == NGX_DECLINED, "miss 2 of 3 must stay below the threshold");
+    CHECK(ctn->miss_count == 2 && ctn->last_access == t0,
+          "without a window an old miss still counts and last_access stays");
+
+    ngx_test_now = t0;
+}
+
 /* PERF-AUD2-10 invariant: ctn->hash_crc32 is stamped at every node-init site
  * (store_locked/claim_locked/count_miss_locked/l2_neg_set) from the caller's
  * `hash` parameter, on the documented contract that this equals
@@ -2264,7 +2327,7 @@ test_hash_crc32_invariant_check(void)
     {
         u_char body[] = "hash-diagnostic-store";
         CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(4),
-                  bogus_hash, body, sizeof(body), 60, 0, 0, NULL, NULL) == NGX_OK,
+                  bogus_hash, body, sizeof(body), 60, 0, 0, NULL, NULL, 1) == NGX_OK,
               "store_locked() must construct a fresh diagnostic fixture");
     }
     CHECK(g_sh.test_hash_crc32_mismatch == 1,
@@ -2416,7 +2479,7 @@ test_resolve_miss_merged(void)
         ctn3->seg  = NGX_HTTP_CACHE_TURBO_SEG_PROBATION;
 
         live_before = ngx_test_slab_live;
-        blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1);
+        blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1, NULL);
         REQUIRE(blob != NULL, "CLAIM_FRESH fixture: blob_alloc failed");
         CHECK(CT_BLOBREF(blob)->refs == 1,
               "CLAIM_FRESH fixture: a fresh blob must carry exactly the "
@@ -4455,7 +4518,7 @@ test_blob_alloc_starts_unreferenced_and_attached(void)
     zone_reset();
     live_before = ngx_test_slab_live;
 
-    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1);
+    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1, NULL);
     REQUIRE(blob != NULL, "blob_alloc returned NULL on an unlimited pool");
 
     ref = CT_BLOBREF(blob);
@@ -4486,7 +4549,7 @@ test_blob_detach_defers_free_to_the_last_server(void)
     zone_reset();
     live_before = ngx_test_slab_live;
 
-    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1);
+    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1, NULL);
     REQUIRE(blob != NULL, "blob_alloc returned NULL on an unlimited pool");
 
     ngx_http_cache_turbo_blob_acquire(blob);          /* a serve starts */
@@ -4520,7 +4583,7 @@ test_blob_release_does_not_free_while_still_attached(void)
     zone_reset();
     live_before = ngx_test_slab_live;
 
-    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1);
+    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1, NULL);
     REQUIRE(blob != NULL, "blob_alloc returned NULL on an unlimited pool");
 
     ngx_http_cache_turbo_blob_acquire(blob);
@@ -4551,7 +4614,7 @@ test_blob_multiple_servers_free_exactly_once(void)
     zone_reset();
     live_before = ngx_test_slab_live;
 
-    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1);
+    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1, NULL);
     REQUIRE(blob != NULL, "blob_alloc returned NULL on an unlimited pool");
 
     for (i = 0; i < 3; i++) {
@@ -4592,7 +4655,7 @@ test_blob_alloc_propagates_slab_exhaustion(void)
     live_before = ngx_test_slab_live;
 
     ngx_test_slab_fail_after(0);
-    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1);
+    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1, NULL);
     ngx_test_slab_fail_after(-1);
 
     CHECK(blob == NULL, "blob_alloc returned non-NULL on an exhausted slab");
@@ -4774,7 +4837,7 @@ test_blob_concurrent_release_vs_lookup(void)
     for (round = 0; round < CT_CONC_ROUNDS; round++) {
         ct_conc_live_before = ngx_test_slab_live;
 
-        blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1);
+        blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1, NULL);
         REQUIRE(blob != NULL, "C1 fixture: blob_alloc failed on an unlimited pool");
 
         ct_conc_node = blob;
@@ -5290,7 +5353,7 @@ run_negative_controls(void)
          * asserts the slab SURVIVES that call while a serve is in flight. */
         zone_reset();
         live_before = ngx_test_slab_live;
-        blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1);
+        blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1, NULL);
         REQUIRE(blob != NULL, "PERF-7-a control fixture: blob_alloc failed");
         ngx_http_cache_turbo_blob_acquire(blob);       /* a serve is in flight */
         ref = CT_BLOBREF(blob);
@@ -5320,7 +5383,7 @@ run_negative_controls(void)
          * its condition. */
         zone_reset();
         live_before = ngx_test_slab_live;
-        blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1);
+        blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1, NULL);
         REQUIRE(blob != NULL, "PERF-7-b control fixture: blob_alloc failed");
         ref = CT_BLOBREF(blob);
         ref->refs = 0;                                 /* <-- the bug: alloc
@@ -5361,7 +5424,7 @@ run_negative_controls(void)
          * that follows, which is what distinguishes this from version 1. */
         zone_reset();
         live_before = ngx_test_slab_live;
-        blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1);
+        blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1, NULL);
         REQUIRE(blob != NULL, "PERF-7-c control fixture: blob_alloc failed");
 
         /* Three servers start. With a counting acquire refs would be 4 (the
@@ -6040,14 +6103,13 @@ test_p4_1a_halve_stripe_bounded_at_width_extremes(void)
  * refusal from a slab failure, an unstorable status or a bypass, and all four
  * produce the same absent entry.
  *
- * The CALL-SITE invariant that shm_admit() runs before alloc_evict() in
- * store_locked() is a source-structure property, not a runtime one, and is
- * pinned by the P4-1b-ADMIT-ORDER canary in extract_shm.sh. The three
+ * The CALL-SITE invariant that shm_alloc() asks shm_admit() before it takes a
+ * victim is a source-structure property, not a runtime one, and is pinned by the P4-1b-ADMIT-ORDER canary in extract_shm.sh. The three
  * fail-open early-outs are pinned by P4-1b-FAIL-OPEN there.
  */
 
 /* Seat one entry on the probation tail under key `n` and give it `freq`
- * sketch bumps. void, not node-returning: REQUIRE() bails with a bare
+ * sketch bumps. min_uses 1 creates the node without counting the miss. void, not node-returning: REQUIRE() bails with a bare
  * `return`, so the fixture helper has to be void for it to compile. */
 static void
 admit_seat_victim(int n, ngx_uint_t freq)
@@ -6077,7 +6139,7 @@ admit_seat_victim(int n, ngx_uint_t freq)
      * still looks up via KEY(n), is unaffected by which hash was used here. */
     real_hash = ngx_crc32_short(mkkey(n), 32);
 
-    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, mkkey(n), real_hash, 4, 0);
+    ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, mkkey(n), real_hash, 1, 0);
     REQUIRE(find(n) != NULL, "fixture: count_miss did not create the victim");
 
     for (i = 0; i < freq; i++) {
@@ -6441,22 +6503,18 @@ test_p4_1b_fails_open_three_ways(void)
  *       walks nothing -- it reads ONE tail node -- so a loop appearing inside
  *       it would be a new construct, and the watchdog catches it.
  *
- *   (b) The real hazard: even in the state where the policy refuses
- *       EVERYTHING (every candidate colder than a saturated victim), an
- *       alloc_evict() driven on the same zone still terminates. It must,
- *       because shm_admit() is not in that loop -- but asserting it here is
- *       what makes the coupling explicit rather than an argument in a comment.
- *       Repeated calls to the pair, in the order store_locked() makes them,
- *       must all return in bounded time.
+ *   (b) An allocation in a full zone that asks for every victim ends at the
+ *       first refusal: one slab attempt, nothing evicted, and not counted as a
+ *       failed allocation.
  *
- * The structural half of the argument (admit runs BEFORE alloc_evict, never
- * inside it) cannot be observed at runtime and is pinned by the
- * P4-1b-ADMIT-ORDER canary in extract_shm.sh instead. */
+ * Where the question is asked is pinned by the P4-1b-ADMIT-ORDER canary in
+ * extract_shm.sh. */
 static void
 test_p4_1b_admission_never_spins(void)
 {
-    ngx_uint_t  i;
-    void       *p;
+    ngx_uint_t                         i;
+    void                              *p;
+    ngx_http_cache_turbo_candidate_t   cand;
 
     printf("P4-1b hang hazard: a refusing policy does not make eviction spin\n");
     zone_reset();
@@ -6486,24 +6544,262 @@ test_p4_1b_admission_never_spins(void)
     CHECK(g_sh.evictions == 0,
           "P4-1b: a refusal must never evict");
 
-    /* (b) the pair, in store_locked()'s order, under a slab that refuses
-     * everything -- the exact state that wedges a broken evict_one(). The
-     * refusal short-circuits, so alloc_evict() is not even reached; when the
-     * policy admits, alloc_evict() must still terminate by returning NULL. */
+    /* (b) the real loop, under a slab that never has room. */
     ngx_test_slab_fail_after(0);
 
-    watchdog_arm("admit+alloc_evict pair must terminate, not spin");
+    watchdog_arm("a refused allocation must terminate, not spin");
     for (i = 0; i < 100; i++) {
-        if (ngx_http_cache_turbo_shm_admit(&g_zone,
-                (uint32_t) (0xbeef0000u + i)))
-        {
-            p = ngx_http_cache_turbo_shm_alloc_evict(&g_zone, 128);
-            CHECK(p == NULL, "alloc_evict must fail, not spin");
-        }
+        cand.hash = (uint32_t) (0xbeef0000u + i);
+        cand.refused = 0;
+        ngx_test_slab_attempts = 0;
+        p = ngx_http_cache_turbo_shm_alloc(&g_zone, 128, 1, &cand);
+        CHECK(p == NULL && cand.refused == 1,
+              "P4-1b: a colder candidate must be refused, not served");
+        CHECK(ngx_test_slab_attempts == 1,
+              "P4-1b: a refusal must end the evict loop at once");
     }
     watchdog_disarm();
 
+    CHECK(g_sh.n_entries == 1 && g_sh.evictions == 0,
+          "P4-1b: a refused allocation must not evict");
+    CHECK(g_sh.alloc_failures == 0,
+          "P4-1b: a refusal is not a failed allocation");
+
     ngx_test_slab_fail_after(-1);
+}
+
+
+/* A response store the way shm_store() makes it, under the zone lock. */
+static ngx_int_t
+adm_store(int n, time_t stale_ttl)
+{
+    u_char     body[] = "admission-page";
+    ngx_int_t  rc;
+
+    ngx_shmtx_lock(&g_pool.mutex);
+    rc = ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(n),
+             ngx_crc32_short(mkkey(n), 32), body, sizeof(body), 60, stale_ttl,
+             0, NULL, NULL, 1);
+    ngx_shmtx_unlock(&g_pool.mutex);
+    return rc;
+}
+
+/* A resident page under key `n`, bumped `extra` times on top of its store. */
+static void
+adm_seat_page(int n, ngx_uint_t extra)
+{
+    REQUIRE(adm_store(n, 0) == NGX_OK, "fixture: seeding a page failed");
+    while (extra--) {
+        test_sketch_bump(ngx_crc32_short(mkkey(n), 32));
+    }
+}
+
+static void
+adm_zone(ngx_uint_t admission)
+{
+    zone_reset();
+    sketch_attach();
+    g_sh.admission = admission;
+}
+
+/* A one-hit page does not displace a hot one from a full zone. */
+static void
+test_adm_one_hit_page_is_refused(void)
+{
+    ngx_uint_t  used, live;
+
+    printf("admission: a one-hit page does not evict a hot one\n");
+    adm_zone(1);
+    adm_seat_page(0, 4);
+    used = g_sh.used_bytes;
+    live = ngx_test_slab_live;
+
+    ngx_test_slab_failures_remaining = 1;
+    CHECK(adm_store(1, 0) == NGX_DECLINED,
+          "adm-a: a one-hit page must be refused");
+    CHECK(find(0) != NULL && find(1) == NULL && g_sh.evictions == 0,
+          "adm-a: the resident page stays");
+    CHECK(g_sh.used_bytes == used && ngx_test_slab_live == live,
+          "adm-a: a refusal changes no memory");
+    CHECK(g_sh.admission_refused == 1 && g_sh.alloc_failures == 0,
+          "adm-a: counted as a refusal, not an allocation failure");
+    ngx_test_slab_failures_remaining = 0;
+}
+
+/* Each refused miss is on record, so a page that keeps being asked for gets
+ * in once it is as warm as the victim. */
+static void
+test_adm_repeated_misses_win(void)
+{
+    printf("admission: repeated misses let a page in\n");
+    adm_zone(1);
+    adm_seat_page(0, 2);                       /* estimate 3 */
+
+    ngx_test_slab_failures_remaining = 1;
+    CHECK(adm_store(1, 0) == NGX_DECLINED, "adm-b: miss 1 is refused");
+    ngx_test_slab_failures_remaining = 1;
+    CHECK(adm_store(1, 0) == NGX_DECLINED, "adm-b: miss 2 is refused");
+    ngx_test_slab_failures_remaining = 1;
+    CHECK(adm_store(1, 0) == NGX_OK,
+          "adm-b: miss 3 equals the victim and is stored");
+    CHECK(find(0) == NULL && find(1) != NULL && g_sh.evictions == 1,
+          "adm-b: the victim made room");
+    ngx_test_slab_failures_remaining = 0;
+}
+
+/* The node fits, the body does not: the refusal must take the node back. */
+static void
+test_adm_refused_body_frees_node(void)
+{
+    ngx_uint_t  used, live;
+
+    printf("admission: a refused body frees the new node\n");
+    adm_zone(1);
+    adm_seat_page(0, 4);
+    used = g_sh.used_bytes;
+    live = ngx_test_slab_live;
+
+    ngx_test_slab_attempts = 0;
+    ngx_test_slab_fail_after(1);
+    CHECK(adm_store(1, 0) == NGX_DECLINED,
+          "adm-c: a refused body is a refusal, not an error");
+    ngx_test_slab_fail_after(-1);
+    CHECK(ngx_test_slab_attempts == 2, "adm-c: node taken, body tried once");
+    CHECK(find(1) == NULL && ngx_test_slab_live == live
+          && g_sh.used_bytes == used,
+          "adm-c: the node is freed again");
+    CHECK(find(0) != NULL && g_sh.evictions == 0
+          && g_sh.alloc_failures == 0,
+          "adm-c: nothing evicted, no allocation failure");
+}
+
+/* A body that needs several victims is judged against each one. */
+static void
+test_adm_each_victim_is_judged(void)
+{
+    ngx_uint_t  live;
+
+    printf("admission: a cold tail is taken, a warm one then refuses\n");
+    adm_zone(1);
+    adm_seat_page(0, 0);                       /* cold, probation tail */
+    adm_seat_page(1, 4);                       /* warm, next in line   */
+    live = ngx_test_slab_live;
+
+    ngx_test_slab_fail_after(1);
+    CHECK(adm_store(2, 0) == NGX_DECLINED,
+          "adm-d: the warm entry must end the eviction");
+    ngx_test_slab_fail_after(-1);
+    CHECK(g_sh.evictions == 1 && find(0) == NULL && find(1) != NULL
+          && find(2) == NULL,
+          "adm-d: only the cold entry is taken");
+    CHECK(ngx_test_slab_live == live - 2 && g_sh.alloc_failures == 0,
+          "adm-d: the new node is freed");
+}
+
+/* A Vary marker is bookkeeping: neither counted nor refused. */
+static void
+test_adm_marker_is_not_gated(void)
+{
+    u_char      data[] = "marker";
+    ngx_int_t   rc;
+    ngx_uint_t  bumps;
+
+    printf("admission: a marker is stored against a hot entry\n");
+    adm_zone(1);
+    adm_seat_page(0, 4);
+    bumps = g_sh.sketch_bumps;
+
+    ngx_test_slab_failures_remaining = 1;
+    ngx_shmtx_lock(&g_pool.mutex);
+    rc = ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(1),
+             ngx_crc32_short(mkkey(1), 32), data, sizeof(data), 60, 0,
+             0, NULL, NULL, 0);
+    ngx_shmtx_unlock(&g_pool.mutex);
+    CHECK(rc == NGX_OK, "adm-e: a marker must be stored");
+    ngx_test_slab_failures_remaining = 0;
+    CHECK(find(1) != NULL && find(0) == NULL && g_sh.evictions == 1,
+          "adm-e: the marker evicts as any store did");
+    CHECK(g_sh.sketch_bumps == bumps && g_sh.admission_refused == 0,
+          "adm-e: a marker is not counted and not asked about");
+}
+
+/* Every storable miss is counted exactly once; a hit's refresh is not. */
+static void
+test_adm_miss_counting(void)
+{
+    ngx_uint_t  bumps;
+    uint32_t    hash;
+    time_t      t0;
+
+    printf("admission: each storable miss is counted once\n");
+    adm_zone(0);
+    t0 = ngx_test_now;
+
+    bumps = g_sh.sketch_bumps;
+    REQUIRE(adm_store(0, 60) == NGX_OK, "adm-f: store of a new key");
+    CHECK(g_sh.sketch_bumps == bumps + 1, "adm-f: a new key counts once");
+
+    bumps = g_sh.sketch_bumps;
+    ngx_test_now = t0 + 1;
+    REQUIRE(adm_store(0, 60) == NGX_OK, "adm-f: live refresh");
+    CHECK(g_sh.sketch_bumps == bumps, "adm-f: a live refresh counts nothing");
+
+    bumps = g_sh.sketch_bumps;
+    ngx_test_now = t0 + 62;
+    REQUIRE(adm_store(0, 60) == NGX_OK, "adm-f: store over a dead entry");
+    CHECK(g_sh.sketch_bumps == bumps + 1,
+          "adm-f: an entry past stale_until is a miss");
+    ngx_test_now = t0;
+
+    hash = ngx_crc32_short(mkkey(1), 32);
+    REQUIRE(ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, mkkey(1), hash,
+                1, 0) == NGX_OK, "adm-f: counter node");
+    bumps = g_sh.sketch_bumps;
+    REQUIRE(adm_store(1, 0) == NGX_OK, "adm-f: store over a counter");
+    CHECK(g_sh.sketch_bumps == bumps + 1, "adm-f: a counter node counts once");
+
+    hash = ngx_crc32_short(mkkey(2), 32);
+    bumps = g_sh.sketch_bumps;
+    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, mkkey(2), hash,
+              3, 0) == NGX_DECLINED, "adm-f: miss 1 of 3");
+    CHECK(g_sh.sketch_bumps == bumps + 1,
+          "adm-f: a new miss below min_uses counts once");
+    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, mkkey(2), hash,
+              3, 0) == NGX_DECLINED, "adm-f: miss 2 of 3");
+    CHECK(g_sh.sketch_bumps == bumps + 2,
+          "adm-f: a later miss below min_uses counts once");
+    CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, mkkey(2), hash,
+              3, 0) == NGX_OK, "adm-f: miss 3 of 3");
+    CHECK(g_sh.sketch_bumps == bumps + 2,
+          "adm-f: the miss at the threshold is left to the store");
+}
+
+/* The policy off, or nothing to evict: allocation behaves as without it. */
+static void
+test_adm_off_and_empty_zone(void)
+{
+    ngx_uint_t  on;
+
+    printf("admission: off evicts as before; an empty zone fails as before\n");
+    adm_zone(0);
+    adm_seat_page(0, 4);
+    ngx_test_slab_failures_remaining = 1;
+    CHECK(adm_store(1, 0) == NGX_OK, "adm-g: off must evict and store");
+    ngx_test_slab_failures_remaining = 0;
+    CHECK(find(0) == NULL && find(1) != NULL && g_sh.evictions == 1
+          && g_sh.admission_refused == 0,
+          "adm-g: the hot entry made room");
+
+    for (on = 0; on <= 1; on++) {
+        adm_zone(on);
+        ngx_test_slab_fail_after(0);
+        CHECK(adm_store(0, 0) == NGX_ERROR,
+              "adm-g: nothing to evict is an error, not a refusal");
+        ngx_test_slab_fail_after(-1);
+        CHECK(g_sh.alloc_failures == 1 && g_sh.admission_refused == 0
+              && ngx_test_slab_live == 0,
+              "adm-g: counted as one allocation failure");
+    }
 }
 
 
@@ -6590,7 +6886,7 @@ mk_charged_entry(int keyn, size_t body_len)
     ctn->kind = NGX_HTTP_CACHE_TURBO_NODE_ENTRY;
     ctn->seg  = NGX_HTTP_CACHE_TURBO_SEG_PROBATION;
 
-    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, body_len, 1);
+    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, body_len, 1, NULL);
     if (blob == NULL) {
         return NULL;
     }
@@ -7461,7 +7757,7 @@ h2_store_during_publication(void *data)
     race->before_bytes = g_sh.used_bytes;
     race->rc = ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, node->key,
                    race->hash, h2_competing_body, sizeof(h2_competing_body) - 1,
-                   41, 61, 1, node, NULL);
+                   41, 61, 1, node, NULL, 1);
     race->resident = node->data;
     race->after_bytes = g_sh.used_bytes;
     race->after_live = ngx_test_slab_live;
@@ -7665,7 +7961,7 @@ test_blob_tags_lifetime(void)
     live = ngx_test_slab_live;
 
     for (node_first = 0; node_first < 2; node_first++) {
-        blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1);
+        blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1, NULL);
         REQUIRE(blob != NULL, "fixture: allocate a blob");
         CHECK(!ngx_http_cache_turbo_blob_tags(blob, NULL),
               "the tags of a new blob are unknown");
@@ -7691,14 +7987,14 @@ test_blob_tags_lifetime(void)
               "the last owner frees the blob and its list");
     }
 
-    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1);
+    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1, NULL);
     REQUIRE(blob != NULL, "fixture: allocate a blob without tags");
     ngx_http_cache_turbo_blob_set_tags(&g_zone, blob, &none);
     CHECK(blob_tags_are(blob, "") && ngx_test_slab_live == live + 1,
           "a page without tags is known to have none, at no cost");
     ngx_http_cache_turbo_blob_node_release(&g_zone, blob);
 
-    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1);
+    blob = ngx_http_cache_turbo_blob_alloc(&g_zone, 64, 1, NULL);
     REQUIRE(blob != NULL, "fixture: allocate a blob to detach");
     ngx_http_cache_turbo_blob_acquire(blob);
     ngx_test_slab_fail_after(0);
@@ -8027,16 +8323,16 @@ test_stats_entries_transitions(void)
     CHECK(g_sh.n_entries == 0, "entries: empty zone starts at zero");
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(0),
                 ngx_crc32_short(mkkey(0), 32), body, sizeof(body), 60, 0,
-                0, NULL, NULL) == NGX_OK, "entries: successful insert");
+                0, NULL, NULL, 1) == NGX_OK, "entries: successful insert");
     CHECK(g_sh.n_entries == 1, "entries: successful node insert adds exactly one");
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(0),
                 ngx_crc32_short(mkkey(0), 32), body, sizeof(body), 60, 0,
-                0, NULL, NULL) == NGX_OK, "entries: replacement succeeds");
+                0, NULL, NULL, 1) == NGX_OK, "entries: replacement succeeds");
     CHECK(g_sh.n_entries == 1, "entries: replacement does not add a node");
     ngx_test_slab_fail_after(0);
     CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(0),
               ngx_crc32_short(mkkey(0), 32), body, sizeof(body), 60, 0,
-              0, NULL, NULL) == NGX_ERROR, "entries: refresh allocation fails");
+              0, NULL, NULL, 1) == NGX_ERROR, "entries: refresh allocation fails");
     CHECK(g_sh.n_entries == 1 && find(0) != NULL,
           "entries: failed detached refresh preserves occupancy");
     ngx_test_slab_fail_after(-1);
@@ -8082,13 +8378,13 @@ test_stats_entries_transitions(void)
     ngx_test_slab_fail_after(1);
     CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(0),
               ngx_crc32_short(mkkey(0), 32), body, sizeof(body), 60, 0,
-              0, NULL, NULL) == NGX_ERROR, "entries: new body allocation fails");
+              0, NULL, NULL, 1) == NGX_ERROR, "entries: new body allocation fails");
     CHECK(g_sh.n_entries == 0 && g_sh.used_bytes == 0 && find(0) == NULL,
           "entries: failed allocation must not change entries");
     ngx_test_slab_fail_after(0);
     CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(0),
               ngx_crc32_short(mkkey(0), 32), body, sizeof(body), 60, 0,
-              0, NULL, NULL) == NGX_ERROR, "entries: new node allocation fails");
+              0, NULL, NULL, 1) == NGX_ERROR, "entries: new node allocation fails");
     CHECK(g_sh.n_entries == 0,
           "entries: failed node allocation adds no phantom entry");
     ngx_test_slab_fail_after(-1);
@@ -8096,11 +8392,11 @@ test_stats_entries_transitions(void)
     /* A failed request can evict existing nodes while trying to allocate. */
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(0),
                 ngx_crc32_short(mkkey(0), 32), body, sizeof(body), 60, 0,
-                0, NULL, NULL) == NGX_OK, "entries: refill before exhausted retry");
+                0, NULL, NULL, 1) == NGX_OK, "entries: refill before exhausted retry");
     ngx_test_slab_fail_after(0);
     CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(1),
               ngx_crc32_short(mkkey(1), 32), body, sizeof(body), 60, 0,
-              0, NULL, NULL) == NGX_ERROR, "entries: eviction cannot rescue allocator");
+              0, NULL, NULL, 1) == NGX_ERROR, "entries: eviction cannot rescue allocator");
     CHECK(g_sh.n_entries == 0 && find(0) == NULL && find(1) == NULL,
           "entries: failed retry reports post-eviction occupancy");
     ngx_test_slab_fail_after(-1);
@@ -8187,25 +8483,25 @@ test_stats_key_node_telemetry(void)
     /* A failed promotion keeps the node a pending COUNTER. */
     ngx_test_slab_fail_after(0);
     CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(0), body,
-              sizeof(body), 60, 0, 0, NULL, NULL) == NGX_ERROR,
+              sizeof(body), 60, 0, 0, NULL, NULL, 1) == NGX_ERROR,
           "telemetry: promotion body allocation fails");
     ngx_test_slab_fail_after(-1);
     TELE(1, 1, 1, "telemetry: failed promotion leaves the gauge alone");
 
     /* Promotion to a stored entry: gauge -1, node reused. */
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(0), body,
-                sizeof(body), 60, 0, 0, NULL, NULL) == NGX_OK,
+                sizeof(body), 60, 0, 0, NULL, NULL, 1) == NGX_OK,
             "telemetry: promotion stores");
     TELE(0, 1, 1, "telemetry: COUNTER->ENTRY promotion leaves the gauge, "
                   "creation does not move");
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(0), body,
-                sizeof(body), 60, 0, 0, NULL, NULL) == NGX_OK,
+                sizeof(body), 60, 0, 0, NULL, NULL, 1) == NGX_OK,
             "telemetry: entry refresh stores");
     TELE(0, 1, 1, "telemetry: ENTRY refresh moves neither");
 
     /* Plain new entry: created, never pending. */
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(1), body,
-                sizeof(body), 60, 0, 0, NULL, NULL) == NGX_OK,
+                sizeof(body), 60, 0, 0, NULL, NULL, 1) == NGX_OK,
             "telemetry: plain store");
     TELE(0, 2, 2, "telemetry: plain entry is created but not pending");
 
@@ -8228,7 +8524,7 @@ test_stats_key_node_telemetry(void)
                 == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER,
             "telemetry: second stub claim wins");
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(4), body,
-                sizeof(body), 60, 0, 0, NULL, NULL) == NGX_OK,
+                sizeof(body), 60, 0, 0, NULL, NULL, 1) == NGX_OK,
             "telemetry: stub promotion stores");
     TELE(0, 5, 3, "telemetry: stub promotion leaves the gauge, reuses node");
 
@@ -8281,7 +8577,7 @@ test_stats_key_node_telemetry(void)
     REQUIRE(find(1) != NULL, "telemetry: promotion-guard counter resident");
     g_sh.metadata_nodes = 0;
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(1), body,
-                sizeof(body), 60, 0, 0, NULL, NULL) == NGX_OK,
+                sizeof(body), 60, 0, 0, NULL, NULL, 1) == NGX_OK,
             "telemetry: promotion on zeroed gauge stores");
     CHECK(g_sh.metadata_nodes == 0 && ngx_test_alerts == 1,
           "telemetry: unmatched COUNTER->ENTRY does not wrap the gauge");
@@ -8326,7 +8622,7 @@ test_stats_vhost_key_node_attribution(void)
           "attribution: second miss still below min_uses 3");
     ATTR(1, 1, 0, "attribution: count_miss repeat moves neither");
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, &slot_s, KEY(0),
-                body, sizeof(body), 60, 0, 0, NULL, NULL) == NGX_OK,
+                body, sizeof(body), 60, 0, 0, NULL, NULL, 1) == NGX_OK,
             "attribution: counter promotion stores");
     REQUIRE(find(0) != NULL
             && find(0)->kind == NGX_HTTP_CACHE_TURBO_NODE_ENTRY,
@@ -8343,17 +8639,17 @@ test_stats_vhost_key_node_attribution(void)
           "attribution: second claim loses");
     ATTR(2, 2, 0, "attribution: claim repeat moves neither");
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, &slot_s, KEY(1),
-                body, sizeof(body), 60, 0, 0, NULL, NULL) == NGX_OK,
+                body, sizeof(body), 60, 0, 0, NULL, NULL, 1) == NGX_OK,
             "attribution: stub promotion stores");
     ATTR(2, 2, 0, "attribution: stub promotion does not count again");
 
     /* Plain store: new key counts once, refresh does not. */
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, &slot_s, KEY(2),
-                body, sizeof(body), 60, 0, 0, NULL, NULL) == NGX_OK,
+                body, sizeof(body), 60, 0, 0, NULL, NULL, 1) == NGX_OK,
             "attribution: plain store");
     ATTR(3, 3, 0, "attribution: store new key moves zone+slot by 1");
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, &slot_s, KEY(2),
-                body, sizeof(body), 60, 0, 0, NULL, NULL) == NGX_OK,
+                body, sizeof(body), 60, 0, 0, NULL, NULL, 1) == NGX_OK,
             "attribution: entry refresh stores");
     ATTR(3, 3, 0, "attribution: store repeat moves neither");
 
@@ -8376,7 +8672,7 @@ test_stats_vhost_key_node_attribution(void)
 
     /* A second slot is attributed only its own creations. */
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, &slot_t, KEY(5),
-                body, sizeof(body), 60, 0, 0, NULL, NULL) == NGX_OK,
+                body, sizeof(body), 60, 0, 0, NULL, NULL, 1) == NGX_OK,
             "attribution: store through the second slot");
     ATTR(6, 5, 1, "attribution: second slot moves alone beside the zone");
 
@@ -8387,7 +8683,7 @@ test_stats_vhost_key_node_attribution(void)
     zone_reset();
     ATTR(0, 5, 1, "attribution: zone reset leaves the slots alone");
     REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(0),
-                body, sizeof(body), 60, 0, 0, NULL, NULL) == NGX_OK,
+                body, sizeof(body), 60, 0, 0, NULL, NULL, 1) == NGX_OK,
             "attribution: unbound store");
     ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, KEY(1), 3, 0);
     ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, NULL, KEY(2), 600);
@@ -8433,7 +8729,7 @@ stats_failure_store(int keyn)
     ngx_shmtx_lock(&g_pool.mutex);
     rc = ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(keyn),
              ngx_crc32_short(mkkey(keyn), 32), body, sizeof(body), 60, 0,
-             0, NULL, NULL);
+             0, NULL, NULL, 1);
     ngx_shmtx_unlock(&g_pool.mutex);
     return rc;
 }
@@ -8590,11 +8886,18 @@ test_stats_allocation_failures(void)
     REQUIRE(ngx_http_cache_turbo_shm_admit(&g_zone,
                 ngx_crc32_short(mkkey(1), 32)) == 0,
             "failures: fixture must refuse cold candidate");
+    ngx_test_slab_fail_after(0);
     attempts = ngx_test_slab_attempts;
     CHECK(stats_failure_store(1) == NGX_DECLINED,
-          "failures: admission policy refuses before allocator");
-    CHECK(g_sh.alloc_failures == 0 && ngx_test_slab_attempts == attempts,
+          "failures: admission refuses a colder page in a full zone");
+    CHECK(g_sh.alloc_failures == 0 && ngx_test_slab_attempts == attempts + 1,
           "failures: admission refusal is not allocation failure");
+    CHECK(find(0) != NULL && find(1) == NULL && g_sh.evictions == 0,
+          "failures: a refusal keeps the resident page");
+    ngx_test_slab_fail_after(-1);
+    CHECK(stats_failure_store(1) == NGX_OK && find(0) != NULL
+          && find(1) != NULL && g_sh.evictions == 0,
+          "failures: the same page is stored when the zone has room");
     CHECK(ngx_test_lock_balanced(), "failures: refusal releases mutex");
 
     zone_reset();
@@ -8797,6 +9100,7 @@ main(void)
     test_claim_single_flight();
     test_lease_owner_identity();
     test_count_miss_semantics();
+    test_count_miss_window_restarts();
     test_hash_crc32_invariant_check();
     test_resolve_miss_merged();
     test_c4_crc32_collision_separates_on_widened_key();
@@ -8852,6 +9156,13 @@ main(void)
     test_p4_1b_admission_sound_across_full_wrap();
     test_p4_1b_fails_open_three_ways();
     test_p4_1b_admission_never_spins();
+    test_adm_one_hit_page_is_refused();
+    test_adm_repeated_misses_win();
+    test_adm_refused_body_frees_node();
+    test_adm_each_victim_is_judged();
+    test_adm_marker_is_not_gated();
+    test_adm_miss_counting();
+    test_adm_off_and_empty_zone();
     test_p4_1b_sketch_bumps_survive_halving();
     test_p4_2_s3a_used_bytes_tracks_growth_and_returns_to_baseline();
     test_p4_2_s3a_used_bytes_survives_deferred_blob_free();
