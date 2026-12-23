@@ -74,7 +74,7 @@ completeness calculations are not writers.
 | JSON field(s) | Writers and conditions beyond initialization |
 | --- | --- |
 | hits | `access:access_l1_serve_fresh`, `access_l2_promote_serve`, `access_cold` (fresh entry found on either cold-resolution path) |
-| misses | `access:decline_ambiguous_request`, `access_prologue` (bypass or expired/policy paths), `access_breaker_gate`, `access_min_uses`, `cold_resume_locked`, `access_cold`, `access_handler`, `cold_wait` (timeout/resume/fallback paths) |
+| misses | `access:veto_request`, `access_prologue` (bypass or expired/policy paths), `access_breaker_gate`, `access_min_uses`, `cold_resume_locked`, `access_cold`, `access_handler`, `cold_wait` (timeout/resume/fallback paths) |
 | stale_serves | `access:access_l1_serve_stale`, `access_only_if_cached`, `access_breaker_gate`, `cold_wait` (stale and error fallback delivery paths) |
 | refreshes | `access:access_l1_serve_stale` (refresh initiation), `filters:header_filter_freshen_304` |
 | evictions | `shm:shm_evict_one` (both LRU victim branches) |
@@ -82,7 +82,7 @@ completeness calculations are not writers.
 | lock_waits | `access:cold_wait` (entering wait) |
 | min_uses_skips | `access:access_min_uses`, `access_cold` (below-threshold paths) |
 | l2_neg_skips | `access:access_l2_marker_get`, `access_l2_neg_memo` |
-| bypasses | `access:decline_ambiguous_request`, `access_prologue` (bypass branches) |
+| bypasses | `access:veto_request`, `access_prologue` (bypass branches) |
 | refuse_set_cookie, refuse_encoded, refuse_cache_control, refuse_require_header | `filters:capture_count_refusal` (corresponding reason branches) |
 | refuse_vary_unsafe | `filters:header_filter_capture` (unsafe Vary branch) |
 | refuse_authorization | `access:access_eligible`, `filters:capture_count_refusal` |
@@ -189,6 +189,7 @@ L2 outcome counters (zone level, object GET and SET only):
   redirected request that reaches another cache-enabled location starts a
   fresh lookup there, so a failed or backoff-skipped GET on that pass counts
   again; each count still matches an L2 GET that was attempted or skipped.
+  After `X-Accel-Redirect` there is no new lookup: that pass counts one bypass.
 - Admin purge, lock, tag and DEL operations never move these zone counters;
   the vhost `backend_errors` slots still count every slot-bearing op.
 

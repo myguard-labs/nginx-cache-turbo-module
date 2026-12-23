@@ -37,6 +37,7 @@ from areas.l2 import *
 from areas.l2 import test_l2_memcached_cold_purge_reports_incomplete
 from areas.policy import *
 from areas.tune import *
+from areas.xaccel import *
 from ci_asan_observation import REQUESTED, SESSION, RuntimeObservation
 
 # Underscore-prefixed names are NOT re-exported by `import *`, so the
@@ -90,6 +91,24 @@ def run_all(ng: Nginx, origin: Origin,
         test_key_delim_l2_names(ng, redis)
     if ng.fault_injection:
         test_key_delim_alloc_failure(ng)
+    test_xaccel_l1_no_replay(ng)
+    if redis is not None:
+        test_xaccel_redis_no_replay(ng, redis)
+    if mc is not None:
+        test_xaccel_memcached_no_replay(ng, mc)
+    test_xaccel_other_first_passes(ng)
+    test_xaccel_public_copy_not_served(ng)
+    test_xaccel_other_internal_redirects_cached(ng)
+    test_xaccel_concurrent_l1(ng)
+    if redis is not None:
+        test_xaccel_concurrent_redis(ng, redis)
+        test_xaccel_after_error_page_redis_lock(ng, redis)
+    if mc is not None:
+        test_xaccel_concurrent_memcached(ng, mc)
+    test_xaccel_min_uses_no_replay(ng)
+    test_xaccel_no_stale_replay(ng)
+    if ng.fault_injection:
+        test_xaccel_mark_alloc_failure(ng)
     test_compressed_edge_identity_capture(ng)
     test_header_fidelity(ng)
     test_downstream_charset_conversion_repeats_on_hit(ng)
