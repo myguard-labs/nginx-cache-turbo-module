@@ -23,6 +23,7 @@ import secrets
 import traceback
 
 from areas.admin import *
+from areas.admission import *
 from areas.breaker import *
 from areas.cookie import *
 from areas.core import *
@@ -116,6 +117,11 @@ def run_all(ng: Nginx, origin: Origin,
     test_cookie_index_cost(ng)
     if ng.fault_injection:
         test_cookie_index_alloc_failure(ng)
+    test_admission_new_page_stored_while_room(ng)
+    test_admission_full_zone_frequency_decides(ng)
+    test_admission_full_zone_auto_vary(ng)
+    test_admission_off_full_zone(ng)
+    test_min_uses_window_counts_again(ng)
     test_compressed_edge_identity_capture(ng)
     test_header_fidelity(ng)
     test_downstream_charset_conversion_repeats_on_hit(ng)
@@ -339,6 +345,9 @@ def run_all(ng: Nginx, origin: Origin,
     test_range_unsatisfiable_hit_matches_miss(ng, origin)
     test_range_not_offered_on_304(ng, origin)
     test_range_on_sie_serve(ng, origin)
+    test_range_multipart_pages(ng)
+    test_range_sie_bytes(ng)
+    test_cache_control_malformed_refused(ng)
     test_explicit_raw_key_distinct_sessionids(ng, origin)
     test_conditional_inm_304(ng, origin)
     test_conditional_inm_list_short_first(ng, origin)
@@ -728,6 +737,7 @@ def run_all(ng: Nginx, origin: Origin,
             test_l2_tag_unknown_tags_fetch_full_page(ng, redis)
             test_l2_tag_purge_during_304_wins(ng, redis)
             test_cor5_redis_variant_purge(ng, origin, redis)  # COR-5 variant index
+            test_range_multipart_l2_fill(ng, redis)
             test_l2_vary_language_region_purge(ng, origin, redis)  # C1
             test_l2_vary_language_upgrade_keys(ng, origin, redis)  # C1
             # COR-5(b): a variant-index write dropped before the wire self-heals

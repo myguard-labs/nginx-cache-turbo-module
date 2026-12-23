@@ -1383,7 +1383,7 @@ def test_s8_reload_on_to_off_drains_protected(ng: Nginx, origin: Origin) -> None
 
     NEGATIVE CONTROL (required by TODO, verified by hand -- see the PR body):
     delete the `ctn->seg = ...SEG_PROBATION;` demote in
-    ngx_http_cache_turbo_shm_touch_lru() (shm.c, the `protected_pct == 0` arm)
+    ngx_http_cache_turbo_lru_relink() (shm.c, the `protected_pct == 0` arm)
     and this test FAILS by its own assertion with X-CT-Status=HIT: the node
     stays on lru_protected across the reload and the scan cannot evict it.
 

@@ -6,6 +6,7 @@
 #   ngx_http_cache_turbo_lru_*()             - S8 segment linkage helpers
 #   ngx_http_cache_turbo_shm_touch_lru()     - S8 promote-on-second-hit
 #   ngx_http_cache_turbo_shm_lookup()        - rbtree lookup by hash + key
+#   ngx_http_cache_turbo_shm_victim()        - which entry eviction takes
 #   ngx_http_cache_turbo_shm_admit()         - P4-1b W-TinyLFU admission test
 #   ngx_http_cache_turbo_shm_evict_one()     - LRU tail reclaim
 #   ngx_http_cache_turbo_shm_alloc_evict()   - alloc, evicting until it fits
@@ -122,6 +123,8 @@ check_define NGX_HTTP_CACHE_TURBO_LRU_CAP_MAX_EVICT 8 "$SRC"
 # crosses a batch boundary.  Pin the mirror so the barrier test cannot silently
 # become a one-batch test if production changes the cap.
 check_define NGX_HTTP_CACHE_TURBO_PURGE_BATCH 512 "$SRC"
+# How far admission may walk for its victim; the test builds queues around it.
+check_define NGX_HTTP_CACHE_TURBO_ASK_SKIP_MAX 64 "$SRC"
 
 # P4-1a: the W-TinyLFU sketch constants. Also in the .c rather than a header,
 # and also hand-mirrored into test_shm_state.c, so they get the same treatment.
@@ -560,7 +563,7 @@ awk -v source_name="$SRC_CANON" '
     /^static ngx_inline (uint32_t|uint64_t|ngx_uint_t|void)$/ {
         pending = 1; start = NR; buf = $0 ORS; next
     }
-    pending && /^ngx_http_cache_turbo_(shm_(key64|sketch_bump|sketch_estimate|admit|lookup|entry_removed|evict_one|alloc|alloc_evict|free_locked|drop_locked|purge_all|store_locked|freshen|decline_renewal|claim_locked|claim|resolve_miss|unstub|owns|count_miss_locked|count_miss|l2_neg_check|l2_neg_set|touch_lru|brk_probe_age|breaker_state|breaker_record|breaker_state_str|get_u32|get_u64|node_sie_live)|lru_(link_head|unlink|insert_new|enforce_cap)|sketch_(row_hash|rows|get|inc|halve)|blob_(alloc|free_locked|copy_tags|set_tags|tags|node_release|acquire|release|renew_declined))\(/ {
+    pending && /^ngx_http_cache_turbo_(shm_(key64|sketch_bump|sketch_estimate|admit|lookup|entry_removed|evict_one|alloc|alloc_evict|free_locked|drop_locked|purge_all|store_locked|freshen|decline_renewal|claim_locked|claim|resolve_miss|unstub|owns|count_miss_locked|count_miss|l2_neg_check|l2_neg_set|touch_lru|brk_probe_age|breaker_state|breaker_record|breaker_state_str|get_u32|get_u64|node_sie_live|victim)|lru_(link_head|unlink|insert_new|enforce_cap|relink)|sketch_(row_hash|rows|get|inc|halve|count)|blob_(alloc|free_locked|copy_tags|set_tags|tags|node_release|acquire|release|renew_declined))\(/ {
         capture = 1
         pending = 0
         printf "#line %d \"%s\"\n", start, source_name
@@ -874,15 +877,18 @@ for fn in \
     'ngx_http_cache_turbo_lru_unlink(' \
     'ngx_http_cache_turbo_lru_insert_new(' \
     'ngx_http_cache_turbo_lru_enforce_cap(' \
+    'ngx_http_cache_turbo_lru_relink(' \
     'ngx_http_cache_turbo_shm_touch_lru(' \
     'ngx_http_cache_turbo_sketch_row_hash(' \
     'ngx_http_cache_turbo_sketch_rows(' \
     'ngx_http_cache_turbo_sketch_get(' \
     'ngx_http_cache_turbo_sketch_inc(' \
     'ngx_http_cache_turbo_sketch_halve(' \
+    'ngx_http_cache_turbo_sketch_count(' \
     'ngx_http_cache_turbo_shm_sketch_bump(' \
     'ngx_http_cache_turbo_shm_sketch_estimate(' \
     'ngx_http_cache_turbo_shm_lookup(' \
+    'ngx_http_cache_turbo_shm_victim(' \
     'ngx_http_cache_turbo_shm_admit(' \
     'ngx_http_cache_turbo_shm_entry_removed(' \
     'ngx_http_cache_turbo_shm_evict_one(' \
@@ -990,9 +996,10 @@ if ! sed -n '/^ngx_http_cache_turbo_shm_unstub(/,/^}/p' "$OUT" \
     exit 1
 fi
 
-# ⚠ P4-1a-ORDER: the sketch bump must stay BEFORE touch_lru()'s coarse
-# `now - last_access < 1` gate. The gate returns early for a key touched within
-# the last second, so a bump moved AFTER it counts at most one access per key
+# ⚠ P4-1a-ORDER: touch_lru()'s sketch bump must stay BEFORE its call to
+# lru_relink(), which holds the coarse `now - last_access < 1` gate. The gate
+# returns early for a key touched within the last second, so a bump moved AFTER
+# it counts at most one access per key
 # per second -- undercounting hot keys by exactly the factor that makes them
 # hot, and leaving the estimate unable to separate a key served 500 times a
 # second from one served once.
@@ -1006,41 +1013,37 @@ fi
 # explanation rather than the code.
 if ! sed -n '/^ngx_http_cache_turbo_shm_touch_lru(/,/^}/p' "$OUT" \
    | sed -E 's;/\*.*;;; s;^[[:space:]]*\*.*;;' \
-   | grep -nE 'sketch_bump|last_access < 1' \
+   | grep -nE 'sketch_bump|lru_relink|last_access < 1' \
    | head -n2 \
    | awk -F: 'NR==1 && $2 !~ /sketch_bump/ { bad=1 }
-              NR==2 && $2 !~ /last_access < 1/ { bad=1 }
+              NR==2 && $2 !~ /lru_relink/ { bad=1 }
               END { exit (bad || NR < 2) }'; then
     echo "✗ P4-1a-ORDER regression: touch_lru()'s sketch bump is no longer" >&2
-    echo "  the first statement before the last_access early-out gate." >&2
+    echo "  ahead of lru_relink() and its last_access early-out gate." >&2
     echo "  After the gate it undercounts hot keys by their hotness." >&2
     exit 1
 fi
 
-# ⚠ P4-1b-ADMIT-ORDER: the admission test must stay in store_locked()'s
-# NEW-ENTRY path, and STRICTLY BEFORE the alloc_evict() call there. That
-# ordering is the whole termination argument: called before the loop, a refusal
-# REMOVES an alloc_evict() call; called inside or after it, a refusal that
-# undoes a store after eviction has already run turns "evict then decide" into
-# a policy that can burn victims for a candidate it then rejects, and a caller
-# that retried would drive evict_one() repeatedly on the same decision.
+# ⚠ P4-1b-ADMIT-ORDER: shm_alloc()'s evict loop must ask admission before it
+# takes a victim, and only there. Asked after evict_one(), a refusal has already
+# cost an entry; asked in store_locked() before any allocation, a zone with free
+# memory turns new pages away. The refusal must leave the loop in the same
+# block, which is what bounds it.
 #
-# This remains a source-order check because it pins the relative placement of
-# two calls, while the sliced runtime tests exercise the resulting behaviour.
-# Comments are stripped first: the prose beside the calls names both functions.
-admit_order=$(sed -n '/^ngx_http_cache_turbo_shm_store_locked(/,/^}/p' "$SRC" \
-   | sed -E 's;/\*.*;;; s;^[[:space:]]*\*.*;;' \
-   | grep -nE 'ngx_http_cache_turbo_shm_admit\(|ngx_http_cache_turbo_shm_alloc_evict\(' \
-   | head -n2)
-if ! printf '%s\n' "$admit_order" \
-   | awk -F: 'NR==1 && $2 !~ /shm_admit\(/ { bad=1 }
-              NR==2 && $2 !~ /alloc_evict\(/ { bad=1 }
-              END { exit (bad || NR < 2) }'; then
-    echo "✗ P4-1b-ADMIT-ORDER regression: store_locked()'s admission test is" >&2
-    echo "  no longer the first of the pair (admit, alloc_evict). Got:" >&2
-    printf '%s\n' "$admit_order" >&2
-    echo "  The termination argument in shm_admit() depends on the refusal" >&2
-    echo "  happening BEFORE any eviction loop is entered." >&2
+# A source-order check, because it pins where the calls stand; the unit tests
+# exercise the result. Comments are stripped first: they name both functions.
+strip_comments() { sed -E 's;/\*.*;;; s;^[[:space:]]*\*.*;;'; }
+admit_order=$(sed -n '/^ngx_http_cache_turbo_shm_alloc(/,/^}/p' "$SRC" \
+   | strip_comments \
+   | grep -oE 'while \(p == NULL|shm_admit\(|return NULL;|shm_evict_one\(' \
+   | tr '\n' ' ')
+admit_calls=$(strip_comments < "$SRC" \
+   | grep -cE '[^[:space:]].*ngx_http_cache_turbo_shm_admit\(' || true)
+if [ "$admit_order" != 'while (p == NULL shm_admit( return NULL; shm_evict_one( ' ] \
+   || [ "$admit_calls" != 1 ]; then
+    echo "✗ P4-1b-ADMIT-ORDER regression: shm_alloc()'s evict loop must ask" >&2
+    echo "  shm_admit(), leave on a refusal, then evict, and be its only" >&2
+    echo "  caller. Got: $admit_order(calls: $admit_calls)" >&2
     exit 1
 fi
 

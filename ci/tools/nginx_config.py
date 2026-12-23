@@ -116,6 +116,11 @@ PORT_OFFSETS: dict[str, int] = {
     # one zone behind two listen ports (+43 above is status_err_node).
     "authority_node_a": 44,
     "authority_node_b": 45,
+    # policy.py range and Cache-Control tests: private nginx (two listeners)
+    # and its recording origin.
+    "range_node_a": 12,
+    "range_node_b": 13,
+    "range_origin": 14,
     # areas/admin.py: short-lived one-purpose nginx instances.
     "admin_zone_names": 55,      # test_admin_raw_zone_labels()
     "admin_reload": 56,          # test_admin_stats_reload_restart() isolated server

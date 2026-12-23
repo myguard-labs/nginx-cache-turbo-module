@@ -35,6 +35,7 @@ src/ngx_http_cache_turbo_purge.c	build	@area admin
 src/ngx_http_cache_turbo_redis.c	none	ut error_helpers error_helpers
 src/ngx_http_cache_turbo_shm.c	none	ut marker_rollback marker_rollback -pthread
 src/ngx_http_cache_turbo_shm.c	build	@make-check
+src/ngx_http_cache_turbo_shm.c	build	@area admission
 src/ngx_http_cache_turbo_sitemap.c|src/ngx_http_cache_turbo_sitemap.h|src/ngx_http_cache_turbo_sitemap_gz.c	none	make -C ci/tests/unit --no-print-directory check-sitemap
 src/ngx_http_cache_turbo_swr.c	none	ut math -
 src/ngx_http_cache_turbo_swr.c	build	@area tune
@@ -48,6 +49,7 @@ src/*.c|src/*.h	none	@warning-baseline
 
 # --- runtime areas: an edited area file runs just that area -----------------
 ci/tools/areas/admin.py	build	@area admin
+ci/tools/areas/admission.py	build	@area admission
 ci/tools/areas/breaker.py	build	@area breaker
 ci/tools/areas/cookie.py	build	@area cookie
 ci/tools/areas/core.py	build	@area core

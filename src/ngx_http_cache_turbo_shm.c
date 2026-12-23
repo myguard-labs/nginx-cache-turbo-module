@@ -843,7 +843,7 @@ ngx_http_cache_turbo_shm_lookup(ngx_http_cache_turbo_zone_t *z,
 static void ngx_http_cache_turbo_shm_free_locked(
     ngx_http_cache_turbo_zone_t *z, void *p, size_t size);
 static void *ngx_http_cache_turbo_shm_alloc(ngx_http_cache_turbo_zone_t *z,
-    size_t size, ngx_uint_t evict);
+    size_t size, ngx_uint_t evict, ngx_http_cache_turbo_candidate_t *cand);
 
 
 /* PERF-7: allocate a response blob with an ngx_http_cache_turbo_blobref_t header
@@ -856,16 +856,18 @@ static void *ngx_http_cache_turbo_shm_alloc(ngx_http_cache_turbo_zone_t *z,
  * store in node->data. It is released by blob_node_release(); see the protocol
  * note on ngx_http_cache_turbo_blobref_t. A caller that abandons the blob
  * without calling blob_node_release() leaks it, exactly as it would leak any
- * other slab allocation it dropped on the floor. */
+ * other slab allocation it dropped on the floor.
+ *
+ * `evict` and `cand` are those of shm_alloc(). */
 static u_char *
 ngx_http_cache_turbo_blob_alloc(ngx_http_cache_turbo_zone_t *z, size_t len,
-    ngx_uint_t evict)
+    ngx_uint_t evict, ngx_http_cache_turbo_candidate_t *cand)
 {
     u_char                          *base;
     ngx_http_cache_turbo_blobref_t  *ref;
 
     base = ngx_http_cache_turbo_shm_alloc(z,
-               sizeof(ngx_http_cache_turbo_blobref_t) + len, evict);
+               sizeof(ngx_http_cache_turbo_blobref_t) + len, evict, cand);
     if (base == NULL) {
         return NULL;
     }
@@ -910,7 +912,7 @@ ngx_http_cache_turbo_blob_copy_tags(ngx_http_cache_turbo_zone_t *z,
     ngx_http_cache_turbo_blobref_t  *ref = CT_BLOBREF(data);
 
     if (tags->len > 0) {
-        ref->tags = ngx_http_cache_turbo_shm_alloc(z, tags->len, 0);
+        ref->tags = ngx_http_cache_turbo_shm_alloc(z, tags->len, 0, NULL);
         if (ref->tags == NULL) {
             return NGX_ERROR;
         }
@@ -1220,6 +1222,18 @@ ngx_http_cache_turbo_shm_sketch_bump(ngx_http_cache_turbo_zone_t *z,
 }
 
 
+/* Count one request for the key with this crc32. Caller holds the mutex. */
+static void
+ngx_http_cache_turbo_sketch_count(ngx_http_cache_turbo_zone_t *z,
+    uint32_t hash)
+{
+    uint32_t  rows[NGX_HTTP_CACHE_TURBO_SKETCH_ROWS];
+
+    ngx_http_cache_turbo_sketch_rows(hash, rows);
+    ngx_http_cache_turbo_shm_sketch_bump(z, rows);
+}
+
+
 /* Estimated access frequency of the key whose row-hashes are `rows`,
  * 0..SKETCH_MAX. See ngx_http_cache_turbo_sketch_rows() -- PERF-AUD2-11,
  * same rationale as sketch_bump() above.
@@ -1445,10 +1459,10 @@ ngx_http_cache_turbo_lru_enforce_cap(ngx_http_cache_turbo_zone_t *z,
 
 
 /* Re-splice a node on access, and promote it on its second touch (S8).
+ * Recency only: nothing is counted in the frequency sketch here.
  *
- * Shared by all three re-splice sites (fresh HIT, stale HIT, memo consult) so
- * the promotion rule cannot drift between them -- a rule duplicated three
- * times is a rule that is wrong at one of them.
+ * Shared by fresh and stale HITs through touch_lru(), so the promotion rule
+ * cannot drift between them.
  *
  * `protected_pct` of 0 means the feature is OFF: the node then simply re-heads
  * within probation, which is byte-for-byte the pre-S8 behaviour.
@@ -1456,46 +1470,10 @@ ngx_http_cache_turbo_lru_enforce_cap(ngx_http_cache_turbo_zone_t *z,
  * Returns with the node re-headed on whichever queue it now belongs to.
  * Caller holds the shpool mutex.
  */
-void
-ngx_http_cache_turbo_shm_touch_lru(ngx_http_cache_turbo_zone_t *z,
-    ngx_http_cache_turbo_node_t *ctn, time_t now, ngx_uint_t protected_pct,
-    uint32_t hash)
+static void
+ngx_http_cache_turbo_lru_relink(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_node_t *ctn, time_t now, ngx_uint_t protected_pct)
 {
-    /* P4-1a: record the access in the frequency sketch BEFORE the coarse gate
-     * below.
-     *
-     * ⚠ The order is load-bearing, not stylistic. The gate returns early when
-     * this node was touched within the last second, so a bump placed AFTER it
-     * would count at most one access per key per second -- which undercounts
-     * hot keys by exactly the factor that makes them hot, and would leave the
-     * sketch unable to distinguish a key served 500 times a second from one
-     * served once. The whole point of the estimate is that ratio.
-     *
-     * ⚠ COST, accepted deliberately. This reintroduces a shared-cacheline
-     * write on the hot path, which is what the P1 gate was added to remove
-     * (see the rationale in module.h's last_access field block). The write is
-     * to the SKETCH ARRAY, not to the node -- so it does not dirty the node
-     * cacheline readers are walking, and it lands in one of `sketch_width`
-     * slots rather than on a single hot word. It is still a real write under
-     * the shpool mutex the caller already holds, and it is taken on purpose:
-     * stage 2's admission test is worth nothing on undercounted data.
-     *
-     * C4: the sketch is (deliberately, see shm_admit) keyed on the real
-     * 32-bit crc32 short hash, not on the node's widened rbtree key --
-     * `ctn->node.key` no longer equals crc32(key) once the rbtree key is
-     * derived from key_hash instead. Every caller of this function already
-     * has the real hash in scope (it is how it found `ctn` in the first
-     * place), so it is threaded straight through rather than recomputed.
-     *
-     * PERF-AUD2-11: derive the 4 row-hashes once here rather than letting
-     * sketch_bump() recompute them internally from `hash`. */
-    {
-        uint32_t  rows[NGX_HTTP_CACHE_TURBO_SKETCH_ROWS];
-
-        ngx_http_cache_turbo_sketch_rows(hash, rows);
-        ngx_http_cache_turbo_shm_sketch_bump(z, rows);
-    }
-
     /* P1 coarse gate: at most one LRU write per node per second. Deliberately
      * the SAME gate that governed the flat re-splice -- S8 adds no second
      * clock, so a hot key still serializes readers at most once/second. */
@@ -1552,6 +1530,52 @@ ngx_http_cache_turbo_shm_touch_lru(ngx_http_cache_turbo_zone_t *z,
 }
 
 
+/* A HIT: count it in the frequency sketch, then re-splice the node
+ * (lru_relink()). Caller holds the shpool mutex. */
+void
+ngx_http_cache_turbo_shm_touch_lru(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_node_t *ctn, time_t now, ngx_uint_t protected_pct,
+    uint32_t hash)
+{
+    /* P4-1a: record the access in the frequency sketch BEFORE the coarse gate
+     * in lru_relink().
+     *
+     * ⚠ The order is load-bearing, not stylistic. The gate returns early when
+     * this node was touched within the last second, so a bump placed AFTER it
+     * would count at most one access per key per second -- which undercounts
+     * hot keys by exactly the factor that makes them hot, and would leave the
+     * sketch unable to distinguish a key served 500 times a second from one
+     * served once. The whole point of the estimate is that ratio.
+     *
+     * ⚠ COST, accepted deliberately. This reintroduces a shared-cacheline
+     * write on the hot path, which is what the P1 gate was added to remove
+     * (see the rationale in module.h's last_access field block). The write is
+     * to the SKETCH ARRAY, not to the node -- so it does not dirty the node
+     * cacheline readers are walking, and it lands in one of `sketch_width`
+     * slots rather than on a single hot word. It is still a real write under
+     * the shpool mutex the caller already holds, and it is taken on purpose:
+     * stage 2's admission test is worth nothing on undercounted data.
+     *
+     * C4: the sketch is (deliberately, see shm_admit) keyed on the real
+     * 32-bit crc32 short hash, not on the node's widened rbtree key --
+     * `ctn->node.key` no longer equals crc32(key) once the rbtree key is
+     * derived from key_hash instead. Every caller of this function already
+     * has the real hash in scope (it is how it found `ctn` in the first
+     * place), so it is threaded straight through rather than recomputed.
+     *
+     * PERF-AUD2-11: derive the 4 row-hashes once here rather than letting
+     * sketch_bump() recompute them internally from `hash`. */
+    {
+        uint32_t  rows[NGX_HTTP_CACHE_TURBO_SKETCH_ROWS];
+
+        ngx_http_cache_turbo_sketch_rows(hash, rows);
+        ngx_http_cache_turbo_shm_sketch_bump(z, rows);
+    }
+
+    ngx_http_cache_turbo_lru_relink(z, ctn, now, protected_pct);
+}
+
+
 /* Little-endian u32/u64 readers, duplicated from the `static` helpers of the
  * same name in ngx_http_cache_turbo_module.c (not visible across TUs) so this
  * file can read the CTB5 wire header's `created`/`sie_ttl` fields without
@@ -1603,35 +1627,88 @@ ngx_http_cache_turbo_shm_node_sie_live(ngx_http_cache_turbo_node_t *ctn,
 }
 
 
+/* How many entries a question from admission may pass over before the tail is
+ * the answer. */
+#define NGX_HTTP_CACHE_TURBO_ASK_SKIP_MAX  64
+
+
+/* The entry eviction takes from the queue `head`, which is not empty: the
+ * oldest one, except that while the breaker is OPEN a live stale-if-error entry
+ * not yet spared is passed over. If all of them are, it is the oldest after all.
+ * `spare` marks each entry passed over, and the walk is complete: eviction.
+ * Without it (admission only asks) nothing is marked, so a refused store would
+ * repeat the walk; it stops after ASK_SKIP_MAX entries and answers with the
+ * tail. That answer can differ from what eviction takes only when more than
+ * ASK_SKIP_MAX entries at the old end still have their spare; the first
+ * eviction marks them, so later answers agree. With the breaker closed this
+ * returns the tail at once. Caller holds the shpool mutex. */
+static ngx_http_cache_turbo_node_t *
+ngx_http_cache_turbo_shm_victim(ngx_http_cache_turbo_zone_t *z,
+    ngx_queue_t *head, ngx_flag_t spare)
+{
+    ngx_queue_t                  *q;
+    ngx_http_cache_turbo_node_t  *ctn;
+    ngx_flag_t                    breaker_open;
+    ngx_uint_t                    passed;
+    time_t                        now;
+
+    breaker_open = ngx_http_cache_turbo_brk_state(ngx_http_cache_turbo_zone_sh(z)->breaker_state)
+                   == NGX_HTTP_CACHE_TURBO_BREAKER_OPEN;
+    now = ngx_time();
+    passed = 0;
+
+    for (q = ngx_queue_last(head); q != head; q = ngx_queue_prev(q)) {
+        ctn = ngx_queue_data(q, ngx_http_cache_turbo_node_t, lru);
+
+        if (breaker_open && !ctn->sie_spared
+            && ngx_http_cache_turbo_shm_node_sie_live(ctn, now))
+        {
+            if (spare) {
+                ctn->sie_spared = 1;
+
+            } else if (++passed > NGX_HTTP_CACHE_TURBO_ASK_SKIP_MAX) {
+                break;
+            }
+            continue;
+        }
+
+        return ctn;
+    }
+
+    return ngx_queue_data(ngx_queue_last(head), ngx_http_cache_turbo_node_t,
+                          lru);
+}
+
+
 /* P4-1b: W-TinyLFU ADMISSION. Answer "should this NEW key be admitted?".
  * Returns 1 = admit, 0 = refuse. Caller holds the shpool mutex.
  *
  * The decision, and only this: a candidate is refused when the frequency
  * sketch says it is STRICTLY COLDER than the entry the zone would have to
- * give up to make room for it -- the probation tail, which is exactly the
- * node ngx_http_cache_turbo_shm_evict_one() takes first. Without this, a
+ * give up to make room for it -- the probation entry shm_victim() names. That
+ * is the node ngx_http_cache_turbo_shm_evict_one() takes, except when the
+ * breaker is OPEN and the question stops early (see shm_victim()). Without this, a
  * one-hit wonder ALWAYS displaces a resident entry: eviction here is 100%
  * recency and there is no other place that says no.
  *
- * ⚠ THE TERMINATION ARGUMENT -- why a policy that can REJECT cannot make
- *   ngx_http_cache_turbo_shm_alloc_evict() spin.
+ * ASKED ONLY WHEN ROOM IS NEEDED. shm_alloc() calls this inside its evict
+ * loop, once per victim, and only for a new entry of a storable response. A
+ * zone with free memory therefore never refuses, and an entry is given up only
+ * for a page that is asked for at least as often. A large body can need several
+ * victims: each one is judged, and entries already taken when a warmer one ends
+ * the loop leave free memory for the next store.
  *
- *   alloc_evict()'s loop is `while (p == NULL && evict_one(z))`. It spins
- *   forever only if evict_one() keeps claiming progress without freeing
- *   anything. This function is NOT in that loop and never will be: it is
- *   called ONCE, by store_locked(), strictly BEFORE alloc_evict() is entered,
- *   and its answer is a plain early `return NGX_DECLINED` from store_locked().
- *   A refusal therefore REMOVES an alloc_evict() call rather than adding an
- *   iteration to one, and cannot alter evict_one()'s per-call progress
- *   guarantee (which is what the contract at the head of evict_one() states).
+ * TERMINATION. A refusal leaves the loop at once, so it can only shorten it:
+ * the evictions with the policy on are a subset of those with it off.
+ * evict_one() keeps its own promise to make progress on every other turn. The
+ * refusal reaches the caller as NGX_DECLINED and nothing here retries a store
+ * on that answer. Pinned by test_p4_1b_admission_never_spins() and the
+ * P4-1b-ADMIT-ORDER canary.
  *
- *   The inverse hazard -- a refusal LOOP, where the caller retries the store
- *   hoping for a different answer -- is closed by the same shape: store_locked
- *   returns to its caller, which propagates the refusal up as a
- *   store-declined, and nothing in this module re-drives a store on
- *   NGX_DECLINED. There is no retry to bound.
- *
- *   Both properties are pinned by test_p4_1b_admission_never_spins().
+ * WHO IS COUNTED. The sketch counts each request for a key once: a hit in
+ * touch_lru(), a miss below min_uses in count_miss_locked(), any other storable
+ * miss in store_locked(). A candidate thus has at least its own miss on record,
+ * and a page that keeps being missed gains on the entries it has to beat.
  *
  * FAIL-OPEN, in three independent directions, because a wrongly refused
  * store is a silent permanent cache miss:
@@ -1650,7 +1727,6 @@ ngx_http_cache_turbo_shm_node_sie_live(ngx_http_cache_turbo_node_t *ctn,
 static ngx_int_t
 ngx_http_cache_turbo_shm_admit(ngx_http_cache_turbo_zone_t *z, uint32_t hash)
 {
-    ngx_queue_t                  *q;
     ngx_http_cache_turbo_node_t  *victim;
     ngx_uint_t                    cand_freq, victim_freq;
     uint32_t                      rows[NGX_HTTP_CACHE_TURBO_SKETCH_ROWS];
@@ -1672,8 +1748,8 @@ ngx_http_cache_turbo_shm_admit(ngx_http_cache_turbo_zone_t *z, uint32_t hash)
         return 1;
     }
 
-    q = ngx_queue_last(&ngx_http_cache_turbo_zone_sh(z)->lru);
-    victim = ngx_queue_data(q, ngx_http_cache_turbo_node_t, lru);
+    victim = ngx_http_cache_turbo_shm_victim(z,
+                 &ngx_http_cache_turbo_zone_sh(z)->lru, 0);
 
     /* PERF-AUD2-11: derive each hash's 4 row-hashes once and pass the array
      * in, rather than letting sketch_estimate() recompute them internally --
@@ -1755,96 +1831,32 @@ static ngx_int_t
 ngx_http_cache_turbo_shm_evict_one(ngx_http_cache_turbo_zone_t *z)
 {
     ngx_queue_t                  *queues[2];
-    ngx_queue_t                  *head;
-    ngx_queue_t                  *q;
-    ngx_queue_t                  *prev;
-    ngx_queue_t                  *fallback;
     ngx_http_cache_turbo_node_t  *ctn;
-    ngx_flag_t                     breaker_open;
-    time_t                        now;
     ngx_uint_t                    i;
 
-    breaker_open = ngx_http_cache_turbo_brk_state(ngx_http_cache_turbo_zone_sh(z)->breaker_state)
-                   == NGX_HTTP_CACHE_TURBO_BREAKER_OPEN;
-    now = ngx_time();
-
-    /* Probation tail first (that ordering IS the scan resistance), protected
-     * tail second. Walking each queue tail-to-head (oldest candidate first),
-     * and within a queue skipping over an already-spared-once live-SIE node
-     * to the next-oldest. Bounded by n_entries per queue -- each node is
-     * visited at most twice total across the whole function (once to spare
-     * it, once more to take it on a LATER call) -- so this always
-     * terminates, satisfying the same contract the caller relies on. */
+    /* Probation first (that ordering IS the scan resistance), protected
+     * second. The walk here is not cut short as admission's question is, so
+     * after more than ASK_SKIP_MAX entries still to be spared the two can name
+     * different nodes, once. shm_victim() names a node from any non-empty queue, even when
+     * every node in it still had its spare to give, so a store always makes
+     * progress; each node is passed over at most once, which bounds the
+     * walks. */
     queues[0] = &ngx_http_cache_turbo_zone_sh(z)->lru;
     queues[1] = &ngx_http_cache_turbo_zone_sh(z)->lru_protected;
 
     for (i = 0; i < 2; i++) {
-        head = queues[i];
-
-        if (ngx_queue_empty(head)) {
+        if (ngx_queue_empty(queues[i])) {
             continue;
         }
 
-        /* fallback remembers the OLDEST (tail) candidate in this queue: if
-         * every candidate turns out to need sparing on THIS pass (a queue
-         * that is entirely fresh live-SIE nodes -- the exact state a real
-         * outage's first eviction ever sees), sparing everyone once and then
-         * reporting "nothing evictable" would still wedge alloc_evict() on
-         * the very first store, identical to the rejected unconditional-skip
-         * design just delayed by one full queue walk. So once every
-         * candidate has been offered its one-time spare, this call falls
-         * back to taking the tail anyway -- it is guaranteed sie_spared by
-         * then, exactly the state a LATER call would evict it in, just
-         * reached within this same call instead of a subsequent one. */
-        fallback = ngx_queue_last(head);
-
-        for (q = ngx_queue_last(head); q != head; q = prev) {
-            ctn = ngx_queue_data(q, ngx_http_cache_turbo_node_t, lru);
-
-            if (breaker_open && !ctn->sie_spared
-                && ngx_http_cache_turbo_shm_node_sie_live(ctn, now))
-            {
-                /* Live-SIE candidate, breaker OPEN, not yet spared: spare it
-                 * once and try the next-oldest node in this same queue. */
-                ctn->sie_spared = 1;
-                prev = ngx_queue_prev(q);
-                continue;
-            }
-
-            /* Evictable: not SIE-live, breaker CLOSED/HALF_OPEN, or already
-             * spared once before. */
-            ngx_http_cache_turbo_lru_unlink(z, ctn);
-            ngx_http_cache_turbo_shm_entry_removed(z, ctn);
-            ngx_rbtree_delete(&ngx_http_cache_turbo_zone_sh(z)->rbtree, &ctn->node);
-
-            /* C3: this generic LRU walk evicts ANY kind, markers included --
-             * see the `markers` field comment in module.h. */
-            if (ctn->kind == NGX_HTTP_CACHE_TURBO_NODE_MARKER) {
-                (void) ngx_atomic_fetch_add(
-                    &ngx_http_cache_turbo_zone_sh(z)->markers, -1);
-            }
-
-            if (ctn->data) {
-                ngx_http_cache_turbo_blob_node_release(z, ctn->data);
-            }
-            ngx_http_cache_turbo_shm_free_locked(z, ctn,
-                sizeof(ngx_http_cache_turbo_node_t));
-
-            (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->evictions, 1);
-            return 1;
-        }
-
-        /* Every node in this queue was freshly spared this call, none was
-         * already-spared -- take the fallback (the tail, now sie_spared)
-         * rather than leaving a full queue of reclaimable memory unreported. */
-        ctn = ngx_queue_data(fallback, ngx_http_cache_turbo_node_t, lru);
+        ctn = ngx_http_cache_turbo_shm_victim(z, queues[i], 1);
 
         ngx_http_cache_turbo_lru_unlink(z, ctn);
         ngx_http_cache_turbo_shm_entry_removed(z, ctn);
         ngx_rbtree_delete(&ngx_http_cache_turbo_zone_sh(z)->rbtree, &ctn->node);
 
-        /* C3: fallback-take arm of the same generic walk -- see the sibling
-         * comment on the probation-tail take above. */
+        /* C3: this generic LRU walk evicts ANY kind, markers included --
+         * see the `markers` field comment in module.h. */
         if (ctn->kind == NGX_HTTP_CACHE_TURBO_NODE_MARKER) {
             (void) ngx_atomic_fetch_add(
                 &ngx_http_cache_turbo_zone_sh(z)->markers, -1);
@@ -1869,10 +1881,14 @@ ngx_http_cache_turbo_shm_evict_one(ngx_http_cache_turbo_zone_t *z)
  * allocation could previously fail even when several reclaimable entries would
  * together free enough space; this drains as many as needed. Caller holds the
  * shpool mutex; any node that must NOT be evicted (e.g. the one being refreshed)
- * must be detached from the LRU before calling. */
+ * must be detached from the LRU before calling.
+ *
+ * `cand`, if non-NULL, is a new page that admission may turn away. It is
+ * compared with every victim before that victim is taken; on a refusal this
+ * returns NULL with cand->refused set. NULL means evict without asking. */
 static void *
 ngx_http_cache_turbo_shm_alloc(ngx_http_cache_turbo_zone_t *z, size_t size,
-    ngx_uint_t evict)
+    ngx_uint_t evict, ngx_http_cache_turbo_candidate_t *cand)
 {
     void  *p;
 
@@ -1934,7 +1950,18 @@ ngx_http_cache_turbo_shm_alloc(ngx_http_cache_turbo_zone_t *z, size_t size,
 
     p = ngx_slab_alloc_locked(ngx_http_cache_turbo_zone_pool(z), size);
 
-    while (p == NULL && evict && ngx_http_cache_turbo_shm_evict_one(z)) {
+    while (p == NULL && evict) {
+        if (cand != NULL && !ngx_http_cache_turbo_shm_admit(z, cand->hash)) {
+            /* A policy answer, not a failed allocation: alloc_failures stays
+             * as it is. */
+            cand->refused = 1;
+            return NULL;
+        }
+
+        if (!ngx_http_cache_turbo_shm_evict_one(z)) {
+            break;
+        }
+
         p = ngx_slab_alloc_locked(ngx_http_cache_turbo_zone_pool(z), size);
     }
 
@@ -1963,7 +1990,7 @@ allocation_done:
 static void *
 ngx_http_cache_turbo_shm_alloc_evict(ngx_http_cache_turbo_zone_t *z, size_t size)
 {
-    return ngx_http_cache_turbo_shm_alloc(z, size, 1);
+    return ngx_http_cache_turbo_shm_alloc(z, size, 1, NULL);
 }
 
 
@@ -2177,16 +2204,22 @@ ngx_http_cache_turbo_shm_purge_all(ngx_http_cache_turbo_zone_t *z,
  * this function resolves the key itself for the plain store path.
  *
  * `out_ctn`, if non-NULL, receives the written node only on NGX_OK.
- * store_marker() uses it to retag the node while still holding the mutex. */
+ * store_marker() uses it to retag the node while still holding the mutex.
+ *
+ * `gated` is set for a response, which admission counts and may refuse with
+ * NGX_DECLINED. It is 0 for a Vary marker: that is bookkeeping, and refusing it
+ * would hide variants that are already stored. */
 static ngx_int_t
 ngx_http_cache_turbo_shm_store_locked(ngx_http_cache_turbo_zone_t *z,
     ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash, u_char *data, size_t len,
     time_t fresh_ttl, time_t stale_ttl, ngx_uint_t lookup_resolved,
-    ngx_http_cache_turbo_node_t *ctn, ngx_http_cache_turbo_node_t **out_ctn)
+    ngx_http_cache_turbo_node_t *ctn, ngx_http_cache_turbo_node_t **out_ctn,
+    ngx_uint_t gated)
 {
-    u_char                       *body;
-    time_t                        now;
+    u_char                            *body;
+    time_t                             now;
+    ngx_http_cache_turbo_candidate_t   cand;
 
     /* fresh_ttl may be <= 0 (object already stale on an L2 fill) — fresh_until
      * then lands in the past and the node is served via the stale path. stale_ttl
@@ -2195,6 +2228,17 @@ ngx_http_cache_turbo_shm_store_locked(ngx_http_cache_turbo_zone_t *z,
 
     if (!lookup_resolved) {
         ctn = ngx_http_cache_turbo_shm_lookup(z, key_hash, hash);
+    }
+
+    /* Count the miss that led here, once, whether or not the page is kept. A
+     * store over an entry that can still be served is not a miss: the request
+     * that started it was counted as a hit. */
+    if (gated
+        && (ctn == NULL
+            || ctn->kind != NGX_HTTP_CACHE_TURBO_NODE_ENTRY
+            || (ctn->stale_until != 0 && now >= ctn->stale_until)))
+    {
+        ngx_http_cache_turbo_sketch_count(z, hash);
     }
 
     if (ctn) {
@@ -2212,7 +2256,7 @@ ngx_http_cache_turbo_shm_store_locked(ngx_http_cache_turbo_zone_t *z,
          * fails must not silently demote itself. */
         ngx_http_cache_turbo_lru_unlink(z, ctn);
 
-        body = ngx_http_cache_turbo_blob_alloc(z, len, 1);
+        body = ngx_http_cache_turbo_blob_alloc(z, len, 1, NULL);
         if (body == NULL) {
             /* Refresh failed: keep the existing (stale) entry reachable, on
              * its original segment. */
@@ -2286,34 +2330,27 @@ ngx_http_cache_turbo_shm_store_locked(ngx_http_cache_turbo_zone_t *z,
 
     /* New entry.
      *
-     * P4-1b: the admission decision, and the ONLY place in this module that
-     * can refuse a storable response on frequency grounds. It sits here --
-     * new-entry path only, before alloc_evict() -- for two reasons. (1) The
-     * refresh path above updates an entry that is ALREADY resident and
-     * displaces nobody; refusing there would evict-by-omission, which is a
-     * different policy nobody asked for. (2) Being strictly before
-     * alloc_evict() is what makes the termination argument in shm_admit()
-     * hold: a refusal removes an alloc_evict() call, it never adds an
-     * iteration to one.
+     * P4-1b: the only path that admission can refuse, and only when one of the
+     * two allocations has to evict (see shm_admit()). The path above writes to
+     * a node that is already here: refusing there would drop a resident page or
+     * leave the waiters on a stub without an answer.
      *
-     * NGX_DECLINED, not NGX_ERROR: this is a policy answer, not a failure.
-     * The store-declined path is already what a store_if() predicate refusal
-     * returns, so callers handle it. */
-    if (!ngx_http_cache_turbo_shm_admit(z, hash)) {
-        return NGX_DECLINED;
-    }
+     * NGX_DECLINED, not NGX_ERROR: a refusal is a policy answer, the same one a
+     * store_if() predicate gives, so callers handle it. */
+    cand.hash = hash;
+    cand.refused = 0;
 
-    ctn = ngx_http_cache_turbo_shm_alloc_evict(z,
-              sizeof(ngx_http_cache_turbo_node_t));
+    ctn = ngx_http_cache_turbo_shm_alloc(z,
+              sizeof(ngx_http_cache_turbo_node_t), 1, gated ? &cand : NULL);
     if (ctn == NULL) {
-        return NGX_ERROR;
+        return cand.refused ? NGX_DECLINED : NGX_ERROR;
     }
 
-    body = ngx_http_cache_turbo_blob_alloc(z, len, 1);
+    body = ngx_http_cache_turbo_blob_alloc(z, len, 1, gated ? &cand : NULL);
     if (body == NULL) {
         ngx_http_cache_turbo_shm_free_locked(z, ctn,
             sizeof(ngx_http_cache_turbo_node_t));
-        return NGX_ERROR;
+        return cand.refused ? NGX_DECLINED : NGX_ERROR;
     }
 
     ngx_memcpy(body, data, len);
@@ -2383,7 +2420,7 @@ ngx_http_cache_turbo_shm_store(ngx_http_cache_turbo_zone_t *z,
                                                 data, len,
                                                 fresh_ttl, stale_ttl, 0, NULL,
                                                 stored_data != NULL
-                                                ? &written : NULL);
+                                                ? &written : NULL, 1);
 
     if (rc == NGX_OK && stored_data != NULL) {
         ngx_http_cache_turbo_blob_acquire(written->data);
@@ -2435,7 +2472,7 @@ ngx_http_cache_turbo_shm_store_marker(ngx_http_cache_turbo_zone_t *z,
     rc = ngx_http_cache_turbo_shm_store_locked(z, vhost, key_hash, hash,
                                                 data, len,
                                                 fresh_ttl, stale_ttl, 1, ctn,
-                                                &written);
+                                                &written, 0);
 
     if (rc == NGX_OK) {
         ctn = written;
@@ -2534,7 +2571,7 @@ ngx_http_cache_turbo_shm_store_if(ngx_http_cache_turbo_zone_t *z,
                                                 data, len,
                                                 fresh_ttl, stale_ttl, 1, ctn,
                                                 stored_data != NULL
-                                                ? &written : NULL);
+                                                ? &written : NULL, 1);
 
     if (rc == NGX_OK && stored_data != NULL) {
         ngx_http_cache_turbo_blob_acquire(written->data);
@@ -2564,7 +2601,7 @@ ngx_http_cache_turbo_shm_freshen(ngx_http_cache_turbo_zone_t *z,
 
     len = headers->len + body_len;
     ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
-    replacement = ngx_http_cache_turbo_blob_alloc(z, len, 0);
+    replacement = ngx_http_cache_turbo_blob_alloc(z, len, 0, NULL);
     if (replacement != NULL && tags != NULL
         && ngx_http_cache_turbo_blob_copy_tags(z, replacement, tags) != NGX_OK)
     {
@@ -3861,10 +3898,10 @@ ngx_http_cache_turbo_shm_unstub(ngx_http_cache_turbo_zone_t *z,
  * version did. Every read/mutate/return here is byte-for-byte the original
  * count_miss body -- only the lock and the lookup moved to the caller.
  *
- * P3-6: min_uses_window enables windowed miss_count resets. When a counter node
- * is accessed for a miss, if now - last_access > window, reset miss_count to 0
- * before incrementing (treating this as a fresh miscount cycle). 0 = OFF
- * (lifetime counter, v15 behavior). */
+ * P3-6: min_uses_window enables windowed miss_count resets. If the previous
+ * counted miss is more than `min_uses_window` seconds ago, miss_count restarts
+ * at 0 before this miss is counted. 0 = OFF (lifetime counter, v15 behavior).
+ */
 static ngx_int_t
 ngx_http_cache_turbo_shm_count_miss_locked(ngx_http_cache_turbo_zone_t *z,
     ngx_http_cache_turbo_vhost_slot_t *vhost,
@@ -3888,18 +3925,26 @@ ngx_http_cache_turbo_shm_count_miss_locked(ngx_http_cache_turbo_zone_t *z,
         /* A counter node (or a dead stub): this is a genuine cold miss for a key
          * not yet cached. Count it; cross the threshold => store-eligible.
          *
-         * P3-6: apply windowing reset BEFORE incrementing. If min_uses_window > 0
-         * and now - last_access > window, reset the counter as if it were a fresh
-         * node. This uses last_access BEFORE updating it (which happens later
-         * when the node is touched after claim()). */
-        if (min_uses_window > 0 && (now - ctn->last_access) > min_uses_window) {
-            ctn->miss_count = 0;
+         * P3-6: test the window against the previous counted miss, then stamp
+         * this one. Nothing else writes last_access for a counter that is only
+         * being missed (l2_neg_check() leaves it alone): without the stamp the window keeps measuring from the
+         * first miss, and once it has passed, every later miss restarts the
+         * count and the key can never be stored. */
+        if (min_uses_window > 0) {
+            if (now - ctn->last_access > min_uses_window) {
+                ctn->miss_count = 0;
+            }
+
+            ctn->last_access = now;
         }
 
         ctn->miss_count++;
         if ((ngx_int_t) ctn->miss_count >= min_uses) {
+            /* Not counted in the sketch here: store_locked() does that. */
             return NGX_OK;
         }
+
+        ngx_http_cache_turbo_sketch_count(z, hash);
         return NGX_DECLINED;
     }
 
@@ -3955,7 +4000,12 @@ ngx_http_cache_turbo_shm_count_miss_locked(ngx_http_cache_turbo_zone_t *z,
     ngx_http_cache_turbo_lru_insert_new(z, vhost, ctn);
 
     /* First miss: below threshold unless min_uses == 1 (caller guards that). */
-    return (min_uses <= 1) ? NGX_OK : NGX_DECLINED;
+    if (min_uses <= 1) {
+        return NGX_OK;
+    }
+
+    ngx_http_cache_turbo_sketch_count(z, hash);
+    return NGX_DECLINED;
 }
 
 
@@ -4026,21 +4076,15 @@ ngx_http_cache_turbo_shm_l2_neg_check(ngx_http_cache_turbo_zone_t *z,
     {
         rc = NGX_DECLINED;
 
-        /* P1/Codex #2: a consulted memo is in USE -- re-head it on the same 1s
-         * granularity as a served ENTRY. Without this a memo node keeps the
-         * last_access it was created with and sinks to the LRU tail no matter how
-         * often it is read, making it a PREFERRED eviction victim ahead of colder
-         * entries. Eviction of a memo is legitimate under real slab pressure (a
-         * body is worth more than a memo, and losing one only costs an RTT), but
-         * it should be evicted on its true recency. */
-        /* S8: routed through the shared helper so the memo re-splice cannot
-         * drift from the two HIT sites. The pct argument is 0 because a memo is
-         * a COUNTER and the helper's kind gate would refuse to promote it
-         * anyway -- passing 0 states that intent locally, and means this site
-         * needs no access to the location config. If the kind gate were ever
-         * dropped, the promote-on-second-hit test asserts BOTH this path and
-         * the gate, so the regression is caught either way. */
-        ngx_http_cache_turbo_shm_touch_lru(z, ctn, now, 0, hash);
+        /* A consulted memo is in use: move it to the head of its LRU list, or
+         * a memo that is read often sinks to the tail and is evicted early.
+         *
+         * Not lru_relink(): that writes last_access, which count_miss_locked()
+         * reads later in this request as the time of the previous counted miss.
+         * So there is no 1 s gate here; the move is a list splice under the
+         * mutex already held. A memo is a COUNTER, never promoted. */
+        ngx_http_cache_turbo_lru_unlink(z, ctn);
+        ngx_http_cache_turbo_lru_link_head(z, ctn);
     }
 
     ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));

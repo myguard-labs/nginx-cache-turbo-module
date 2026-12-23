@@ -93,7 +93,8 @@
 
 /* Bounds on cache_turbo_min_uses_window N (P3-6). 0 = OFF (disable windowing,
  * miss_count persists until LRU eviction — v15 behavior). 1..86400 enables
- * windowing; resets miss_count on access when `now - last_access > window`.
+ * windowing: a miss more than N seconds after the previous counted miss
+ * restarts miss_count.
  * The ceiling is 1 day. An operator typo of "3600" means 1 hour; 86400 means
  * 1 day; there is no use case for windows longer than one day (a cache entry
  * that has not been accessed in 24 hours is practically evicted anyway). */
@@ -1462,10 +1463,9 @@ typedef struct ngx_http_cache_turbo_shctx_s {
 
     /* P4-1a: W-TinyLFU frequency sketch (count-min, 4-bit counters).
      *
-     * STAGE 1 OF 2. This stage only ESTIMATES frequency; nothing reads the
-     * estimate to make a decision, so admission and eviction behaviour is
-     * byte-for-byte what it was before. Stage 2 adds the admission test at
-     * store_locked() against the probation-tail victim.
+     * It counts every request for a key once, hit or storable miss, and
+     * keeps counting with admission off. Its one reader is shm_admit(), which
+     * compares a new page with the entry it would have to evict.
      *
      * Layout: `sketch` is a flat array of `sketch_width * SKETCH_ROWS / 2`
      * bytes -- two 4-bit counters packed per byte, low nibble first. Row `r`
@@ -1566,7 +1566,8 @@ typedef struct ngx_http_cache_turbo_shctx_s {
      *
      * `sketch_bumps` is the lifetime bump tally (sketch_ops resets on every
      * halving, so it cannot answer "is the sketch learning anything at all?").
-     * `admission_refused` counts candidates this policy turned away.
+     * `admission_refused` counts new pages this policy turned away. That
+     * happens only when storing one would evict an entry asked for more often.
      * Both are plain fields, like every other sketch field: every access is
      * under the shpool mutex. */
     ngx_uint_t               admission;         /* 0 = off (default)         */
@@ -2332,9 +2333,9 @@ typedef struct {
      * window, a miss older than N seconds is discarded on the next access,
      * forcing recent misses to drive the min_uses decision. Zero disables
      * windowing by default (as in v15), so miss_count never resets until
-     * the node is evicted. The window applies when the node is read for a miss
-     * at the point miss_count is incremented, checking `now - last_access >
-     * window` using the last_access value BEFORE the current access updates it.
+     * the node is evicted. The window runs from the previous counted miss:
+     * count_miss_locked() compares `now - last_access` with it and then stamps
+     * last_access, so each counted miss starts a new window.
      * Bounded by NGX_HTTP_CACHE_TURBO_MIN_USES_WINDOW_MAX (86400, 1 day). */
     time_t                   min_uses_window;
 
@@ -3523,9 +3524,9 @@ void ngx_http_cache_turbo_blob_release(ngx_http_cache_turbo_zone_t *z,
     u_char *data);
 
 /* S8: re-splice a node on access, promoting it to the PROTECTED segment on its
- * second touch. THE single implementation of the promotion rule -- all three
- * re-splice sites (fresh HIT, stale HIT, L13 memo consult) call this, so the
- * rule cannot drift between them.
+ * second touch, for a HIT (fresh or stale): it also counts the access in the
+ * frequency sketch. The L13 memo consult in shm.c does not come through here:
+ * it moves the memo to the head of its list without writing last_access.
  *
  * `protected_pct` is the effective cache_turbo_scan_resistant setting: 0 means
  * the feature is OFF and the node simply re-heads within probation, which is
@@ -3548,8 +3549,7 @@ void ngx_http_cache_turbo_shm_touch_lru(ngx_http_cache_turbo_zone_t *z,
  * caller, and both tolerate an unallocated sketch (bump is a no-op, estimate
  * returns 0). See the sketch field block in the shctx above.
  *
- * STAGE 1 OF 2 -- nothing in the tree reads the estimate yet; these exist so
- * stage 2's admission test has data to decide on.
+ * shm_admit() is the only reader of the estimate.
  *
  * PERF-AUD2-11: `rows` is the caller-computed row-hash array (shm.c's
  * file-local ngx_http_cache_turbo_sketch_rows() helper) rather than a raw

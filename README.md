@@ -792,10 +792,10 @@ existing entry and its freshness window as they were.
 
 A renewed page keeps its `cache_turbo_tag` tags, gains any the `304` adds, and
 is indexed again for purge-by-tag. A page keeps at most 16 tags, and the tags
-named by the `304` go first, so a full list loses an older tag: a purge by that
-tag can then miss the page, and the drop is counted and logged. When the tag
-expression uses variables, the tags are remembered beside the page in the L1
-zone, up to about 2 KB per page.
+named by the `304` go first. When a new tag makes the list longer than that, an
+older tag is dropped: a purge by that tag can then miss the page, and the drop
+is counted and logged. When the tag expression uses variables, the tags are
+remembered beside the page in the L1 zone, up to about 2 KB per page.
 If they are not known there, as for a page loaded from L2, the background
 refresh fetches the full response instead of revalidating.
 
@@ -2500,12 +2500,44 @@ inside the shared-memory store path, which sees the zone and no location
 config.
 
 **What it decides.** The module keeps a small W-TinyLFU frequency sketch (a
-4-row count-min sketch of 4-bit counters, ~0.05% of the zone) bumped on every
-access. When a **new** key would be stored and there is a resident entry on the
-probation tail, the candidate's estimated frequency is compared against that
-victim's. If the candidate is **strictly colder**, the store is refused and the
-resident entry keeps its slot. Without this, eviction is 100% recency and a
-one-hit wonder *always* displaces a resident entry.
+4-row count-min sketch of 4-bit counters, ~0.05% of the zone). It counts every
+cache hit and every storable miss once, also with admission off. The question is
+asked only when storing a new entry would evict a resident one; a zone with free
+memory refuses nothing.
+
+The estimated frequency of the new page is compared with that of the entry that
+would be evicted to make room, normally the one on the probation tail (the least
+recently used). If the new page is **strictly colder**, the store is refused and
+the resident entry stays. A large response that needs several entries gone is
+compared with each of them.
+
+While the breaker is open, eviction passes over an entry that can still be
+served stale-if-error, once, and takes a newer one, so the comparison is with
+that newer one. If it would have to pass over more than 64 entries, the
+comparison is with the tail.
+
+A page that keeps being missed is counted each time, so it gets in once it is
+asked for as often as the entry it would replace. With `cache_turbo_lock off`,
+two kinds of miss can go uncounted: the second of two simultaneous misses for one
+page, and a miss that replaces an expired entry still in the zone. Without this
+policy eviction is 100% recency and a one-hit wonder *always* displaces a
+resident entry.
+
+**Which stores it judges.** Only keys that have no node in the zone yet:
+
+- pages in a location with `cache_turbo_lock off` and `cache_turbo_min_uses 1`,
+  unless an L2 negative memo was left for them (below);
+- auto-Vary variants;
+- entries copied up from the L2 (Redis or memcached) tier. A refused copy is
+  still served from L2.
+
+A key may already have a node. With `cache_turbo_lock` on, the default, a miss
+first creates a lock marker under the key, and with `cache_turbo_min_uses` above
+1 a miss counter. With `cache_turbo_l2_negative_ttl` set, an L2 miss leaves a
+memo node under the key, also with the lock off and `min_uses` 1. Creating any of
+the three can evict an entry without the question being asked, and the response
+that follows is stored in that node unjudged. The lock marker keeps
+single-flight: one request fetches from the origin for all that wait.
 
 It **fails open** in every ambiguous direction — a refused store is the
 expensive mistake, an admitted one merely costs a slot:
@@ -2513,12 +2545,13 @@ expensive mistake, an admitted one merely costs a slot:
 - the policy is off (the default) → admit;
 - the sketch could not be allocated → admit (no evidence is never a refusal);
 - probation is empty → admit (there is no victim to be colder than, and a cold
-  zone must be able to fill itself);
+  zone must be able to fill itself). A large response that empties probation can
+  therefore go on to evict protected entries without asking;
 - the estimates **tie** → admit (a count-min estimate over-counts on collision
   and never under-counts, so equality is the ambiguous case).
 
-Refreshes of an already-resident entry are never subject to it: they displace
-nobody.
+Refreshes of an already-resident entry and auto-Vary markers are never subject
+to it.
 
 **Watch these before and after.** `admission_refused` climbing while the hit
 ratio does not improve means the policy is refusing work it should be caching;
@@ -2942,8 +2975,8 @@ http {
 | `cache_turbo_serve_authorized on\|off` | `server`, `location` | `off` | Permit requests carrying `Authorization` to read shared entries; storage remains subject to the authorization safety floor. |
 | `cache_turbo_store_head on\|off` | `server`, `location` | `off` | The original `HEAD` response is never captured. On a `HEAD` miss, issue one internal background **GET**; that GET creates a `HEAD_DERIVED` entry, which is refused to non-`HEAD` requests, so it cannot satisfy an ordinary GET. |
 | `cache_turbo_lock_timeout TIME` | `server`, `location` | `5s` | How long a waiting cold-miss request waits for the winner's fill before giving up and going to the origin itself. |
-| `cache_turbo_min_uses N` | `server`, `location` | preset (`1`, `2` aggressive) | Cache a page only after its key has been requested `N` times — keep one-hit-wonder URLs out of the cache. Below the threshold each request goes to the origin and is **not** stored; the `N`-th miss stores it. A key already present in the L2 (Redis or memcached) tier is served from L2 regardless (it is already proven popular). `1` = store on the first miss (off), which is the band value for every preset except `aggressive` (`2`). An explicit value overrides the preset's band, like `cache_turbo_valid`/`_beta`/`_lock_ttl`/`_stale_mult`. Range `1`..`32`; `0` and negatives are rejected at config time rather than silently meaning `1`. Note each sub-threshold miss still costs a lightweight counter node in the zone — `min_uses` saves the response *body*, not the key slot, so raising it on a site without a long tail is a pure origin-load increase. |
-| `cache_turbo_min_uses_window TIME` | `server`, `location` | `0` (off) | Reset the miss counter when the node has aged past this window, so misses are counted only within a recent time window instead of accumulating for the node's lifetime. Without a window, two misses separated by days count the same as two a second apart — genuine one-hit-wonders that happen to recur between distinct intervals still satisfy `min_uses 2` and are cached; with a window, they are treated as fresh cold counts and must re-cross the `min_uses` threshold. **Only matters when `cache_turbo_min_uses > 1` AND `cache_turbo_min_uses_window > 0`** are both set; at the default `min_uses 1` or default `min_uses_window 0` there is no windowing, and behavior is identical to v15 (lifetime counter). Range `0` (off) or `1`..`86400`; off by default (`0` = no windowing, counter persists until LRU eviction). Negatives are rejected at config time. Misses are tracked per-key in a lightweight counter node; on each miss, if `now - last_access > window` the counter resets to 0 before incrementing, forcing the miss count to start fresh. The window applies per-key and per-access, not globally. **On a site with a long-tail workload, enabling this may increase origin load** by forcing lower-popularity URLs to re-cross `min_uses` more often. **Size it to your cache eviction pressure:** typical value is 3600 (1 hour), or disable it if your zone stays cold between visits (e.g. internal APIs, low-traffic sites). |
+| `cache_turbo_min_uses N` | `server`, `location` | preset (`1`, `2` aggressive) | Cache a page only after its key has been requested `N` times — keep one-hit-wonder URLs out of the cache. Below the threshold each request goes to the origin and is **not** stored; the `N`-th miss stores it. A key counted here already has a node in the zone, so [`admission=on`](#admission-control-cache_turbo_zone--admissionon) does not judge it when `N` is above 1. A key already present in the L2 (Redis or memcached) tier is served from L2 regardless (it is already proven popular). `1` = store on the first miss (off), which is the band value for every preset except `aggressive` (`2`). An explicit value overrides the preset's band, like `cache_turbo_valid`/`_beta`/`_lock_ttl`/`_stale_mult`. Range `1`..`32`; `0` and negatives are rejected at config time rather than silently meaning `1`. Note each sub-threshold miss still costs a lightweight counter node in the zone — `min_uses` saves the response *body*, not the key slot, so raising it on a site without a long tail is a pure origin-load increase. |
+| `cache_turbo_min_uses_window TIME` | `server`, `location` | `0` (off) | Count misses only while they follow each other closely. The window runs from the previous counted miss: a miss more than `TIME` seconds after it restarts the count, so this miss is the first again; each counted miss starts a new window. So `min_uses 2` with a window of `3600` stores a page on the second of two misses at most an hour apart. Without a window, two misses days apart count the same as two a second apart. **Only matters when `cache_turbo_min_uses > 1`.** Range `0` (off, the counter lasts until it is evicted) or `1`..`86400`; negatives are rejected at config time. **On a long-tail workload this may increase origin load**, because rarely requested URLs must collect their `min_uses` again. Size it to how often your pages are requested; `3600` (1 hour) is a typical value. |
 | `cache_turbo_scan_resistant on\|off [protected_pct=N]` | `server`, `location` | `on protected_pct=80` (P3-1+; was `off`) | Split the LRU into PROBATION and PROTECTED segments so a crawler walking a large unique keyspace cannot evict the hot set. A new store enters probation; a **second** hit promotes to protected; eviction takes the probation tail first and only falls through to protected when probation is empty. `protected_pct` caps the protected segment as a percentage of resident entries (`1`..`99`, default `80`); on overflow the protected tail is demoted to the probation head rather than dropped. Counter/stub/memo nodes never promote (they hold no body). Explicit `off` is byte-for-byte the pre-P3-1 flat LRU; omitting the directive now means `on` (see Upgrading note above). `protected_pct=0`, values outside `1..99`, non-numeric values, and `protected_pct` combined with `off` are all rejected at config time rather than silently coerced. Changes eviction ORDER only -- never what is served, what is cacheable, or any freshness decision. |
 | `cache_turbo_l2_negative_ttl N` | `server`, `location` | `0` (off) | Remember for `N` seconds that an L2 (Redis/memcached) `GET` missed a key, so the next cold request for it **skips the L2 round-trip** instead of paying a full RTT to be told "absent" again. Off by default and **not** a preset band value — it must be opted into explicitly, because it trades L2 coherence for that saved round-trip. Like every other `server`-scoped directive here it **inherits**: set it at `server` level and every location under it that does not override it gets the same window, so scope it to the locations you mean rather than assuming it stays where you wrote it. **Bounded staleness by construction:** nothing invalidates the memo when a *peer* node stores the key, so for up to `N` seconds this node may go to the origin for an object L2 actually holds. That is a hit-rate cost, never a correctness one — the memo carries no body and can never cause a stale serve. Keep `N` at a few seconds (the cold-key stampede it collapses is far shorter) and leave it off unless L2 misses dominate your miss path. Range `0` (off) or `1`..`60`; negatives are rejected at config time. Watch `cache_turbo_l2_neg_skips_total` against `cache_turbo_l2_hits_total` — rising skips with falling L2 hits means the window is too long. |
 | `cache_turbo_max_size SIZE` | `server`, `location` | `1m` | Maximum serialized cached object size (metadata, stored headers, and body). Range: 1 byte..64 MiB; `0` and larger values are rejected at config time. |
