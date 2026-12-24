@@ -2812,8 +2812,8 @@ that only exists when a sitemap is configured.
   so is an `X-Real-IP` or `X-Forwarded-For` header built from it. If your
   application gives that address extra rights or debug output, that output is
   cached for the pages the crawler visits. To avoid this, do not trust the
-  address for those pages, or treat the fixed `User-Agent` `cache-turbo-warm`
-  as an ordinary visitor.
+  address for those pages, or treat a `User-Agent` that starts with
+  `cache-turbo-warm` as an ordinary visitor.
 - **Logs.** Each crawl writes a `[notice]` "started" and a `[notice]` "ended:
   result=... sitemaps= fetched= fresh= failed= dropped_cap= dropped_doc=
   time=" line. A failure to get or parse the sitemap (non-200, too large,
