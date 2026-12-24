@@ -1539,6 +1539,10 @@ char *ngx_http_cache_turbo_require_header(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 char *ngx_http_cache_turbo_stale_mult(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
+char *ngx_http_cache_turbo_beta(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
+char *ngx_http_cache_turbo_lock_timeout(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
 char *ngx_http_cache_turbo_min_uses(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 char *ngx_http_cache_turbo_breaker_open_conf(ngx_conf_t *cf,

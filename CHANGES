@@ -969,6 +969,33 @@ Changes with the nginx-cache-turbo-module (unreleased)
        Stale hits, refused objects and misses still make their own check, so
        that sharing one cannot undo a purge made on another node.
 
+    *) Change: nginx -t now rejects settings that could never work: a
+       cache_turbo_key_cookie name with "=" or ";" or a blank at either end,
+       and a cache_turbo_vary_ignore name that is empty or holds a comma or
+       blank (give one header name per argument).
+
+    *) Change: nginx -t now warns, and still starts, for: a Redis user name
+       without a password (redis://secret@host sends no AUTH; write
+       redis://:secret@host), cache_turbo_lock_timeout 0 (every miss on the
+       same new page goes to the backend), cache_turbo_beta 0 or above
+       1000000000 (the latter is now capped), cache_turbo_normalize_strip ""
+       (drops every query argument), an extra word after "cache_turbo off",
+       and a key_cookie name that is not a valid cookie name.
+
+    *) Feature: cache_turbo_min_uses_window, cache_turbo_l2_negative_ttl and
+       cache_turbo_vary_marker_revalidate take time units, such as 1h. A plain
+       number is still seconds.
+
+    *) Bugfix: nginx -t warned about different circuit breaker settings for a
+       server block whose own settings serve no request because it has a
+       "location /". The message for a too small cache_turbo_zone now names
+       the minimum size.
+
+    *) Bugfix: a Redis password that holds "@" in the cache_turbo_redis URL
+       was cut at the first "@", and the rest was taken for part of the host
+       name and could be printed in an error message. The user name and
+       password now end at the last "@" and are not printed.
+
 
 Changes with the nginx-cache-turbo-module 1.1.0                 17 Aug 2026
 

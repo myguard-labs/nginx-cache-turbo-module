@@ -115,15 +115,16 @@ import test_runtime_base as base
 # The purge tests for a failed L2 delete: 773 -> 773 and 446 -> 446.
 # The tests for a page bound to its place: 773 -> 798 and 446 -> 470.
 # CRAWL-MINUSES adds test_warm_crawl_min_uses and test_warm_crawl_mark_private: 798 -> 800 and 470 -> 472.
+# confck adds two runtime tests: full 800 -> 802, PR 472 -> 473.
 ROSTER = {
-    "count": 800,
-    "sha256": "ad1e2b293da66b056d863e1486fc3b1535f4c3b6e35f520dcdaadd4a0e7c0fc2",
+    "count": 802,
+    "sha256": "09ee423612a9c612f5af21d0513c62f26c1e9ebcd48406e2f3174e2eae32b48c",
 }
-# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-472, the prefix before
+# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-473, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.
 ROSTER_PR = {
-    "count": 472,
-    "sha256": "86a2ba5eb0f4b44b18f46f8ed2d786b3e2475907804747460a09c651fc2b3621",
+    "count": 473,
+    "sha256": "48f50b84ccace321ff8041f59748cebd336fc3ad33d2f14c48b855ae9ec29382",
 }
 ROSTERS = {"full": ROSTER, "pr": ROSTER_PR}
 

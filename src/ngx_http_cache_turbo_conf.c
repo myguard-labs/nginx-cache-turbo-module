@@ -155,7 +155,7 @@ ngx_http_cache_turbo_redis_split_dsn(ngx_conf_t *cf,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_str_t *arg1,
     ngx_str_t *hostport)
 {
-    u_char  *rest, *last, *at, *slash, *colon;
+    u_char  *rest, *last, *at, *next, *slash, *colon;
 
     *hostport = *arg1;
 
@@ -182,7 +182,17 @@ ngx_http_cache_turbo_redis_split_dsn(ngx_conf_t *cf,
 
     last = arg1->data + arg1->len;
 
+    /* A password may hold "@", so the userinfo ends at the last one. A unix
+     * socket path may hold it too: stop at the "@" before "unix:". */
     at = ngx_strlchr(rest, last, '@');
+    while (at != NULL && ngx_strncmp(at + 1, "unix:", 5) != 0) {
+        next = ngx_strlchr(at + 1, last, '@');
+        if (next == NULL) {
+            break;
+        }
+        at = next;
+    }
+
     if (at != NULL) {
         colon = ngx_strlchr(rest, at, ':');
         if (colon != NULL) {
@@ -226,22 +236,33 @@ static char *
 ngx_http_cache_turbo_redis_resolve(ngx_conf_t *cf,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_str_t *hostport)
 {
-    ngx_url_t  u;
+    u_char     *p, *last;
+    ngx_url_t   u;
+    ngx_str_t   shown;
 
     ngx_memzero(&u, sizeof(ngx_url_t));
     u.url = *hostport;
     u.default_port = 6379;
 
+    /* What a message may print: nothing up to an "@", which in a mistyped
+     * DSN is the user name and password. */
+    shown = *hostport;
+    last = shown.data + shown.len;
+    while ((p = ngx_strlchr(shown.data, last, '@')) != NULL) {
+        shown.data = p + 1;
+        shown.len = last - shown.data;
+    }
+
     if (ngx_parse_url(cf->pool, &u) != NGX_OK) {
         if (u.err) {
             ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                               "cache_turbo_redis: %s in \"%V\"", u.err, &u.url);
+                               "cache_turbo_redis: %s in \"%V\"", u.err, &shown);
         }
         return NGX_CONF_ERROR;
     }
     if (u.naddrs == 0) {
         return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
-                           "cache_turbo_redis: no addresses for \"%V\"", &u.url);
+                           "cache_turbo_redis: no addresses for \"%V\"", &shown);
     }
 
     clcf->redis_addr = u.addrs[0];
@@ -563,6 +584,16 @@ ngx_http_cache_turbo_redis_conf(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     /* The client TLS context is built in merge_loc_conf (COR-6), once
      * redis_tls / tls_verify / tls_ca are resolved — not here, where an
      * inherited verify flag or CA would not yet be visible. */
+
+    /* AUTH is sent only with a password. Warn, not fail: this loads and works
+     * against a server without AUTH. The text is not printed: "secret@host"
+     * puts the password where the user name goes. */
+    if (clcf->redis_user.len && clcf->redis_password.len == 0) {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+            "cache_turbo_redis: a user name without a password, so no AUTH "
+            "is sent; to give only a password in the URL write "
+            "redis://:password@host");
+    }
 
     clcf->redis_enable = 1;
     /* Pin the backend choice for this block to Redis. Without this the flag
@@ -1143,6 +1174,9 @@ ngx_http_cache_turbo_merge_zone_and_lock(
     }
 }
 
+static ngx_uint_t ngx_http_cache_turbo_srv_catch_all(ngx_conf_t *cf,
+    ngx_http_core_srv_conf_t *cscf);
+
 /* Group 6: cross-location breaker-policy divergence warning (O4.4-d). Needs
  * shm_zone/key resolved from Group 5 and breaker_* resolved from Group 3. */
 static void
@@ -1167,7 +1201,10 @@ ngx_http_cache_turbo_merge_breaker_policy_warn(ngx_conf_t *cf,
      * that binds the zone but whose own effective tuple no request ever
      * consults (every location under it overrides the breaker itself). */
     if (conf->shm_zone != NULL
-        && ngx_http_cache_turbo_breaker_should_consult(conf))
+        && ngx_http_cache_turbo_breaker_should_consult(conf)
+        /* a server's own settings behind a catch-all location serve nothing */
+        && !ngx_http_cache_turbo_srv_catch_all(cf,
+               ngx_http_conf_get_module_srv_conf(cf, ngx_http_core_module)))
     {
         ngx_http_cache_turbo_zone_t  *zctx = conf->shm_zone->data;
 
@@ -2605,7 +2642,8 @@ ngx_http_cache_turbo_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     size = ngx_parse_size(&s);
     if (size == NGX_ERROR || size < (ssize_t) (8 * ngx_pagesize)) {
         return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
-                           "invalid cache_turbo_zone size \"%V\"", &s);
+                           "invalid cache_turbo_zone size \"%V\": the minimum "
+                           "is %uz bytes", &s, (size_t) (8 * ngx_pagesize));
     }
 
     ctx = ngx_pcalloc(cf->pool, sizeof(ngx_http_cache_turbo_zone_t));
@@ -2656,6 +2694,11 @@ ngx_http_cache_turbo(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     value = cf->args->elts;
 
     if (ngx_strcmp(value[1].data, "off") == 0) {
+        /* warn, not fail: the extra word has always been ignored */
+        if (cf->args->nelts > 2) {
+            ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                "cache_turbo off: \"%V\" is ignored", &value[2]);
+        }
         clcf->enable = 0;
         return NGX_CONF_OK;
     }
@@ -3329,12 +3372,13 @@ ngx_http_cache_turbo_zero_or_range(ngx_conf_t *cf, ngx_command_t *cmd,
         return "is duplicate";
     }
 
-    n = ngx_atoi(value[1].data, value[1].len);
+    /* nginx time units; a plain number is seconds */
+    n = ngx_parse_time(&value[1], 1);
     if (n == NGX_ERROR) {
         return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
             "%V: bad value \"%V\"", &cmd->name, &value[1]);
     }
-    /* ngx_atoi rejects negatives, so nonzero values are at least 1. */
+    /* negatives are rejected, so nonzero values are at least 1. */
     if (n > max) {
         return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
             "%V \"%V\" is out of range: expected 0 (off) or 1..%d",
@@ -3358,6 +3402,62 @@ ngx_http_cache_turbo_stale_mult(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     return ngx_http_cache_turbo_bounded_number(cf, cmd, &clcf->stale_mult_raw,
         NGX_HTTP_CACHE_TURBO_STALE_MULT_MIN,
         NGX_HTTP_CACHE_TURBO_STALE_MULT_MAX);
+}
+
+
+/* cache_turbo_beta N, x1000. 0 and huge values load, so they warn and do not
+ * fail. The cap keeps elapsed_frac(<<20) * beta inside 64 bits in
+ * ngx_http_cache_turbo_should_refresh(). */
+#define NGX_HTTP_CACHE_TURBO_BETA_CONF_MAX  1000000000
+
+char *
+ngx_http_cache_turbo_beta(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_http_cache_turbo_loc_conf_t  *clcf = conf;
+    char                             *rc;
+
+    rc = ngx_conf_set_num_slot(cf, cmd, conf);
+    if (rc != NGX_CONF_OK) {
+        return rc;
+    }
+
+    if (clcf->beta_raw == 0) {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+            "cache_turbo_beta 0 does not turn early refresh off: 10 (0.01) "
+            "is used");
+
+    } else if (clcf->beta_raw > NGX_HTTP_CACHE_TURBO_BETA_CONF_MAX) {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+            "cache_turbo_beta is too large: %d is used",
+            NGX_HTTP_CACHE_TURBO_BETA_CONF_MAX);
+        clcf->beta_raw = NGX_HTTP_CACHE_TURBO_BETA_CONF_MAX;
+    }
+
+    return NGX_CONF_OK;
+}
+
+
+/* cache_turbo_lock_timeout TIME. 0 is kept (it means "do not wait") but
+ * warns: it has the effect on the backend of "cache_turbo_lock off". */
+char *
+ngx_http_cache_turbo_lock_timeout(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf)
+{
+    ngx_http_cache_turbo_loc_conf_t  *clcf = conf;
+    char                             *rc;
+
+    rc = ngx_conf_set_msec_slot(cf, cmd, conf);
+    if (rc != NGX_CONF_OK) {
+        return rc;
+    }
+
+    if (clcf->lock_timeout == 0) {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+            "cache_turbo_lock_timeout 0: no request waits for the first fill; "
+            "every cold miss on the same page goes to the backend");
+    }
+
+    return NGX_CONF_OK;
 }
 
 
@@ -3989,7 +4089,7 @@ ngx_http_cache_turbo_warm_rate(ngx_conf_t *cf, ngx_command_t *cmd,
  * directives a literal 0 was a config lie -- merge coerced it back up to 1 --
  * so it had to be rejected. Here 0 is the honest, and default, way to say "no
  * memo", and merge_loc_conf leaves it at 0. A NEGATIVE still fails as
- * NGX_ERROR out of ngx_atoi (no sign handling) and surfaces as "bad value". */
+ * NGX_ERROR out of ngx_parse_time (no sign handling) and surfaces as "bad value". */
 char *
 ngx_http_cache_turbo_l2_negative_ttl(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf)
@@ -4013,7 +4113,7 @@ ngx_http_cache_turbo_l2_negative_ttl(ngx_conf_t *cf, ngx_command_t *cmd,
  * OFF (the default, today's unwindowed behaviour -- miss_count never resets
  * until the counter node is evicted). Anything else must fall in
  * MIN_USES_WINDOW_MIN..MIN_USES_WINDOW_MAX. A negative fails as NGX_ERROR out
- * of ngx_atoi (no sign handling) and surfaces as "bad value". */
+ * of ngx_parse_time and surfaces as "bad value". */
 char *
 ngx_http_cache_turbo_min_uses_window(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf)
@@ -4366,6 +4466,12 @@ ngx_http_cache_turbo_normalize_strip(ngx_conf_t *cf, ngx_command_t *cmd,
 
     value = cf->args->elts;
     for (i = 1; i < cf->args->nelts; i++) {
+        /* warn, not fail: an empty pattern loads and matches every name */
+        if (value[i].len == 0) {
+            ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                "cache_turbo_normalize_strip \"\" drops every query "
+                "argument; write \"*\" if that is meant");
+        }
         s = ngx_array_push(clcf->normalize_strip);
         if (s == NULL) {
             return NGX_CONF_ERROR;
@@ -4457,6 +4563,17 @@ ngx_http_cache_turbo_vary_ignore(ngx_conf_t *cf, ngx_command_t *cmd,
                 "cache_turbo_vary_ignore \"%V\": refusing to ignore a "
                 "security-relevant Vary axis (\"*\", Cookie, Authorization "
                 "always veto caching)", &value[i]);
+        }
+
+        /* Vary is split at commas and blanks: such a name never matches. */
+        if (value[i].len == 0
+            || ngx_strlchr(value[i].data, value[i].data + value[i].len, ',')
+            || ngx_strlchr(value[i].data, value[i].data + value[i].len, ' ')
+            || ngx_strlchr(value[i].data, value[i].data + value[i].len, '\t'))
+        {
+            return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
+                "cache_turbo_vary_ignore \"%V\" can never match: give one "
+                "header name per argument, separated by spaces", &value[i]);
         }
 
         s = ngx_array_push(clcf->vary_ignore);
@@ -4593,6 +4710,45 @@ ngx_http_cache_turbo_bypass_stale_uri(ngx_conf_t *cf, ngx_command_t *cmd,
 }
 
 
+/* A request cookie name ends at the first '=', pairs end at ';', and blanks
+ * around a name are trimmed: a configured name with one of those never
+ * matches and is refused. Another byte outside the RFC 6265 token set can
+ * still be matched by a client that sends it, so it only warns. */
+static ngx_int_t
+ngx_http_cache_turbo_check_key_cookie(ngx_conf_t *cf, ngx_str_t *name)
+{
+    u_char     c;
+    ngx_uint_t i, odd = 0;
+
+    for (i = 0; i < name->len; i++) {
+        c = name->data[i];
+
+        if (ngx_http_cache_turbo_is_cookie_name_byte(c)) {
+            continue;
+        }
+
+        if (c == ';' || c == '=' || c == CR || c == LF
+            || ((c == ' ' || c == '\t') && (i == 0 || i == name->len - 1)))
+        {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                "cache_turbo_key_cookie name \"%V\" can never match a "
+                "cookie (no \"=\", \";\", line break, or blank at "
+                "either end)", name);
+            return NGX_ERROR;
+        }
+        odd = 1;
+    }
+
+    if (odd) {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+            "cache_turbo_key_cookie name \"%V\" is not a valid cookie name "
+            "(RFC 6265 token)", name);
+    }
+
+    return NGX_OK;
+}
+
+
 /* cache_turbo_key_cookie name...  — DIY equivalent of a preset key cookie. The
  * VALUE of each named cookie is folded into the cache key (tier-3 value-keying)
  * so segment variants get their own entries instead of bypassing. EXACT name
@@ -4619,6 +4775,11 @@ ngx_http_cache_turbo_key_cookie_conf(ngx_conf_t *cf, ngx_command_t *cmd,
         if (value[i].len == 0) {
             return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
                 "cache_turbo_key_cookie name must not be empty");
+        }
+        if (ngx_http_cache_turbo_check_key_cookie(cf, &value[i])
+            != NGX_OK)
+        {
+            return NGX_CONF_ERROR;
         }
         s = ngx_array_push(clcf->key_cookies);
         if (s == NULL) {
