@@ -88,6 +88,7 @@ class CallerOutcomeTests(unittest.TestCase):
         # The purge tests for a failed L2 delete: {f0} -> {f1} and {p0} -> {p1}.: 746 -> 748.
         # The purge tests for a failed L2 delete: {f0} -> {f1} and {p0} -> {p1}.: 748 -> 760.
         # The purge tests for a failed L2 delete: {f0} -> {f1} and {p0} -> {p1}.: 760 -> 765.
+        # The purge tests for a failed L2 delete: {f0} -> {f1} and {p0} -> {p1}.: 765 -> 765.
         stats_roots = (
             "test_admin_wire_contract",
             "test_admin_stats_capacity",

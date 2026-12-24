@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef intptr_t       ngx_int_t;
@@ -109,6 +110,8 @@ ngx_http_cache_turbo_digest(const void *data, size_t len, u_char out[32])
     return NGX_OK;
 }
 
+#include "ngx_shim_sprintf.h"
+
 static void *
 ngx_palloc(ngx_pool_t *pool, size_t size)
 {
@@ -122,24 +125,12 @@ ngx_palloc(ngx_pool_t *pool, size_t size)
     }
     p = pool->storage.bytes + pool->used;
     pool->used += size;
+    ngx_test_alloc_start = p;
+    ngx_test_alloc_end = (u_char *) p + size;
     return p;
 }
 
 #define ngx_pnalloc  ngx_palloc
-
-static u_char *
-ngx_sprintf(u_char *buf, const char *fmt, ...)
-{
-    va_list     ap;
-    ngx_uint_t  purged;
-
-    (void) fmt;
-    va_start(ap, fmt);
-    purged = va_arg(ap, ngx_uint_t);
-    va_end(ap);
-    return buf + sprintf((char *) buf, "{\"purged\":%lu}\n",
-                         (unsigned long) purged);
-}
 
 extern ngx_uint_t ngx_test_errors;
 #define ngx_log_error(level, log, err, ...)                                  \

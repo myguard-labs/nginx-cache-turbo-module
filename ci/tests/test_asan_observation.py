@@ -112,6 +112,7 @@ import test_runtime_base as base
 # The purge tests for a failed L2 delete: 754 -> 756 and 446 -> 446.
 # The purge tests for a failed L2 delete: 756 -> 768 and 446 -> 446.
 # The purge tests for a failed L2 delete: 768 -> 773 and 446 -> 446.
+# The purge tests for a failed L2 delete: 773 -> 773 and 446 -> 446.
 ROSTER = {
     "count": 773,
     "sha256": "d1990e9476c2df60127823991d369bff5fb678a8f112510dcfaf8796a4b17559",

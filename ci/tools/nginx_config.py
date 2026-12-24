@@ -146,6 +146,7 @@ PORT_OFFSETS: dict[str, int] = {
     "l2_acl_node": 61,
     # areas/admin.py PURGE/?key= L2 tests: fake memcached or reply-holding proxy.
     "keyl2_peer": 15,
+    "admin_keyl2_h2": 16,        # their HTTP/2 listener
     # areas/l2.py _tag_renew_rig(): one-worker node of the tag renewal tests.
     "l2_tag_renew_node": 57,
 }

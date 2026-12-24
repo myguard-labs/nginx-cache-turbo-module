@@ -110,6 +110,7 @@ ci/tests/unit/test_marker_store_key.c|ci/tests/unit/extract_marker_store_key.sh|
 ci/tests/unit/test_marker_rollback.c|ci/tests/unit/extract_marker_rollback.sh|ci/tests/unit/ngx_shim_marker_rollback.h	none	ut marker_rollback marker_rollback -pthread
 ci/tests/unit/test_admin_purge_key.c|ci/tests/unit/extract_admin_purge_key.sh|ci/tests/unit/ngx_shim_admin_purge_key.h	none	ut admin_purge_key admin_purge_key
 ci/tests/unit/test_admin_purge_all.c|ci/tests/unit/extract_admin_purge_all.sh|ci/tests/unit/ngx_shim_admin_purge_all.h	none	ut admin_purge_all admin_purge_all
+ci/tests/unit/ngx_shim_sprintf.h	none	ut admin_purge_key admin_purge_key && ut admin_purge_all admin_purge_all
 ci/tests/unit/test_purge_digest_order.c|ci/tests/unit/extract_purge_digest_order.sh|ci/tests/unit/ngx_shim_purge_digest_order.h	none	ut purge_digest_order purge_digest_order
 ci/tests/unit/test_error_helpers.c|ci/tests/unit/extract_error_helpers.sh|ci/tests/unit/ngx_shim_error_helpers.h	none	ut error_helpers error_helpers
 ci/tests/unit/test_l2_del_cb.c|ci/tests/unit/extract_l2_del_cb.sh|ci/tests/unit/ngx_shim_l2_del_cb.h|ci/tests/unit/ngx_shim_l2_del_cb_ops.h|ci/tests/unit/check_l2_del_cb_control.sh	none	ut l2_del_cb l2_del_cb

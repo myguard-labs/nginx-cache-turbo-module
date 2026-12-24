@@ -21,7 +21,7 @@ import time
 
 # Underscore-prefixed names are NOT re-exported by `import *`, so the
 # private helpers this module actually calls are imported explicitly.
-from abort_fixture import DelayProxy, H2Client
+from abort_fixture import DelayProxy, H2Client, http2_style
 from test_runtime_base import *
 from test_runtime_base import (
     _admin_lock_waits,
@@ -1709,6 +1709,19 @@ def _keyl2_diagnostics(root: pathlib.Path) -> str:
     return "\n".join(parts)
 
 
+def _keyl2_h2_port(ng: Nginx) -> int:
+    return ng.port + PORT_OFFSETS["admin_keyl2_h2"]
+
+
+def _keyl2_assert_reports(root: pathlib.Path) -> None:
+    """Fail on a runtime checker report, whatever the master's exit status:
+    a worker's report does not change it."""
+    for path in [root / "output.log", root / "error.log",
+                 *sorted(root.glob("asan-report.*"))]:
+        if path.exists():
+            assert_no_sanitizer_markers(path.read_text(errors="replace"))
+
+
 @contextlib.contextmanager
 def _keyl2_server(ng: Nginx, directive: str, l2_port: int,
                   prefix: str, opts: str = "", timeout: str = "250ms",
@@ -1719,7 +1732,8 @@ def _keyl2_server(ng: Nginx, directive: str, l2_port: int,
     L2 (/n/) and admin locations whose L2 is that of /c/, absent, unreachable
     at launch (broadcast peer: connect() fails synchronously) or refused with a
     long connect_backoff. `opts` adds L2 options to the l2_port locations.
-    Yields the port and the prefix directory (error.log, access.log)."""
+    Yields the HTTP/1 port and the prefix directory (error.log, access.log);
+    HTTP/2 is on _keyl2_h2_port()."""
     import subprocess
     import tempfile
 
@@ -1730,6 +1744,15 @@ def _keyl2_server(ng: Nginx, directive: str, l2_port: int,
         (root / "logs").mkdir()
         port = ng.port + PORT_OFFSETS["admin_authn"]
         marker = root.name
+        # two listeners, as in AbortNode: on nginx 1.22.1 a `listen ... http2`
+        # port stops speaking HTTP/1
+        style = http2_style(str(ng.binary))
+        h2_port = _keyl2_h2_port(ng)
+        h2 = ""
+        if style == "listen":
+            h2 = f"listen 127.0.0.1:{h2_port} http2; "
+        elif style == "on":
+            h2 = f"listen 127.0.0.1:{h2_port}; http2 on; "
 
         def l2(host: str, peer: int, backoff: str = "0",
                extra: str = "") -> str:
@@ -1758,7 +1781,7 @@ def _keyl2_server(ng: Nginx, directive: str, l2_port: int,
             f"error_log {root}/error.log notice;\n"
             "events {}\nhttp { log_format st '$request_method $uri $status $http_x_mark'; "
             f"access_log {root}/access.log st; cache_turbo_zone name=k 4m; "
-            f"server {{ listen 127.0.0.1:{port}; http2 on; {locations}"
+            f"server {{ listen 127.0.0.1:{port}; {h2}{locations}"
             f"location /c/ {{ cache_turbo_auto_vary off; "
             f"cache_turbo_purge on; {cached}{near}}} "
             "location /v/ { cache_turbo_auto_vary on; cache_turbo_purge on; "
@@ -1787,17 +1810,20 @@ def _keyl2_server(ng: Nginx, directive: str, l2_port: int,
                 time.sleep(0.05)
             else:
                 raise AssertionError("isolated keyl2 nginx did not start")
+            if style:
+                wait_port(h2_port)
             yield port, root
         finally:
             process.terminate()
             try:
-                rc = process.wait(timeout=30)
+                rc = wait_sweep_group(process, 30)
             except subprocess.TimeoutExpired:
-                process.kill()
+                kill_group(process)
                 process.wait()
                 raise
             assert rc == 0, (f"isolated keyl2 nginx exit rc={rc}\n"
                              f"{_keyl2_diagnostics(root)}")
+            _keyl2_assert_reports(root)
             # a crashed worker leaves the master's exit status clean
             errors = (root / "error.log").read_text(errors="replace")
             assert "[alert]" not in errors, errors
@@ -2189,6 +2215,12 @@ def test_purge_l2_client_gone(ng: Nginx, origin: Origin,
     pfx = "ctgone:"
     tag = f"gn{time.time_ns()}"
 
+    def need_h2() -> None:
+        """Fail, never skip, after the HTTP/1 checks (as require_http2 does)."""
+        assert http2_style(str(ng.binary)) is not None, (
+            f"{ng.binary} was built without --with-http_v2_module, so the "
+            "HTTP/2 ?key= client-gone arms cannot run")
+
     with _keyl2_proxy(ng, redis) as proxy, \
             _keyl2_server(ng, "cache_turbo_redis", proxy.port, pfx,
                           timeout="1s") as (port, root):
@@ -2217,37 +2249,6 @@ def test_purge_l2_client_gone(ng: Nginx, origin: Origin,
             fetch(port, "/_nol2")
             return seen
 
-        cases = (
-            ("PURGE", f"/c/{tag}-p", f"PURGE /c/{tag}-p ", _DEL_SENT),
-            ("POST", f"/_ok?key=/c/{tag}-k", "POST /_ok ", _DEL_SENT),
-            ("PURGE", f"/v/{tag}-v?v=al", f"PURGE /v/{tag}-v ", _DEL_SENT),
-            ("PURGE", f"/v/{tag}-w?v=al", f"PURGE /v/{tag}-w ", b"SSCAN"),
-        )
-        for method, path, line, marker in cases:
-            if path.startswith("/v/"):
-                _keyl2_variants(port, path)
-            else:
-                _keyl2_prime(port, path.rpartition("=")[2])
-            before = ended(line)
-            # past the module's timeout: the delete (or walk) fails first
-            _keyl2_hold(proxy, 3.0, marker)
-            client = H2Client(port)
-            try:
-                client.send_request(path, method)
-                proxy.wait_seen(marker)
-                seen = time.monotonic()
-                client.rst_stream()
-                client.ping(b"ctgone01")
-                client.wait_ping_ack(b"ctgone01")
-                # the module's 1s timeout ends the wait before the hold does
-                pending(line, before, seen, 1.0)
-                assert wait_for(
-                    lambda line=line, before=before: ended(line) == before + 1), \
-                    f"{method} {path}: the reset request never ended"
-            finally:
-                client.close()
-            proxy.watch([])
-
         # HTTP/1: the reply is written to a closed socket
         for method, path, line in (
                 ("PURGE", f"/c/{tag}-h1", f"PURGE /c/{tag}-h1 "),
@@ -2265,7 +2266,7 @@ def test_purge_l2_client_gone(ng: Nginx, origin: Origin,
         def in_l2() -> set[str]:
             return set(redis.cli("--scan", "--pattern", pfx + "*").split())
 
-        for how in ("rst", "close"):
+        for how in ("close", "rst"):
             needle = f"{tag}-{how}?v=al"
             uri, line = f"/v/{needle}", f"PURGE /v/{tag}-{how} "
             old = in_l2()
@@ -2277,7 +2278,8 @@ def test_purge_l2_client_gone(ng: Nginx, origin: Origin,
             before = ended(line)
             _keyl2_hold(proxy, 0.8)
             if how == "rst":
-                client = H2Client(port)
+                need_h2()
+                client = H2Client(_keyl2_h2_port(ng))
                 try:
                     client.send_request(uri, "PURGE")
                     proxy.wait_seen(_DEL_SENT)
@@ -2302,6 +2304,38 @@ def test_purge_l2_client_gone(ng: Nginx, origin: Origin,
             for lang in (_EN, _FR):
                 assert _keyl2_missed(port, origin, uri, needle, lang), \
                     f"{how}: variant {lang} survived"
+
+        need_h2()
+        cases = (
+            ("PURGE", f"/c/{tag}-p", f"PURGE /c/{tag}-p ", _DEL_SENT),
+            ("POST", f"/_ok?key=/c/{tag}-k", "POST /_ok ", _DEL_SENT),
+            ("PURGE", f"/v/{tag}-v?v=al", f"PURGE /v/{tag}-v ", _DEL_SENT),
+            ("PURGE", f"/v/{tag}-w?v=al", f"PURGE /v/{tag}-w ", b"SSCAN"),
+        )
+        for method, path, line, marker in cases:
+            if path.startswith("/v/"):
+                _keyl2_variants(port, path)
+            else:
+                _keyl2_prime(port, path.rpartition("=")[2])
+            before = ended(line)
+            # past the module's timeout: the delete (or walk) fails first
+            _keyl2_hold(proxy, 3.0, marker)
+            client = H2Client(_keyl2_h2_port(ng))
+            try:
+                client.send_request(path, method)
+                proxy.wait_seen(marker)
+                seen = time.monotonic()
+                client.rst_stream()
+                client.ping(b"ctgone01")
+                client.wait_ping_ack(b"ctgone01")
+                # the module's 1s timeout ends the wait before the hold does
+                pending(line, before, seen, 1.0)
+                assert wait_for(
+                    lambda line=line, before=before: ended(line) == before + 1), \
+                    f"{method} {path}: the reset request never ended"
+            finally:
+                client.close()
+            proxy.watch([])
 
         uri = f"/c/{tag}-after"
         _keyl2_prime(port, uri)
@@ -2507,7 +2541,7 @@ def test_purge_l2_all_client_gone(ng: Nginx, redis: RedisServer) -> None:
         _keyl2_seed(redis, pfx, 3)
         before = ended()
         _keyl2_hold(proxy, 3.0, _UNLINK_SENT)
-        client = H2Client(port)
+        client = H2Client(_keyl2_h2_port(ng))
         try:
             client.send_request("/_ok?all=1", "POST")
             proxy.wait_seen(_UNLINK_SENT)

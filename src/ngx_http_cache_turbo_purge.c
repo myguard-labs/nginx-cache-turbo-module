@@ -457,7 +457,12 @@ ngx_http_cache_turbo_purge_finish(ngx_http_request_t *r, void *data,
         }
     }
 
-    if (del_rc != NGX_OK) {
+    /* A Redis variant scan that cannot start after the base delete was sent
+     * is reported as incomplete, not as the failed delete. */
+    if (del_rc != NGX_OK
+        && !(del_rc == NGX_ERROR && rc == NGX_HTTP_INTERNAL_SERVER_ERROR
+             && st->clcf->backend->purge_tag))
+    {
         return ngx_http_cache_turbo_l2_del_error(r, del_rc);
     }
 

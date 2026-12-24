@@ -385,8 +385,8 @@ check_l2_answers(void)
           1, 1 },
         { "not sent, no walk", NGX_ERROR, NGX_OK, 1, NGX_ERROR, 503, NOT_SENT,
           0, 1 },
-        { "refused, no walk", NGX_DONE, NGX_ERROR, 1, NGX_ERROR, 503, FAILED,
-          0, 1 },
+        { "refused, no walk", NGX_DONE, NGX_ERROR, 1, NGX_ERROR, 500,
+          "{\"l2\":\"incomplete\"}\n", 0, 1 },
     };
     ngx_cache_turbo_l1_backend_t      l1 = { test_lookup, test_purge_key };
     ngx_cache_turbo_backend_t         redis = { test_del, test_purge_tag,
