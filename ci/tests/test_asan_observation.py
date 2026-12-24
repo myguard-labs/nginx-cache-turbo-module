@@ -119,15 +119,16 @@ import test_runtime_base as base
 # The cookie name tests: 802 -> 807 and 473 -> 478.
 # The auth_request and satisfy tests: 807 -> 812 and 478 -> 483.
 # The refusal tests: 812 -> 832 and 483 -> 503.
+# The validator header field tests: 832 -> 839 and 503 -> 509.
 ROSTER = {
-    "count": 832,
-    "sha256": "e1a4e85a65e46681410e3d1e5e33e46533f886ae79a7c0096c17017c34687a1c",
+    "count": 839,
+    "sha256": "d3d659fe852f06c5c1ae9f7d55a4cc7c369607402ce596e10fbbb12f55a8c543",
 }
-# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-503, the prefix before
+# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-509, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.
 ROSTER_PR = {
-    "count": 503,
-    "sha256": "0fcaa5afe75f2d5d07ebf544f11ae9128a9a4d5b590f74379a4f706f707f8ed0",
+    "count": 509,
+    "sha256": "b6bc3c02efdd9c8ac41e84118137f4e71b063eca221de845ed1efeafbb9e5a4c",
 }
 ROSTERS = {"full": ROSTER, "pr": ROSTER_PR}
 
