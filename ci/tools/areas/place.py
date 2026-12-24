@@ -370,10 +370,12 @@ def _pl_node(ng: Nginx, l2: str = "") -> Iterator[_PlNode]:
             pl.close()
 
 
-# The Redis lock of a stored page runs out by itself. A short one keeps the
-# waits of these tests short. Memcached has no such lock; there the claim in
-# shared memory counts whole seconds, and 1s could end in the middle of a crowd.
-_PL_LOCK_TTL = "cache_turbo_lock_ttl 1s;"
+# The Redis lock of a stored page runs out by itself, before the page is due
+# again (_PL_VALID + 1.2). The claim in shared memory has the same length and
+# counts whole seconds: 1s could end in the middle of a crowd, 3s lasts at
+# least 2s. Memcached has no such lock and keeps the default.
+_PL_LOCK = 3            # seconds
+_PL_LOCK_TTL = f"cache_turbo_lock_ttl {_PL_LOCK}s;"
 
 
 def _pl_redis(redis: RedisServer) -> str:
@@ -411,7 +413,7 @@ def _pl_refused(ng: Nginx, l2: str = "") -> None:
 
         if l2:
             pl.node.stop()
-            time.sleep(1.2)     # past _PL_LOCK_TTL
+            time.sleep(_PL_LOCK + 0.2)     # the Redis locks are gone
             pl.node.start()
 
         fetched = {s: (pl.a.count(s), pl.b.count(s)) for s, *_ in _PL_FORMS}
@@ -462,7 +464,8 @@ def _pl_one_fetch(ng: Nginx, l2: str = "") -> None:
         if not ng.single_process:
             assert pl.get("rename", "/r")[0] == 200
             assert pl.get("rename", "/r")[2] == "HIT"
-        time.sleep(1.2)         # past _PL_LOCK_TTL
+        if "redis" in l2:       # its locks must be gone
+            time.sleep(_PL_LOCK + 0.2)
         pl.refused("two", "/p2?k=1", "two")
         crowd("two", "/p2?k=1", "two locations, one key")
 
