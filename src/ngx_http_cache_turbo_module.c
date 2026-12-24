@@ -1438,7 +1438,9 @@ ngx_http_cache_turbo_effective_load(ngx_http_cache_turbo_loc_conf_t *clcf,
  * is not cacheable here (v6). 200 always caches at clcf->valid; any other status
  * caches only if a `cache_turbo_valid <code> <time>` rule named it. A configured
  * "forever" (`cache_turbo_valid 0`) is already resolved to FOREVER_TTL at parse
- * time, so a literal 0 never reaches here; the not-cacheable sentinel is -1.
+ * time, so this never returns 0; the not-cacheable sentinel is -1. An origin's
+ * zero lifetime is refused by response_policy(), and by body_filter_windows()
+ * when Expires passes while the body arrives.
  */
 time_t
 ngx_http_cache_turbo_status_ttl(ngx_http_cache_turbo_loc_conf_t *clcf,
@@ -3669,7 +3671,7 @@ typedef struct {
     time_t      cdn_max;
     time_t      cc_smax;
     time_t      cc_max;
-    ngx_str_t   expires;
+    ngx_str_t  *expires;
     ngx_uint_t  require_found;
 } ngx_http_cache_turbo_response_policy_ctx_t;
 
@@ -3704,8 +3706,7 @@ ngx_http_cache_turbo_response_policy_init(ngx_http_request_t *r,
     ctx->cdn_max = -1;
     ctx->cc_smax = -1;
     ctx->cc_max = -1;
-    ctx->expires.len = 0;
-    ctx->expires.data = NULL;
+    ctx->expires = NULL;
     ctx->require_found = 0;
 
     if (r->headers_in.authorization != NULL) {
@@ -3893,11 +3894,21 @@ ngx_http_cache_turbo_response_policy_finish(
         out->upstream_ttl = ctx->cc_smax;
     } else if (ctx->cc_max >= 0) {
         out->upstream_ttl = ctx->cc_max;
-    } else if (ctx->expires.len) {
-        time_t  exp = ngx_parse_http_time(ctx->expires.data, ctx->expires.len);
-        if (exp != NGX_ERROR) {
-            exp -= ngx_time();
-            out->upstream_ttl = (exp > 0) ? exp : 0;
+    } else if (clcf->honor_cc && ctx->expires != NULL) {
+        time_t  exp = ngx_parse_http_time(ctx->expires->data,
+                                          ctx->expires->len);
+        time_t  now = ngx_time();
+
+        if (exp != NGX_ERROR && exp > now) {
+            out->upstream_ttl = exp - now;
+            return;
+        }
+
+        /* A past date, or no date at all (RFC 9111 5.3), is max-age=0. */
+        out->upstream_ttl = 0;
+        if (out->cacheable) {
+            out->cacheable = 0;
+            out->cacheable_reason = NGX_HTTP_CACHE_TURBO_REFUSE_CACHE_CONTROL;
         }
     }
 }
@@ -3909,7 +3920,8 @@ ngx_http_cache_turbo_response_policy_finish(
  *   - the request carried Authorization (the response is per-user), or
  *   - the response sets a cookie (Set-Cookie => per-client state), or
  *   - Cache-Control forbids shared/any caching
- *     (private / no-store / no-cache / max-age=0 / s-maxage=0).
+ *     (private / no-store / no-cache / max-age=0 / s-maxage=0), or
+ *   - in honor mode, Expires is the only lifetime and is past or not a date.
  * Without this the module would store an authenticated 200 under its URL key and
  * serve it to everyone — a cache-poisoning / data-leak hole. Cheap: one walk of
  * the (small) response header list, only on the store path.
@@ -3948,15 +3960,16 @@ ngx_http_cache_turbo_response_policy(ngx_http_request_t *r,
             continue;
         }
 
-        if (ctx.expires.len == 0
+        if (ngx_http_cache_turbo_response_require_header(clcf, &h[i], out,
+                                                         &ctx)) {
+            continue;
+        }
+
+        if (ctx.expires == NULL
             && ngx_http_cache_turbo_response_header_is(&h[i], "Expires",
                                                        sizeof("Expires") - 1))
         {
-            ctx.expires = h[i].value;
-        }
-
-        if (ngx_http_cache_turbo_response_require_header(clcf, &h[i], out,
-                                                         &ctx)) {
+            ctx.expires = &h[i].value;
             continue;
         }
 
