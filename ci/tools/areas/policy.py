@@ -12,6 +12,7 @@ from __future__ import annotations
 # Underscore-prefixed names are NOT re-exported by `import *`, so the
 # private helpers this module actually calls are imported explicitly.
 import contextlib
+import email.utils
 
 from nginx_config import php_fpm_template
 from test_runtime_base import *
@@ -1926,7 +1927,9 @@ def test_range_on_sie_serve(ng: Nginx, origin: Origin) -> None:
 
 class _PageOrigin:
     """/p<n> serves n distinct bytes; /cc?<value> sends it as Cache-Control.
-    `mode` makes it fail: "503" answers an error page, "drop" hangs up."""
+    `mode` makes it fail: "503" answers an error page, "drop" hangs up.
+    `by_path` adds headers to one path; a matching If-None-Match gets a 304.
+    `body_delay` is a pause in the middle of the body."""
 
     def __init__(self, port: int) -> None:
         import collections
@@ -1937,6 +1940,9 @@ class _PageOrigin:
         self.hits = collections.Counter()
         self.mode = ""
         self.headers: dict[str, str] = {}
+        self.by_path: dict[str, dict[str, str]] = {}
+        self.not_modified = collections.Counter()
+        self.body_delay = 0.0
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -1948,7 +1954,16 @@ class _PageOrigin:
                 if outer.mode == "drop":
                     self.close_connection = True
                     return
-                status, extra = 200, dict(outer.headers)
+                status = 200
+                extra = outer.headers | outer.by_path.get(self.path, {})
+                if (outer.mode == "" and "ETag" in extra
+                        and self.headers.get("If-None-Match") == extra["ETag"]):
+                    outer.not_modified[self.path] += 1
+                    self.send_response(304)
+                    for name, value in extra.items():
+                        self.send_header(name, value)
+                    self.end_headers()
+                    return
                 if outer.mode == "503":
                     status, extra, body = 503, {}, b"x" * 5000
                 elif self.path.startswith("/cc"):
@@ -1965,6 +1980,11 @@ class _PageOrigin:
                 for name, value in extra.items():
                     self.send_header(name, value)
                 self.end_headers()
+                if outer.body_delay:
+                    half = len(body) // 2
+                    self.wfile.write(body[:half])
+                    time.sleep(outer.body_delay)
+                    body = body[half:]
                 self.wfile.write(body)
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", port),
@@ -2007,6 +2027,9 @@ def _page_node(ng: Nginx, location: str, redis_port: int | None = None):
             cache_turbo_key $request_uri;
             {l2}{location}
             proxy_pass http://127.0.0.1:{origin_port};
+        }}
+        location = /_cache {{
+            cache_turbo_admin {zone};
         }}
     }}""" for zone, port in zip(("za", "zb"), ports, strict=True))
         conf = f"""{load}pid {root}/nginx.pid;
@@ -2210,6 +2233,156 @@ def test_cache_control_malformed_refused(ng: Nginx) -> None:
                 wrong.append(f"{name}: {value} -> {origin.hits[path]} fetches,"
                              f" want {fetches}")
         assert not wrong, "; ".join(wrong)
+
+
+PAST_EXPIRES = "Thu, 01 Jan 1970 00:00:10 GMT"
+
+
+def _expires_in(seconds: int) -> str:
+    return email.utils.formatdate(time.time() + seconds, usegmt=True)
+
+
+def test_expires_decides_storage(ng: Nginx) -> None:
+    """In honor mode a past Expires, or one that is no date, is max-age=0: the
+    page is not stored. max-age and s-maxage make Expires irrelevant."""
+    cc = "Cache-Control"
+    honor = (
+        ({"Expires": PAST_EXPIRES}, 2),
+        ({"Expires": "0"}, 2),
+        ({"Expires": "-1"}, 2),
+        ({"Expires": PAST_EXPIRES, cc: "must-revalidate"}, 2),
+        ({"Expires": PAST_EXPIRES, cc: "public"}, 2),
+        ({cc: "max-age=0"}, 2),
+        ({"Expires": _expires_in(3600)}, 1),
+        ({"Expires": PAST_EXPIRES, cc: "max-age=60"}, 1),
+        ({"Expires": "0", cc: "s-maxage=60"}, 1),
+        ({"Expires": "0", "CDN-Cache-Control": "max-age=60"}, 1),
+        ({}, 1),
+    )
+    # Outside honor mode Expires has no say.
+    other = (({"Expires": PAST_EXPIRES}, 1), ({"Expires": "0"}, 1))
+    wrong = []
+    for mode, cases in (("honor", honor), ("respect", other),
+                        ("ignore", other)):
+        with _page_node(ng, "cache_turbo_valid 60s;\n"
+                            f"cache_turbo_cache_control {mode};") as node:
+            origin, port, _, _ = node
+            for n, (headers, fetches) in enumerate(cases):
+                path = f"/p100-{n}"
+                origin.by_path[path] = headers
+                served = []
+                for _ in range(2):
+                    status, body, got = _range_get(port, path)
+                    assert (status, body) == (200, _page(100))
+                    served.append(got.get("x-cache"))
+                want = [None, "HIT" if fetches == 1 else None]
+                if served != want or origin.hits[path] != fetches:
+                    wrong.append(f"{mode} {headers}: {served}, "
+                                 f"{origin.hits[path]} fetches")
+    assert not wrong, "; ".join(wrong)
+
+
+def test_expires_past_counts_as_cache_control_refusal(ng: Nginx) -> None:
+    """The refusal is counted where max-age=0 is counted."""
+    for n, value in enumerate((PAST_EXPIRES, "0")):
+        before = _admin_stat(ng, "refuse_cache_control")
+        _, _, headers = fetch(ng.port, f"/cc7/exprefuse{n}",
+                              headers={"X-Want-Expires": value})
+        assert headers.get("expires") == value, headers
+        after = _admin_stat(ng, "refuse_cache_control")
+        assert after == before + 1, f"Expires: {value}: {before} -> {after}"
+
+
+def test_expires_past_crowd_costs_no_more_than_max_age_0(ng: Nginx) -> None:
+    """20 clients at once on a page with a past Expires cost the origin no more
+    fetches than on the same page with max-age=0."""
+    import concurrent.futures
+
+    crowd = 20
+    pages = {"/p100-maxage": {"Cache-Control": "max-age=0"},
+             "/p100-past": {"Expires": PAST_EXPIRES},
+             "/p100-zero": {"Expires": "0"}}
+    with _page_node(ng, "cache_turbo_valid 60s;\n"
+                        "cache_turbo_cache_control honor;") as node:
+        origin, port, _, _ = node
+        origin.by_path = pages
+        origin.body_delay = 0.3
+        for path in pages:
+            with concurrent.futures.ThreadPoolExecutor(crowd) as pool:
+                got = list(pool.map(lambda _, p=path: _range_get(port, p),
+                                    range(crowd)))
+            assert all(g[:2] == (200, _page(100)) for g in got), path
+            assert all("x-cache" not in g[2] for g in got), \
+                f"{path} was served from the cache"
+        limit = origin.hits["/p100-maxage"]
+        assert 0 < limit <= crowd, origin.hits
+        for path in ("/p100-past", "/p100-zero"):
+            assert origin.hits[path] <= limit, origin.hits
+
+
+def test_expires_past_refresh_keeps_a_deadline(ng: Nginx) -> None:
+    """A stored page whose refresh brings a past or invalid Expires, as a full
+    answer or as a 304, is not served past its own stale window (6s here) while
+    the backend is down."""
+    etag = {"ETag": '"e"'}
+    pages = {}
+    for n, value in enumerate((PAST_EXPIRES, "0")):
+        pages[f"/p100-full{n}"] = ({}, {"Expires": value})
+        pages[f"/p100-cond{n}"] = (etag, etag | {"Expires": value})
+    with _page_node(ng, "cache_turbo_valid 60s;\n"
+                        "cache_turbo_cache_control honor;\n"
+                        "cache_turbo_stale_mult 2;\n"
+                        "cache_turbo_keep_stale off;\n"
+                        "cache_turbo_breaker off;") as node:
+        origin, port, _, _ = node
+        begin = time.monotonic()
+        start = _expires_in(3)
+        for path, (first, _) in pages.items():
+            origin.by_path[path] = first | {"Expires": start}
+            assert _range_get(port, path)[0] == 200
+        for path, (_, later) in pages.items():
+            origin.by_path[path] = later
+        assert all(_range_get(port, path)[2].get("x-cache") for path in pages), \
+            "fixture: the pages were not stored"
+
+        def refreshed(path: str) -> bool:
+            _range_get(port, path)
+            seen = origin.not_modified if "cond" in path else origin.hits
+            return seen[path] >= (1 if "cond" in path else 2)
+
+        for path in pages:
+            assert wait_for(lambda p=path: refreshed(p), timeout=5.0), \
+                f"{path} was not refreshed: {origin.hits}"
+        origin.mode = "503"
+        time.sleep(max(0.0, begin + 7.5 - time.monotonic()))
+        got = {path: _range_get(port, path) for path in pages}
+        wrong = {path: (g[0], g[2].get("x-cache")) for path, g in got.items()
+                 if g[0] != 503 or "x-cache" in g[2]}
+        assert not wrong, f"served without a deadline: {wrong}"
+
+
+def test_expires_passes_while_body_arrives(ng: Nginx) -> None:
+    """An Expires that is over before the body is complete leaves no copy."""
+    import json
+
+    with _page_node(ng, "cache_turbo_valid 60s;\n"
+                        "cache_turbo_cache_control honor;") as node:
+        origin, port, _, _ = node
+        origin.by_path["/p100"] = {"Expires": _expires_in(2)}
+        origin.body_delay = 3.0
+
+        def refusals() -> int:
+            return json.loads(fetch(port, "/_cache")[1])["refuse_cache_control"]
+
+        before = refusals()
+        assert _range_get(port, "/p100")[:2] == (200, _page(100))
+        after = refusals()
+        assert after == before + 1, f"refusals: {before} -> {after}"
+        origin.body_delay = 0.0
+        status, body, headers = _range_get(port, "/p100")
+        assert (status, body) == (200, _page(100))
+        assert "x-cache" not in headers, f"an expired copy was kept: {headers}"
+        assert origin.hits["/p100"] == 2, origin.hits
 
 
 def test_explicit_raw_key_distinct_sessionids(

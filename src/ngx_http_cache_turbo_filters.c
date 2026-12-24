@@ -2646,6 +2646,14 @@ ngx_http_cache_turbo_body_filter_windows(ngx_http_request_t *r,
                                              &ctx->capture_headers, &policy);
     }
 
+    /* Expires can pass while the body arrives. A zero window stored now would
+     * be read as "no deadline". */
+    if (clcf->honor_cc && policy.upstream_ttl == 0) {
+        ngx_http_cache_turbo_capture_count_refusal(clcf,
+            NGX_HTTP_CACHE_TURBO_REFUSE_CACHE_CONTROL, 1, 0);
+        return NGX_DECLINED;
+    }
+
     *policy_known = !clcf->ignore_cc && !policy.targeted_ttl;
 
     return ngx_http_cache_turbo_response_windows(r, clcf, ctx->capture_status,

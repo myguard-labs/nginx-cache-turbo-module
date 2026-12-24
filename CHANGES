@@ -1,5 +1,13 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Bugfix: with "cache_turbo_cache_control honor", which every CMS preset
+       sets, a page with a past Expires and no max-age or s-maxage was stored
+       and could be served stale without a time limit while the backend was
+       down. An Expires that is not a date, such as 0 or -1, gave the page
+       the full cache_turbo_valid time. Both now count as max-age=0: the page
+       is not stored. Such pages are fetched from the backend more often than
+       before.
+
     *) Bugfix: a client that read a stale page slowly kept a slot of
        cache_turbo_background_update_max until it had read the whole answer.
        The slot is now free as soon as the background refresh ends, and the

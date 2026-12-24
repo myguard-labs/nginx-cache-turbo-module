@@ -108,15 +108,16 @@ import test_runtime_base as base
 # The shared crawl rate adds 1 test: 737 -> 738 and 436 -> 437.
 # The list-file comma fix adds 4 tests: 738 -> 742 and 437 -> 441.
 # The refresh slot tests add 7 to the full roster: 742 -> 749.
+# The Expires tests add 5: 749 -> 754 and 441 -> 446.
 ROSTER = {
-    "count": 749,
-    "sha256": "2ed1084aeba236cef2600247f5fcafb7d1f96d84624457583e49ca8a04812272",
+    "count": 754,
+    "sha256": "2db50e533c6e234357abc45cad905a3ff2f000604a2a222be4be48c84fe81a44",
 }
-# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-441, the prefix before
+# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-446, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.
 ROSTER_PR = {
-    "count": 441,
-    "sha256": "2a6e95c76a9c6e3119f386a9e64fc9e5084cdc2f7d46aaa54facc3649ad59659",
+    "count": 446,
+    "sha256": "7928eb58cb7c2d3f1d4baa19e6aabad7192238837fca1d9c36162de2ff657bb7",
 }
 ROSTERS = {"full": ROSTER, "pr": ROSTER_PR}
 
