@@ -1084,13 +1084,12 @@ def test_refused_http2_methods(ng: Nginx) -> None:
                 wrong.append(f"{path}: {method}: {got}, wanted {want}")
 
         forms = [(f"/{by}-{to}/", by in _RF_BACKEND,
-                  200 if "=" in _RF_TO[to][0] else status,
-                  (by, to) == ("rec", "eq"))
+                  200 if "=" in _RF_TO[to][0] else status)
                  for (by, (_, status)), to in itertools.product(
                      _RF_BY.items(), ("eq", "ok", "nm", "keepv"))]
         # Refused after the cache was asked, so a stored page is served.
-        forms.append(("/tf-nm/", True, 200, False))
-        for (base, late, status, head_limit), method, ask in itertools.product(
+        forms.append(("/tf-nm/", True, 200))
+        for (base, late, status), method, ask in itertools.product(
                 forms, ("GET", "HEAD", "POST"), (h1, h2_ask)):
             name = f"{method.lower()}-{ask.__name__}"
             login = (status, "" if method == "HEAD" else _RF_LOGIN)
@@ -1100,8 +1099,7 @@ def test_refused_http2_methods(ng: Nginx) -> None:
             for visit in (h1, h2_ask):
                 check(path, "allowed GET", visit(path, True), (200, _RF_PAGE))
 
-            # README: HEAD with a bare "=" and recursive_error_pages.
-            if late or (head_limit and method == "HEAD"):
+            if late:
                 continue
             path = f"{base}stored-{name}"
             check(path, "allowed GET", h2_ask(path, True), (200, _RF_PAGE))
@@ -1165,8 +1163,7 @@ def test_refused_stale_refresh(ng: Nginx) -> None:
                     f"refresh not finished: {backend.hits}, {backend.done}"
                 time.sleep(0.01)
 
-        # The refresh of @slogin asks for the URL, not for the login page: a
-        # subrequest starts in the location of the URL.
+        # The refresh of @slogin runs in @slogin, which asks for the URL.
         denied = (("/st-uri/a", "/slogin", 2), ("/st-nm/a", "/st-nm", 4))
         for path, _, _ in denied:
             ask(path, True, page, "first visit")

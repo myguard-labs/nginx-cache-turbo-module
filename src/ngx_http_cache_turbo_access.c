@@ -166,6 +166,132 @@ ngx_http_cache_turbo_blob_is_marker(const ngx_http_cache_turbo_blob_hdr_t *bh,
 }
 
 
+static void ngx_http_cache_turbo_jump_mark(void *data);
+static ngx_int_t ngx_http_cache_turbo_note_common(ngx_http_request_t *r);
+
+
+/* Did final_handler send this request to an error page without asking the
+ * backend? */
+static ngx_uint_t
+ngx_http_cache_turbo_jumped(ngx_http_request_t *r)
+{
+    ngx_pool_cleanup_t  *c;
+
+    for (c = r->pool->cleanup; c; c = c->next) {
+        if (c->handler == ngx_http_cache_turbo_jump_mark) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+/* Work out where this pass of the request is in the configuration (see `place`
+ * in internal.h). The first pass is known by its location, and so is a named
+ * location. After an internal redirect the URI decides the location, so the
+ * URI alone is used; a request rewritten with "break" stays in its location
+ * and is known by that. */
+static void
+ngx_http_cache_turbo_place_set(ngx_http_request_t *r,
+    ngx_http_cache_turbo_ctx_t *ctx)
+{
+    ngx_http_core_loc_conf_t         *ccf;
+    ngx_http_cache_turbo_loc_conf_t  *clcf;
+    ngx_http_cache_turbo_srv_conf_t  *scf;
+
+    if (ctx->place_known) {
+        return;
+    }
+
+    if (r == r->main) {
+        if (r->internal) {
+            ctx->place_flags = NGX_HTTP_CACHE_TURBO_BLOBF_REDIRECTED;
+            ctx->place_by_name = !r->valid_location;
+
+            if (r->upstream_states != NULL || ngx_http_cache_turbo_jumped(r)) {
+                ctx->place_flags |= NGX_HTTP_CACHE_TURBO_BLOBF_AFTER_BACKEND;
+            }
+        }
+
+    } else if (r->uri.data != ctx->place_uri) {
+        /* Every subrequest is internal. A rewrite makes a client's request
+         * internal too, so a warmed page needs the same flag. */
+        ctx->place_flags |= NGX_HTTP_CACHE_TURBO_BLOBF_REDIRECTED;
+        ctx->place_by_name = !r->valid_location;
+    }
+
+    ccf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+
+    if ((ctx->place_flags & NGX_HTTP_CACHE_TURBO_BLOBF_REDIRECTED)
+        && !ctx->place_by_name
+        && (ccf->name.len == 0 || ccf->name.data[0] != '@'))
+    {
+        scf = ngx_http_get_module_srv_conf(r, ngx_http_cache_turbo_module);
+        ngx_http_cache_turbo_place_digest(ctx->place, scf->place_id, 'u', 0,
+                                          &r->uri);
+
+    } else {
+        clcf = ngx_http_get_module_loc_conf(r, ngx_http_cache_turbo_module);
+        ngx_memcpy(ctx->place, clcf->place_id, NGX_HTTP_CACHE_TURBO_PLACE_LEN);
+    }
+
+    ctx->place_known = 1;
+    ctx->place_key_uri = r->uri;
+}
+
+
+/* Note in ctx whether the page `blob` was made at another place, and whether
+ * this request could have it there. stale_until 0 = no limit. */
+static ngx_uint_t
+ngx_http_cache_turbo_place_check(ngx_http_cache_turbo_ctx_t *ctx,
+    const u_char *blob, size_t len, time_t now, time_t fresh_until,
+    time_t stale_until)
+{
+    ngx_int_t  fresh_ok = 1, stale_ok = 1;
+
+    ctx->place_other = 0;
+
+    if (!ngx_http_cache_turbo_blob_elsewhere(blob, len, ctx->place,
+                                             ctx->place_flags))
+    {
+        return 0;
+    }
+
+    if (ctx->has_req_bounds) {
+        ngx_http_cache_turbo_req_serve_verdict(ctx,
+            (time_t) ngx_http_cache_turbo_get_u64(blob + 24), now,
+            fresh_until, &fresh_ok, &stale_ok);
+    }
+
+    ctx->place_other = 1;
+    ctx->place_fresh = now < fresh_until && fresh_ok;
+    ctx->place_live = ctx->place_fresh
+                      || ((stale_until == 0 || now < stale_until) && stale_ok);
+    ngx_memcpy(ctx->place_found, blob + NGX_HTTP_CACHE_TURBO_BLOB_PLACE_OFF,
+               NGX_HTTP_CACHE_TURBO_PLACE_LEN);
+    ctx->place_found_flags = ngx_http_cache_turbo_get_u16(blob + 6);
+    ctx->place_found_status = ngx_http_cache_turbo_get_u32(blob + 8);
+
+    return 1;
+}
+
+
+/* This pass steps aside for a page made at another place. */
+static ngx_int_t
+ngx_http_cache_turbo_place_decline(ngx_http_request_t *r,
+    ngx_http_cache_turbo_ctx_t *ctx)
+{
+    ctx->waiting = 0;
+
+    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                   "cache_turbo: entry \"%V\" was made at another place "
+                   "-> no lookup result here", &r->uri);
+
+    return NGX_DECLINED;
+}
+
+
 /* Cold-miss single-flight helpers, defined at the tail of this file and called
  * from the access handler above them. Moved verbatim with their code from
  * ngx_http_cache_turbo_module.c (MAINT-SPLIT step F); they stay file-local
@@ -499,6 +625,7 @@ ngx_http_cache_turbo_access_prologue(ngx_http_request_t *r,
 {
     ngx_int_t                     rc;
     uint32_t                      hash;
+    ngx_str_t                     uri;
     ngx_http_cache_turbo_ctx_t   *ctx;
     ngx_http_cache_turbo_zone_t  *z;
 
@@ -529,9 +656,23 @@ ngx_http_cache_turbo_access_prologue(ngx_http_request_t *r,
         ngx_memcpy(cw->asked_key, ctx->key_hash, 32);
     }
 
-    if (ngx_http_cache_turbo_build_key(r, clcf, ctx) != NGX_OK) {
+    if (ctx->place_final) {
+        /* try_files may have changed r->uri since the first lookup of this
+         * pass. The key must stay the one that was asked for. */
+        uri = r->uri;
+        r->uri = ctx->place_key_uri;
+        rc = ngx_http_cache_turbo_build_key(r, clcf, ctx);
+        r->uri = uri;
+
+    } else {
+        rc = ngx_http_cache_turbo_build_key(r, clcf, ctx);
+    }
+
+    if (rc != NGX_OK) {
         return NGX_ERROR;
     }
+
+    ngx_http_cache_turbo_place_set(r, ctx);
 
     /* Q1: cache-turbo is engaged for this request (enabled, cacheable method,
      * main request). The $cache_turbo_active variable reads this (gated by
@@ -1458,7 +1599,8 @@ ngx_http_cache_turbo_access_l1_serve_stale(ngx_http_request_t *r,
             || !ngx_http_cache_turbo_shm_bg_full(z,
                     (ngx_uint_t) clcf->background_update_max)))
     {
-        refresh = ngx_http_cache_turbo_should_refresh(ctx->key_hash,
+        refresh = ctx->place_renew ? NGX_OK
+                  : ngx_http_cache_turbo_should_refresh(ctx->key_hash,
                       fresh_until, stale_window,
                       ngx_http_cache_turbo_effective_beta(clcf, z));
     }
@@ -1762,6 +1904,7 @@ ngx_http_cache_turbo_access_l1(ngx_http_request_t *r,
      * every terminal exit the caller returns *rc without reading hash again,
      * exactly as the inline code left its own `hash` local behind. */
     uint32_t                      hash = *hashp;
+    ngx_uint_t                    other;
     ngx_http_cache_turbo_node_t  *ctn;
     time_t                        now;
 
@@ -1874,13 +2017,21 @@ ngx_http_cache_turbo_access_l1(ngx_http_request_t *r,
      * cannot straddle a clock tick and disagree about `now`. */
     now = ngx_time();
 
+    /* A page made at another place is not for this pass: it may have access
+     * rules the visitor has not met here. Leave the node as it is. */
+    ctx->place_other = 0;
+    other = ctn != NULL && ctn->kind == NGX_HTTP_CACHE_TURBO_NODE_ENTRY
+            && ctn->len > 0
+            && ngx_http_cache_turbo_place_check(ctx, ctn->data, ctn->len,
+                   now, ctn->fresh_until, ctn->stale_until);
+
     /* COR-5(b): consume this node's dropped-index flag while we already hold
      * the mutex for the lookup above -- no extra acquisition, and the clear is
      * atomic with the read so two concurrent hits cannot both re-issue. The
      * re-issue itself happens AFTER each arm's unlock (see
      * ngx_http_cache_turbo_varidx_reissue); the retention is copied out by
      * value here because `ctn` must not be touched once the lock is gone. */
-    if (ctn != NULL && ctn->varidx_pending) {
+    if (ctn != NULL && !other && ctn->varidx_pending) {
         ctn->varidx_pending = 0;
         ctx->varidx_reissue = 1;
         ctx->varidx_reissue_ttl = ctn->stale_until > 0
@@ -1888,7 +2039,7 @@ ngx_http_cache_turbo_access_l1(ngx_http_request_t *r,
                                   : 0;
     }
 
-    if (ctn != NULL) {
+    if (ctn != NULL && !other) {
         time_t     fresh_until = ctn->fresh_until;
         time_t     stale_until = ctn->stale_until;
         ngx_int_t  fresh_ok = 1, stale_ok = 1;
@@ -3061,6 +3212,7 @@ ngx_http_cache_turbo_access_l2(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
     ngx_http_cache_turbo_zone_t *z, uint32_t hash, ngx_int_t *out_rc)
 {
+    uint32_t    asked = hash;
     ngx_uint_t  reserve = 0;
 
     /* P3-5 PHASE -1/0: consume the result of a previously-parked marker GET (a
@@ -3100,6 +3252,15 @@ ngx_http_cache_turbo_access_l2(ngx_http_request_t *r,
         return NGX_DONE;
     }
 
+    if (!reserve && hash != asked) {
+        /* The marker led to another key; L1 was not asked about that one. */
+        ctx->place_other = 0;
+    }
+
+    if (ctx->place_other && !ctx->place_final) {
+        return NGX_DECLINED;
+    }
+
     ngx_http_cache_turbo_access_l2_neg_memo(r, clcf, ctx, z, hash);
 
     if (ngx_http_cache_turbo_access_l2_get(r, clcf, ctx, z, hash, out_rc)
@@ -3132,7 +3293,27 @@ ngx_http_cache_turbo_access_l2(ngx_http_request_t *r,
             rem_fresh = (time_t) bh.fresh_ttl - age;   /* <=0 => stale */
             rem_stale = (time_t) bh.stale_ttl - age;   /* total window left */
 
-            if (rem_stale <= 0) {
+            if (ngx_http_cache_turbo_place_check(ctx, ctx->l2_blob,
+                                                 ctx->l2_blob_len,
+                                                 ngx_time(),
+                                                 ngx_time() + rem_fresh,
+                                                 ngx_time() + rem_stale))
+            {
+                /* Not for this pass. Fill an empty L1 all the same: the pass
+                 * that may serve it then needs no second GET. A live L1 entry
+                 * stays: a store ends the claim on it, and every visitor of a
+                 * crowd comes here with the same page. */
+                if (rem_stale > 0) {
+                    (void) clcf->l1->store_if(z,
+                               ngx_http_cache_turbo_clcf_vhost_slot(clcf),
+                               ctx->key_hash, hash,
+                               ctx->l2_blob, ctx->l2_blob_len,
+                               rem_fresh, rem_stale,
+                               NGX_HTTP_CACHE_TURBO_STORE_IF_ABSENT_OR_DEAD,
+                               NULL);
+                }
+
+            } else if (rem_stale <= 0) {
                 ngx_http_cache_turbo_access_l2_expired_arm(r, clcf, ctx, z,
                     &bh, hash);
             } else {
@@ -3274,6 +3455,43 @@ ngx_http_cache_turbo_access_only_if_cached(ngx_http_request_t *r,
 
 
 
+/* ⚠ Consult at most ONCE per request; latch the verdict AND the lease
+ * token. This handler is re-entered from the top on every park/resume
+ * (L2 GET, the v4-2 NX lock, each cold_wait re-poll), and
+ * _breaker_state() is not a pure getter -- it promotes exactly one
+ * caller per open window and returns HALF_OPEN only to that promoter.
+ * Consulting twice therefore hands a request that WAS the probe an OPEN
+ * verdict on its resume, answers it locally, and leaves nobody to close
+ * the breaker. See the brk_consulted field comment.
+ *
+ * Called by the gate, and by place_jump() for the request that may ask the
+ * backend while the breaker is due for a probe. */
+static void
+ngx_http_cache_turbo_access_breaker_consult(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
+    ngx_http_cache_turbo_zone_t *z, uint32_t hash)
+{
+    if (ctx->brk_consulted) {
+        return;
+    }
+
+    ctx->brk_consulted = 1;
+    ctx->brk_state = ngx_http_cache_turbo_shm_breaker_state(
+        z, clcf->breaker_open, &ctx->brk_probe);
+    ctx->brk_action = ngx_http_cache_turbo_breaker_action(
+        ctx->brk_state, ctx->brk_armed);
+
+    if (ctx->brk_state == NGX_HTTP_CACHE_TURBO_BREAKER_HALF_OPEN) {
+        /* Logged only on the consult that actually won the promotion.
+         * This line means "this request owes the breaker an outcome". */
+        ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                       "cache_turbo: breaker HALF_OPEN, this request is "
+                       "the probe \"%V\" key=%ui -> origin",
+                       &r->uri, (ngx_uint_t) hash);
+    }
+}
+
+
 /* MAINT-H2 phase helper for ngx_http_cache_turbo_access_handler().
  * PHASE 5 -- the pre-origin circuit-breaker gate: the chokepoint every
  * origin-bound request passes exactly once.
@@ -3346,31 +3564,7 @@ ngx_http_cache_turbo_access_breaker_gate(ngx_http_request_t *r,
     {
         ngx_uint_t  bact;
 
-        /* ⚠ Consult at most ONCE per request; latch the verdict AND the lease
-         * token. This handler is re-entered from the top on every park/resume
-         * (L2 GET, the v4-2 NX lock, each cold_wait re-poll), and
-         * _breaker_state() is not a pure getter -- it promotes exactly one
-         * caller per open window and returns HALF_OPEN only to that promoter.
-         * Consulting twice therefore hands a request that WAS the probe an OPEN
-         * verdict on its resume, answers it locally, and leaves nobody to close
-         * the breaker. See the brk_consulted field comment. */
-        if (!ctx->brk_consulted) {
-            ctx->brk_consulted = 1;
-            ctx->brk_state = ngx_http_cache_turbo_shm_breaker_state(
-                z, clcf->breaker_open, &ctx->brk_probe);
-            ctx->brk_action = ngx_http_cache_turbo_breaker_action(
-                ctx->brk_state, ctx->brk_armed);
-
-            if (ctx->brk_state == NGX_HTTP_CACHE_TURBO_BREAKER_HALF_OPEN) {
-                /* Logged only on the consult that actually won the promotion.
-                 * This line means "this request owes the breaker an outcome". */
-                ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                               "cache_turbo: breaker HALF_OPEN, this request is "
-                               "the probe \"%V\" key=%ui -> origin",
-                               &r->uri, (ngx_uint_t) hash);
-            }
-        }
-
+        ngx_http_cache_turbo_access_breaker_consult(r, clcf, ctx, z, hash);
         bact = ctx->brk_action;
 
         /* ⚠ O4.3-c (Codex F2): the probe leaves for the origin HERE, before
@@ -3519,7 +3713,7 @@ ngx_http_cache_turbo_access_min_uses(ngx_http_request_t *r,
      * there is no claim() to merge with and the standalone count_miss() call
      * is unchanged below. */
     if (clcf->min_uses > 1 && !ctx->min_uses_passed && !ctx->lock_done
-        && !clcf->lock)
+        && !clcf->lock && !ctx->place_final)
     {
         if (clcf->l1->count_miss(z, ngx_http_cache_turbo_clcf_vhost_slot(clcf),
                 ctx->key_hash, hash, clcf->min_uses,
@@ -3668,7 +3862,8 @@ ngx_http_cache_turbo_access_cold(ngx_http_request_t *r,
          * !lock_done) apply: on the cross-node park/resume paths above we
          * already returned, so reaching here with merge_min_uses true always
          * means this is the first synchronous pass. */
-        merge_min_uses = (clcf->min_uses > 1 && !ctx->min_uses_passed);
+        merge_min_uses = (clcf->min_uses > 1 && !ctx->min_uses_passed
+                          && !ctx->place_final);
 
         if (merge_min_uses) {
             ngx_int_t  count_miss_rc;
@@ -3756,6 +3951,11 @@ ngx_http_cache_turbo_access_cold(ngx_http_request_t *r,
                 return NGX_DONE;
 
             }
+        } else if (ctx->place_final) {
+            cl = ngx_http_cache_turbo_shm_claim_place(z,
+                     ngx_http_cache_turbo_clcf_vhost_slot(clcf),
+                     ctx->key_hash, hash, lock_ttl, ctx->place,
+                     ctx->place_flags, &claim_owner);
         } else {
             cl = clcf->l1->claim(z, ngx_http_cache_turbo_clcf_vhost_slot(clcf),
                      ctx->key_hash, hash, lock_ttl, &claim_owner);
@@ -3950,6 +4150,279 @@ ngx_http_cache_turbo_head_store_warm(ngx_http_request_t *r,
 }
 
 
+/* Is the target of an error_page, a URI or an "@name", the place where the
+ * cached page was made? */
+static ngx_uint_t
+ngx_http_cache_turbo_place_is_target(ngx_http_request_t *r,
+    ngx_http_cache_turbo_ctx_t *ctx, ngx_str_t *uri)
+{
+    u_char                             id[NGX_HTTP_CACHE_TURBO_PLACE_LEN];
+    ngx_http_core_srv_conf_t          *cscf;
+    ngx_http_core_loc_conf_t         **clcfp;
+    ngx_http_cache_turbo_loc_conf_t   *clcf;
+    ngx_http_cache_turbo_srv_conf_t   *scf;
+
+    if (uri->data[0] == '/') {
+        scf = ngx_http_get_module_srv_conf(r, ngx_http_cache_turbo_module);
+        ngx_http_cache_turbo_place_digest(id, scf->place_id, 'u', 0, uri);
+        return ngx_http_cache_turbo_place_same(id, ctx->place_found);
+    }
+
+    cscf = ngx_http_get_module_srv_conf(r, ngx_http_core_module);
+
+    for (clcfp = cscf->named_locations; clcfp && *clcfp; clcfp++) {
+
+        if (uri->len != (*clcfp)->name.len
+            || ngx_strncmp(uri->data, (*clcfp)->name.data, uri->len) != 0)
+        {
+            continue;
+        }
+
+        clcf = (*clcfp)->loc_conf[ngx_http_cache_turbo_module.ctx_index];
+        return ngx_http_cache_turbo_place_same(clcf->place_id,
+                                               ctx->place_found);
+    }
+
+    return 0;
+}
+
+
+/* Find the error_page of this location that made the cached page: same place,
+ * and the status it gives is the one of the page. uri and args are filled in
+ * the way ngx_http_send_error_page() does it. */
+static ngx_http_err_page_t *
+ngx_http_cache_turbo_place_error_page(ngx_http_request_t *r,
+    ngx_http_cache_turbo_ctx_t *ctx, ngx_str_t *uri, ngx_str_t *args)
+{
+    ngx_int_t                  status;
+    ngx_uint_t                 i;
+    ngx_http_err_page_t       *ep;
+    ngx_http_core_loc_conf_t  *ccf;
+
+    ccf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+
+    if (ccf->error_pages == NULL) {
+        return NULL;
+    }
+
+    ep = ccf->error_pages->elts;
+
+    for (i = 0; i < ccf->error_pages->nelts; i++) {
+
+        status = ep[i].overwrite >= 0 ? ep[i].overwrite : ep[i].status;
+
+        if (status != 0 && (uint32_t) status != ctx->place_found_status) {
+            continue;
+        }
+
+        if (ngx_http_complex_value(r, &ep[i].value, uri) != NGX_OK) {
+            return NULL;
+        }
+
+        if (uri->len == 0 || (uri->data[0] != '/' && uri->data[0] != '@')) {
+            continue;
+        }
+
+        ngx_str_null(args);
+
+        if (uri->data[0] == '/') {
+            if (ep[i].value.lengths) {
+                ngx_http_split_args(r, uri, args);
+
+            } else {
+                *args = ep[i].args;
+            }
+        }
+
+        if (ngx_http_cache_turbo_place_is_target(r, ctx, uri)) {
+            return &ep[i];
+        }
+    }
+
+    return NULL;
+}
+
+
+/*
+ * The cached page is the error page of this location, made after the backend
+ * had answered. Take the request straight to it, so that the backend is not
+ * asked by every visitor. The access rules of the error page's location run,
+ * and its own lookup serves the page.
+ *
+ * Only the error_page list of this very location is used. A page further down
+ * the road may be behind the rules of a location in between.
+ *
+ * A stale page sends one request to the backend, under the claim, and the
+ * others to the page. The error page would otherwise renew itself for ever and
+ * hide a backend that works again. While the breaker is not CLOSED nobody asks,
+ * except when it is due for a probe: the one with the claim may be that probe.
+ *
+ * NGX_DONE = *out_rc is the answer of the handler, NGX_DECLINED = carry on.
+ */
+static ngx_int_t
+ngx_http_cache_turbo_place_jump(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
+    ngx_http_cache_turbo_zone_t *z, uint32_t hash, ngx_int_t *out_rc)
+{
+    time_t                     lock_ttl;
+    uint64_t                   owner;
+    ngx_int_t                  cl;
+    ngx_str_t                  uri, args;
+    ngx_uint_t                 down, due, ask;
+    ngx_pool_cleanup_t        *mark;
+    ngx_http_err_page_t       *ep;
+    ngx_http_core_loc_conf_t  *ccf;
+
+    /* r->error_page and uri_changes: nginx would not go to an error page from
+     * here either. */
+    if (!(ctx->place_found_flags & NGX_HTTP_CACHE_TURBO_BLOBF_AFTER_BACKEND)
+        || r->error_page || r->uri_changes < 2)
+    {
+        return NGX_DECLINED;
+    }
+
+    down = ngx_http_cache_turbo_breaker_should_consult(clcf)
+           && ngx_http_cache_turbo_brk_state(
+                  ngx_http_cache_turbo_zone_sh(z)->breaker_state)
+              != NGX_HTTP_CACHE_TURBO_BREAKER_CLOSED;
+
+    if (!ctx->place_live && !down) {
+        return NGX_DECLINED;
+    }
+
+    /* The target would not serve this page to this request either. */
+    if (ngx_http_cache_turbo_blob_refused(r, ctx->place_found_flags, down)) {
+        return NGX_DECLINED;
+    }
+
+    due = down && ngx_http_cache_turbo_shm_breaker_due(z, clcf->breaker_open);
+
+    ep = ngx_http_cache_turbo_place_error_page(r, ctx, &uri, &args);
+    if (ep == NULL) {
+        return NGX_DECLINED;
+    }
+
+    if (!ctx->place_fresh && (!down || due) && !ctx->req_only_if_cached) {
+
+        lock_ttl = clcf->lock_ttl > 0 ? clcf->lock_ttl : 5;
+
+        cl = ngx_http_cache_turbo_shm_claim_place(z,
+                 ngx_http_cache_turbo_clcf_vhost_slot(clcf), ctx->key_hash,
+                 hash, lock_ttl, ctx->place, ctx->place_flags, &owner);
+
+        if (cl == NGX_HTTP_CACHE_TURBO_CLAIM_FRESH) {
+            return NGX_DECLINED;
+        }
+
+        if (cl == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER) {
+            ngx_http_cache_turbo_cold_mark_winner(r, ctx, z, owner);
+            ctx->place_ask = 1;
+        }
+
+        ask = cl == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER
+              || ngx_http_cache_turbo_cold_adopt_own_stub(r, ctx, z) == NGX_OK;
+
+        if (ask && due) {
+            ngx_http_cache_turbo_access_breaker_consult(r, clcf, ctx, z, hash);
+
+            if (ctx->brk_action == NGX_HTTP_CACHE_TURBO_BRK_ACT_PROBE) {
+                /* claims_drop() reports the outcome of this claim. */
+                ctx->place_ask = 1;
+                ctx->waiting = 0;
+                return ngx_http_cache_turbo_access_breaker_gate(r, clcf, ctx,
+                                                                z, hash,
+                                                                out_rc);
+            }
+
+            /* SERVE or FAIL: another request is the probe, this one gets the
+             * page. */
+            ask = ctx->brk_action == NGX_HTTP_CACHE_TURBO_BRK_ACT_PASS;
+        }
+
+        if (ask) {
+            ctx->waiting = 0;
+            (void) ngx_atomic_fetch_add(
+                &ngx_http_cache_turbo_zone_sh(z)->misses, 1);
+            if (clcf->vhost_binding != NULL
+                && clcf->vhost_binding->slot != NULL)
+            {
+                (void) ngx_atomic_fetch_add(
+                    &clcf->vhost_binding->slot->misses, 1);
+            }
+            ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                           "cache_turbo: stale error page \"%V\" -> ask the "
+                           "backend once", &r->uri);
+
+            *out_rc = NGX_DECLINED;
+            return NGX_DONE;
+        }
+    }
+
+    /* Not a refusal: the next pass must look for this page under this key. */
+    mark = ngx_pool_cleanup_add(r->pool, 0);
+    if (mark == NULL || ngx_http_cache_turbo_note_common(r) != NGX_OK) {
+        *out_rc = NGX_HTTP_INTERNAL_SERVER_ERROR;
+        return NGX_DONE;
+    }
+    mark->handler = ngx_http_cache_turbo_jump_mark;
+
+    ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                   "cache_turbo: cached error page of \"%V\" -> \"%V\"",
+                   &r->uri, &uri);
+
+    /* What ngx_http_special_response_handler() sets before the same step. The
+     * method is GET or HEAD already. */
+    ctx->waiting = 0;
+    r->err_status = ep->overwrite >= 0 ? ep->overwrite : ep->status;
+
+    ccf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+    if (ccf->recursive_error_pages == 0) {
+        r->error_page = 1;
+    }
+
+    if (uri.data[0] == '@') {
+        (void) ngx_http_named_location(r, &uri);
+
+    } else {
+        (void) ngx_http_internal_redirect(r, &uri, &args);
+    }
+
+    ngx_http_finalize_request(r, NGX_DONE);
+
+    *out_rc = NGX_DONE;
+    return NGX_DONE;
+}
+
+
+ngx_int_t
+ngx_http_cache_turbo_final_handler(ngx_http_request_t *r)
+{
+    ngx_http_cache_turbo_ctx_t  *ctx;
+
+    ctx = ngx_http_get_module_ctx(r, ngx_http_cache_turbo_module);
+
+    if (r != r->main || ctx == NULL
+        || (!ctx->place_other && !ctx->place_final))
+    {
+        return NGX_DECLINED;
+    }
+
+    /* Without a content handler only index and static files are left. They ask
+     * no backend, and index starts another pass. A static file is still not an
+     * answer from the cache, so only-if-cached needs the final pass for it. */
+    if (r->content_handler == NULL
+        && (!ctx->req_only_if_cached || r->uri.len == 0
+            || r->uri.data[r->uri.len - 1] == '/'))
+    {
+        return NGX_DECLINED;
+    }
+
+    ctx->place_final = 1;
+
+    return ngx_http_cache_turbo_access_handler(r);
+}
+
+
 /* MAINT-H2: the access handler is a fixed SEQUENCE of phases, each extracted
  * above into a named helper and each able to terminate the request. The parent
  * is a straight-line driver: it evaluates the phases in the original order and
@@ -3970,6 +4443,7 @@ ngx_http_cache_turbo_access_handler(ngx_http_request_t *r)
 {
     uint32_t                          hash;
     ngx_int_t                         prc, rc;
+    ngx_uint_t                        asked;
     ngx_http_cache_turbo_ctx_t       *ctx;
     ngx_http_cache_turbo_zone_t      *z;
     ngx_http_cache_turbo_loc_conf_t  *clcf;
@@ -4001,9 +4475,27 @@ ngx_http_cache_turbo_access_handler(ngx_http_request_t *r)
     }
 
     /* The page shown after a refusal gets a key of its own. Asked before the
-     * enable test for the same reasons. */
+     * enable test for the same reasons, and before the claims below: a refused
+     * request gives up all its claims and renews no page of the first key. */
     if (ngx_http_cache_turbo_after_refusal(r) != NGX_OK) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    /* The backend this request was allowed to ask has failed (place_ask). Its
+     * claim is free again, and this request renews the error page. */
+    asked = 0;
+    if (r->internal && r == r->main) {
+        asked = ngx_http_cache_turbo_claims_drop(r,
+                    NGX_HTTP_CACHE_TURBO_CLAIMS_ASK);
+    }
+
+    /* A warm subrequest does no lookup, but the page it stores needs its
+     * place, taken here before try_files can change the URI. */
+    if (r != r->main) {
+        ctx = ngx_http_get_module_ctx(r, ngx_http_cache_turbo_module);
+        if (ctx != NULL && ctx->warm) {
+            ngx_http_cache_turbo_place_set(r, ctx);
+        }
     }
 
     /* Prologue: enablement, method/subrequest/auth vetoes, ctx + key, auto-
@@ -4030,12 +4522,51 @@ ngx_http_cache_turbo_access_handler(ngx_http_request_t *r)
         return prc;
     }
 
+    if (asked) {
+        ctx->place_renew = 1;
+    }
+
+    /* Woken from cold_wait() and the breaker is no longer CLOSED: ask it again
+     * (see brk_consulted), and let L1 or L2 arm its fallback again. A request
+     * that has the cross-node lock is the one that fetches; it goes on. */
+    if (ctx->waiting && ctx->brk_consulted
+        && ctx->brk_state == NGX_HTTP_CACHE_TURBO_BREAKER_CLOSED
+        && !(ctx->lock_done && (ctx->lock_result == NGX_OK
+                                || ctx->lock_result == NGX_ERROR))
+        && ngx_http_cache_turbo_breaker_should_consult(clcf)
+        && ngx_http_cache_turbo_brk_state(
+               ngx_http_cache_turbo_zone_sh(z)->breaker_state)
+           != NGX_HTTP_CACHE_TURBO_BREAKER_CLOSED)
+    {
+        ctx->brk_consulted = 0;
+        ctx->brk_arm_done = 0;
+    }
+
     if (ngx_http_cache_turbo_access_l1(r, clcf, ctx, z, &hash, &rc)
         == NGX_DONE)
     {
         if (rc == NGX_DECLINED) {
             ngx_http_cache_turbo_head_store_warm(r, clcf, ctx);
         }
+        return rc;
+    }
+
+    /* The page belongs to another place, which this request reaches with an
+     * internal redirect (try_files, index) or not at all. Step aside without
+     * a count, a claim or an error answer; the lookup runs again there. A
+     * marker due for revalidation still goes to L2 first: the L1 phase has
+     * already taken that turn for this request. */
+    if (ctx->place_other && !ctx->place_final
+        && !ctx->vary_marker_revalidate
+        && !ctx->vary_marker_revalidate_inflight)
+    {
+        return ngx_http_cache_turbo_place_decline(r, ctx);
+    }
+
+    if (ctx->place_other && ctx->place_final
+        && ngx_http_cache_turbo_place_jump(r, clcf, ctx, z, hash, &rc)
+           == NGX_DONE)
+    {
         return rc;
     }
 
@@ -4046,6 +4577,18 @@ ngx_http_cache_turbo_access_handler(ngx_http_request_t *r)
             ngx_http_cache_turbo_head_store_warm(r, clcf, ctx);
         }
         return rc;
+    }
+
+    if (ctx->place_other) {
+        if (!ctx->place_final) {
+            return ngx_http_cache_turbo_place_decline(r, ctx);
+        }
+
+        if (ngx_http_cache_turbo_place_jump(r, clcf, ctx, z, hash, &rc)
+            == NGX_DONE)
+        {
+            return rc;
+        }
     }
 
     ngx_http_cache_turbo_access_l2_miss_account(r, clcf, ctx, z, hash);
@@ -4562,14 +5105,66 @@ ngx_http_cache_turbo_cold_cleanup(void *data)
 }
 
 
-/* Give up the cold-miss claims of earlier passes: nothing will be stored under
- * their keys. The cross-node lock goes first: a waiter that takes over the local
- * stub asks for that lock next. */
+/*
+ * An error page took the answer of the first backend, so that answer never went
+ * through the header filter. If the pass that asked was the breaker's probe,
+ * tell the breaker the outcome here. Otherwise it would wait for the probe until
+ * BREAKER_PROBE_LEASE runs out, and refuse other pages meanwhile.
+ */
 static void
-ngx_http_cache_turbo_cold_give_up(ngx_http_request_t *r)
+ngx_http_cache_turbo_probe_report(ngx_http_request_t *r,
+    ngx_http_cache_turbo_ctx_t *prev)
 {
+    ngx_uint_t                        failed;
+    ngx_http_upstream_state_t        *state;
+    ngx_http_cache_turbo_loc_conf_t  *clcf = prev->cold_clcf;
+
+    if (prev->brk_probe == NGX_HTTP_CACHE_TURBO_BREAKER_NO_PROBE
+        || !ngx_http_cache_turbo_breaker_should_consult(clcf)
+        || r->upstream_states == NULL || r->upstream_states->nelts == 0)
+    {
+        return;
+    }
+
+#if (NGX_HTTP_CACHE)
+    if (r->cached) {
+        return;
+    }
+#endif
+
+    state = r->upstream_states->elts;
+    state += r->upstream_states->nelts - 1;
+
+    if (state->status == 0) {
+        return;
+    }
+
+    failed = ngx_http_cache_turbo_breaker_is_origin_failure(state->status);
+
+    ngx_http_cache_turbo_breaker_record_retries(r, clcf, prev->cold_zone);
+
+    if (failed) {
+        (void) ngx_atomic_fetch_add(
+            &ngx_http_cache_turbo_zone_sh(prev->cold_zone)->origin_failures, 1);
+    }
+
+    ngx_http_cache_turbo_shm_breaker_record(prev->cold_zone, !failed,
+                                            clcf->breaker_threshold,
+                                            clcf->breaker_window,
+                                            prev->brk_probe);
+
+    prev->brk_probe = NGX_HTTP_CACHE_TURBO_BREAKER_NO_PROBE;
+}
+
+
+ngx_uint_t
+ngx_http_cache_turbo_claims_drop(ngx_http_request_t *r, ngx_uint_t which)
+{
+    ngx_uint_t                   n = 0;
     ngx_pool_cleanup_t          *c;
-    ngx_http_cache_turbo_ctx_t  *prev;
+    ngx_http_cache_turbo_ctx_t  *ctx, *prev;
+
+    ctx = ngx_http_get_module_ctx(r, ngx_http_cache_turbo_module);
 
     for (c = r->pool->cleanup; c; c = c->next) {
         if (c->handler != ngx_http_cache_turbo_cold_cleanup) {
@@ -4578,12 +5173,36 @@ ngx_http_cache_turbo_cold_give_up(ngx_http_request_t *r)
 
         prev = c->data;
 
-        if (prev->cold_winner && !prev->cold_stored) {
-            ngx_http_cache_turbo_l2_unlock_failed(prev->cold_clcf, prev);
-            ngx_http_cache_turbo_cold_cleanup(prev);
-            prev->cold_stored = 1;
+        if (prev == ctx || !prev->cold_winner || prev->cold_stored
+            || (which == NGX_HTTP_CACHE_TURBO_CLAIMS_FINAL
+                && !prev->place_final)
+            || (which == NGX_HTTP_CACHE_TURBO_CLAIMS_ASK && !prev->place_ask))
+        {
+            continue;
         }
+
+        if (prev->place_ask) {
+            ngx_http_cache_turbo_probe_report(r, prev);
+        }
+
+        /* The cross-node lock goes first: a waiter that takes over the local
+         * claim asks for that lock next. */
+        ngx_http_cache_turbo_l2_unlock_failed(prev->cold_clcf, prev);
+        ngx_http_cache_turbo_cold_cleanup(prev);
+        prev->cold_stored = 1;
+        n++;
     }
+
+    return n;
+}
+
+
+/* Does nothing: its place in r->pool's cleanup list is the mark that
+ * final_handler sent this request to an error page. */
+static void
+ngx_http_cache_turbo_jump_mark(void *data)
+{
+    (void) data;
 }
 
 
@@ -4639,7 +5258,8 @@ ngx_http_cache_turbo_after_xaccel(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
-    ngx_http_cache_turbo_cold_give_up(r);
+    (void) ngx_http_cache_turbo_claims_drop(r,
+               NGX_HTTP_CACHE_TURBO_CLAIMS_ALL);
 
     c = ngx_pool_cleanup_add(r->pool, 0);
     if (c == NULL) {
@@ -4748,6 +5368,26 @@ ngx_http_cache_turbo_note_find(ngx_http_request_t *r, ngx_uint_t pass)
 }
 
 
+/* A redirect from this pass will be the same for everyone. */
+static ngx_int_t
+ngx_http_cache_turbo_note_common(ngx_http_request_t *r)
+{
+    ngx_http_cache_turbo_note_t  *note;
+
+    note = ngx_http_cache_turbo_note_find(r, r->uri_changes);
+    if (note == NULL) {
+        note = ngx_http_cache_turbo_note_add(r, r->uri_changes);
+        if (note == NULL) {
+            return NGX_ERROR;
+        }
+    }
+
+    note->common = 1;
+
+    return NGX_OK;
+}
+
+
 /* Does this request, or the request this subrequest belongs to, show the page
  * that follows a refusal? */
 ngx_uint_t
@@ -4845,7 +5485,8 @@ ngx_http_cache_turbo_after_refusal(ngx_http_request_t *r)
     ngx_http_core_srv_conf_t     *cscf;
     ngx_http_cache_turbo_note_t  *note;
 
-    /* With a ctx this is the same pass again, resumed after a wait. */
+    /* With a ctx this is the same pass again: resumed after a wait, or called
+     * by final_handler. */
     if (r != r->main
         || ngx_http_get_module_ctx(r, ngx_http_cache_turbo_module) != NULL)
     {
@@ -4853,12 +5494,14 @@ ngx_http_cache_turbo_after_refusal(ngx_http_request_t *r)
     }
 
     if (ngx_http_cache_turbo_refused(r)) {
-        ngx_http_cache_turbo_cold_give_up(r);
+        (void) ngx_http_cache_turbo_claims_drop(r,
+                   NGX_HTTP_CACHE_TURBO_CLAIMS_ALL);
         return NGX_OK;
     }
 
     if (r->internal && ngx_http_cache_turbo_is_refusal(r)) {
-        ngx_http_cache_turbo_cold_give_up(r);
+        (void) ngx_http_cache_turbo_claims_drop(r,
+                   NGX_HTTP_CACHE_TURBO_CLAIMS_ALL);
 
         if (ngx_http_cache_turbo_note_add(r, 0) == NULL) {
             return NGX_ERROR;

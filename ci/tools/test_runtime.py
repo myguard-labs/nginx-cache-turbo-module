@@ -37,6 +37,7 @@ from areas.hostile_origin import *
 from areas.http import *
 from areas.l2 import *
 from areas.l2 import test_l2_memcached_cold_purge_reports_incomplete
+from areas.place import *
 from areas.policy import *
 from areas.tune import *
 from areas.xaccel import *
@@ -141,6 +142,33 @@ def run_all(ng: Nginx, origin: Origin,
     test_admission_full_zone_auto_vary(ng)
     test_admission_off_full_zone(ng)
     test_min_uses_window_counts_again(ng)
+    test_place_refused_l1(ng)
+    test_place_one_fetch_l1(ng)
+    test_place_stale_error_page_l1(ng)
+    if redis is not None:
+        test_place_refused_redis(ng, redis)
+        test_place_one_fetch_redis(ng, redis)
+        test_place_stale_error_page_redis(ng, redis)
+    if mc is not None:
+        test_place_refused_memcached(ng, mc)
+        test_place_one_fetch_memcached(ng, mc)
+    test_place_look_alikes(ng)
+    test_place_head_store(ng)
+    test_place_only_if_cached(ng)
+    test_place_renewed_error_page_keeps_its_code(ng)
+    test_place_refresh_in_own_location(ng)
+    test_place_refused_named_refresh(ng)
+    test_place_dead_backend(ng)
+    if redis is not None:
+        test_place_open_breaker_asks_again(ng, redis)
+        test_place_probe_outcome_counts(ng, redis)
+        test_place_probe_counts_retries(ng, redis)
+        test_place_probe_retries_per_upstream(ng, redis)
+    test_place_error_page_for_breaker_only(ng)
+    test_place_error_page_authorized(ng)
+    test_place_error_page_authorized_crowd(ng)
+    test_place_error_page_from_head(ng)
+    test_place_hit_sends_no_mirror_request(ng)
     test_compressed_edge_identity_capture(ng)
     test_header_fidelity(ng)
     test_downstream_charset_conversion_repeats_on_hit(ng)
@@ -563,6 +591,7 @@ def run_all(ng: Nginx, origin: Origin,
         test_refresh_refused_gives_lease_back(ng)
         test_refresh_declined_304_gives_lease_back(ng)
         test_refresh_slot_covers_error_page(ng)
+        test_refresh_slot_named_location(ng)
         test_swr_refresh_injects_stored_validators(ng, origin)  # P1-4
         test_swr_refresh_no_validator_stays_unconditional(ng, origin)  # P1-4
         test_swr_refresh_304_keeps_entry_and_serves_it(ng, origin)  # P1-4 safety

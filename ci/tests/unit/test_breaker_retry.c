@@ -12,6 +12,7 @@ typedef struct {
 typedef struct {
     ngx_msec_t  header_time;
     ngx_uint_t  status;
+    void       *peer;
 } ngx_http_upstream_state_t;
 
 typedef struct {
@@ -29,7 +30,7 @@ ngx_http_cache_turbo_breaker_is_origin_failure(ngx_uint_t status)
 #define CHECK(cond, msg)                                                     \
     do {                                                                     \
         if (!(cond)) {                                                       \
-            fprintf(stderr, "FAIL: %s\n", (msg));                           \
+            (void) fprintf(stderr, "FAIL: %s\n", (msg));                    \
             return EXIT_FAILURE;                                             \
         }                                                                    \
     } while (0)
@@ -41,6 +42,12 @@ main(void)
     ngx_array_t                 attempts = { states, 0 };
     ngx_http_request_t          request = { &attempts };
     ngx_http_request_t          no_attempts = { NULL };
+    int                         peer = 0;
+    ngx_uint_t                  i;
+
+    for (i = 0; i < 4; i++) {
+        states[i].peer = &peer;
+    }
 
     CHECK(ngx_http_cache_turbo_breaker_retry_failures(&no_attempts) == 0,
           "a request without upstream states must have no retry failures");
@@ -82,6 +89,36 @@ main(void)
     states[3].status = 503;
     CHECK(ngx_http_cache_turbo_breaker_retry_failures(&request) == 2,
           "mixed prior attempts must count only transport and 5xx failures");
+
+    /* dead peer, a 503, then the empty entry of an internal redirect */
+    states[0].header_time = (ngx_msec_t) -1;
+    states[0].status = 0;
+    states[1].header_time = 1;
+    states[1].status = 503;
+    states[2].header_time = 0;
+    states[2].status = 0;
+    states[2].peer = NULL;
+    states[3].header_time = 1;
+    states[3].status = 503;
+    CHECK(ngx_http_cache_turbo_breaker_retry_failures(&request) == 0,
+          "attempts of an earlier upstream must not count");
+
+    attempts.nelts = 3;
+    CHECK(ngx_http_cache_turbo_breaker_retry_failures(&request) == 0,
+          "an upstream with no attempt yet has no retry failures");
+
+    attempts.nelts = 4;
+    states[1].header_time = 0;
+    states[1].status = 0;
+    states[1].peer = NULL;
+    states[2].header_time = (ngx_msec_t) -1;
+    states[2].peer = &peer;
+    CHECK(ngx_http_cache_turbo_breaker_retry_failures(&request) == 1,
+          "only the retry behind the separator counts");
+
+    states[1].header_time = (ngx_msec_t) -1;
+    CHECK(ngx_http_cache_turbo_breaker_retry_failures(&request) == 3,
+          "a connect that failed without a peer is not a separator");
 
     puts("PASS: breaker retry failures");
     return EXIT_SUCCESS;

@@ -19,7 +19,7 @@ typedef unsigned char  u_char;
 
 #define ngx_inline            inline
 
-#define NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE  76
+#define NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE  92
 #define NGX_HTTP_CACHE_TURBO_VARY_ENCODING  0x1
 #define NGX_HTTP_CACHE_TURBO_VARY_DEVICE    0x2
 #define NGX_HTTP_CACHE_TURBO_VARY_LANG      0x4

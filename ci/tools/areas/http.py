@@ -2739,7 +2739,8 @@ class _CapBackend:
     number of requests open at the same time since the last reset(); a request
     ends just before its last byte, so that nginx cannot start the next one
     while the old one still counts. A path in
-    `tagged` has an ETag, and its 304 omits it, so that 304 renews nothing."""
+    `tagged` has an ETag, and its 304 omits it, so that 304 renews nothing.
+    A path in `drop` gets no answer, only a closed connection."""
 
     def __init__(self) -> None:
         self.hits: list[str] = []
@@ -2747,6 +2748,7 @@ class _CapBackend:
         self.peak = 0
         self.held: set[str] = set()
         self.refuse: set[str] = set()
+        self.drop: set[str] = set()
         self.tagged: set[str] = set()
         self.not_modified: list[str] = []
         self.lock = threading.Lock()
@@ -2768,6 +2770,9 @@ class _CapBackend:
                         if select.select([self.connection], [], [], 0.02)[0]:
                             self.close_connection = True
                             return      # nginx closed the connection
+                    if self.path in backend.drop:
+                        self.close_connection = True
+                        return
                     last = self.answer(serial)
                 except OSError:
                     self.close_connection = True
@@ -2850,6 +2855,11 @@ http {{
         {redis}
         location / {{ proxy_pass http://127.0.0.1:{backend}; }}
         location /e/ {{
+            error_page 403 = /login;
+            proxy_pass http://127.0.0.1:{backend};
+        }}
+        location ~ ^(/big)?/n/ {{ try_files /none @app; }}
+        location @app {{
             error_page 403 = /login;
             proxy_pass http://127.0.0.1:{backend};
         }}
@@ -3101,6 +3111,67 @@ def test_refresh_slot_covers_error_page(ng: Nginx) -> None:
         backend.release("/login")
         assert _cap_refreshed(node, backend, "/b"), "the slot did not come back"
         assert wait_for(lambda: _cap_slots(node) == 0, timeout=5.0)
+        assert backend.peak == 1, \
+            f"{backend.peak} refreshes at once, the cap is 1"
+
+
+def test_refresh_slot_named_location(ng: Nginx) -> None:
+    """The refresh of a page from a named location behind try_files gives its
+    slot back while a slow client still reads, after an error page and after a
+    lost backend. A page that found no free slot is refreshed once there is
+    one. Every page costs one fetch."""
+    with _rr_node(ng, _CapBackend, _cap_config) as (node, backend, _):
+        big, held, late = "/big/n/a", "/n/held", "/n/late"
+        denied, lost, last = "/n/denied", "/n/lost", "/n/last"
+        _cap_stale(node, backend, big, "/held", "/other", held, late, denied,
+                   lost, last)
+
+        def renewed(path: str) -> None:
+            def fresh() -> bool:
+                _, body, headers = fetch(node.port, path)
+                return headers.get("x-cache") == "HIT" and body.startswith(
+                    f"page {backend.hits.index(path) + 1} ")
+            assert wait_for(fresh, timeout=5.0), f"{path} is not renewed"
+
+        client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            client.connect(("127.0.0.1", node.port))
+            client.sendall(f"GET {big} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                           .encode("ascii"))
+            _cap_slow_client(node, backend, big, client)
+        finally:
+            client.close()
+        renewed(big)
+
+        backend.held.add(held)
+        assert _cap_refreshed(node, backend, held), "no refresh"
+        assert _cap_slots(node) == 1
+        for _ in range(20):
+            assert fetch(node.port, late)[2].get("x-cache") == "STALE"
+        assert late not in backend.hits, "a refresh went over the cap"
+        backend.release(held)
+        assert _cap_refreshed(node, backend, late), \
+            "a refused refresh keeps the lease of its page"
+        renewed(held)
+        renewed(late)
+
+        backend.refuse.add(denied)
+        backend.held.add("/login")
+        assert _cap_refreshed(node, backend, denied), "no refresh"
+        assert wait_for(lambda: "/login" in backend.hits, timeout=5.0)
+        assert _cap_slots(node) == 1, "the slot was given back too early"
+        backend.release("/login")
+        backend.drop.add(lost)
+        assert _cap_refreshed(node, backend, lost), \
+            "the slot did not come back after an error page"
+        assert _cap_refreshed(node, backend, last), \
+            "the slot did not come back after a lost backend"
+        renewed(last)
+        assert wait_for(lambda: _cap_slots(node) == 0, timeout=5.0)
+        assert sorted(backend.hits) == sorted(
+            [big, "/held", "/other", held, late, denied, "/login", lost,
+             last]), backend.hits
         assert backend.peak == 1, \
             f"{backend.peak} refreshes at once, the cap is 1"
 

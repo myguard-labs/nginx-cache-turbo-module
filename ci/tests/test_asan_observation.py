@@ -113,15 +113,16 @@ import test_runtime_base as base
 # The purge tests for a failed L2 delete: 756 -> 768 and 446 -> 446.
 # The purge tests for a failed L2 delete: 768 -> 773 and 446 -> 446.
 # The purge tests for a failed L2 delete: 773 -> 773 and 446 -> 446.
+# The tests for a page bound to its place: 773 -> 798 and 446 -> 470.
 ROSTER = {
-    "count": 773,
-    "sha256": "d1990e9476c2df60127823991d369bff5fb678a8f112510dcfaf8796a4b17559",
+    "count": 798,
+    "sha256": "b74af47f794376a0376ca3ff644f4d873270d6e03e0c9ee4d0c765f8ae2a78de",
 }
-# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-446, the prefix before
+# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-470, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.
 ROSTER_PR = {
-    "count": 446,
-    "sha256": "7928eb58cb7c2d3f1d4baa19e6aabad7192238837fca1d9c36162de2ff657bb7",
+    "count": 470,
+    "sha256": "dbb5e5d9d20add090bdd5c922a1ef7afeb21f80837e2ffc2bf2254e65b5070e5",
 }
 ROSTERS = {"full": ROSTER, "pr": ROSTER_PR}
 

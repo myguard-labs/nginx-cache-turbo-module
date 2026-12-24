@@ -89,6 +89,7 @@ class CallerOutcomeTests(unittest.TestCase):
         # The purge tests for a failed L2 delete: {f0} -> {f1} and {p0} -> {p1}.: 748 -> 760.
         # The purge tests for a failed L2 delete: {f0} -> {f1} and {p0} -> {p1}.: 760 -> 765.
         # The purge tests for a failed L2 delete: {f0} -> {f1} and {p0} -> {p1}.: 765 -> 765.
+        # The tests for a page bound to its place: {f0} -> {f1} and {p0} -> {p1}.: 765 -> 790.
         stats_roots = (
             "test_admin_wire_contract",
             "test_admin_stats_capacity",
@@ -101,12 +102,12 @@ class CallerOutcomeTests(unittest.TestCase):
         )
         for name in stats_roots:
             self.assertEqual(full.count(name), 1, name)
-        self.assertEqual(len([name for name in full if name not in stats_roots]), 765)
-        # CI-ASAN-DEEP-SPLIT (c1274): PR ASan runs the 446-root prefix before
+        self.assertEqual(len([name for name in full if name not in stats_roots]), 790)
+        # CI-ASAN-DEEP-SPLIT (c1274): PR ASan runs the 470-root prefix before
         # run_all's `if full_roster:` block; test_l2_outcome_counters is in the
-        # moved tail, so the pr non-stats count is 446 - 7 = 439.
-        self.assertEqual(len(pr), 446)
-        self.assertEqual(len([name for name in pr if name not in stats_roots]), 439)
+        # moved tail, so the pr non-stats count is 470 - 7 = 463.
+        self.assertEqual(len(pr), 470)
+        self.assertEqual(len([name for name in pr if name not in stats_roots]), 463)
 
     def test_manifest_rejects_unsupported_inactive_branch(self):
         source = b"def run_all():\n    if redis is not None:\n        arbitrary()\n"

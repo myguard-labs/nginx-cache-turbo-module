@@ -3164,11 +3164,40 @@ ngx_http_cache_turbo_serve(ngx_http_request_t *r, u_char *copy, size_t len,
          * are ngx_log_debug*() calls between the guards, so re-reading it
          * each time relied on the compiler proving no intervening write --
          * probable but not guaranteed. bflags removes that dependency. */
-        uint16_t  bflags = ngx_http_cache_turbo_get_u16(copy + 6);
+        uint16_t    bflags = ngx_http_cache_turbo_get_u16(copy + 6);
+        ngx_uint_t  refused;
 
-        if ((bflags & NGX_HTTP_CACHE_TURBO_BLOBF_BREAKER_ONLY)
-            && xcache != NGX_HTTP_CACHE_TURBO_SR_STALE_BREAKER)
+        /* A page made at another place never leaves from here. The lookup
+         * passes over such a page itself; this catches one that was stored
+         * after the lookup. */
+        ctx = ngx_http_get_module_ctx(r, ngx_http_cache_turbo_module);
+        if (ctx != NULL
+            && ngx_http_cache_turbo_blob_elsewhere(copy, len, ctx->place,
+                                                   ctx->place_flags))
         {
+            if (ref_data != NULL && cc != NULL) {
+                cc->data = NULL;
+                ngx_http_cache_turbo_blob_release(z, ref_data);
+            }
+            /* final_handler asks for the claim if this pass is the last. */
+            ctx->place_other = 1;
+            ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                           "cache_turbo: entry \"%V\" was made at another "
+                           "place -> not served here", &r->uri);
+            return NGX_DECLINED;
+        }
+
+        /* An earlier pass that asked for the claim does not fetch any more.
+         * Do not hold it while the client reads this answer. */
+        if (r->internal && r == r->main) {
+            (void) ngx_http_cache_turbo_claims_drop(r,
+                       NGX_HTTP_CACHE_TURBO_CLAIMS_FINAL);
+        }
+
+        refused = ngx_http_cache_turbo_blob_refused(r, bflags,
+                      xcache == NGX_HTTP_CACHE_TURBO_SR_STALE_BREAKER);
+
+        if (refused == NGX_HTTP_CACHE_TURBO_BLOBF_BREAKER_ONLY) {
             if (ref_data != NULL && cc != NULL) {
                 /* The cleanup registered above owns the ref; disarm it and drop
                  * the reference now, the same way the breaker gate releases a
@@ -3209,9 +3238,7 @@ ngx_http_cache_turbo_serve(ngx_http_request_t *r, u_char *copy, size_t len,
          * Reuses bflags, read once above from the same already-bounds-checked
          * offset; `len >= BLOB_HDR_WIRE` from the outer `if` covers it.
          */
-        if (r->headers_in.authorization != NULL
-            && !(bflags & NGX_HTTP_CACHE_TURBO_BLOBF_AUTH_SHAREABLE))
-        {
+        if (refused == NGX_HTTP_CACHE_TURBO_BLOBF_AUTH_SHAREABLE) {
             if (ref_data != NULL && cc != NULL) {
                 cc->data = NULL;
                 ngx_http_cache_turbo_blob_release(z, ref_data);
@@ -3251,9 +3278,7 @@ ngx_http_cache_turbo_serve(ngx_http_request_t *r, u_char *copy, size_t len,
          * offset; `len >= NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE` from the outer
          * `if` covers it.
          */
-        if ((bflags & NGX_HTTP_CACHE_TURBO_BLOBF_HEAD_DERIVED)
-            && !(r->method & NGX_HTTP_HEAD))
-        {
+        if (refused == NGX_HTTP_CACHE_TURBO_BLOBF_HEAD_DERIVED) {
             if (ref_data != NULL && cc != NULL) {
                 cc->data = NULL;
                 ngx_http_cache_turbo_blob_release(z, ref_data);
@@ -4708,12 +4733,9 @@ ngx_http_cache_turbo_breaker_action(ngx_uint_t state, ngx_uint_t has_body)
  * by the caller via ngx_http_cache_turbo_breaker_is_origin_failure() /
  * ngx_http_cache_turbo_transport_failure()).
  *
- * Deliberately NOT part of the UNIT-EXTRACT breaker-failure block above:
- * every function there is a pure predicate the unit harness can drive with
- * scalars; this one walks a live ngx_http_request_t's upstream_states array,
- * which only exists inside a real request and cannot be sliced into that
- * harness. It is exercised by the Test::Nginx integration suite instead
- * (t/breaker-retry-count.t).
+ * Not part of the UNIT-EXTRACT breaker-failure block above: this one walks
+ * upstream_states. ci/tests/unit/test_breaker_retry.c drives it with its own
+ * stubs, t/breaker-retry-count.t with real requests.
  *
  * WHY a prior attempt counts as a failure without re-deriving is_origin_failure
  * on its recorded `status`: a retried attempt's status field is only ever
@@ -4734,7 +4756,13 @@ ngx_http_cache_turbo_breaker_action(ngx_uint_t state, ngx_uint_t has_body)
  * path in the caller, and counting it again here would double-count that
  * exact outcome. A request with only one attempt (the common case, no
  * retry occurred) returns 0 -- this function changes nothing when
- * proxy_next_upstream never fired. */
+ * proxy_next_upstream never fired.
+ *
+ * Only the last upstream's entries count. An internal redirect (error_page,
+ * X-Accel-Redirect) keeps upstream_states, and nginx pushes an empty entry
+ * before the next upstream: no peer, zero header_time. An earlier upstream's
+ * attempts belong to another backend, and may be another zone. A connect that
+ * failed before it had a peer has header_time -1 and is not such an entry. */
 ngx_uint_t
 ngx_http_cache_turbo_breaker_retry_failures(ngx_http_request_t *r)
 {
@@ -4749,9 +4777,18 @@ ngx_http_cache_turbo_breaker_retry_failures(ngx_http_request_t *r)
     n     = r->upstream_states->nelts - 1; /* exclude the final/current attempt */
     fails = 0;
 
-    for (i = 0; i < n; i++) {
-        if (state[i].header_time == (ngx_msec_t) -1
-            || ngx_http_cache_turbo_breaker_is_origin_failure(state[i].status))
+    for (i = 0; i < r->upstream_states->nelts; i++) {
+        if (state[i].peer == NULL
+            && state[i].header_time != (ngx_msec_t) -1)
+        {
+            fails = 0;                        /* the next upstream starts */
+            continue;
+        }
+
+        if (i < n
+            && (state[i].header_time == (ngx_msec_t) -1
+                || ngx_http_cache_turbo_breaker_is_origin_failure(
+                       state[i].status)))
         {
             fails++;
         }
@@ -5174,8 +5211,10 @@ ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
     ngx_str_t *args, u_char *snap, size_t snap_len,
     ngx_http_cache_turbo_ctx_t **ctx_out, ngx_str_t *unparsed_uri_src)
 {
+    ngx_uint_t                              flags;
     ngx_http_request_t                     *sr;
-    ngx_http_cache_turbo_ctx_t             *wctx;
+    ngx_http_core_loc_conf_t               *ccf;
+    ngx_http_cache_turbo_ctx_t             *wctx, *pctx;
     ngx_http_cache_turbo_loc_conf_t        *clcf;
     ngx_http_cache_turbo_zone_t            *z;
     ngx_pool_cleanup_t                     *cln;
@@ -5253,13 +5292,30 @@ ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
         rec->slot = 1;
     }
 
+    /* A named location, and a location that rewrote the URI with "break",
+     * cannot be found again by the URI. Start the refresh in the location of
+     * this request, or it would fetch the page of another one. */
+    pctx = ngx_http_get_module_ctx(r, ngx_http_cache_turbo_module);
+    ccf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+    flags = NGX_HTTP_SUBREQUEST_BACKGROUND;
+    if (!clcf->admin && pctx != NULL
+        && (pctx->place_by_name
+            || (ccf->name.len > 0 && ccf->name.data[0] == '@')))
+    {
+        flags |= NGX_HTTP_SUBREQUEST_CLONE;
+    }
+
     if (ngx_http_subrequest(r, uri, args->len ? args : NULL, &sr, &rec->ps,
-                            NGX_HTTP_SUBREQUEST_BACKGROUND)
+                            flags)
         != NGX_OK)
     {
         ngx_http_cache_turbo_warm_settle(rec);
         return NGX_ERROR;
     }
+
+    /* A clone takes the method of a HEAD request too. */
+    sr->method = NGX_HTTP_GET;
+    sr->method_name = ngx_http_core_get_method;
 
     /* Sanitise immediately: every operation below can fail while the posted
      * subrequest remains live, so none may run while sr still owns the admin
@@ -5282,6 +5338,23 @@ ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
         return NGX_HTTP_CACHE_TURBO_WARM_POSTED_ERROR;
     }
     wctx->warm = 1;
+    wctx->place_uri = sr->uri.data;
+
+    /* A refresh starts where the pass is that serves the page, so its page
+     * belongs to the place of that pass. */
+    if (pctx != NULL && !clcf->admin) {
+        wctx->place_flags = pctx->place_flags;
+        wctx->place_by_name = pctx->place_by_name;
+        wctx->place_status = r->err_status;
+
+        /* A clone can start behind the access handler, which would set it. */
+        if (flags & NGX_HTTP_SUBREQUEST_CLONE) {
+            ngx_memcpy(wctx->place, pctx->place,
+                       NGX_HTTP_CACHE_TURBO_PLACE_LEN);
+            wctx->place_known = pctx->place_known;
+        }
+    }
+
     ngx_http_set_ctx(sr, wctx, ngx_http_cache_turbo_module);
 
     /* CT-STATS-OUTCOMES-STORE-REFRESH: from here a live refresh is counted
@@ -6049,6 +6122,7 @@ ngx_http_cache_turbo_create_loc_conf(ngx_conf_t *cf)
 static ngx_int_t
 ngx_http_cache_turbo_init(ngx_conf_t *cf)
 {
+    ngx_uint_t                  i, n;
     ngx_http_handler_pt        *h;
     ngx_http_core_main_conf_t  *cmcf;
 
@@ -6059,6 +6133,34 @@ ngx_http_cache_turbo_init(ngx_conf_t *cf)
         return NGX_ERROR;
     }
     *h = ngx_http_cache_turbo_method_handler;
+
+    /* The handlers of a phase run from the last one registered to the first.
+     * final_handler belongs after try_files, which may still send the request
+     * somewhere else, and before mirror, which must not copy a request that
+     * gets a cached page. nginx registers mirror first, then try_files. */
+    h = ngx_array_push(&cmcf->phases[NGX_HTTP_PRECONTENT_PHASE].handlers);
+    if (h == NULL) {
+        return NGX_ERROR;
+    }
+
+    n = 0;
+    for (i = 0; cf->cycle->modules[i]; i++) {
+        if (ngx_strcmp(cf->cycle->modules[i]->name, "ngx_http_mirror_module")
+            == 0)
+        {
+            n = 1;
+            break;
+        }
+    }
+
+    h = cmcf->phases[NGX_HTTP_PRECONTENT_PHASE].handlers.elts;
+    for (i = cmcf->phases[NGX_HTTP_PRECONTENT_PHASE].handlers.nelts - 1;
+         i > n;
+         i--)
+    {
+        h[i] = h[i - 1];
+    }
+    h[i] = ngx_http_cache_turbo_final_handler;
 
     /* Cache lookup/serve runs after ACCESS. Serving a HIT from ACCESS and
      * returning NGX_DONE would short-circuit allow/deny and auth handlers. */

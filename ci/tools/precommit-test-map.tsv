@@ -9,6 +9,7 @@
 # --- src/<unit>.c -> its unit targets + matching runtime area ---------------
 src/ngx_http_cache_turbo_access.c	none	ut access_marker_resolve access_marker_resolve
 src/ngx_http_cache_turbo_access.c	build	@area policy
+src/ngx_http_cache_turbo_access.c	build	@area place
 src/ngx_http_cache_turbo_admin.c	none	ut admin_purge_key admin_purge_key && ut admin_purge_all admin_purge_all && ut error_helpers error_helpers
 src/ngx_http_cache_turbo_admin.c	build	@area admin
 src/ngx_http_cache_turbo_autotune.c	none	ut math -
@@ -71,6 +72,7 @@ ci/tools/areas/hostile_origin.py|ci/tests/test_hostile_origin.py	none	python3 -m
 ci/tools/hostile_peer.py|ci/tests/test_hostile_peer.py	none	python3 -m pytest -q ci/tests/test_hostile_peer.py
 contrib/cache-turbo-identity-probe.py|ci/tests/test_identity_probe_transport.py	none	python3 -m pytest -q ci/tests/test_identity_probe_transport.py
 ci/tools/areas/l2.py	build	@area l2
+ci/tools/areas/place.py	build	@area place
 ci/tools/areas/policy.py	build	@area policy
 ci/tools/areas/tune.py	build	@area tune
 ci/tools/areas/xaccel.py	build	@area xaccel

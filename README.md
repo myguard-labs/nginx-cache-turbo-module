@@ -196,6 +196,8 @@ a no-op prints exactly the same clean line as one that passes.
   - [Conditional requests (`304 Not
     Modified`)](#conditional-requests-304-not-modified)
   - [Auto-Vary (read the response `Vary`)](#auto-vary-read-the-response-vary)
+  - [Pages reached through `try_files`, `index` or
+    `error_page`](#pages-reached-through-try_files-index-or-error_page)
 - [CMS backends (`cache_turbo_backend`)](#cms-backends-cache_turbo_backend)
   - [What each preset skips](#what-each-preset-skips)
   - [Interactions and safety](#interactions-and-safety)
@@ -625,8 +627,8 @@ accidentally serve Alice's logged-in page to Bob:
 - answer sent by `X-Accel-Redirect` → never cached and never served from cache;
   the internal location it names is fetched on every request
 - page shown by `error_page` after a refusal → cached under its own key, not
-  as the page that was asked for; the exceptions are listed in [The page shown
-  after a refusal](#the-page-shown-after-a-refusal)
+  as the page that was asked for; see [The page shown after a
+  refusal](#the-page-shown-after-a-refusal)
 - response sets a cookie (`Set-Cookie`) → not cached
 - response says `Cache-Control: private | no-store | no-cache | max-age=0 |
   s-maxage=0` → not cached
@@ -1530,6 +1532,38 @@ Three caveats worth checking against your install:
   `cache_turbo_key $scheme$host$request_uri;`, for origins that don't reliably
   mark per-user responses `private`).
 
+### Pages reached through `try_files`, `index` or `error_page`
+
+These directives send a request on to another location, and that location can
+have access rules of its own (`allow`/`deny`, `auth_basic`, `auth_request`). The
+cache remembers where in the configuration a page was made and serves it only
+to a request that has arrived there, so the rules of that location have run
+first. A front controller (`try_files $uri $uri/ /index.php$is_args$args;`)
+needs no extra setting, and its pages are still served from the cache.
+
+Nodes that share an L2 tell servers apart by their first `server_name`. Servers
+with the same first `server_name` also use all their names and listen addresses
+(and their order, if those are equal too), so such nodes need the same there.
+
+A few setups contact the origin more often because of this. With
+`cache_turbo_lock on`, a node sends one request at a time for a page. With Redis
+there is an exception: while the shared lock of an earlier fetch of
+the same page is still held (`cache_turbo_lock_ttl`), waiting visitors can reach
+`cache_turbo_lock_timeout` and then go to the origin together.
+
+- Two locations with the same `cache_turbo_key` that make their own page for it
+  replace each other's page whenever the route changes. Put something that
+  differs between them in the key.
+- An `error_page` whose target is only reached through a third location: every
+  request asks the first backend, because only its answer can lead there. An
+  `error_page` that points straight at the location that makes the page has no
+  such cost: the cached page is used without asking the first backend. A page
+  shown because the backend answered 401 or 403 is different: that backend is
+  asked every time, until the page of the URL itself is in the cache. See [The
+  page shown after a refusal](#the-page-shown-after-a-refusal).
+- After an upgrade, or a reload that renames the location, each page is fetched
+  once more.
+
 ## The cache key
 
 A "key" is just the string that decides whether two requests are *the same
@@ -1591,39 +1625,51 @@ suffix can match an entry of the other location.
 When a visitor is refused (401 or 403 from the backend, `deny`, `auth_basic`,
 `return`) and `error_page` shows a login page, that page is cached under its own
 key: the key of the URL plus the location, URI and arguments the page comes
-from. Apart from the cases under Limits below, a visitor who is allowed does not
-get it in place of the page, and the request that was refused does not get the
-stored page in its place. Other errors, such as a 404 for a missing file or from
-the backend, keep the key of the URL.
+from. A visitor who is allowed does not get it in place of the page, and the
+request that was refused does not get the stored page in its place. Other
+errors, such as a 404 for a missing file or from the backend, keep the key of
+the URL.
+
+This protects a page only when nginx refuses before the cache is asked: with
+`allow`/`deny`, `auth_basic`, `auth_request` or `return`. A page that is in the
+cache is served without asking the backend, `try_files ... =403`, or lua or njs
+content, so a visitor whom only one of those would refuse gets the stored page.
+Do the check in nginx with one of the directives above, or put what identifies
+the visitor in `cache_turbo_key`.
 
 `PURGE` of the URL removes the page stored for that URL, not the page shown
 after a refusal, and neither does `PURGE` of the login page's own address. That
 copy leaves the cache when it expires.
 
-Limits:
+In some setups the page shown after a refusal keeps the key of the URL. An
+allowed visitor does not get it then either, because a page is served only [at
+the place where it was
+made](#pages-reached-through-try_files-index-or-error_page):
 
-- With `recursive_error_pages on` and an `error_page` to a URI that has a `=`
-  without a status (`error_page 403 = /login`), a refused `HEAD` request is
-  still looked up under the key of the URL. It can get the status and headers of
-  the stored page, not its body. With `=200`, or without the `=`, the refusal is
-  noticed.
+- A refused `HEAD` request, with `recursive_error_pages on` and an `error_page`
+  to a URI that has a `=` without a status (`error_page 403 = /login`). Each such
+  request asks the login page's backend. With `=200`, or without the `=`, the
+  page gets its own key.
+- A refusal by `try_files ... =403` next to `proxy_pass`, or by lua or njs
+  content, with `recursive_error_pages on` and an `error_page` to a named
+  location that has a `=` without a status (`error_page 403 = @login`), unless an
+  error of the backend came first. The page of the first allowed visitor
+  replaces the login page, and refused visitors then get that page (see above).
+  With `=200`, or without the `=`, the login page gets its own key, but refused
+  visitors still get the stored page.
+- The same refusal in a location without a content handler (for example
+  `try_files /ok$cookie_x =403` alone), with any `error_page`.
+
+In other setups an error that is not a refusal counts as one, so its page gets
+its own key and `PURGE` of the URL does not remove it:
+
 - An error page reached from a location with a content handler that fails
   without a backend answer (lua, njs, `try_files ... =404` next to
-  `proxy_pass`) counts as a refusal, so it gets its own key and `PURGE` of the
-  URL does not remove it. The same is true when the location of an error page
-  moves the request on with `rewrite ... last`, or, with
-  `recursive_error_pages on`, with `try_files` next to `proxy_pass`.
-- With `recursive_error_pages on` and an `error_page` to a named location that
-  has a `=` without a status (`error_page 403 = @login`), a refusal by such a
-  content handler (`try_files ... =403` next to `proxy_pass`, or 403 from lua or
-  njs content) is not noticed unless an error of the backend came first: the
-  page keeps the key of the URL. Refuse in the access phase, or write `=200`.
-- An error replayed by `proxy_cache`, also a 404, counts as a refusal, because
-  its status is not known. Its error page gets its own key, and `PURGE` of the
-  URL does not remove it.
-- A location without a content handler that decides per visitor (for example
-  `try_files /ok$cookie_x =403`) has its error page kept under the key of the
-  URL, so an allowed visitor can get it in place of the page.
+  `proxy_pass`). The same is true when the location of an error page moves the
+  request on with `rewrite ... last`, or, with `recursive_error_pages on`, with
+  `try_files` next to `proxy_pass`.
+- An error replayed by `proxy_cache`, also a 404, because its status is not
+  known.
 
 ### Forwarded and original-target headers (trusted-hop template)
 
@@ -3503,14 +3549,16 @@ cache_turbo_redis rediss://10.0.0.5:6380/0 tls_ca=/etc/ssl/redis-ca.pem tls_name
                   keepalive=32 keepalive_timeout=60s;
 ```
 
-**Stored value format (Redis and memcached).** Each L2 value is the `CTB5` blob
+**Stored value format (Redis and memcached).** Each L2 value is the `CTB6` blob
 behind a 36-byte envelope: the magic `CTK1` followed by the 32-byte digest of
 the cache key it was stored for. A value whose envelope is missing, has another
 magic, or names a different key is a plain L2 miss (never served, never
 promoted to L1), so a desynced or misrouted reply cannot hand one URL another
 URL's body. On upgrade, values written by older builds carry no envelope and
 read as misses: the L2 keyspace turns over once, refilled from the origin and
-expired by its TTL.
+expired by its TTL. The same happens with `CTB6`, which also records where in the
+configuration the page was made: older nodes and newer ones do not read each
+other's pages.
 
 Each newly opened Redis connection pipelines `AUTH` (+ ACL user) when
 credentials are configured and `SELECT <db>` when a non-zero database is

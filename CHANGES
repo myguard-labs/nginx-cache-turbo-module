@@ -37,6 +37,33 @@ Changes with the nginx-cache-turbo-module (unreleased)
        location (error_page or X-Accel-Redirect). The answer of such a
        refresh is now dropped, and the connection stays usable.
 
+    *) Change: a cached page is now served only at the place in the
+       configuration where it was made. A request that try_files, index or
+       error_page moves to another location gets the cached page after the
+       access rules of that location have run. Before, this did not hold for a
+       named location, nor, with $request_uri in cache_turbo_key, for any
+       target. Two locations that share a cache_turbo_key replace each other's
+       page. The stored page format changes: pages cached before the upgrade
+       are fetched once more, and nodes of older and newer versions that share
+       an L2 do not read each other's pages. As before, a cached page is served
+       without asking the backend or "try_files ... =403": a visitor whom only
+       they refuse still gets it. Refuse in nginx (allow/deny, auth_basic,
+       auth_request, return), or put the visitor's identity in cache_turbo_key.
+
+    *) Bugfix: the background refresh of a page from a named location, or from
+       one with "rewrite ... break", now runs in that location. The new page
+       of a named location was fetched and thrown away.
+
+    *) Bugfix: visitors who wait for a fetch from a failing origin now take
+       the stale page as soon as the circuit breaker opens, instead of asking
+       the origin one after the other.
+
+    *) Bugfix: with "cache_turbo_breaker_count_retries on", an internal
+       redirect (error_page, X-Accel-Redirect) counted the failed attempts of
+       the first backend again for the backend of the new location. Only the
+       attempts of the last backend count there now. When error_page takes the
+       answer of the breaker's probe, the failed attempts of that probe count.
+
     *) Bugfix: the page error_page shows after a refusal (401 or 403, deny,
        auth_basic, return) was stored under the key of the URL asked for. With
        a key built from $request_uri, an allowed visitor could then get the

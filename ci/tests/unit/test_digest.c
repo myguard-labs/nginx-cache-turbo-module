@@ -55,6 +55,7 @@
 #include "generated_digest.inc"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int failures = 0;
@@ -65,7 +66,8 @@ static int checks   = 0;
         checks++;                                                            \
         if (!(cond)) {                                                       \
             failures++;                                                      \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, (msg));  \
+            (void) fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__,      \
+                           (msg));                                           \
         }                                                                    \
     } while (0)
 
@@ -73,12 +75,17 @@ static int checks   = 0;
 static void
 hex_to_bytes(const char *hex, u_char out[32])
 {
-    int  i;
-    unsigned int  byte;
+    int    i;
+    char   pair[3], *end;
 
     for (i = 0; i < 32; i++) {
-        sscanf(hex + i * 2, "%2x", &byte);
-        out[i] = (u_char) byte;
+        pair[0] = hex[i * 2];
+        pair[1] = hex[i * 2 + 1];
+        pair[2] = '\0';
+        out[i] = (u_char) strtoul(pair, &end, 16);
+        if (end != pair + 2) {
+            abort();
+        }
     }
 }
 
@@ -202,6 +209,37 @@ test_fetched_matches_fallback(void)
 }
 #endif
 
+/* A place whose digest failed, or that hangs under an unknown one, matches
+ * nobody. */
+static void
+test_place_digest(void)
+{
+    u_char     ok[NGX_HTTP_CACHE_TURBO_PLACE_LEN];
+    u_char     bad[NGX_HTTP_CACHE_TURBO_PLACE_LEN];
+    u_char     zero[NGX_HTTP_CACHE_TURBO_PLACE_LEN] = { 0 };
+    ngx_str_t  name = { 4, (u_char *) "/a/b" };
+
+    ngx_http_cache_turbo_place_digest(ok, NULL, 's', 0, &name);
+    CHECK(ngx_http_cache_turbo_place_same(ok, ok), "a digest is a place");
+    CHECK(!ngx_http_cache_turbo_place_same(zero, zero),
+          "zeros match nothing, not even zeros");
+
+    memset(bad, 0xAA, sizeof(bad));
+    ngx_http_cache_turbo_test_digest_fail = 1;
+    ngx_http_cache_turbo_place_digest(bad, NULL, 's', 0, &name);
+    ngx_http_cache_turbo_test_digest_fail = 0;
+    CHECK(memcmp(bad, zero, sizeof(bad)) == 0,
+          "a failed digest must leave zeros");
+    CHECK(!ngx_http_cache_turbo_place_same(bad, bad)
+          && !ngx_http_cache_turbo_place_same(ok, bad),
+          "a failed place digest matches nobody");
+
+    memset(bad, 0xAA, sizeof(bad));
+    ngx_http_cache_turbo_place_digest(bad, zero, '/', 0, &name);
+    CHECK(memcmp(bad, zero, sizeof(bad)) == 0,
+          "a place under an unknown one is unknown");
+}
+
 int
 main(void)
 {
@@ -210,15 +248,16 @@ main(void)
     test_fixed_vector();
     test_update_failure_is_sticky();
     test_final_failure_propagates();
+    test_place_digest();
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined(LIBRESSL_VERSION_NUMBER)
     test_fetched_matches_fallback();
 #else
-    fprintf(stderr,
-            "(skipped test_fetched_matches_fallback: no EVP_MD_fetch on this "
-            "OpenSSL/LibreSSL build, only the always-taken EVP_sha256() path "
-            "exists here)\n");
+    (void) fprintf(stderr,
+                   "(skipped test_fetched_matches_fallback: no EVP_MD_fetch on "
+                   "this OpenSSL/LibreSSL build, only the always-taken "
+                   "EVP_sha256() path exists here)\n");
 #endif
 
-    fprintf(stderr, "%d checks, %d failures\n", checks, failures);
+    (void) fprintf(stderr, "%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

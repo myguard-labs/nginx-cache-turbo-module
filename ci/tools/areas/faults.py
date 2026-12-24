@@ -184,13 +184,14 @@ def _ready_l2_only(sw: _Sweep, uri: str) -> None:
 
 
 def _ready_sie(sw: _Sweep, uri: str) -> None:
-    """Stale-if-error row: store uri's key through the live origin (its path
+    """Stale-if-error row: store uri's key through the live origin (the query
     carries the "sieserve" marker: stale-if-error=30, fresh 1s, stale window
-    1s), then let it expire. The measured request goes to a location with the
-    same key and a dead upstream, so the revalidation fails and the module
-    rewrites the 502 into the stored snapshot (sie_rewrite)."""
-    key = uri.split("k=", 1)[1]
-    st, _, h = sw.get_uri(f"/fa-sieprime/{key}?k={key}")
+    1s), then let it expire. The measured request adds dead=1, which points the
+    same location at a closed port, so the revalidation fails and the module
+    rewrites the 502 into the stored snapshot (sie_rewrite). One location: a
+    page is only served at the place that made it."""
+    key = uri.split("k=", 1)[1].split("&")[0]
+    st, _, h = sw.get_uri(f"/fa-sie/x?k={key}")
     assert st == 200, f"stale-if-error prime of {key}: {st} {h}"
     # Wait to a clock-second deadline, not a fixed span. The store sets
     # fresh_until = ngx_time() + 1, with ngx_time() <= floor(t_ref) because
@@ -226,7 +227,7 @@ def _fresh_uri(prefix: str) -> Callable[[int], str]:
 def _fresh_sie_uri(i: int) -> str:
     del i
     _SWEEP_URI_SEQ[0] += 1
-    return f"/fa-sie/x?k=sieserve-{_SWEEP_URI_SEQ[0]}"
+    return f"/fa-sie/x?k=sieserve-{_SWEEP_URI_SEQ[0]}&dead=1"
 
 
 _SCENARIOS = (
@@ -347,25 +348,16 @@ def _fault_alloc_l2_nginx(ng: Nginx, redis_port: int | None) -> Nginx:
 
 """
         # CT-ALLOC-FUNNEL-INLINE-INIT rows. /fa-kc/ folds a cookie into the
-        # key. /fa-sieprime/ stores a stale-if-error entry from the origin
-        # under key $arg_k; /fa-sie/ shares that key but its upstream is a
-        # closed port, so once the entry expires the revalidation fails and
-        # the stored snapshot replaces the 502. keep_stale is off, else the
-        # 24h default would serve the expired entry before the rewrite runs.
+        # key. /fa-sie/ stores a stale-if-error entry from the origin under
+        # key $arg_k; with dead=1 its upstream is a closed port, so once the
+        # entry expires the revalidation fails and the stored snapshot
+        # replaces the 502. keep_stale is off, else the 24h default would
+        # serve the expired entry before the rewrite runs.
         admin += f"""        location /fa-kc/ {{
             cache_turbo          fa;
             cache_turbo_key      $uri;
             cache_turbo_key_cookie seg;
             cache_turbo_valid    300s;
-            proxy_pass http://127.0.0.1:{fa.origin_port}/;
-        }}
-
-        location /fa-sieprime/ {{
-            cache_turbo          fa;
-            cache_turbo_key      $arg_k;
-            cache_turbo_valid    1s;
-            cache_turbo_stale_mult 1;
-            cache_turbo_keep_stale off;
             proxy_pass http://127.0.0.1:{fa.origin_port}/;
         }}
 
@@ -375,7 +367,11 @@ def _fault_alloc_l2_nginx(ng: Nginx, redis_port: int | None) -> Nginx:
             cache_turbo_valid    1s;
             cache_turbo_stale_mult 1;
             cache_turbo_keep_stale off;
-            proxy_pass http://127.0.0.1:1/;
+            set $fa_sie_up 127.0.0.1:{fa.origin_port};
+            if ($arg_dead) {{
+                set $fa_sie_up 127.0.0.1:1;
+            }}
+            proxy_pass http://$fa_sie_up/x$is_args$args;
         }}
 
 """

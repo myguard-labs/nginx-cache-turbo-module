@@ -24,7 +24,7 @@ typedef unsigned char  u_char;
 #define NGX_LOG_ERR                         3
 #define NGX_LOG_WARN                        4
 #define NGX_LOG_DEBUG_HTTP                  0
-#define NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE 76
+#define NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE 92
 
 #define ngx_memcpy  memcpy
 #define ngx_memzero(buf, len)  memset((buf), 0, (len))

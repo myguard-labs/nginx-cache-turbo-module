@@ -449,7 +449,7 @@ def test_l2_promote_vetoes_credentialed_requests(
     predicate) is the only refusal under test."""
     seeded = b"heq-l2-seeded\n"
     blob = make_ctb5_blob(seeded, headers={"Content-Type": "text/plain"},
-                          flags=BLOBF_AUTH_SHAREABLE)
+                          flags=BLOBF_AUTH_SHAREABLE, location="/heql2/")
     cred_uri, anon_uri = "/heql2/heq-cred", "/heql2/heq-anon"
     cred_key, anon_key = l2_key(cred_uri), l2_key(anon_uri)
     redis.cli("DEL", cred_key, anon_key, lock_key(cred_uri), lock_key(anon_uri))
@@ -1101,13 +1101,22 @@ def test_l2_malformed_blob_rejected(ng: Nginx, origin: Origin,
     and a subsequent request that is a legitimate HIT (no poisoned L1, no crash).
     The origin serves a dynamic gen-<n> body."""
     cases = {
-        "wrong-magic":   make_ctb5_blob(b"x", magic=0x43544232),     # CTB2
-        "wrong-version": make_ctb5_blob(b"x", version=2),
+        "wrong-magic":   make_ctb5_blob(b"x", magic=0x43544232,
+        location="/l2/"),                    # CTB2
+        "wrong-version": make_ctb5_blob(b"x", version=2,
+        location="/l2/"),
         # CTB3 (prior wire format): a stale on-disk blob from the pre-RFC-2 build
         # must miss-to-origin once (self-heal), not be parsed at a shifted layout.
-        "old-ctb3":      make_ctb5_blob(b"x", magic=0x43544233, version=3),
-        # CTB5 (PERF-AUD2-02/03): the IMMEDIATELY PRIOR format. This is the L2
-        # ingress case the version bump exists for -- a CTB4 blob written by a
+        "old-ctb3":      make_ctb5_blob(b"x", magic=0x43544233, version=3,
+        location="/l2/"),
+        # CTB5 (PERF-AUD2-02/03): the IMMEDIATELY PRIOR format, a 76-byte header
+        # without a place.
+        "old-ctb5": (
+            struct.pack("<IHHIIIIqIII", 0x43544235, 5, 0, 200, 0, 0, 1,
+                        int(time.time()), 60, 240, 0)
+            + bytes([29]) + ctb5_date(int(time.time())) + b"\x00\x00" + b"x"),
+        # CTB4: the L2 ingress case the version bump exists for -- a blob
+        # written by a
         # peer node still running the old build lands in a shared Redis and
         # must be rejected as a clean MISS, with no partial parse at the old
         # 44-byte header offsets and no OOB read off the shorter header. Built
@@ -1122,14 +1131,15 @@ def test_l2_malformed_blob_rejected(ng: Nginx, origin: Origin,
             + b"x"),
     }
 
-    # The two length-overflow cases are built directly on the CTB5 header so
+    # The two length-overflow cases are built directly on the CTB6 header so
     # the forged length is the ONLY thing wrong with them (a wrong header size
     # would be caught by the magic/version check first and prove nothing).
     def _ctb5_head(nheaders: int, headers_len: int, body_len: int) -> bytes:
         created = int(time.time())
-        head = struct.pack("<IHHIIIIqIII", 0x43544235, 5, 0, 200, nheaders,
+        head = struct.pack("<IHHIIIIqIII", 0x43544236, 6, 0, 200, nheaders,
                            headers_len, body_len, created, 60, 240, 0)
-        return head + bytes([29]) + ctb5_date(created) + b"\x00\x00"
+        return (head + bytes([29]) + ctb5_date(created) + loc_place("/l2/")
+                + b"\x00\x00")
 
     cases["hdrlen-overflow"] = _ctb5_head(1, 0xFFFF, 1) + b"\x01"
     cases["bodylen-overflow"] = _ctb5_head(0, 0, 0xFFFF)
@@ -1144,30 +1154,38 @@ def test_l2_malformed_blob_rejected(ng: Nginx, origin: Origin,
     # A blob one byte short of the fixed header: the validator's very first
     # length check must reject it before ANY field read, or the date/role
     # reads below run off the end of the buffer.
-    cases["truncated-header"] = _ctb5_head(0, 0, 0)[:75]
+    cases["truncated-header"] = _ctb5_head(0, 0, 0)[:91]
     # date_len != 29. Both directions: a short field would leave the tail of
     # the fixed slot unexamined by the charset scan, a long one cannot fit.
-    cases["date-len-short"] = make_ctb5_blob(b"x", date_len=28)
-    cases["date-len-long"] = make_ctb5_blob(b"x", date_len=200)
-    cases["date-len-zero"] = make_ctb5_blob(b"x", date_len=0)
+    cases["date-len-short"] = make_ctb5_blob(b"x", date_len=28,
+        location="/l2/")
+    cases["date-len-long"] = make_ctb5_blob(b"x", date_len=200,
+        location="/l2/")
+    cases["date-len-zero"] = make_ctb5_blob(b"x", date_len=0,
+        location="/l2/")
     # CR / LF in the Date value: response splitting if it were ever emitted.
     cases["date-crlf"] = make_ctb5_blob(
-        b"x", date_field=b"Thu, 01 Jan 2026 00:00:00\r\nX: y")
+        b"x", date_field=b"Thu, 01 Jan 2026 00:00:00\r\nX: y",
+        location="/l2/")
     # NUL in the Date value: truncates the header on the wire.
     cases["date-nul"] = make_ctb5_blob(
-        b"x", date_field=b"Thu, 01 Jan 2026 00:00:0\x00 GMT")
+        b"x", date_field=b"Thu, 01 Jan 2026 00:00:0\x00 GMT",
+        location="/l2/")
     # A high-bit byte is outside the printable-ASCII range the check requires.
     cases["date-high-byte"] = make_ctb5_blob(
-        b"x", date_field=b"Thu, 01 Jan 2026 00:00:00 GM\xff")
+        b"x", date_field=b"Thu, 01 Jan 2026 00:00:00 GM\xff",
+        location="/l2/")
     # Out-of-range role tag (HROLE_MAX is 3). restore_response_headers()
     # switches on this value with no validating default arm, so the walk is
     # the only thing standing between a forged tag and that switch.
     cases["role-out-of-range"] = make_ctb5_blob(
         b"x", headers={"Content-Type": "text/plain"},
-        role_of={"content-type": 9})
+        role_of={"content-type": 9},
+        location="/l2/")
     cases["role-255"] = make_ctb5_blob(
         b"x", headers={"Content-Type": "text/plain"},
-        role_of={"content-type": 255})
+        role_of={"content-type": 255},
+        location="/l2/")
 
     for name, blob in cases.items():
         uri = f"/l2/bad-{name}"
@@ -1211,12 +1229,14 @@ def test_l2_get_serialized_size_cap(ng: Nginx, origin: Origin,
             f"expected {accepted}:\n{result.stdout}")
 
     cap = 1024 * 1024
-    overhead = len(make_ctb5_blob(b""))
+    overhead = len(make_ctb5_blob(b"",
+        location="/l2/"))
     assert overhead < cap, "CTB5 fixture overhead unexpectedly exceeds cap"
 
     exact_uri = "/l2/redis-cap-exact"
     exact_body = b"x" * (cap - overhead)
-    exact_blob = make_ctb5_blob(exact_body)
+    exact_blob = make_ctb5_blob(exact_body,
+        location="/l2/")
     assert len(exact_blob) == cap, "exact-cap fixture is not exactly 1 MiB"
     redis.set_raw(l2_key(exact_uri), exact_blob, 60_000)
 
@@ -1228,7 +1248,8 @@ def test_l2_get_serialized_size_cap(ng: Nginx, origin: Origin,
     assert origin.hits == origin_before, "exact-cap L2 HIT consulted origin"
 
     over_uri = "/l2/redis-cap-over"
-    over_blob = make_ctb5_blob(b"y" * (cap + 1 - overhead))
+    over_blob = make_ctb5_blob(b"y" * (cap + 1 - overhead),
+        location="/l2/")
     assert len(over_blob) == cap + 1, "over-cap fixture is not boundary+1"
     redis.set_raw(l2_key(over_uri), over_blob, 60_000)
 
@@ -1289,10 +1310,10 @@ def test_sie_ttl_stored_in_blob(ng: Nginx, origin: Origin,
         "object never written to L2"
 
     blob = redis.get_raw(key)
-    assert blob is not None and len(blob) >= 76, f"short/absent blob: {blob!r}"
+    assert blob is not None and len(blob) >= 92, f"short/absent blob: {blob!r}"
     magic, version = struct.unpack("<IH", blob[:6])
-    assert magic == 0x43544235, f"blob magic {magic:#x} != CTB5 (0x43544235)"
-    assert version == 5, f"blob version {version} != 5"
+    assert magic == 0x43544236, f"blob magic {magic:#x} != CTB6 (0x43544236)"
+    assert version == 6, f"blob version {version} != 6"
     fresh_ttl, stale_ttl, sie_ttl = struct.unpack("<III", blob[32:44])
     assert fresh_ttl == 60, f"fresh_ttl {fresh_ttl} != 60 (location valid)"
     assert sie_ttl == 90, f"sie_ttl {sie_ttl} != fresh_ttl+30 (90)"
@@ -4696,10 +4717,10 @@ def test_L3_marker_retry_coalesced(
         assert status == 200
 
         def markers() -> list[str]:
-            # A marker: 36-byte L2 envelope, 76-byte blob header, [bits][gen].
+            # A marker: 36-byte L2 envelope, 92-byte blob header, [bits][gen].
             return [k for k in redis.cli("KEYS", "c2:*").split()
                     if redis.cli("TYPE", k).strip() == "string"
-                    and redis.cli("STRLEN", k).strip() == "114"]
+                    and redis.cli("STRLEN", k).strip() == "130"]
 
         assert wait_for(lambda: len(markers()) == 1), "no L2 marker"
         key = markers()[0]
@@ -8951,8 +8972,8 @@ def test_l2_marker_under_object_key_is_a_miss(
         assert origin.hits_for("/marker-as-page") == before + 1
 
         # The same shape with text in it: no header block, two body bytes.
-        full = make_ctb5_blob(b"OK")
-        bare = full[:12] + bytes(8) + full[20:76] + b"OK"
+        full = make_ctb5_blob(b"OK", location="/cor5/")
+        bare = full[:12] + bytes(8) + full[20:92] + b"OK"
         key = l2_key("/cor5/two-byte-page")
         redis.set_raw(key, bare, 60000)
         before = origin.hits_for("/two-byte-page")

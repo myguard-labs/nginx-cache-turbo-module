@@ -2558,22 +2558,34 @@ def ctb5_date(created: int) -> bytes:
                          time.gmtime(created)).encode("ascii")
 
 
+def loc_place(location: str, server_name: str = "") -> bytes:
+    """The place the module stores for a page of this prefix location in the
+    test server (ngx_http_cache_turbo_place_digest())."""
+    def digest(base: bytes, kind: bytes, name: str) -> bytes:
+        data = base + kind + struct.pack("<I", 0) + name.encode()
+        return hashlib.sha256(data).digest()[:16]
+    return digest(digest(b"", b"s", server_name), b"/", location)
+
+
 def make_ctb5_blob(body: bytes, status: int = 200,
                    headers: dict[str, str] | None = None,
                    created: int | None = None, fresh_ttl: int = 60,
                    stale_ttl: int = 240, sie_ttl: int = 0,
-                   magic: int = 0x43544235,
-                   version: int = 5, flags: int = 0,
+                   magic: int = 0x43544236,
+                   version: int = 6, flags: int = 0,
+                   location: str = "/l2e/",
                    date_field: bytes | None = None,
                    date_len: int | None = None,
                    role_of: "dict[str, int] | None" = None) -> bytes:
-    """Hand-build a CTB5 cache blob exactly as the module serialises it (STAB-4 +
-    RFC-2 + PERF-AUD2-02/03: fixed 76-byte little-endian, padding-free header).
+    """Hand-build a CTB6 cache blob exactly as the module serialises it (STAB-4 +
+    RFC-2 + PERF-AUD2-02/03: fixed 92-byte little-endian, padding-free header).
+    `location` is the location block that will serve the seeded page: it is
+    stored as the page's place, and only a request there matches it.
     Pass a wrong magic/version to exercise the validator's reject path. Wire
     layout (LE):
       u32 magic, u16 version, u16 flags, u32 status, u32 nheaders, u32 headers_len,
       u32 body_len, i64 created, u32 fresh_ttl, u32 stale_ttl, u32 sie_ttl,
-      u8 date_len, u8[29] date, u8[2] reserved
+      u8 date_len, u8[29] date, u8[16] place, u8[2] reserved
     followed by nheaders TLV entries of { u8 role, u32 nlen, name, u32 vlen, value }.
 
     `flags` writes the BLOBF_* u16 at offset 6. It defaults to 0 (no bits),
@@ -2607,5 +2619,5 @@ def make_ctb5_blob(body: bytes, status: int = 200,
     head = struct.pack("<IHHIIIIqIII", magic, version, flags, status, nheaders,
                        len(hdr_block), len(body), created, fresh_ttl, stale_ttl,
                        sie_ttl)
-    head += bytes([dlen & 0xFF]) + dfield + b"\x00\x00"
+    head += bytes([dlen & 0xFF]) + dfield + loc_place(location) + b"\x00\x00"
     return head + hdr_block + body
