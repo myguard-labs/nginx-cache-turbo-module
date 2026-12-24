@@ -72,7 +72,7 @@ SITEMAP_GZ_GEN = $(FUZZ_DIR)/generated_sitemap_gz.inc
 .PHONY: all test check run clean
 .PHONY: check-shm check-shm-rbtree check-shm-obj check-shm-link
 .PHONY: check-frame-scan check-mc-parse check-ae-class-guard check-sitemap
-.PHONY: check-crawl-lease check-crawl-read check-fetch-burst check-fetch-head
+.PHONY: check-crawl-lease check-crawl-pace check-crawl-read check-fetch-burst check-fetch-head
 .PHONY: check-crawl-read-thr check-crawl-read-nothr
 .PHONY: run-shm run-shm-rbtree run-shm-obj run-shm-link
 .PHONY: run-frame-scan run-mc-parse run-ae-class-guard
@@ -84,7 +84,7 @@ all: check
 test: check
 
 check: check-shm check-frame-scan check-mc-parse check-ae-class-guard check-sitemap \
-       check-crawl-lease check-crawl-read check-fetch-burst check-fetch-head
+       check-crawl-lease check-crawl-pace check-crawl-read check-fetch-burst check-fetch-head
 
 check-shm: check-shm-rbtree check-shm-obj check-shm-link
 	@ASAN_OPTIONS=detect_leaks=1 $(HERE)/test_shm_state.san
@@ -150,6 +150,14 @@ check-crawl-lease: unit-ngx-tree
 	@$(UNIT_NGX_CC) -o $(HERE)/test_crawl_lease.san \
 	    $(HERE)/test_crawl_lease.c $(UNIT_NGX_CORE)
 	@ASAN_OPTIONS=detect_leaks=1 $(HERE)/test_crawl_lease.san
+
+# CT-CRAWL-RATE-MINUSES: the request rate all crawls share, on a simulated
+# clock; ngx_string.c reads the page URLs.
+check-crawl-pace: unit-ngx-tree
+	@$(UNIT_NGX_CC) -o $(HERE)/test_crawl_pace.san \
+	    $(HERE)/test_crawl_pace.c $(UNIT_NGX_CORE) \
+	    $(NGINX_SRC)/core/ngx_string.c
+	@ASAN_OPTIONS=detect_leaks=1 $(HERE)/test_crawl_pace.san
 
 # WS-PATH-READ-OFF-LOOP: the path-form read through the aio thread pool;
 # ngx_string.c formats the captured log lines. Built twice: as configured
@@ -293,5 +301,5 @@ clean:
 	@rm -f $(HERE)/test_shm_state $(HERE)/test_shm_state.san $(HERE)/*.o $(GEN) $(SHM_SKIP_STAMP)
 	@rm -f $(HERE)/test_shm_state.tsan
 	@rm -f $(HERE)/test_frame_scan $(HERE)/test_frame_scan.san $(HERE)/test_fetch_burst.san $(HERE)/test_fetch_head.san
-	@rm -f $(HERE)/test_mc_parse $(HERE)/test_mc_parse.san $(HERE)/test_crawl_lease.san $(HERE)/test_crawl_read.san $(HERE)/test_crawl_read_nothr.san
+	@rm -f $(HERE)/test_mc_parse $(HERE)/test_mc_parse.san $(HERE)/test_crawl_lease.san $(HERE)/test_crawl_pace.san $(HERE)/test_crawl_read.san $(HERE)/test_crawl_read_nothr.san
 	@rm -f $(HERE)/test_sitemap.san $(HERE)/test_sitemap_gz.san $(SITEMAP_GEN) $(SITEMAP_GZ_GEN)

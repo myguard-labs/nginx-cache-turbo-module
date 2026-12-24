@@ -1,0 +1,582 @@
+/*
+ * Copyright (C) 2026 Thijs Eilander
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Unit tests for the request rate all sitemap crawls share
+ * (CT-CRAWL-RATE-MINUSES). src/ngx_http_cache_turbo_crawl.c is included
+ * whole, as in test_crawl_lease.c. The test runs the event loop itself on a
+ * simulated clock: fetch_start records when each request starts, and the
+ * request completes a set time later.
+ *
+ * Groups: positive (many sitemaps share one rate and take turns, one sitemap
+ * keeps its rate, the lowest rate of the running crawls counts, a slow page
+ * holds up only its own sitemap), boundary (rounding, a clock that moved, a
+ * counter that wraps), negative (a new cycle starts inside the gap of the
+ * old one, a superseded or exiting worker sends nothing more).
+ *
+ *   make -C ci/tests/unit check-crawl-pace   (needs a configured nginx tree)
+ */
+
+#include "../../../src/ngx_http_cache_turbo_crawl.c"
+#include "crawl_test_stubs.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+
+#define TEST_PID     100
+#define MAX_UNITS    20
+#define MAX_STARTS   512
+#define HANG         ((ngx_msec_t) 60000)  /* the deadline of a fetch */
+
+
+void
+ngx_log_error_core(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
+    const char *fmt, ...)
+{
+}
+
+
+void
+ngx_shmtx_lock(ngx_shmtx_t *mtx)
+{
+}
+
+
+void
+ngx_shmtx_unlock(ngx_shmtx_t *mtx)
+{
+}
+
+
+#if (NGX_HTTP_CACHE_TURBO_GUNZIP)
+ngx_int_t
+ngx_http_cache_turbo_sitemap_gunzip(const u_char *in, size_t len,
+    u_char *out, size_t cap, size_t *out_len, const char **why)
+{
+    TEST_UNREACHED("sitemap_gunzip");
+}
+#endif
+
+
+ngx_fd_t
+ngx_http_cache_turbo_warm_open_beneath(const u_char *dir, u_char *rel,
+    ngx_err_t *err, ngx_uint_t *symlink)
+{
+    TEST_UNREACHED("warm_open_beneath");
+}
+
+
+#if (NGX_THREADS)
+ngx_thread_task_t *
+ngx_thread_task_alloc(ngx_pool_t *pool, size_t size)
+{
+    TEST_UNREACHED("ngx_thread_task_alloc");
+}
+
+
+ngx_int_t
+ngx_thread_task_post(ngx_thread_pool_t *tp, ngx_thread_task_t *task)
+{
+    TEST_UNREACHED("ngx_thread_task_post");
+}
+#endif
+
+
+/* ---- the simulated sites ---------------------------------------------- */
+
+typedef struct {
+    ngx_http_cache_turbo_loc_conf_t      lcf;
+    ngx_uint_t                           pages;    /* in its sitemap */
+    ngx_msec_t                           latency;  /* of every request */
+
+    ngx_http_cache_turbo_fetch_pt        handler;  /* the one in flight */
+    void                                *data;
+    ngx_msec_t                           done_at;
+    ngx_uint_t                           starts;
+    ngx_msec_t                           ended_at;  /* 0 = still running */
+} site_t;
+
+static site_t                             sites[MAX_UNITS];
+static ngx_http_cache_turbo_crawl_unit_t  units[MAX_UNITS];
+static ngx_uint_t                         nsites;
+
+static struct {
+    ngx_msec_t   at;
+    ngx_uint_t   site;
+} starts[MAX_STARTS];
+static ngx_uint_t                         nstarts;
+
+
+ngx_int_t
+ngx_http_cache_turbo_fetch_start(ngx_http_core_srv_conf_t *cscf,
+    ngx_http_cache_turbo_fetch_req_t *req,
+    ngx_http_cache_turbo_fetch_pt handler, void *data)
+{
+    ngx_http_cache_turbo_crawl_t  *crawl = data;
+
+    site_t  *s;
+
+    s = &sites[crawl->unit - units];
+    if (s->handler != NULL) {
+        TEST_UNREACHED("a second fetch of one crawl while one is in flight");
+    }
+    if (nstarts == MAX_STARTS) {
+        TEST_UNREACHED("more fetches than any case expects");
+    }
+
+    starts[nstarts].at = ngx_current_msec;
+    starts[nstarts++].site = (ngx_uint_t) (s - sites);
+    s->starts++;
+    s->handler = handler;
+    s->data = data;
+    s->done_at = ngx_current_msec + s->latency;
+
+    return NGX_OK;
+}
+
+
+/* The document of the crawl being parsed: its site's pages. */
+ngx_int_t
+ngx_http_cache_turbo_sitemap_parse_hosts(const u_char *buf, size_t len,
+    const ngx_str_t *hosts, ngx_uint_t nhosts,
+    ngx_http_cache_turbo_sitemap_loc_pt handler, void *ctx,
+    ngx_http_cache_turbo_sitemap_res_t *res)
+{
+    static const u_char  loc[] = "http://warm.test/p";
+
+    ngx_uint_t                     i;
+    ngx_http_cache_turbo_crawl_t  *crawl = ctx;
+
+    for (i = 0; i < sites[crawl->unit - units].pages; i++) {
+        if (handler(ctx, loc, sizeof(loc) - 1) != NGX_OK) {
+            return NGX_HTTP_CACHE_TURBO_SITEMAP_ABORTED;
+        }
+    }
+
+    return NGX_HTTP_CACHE_TURBO_SITEMAP_OK;
+}
+
+
+/* Move the clock to `to`, running every timer and completion on the way. */
+static void
+run_until(ngx_msec_t to)
+{
+    site_t                               *s;
+    ngx_uint_t                            i, due;
+    ngx_msec_t                            next;
+    ngx_event_t                          *ev;
+    ngx_rbtree_node_t                    *node;
+    ngx_http_cache_turbo_fetch_pt         handler;
+    ngx_http_cache_turbo_fetch_result_t   result;
+
+    for ( ;; ) {
+        run_posted();
+
+        for (i = 0; i < nsites; i++) {
+            if (units[i].crawl == NULL && sites[i].ended_at == 0) {
+                sites[i].ended_at = ngx_current_msec;
+            }
+        }
+
+        next = to;
+        ev = NULL;
+        due = nsites;
+
+        if (ngx_event_timer_rbtree.root != &test_timer_sentinel) {
+            node = ngx_rbtree_min(ngx_event_timer_rbtree.root,
+                                  &test_timer_sentinel);
+            if ((ngx_msec_int_t) (node->key - next) <= 0) {
+                next = node->key;
+                ev = ngx_rbtree_data(node, ngx_event_t, timer);
+            }
+        }
+
+        for (i = 0; i < nsites; i++) {
+            if (sites[i].handler != NULL
+                && (ngx_msec_int_t) (sites[i].done_at - next) <= 0)
+            {
+                next = sites[i].done_at;
+                due = i;
+            }
+        }
+
+        if ((ngx_msec_int_t) (next - ngx_current_msec) > 0) {
+            ngx_current_msec = next;
+        }
+
+        if (due < nsites) {
+            s = &sites[due];
+            handler = s->handler;
+            if (handler == NULL) {
+                abort();    /* the loop above picks sites with a fetch only */
+            }
+            s->handler = NULL;
+            ngx_memzero(&result, sizeof(ngx_http_cache_turbo_fetch_result_t));
+            result.outcome = NGX_HTTP_CACHE_TURBO_FETCH_OK;
+            handler(&result, s->data);
+            continue;
+        }
+
+        if (ev == NULL) {
+            return;
+        }
+
+        ngx_del_timer(ev);
+        ev->handler(ev);
+    }
+}
+
+
+static void
+setup(const char *name, ngx_uint_t n, ngx_int_t rate, ngx_uint_t pages)
+{
+    ngx_uint_t                          i;
+    ngx_http_cache_turbo_crawl_unit_t  *unit;
+
+    test_name = name;
+
+    ngx_rbtree_init(&ngx_event_timer_rbtree, &test_timer_sentinel,
+                    ngx_rbtree_insert_timer_value);
+    ngx_queue_init(&ngx_posted_events);
+
+    test_time.sec = 1000000;
+    ngx_current_msec = 5000;
+    ngx_pid = TEST_PID;
+    ngx_process = NGX_PROCESS_WORKER;
+    ngx_exiting = 0;
+    ngx_quit = 0;
+    ngx_terminate = 0;
+
+    nstarts = 0;
+    nsites = n;
+    ngx_memzero(sites, sizeof(sites));
+    ngx_memzero(units, sizeof(units));
+    ngx_memzero(&test_cscf, sizeof(test_cscf));
+    ngx_str_set(&test_cscf.server_name, "warm.test");
+
+    ngx_memzero(&test_sm, sizeof(test_sm));
+    ngx_str_set(&test_sm.value, "http://warm.test/sitemap.xml");
+    ngx_str_set(&test_sm.host, "warm.test");
+    ngx_str_set(&test_sm.uri, "/sitemap.xml");
+    test_sm.url = 1;
+
+    crawl_test_link_zone();
+
+    for (i = 0; i < n; i++) {
+        sites[i].pages = pages;
+        sites[i].lcf.warm_rate = rate;
+        sites[i].lcf.warm_max = 100;
+
+        unit = &units[i];
+        unit->cscf = &test_cscf;
+        unit->lcf = &sites[i].lcf;
+        unit->sm = &test_sm;
+        unit->hosts = &test_sm.host;
+        unit->nhosts = 1;
+        unit->host_max = unit->hosts->len;
+        unit->sitemap_host = test_sm.host;
+        unit->timer.handler = ngx_http_cache_turbo_crawl_unit_fire;
+        unit->timer.data = unit;
+        unit->timer.log = &test_log;
+        unit->timer.cancelable = 1;
+    }
+
+    crawl_test_link_crawler();
+    test_crawler.units = units;
+    test_crawler.nunits = n;
+}
+
+
+static void
+teardown(void)
+{
+    ngx_uint_t  i;
+
+    for (i = 0; i < nsites; i++) {
+        CHECK(units[i].crawl == NULL, "a crawl is still live");
+    }
+
+    ngx_http_cache_turbo_crawl_exit_process();
+    CHECK(ngx_event_timer_rbtree.root == &test_timer_sentinel,
+          "a timer is still armed after process exit");
+    CHECK(ngx_queue_empty(&ngx_posted_events),
+          "an event is still posted after process exit");
+    ngx_http_cache_turbo_crawler = NULL;
+}
+
+
+/* The smallest time between two starts in [from, to). */
+static ngx_msec_t
+min_gap(ngx_uint_t from, ngx_uint_t to)
+{
+    ngx_uint_t  i;
+    ngx_msec_t  gap;
+
+    gap = NGX_MAX_INT32_VALUE;
+    for (i = from + 1; i < to; i++) {
+        gap = ngx_min(gap, starts[i].at - starts[i - 1].at);
+    }
+
+    return gap;
+}
+
+
+/* ---- positive --------------------------------------------------------- */
+
+/* 20 sitemaps at rate 2: one request per 500 ms in all, sitemap fetches
+ * included, in turns, and every page of every sitemap is fetched. */
+static void
+test_many_share_one_rate(void)
+{
+    ngx_uint_t  i;
+
+    setup("many_share_one_rate", 20, 2, 3);
+    beat();
+    run_until(5000 + 80 * 500 + 1000);
+
+    CHECK(nstarts == 80, "not every sitemap and page was fetched once");
+    CHECK(min_gap(0, nstarts) == 500, "the sitemaps do not share the rate");
+    for (i = 0; i < nstarts; i++) {
+        CHECK(starts[i].site == i % 20, "the sitemaps do not take turns");
+    }
+    for (i = 0; i < 20; i++) {
+        CHECK(sites[i].starts == 4, "a sitemap is short of requests");
+        CHECK(sites[i].ended_at != 0, "a crawl did not end");
+    }
+    teardown();
+}
+
+
+/* One sitemap alone: exactly its own rate, the first request at once. */
+static void
+test_one_keeps_its_rate(void)
+{
+    setup("one_keeps_its_rate", 1, 2, 5);
+    beat();
+    run_until(5000 + 6 * 500 + 1000);
+
+    CHECK(nstarts == 6, "not every page was fetched once");
+    CHECK(starts[0].at == 5000, "the first request had to wait");
+    CHECK(min_gap(0, nstarts) == 500
+          && starts[5].at - starts[0].at == 5 * 500,
+          "the gap is not 1000 / rate");
+    teardown();
+}
+
+
+/* The lowest rate counts while its sitemap is crawled, and no longer. */
+static void
+test_lowest_rate_counts(void)
+{
+    ngx_uint_t  i, slow_last;
+
+    setup("lowest_rate_counts", 3, 100, 20);
+    sites[1].lcf.warm_rate = 4;
+    sites[1].pages = 2;
+    beat();
+    run_until(5000 + 60000);
+
+    CHECK(nstarts == 21 + 3 + 21, "not every page was fetched once");
+    slow_last = 0;
+    for (i = 0; i < nstarts; i++) {
+        if (starts[i].site == 1) {
+            slow_last = i;
+        }
+    }
+    CHECK(slow_last > 0 && min_gap(0, slow_last + 1) >= 250,
+          "faster than the lowest rate among the running crawls");
+    CHECK(starts[slow_last + 1].at - starts[slow_last].at >= 250,
+          "the last slow request's gap was cut short");
+    CHECK(min_gap(slow_last + 1, nstarts) == 10,
+          "the lowest rate still counts after its crawl ended");
+    teardown();
+}
+
+
+/* A sitemap whose requests hang until their deadline holds up only itself. */
+static void
+test_slow_page_holds_only_its_sitemap(void)
+{
+    ngx_uint_t  i;
+
+    setup("slow_page_holds_only_its_sitemap", 4, 10, 3);
+    sites[0].latency = HANG;
+    beat();
+    run_until(5000 + 2000);
+
+    for (i = 1; i < 4; i++) {
+        CHECK(units[i].crawl == NULL && sites[i].starts == 4,
+              "a hanging request stopped another sitemap");
+    }
+    CHECK(sites[0].starts == 1, "a crawl has two requests in flight");
+    CHECK(min_gap(0, nstarts) >= 100, "faster than the rate");
+
+    run_until(5000 + 5 * HANG);
+    CHECK(sites[0].starts == 4, "the slow sitemap did not finish");
+    teardown();
+}
+
+
+/* ---- boundary --------------------------------------------------------- */
+
+static ngx_uint_t
+claim(ngx_msec_t gap, ngx_msec_t *wait)
+{
+    return ngx_http_cache_turbo_crawl_claim(&test_zone, gap, wait);
+}
+
+
+/* 1000 / rate is rounded up: rate 3 never sends 3.003 per second. */
+static void
+test_gap_rounds_up(void)
+{
+    setup("gap_rounds_up", 1, 3, 2);
+    beat();
+    run_until(5000 + 3000);
+    CHECK(nstarts == 3 && min_gap(0, nstarts) == 334, "rate 3 is exceeded");
+    teardown();
+
+    setup("gap_of_the_highest_rate", 1, 1000, 2);
+    beat();
+    run_until(5000 + 1000);
+    CHECK(nstarts == 3 && min_gap(0, nstarts) == 1, "rate 1000 is not 1 ms");
+    teardown();
+}
+
+
+static void
+test_claim_clock(void)
+{
+    ngx_msec_t  wait;
+
+    setup("claim_clock", 1, 1, 0);
+    test_rec.owner = TEST_PID;
+    test_rec.owner_gen = TEST_GEN;
+
+    CHECK(claim(1000, &wait) == NGX_HTTP_CACHE_TURBO_CRAWL_GO,
+          "the first request ever had to wait");
+    CHECK(claim(1000, &wait) == NGX_HTTP_CACHE_TURBO_CRAWL_WAIT
+          && wait == 1000, "a second request at the same moment");
+
+    ngx_current_msec += 999;
+    CHECK(claim(1000, &wait) == NGX_HTTP_CACHE_TURBO_CRAWL_WAIT && wait == 1,
+          "1 ms early was not refused");
+    ngx_current_msec += 1;
+    CHECK(claim(10, &wait) == NGX_HTTP_CACHE_TURBO_CRAWL_GO,
+          "refused after the full gap");
+
+    /* a faster crawl may not cut the gap of the previous request short */
+    test_rec.pace_gap = 1000;
+    ngx_current_msec += 10;
+    CHECK(claim(10, &wait) == NGX_HTTP_CACHE_TURBO_CRAWL_WAIT && wait == 990,
+          "the previous request's gap was cut short");
+
+    /* the clock went back by a day: one gap, not a day */
+    test_rec.pace_last = ngx_current_msec + 86400000;
+    CHECK(claim(1000, &wait) == NGX_HTTP_CACHE_TURBO_CRAWL_WAIT
+          && wait == 1000, "a clock that went back stops the crawl");
+
+    /* the next try, one gap later, goes: the unusable time was replaced */
+    ngx_current_msec += 1000;
+    CHECK(claim(1000, &wait) == NGX_HTTP_CACHE_TURBO_CRAWL_GO,
+          "a time in the far future stops every retry");
+
+    /* the millisecond counter wraps between two requests */
+    test_rec.pace_last = (ngx_msec_t) -100;
+    ngx_current_msec = 100;
+    CHECK(claim(1000, &wait) == NGX_HTTP_CACHE_TURBO_CRAWL_WAIT && wait == 800,
+          "wrong gap across a counter wrap");
+    ngx_current_msec = 900;
+    CHECK(claim(1000, &wait) == NGX_HTTP_CACHE_TURBO_CRAWL_GO,
+          "refused after the full gap across a counter wrap");
+    teardown();
+}
+
+
+/* ---- negative --------------------------------------------------------- */
+
+/* Reload during a crawl: the old worker sends nothing once the new cycle has
+ * committed, and the new worker's first request still waits for the gap of
+ * the old worker's last one. */
+static void
+test_reload_keeps_the_rate(void)
+{
+    ngx_uint_t  i, old;
+
+    setup("reload_keeps_the_rate", 5, 2, 3);
+    beat();
+    run_until(5000 + 1200);
+    CHECK(nstarts == 3, "setup: three requests before the reload");
+    old = nstarts;
+
+    /* init_module of the new cycle */
+    test_rec.generation++;
+    run_until(ngx_current_msec + 1000);
+    CHECK(nstarts == old, "a superseded worker sent a request");
+    for (i = 0; i < 5; i++) {
+        CHECK(units[i].crawl == NULL, "a superseded crawl goes on");
+    }
+    CHECK(test_rec.pace_last == 6000, "the shared time was changed");
+    teardown();
+
+    /* the new worker, on the same record, 200 ms after the last request */
+    setup("reload_new_worker", 5, 1000, 1);
+    test_rec.pace_last = 4800;
+    test_rec.pace_gap = 500;
+    beat();
+    run_until(5000 + 2000);
+    CHECK(nstarts == 10, "the new worker did not crawl everything");
+    CHECK(starts[0].at == 5300, "the first request came inside the old gap");
+    teardown();
+}
+
+
+static void
+test_exiting_sends_nothing(void)
+{
+    ngx_uint_t  i;
+
+    setup("exiting_sends_nothing", 5, 2, 3);
+    beat();
+    run_until(5000 + 700);
+    CHECK(nstarts == 2, "setup: two requests before the exit");
+
+    ngx_exiting = 1;
+    run_until(5000 + 1100);
+    CHECK(nstarts == 2, "an exiting worker sent a request");
+    for (i = 0; i < 5; i++) {
+        CHECK(units[i].crawl == NULL, "a crawl outlived the exit");
+    }
+    teardown();
+}
+
+
+int
+main(void)
+{
+    test_log.log_level = NGX_LOG_NOTICE;
+    test_cycle.log = &test_log;
+    ngx_cycle = &test_cycle;
+    ngx_pagesize = (ngx_uint_t) getpagesize();
+
+    test_many_share_one_rate();
+    test_one_keeps_its_rate();
+    test_lowest_rate_counts();
+    test_slow_page_holds_only_its_sitemap();
+    test_gap_rounds_up();
+    test_claim_clock();
+    test_reload_keeps_the_rate();
+    test_exiting_sends_nothing();
+
+    if (failures != 0) {
+        (void) fprintf(stderr, "test_crawl_pace: %d of %d checks FAILED\n",
+                       failures, checks);
+        return 1;
+    }
+
+    (void) printf("test_crawl_pace: %d checks passed\n", checks);
+    return 0;
+}

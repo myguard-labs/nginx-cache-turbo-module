@@ -103,15 +103,17 @@ import test_runtime_base as base
 # The admission fix adds 5 tests: 713 -> 718 and 416 -> 421.
 # The refused-page fix adds 15 tests: 718 -> 733 and 421 -> 436.
 # The refresh redirect fix adds 4 to the full roster: 733 -> 737.
+# The shared crawl rate adds 1 test: 737 -> 738 and 436 -> 437.
+# The list-file comma fix adds 4 tests: 738 -> 742 and 437 -> 441.
 ROSTER = {
-    "count": 737,
-    "sha256": "7e708e8d47aa9b1eee20e634cc3e0bb5bf5fe38f3f005362d9b64a70a3fed37c",
+    "count": 742,
+    "sha256": "9fb322ace61e05426b52eb3e5828a4027880b5c9fdb31d00428d517a2020cd05",
 }
-# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-436, the prefix before
+# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-441, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.
 ROSTER_PR = {
-    "count": 436,
-    "sha256": "b51bfe51499845d64989804ddc98d61c22cc1483807759cbfa577dc84a5c5164",
+    "count": 441,
+    "sha256": "2a6e95c76a9c6e3119f386a9e64fc9e5084cdc2f7d46aaa54facc3649ad59659",
 }
 ROSTERS = {"full": ROSTER, "pr": ROSTER_PR}
 

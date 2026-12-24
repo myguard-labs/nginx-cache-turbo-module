@@ -2465,6 +2465,73 @@ def test_warm_url_file_bound_enforced(ng: Nginx, origin: Origin) -> None:
         f"origin saw {origin.hits_for(tag) - base} hits, expected exactly 3"
 
 
+def _warm_listed(ng: Nginx, origin: Origin, name: str, data: bytes,
+                 paths: list[str]) -> None:
+    """Warm list file `data` and require one origin fetch of each of `paths`,
+    no other fetch, and a HIT for each path afterwards."""
+    tag = paths[0].split("/")[2].rsplit("-", 1)[0]
+    (ng.root / "warm-lists").mkdir(exist_ok=True)
+    list_path = ng.root / "warm-lists" / name
+    list_path.write_bytes(data)
+
+    base = origin.hits_for(tag)
+    s, body, _ = fetch(ng.port, f"/_cache_wc?url_file={name}", method="POST")
+    assert s == 200, f"warm url_file status {s}: {body!r}"
+    assert json.loads(body)["warmed"] == len(paths), f"warmed count: {body}"
+    assert wait_for(lambda: origin.hits_for(tag) >= base + len(paths)), \
+        "url_file warm subrequests never reached origin"
+    time.sleep(0.5)                     # let any (wrongly) extra subrequests land
+    assert origin.hits_for(tag) == base + len(paths), \
+        f"origin saw {origin.hits_for(tag) - base} hits, expected {len(paths)}"
+    for u in paths:
+        _, _, h = fetch(ng.port, u)
+        assert h.get("x-cache") == "HIT", f"{u} not warmed (X-Cache={h.get('x-cache')})"
+    assert origin.hits_for(tag) == base + len(paths), "a warmed GET hit origin"
+
+
+def test_warm_url_file_comma_line(ng: Nginx, origin: Origin) -> None:
+    """A comma is part of the path in a list file, also before a '/'."""
+    tag = f"wcfc-{time.time()}"
+    paths = [f"/wc/{tag}-1,2", f"/wc/{tag}-a,/wc/{tag}-b"]
+    _warm_listed(ng, origin, "warm-list-comma.txt",
+                 "".join(f"{u}\n" for u in paths).encode(), paths)
+
+
+def test_warm_url_file_encoded_comma(ng: Nginx, origin: Origin) -> None:
+    """%2C in a list line decodes into the path, one URL."""
+    tag = f"wcfe-{time.time()}"
+    uri = f"/wc/{tag}-1%2C2"
+    _warm_listed(ng, origin, "warm-list-comma-enc.txt",
+                 f"{uri}\n".encode(), [uri])
+
+
+def test_warm_url_file_comma_crlf(ng: Nginx, origin: Origin) -> None:
+    """CRLF line ends still separate, and the commas stay in each path."""
+    tag = f"wcfr-{time.time()}"
+    paths = [f"/wc/{tag}-1,2", f"/wc/{tag}-3,4"]
+    _warm_listed(ng, origin, "warm-list-comma-crlf.txt",
+                 "".join(f"{u}\r\n" for u in paths).encode(), paths)
+
+
+def test_warm_url_query_comma_splits(ng: Nginx, origin: Origin) -> None:
+    """In ?url= the comma stays a separator: two URLs, two origin fetches."""
+    tag = f"wcq-{time.time()}"
+    a, b_uri = f"/wc/{tag}-a", f"/wc/{tag}-b"
+    base = origin.hits_for(tag)
+    s, body, _ = fetch(ng.port, f"/_cache_wc?url={a},{b_uri}", method="POST")
+    assert s == 200, f"warm url status {s}: {body!r}"
+    assert json.loads(body)["warmed"] == 2, f"warmed count: {body}"
+    assert wait_for(lambda: origin.hits_for(tag) >= base + 2), \
+        "?url= warm subrequests never reached origin"
+    time.sleep(0.5)
+    assert origin.hits_for(tag) == base + 2, \
+        f"origin saw {origin.hits_for(tag) - base} hits, expected 2"
+    for u in (a, b_uri):
+        _, _, h = fetch(ng.port, u)
+        assert h.get("x-cache") == "HIT", f"{u} not warmed (X-Cache={h.get('x-cache')})"
+    assert origin.hits_for(tag) == base + 2, "a warmed GET hit origin"
+
+
 def test_warm_url_file_empty(ng: Nginx, origin: Origin) -> None:
     """P5-2-p0: a zero-byte url_file is a legitimate "warm nothing" list, not
     an error -- must return a clean {"warmed":0}, HTTP 200, and never crash
@@ -4922,6 +4989,94 @@ def test_warm_crawl_lifecycle(ng: Nginx) -> None:
         server.close()
         for conn in held:
             conn.close()
+
+
+def test_warm_crawl_shared_rate(ng: Nginx) -> None:
+    """CT-CRAWL-RATE-MINUSES: twelve sitemaps, each in its own server block
+    with cache_turbo_warm_rate 10 and one cache zone, share that rate. In any
+    second the nginx sees at most 11 crawler requests (10, plus one for log
+    jitter) and the origin no more, sitemap fetches included, and every page
+    is fetched. T1: a start crawl sends 36 requests in all and each page
+    reaches the origin once. T2: a reload in the middle of the crawl keeps the
+    rate across the old and the new worker, and the new crawls all finish."""
+    front = ng.port + PORT_OFFSETS["warm_crawl_front"]
+    origin = ng.port + PORT_OFFSETS["warm_crawl_origin"]
+    sites, limit = 12, 11
+    extra = ("    cache_turbo_zone name=wz 4m;\n"
+             "    log_format f '$msec $request_time $host$request_uri';\n"
+             + "".join(
+                 f"    server {{\n        listen 127.0.0.1:{front};\n"
+                 f"        server_name s{i}.test;\n"
+                 "        access_log front.log f;\n"
+                 "        cache_turbo_warm_sitemap "
+                 f"http://s{i}.test:{front}/s{i}.xml;\n"
+                 "        cache_turbo_warm_rate 10;\n"
+                 f"        location / {{ proxy_pass http://127.0.0.1:{origin}; }}\n"
+                 "        location /p/ { cache_turbo wz; cache_turbo_key $uri; "
+                 "cache_turbo_valid 60s; "
+                 f"proxy_pass http://127.0.0.1:{origin}; }}\n    }}\n"
+                 for i in range(sites)))
+    pages = sorted(f"/p/{i}/{k}" for i in range(sites) for k in (1, 2))
+    files = {f"s{i}.xml": (
+        '<?xml version="1.0" encoding="UTF-8"?><urlset xmlns='
+        '"http://www.sitemaps.org/schemas/sitemap/0.9">'
+        + "".join(f"<url><loc>http://s{i}.test:{front}/p/{i}/{k}</loc></url>"
+                  for k in (1, 2)) + "</urlset>") for i in range(sites)}
+
+    def busiest(times: list[float]) -> int:
+        times = sorted(times)
+        return max(sum(1 for t in times if start <= t < start + 1.0)
+                   for start in times)
+
+    def front_times(node) -> list[float]:
+        # when each request arrived: $msec is the time it was logged, and
+        # slow answers on a loaded host would bunch those up
+        path = node.root / "front.log"
+        return [float(f[0]) - float(f[1]) for f in
+                (line.split() for line in
+                 (path.read_text().splitlines() if path.exists() else []))]
+
+    def rate_held(node, label: str) -> None:
+        seen = busiest(front_times(node))
+        assert seen <= limit, f"{label}: {seen} crawler requests in one second"
+        seen = busiest([t for t, _ in node.hits()])
+        assert seen <= limit, f"{label}: {seen} origin requests in one second"
+
+    def t1(node):
+        assert node.wait(lambda: len(node.ends()) >= sites, 30), \
+            f"T1: ends {node.ends()}"
+        time.sleep(0.5)
+        end = node.ends()
+        assert len(end) == sites and all(
+            "result=done" in e and "fetched=2 " in e for e in end), \
+            f"T1: ends {end}"
+        assert sorted(node.pages()) == pages, f"T1: pages {node.pages()}"
+        assert len(front_times(node)) == len(node.hits()) == 3 * sites, \
+            f"T1: {len(front_times(node))} requests, {len(node.hits())} at origin"
+        rate_held(node, "T1")
+        node.no_alert()
+
+    _wc_run(ng, "", files, t1, http_extra=extra)
+
+    def t2(node):
+        assert node.wait(lambda: len(front_times(node)) >= 15, 20), \
+            "T2: the first crawl did not get going"
+        os.kill(node.master, signal.SIGHUP)
+
+        def done() -> int:
+            return sum("result=done" in e for e in node.ends())
+
+        assert node.wait(lambda: done() >= sites, 30), f"T2: ends {node.ends()}"
+        time.sleep(0.5)
+        end = node.ends()
+        assert done() == sites and len(end) == 2 * sites, f"T2: ends {end}"
+        assert sorted(set(node.pages())) == pages, f"T2: pages {node.pages()}"
+        assert len({s[0] for s in node.starts()}) == 2, \
+            f"T2: one worker did both crawls: {node.starts()}"
+        rate_held(node, "T2")
+        node.no_alert()
+
+    _wc_run(ng, "", files, t2, http_extra=extra)
 
 
 def test_warm_fetch_anonymous_after_client_cookie(ng: Nginx) -> None:

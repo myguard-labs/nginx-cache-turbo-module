@@ -37,6 +37,11 @@
 #define NGX_HTTP_CACHE_TURBO_CRAWL_OWNER       2  /* renewed */
 #define NGX_HTTP_CACHE_TURBO_CRAWL_OWNER_NEW   3  /* taken just now */
 
+/* ngx_http_cache_turbo_crawl_claim() results */
+#define NGX_HTTP_CACHE_TURBO_CRAWL_GO          0  /* start one request now */
+#define NGX_HTTP_CACHE_TURBO_CRAWL_WAIT        1  /* too soon: ask again */
+#define NGX_HTTP_CACHE_TURBO_CRAWL_LOST        2  /* no longer the owner */
+
 /* Timers compare as a signed ngx_msec_int_t: keep an interval timer within
  * 32 bits on every platform (an interval longer than ~24.8 days re-crawls
  * every ~24.8 days). */
@@ -53,6 +58,10 @@ typedef struct {
     time_t                    expires;     /* renewed by every beat */
     ngx_uint_t                start_gen;   /* generation whose start crawl
                                             * has begun */
+    ngx_msec_t                pace_last;   /* when the last request of any
+                                            * crawl was allowed to start */
+    ngx_msec_t                pace_gap;    /* gap it was allowed with; 0 =
+                                            * no request yet */
 } ngx_http_cache_turbo_crawl_sh_t;
 
 
@@ -110,9 +119,11 @@ typedef struct {
 struct ngx_http_cache_turbo_crawl_s {
     ngx_pool_t                           *pool;
     ngx_http_cache_turbo_crawl_unit_t    *unit;
-    ngx_event_t                           pace;   /* next step (rate) */
+    ngx_event_t                           read;   /* posted: the first step
+                                                   * of a path form */
+    ngx_queue_t                           turn;   /* in crawler->turns while
+                                                   * waiting is set */
     ngx_msec_t                            started;
-    ngx_msec_t                            last_start;  /* last fetch_start */
     ngx_int_t                             budget;  /* warm_max left */
     ngx_array_t                           children;  /* of crawl_url_t */
     ngx_array_t                           pages;     /* of crawl_url_t */
@@ -134,7 +145,8 @@ struct ngx_http_cache_turbo_crawl_s {
     unsigned                              fetching:1;
     unsigned                              reading:1;  /* a path-form read
                                                        * task in flight */
-    unsigned                              paced:1;  /* last_start is set */
+    unsigned                              waiting:1;  /* for its turn to send
+                                                       * a request */
     unsigned                              stop:1;
     unsigned                              source_done:1;
     unsigned                              in_child:1;  /* parsing a child */
@@ -169,6 +181,10 @@ typedef struct {
 typedef struct {
     ngx_http_cache_turbo_crawl_zone_t    *zone;
     ngx_event_t                           beat;
+    ngx_event_t                           pace;   /* the next request */
+    ngx_queue_t                           turns;  /* crawls with a request to
+                                                   * send, first come first
+                                                   * served */
     ngx_uint_t                            nunits;
     ngx_http_cache_turbo_crawl_unit_t    *units;
     unsigned                              owner:1;
@@ -179,6 +195,8 @@ static ngx_int_t ngx_http_cache_turbo_crawl_init_zone(ngx_shm_zone_t *shm_zone,
     void *data);
 static void ngx_http_cache_turbo_crawl_end(ngx_http_cache_turbo_crawl_t *crawl,
     const char *result);
+static void ngx_http_cache_turbo_crawl_stop_all(
+    ngx_http_cache_turbo_crawler_t *crawler, const char *result);
 
 
 /* The private zone tag: its address, never a value. */
@@ -403,7 +421,68 @@ ngx_http_cache_turbo_crawl_lease_step(ngx_http_cache_turbo_crawl_zone_t *zone,
 }
 
 
-/* Locked read before every fetch: still this generation's owner? */
+/* Before every request of any crawl: may it start now? One record for all
+ * sitemaps, so they share one rate, also with the workers of the cycle
+ * before a reload. Ownership is judged under the same lock: once a new cycle
+ * has committed, no old worker gets a request in. gap is the longest gap
+ * among the running crawls; the gap of the previous request still counts, so
+ * a faster crawl cannot cut it short. *wait is set for WAIT. */
+static ngx_uint_t
+ngx_http_cache_turbo_crawl_claim(ngx_http_cache_turbo_crawl_zone_t *zone,
+    ngx_msec_t gap, ngx_msec_t *wait)
+{
+    ngx_uint_t                        rc;
+    ngx_msec_t                        need;
+    ngx_msec_int_t                    left;
+    ngx_http_cache_turbo_crawl_sh_t  *sh;
+
+    sh = zone->rec;
+    *wait = 0;
+
+    /* the cached time can be older than this loop iteration's work */
+    ngx_time_update();
+
+    ngx_shmtx_lock(&zone->slab->mutex);
+
+    if (sh->owner != ngx_pid
+        || sh->owner_gen != zone->generation
+        || sh->generation != zone->generation)
+    {
+        rc = NGX_HTTP_CACHE_TURBO_CRAWL_LOST;
+        goto done;
+    }
+
+    if (sh->pace_gap != 0) {
+        need = ngx_max(gap, sh->pace_gap);
+        left = (ngx_msec_int_t) (sh->pace_last + need - ngx_current_msec);
+
+        if (left > (ngx_msec_int_t) need) {
+            /* the stored time is unusable (the clock went back): wait one
+             * gap from now */
+            sh->pace_last = ngx_current_msec;
+            left = (ngx_msec_int_t) need;
+        }
+
+        if (left > 0) {
+            *wait = (ngx_msec_t) left;
+            rc = NGX_HTTP_CACHE_TURBO_CRAWL_WAIT;
+            goto done;
+        }
+    }
+
+    sh->pace_last = ngx_current_msec;
+    sh->pace_gap = gap;
+    rc = NGX_HTTP_CACHE_TURBO_CRAWL_GO;
+
+done:
+
+    ngx_shmtx_unlock(&zone->slab->mutex);
+
+    return rc;
+}
+
+
+/* Locked read: still this generation's owner? */
 static ngx_uint_t
 ngx_http_cache_turbo_crawl_lease_check(ngx_http_cache_turbo_crawl_zone_t *zone)
 {
@@ -861,8 +940,9 @@ ngx_http_cache_turbo_crawl_parse(ngx_http_cache_turbo_crawl_t *crawl,
 }
 
 
-/* Every loopback fetch of a crawl goes through here: one in flight per
- * crawl, and only while this worker still owns the current lease. */
+/* Every loopback fetch of a crawl goes through here, and only from the
+ * crawl's turn (crawl_pace has claimed the request): one in flight per
+ * crawl. */
 static void
 ngx_http_cache_turbo_crawl_fetch(ngx_http_cache_turbo_crawl_t *crawl,
     ngx_http_cache_turbo_fetch_req_t *req,
@@ -871,14 +951,6 @@ ngx_http_cache_turbo_crawl_fetch(ngx_http_cache_turbo_crawl_t *crawl,
     ngx_http_cache_turbo_crawl_unit_t  *unit;
 
     unit = crawl->unit;
-
-    if (!ngx_http_cache_turbo_crawl_lease_check(
-             ngx_http_cache_turbo_crawler->zone))
-    {
-        crawl->stop = 1;
-        ngx_http_cache_turbo_crawl_end(crawl, "superseded");
-        return;
-    }
 
     if (ngx_http_cache_turbo_fetch_start(unit->cscf, req, handler, crawl)
         != NGX_OK)
@@ -896,21 +968,34 @@ ngx_http_cache_turbo_crawl_fetch(ngx_http_cache_turbo_crawl_t *crawl,
     }
 
     crawl->fetching = 1;
-    crawl->last_start = ngx_current_msec;
-    crawl->paced = 1;
 }
 
 
-/* After every step: end the crawl when nothing is left, else schedule the
- * next fetch no sooner than 1000 / warm_rate ms after the previous
- * fetch_start (posted, never recursive). Pending pages go before the next
+/* Queue the crawl for its next request (posted, never recursive). A crawl
+ * goes to the tail and has one request at a time, so the crawls take turns
+ * and none starves. */
+static void
+ngx_http_cache_turbo_crawl_wait_turn(ngx_http_cache_turbo_crawl_t *crawl)
+{
+    ngx_http_cache_turbo_crawler_t  *crawler;
+
+    crawler = ngx_http_cache_turbo_crawler;
+
+    crawl->waiting = 1;
+    ngx_queue_insert_tail(&crawler->turns, &crawl->turn);
+
+    if (!crawler->pace.timer_set && !crawler->pace.posted) {
+        ngx_post_event(&crawler->pace, &ngx_posted_events);
+    }
+}
+
+
+/* After every step: end the crawl when nothing is left, else queue it for
+ * its next fetch. Pending pages go before the next
  * child; children left once the budget is spent are counted as dropped. */
 static void
 ngx_http_cache_turbo_crawl_next(ngx_http_cache_turbo_crawl_t *crawl)
 {
-    ngx_msec_t      spacing;
-    ngx_msec_int_t  wait;
-
     if (ngx_http_cache_turbo_crawl_exiting()) {
         ngx_http_cache_turbo_crawl_end(crawl, "aborted");
         return;
@@ -932,19 +1017,7 @@ ngx_http_cache_turbo_crawl_next(ngx_http_cache_turbo_crawl_t *crawl)
         return;
     }
 
-    spacing = (ngx_msec_t) (1000 / crawl->unit->lcf->warm_rate);
-    /* Nothing fetched yet: last_start is unset (0), and against a 32-bit
-     * ngx_current_msec past 2^31 the signed difference would be a long wait. */
-    wait = crawl->paced
-           ? (ngx_msec_int_t) (crawl->last_start + spacing - ngx_current_msec)
-           : 0;
-
-    if (wait > 0) {
-        ngx_add_timer(&crawl->pace, (ngx_msec_t) wait);
-
-    } else {
-        ngx_post_event(&crawl->pace, &ngx_posted_events);
-    }
+    ngx_http_cache_turbo_crawl_wait_turn(crawl);
 }
 
 
@@ -1562,12 +1635,10 @@ ngx_http_cache_turbo_crawl_work(ngx_http_cache_turbo_crawl_t *crawl)
 }
 
 
-/* crawl->pace: the posted first step and every paced step after it. */
+/* One step: the source, then one queued fetch at a time. */
 static void
-ngx_http_cache_turbo_crawl_step(ngx_event_t *ev)
+ngx_http_cache_turbo_crawl_step(ngx_http_cache_turbo_crawl_t *crawl)
 {
-    ngx_http_cache_turbo_crawl_t  *crawl = ev->data;
-
     if (ngx_http_cache_turbo_crawl_exiting()) {
         ngx_http_cache_turbo_crawl_end(crawl, "aborted");
         return;
@@ -1586,6 +1657,85 @@ ngx_http_cache_turbo_crawl_step(ngx_event_t *ev)
     }
 
     ngx_http_cache_turbo_crawl_work(crawl);
+}
+
+
+/* crawl->read: a path form reads its sitemap from disk, which is no request
+ * and waits for no turn. */
+static void
+ngx_http_cache_turbo_crawl_read_first(ngx_event_t *ev)
+{
+    ngx_http_cache_turbo_crawl_step(ev->data);
+}
+
+
+/* The gap between two requests: that of the lowest cache_turbo_warm_rate
+ * among the crawls running now, rounded up so the rate is never exceeded. */
+static ngx_msec_t
+ngx_http_cache_turbo_crawl_gap(ngx_http_cache_turbo_crawler_t *crawler)
+{
+    ngx_int_t   rate;
+    ngx_uint_t  i;
+
+    rate = NGX_HTTP_CACHE_TURBO_WARM_RATE_CEILING;
+
+    for (i = 0; i < crawler->nunits; i++) {
+        if (crawler->units[i].crawl != NULL) {
+            rate = ngx_min(rate, crawler->units[i].lcf->warm_rate);
+        }
+    }
+
+    return (ngx_msec_t) ((1000 + rate - 1) / rate);
+}
+
+
+/* crawler->pace: give the first waiting crawl its turn, or come back when
+ * the next request may start. */
+static void
+ngx_http_cache_turbo_crawl_pace(ngx_event_t *ev)
+{
+    ngx_http_cache_turbo_crawler_t  *crawler = ev->data;
+
+    ngx_uint_t                     rc;
+    ngx_msec_t                     wait;
+    ngx_queue_t                   *q;
+    ngx_http_cache_turbo_crawl_t  *crawl;
+
+    if (ngx_http_cache_turbo_crawl_exiting()) {
+        ngx_http_cache_turbo_crawl_stop_all(crawler, "aborted");
+        return;
+    }
+
+    if (ngx_queue_empty(&crawler->turns)) {
+        return;
+    }
+
+    rc = ngx_http_cache_turbo_crawl_claim(crawler->zone,
+                                          ngx_http_cache_turbo_crawl_gap(
+                                              crawler),
+                                          &wait);
+
+    if (rc == NGX_HTTP_CACHE_TURBO_CRAWL_WAIT) {
+        ngx_add_timer(ev, wait);
+        return;
+    }
+
+    q = ngx_queue_head(&crawler->turns);
+    crawl = ngx_queue_data(q, ngx_http_cache_turbo_crawl_t, turn);
+    ngx_queue_remove(q);
+    crawl->waiting = 0;
+
+    if (rc == NGX_HTTP_CACHE_TURBO_CRAWL_LOST) {
+        crawl->stop = 1;
+        ngx_http_cache_turbo_crawl_end(crawl, "superseded");
+
+    } else {
+        ngx_http_cache_turbo_crawl_step(crawl);
+    }
+
+    if (!ngx_queue_empty(&crawler->turns) && !ev->posted) {
+        ngx_post_event(ev, &ngx_posted_events);
+    }
 }
 
 
@@ -1625,10 +1775,9 @@ ngx_http_cache_turbo_crawl_start(ngx_http_cache_turbo_crawl_unit_t *unit,
     crawl->budget = unit->lcf->warm_max;
     crawl->doc = unit->sm->value;
 
-    crawl->pace.handler = ngx_http_cache_turbo_crawl_step;
-    crawl->pace.data = crawl;
-    crawl->pace.log = ngx_cycle->log;
-    crawl->pace.cancelable = 1;
+    crawl->read.handler = ngx_http_cache_turbo_crawl_read_first;
+    crawl->read.data = crawl;
+    crawl->read.log = ngx_cycle->log;
 
     unit->crawl = crawl;
 
@@ -1639,7 +1788,11 @@ ngx_http_cache_turbo_crawl_start(ngx_http_cache_turbo_crawl_unit_t *unit,
                   ngx_http_cache_turbo_crawler->zone->generation);
 
     /* posted: the source step never runs inside the timer that started it */
-    ngx_post_event(&crawl->pace, &ngx_posted_events);
+    if (unit->sm->url) {
+        ngx_http_cache_turbo_crawl_wait_turn(crawl);
+    } else {
+        ngx_post_event(&crawl->read, &ngx_posted_events);
+    }
 
     return;
 
@@ -1666,11 +1819,11 @@ ngx_http_cache_turbo_crawl_end(ngx_http_cache_turbo_crawl_t *crawl,
     unit = crawl->unit;
     unit->crawl = NULL;
 
-    if (crawl->pace.timer_set) {
-        ngx_del_timer(&crawl->pace);
+    if (crawl->waiting) {
+        ngx_queue_remove(&crawl->turn);
     }
-    if (crawl->pace.posted) {
-        ngx_delete_posted_event(&crawl->pace);
+    if (crawl->read.posted) {
+        ngx_delete_posted_event(&crawl->read);
     }
 
     ngx_log_error(NGX_LOG_NOTICE, ngx_cycle->log, 0,
@@ -1985,6 +2138,12 @@ ngx_http_cache_turbo_crawl_init_process(ngx_cycle_t *cycle)
     crawler->beat.log = cycle->log;
     crawler->beat.cancelable = 1;
 
+    ngx_queue_init(&crawler->turns);
+    crawler->pace.handler = ngx_http_cache_turbo_crawl_pace;
+    crawler->pace.data = crawler;
+    crawler->pace.log = cycle->log;
+    crawler->pace.cancelable = 1;
+
     ngx_http_cache_turbo_crawler = crawler;
     ngx_add_timer(&crawler->beat, NGX_HTTP_CACHE_TURBO_WARM_CRAWL_FIRST_DELAY);
 
@@ -2034,6 +2193,12 @@ ngx_http_cache_turbo_crawl_exit_process(void)
 
     if (crawler->beat.timer_set) {
         ngx_del_timer(&crawler->beat);
+    }
+    if (crawler->pace.timer_set) {
+        ngx_del_timer(&crawler->pace);
+    }
+    if (crawler->pace.posted) {
+        ngx_delete_posted_event(&crawler->pace);
     }
 
     ngx_http_cache_turbo_crawl_stop_all(crawler, "aborted");
