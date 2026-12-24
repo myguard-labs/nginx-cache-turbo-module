@@ -6,6 +6,7 @@ import importlib
 import io
 import json
 import os
+import random
 import re
 import shutil
 import signal
@@ -223,10 +224,29 @@ def _free_port():
         return sock.getsockname()[1]
 
 
+def _local_ports():
+    return map(int, Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split())
+
+
+def _band_ports(count):
+    """First ports above the workflow bands, and those of them outside the kernel's range."""
+    first, last = _local_ports()
+    width = 64 * (count - 1)
+    every = range(24000, 65536 - width)
+    return every, [port for port in every if port + width < first or port > last]
+
+
 def _free_bands(count):
-    """A port that is free together with the same port of the next count - 1 groups."""
+    """A port that is free together with the same port of the next count - 1 groups.
+
+    The run binds these ports only later. They come from outside the range the
+    kernel hands out, so that no bind(0) or connect() gets one in between. A
+    host whose range leaves no room gets any free band.
+    """
+    every, outside = _band_ports(count)
+    ports = outside or every
     for _ in range(100):
-        port = _free_port()
+        port = random.choice(ports)
         try:
             with contextlib.ExitStack() as stack:
                 for index in range(count):
@@ -235,6 +255,18 @@ def _free_bands(count):
             continue
         return port
     raise RuntimeError(f"no free ports for {count} groups")
+
+
+class FreeBands(unittest.TestCase):
+    def test_no_band_port_is_one_the_kernel_hands_out(self):
+        first, last = _local_ports()
+        for count in (3, 4):
+            if not _band_ports(count)[1]:
+                self.skipTest("the kernel's port range leaves no room for the bands")
+            for _ in range(20):
+                port = _free_bands(count)
+                for index in range(count):
+                    self.assertNotIn(port + 64 * index, range(first, last + 1))
 
 
 def _require_redis_tls():

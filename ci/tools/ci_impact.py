@@ -105,15 +105,20 @@ def select(event, base, head, merge):
         raise ValueError("a pull_request needs full base, head and merge commit SHAs")
     # The source branch need not contain a rename made on the base branch.
     # Classify the merged paths that the jobs actually test, and verify that
-    # the checkout is the event commit of exactly this base and PR head.
+    # the checkout is the event commit of this PR head on the base branch. The
+    # event can name an older base commit than the one GitHub merged onto; the
+    # change under test is the difference to the latter.
     checkout = subprocess.check_output(
         ["git", "show", "-s", "--format=%H %P", "HEAD", "--"], text=True
     ).split()
-    if checkout != [merge, base, head]:
+    if (len(checkout) != 3 or checkout[::2] != [merge, head]
+            or (checkout[1] != base and subprocess.run(
+                ["git", "merge-base", "--is-ancestor", base, checkout[1]],
+                check=False).returncode != 0)):
         raise ValueError("checkout is not the event merge of the PR base and head")
     # Do not let rename detection hide the previous location of a consumer.
     diff = subprocess.check_output(
-        ["git", "diff", "--name-only", "--no-renames", "-z", base, merge, "--"]
+        ["git", "diff", "--name-only", "--no-renames", "-z", checkout[1], merge, "--"]
     )
     selected = set()
     for path in diff.split(b"\0")[:-1]:
