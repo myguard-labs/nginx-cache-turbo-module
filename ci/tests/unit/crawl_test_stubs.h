@@ -82,6 +82,12 @@ ngx_http_cache_turbo_shm_init_module(ngx_cycle_t *cycle)
 
 
 void
+ngx_http_cache_turbo_shm_bg_init_process(ngx_cycle_t *cycle)
+{
+    (void) cycle;
+}
+
+void
 ngx_http_cache_turbo_exit_process(ngx_cycle_t *cycle)
 {
     TEST_UNREACHED("exit_process");

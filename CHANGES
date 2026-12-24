@@ -1,5 +1,17 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Bugfix: a client that read a stale page slowly kept a slot of
+       cache_turbo_background_update_max until it had read the whole answer.
+       The slot is now free as soon as the background refresh ends, and the
+       refresh is counted at that moment.
+
+    *) Bugfix: a worker process that died during a background refresh kept
+       its slot until nginx was restarted. The slot now comes back.
+
+    *) Bugfix: a background refresh refused by the cap kept the page's lock,
+       so the page was not refreshed again until cache_turbo_lock_ttl ran
+       out. The lock is now given back.
+
     *) Bugfix: a client connection could stop answering after a stale page
        was served, when the background refresh of that page ended in another
        location (error_page or X-Accel-Redirect). The answer of such a

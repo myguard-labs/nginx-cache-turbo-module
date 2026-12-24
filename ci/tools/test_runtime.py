@@ -552,6 +552,12 @@ def run_all(ng: Nginx, origin: Origin,
         test_refresh_redirect_http2(ng)
         test_refresh_redirect_burst(ng)
         test_refresh_ssi_page_keeps_include(ng)
+        test_refresh_slot_slow_client(ng)
+        test_refresh_slot_slow_client_http2(ng)
+        test_refresh_slot_worker_killed(ng)
+        test_refresh_refused_gives_lease_back(ng)
+        test_refresh_declined_304_gives_lease_back(ng)
+        test_refresh_slot_covers_error_page(ng)
         test_swr_refresh_injects_stored_validators(ng, origin)  # P1-4
         test_swr_refresh_no_validator_stays_unconditional(ng, origin)  # P1-4
         test_swr_refresh_304_keeps_entry_and_serves_it(ng, origin)  # P1-4 safety
@@ -610,6 +616,7 @@ def run_all(ng: Nginx, origin: Origin,
         test_autotune_insufficient_data(ng, origin)
         test_autotune_churn_disqualifies(ng, origin)
         if redis is not None:
+            test_refresh_refused_gives_redis_lock_back(ng, redis)
             test_l2_write_through(ng, origin, redis)
             test_l2_abort_fixture_parks(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
             test_l2_abort_redis_get_http1_rst_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF

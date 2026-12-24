@@ -4960,60 +4960,49 @@ ngx_http_cache_turbo_warm_rebuild_headers(ngx_http_request_t *sr,
     }
 }
 
-/* P3-7: cleanup record for the zone-wide bg_inflight decrement. Lives in
- * sr->pool (the SUBREQUEST's own pool, not r->pool) so it runs exactly once
- * when the subrequest's request object is freed -- whether that happens
- * because the subrequest ran to completion or because one of warm_one()'s
- * own failure arms below tears it down early. This is deliberately NOT a
- * decrement keyed to warm_one()'s return value: ngx_http_subrequest()
- * already posted the subrequest by the time any of those arms can fail, so
- * a return-value decrement would never run on those paths and would leak
- * the counter -- see the bg_inflight field comment in module.h. */
+/* What a warm subrequest gives back when it ends: its refresh slot (P3-7) and
+ * its refresh outcome (CT-STATS-OUTCOMES-STORE-REFRESH). One record per
+ * subrequest, reachable two ways:
+ *   - warm_done(), when the subrequest is finalized for the last time;
+ *   - the pool cleanup, for a subrequest that never gets that far.
+ * The pool belongs to the client request (nginx gives a subrequest its
+ * parent's pool), so the cleanup alone would hold the slot until the client has
+ * read its whole answer. warm_settle() clears what it gave back, so the second
+ * caller finds nothing. */
 typedef struct {
+    ngx_http_post_subrequest_t    ps;
     ngx_http_cache_turbo_zone_t  *z;
-} ngx_http_cache_turbo_bginflight_cln_t;
+    ngx_http_cache_turbo_ctx_t   *wctx;    /* set when the outcome is tracked */
+    unsigned                      slot:1;  /* holds a refresh slot            */
+} ngx_http_cache_turbo_warm_rec_t;
 
+/* Success means the subrequest stored or freshened its entry (refresh_outcome
+ * set in the filters); anything else -- a 5xx (even one negative caching
+ * stored), transport failure, refused or failed store, a 304 with nothing to
+ * freshen, an unfinished body -- is a failure. */
 static void
-ngx_http_cache_turbo_bginflight_cleanup(void *data)
+ngx_http_cache_turbo_warm_settle(void *data)
 {
-    ngx_http_cache_turbo_bginflight_cln_t  *c = data;
+    ngx_http_cache_turbo_warm_rec_t  *rec = data;
+    ngx_http_cache_turbo_ctx_t       *wctx;
 
-    (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(c->z)->bg_inflight, -1);
-}
-
-/* CT-STATS-OUTCOMES-STORE-REFRESH: exactly-once terminal for a background
- * refresh. Armed in sr->pool for every non-admin warm subrequest once its
- * ctx exists, whatever background_update_max says, so it runs exactly once
- * when the subrequest's request object is freed -- after completion, after
- * a warm_one() failure arm that left the posted subrequest live, or on
- * cancellation/worker stop. Pool cleanups run before the pool's memory is
- * released, so the wctx (also in sr->pool) is still readable here. Success
- * means the subrequest stored or freshened its entry (refresh_outcome set in
- * the filters); anything else -- a 5xx (even one negative caching stored),
- * transport failure, refused or failed store, a 304 with nothing to freshen,
- * an unfinished body -- is a failure.
- * A warm_one() that fails before the subrequest exists arms nothing and is
- * neither (A6). */
-typedef struct {
-    ngx_http_cache_turbo_zone_t  *z;
-    ngx_http_cache_turbo_ctx_t   *wctx;
-} ngx_http_cache_turbo_refresh_cln_t;
-
-static void
-ngx_http_cache_turbo_refresh_outcome_cleanup(void *data)
-{
-    ngx_http_cache_turbo_refresh_cln_t  *c = data;
-
-    if (!c->wctx->refresh_tracked) {
-        return;
+    if (rec->slot) {
+        rec->slot = 0;
+        ngx_http_cache_turbo_shm_bg_release(rec->z);
     }
 
-    if (c->wctx->refresh_outcome == 1) {
+    wctx = rec->wctx;
+    if (wctx == NULL) {
+        return;
+    }
+    rec->wctx = NULL;
+
+    if (wctx->refresh_outcome == 1) {
         (void) ngx_atomic_fetch_add(
-                   &ngx_http_cache_turbo_zone_sh(c->z)->refresh_successes, 1);
+                   &ngx_http_cache_turbo_zone_sh(rec->z)->refresh_successes, 1);
     } else {
         (void) ngx_atomic_fetch_add(
-                   &ngx_http_cache_turbo_zone_sh(c->z)->refresh_failures, 1);
+                   &ngx_http_cache_turbo_zone_sh(rec->z)->refresh_failures, 1);
     }
 }
 
@@ -5133,26 +5122,36 @@ ngx_http_cache_turbo_warm_inject_validators(ngx_http_request_t *sr,
     wctx->refresh_conditional = (rc == NGX_OK);
 }
 
-/* Marks a warm subrequest for its whole life. An internal redirect (error_page,
- * X-Accel-Redirect, a named location) clears r->ctx but keeps
- * r->post_subrequest, so the body filter can still tell it is ours. */
+/* Runs on every finalize of a warm subrequest and also marks it as ours: an
+ * internal redirect (error_page, X-Accel-Redirect, a named location) clears
+ * r->ctx but keeps r->post_subrequest.
+ *
+ * nginx finalizes a request again after a status it answers with an error page,
+ * and that page may come from the origin, so the slot is kept until a finalize
+ * that nothing follows. An error ends the client request as well; its pool
+ * cleanup then settles, after nginx has closed the upstream connection. */
 static ngx_int_t
 ngx_http_cache_turbo_warm_done(ngx_http_request_t *r, void *data, ngx_int_t rc)
 {
-    (void) r;
-    (void) data;
+    if (rc == NGX_ERROR
+        || rc >= NGX_HTTP_SPECIAL_RESPONSE
+        || rc == NGX_HTTP_CREATED
+        || rc == NGX_HTTP_NO_CONTENT
+        || r->connection->error)
+    {
+        return rc;
+    }
+
+    ngx_http_cache_turbo_warm_settle(data);
 
     return rc;
 }
 
-static ngx_http_post_subrequest_t  ngx_http_cache_turbo_warm_mark = {
-    ngx_http_cache_turbo_warm_done, NULL
-};
-
 ngx_uint_t
 ngx_http_cache_turbo_is_warm(ngx_http_request_t *r)
 {
-    return r->post_subrequest == &ngx_http_cache_turbo_warm_mark;
+    return r->post_subrequest != NULL
+           && r->post_subrequest->handler == ngx_http_cache_turbo_warm_done;
 }
 
 
@@ -5167,8 +5166,7 @@ ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
     ngx_http_cache_turbo_loc_conf_t        *clcf;
     ngx_http_cache_turbo_zone_t            *z;
     ngx_pool_cleanup_t                     *cln;
-    ngx_http_cache_turbo_bginflight_cln_t  *cc;
-    ngx_http_cache_turbo_refresh_cln_t     *oc;
+    ngx_http_cache_turbo_warm_rec_t        *rec;
     ngx_list_part_t                        *part;
     ngx_table_elt_t                        *warm_headers;
     ngx_uint_t                              warm_header_cap;
@@ -5189,30 +5187,6 @@ ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
         z = NULL;
     }
 
-    /* P3-7: zone-wide cap on concurrent background-refresh subrequests.
-     * 0 (the default) is the "unlimited" sentinel -- preserves the ungated
-     * behaviour that shipped before this directive existed, so an operator
-     * who has not read about the new knob sees no change. A nonzero cap
-     * checks-and-increments the atomic; if the zone is already at the cap
-     * this call refuses to fire and the caller's stale copy is served
-     * without a regen (the same outcome as a peer already holding the
-     * per-key single-flight lock -- no new failure mode). Checked BEFORE
-     * ngx_http_subrequest(): unlike the failure arms below, refusing here
-     * costs nothing to unwind because nothing has been posted yet. */
-    if (z != NULL && clcf->background_update_max != 0) {
-        for ( ;; ) {
-            ngx_atomic_uint_t  cur = *(volatile ngx_atomic_uint_t *)
-                                          &ngx_http_cache_turbo_zone_sh(z)->bg_inflight;
-
-            if (cur >= (ngx_atomic_uint_t) clcf->background_update_max) {
-                return NGX_DECLINED;
-            }
-            if (ngx_atomic_cmp_set(&ngx_http_cache_turbo_zone_sh(z)->bg_inflight, cur, cur + 1)) {
-                break;
-            }
-        }
-    }
-
     /* Reserve the complete private warm-header list BEFORE posting the
      * subrequest. Once ngx_http_subrequest() succeeds it cannot be cancelled;
      * an allocation failure after that point must never leave the live sr with
@@ -5227,11 +5201,6 @@ ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
                 > NGX_MAX_SIZE_T_VALUE / sizeof(ngx_table_elt_t)
                   - part->nelts)
             {
-                if (z != NULL && clcf->background_update_max != 0) {
-                    (void) ngx_atomic_fetch_add(
-                               &ngx_http_cache_turbo_zone_sh(z)->bg_inflight,
-                               -1);
-                }
                 return NGX_ERROR;
             }
 
@@ -5242,21 +5211,40 @@ ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
     warm_headers = ngx_palloc(r->pool,
                        warm_header_cap * sizeof(ngx_table_elt_t));
     if (warm_headers == NULL) {
-        if (z != NULL && clcf->background_update_max != 0) {
-            (void) ngx_atomic_fetch_add(
-                       &ngx_http_cache_turbo_zone_sh(z)->bg_inflight, -1);
-        }
         return NGX_ERROR;
     }
 
-    if (ngx_http_subrequest(r, uri, args->len ? args : NULL, &sr,
-                            &ngx_http_cache_turbo_warm_mark,
+    /* The record exists before the slot is taken and before the subrequest is
+     * posted, so no failure below can lose a slot. */
+    cln = ngx_pool_cleanup_add(r->pool,
+                               sizeof(ngx_http_cache_turbo_warm_rec_t));
+    if (cln == NULL) {
+        return NGX_ERROR;
+    }
+    rec = cln->data;
+    ngx_memzero(rec, sizeof(ngx_http_cache_turbo_warm_rec_t));
+    rec->ps.handler = ngx_http_cache_turbo_warm_done;
+    rec->ps.data = rec;
+    rec->z = z;
+    cln->handler = ngx_http_cache_turbo_warm_settle;
+
+    /* P3-7: zone-wide cap on concurrent background-refresh subrequests.
+     * 0 (the default) is the "unlimited" sentinel. At the cap nothing is
+     * posted: the caller's stale copy is served without a regen. */
+    if (z != NULL && clcf->background_update_max != 0) {
+        if (ngx_http_cache_turbo_shm_bg_acquire(z,
+                (ngx_uint_t) clcf->background_update_max) != NGX_OK)
+        {
+            return NGX_DECLINED;
+        }
+        rec->slot = 1;
+    }
+
+    if (ngx_http_subrequest(r, uri, args->len ? args : NULL, &sr, &rec->ps,
                             NGX_HTTP_SUBREQUEST_BACKGROUND)
         != NGX_OK)
     {
-        if (z != NULL && clcf->background_update_max != 0) {
-            (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->bg_inflight, -1);
-        }
+        ngx_http_cache_turbo_warm_settle(rec);
         return NGX_ERROR;
     }
 
@@ -5267,29 +5255,6 @@ ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
     ngx_http_cache_turbo_warm_rebuild_headers(sr, warm_headers,
                                                warm_header_cap, clcf->admin);
 
-    /* Arm the bg_inflight decrement on the SUBREQUEST's pool, immediately
-     * after the subrequest is posted and before anything else that can fail.
-     * From this point on the subrequest is live and will eventually free
-     * sr->pool no matter which return path below is taken, so the cleanup is
-     * the only decrement site that cannot be skipped by an early return. */
-    if (z != NULL && clcf->background_update_max != 0) {
-        cln = ngx_pool_cleanup_add(sr->pool,
-                  sizeof(ngx_http_cache_turbo_bginflight_cln_t));
-        if (cln == NULL) {
-            /* Cannot arm the cleanup: undo the increment now, since nothing
-             * else will. The subrequest itself still runs (unthrottled by
-             * this cap for its remaining lifetime) rather than being torn
-             * down -- ngx_http_subrequest() has already posted it and it
-             * cannot be unwound, same rationale as the ctx-alloc failure
-             * below. */
-            (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->bg_inflight, -1);
-        } else {
-            cln->handler = ngx_http_cache_turbo_bginflight_cleanup;
-            cc = cln->data;
-            cc->z = z;
-        }
-    }
-
     /* Seed the ctx FIRST, before anything below that can fail. A background
      * subrequest cannot be unwound once ngx_http_subrequest() has posted it, so
      * an early return here leaves `sr` live but ctx-less -- its body is still
@@ -5297,10 +5262,8 @@ ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
      * Allocating the ctx up front means every failure arm below leaves a
      * subrequest that still stores its response.
      *
-     * P3-7: NOTE this and the injected failure below are exactly the "return
-     * before the subrequest completes" arms the bg_inflight decrement must
-     * survive -- the cleanup armed above already covers them; nothing here
-     * touches the counter. */
+     * P3-7: the slot survives this and the injected failure below: the record
+     * above gives it back when the subrequest ends. */
     wctx = ngx_pcalloc(sr->pool, sizeof(ngx_http_cache_turbo_ctx_t));
     if (wctx == NULL) {
         return NGX_HTTP_CACHE_TURBO_WARM_POSTED_ERROR;
@@ -5308,21 +5271,11 @@ ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
     wctx->warm = 1;
     ngx_http_set_ctx(sr, wctx, ngx_http_cache_turbo_module);
 
-    /* CT-STATS-OUTCOMES-STORE-REFRESH: arm the always-on refresh outcome
-     * cleanup now that the ctx exists and before the failure arms below, so
-     * a live subrequest is always counted exactly once. Admin warms are
-     * operator work, not traffic health, and are never tracked (A7). An
-     * allocation failure here only loses this one sample. */
+    /* CT-STATS-OUTCOMES-STORE-REFRESH: from here a live refresh is counted
+     * exactly once. Admin warms are operator work, not traffic health, and are
+     * never tracked (A7). */
     if (z != NULL && !clcf->admin) {
-        cln = ngx_pool_cleanup_add(sr->pool,
-                  sizeof(ngx_http_cache_turbo_refresh_cln_t));
-        if (cln != NULL) {
-            wctx->refresh_tracked = 1;
-            cln->handler = ngx_http_cache_turbo_refresh_outcome_cleanup;
-            oc = cln->data;
-            oc->z = z;
-            oc->wctx = wctx;
-        }
+        rec->wctx = wctx;
     }
 
     /* P5-6: hand the caller the subrequest's ctx so a specialised warm (the

@@ -924,6 +924,15 @@ typedef struct {
 #define NGX_HTTP_CACHE_TURBO_REACH_ORIGIN     2
 #define NGX_HTTP_CACHE_TURBO_REACH_BACKENDS   3
 
+/* One worker's refresh slots (shctx bg_owners[]). */
+#define NGX_HTTP_CACHE_TURBO_BG_OWNERS  128
+
+typedef struct {
+    ngx_pid_t                pid;
+    int32_t                  process;       /* its ngx_process_slot */
+    uint32_t                 count;         /* slots held; 0 = entry is free */
+} ngx_http_cache_turbo_bg_owner_t;
+
 /* Shared-owned slot; exact identity bytes follow this allocation. The slot
  * and its bytes never move, reset or recycle while the mapping lives. */
 typedef struct {
@@ -1039,18 +1048,8 @@ typedef struct ngx_http_cache_turbo_shctx_s {
      * concurrent origin requests, invisible to per-key metrics because each
      * key is still correctly single-flighted.
      *
-     * ⚠ Incremented in ngx_http_cache_turbo_warm_one() only after the cap
-     * check passes and ngx_http_subrequest() has posted the subrequest.
-     * Decremented ONLY by a pool cleanup registered on the subrequest's OWN
-     * pool (sr->pool), never by a return-value check at the call site: once
-     * ngx_http_subrequest() succeeds, warm_one() has several early-return
-     * failure arms (anonymize failure, ctx alloc failure) that leave the
-     * subrequest posted and running while returning NGX_ERROR to the caller.
-     * A decrement keyed to warm_one()'s return value would never fire on
-     * those arms and would leak the counter — permanently wedging background
-     * refresh for the whole zone once bg_inflight saturates
-     * background_update_max. The cleanup fires exactly once, whether the
-     * subrequest finishes cleanly or one of those arms tears it down early. */
+     * The sum of bg_owners[] below, written under the zone mutex on every
+     * change there and read without it. */
     ngx_atomic_t             bg_inflight;
 
     /* L2 (Redis or memcached) outcome counters (v12): incremented on an L1
@@ -1662,6 +1661,14 @@ typedef struct ngx_http_cache_turbo_shctx_s {
      * field, so it costs nothing in a production build. */
     ngx_atomic_t             test_hash_crc32_mismatch;
 #endif
+
+    /* P3-7: refresh slots by worker, under the zone mutex. A slot needs an
+     * owner because a killed worker runs no cleanup: its slots are free again
+     * once its process is gone. Old and new workers of a reload share the
+     * table, each with its own entry, so an old worker keeps its slots while it
+     * finishes. An entry with count 0 is free. */
+    ngx_http_cache_turbo_bg_owner_t  bg_owners[NGX_HTTP_CACHE_TURBO_BG_OWNERS];
+    time_t                   bg_reaped;     /* last look for dead owners */
 
     /* PERF-AUD2-12: this struct is allocated ONCE per zone by a single
      * ngx_slab_alloc() in _shm_init_zone() (never persisted across a
@@ -2841,8 +2848,8 @@ typedef struct {
      * fail deterministically (module.c), so a test can exercise the
      * "subrequest posted, ctx already seeded, then an early NGX_ERROR
      * return before the subrequest completes" hazard that makes the
-     * bg_inflight decrement pool-cleanup-based rather than
-     * return-value-based -- see the bg_inflight field comment in module.h.
+     * refresh slot come back when the subrequest ends rather than by
+     * warm_one()'s return value.
      * Deliberately NOT the earlier ctx-alloc arm: forcing THAT
      * reintroduces the ctx-less "body forwarded, main->count never
      * dropped" hang s84 already fixed (see the ctx-alloc comment in
@@ -2967,12 +2974,9 @@ typedef struct {
     /* CT-STATS-OUTCOMES-STORE-REFRESH: store_counted latches the zone
      * `stores` bump in body_filter_store_tail so a repeated last-buffer pass
      * cannot count one object twice. refresh_outcome (warm ctx only) is 1
-     * once the warm subrequest stored or freshened its entry, 0 otherwise;
-     * refresh_tracked marks a warm ctx whose outcome warm_one()'s pool
-     * cleanup counts (0 for an admin warm, A7). */
+     * once the warm subrequest stored or freshened its entry, 0 otherwise. */
     unsigned                 store_counted:1;
     unsigned                 refresh_outcome:2;
-    unsigned                 refresh_tracked:1;
     unsigned                 refresh_conditional:1; /* warm: validator sent  */
     /* CT-STATS-OUTCOMES-L2: l2_backoff_skipped is the driver's out-channel
      * from a synchronous backend->get() NGX_DECLINED: set by redis_get /
@@ -3080,6 +3084,10 @@ typedef struct {
      * ours. Every unstub() and every adoption compares it under the zone mutex.
      * 0 when this ctx never won (or inherited nothing). */
     uint64_t                 cold_owner;
+    /* Token of the lease this request took on a stale entry to refresh it. A
+     * refresh that was not started, or whose 304 renewed nothing, gives the
+     * lease back with it. */
+    uint64_t                 swr_owner;
     /* CTXRDR-ADOPT-LEASE (cross-node resume): claim() issues the L1 lease
      * token BEFORE the cross-node NX lock fires and the request parks
      * (NGX_AGAIN) waiting for the Redis reply. The claim_owner that carried
@@ -3574,6 +3582,18 @@ ngx_uint_t ngx_http_cache_turbo_shm_sketch_estimate(
  * holder's. Pass the ctx's cold_owner; 0 never matches a live lease. */
 void ngx_http_cache_turbo_shm_unstub(ngx_http_cache_turbo_zone_t *z,
     u_char *key_hash, uint32_t hash, uint64_t owner);
+
+/* P3-7 refresh slots (cache_turbo_background_update_max). bg_full() needs the
+ * zone mutex held; the others take it. bg_acquire() returns NGX_OK with one slot
+ * taken for this worker, or NGX_DECLINED; each NGX_OK needs one bg_release() from
+ * the same worker. bg_init_process() frees what a dead worker left behind in
+ * this process slot. */
+ngx_uint_t ngx_http_cache_turbo_shm_bg_full(ngx_http_cache_turbo_zone_t *z,
+    ngx_uint_t max);
+ngx_int_t ngx_http_cache_turbo_shm_bg_acquire(ngx_http_cache_turbo_zone_t *z,
+    ngx_uint_t max);
+void ngx_http_cache_turbo_shm_bg_release(ngx_http_cache_turbo_zone_t *z);
+void ngx_http_cache_turbo_shm_bg_init_process(ngx_cycle_t *cycle);
 
 /* CTXRDR-ADOPT-LEASE: does `owner` still hold the live single-flight lease for
  * this key? Checked under the zone mutex against node->refresh_owner, so the

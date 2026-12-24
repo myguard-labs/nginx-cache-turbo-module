@@ -71,6 +71,10 @@ ci/tests/unit/test_l2_backoff
 ci/tests/unit/test_breaker_retry
 ci/tests/unit/test_breaker_retry.san
 ci/tests/unit/generated_breaker_retry.inc
+ci/tests/unit/test_bg_slots
+ci/tests/unit/test_bg_slots.san
+ci/tests/unit/generated_bg_slots.inc
+ci/tests/unit/generated_bg_types.inc
 ci/tests/unit/test_access_marker_resolve
 ci/tests/unit/generated_access_marker_resolve.inc
 ci/tests/unit/test_marker_store_key

@@ -37,6 +37,7 @@ typedef uintptr_t ngx_uint_t;
 typedef uintptr_t ngx_msec_t;
 typedef intptr_t ngx_int_t;
 typedef intptr_t ngx_flag_t;
+typedef int ngx_pid_t;
 typedef struct { size_t len; u_char *data; } ngx_str_t;
 #define NGX_OK 0
 #define NGX_ERROR -1

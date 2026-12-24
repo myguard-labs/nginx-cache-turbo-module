@@ -1522,10 +1522,10 @@ release:
  * The request that served stale took both leases, so its ctx has the key the
  * entry was found under (the variant key with auto-Vary) and the L2 lock owner.
  *
- * On an already marked generation only the L2 lock of a conditional refresh is
- * released: that refresh overlapped the one that set the mark, and its lock
- * would block the unconditional refresh. After an unconditional one both leases
- * stay and throttle the origin.
+ * On an already marked generation a conditional refresh still releases its own
+ * leases: it overlapped the one that set the mark, and they would block the
+ * unconditional refresh. After an unconditional one both leases stay and
+ * throttle the origin.
  *
  * The L2 release is sent before the L1 lease is cleared, so that the next L1
  * winner is less likely to lose the NX to it. Redis does not order the two
@@ -1555,7 +1555,7 @@ ngx_http_cache_turbo_304_declined(ngx_http_request_t *r,
     ngx_http_cache_turbo_l2_unlock_failed(pclcf, pctx);
     ngx_http_cache_turbo_shm_decline_renewal(pclcf->shm_zone->data,
         pctx->key_hash, ngx_crc32_short(pctx->key_hash, 32),
-        ctx->refresh_blob);
+        ctx->refresh_blob, pctx->swr_owner);
 }
 
 
@@ -1587,7 +1587,7 @@ ngx_http_cache_turbo_header_filter_freshen_304(ngx_http_request_t *r,
 
             /* CT-STATS-OUTCOMES-STORE-REFRESH: a warm subrequest that
              * freshened the resident entry is a successful background
-             * refresh; warm_one()'s outcome cleanup counts it once. */
+             * refresh; warm_settle() counts it once. */
             if (ctx->warm) {
                 ctx->refresh_outcome = 1;
             }
@@ -3877,7 +3877,7 @@ ngx_http_cache_turbo_body_filter_store_tail(ngx_http_request_t *r,
      * succeeded and any auto-Vary varidx rollback has already returned above.
      * store_counted keeps a repeated last-buffer pass on the same ctx from
      * counting the object twice. A warm subrequest that stored its object
-     * marks the background refresh successful for warm_one()'s cleanup,
+     * marks the background refresh successful for warm_settle(),
      * unless the origin answered 5xx: a negatively cached 5xx still counts
      * as a store, but the refresh itself failed. */
     if (stored) {

@@ -19,6 +19,7 @@ typedef uintptr_t ngx_atomic_uint_t;
 typedef intptr_t ngx_atomic_int_t;
 typedef volatile ngx_atomic_uint_t ngx_atomic_t;
 typedef uintptr_t ngx_msec_t;
+typedef int ngx_pid_t;
 typedef struct { int unused; } ngx_log_t;
 typedef struct { size_t len; u_char *data; } ngx_str_t;
 typedef struct { void *elts; ngx_uint_t nelts; } ngx_array_t;

@@ -107,9 +107,10 @@ import test_runtime_base as base
 # The refresh redirect fix adds 4 to the full roster: 733 -> 737.
 # The shared crawl rate adds 1 test: 737 -> 738 and 436 -> 437.
 # The list-file comma fix adds 4 tests: 738 -> 742 and 437 -> 441.
+# The refresh slot tests add 7 to the full roster: 742 -> 749.
 ROSTER = {
-    "count": 742,
-    "sha256": "9fb322ace61e05426b52eb3e5828a4027880b5c9fdb31d00428d517a2020cd05",
+    "count": 749,
+    "sha256": "2ed1084aeba236cef2600247f5fcafb7d1f96d84624457583e49ca8a04812272",
 }
 # CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-441, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.

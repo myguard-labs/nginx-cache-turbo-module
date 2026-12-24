@@ -15,8 +15,10 @@ import contextlib
 import http.client
 import http.server
 import math
+import os
 import pathlib
 import select
+import signal
 import socket
 import struct
 import threading
@@ -2511,10 +2513,10 @@ http {{
 
 
 @contextlib.contextmanager
-def _rr_node(ng: Nginx):
+def _rr_node(ng: Nginx, make_backend=_RrBackend, make_config=_rr_config):
     """One-worker nginx plus its own backend, on the ports of the range tests:
     both live only inside their own test. Yields (node, backend, h2 port)."""
-    backend = _RrBackend()
+    backend = make_backend()
     root = ng.root.parent / "refresh-redirect"
     h2_port = ng.port + PORT_OFFSETS["range_node_b"]
     node = Nginx(ng.binary, ng.module, root,
@@ -2527,7 +2529,7 @@ def _rr_node(ng: Nginx):
             (root / name).mkdir(parents=True, exist_ok=True)
         (root / "w" / "err.html").write_text("ERROR FILE", encoding="ascii")
         (root / "conf" / "nginx.conf").write_text(
-            _rr_config(root, node.port, h2_port, http2_style(str(ng.binary)),
+            make_config(root, node.port, h2_port, http2_style(str(ng.binary)),
                        node.module, backend.port), encoding="ascii")
 
     node.write_config = write_config  # type: ignore[method-assign]
@@ -2730,6 +2732,377 @@ def test_refresh_ssi_page_keeps_include(ng: Nginx) -> None:
         finally:
             conn.close()
 
+
+class _CapBackend:
+    """Origin of the refresh-slot tests. A path in `held` is answered only after
+    release(), or never when its connection closes first. `peak` is the highest
+    number of requests open at the same time since the last reset(); a request
+    ends just before its last byte, so that nginx cannot start the next one
+    while the old one still counts. A path in
+    `tagged` has an ETag, and its 304 omits it, so that 304 renews nothing."""
+
+    def __init__(self) -> None:
+        self.hits: list[str] = []
+        self.live = 0
+        self.peak = 0
+        self.held: set[str] = set()
+        self.refuse: set[str] = set()
+        self.tagged: set[str] = set()
+        self.not_modified: list[str] = []
+        self.lock = threading.Lock()
+        backend = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                with backend.lock:
+                    backend.hits.append(self.path)
+                    serial = len(backend.hits)
+                    backend.live += 1
+                    backend.peak = max(backend.peak, backend.live)
+                last = b""
+                try:
+                    while self.path in backend.held:
+                        if select.select([self.connection], [], [], 0.02)[0]:
+                            self.close_connection = True
+                            return      # nginx closed the connection
+                    last = self.answer(serial)
+                except OSError:
+                    self.close_connection = True
+                finally:
+                    with backend.lock:
+                        backend.live -= 1
+                with contextlib.suppress(OSError):
+                    self.wfile.write(last)
+
+            def answer(self, serial: int) -> bytes:
+                """Send the answer without its last byte, which is returned."""
+                tagged = self.path in backend.tagged
+                if tagged and self.headers.get("If-None-Match"):
+                    backend.not_modified.append(self.path)
+                    head = (f"{self.protocol_version} 304 Not Modified\r\n"
+                            "\r\n").encode("ascii")
+                    self.wfile.write(head[:-1])
+                    return head[-1:]
+                size = 900000 if self.path.startswith("/big") else 2000
+                data = f"page {serial} ".encode("ascii").ljust(size, b"x")
+                self.send_response(
+                    403 if self.path in backend.refuse else 200)
+                if tagged:
+                    self.send_header("ETag", '"v"')
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data[:-1])
+                return data[-1:]
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0),
+                                                      Handler)
+        self.server.daemon_threads = True
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever,
+                         daemon=True).start()
+
+    def reset(self) -> None:
+        with self.lock:
+            self.hits.clear()
+            self.peak = self.live
+
+    def release(self, path: str) -> None:
+        self.held.discard(path)
+
+    def close(self) -> None:
+        self.held.clear()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _cap_config(root: pathlib.Path, port: int, h2_port: int, style: str | None,
+                module: pathlib.Path | None, backend: int,
+                redis_port: int | None = None) -> str:
+    """One refresh slot, and a lease far longer than any test: a page that is
+    refreshed again soon did not wait for its lease to run out."""
+    load = f"load_module {module};\n" if module else ""
+    h2 = "" if style is None else (
+        f"listen 127.0.0.1:{h2_port}{' http2' if style == 'listen' else ''};"
+        f" {'http2 on;' if style == 'on' else ''}")
+    redis = "" if redis_port is None else (
+        f"cache_turbo_redis 127.0.0.1:{redis_port} prefix=cap: timeout=5s;")
+    return f"""{load}worker_processes 1;
+pid {root}/nginx.pid;
+error_log {root}/logs/error.log info;
+events {{ worker_connections 256; }}
+http {{
+    access_log off;
+    cache_turbo_zone name=cap 32m;
+    server {{
+        listen 127.0.0.1:{port} sndbuf=16k;
+        {h2}
+        cache_turbo cap;
+        cache_turbo_key $uri;
+        cache_turbo_valid 4s;
+        cache_turbo_stale_mult 8;
+        cache_turbo_beta 100000;
+        cache_turbo_lock_ttl 120s;
+        cache_turbo_background_update_max 1;
+        proxy_intercept_errors on;
+        {redis}
+        location / {{ proxy_pass http://127.0.0.1:{backend}; }}
+        location /e/ {{
+            error_page 403 = /login;
+            proxy_pass http://127.0.0.1:{backend};
+        }}
+        location = /_cap {{ cache_turbo off; cache_turbo_admin cap; }}
+    }}
+}}
+"""
+
+
+def _cap_slots(node: Nginx) -> int:
+    return _admin_stat(node, "bg_inflight", "/_cap")
+
+
+def _cap_stale(node: Nginx, backend: _CapBackend, *paths: str) -> None:
+    """Store every path and let all of them become stale by one full second,
+    where the first request for each starts its refresh."""
+    for path in paths:
+        assert fetch(node.port, path)[0] == 200, path
+    time.sleep(5.1)
+    backend.reset()
+
+
+def _cap_refreshed(node: Nginx, backend: _CapBackend, path: str,
+                   timeout: float = 5.0) -> bool:
+    """Keep asking for a stale page until its refresh reaches the origin."""
+    def ask() -> bool:
+        fetch(node.port, path)
+        time.sleep(0.02)
+        return path in backend.hits
+    return wait_for(ask, timeout=timeout)
+
+
+def _cap_slow_client(node: Nginx, backend: _CapBackend, path: str,
+                     client: socket.socket) -> None:
+    """`client` has asked for the stale `path` and does not read. Its refresh
+    ends, the slot is free for another page, and the client leaving later does
+    not free the slot of that other page's refresh."""
+    assert wait_for(lambda: path in backend.hits, timeout=5.0), \
+        "the slow client started no refresh"
+    assert wait_for(lambda: _cap_slots(node) == 0, timeout=5.0), \
+        "the refresh has ended but the slow client keeps its slot"
+    assert _admin_stat(node, "refresh_successes", "/_cap") == 1, \
+        "the outcome of the refresh is not counted yet"
+
+    backend.held.add("/held")
+    assert _cap_refreshed(node, backend, "/held"), "no refresh got the slot"
+    assert _cap_slots(node) == 1
+
+    client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                      struct.pack("ii", 1, 0))
+    client.close()
+    time.sleep(0.5)
+    assert _cap_slots(node) == 1, "the slot of a live refresh was given back"
+    assert not _cap_refreshed(node, backend, "/other", timeout=1.0), \
+        "a refresh went over the cap"
+    backend.release("/held")
+    assert _cap_refreshed(node, backend, "/other"), "the slot did not come back"
+    assert wait_for(lambda: _cap_slots(node) == 0, timeout=5.0)
+    assert backend.peak == 1, f"{backend.peak} refreshes at once, the cap is 1"
+
+
+def test_refresh_slot_slow_client(ng: Nginx) -> None:
+    """HTTP/1: a client that does not read a large stale page holds no refresh
+    slot once the refresh of that page has ended."""
+    with _rr_node(ng, _CapBackend, _cap_config) as (node, backend, _):
+        _cap_stale(node, backend, "/big", "/held", "/other")
+        client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            client.connect(("127.0.0.1", node.port))
+            client.sendall(b"GET /big HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            _cap_slow_client(node, backend, "/big", client)
+        finally:
+            client.close()
+
+
+def test_refresh_slot_slow_client_http2(ng: Nginx) -> None:
+    """HTTP/2: the same with a small page and a stream window of one byte."""
+    if http2_style(str(ng.binary)) is None:
+        print("SKIP: this nginx has no HTTP/2")
+        return
+
+    def frame(kind: int, flags: int, sid: int, body: bytes) -> bytes:
+        return struct.pack(">I", len(body))[1:] + bytes([kind, flags]) \
+            + struct.pack(">I", sid) + body
+
+    with _rr_node(ng, _CapBackend, _cap_config) as (node, backend, h2_port):
+        _cap_stale(node, backend, "/small", "/held", "/other")
+        with socket.create_connection(("127.0.0.1", h2_port),
+                                      timeout=5) as client:
+            host = b"127.0.0.1"
+            headers = b"\x82\x86\x04\x06/small\x01" + bytes([len(host)]) + host
+            client.sendall(
+                b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+                + frame(4, 0, 0, struct.pack(">HI", 4, 1))      # SETTINGS
+                + frame(1, 5, 1, headers))                      # HEADERS
+            _cap_slow_client(node, backend, "/small", client)
+
+
+def test_refresh_slot_worker_killed(ng: Nginx) -> None:
+    """A killed worker's slot comes back: with the worker that replaces it, and,
+    for an old worker of a reload that nothing replaces, once it is gone. While
+    that old worker still refreshes, the new one starts no second refresh."""
+    if ng.single_process:
+        print("SKIP: needs a master process")
+        return
+    with _rr_node(ng, _CapBackend, _cap_config) as (node, backend, _):
+        # The kills below are this test's own; every other alert still fails.
+        logs = node.diagnostics
+        node.diagnostics = lambda: "\n".join(  # type: ignore[method-assign]
+            line for line in logs().splitlines()
+            if "exited on signal 9" not in line)
+        _cap_stale(node, backend, "/a", "/b", "/c", "/d")
+
+        def hold(path: str) -> int:
+            backend.held.add(path)
+            assert _cap_refreshed(node, backend, path), f"{path}: no refresh"
+            assert _cap_slots(node) == 1
+            (pid,) = node.worker_pids()
+            return pid
+
+        def wait_new(old: int) -> None:
+            assert wait_for(lambda: bool(node.worker_pids() - {old}),
+                            timeout=10.0), "no new worker"
+
+        old = hold("/a")
+        os.kill(old, signal.SIGKILL)
+        wait_new(old)
+        assert wait_for(lambda: backend.live == 0, timeout=5.0)
+        assert _cap_refreshed(node, backend, "/b"), \
+            "a killed worker keeps its slot"
+        assert wait_for(lambda: _cap_slots(node) == 0, timeout=5.0)
+
+        old = hold("/c")
+        assert node.process is not None
+        os.kill(node.process.pid, signal.SIGHUP)
+        wait_new(old)
+        time.sleep(0.5)
+        assert old in node.worker_pids(), "the old worker did not stay"
+        assert not _cap_refreshed(node, backend, "/d", timeout=2.5), \
+            "the new worker refreshed over the cap"
+        os.kill(old, signal.SIGKILL)
+        assert wait_for(lambda: old not in node.worker_pids(), timeout=5.0)
+        assert wait_for(lambda: backend.live == 0, timeout=5.0)
+        assert _cap_refreshed(node, backend, "/d"), \
+            "a killed old worker keeps its slot"
+        assert wait_for(lambda: _cap_slots(node) == 0, timeout=5.0)
+        assert backend.peak == 1, \
+            f"{backend.peak} refreshes at once, the cap is 1"
+    # The next test on this node reads the same log.
+    (node.root / "logs" / "error.log").unlink()
+
+
+def test_refresh_refused_gives_lease_back(ng: Nginx) -> None:
+    """A page whose refresh found no free slot is refreshed as soon as there is
+    one, not after cache_turbo_lock_ttl."""
+    with _rr_node(ng, _CapBackend, _cap_config) as (node, backend, _):
+        _cap_stale(node, backend, "/held", "/b")
+        backend.held.add("/held")
+        assert _cap_refreshed(node, backend, "/held"), "no refresh"
+        for _ in range(20):
+            assert fetch(node.port, "/b")[2].get("x-cache") == "STALE"
+        assert "/b" not in backend.hits, "a refresh went over the cap"
+        backend.release("/held")
+        assert _cap_refreshed(node, backend, "/b"), \
+            "a refused refresh keeps the lease of its page"
+        assert backend.peak == 1 and backend.hits.count("/b") == 1, \
+            (backend.peak, backend.hits)
+
+
+def test_refresh_declined_304_gives_lease_back(ng: Nginx) -> None:
+    """A 304 that cannot renew the stale page gives back the lease of its
+    refresh: one full fetch follows inside the stale window, not after
+    cache_turbo_lock_ttl, and many clients at once start no second one."""
+    with _rr_node(ng, _CapBackend, _cap_config) as (node, backend, _):
+        backend.tagged.add("/v")
+        _cap_stale(node, backend, "/v")
+        old = fetch(node.port, "/v")[1]
+        assert wait_for(lambda: backend.not_modified == ["/v"], timeout=5.0), \
+            f"no conditional refresh: {backend.hits}"
+        assert wait_for(lambda: _cap_slots(node) == 0, timeout=5.0)
+        assert backend.hits == ["/v"], backend.hits
+
+        backend.held.add("/v")
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            for _ in range(5):
+                got = list(pool.map(lambda _: fetch(node.port, "/v"), range(8)))
+                assert all(g[1] == old and g[2].get("x-cache") == "STALE"
+                           for g in got), [g[2] for g in got]
+        assert wait_for(lambda: backend.hits == ["/v", "/v"], timeout=2.0), \
+            f"a declined 304 keeps the lease of its page: {backend.hits}"
+        backend.release("/v")
+        assert wait_for(lambda: fetch(node.port, "/v")[1] != old, timeout=5.0), \
+            "the full fetch did not replace the page"
+        assert backend.hits == ["/v", "/v"], f"extra fetches: {backend.hits}"
+        assert backend.not_modified == ["/v"], "the full fetch was conditional"
+        assert backend.peak == 1, f"{backend.peak} fetches at once"
+
+
+def test_refresh_refused_gives_redis_lock_back(ng: Nginx,
+                                               redis: RedisServer) -> None:
+    """Two refreshes wait for their Redis lock while the one slot is free. The
+    second one is refused after it got its lock: it gives back the lock and the
+    lease of its page."""
+    def config(*args) -> str:
+        return _cap_config(*args, redis_port=redis.port)
+
+    with _rr_node(ng, _CapBackend, config) as (node, backend, _):
+        pages = ["/r1", "/r2", "/r3"]
+        _cap_stale(node, backend, *pages)
+
+        def locks() -> list[str]:
+            return redis.cli("KEYS", "cap:lock:*").split()
+
+        # The first store of a page keeps its Redis lock for cache_turbo_lock_ttl.
+        assert len(locks()) == len(pages), locks()
+        redis.cli("DEL", *locks())
+        backend.held.update(pages)
+        redis.cli("CLIENT", "PAUSE", "800")
+        with concurrent.futures.ThreadPoolExecutor(len(pages)) as pool:
+            got = list(pool.map(lambda path: fetch(node.port, path), pages))
+        assert [g[2].get("x-cache") for g in got] == ["STALE"] * 3, got
+        assert wait_for(lambda: len(backend.hits) == 1, timeout=5.0)
+        time.sleep(0.3)
+        assert len(backend.hits) == 1, f"over the cap: {backend.hits}"
+        assert wait_for(lambda: len(locks()) == 1, timeout=5.0), \
+            f"a refused refresh keeps its Redis lock: {locks()}"
+        for path in pages:
+            backend.release(path)
+        for path in pages:
+            assert _cap_refreshed(node, backend, path), \
+                f"{path}: a refused refresh keeps its lease or its Redis lock"
+        assert backend.peak == 1, \
+            f"{backend.peak} refreshes at once, the cap is 1"
+
+
+def test_refresh_slot_covers_error_page(ng: Nginx) -> None:
+    """A refresh that is refused fetches its error page from the origin too: it
+    keeps its slot until that fetch has ended."""
+    with _rr_node(ng, _CapBackend, _cap_config) as (node, backend, _):
+        _cap_stale(node, backend, "/e/a", "/b")
+        backend.refuse.add("/e/a")
+        backend.held.add("/login")
+        fetch(node.port, "/e/a")
+        assert wait_for(lambda: "/login" in backend.hits, timeout=5.0)
+        assert _cap_slots(node) == 1, "the slot was given back too early"
+        assert not _cap_refreshed(node, backend, "/b", timeout=1.0), \
+            "a refresh went over the cap"
+        backend.release("/login")
+        assert _cap_refreshed(node, backend, "/b"), "the slot did not come back"
+        assert wait_for(lambda: _cap_slots(node) == 0, timeout=5.0)
+        assert backend.peak == 1, \
+            f"{backend.peak} refreshes at once, the cap is 1"
 
 
 def test_swr_refresh_injects_stored_validators(ng: Nginx,
