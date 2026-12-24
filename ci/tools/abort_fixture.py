@@ -2516,7 +2516,7 @@ SHUTDOWN_TIMEOUT_MS = 100
 # delay minus 0.1s. Short enough that, scaled for a sanitizer (x2), it stays
 # under the sites' 2s L2 timeout: at 1.0s unscaled the ASan reply landed on
 # the timeout and the graceful control got no cache answer.
-SHUTDOWN_REPLY_DELAY = 0.5
+SHUTDOWN_REPLY_DELAY = 0.8
 # The close must land this far ahead of the scaled reply delay.
 SHUTDOWN_CLOSE_MARGIN = 0.1
 # http1, http2  a reload with worker_shutdown_timeout while parked

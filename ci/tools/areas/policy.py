@@ -1280,7 +1280,7 @@ def test_ignore_cc_must_revalidate_keeps_stale_window(ng: Nginx,
     to honor the anchored sleep fails with an explicit timing-precondition
     message instead of masquerading as "window was collapsed"."""
     uri = "/ccignmr/mustrev"
-    fetch(ng.port, uri)                                    # prime (miss, stores)
+    _, b0, _ = fetch(ng.port, uri)                         # prime (miss, stores)
     t_store = time.monotonic()                             # TTL clock starts here
     _, _, h1 = fetch(ng.port, uri)
     assert h1.get("x-cache") in ("HIT", "STALE"), \
@@ -1298,14 +1298,15 @@ def test_ignore_cc_must_revalidate_keeps_stale_window(ng: Nginx,
          f"band -- elapsed={elapsed:.3f}s since store. This is an environment "
          "speed problem, not a module-behaviour failure; do not read the "
          "assertion below as evidence the stale window collapsed.")
-    before = origin.hits
-    _, _, h2 = fetch(ng.port, uri)
+    _, b2, h2 = fetch(ng.port, uri)
     assert h2.get("x-cache") == "STALE", \
         ("ignore_cc must keep the stale window (must-revalidate ignored): expected "
          f"STALE at {elapsed:.3f}s, got X-Cache={h2.get('x-cache')} — window was "
          "collapsed")
-    assert origin.hits == before, \
-        "stale serve under ignore_cc unexpectedly hit origin (window collapsed?)"
+    # The body, not an origin hit count: a STALE serve may roll the refresh
+    # dice and reach the origin in the background before this line runs. Every
+    # origin answer is unique, so b0 can only have come from the stored copy.
+    assert b2 == b0, "stale serve under ignore_cc did not serve the stored body"
 
 
 def test_hits_for_exact_beyond_ring_size(ng: Nginx, origin: Origin) -> None:
@@ -1413,23 +1414,26 @@ def test_vary_encoding_qvalue(ng: Nginx, origin: Origin) -> None:
     """Accept-Encoding is tokenised, not substring-matched: `gzip;q=0` (the client
     REFUSES gzip) must NOT bucket as gzip, while `gzip;q=0.001` still does. Pre-fix
     the substring scan re-keyed a never-gzip client onto a gzip body."""
-    base = origin.hits
-    _, bg, hg = fetch(ng.port, "/ve/q", headers={"Accept-Encoding": "gzip"})
+    # Counted per path, not with origin.hits: a background refresh started by an
+    # earlier test's stale read can reach the origin while this test runs.
+    base = origin.hits_for("qvalue-enc")
+    _, bg, hg = fetch(ng.port, "/ve/qvalue-enc", headers={"Accept-Encoding": "gzip"})
     assert "x-cache" not in hg, "first (gzip) request should miss"
     # gzip;q=0 => client refuses gzip => identity bucket => SEPARATE slot (miss)
-    _, bz, hz = fetch(ng.port, "/ve/q",
+    _, bz, hz = fetch(ng.port, "/ve/qvalue-enc",
                       headers={"Accept-Encoding": "gzip;q=0"})
     assert "x-cache" not in hz, \
         f"gzip;q=0 must NOT hit the gzip slot, got X-Cache={hz.get('x-cache')}"
     assert bz != bg, "gzip;q=0 was served the gzip body"
-    assert origin.hits == base + 2, "gzip and gzip;q=0 should be distinct slots"
+    assert origin.hits_for("qvalue-enc") == base + 2, \
+        "gzip and gzip;q=0 should be distinct slots"
     # a positive q (even tiny) is still gzip => HIT the original gzip slot
-    _, bq, hq = fetch(ng.port, "/ve/q",
+    _, bq, hq = fetch(ng.port, "/ve/qvalue-enc",
                       headers={"Accept-Encoding": "gzip;q=0.001"})
     assert hq.get("x-cache") == "HIT", \
         f"gzip;q=0.001 must HIT the gzip slot, got X-Cache={hq.get('x-cache')}"
     assert bq == bg, "gzip;q=0.001 should share the gzip slot"
-    assert origin.hits == base + 2, "gzip;q=0.001 wrongly hit origin"
+    assert origin.hits_for("qvalue-enc") == base + 2, "gzip;q=0.001 wrongly hit origin"
 
 
 def test_auto_vary_unknown_axis_uncacheable(ng: Nginx, origin: Origin) -> None:
