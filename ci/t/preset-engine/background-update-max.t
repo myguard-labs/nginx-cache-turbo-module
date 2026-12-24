@@ -33,10 +33,10 @@
 #         return-value-keyed decrement would never run (the caller only sees
 #         NGX_ERROR, never a completion) and would leak the counter forever,
 #         permanently wedging every future background refresh in the zone.
-#         The pool-cleanup decrement (armed on sr->pool, not r->pool, right
-#         after the subrequest is posted) must still fire when sr->pool is
-#         freed. Proof: fire one warm (forced to fail -> warmed=0), wait for
-#         the doomed subrequest to finish and free its pool, then poll
+#         The slot is taken just before the subrequest is posted, and its
+#         record (post_subrequest handler, pool cleanup as the fallback)
+#         must still give it back. Proof: fire one warm (forced to fail ->
+#         warmed=0), wait for the doomed subrequest to finish, then poll
 #         /_cache and assert bg_inflight is back to 0 -- not stuck at 1.
 # TEST 4: same leak scenario, but SEVERAL forced-fail warms in a row (well
 #         past background_update_max 1) -- if the decrement were leaking,

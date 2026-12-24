@@ -545,6 +545,8 @@ ngx_http_cache_turbo_shm_init_zone(ngx_shm_zone_t *shm_zone, void *data)
     st->sh->evictions = 0;
     st->sh->markers = 0;
     st->sh->bg_inflight = 0;
+    ngx_memzero(&st->sh->bg_owners, sizeof(st->sh->bg_owners));
+    st->sh->bg_reaped = 0;
     st->sh->l2_hits = 0;
     st->sh->l2_misses = 0;
     st->sh->lock_waits = 0;
@@ -2651,16 +2653,15 @@ ngx_http_cache_turbo_shm_freshen(ngx_http_cache_turbo_zone_t *z,
  * another refresh may start. Pointer equality on the caller's pinned blob limits
  * the change to the generation that was refreshed.
  *
- * A nonzero refresh_owner is a cold-miss lease that claim_locked() put on the
- * expired entry since: it belongs to another request and stays. A background
- * lease carries no owner, so a late 304 can release a successor's lease. The
- * release happens only when the mark is first set, so this function allows one
- * extra fetch per generation and leaves an origin that answers 304 to an
- * unconditional request throttled by the lease. The L2 lock is not covered
- * here: each conditional refresh releases its own (304_declined()). */
+ * Only the lease named by `owner` is released. After a slow answer the entry can
+ * carry the lease of a later refresh or of a cold miss, and that one stays. The
+ * lease is released on a generation that was already marked too: the caller has
+ * then made sure that the refresh was conditional. The next refresh is
+ * unconditional, and a 304 to that one keeps its lease, which throttles the
+ * origin. The L2 lock is not covered here (304_declined()). */
 void
 ngx_http_cache_turbo_shm_decline_renewal(ngx_http_cache_turbo_zone_t *z,
-    u_char *key_hash, uint32_t hash, const u_char *blob)
+    u_char *key_hash, uint32_t hash, const u_char *blob, uint64_t owner)
 {
     ngx_http_cache_turbo_node_t  *ctn;
 
@@ -2670,14 +2671,14 @@ ngx_http_cache_turbo_shm_decline_renewal(ngx_http_cache_turbo_zone_t *z,
     if (ctn != NULL
         && ctn->kind == NGX_HTTP_CACHE_TURBO_NODE_ENTRY
         && ctn->data != NULL
-        && ctn->data == blob
-        && !CT_BLOBREF(ctn->data)->renew_declined)
+        && ctn->data == blob)
     {
         CT_BLOBREF(ctn->data)->renew_declined = 1;
 
-        if (ctn->refresh_owner == 0) {
+        if (owner != 0 && ctn->refresh_owner == owner) {
             ctn->refreshing = 0;
             ctn->refresh_lock_until = 0;
+            ctn->refresh_owner = 0;
         }
     }
 
@@ -3800,6 +3801,192 @@ ngx_http_cache_turbo_shm_owns(ngx_http_cache_turbo_zone_t *z,
     ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
 
     return rc;
+}
+
+
+/* ---- P3-7 refresh slots. bg_owners[] is the truth and every change is one
+ * store to one entry, so a worker killed in the middle leaves a table that is
+ * still right; bg_inflight is summed again after each change. ---- */
+
+static void
+ngx_http_cache_turbo_shm_bg_publish(ngx_http_cache_turbo_shctx_t *sh)
+{
+    ngx_uint_t  i, sum;
+
+    sum = 0;
+    for (i = 0; i < NGX_HTTP_CACHE_TURBO_BG_OWNERS; i++) {
+        sum += sh->bg_owners[i].count;
+    }
+
+    sh->bg_inflight = sum;
+}
+
+
+/* Free the slots of workers that no longer exist. Only ESRCH proves that: any
+ * other answer keeps the slots, because freeing those of a live worker would
+ * allow more fetches than the cap. A pid that another process has taken over
+ * looks alive; bg_init_process() frees that one. */
+static void
+ngx_http_cache_turbo_shm_bg_reap(ngx_http_cache_turbo_shctx_t *sh)
+{
+    ngx_uint_t                        i;
+    ngx_http_cache_turbo_bg_owner_t  *own;
+
+    for (i = 0; i < NGX_HTTP_CACHE_TURBO_BG_OWNERS; i++) {
+        own = &sh->bg_owners[i];
+
+        if (own->count != 0 && own->pid != ngx_pid
+            && kill(own->pid, 0) == -1 && ngx_errno == NGX_ESRCH)
+        {
+            own->count = 0;
+        }
+    }
+
+    ngx_http_cache_turbo_shm_bg_publish(sh);
+}
+
+
+/* Dead owners are looked for only at the cap and once a second, so refused
+ * refreshes on a busy zone stay cheap. */
+ngx_uint_t
+ngx_http_cache_turbo_shm_bg_full(ngx_http_cache_turbo_zone_t *z, ngx_uint_t max)
+{
+    ngx_http_cache_turbo_shctx_t  *sh = ngx_http_cache_turbo_zone_sh(z);
+
+    if (sh->bg_inflight >= max && sh->bg_reaped != ngx_time()) {
+        sh->bg_reaped = ngx_time();
+        ngx_http_cache_turbo_shm_bg_reap(sh);
+    }
+
+    return sh->bg_inflight >= max;
+}
+
+
+ngx_int_t
+ngx_http_cache_turbo_shm_bg_acquire(ngx_http_cache_turbo_zone_t *z,
+    ngx_uint_t max)
+{
+    ngx_int_t                         rc;
+    ngx_uint_t                        i;
+    ngx_http_cache_turbo_shctx_t     *sh = ngx_http_cache_turbo_zone_sh(z);
+    ngx_http_cache_turbo_bg_owner_t  *own, *mine;
+
+    rc = NGX_DECLINED;
+    mine = NULL;
+
+    ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
+
+    if (!ngx_http_cache_turbo_shm_bg_full(z, max)) {
+
+        for (i = 0; i < NGX_HTTP_CACHE_TURBO_BG_OWNERS; i++) {
+            own = &sh->bg_owners[i];
+
+            if (own->count == 0) {
+                if (mine == NULL) {
+                    mine = own;
+                }
+
+            } else if (own->pid == ngx_pid) {
+                mine = own;
+                break;
+            }
+        }
+
+        /* No entry left means that many workers are refreshing already:
+         * refuse, as at the cap. */
+        if (mine != NULL) {
+            if (mine->count == 0) {
+                mine->pid = ngx_pid;
+                mine->process = (int32_t) ngx_process_slot;
+            }
+            mine->count++;
+            ngx_http_cache_turbo_shm_bg_publish(sh);
+            rc = NGX_OK;
+        }
+    }
+
+    ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
+
+    return rc;
+}
+
+
+void
+ngx_http_cache_turbo_shm_bg_release(ngx_http_cache_turbo_zone_t *z)
+{
+    ngx_uint_t                        i;
+    ngx_http_cache_turbo_shctx_t     *sh = ngx_http_cache_turbo_zone_sh(z);
+    ngx_http_cache_turbo_bg_owner_t  *own;
+
+    ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
+
+    for (i = 0; i < NGX_HTTP_CACHE_TURBO_BG_OWNERS; i++) {
+        own = &sh->bg_owners[i];
+
+        if (own->count != 0 && own->pid == ngx_pid) {
+            own->count--;
+            ngx_http_cache_turbo_shm_bg_publish(sh);
+            break;
+        }
+    }
+
+    ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
+}
+
+
+/* The master hands out a process slot again only after it has reaped the
+ * process that had it, so an entry with this worker's process slot (or pid)
+ * belongs to a dead one. */
+static void
+ngx_http_cache_turbo_shm_bg_forget(ngx_http_cache_turbo_zone_t *z)
+{
+    ngx_uint_t                        i;
+    ngx_http_cache_turbo_shctx_t     *sh = ngx_http_cache_turbo_zone_sh(z);
+    ngx_http_cache_turbo_bg_owner_t  *own;
+
+    ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
+
+    for (i = 0; i < NGX_HTTP_CACHE_TURBO_BG_OWNERS; i++) {
+        own = &sh->bg_owners[i];
+
+        if (own->process == (int32_t) ngx_process_slot || own->pid == ngx_pid) {
+            own->count = 0;
+        }
+    }
+
+    ngx_http_cache_turbo_shm_bg_publish(sh);
+
+    ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
+}
+
+
+void
+ngx_http_cache_turbo_shm_bg_init_process(ngx_cycle_t *cycle)
+{
+    ngx_uint_t        i;
+    ngx_list_part_t  *part;
+    ngx_shm_zone_t   *shm_zone;
+
+    part = &cycle->shared_memory.part;
+    shm_zone = part->elts;
+
+    for (i = 0; /* void */ ; i++) {
+        if (i >= part->nelts) {
+            if (part->next == NULL) {
+                break;
+            }
+            part = part->next;
+            shm_zone = part->elts;
+            i = 0;
+        }
+
+        if (shm_zone[i].tag == &ngx_http_cache_turbo_module
+            && shm_zone[i].init == ngx_http_cache_turbo_shm_init_zone
+            && shm_zone[i].data != NULL)
+        {
+            ngx_http_cache_turbo_shm_bg_forget(shm_zone[i].data);
+        }
+    }
 }
 
 

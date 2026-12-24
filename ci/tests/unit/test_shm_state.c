@@ -492,6 +492,7 @@ typedef struct {
     unsigned       refresh_conditional:1;
     unsigned       lock_done:1;
     unsigned       lock_released:1;
+    uint64_t       swr_owner;
     ngx_int_t      lock_result;
 } ngx_http_cache_turbo_ctx_t;
 
@@ -7532,7 +7533,7 @@ leased(const ngx_http_cache_turbo_node_t *ctn)
 
 
 /* A background 304 that renews nothing must let a full fetch start at once,
- * without touching a lease that is not a background one. */
+ * without touching a lease that another request holds. */
 static void
 test_H2_declined_304(void)
 {
@@ -7568,7 +7569,8 @@ test_H2_declined_304(void)
     CHECK(!ngx_http_cache_turbo_blob_renew_declined(old),
           "a new blob starts without the declined mark");
 
-    lease(ctn, 0);
+    pctx.swr_owner = 5;
+    lease(ctn, 5);
     CHECK(ngx_http_cache_turbo_header_filter_freshen_304(&r, &ctx, &clcf)
           == NGX_OK && !ngx_http_cache_turbo_blob_renew_declined(old)
           && leased(ctn) && unlock_calls == 0,
@@ -7592,48 +7594,61 @@ test_H2_declined_304(void)
           && ngx_http_cache_turbo_blob_renew_declined(old),
           "a declined 304 marks the generation it was sent for");
     CHECK(!ctn->refreshing && ctn->refresh_lock_until == 0
-          && ctn->data == old && CT_BLOBREF(old)->refs == 2
+          && ctn->refresh_owner == 0 && ctn->data == old && CT_BLOBREF(old)->refs == 2
           && ngx_test_lock_balanced(),
           "a declined 304 releases the refresh lease and keeps the entry");
     CHECK(unlock_calls == 1 && unlock_saw_lease && pctx.lock_released,
           "the L2 lock is released once, before the L1 lease");
 
-    lease(ctn, 0);
+    lease(ctn, 5);
     pctx.lock_released = 0;
     CHECK(ngx_http_cache_turbo_header_filter_freshen_304(&r, &ctx, &clcf)
           == NGX_OK && leased(ctn) && unlock_calls == 1,
           "a second declined 304 keeps both leases");
-    ngx_http_cache_turbo_shm_decline_renewal(&g_zone, pctx.key_hash, hash, old);
-    CHECK(leased(ctn), "an already marked generation keeps its lease");
+    ngx_http_cache_turbo_shm_decline_renewal(&g_zone, pctx.key_hash, hash, old,
+                                             4);
+    CHECK(leased(ctn) && ctn->refresh_owner == 5,
+          "an already marked generation keeps the lease of another refresh");
+    ngx_http_cache_turbo_shm_decline_renewal(&g_zone, pctx.key_hash, hash, old,
+                                             5);
+    CHECK(!ctn->refreshing && ctn->refresh_owner == 0,
+          "an already marked generation gives back the lease of the caller");
 
     CHECK(ngx_http_cache_turbo_shm_freshen(&g_zone, pctx.key_hash, hash, old,
               &piece, piece.data, piece.len, ngx_time(), 60, 120, NULL) == NGX_OK
           && !ngx_http_cache_turbo_blob_renew_declined(ctn->data),
           "the next generation starts without the declined mark");
 
-    lease(ctn, 0);
-    ngx_http_cache_turbo_shm_decline_renewal(&g_zone, pctx.key_hash, hash, old);
-    ngx_http_cache_turbo_shm_decline_renewal(&g_zone, pctx.key_hash, hash, NULL);
+    lease(ctn, 5);
+    ngx_http_cache_turbo_shm_decline_renewal(&g_zone, pctx.key_hash, hash, old,
+                                             5);
+    ngx_http_cache_turbo_shm_decline_renewal(&g_zone, pctx.key_hash, hash, NULL,
+                                             5);
     CHECK(leased(ctn) && !ngx_http_cache_turbo_blob_renew_declined(ctn->data),
           "another generation or no blob leaves the resident unchanged");
     ngx_http_cache_turbo_blob_release(&g_zone, old);
 
     lease(ctn, 7);
     ngx_http_cache_turbo_shm_decline_renewal(&g_zone, pctx.key_hash, hash,
-                                             ctn->data);
+                                             ctn->data, 5);
     CHECK(leased(ctn) && ctn->refresh_owner == 7
           && ngx_http_cache_turbo_blob_renew_declined(ctn->data),
-          "a cold-miss lease on the same blob survives a late 304");
+          "a later lease on the same blob survives a late 304");
+    lease(ctn, 0);
+    ngx_http_cache_turbo_shm_decline_renewal(&g_zone, pctx.key_hash, hash,
+                                             ctn->data, 0);
+    CHECK(leased(ctn), "a caller without a token releases nothing");
 
     hash = ngx_crc32_short(mkkey(2), 32);
-    ngx_http_cache_turbo_shm_decline_renewal(&g_zone, mkkey(2), hash, old);
+    ngx_http_cache_turbo_shm_decline_renewal(&g_zone, mkkey(2), hash, old, 5);
     ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, mkkey(2), hash, 2, 0);
     counter = find(2);
     REQUIRE(counter != NULL
             && counter->kind == NGX_HTTP_CACHE_TURBO_NODE_COUNTER,
             "fixture: create a resident counter");
-    lease(counter, 0);
-    ngx_http_cache_turbo_shm_decline_renewal(&g_zone, mkkey(2), hash, NULL);
+    lease(counter, 5);
+    ngx_http_cache_turbo_shm_decline_renewal(&g_zone, mkkey(2), hash, NULL,
+                                             5);
     CHECK(leased(counter) && ngx_test_lock_balanced(),
           "a counter keeps its lease and an absent node is ignored");
 
@@ -7642,9 +7657,10 @@ test_H2_declined_304(void)
     REQUIRE(ctn != NULL, "fixture: insert an entry to strip");
     old = ctn->data;
     ctn->data = NULL;
-    lease(ctn, 0);
+    lease(ctn, 5);
     hash = ngx_crc32_short(mkkey(3), 32);
-    ngx_http_cache_turbo_shm_decline_renewal(&g_zone, mkkey(3), hash, NULL);
+    ngx_http_cache_turbo_shm_decline_renewal(&g_zone, mkkey(3), hash, NULL,
+                                             5);
     CHECK(leased(ctn) && ngx_test_lock_balanced(),
           "an entry without data keeps its lease for a NULL blob");
     ctn->data = old;
@@ -7653,7 +7669,7 @@ test_H2_declined_304(void)
 
 /* Two refreshes of one generation can overlap when the origin is slower than
  * the lease. The second declined 304 finds the mark set. It must give back its
- * own L2 lock if it was conditional, and keep both leases if it was not. */
+ * own leases if it was conditional, and keep both if it was not. */
 static void
 test_H2_second_declined_304(void)
 {
@@ -7724,11 +7740,13 @@ test_H2_second_declined_304(void)
           "a stored ETag makes the refresh conditional");
 
     /* The overlapping refresh is declined first; a successor takes the lease. */
-    lease(ctn, 0);
-    ngx_http_cache_turbo_shm_decline_renewal(&g_zone, pctx.key_hash, hash, blob);
+    pctx.swr_owner = 3;
+    lease(ctn, 4);
+    ngx_http_cache_turbo_shm_decline_renewal(&g_zone, pctx.key_hash, hash, blob,
+                                             4);
     CHECK(!ctn->refreshing && ngx_http_cache_turbo_blob_renew_declined(blob),
           "fixture: the first declined 304 marks the generation");
-    lease(ctn, 0);
+    lease(ctn, 5);
 
     pctx.lock_result = NGX_DECLINED;
     CHECK(ngx_http_cache_turbo_header_filter_freshen_304(&r, &ctx, &clcf)
@@ -7744,11 +7762,16 @@ test_H2_second_declined_304(void)
     CHECK(ngx_http_cache_turbo_header_filter_freshen_304(&r, &ctx, &clcf)
           == NGX_OK && unlock_calls == 1,
           "the L2 lock is released at most once per request");
+    pctx.swr_owner = 5;
+    CHECK(ngx_http_cache_turbo_header_filter_freshen_304(&r, &ctx, &clcf)
+          == NGX_OK && !ctn->refreshing && ctn->refresh_owner == 0,
+          "a second conditional 304 releases its own L1 lease");
 
     /* The next refresh starts on the marked blob, so it sends no validator. */
     memset(&ctx, 0, sizeof(ctx));
     ctx.warm = 1;
     ctx.refresh_blob = blob;
+    lease(ctn, 5);
     pctx.lock_released = 0;
     warm_validator = NULL;
     ngx_http_cache_turbo_warm_inject_validators(&r, &ctx, &clcf, blob, ctn->len);

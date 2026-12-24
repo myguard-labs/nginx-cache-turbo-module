@@ -202,9 +202,10 @@ void ngx_http_cache_turbo_blob_set_tags(ngx_http_cache_turbo_zone_t *z,
  * it, valid as long as the pin; the caller then holds the zone mutex. */
 ngx_uint_t ngx_http_cache_turbo_blob_tags(const u_char *data, ngx_str_t *tags);
 /* A background 304 brought no body and did not renew `blob`. Mark that generation
- * so the next refresh is unconditional, and release its refresh lease. */
+ * so the next refresh is unconditional, and release the refresh lease if it is
+ * still the one with the token `owner`. */
 void ngx_http_cache_turbo_shm_decline_renewal(ngx_http_cache_turbo_zone_t *z,
-    u_char *key_hash, uint32_t hash, const u_char *blob);
+    u_char *key_hash, uint32_t hash, const u_char *blob, uint64_t owner);
 /* Whether a 304 already failed to renew this pinned blob. */
 ngx_uint_t ngx_http_cache_turbo_blob_renew_declined(const u_char *data);
 

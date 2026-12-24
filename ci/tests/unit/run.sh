@@ -225,6 +225,17 @@ bash "$DIR/extract_breaker_retry.sh"
 ASAN_OPTIONS=detect_leaks=1 "$DIR/test_breaker_retry.san"
 bash "$DIR/check_breaker_retry_control.sh"
 
+# --- refresh slot table (cache_turbo_background_update_max) --------------
+bash "$DIR/extract_bg_slots.sh"
+# shellcheck disable=SC2086
+"$CC" $CFLAGS "$DIR/test_bg_slots.c" -o "$DIR/test_bg_slots"
+"$DIR/test_bg_slots"
+# shellcheck disable=SC2086
+"$CC" $CFLAGS -fsanitize=address,undefined -fno-omit-frame-pointer \
+	-fno-sanitize-recover=all "$DIR/test_bg_slots.c" \
+	-o "$DIR/test_bg_slots.san"
+ASAN_OPTIONS=detect_leaks=1 "$DIR/test_bg_slots.san"
+
 # --- L2 marker self-heal failure policy ----------------------------------
 # Once the variant key is resolved, re-storing its marker is best-effort.
 # Exercise the real helper and keep variant-key digest failures fail-closed.

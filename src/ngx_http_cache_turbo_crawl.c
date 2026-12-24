@@ -2167,6 +2167,7 @@ ngx_http_cache_turbo_init_process(ngx_cycle_t *cycle)
     }
 #endif
 
+    ngx_http_cache_turbo_shm_bg_init_process(cycle);
     ngx_http_cache_turbo_crawl_init_process(cycle);
 
     return NGX_OK;

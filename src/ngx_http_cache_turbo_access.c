@@ -1048,6 +1048,28 @@ ngx_http_cache_turbo_breaker_unavailable(ngx_http_request_t *r,
  * Returns NGX_DECLINED to mean "fall through to the L2 phase" (the inline
  * fall-through past the final unlock); NGX_DONE means this phase produced the
  * handler's return value, which it wrote to *out_rc. */
+/* Start the background refresh this request holds the lease for. When none was
+ * started (no free slot, or no memory) nobody will fill the entry, so give back
+ * the lease and the cross-node lock: the next request may try again. */
+static void
+ngx_http_cache_turbo_swr_refresh(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_ctx_t *ctx, u_char *snap, size_t snap_len)
+{
+    ngx_int_t  rc;
+
+    rc = ngx_http_cache_turbo_warm_one(r, &r->uri, &r->args, snap, snap_len,
+                                       NULL, NULL);
+
+    if (rc == NGX_DECLINED || rc == NGX_ERROR) {
+        /* The L2 release goes first, as in 304_declined(). */
+        ngx_http_cache_turbo_l2_unlock_failed(clcf, ctx);
+        ngx_http_cache_turbo_shm_unstub(z, ctx->key_hash,
+            ngx_crc32_short(ctx->key_hash, 32), ctx->swr_owner);
+    }
+}
+
+
 /* MAINT-H4d phase helper for ngx_http_cache_turbo_access_l1().
  * v4-4 load-adaptive stale window: widen ONLY the local `*stale_until` by the
  * autotune load factor when under sustained backend load. Pure computation,
@@ -1376,9 +1398,7 @@ ngx_http_cache_turbo_access_l1_serve_stale(ngx_http_request_t *r,
             snap = ctn->data;
             snap_len = ctn->len;
             ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
-            (void) ngx_http_cache_turbo_warm_one(r, &r->uri, &r->args,
-                                                 snap, snap_len,
-                                                 NULL, NULL);
+            ngx_http_cache_turbo_swr_refresh(r, clcf, z, ctx, snap, snap_len);
             (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->stale_serves, 1);
             ngx_log_debug3(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                            "cache_turbo: cross-node WON bg-refresh + STALE "
@@ -1433,7 +1453,10 @@ ngx_http_cache_turbo_access_l1_serve_stale(ngx_http_request_t *r,
      * with many workers and aggressive beta. */
     refresh = NGX_DECLINED;
     if (!ctx->lock_done
-        && (!ctn->refreshing || now >= ctn->refresh_lock_until))
+        && (!ctn->refreshing || now >= ctn->refresh_lock_until)
+        && (!clcf->background_update || clcf->background_update_max == 0
+            || !ngx_http_cache_turbo_shm_bg_full(z,
+                    (ngx_uint_t) clcf->background_update_max)))
     {
         refresh = ngx_http_cache_turbo_should_refresh(ctx->key_hash,
                       fresh_until, stale_window,
@@ -1502,14 +1525,13 @@ ngx_http_cache_turbo_access_l1_serve_stale(ngx_http_request_t *r,
         ngx_http_cache_turbo_blob_acquire(ctn->data);
         snap = ctn->data;
 
-        /* CTXRDR-ADOPT-LEASE: deliberately NO refresh_owner here. This is
-         * the v8 background-update lease on an ENTRY that still has a
-         * body, not the cold-miss stub lease. It is resolved by store()
-         * overwriting the node, never by unstub() -- which ignores an
-         * ENTRY (kind == COUNTER is required) -- and it is never adopted
-         * across a redirect, because a request holding it is serving
-         * stale rather than parking in cold_wait(). The two leases share
-         * the `refreshing` flag and nothing else. */
+        /* The v8 lease on an ENTRY that still has a body, not the cold-miss
+         * stub lease: store() resolves it by overwriting the node, and it is
+         * never adopted across a redirect. Its token serves to give it back
+         * when no refresh could be started (swr_refresh()) or when a 304
+         * renewed nothing (304_declined()). */
+        ctn->refresh_owner = ++ngx_http_cache_turbo_zone_sh(z)->owner_seq;
+        ctx->swr_owner = ctn->refresh_owner;
         ctn->refreshing = 1;
         ctn->refresh_lock_until = now + lock_ttl;
         ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
@@ -1540,9 +1562,7 @@ ngx_http_cache_turbo_access_l1_serve_stale(ngx_http_request_t *r,
         /* single-box winner (no L2 lock, or it could not start). */
         if (clcf->background_update) {
             /* v8: fire a background refresh of this URI, serve stale. */
-            (void) ngx_http_cache_turbo_warm_one(r, &r->uri, &r->args,
-                                                 snap, snap_len,
-                                                 NULL, NULL);
+            ngx_http_cache_turbo_swr_refresh(r, clcf, z, ctx, snap, snap_len);
             (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->stale_serves, 1);
             ngx_log_debug3(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                            "cache_turbo: bg-refresh + STALE serve \"%V\" "
