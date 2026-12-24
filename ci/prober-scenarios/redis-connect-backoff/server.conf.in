@@ -7,8 +7,7 @@ worker_processes 1;
 events { worker_connections 64; }
 
 http {
-    cache_turbo_zone name=healthy_a 8m;
-    cache_turbo_zone name=healthy_b 8m;
+    cache_turbo_zone name=healthy 8m;
     cache_turbo_zone name=dead 8m;
     access_log off;
 
@@ -30,18 +29,13 @@ http {
             return 200 "redis-backoff-dead-payload\n";
         }
 
-        # Two independent L1 zones with one key and one healthy Redis backend.
-        # The second location can only HIT without an origin visit by filling
-        # its cold L1 from L2; this is the negative control for the dead peer.
-        location /healthy-a/ {
-            cache_turbo healthy_a;
-            cache_turbo_key "redis-backoff-healthy";
-            cache_turbo_valid 60s;
-            cache_turbo_redis 127.0.0.1:@REDIS_PORT@ db=0 prefix=ctbo:;
-            proxy_pass http://127.0.0.1:@PORT@/origin;
-        }
-        location /healthy-b/ {
-            cache_turbo healthy_b;
+        # The driver starts a second nginx from this file. Its L1 is cold, so
+        # it can only HIT this location without an origin visit by filling from
+        # the shared Redis; this is the negative control for the dead peer.
+        # A page is served only at the place where it was made, so another
+        # location in this server could not stand in for the second node.
+        location /healthy/ {
+            cache_turbo healthy;
             cache_turbo_key "redis-backoff-healthy";
             cache_turbo_valid 60s;
             cache_turbo_redis 127.0.0.1:@REDIS_PORT@ db=0 prefix=ctbo:;

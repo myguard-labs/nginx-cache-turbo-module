@@ -3463,6 +3463,20 @@ ngx_http_cache_turbo_shm_count_miss_locked(ngx_http_cache_turbo_zone_t *z,
     ngx_http_cache_turbo_node_t *ctn, time_t now);
 
 
+/* Give the caller a new lease to regenerate this node, and return its token.
+ * An older token no longer matches. Called with the zone mutex held. */
+static uint64_t
+ngx_http_cache_turbo_shm_grant_lease_locked(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_node_t *ctn, time_t now, time_t lock_ttl)
+{
+    ctn->refreshing = 1;
+    ctn->refresh_lock_until = now + lock_ttl;
+    ctn->refresh_owner = ++ngx_http_cache_turbo_zone_sh(z)->owner_seq;
+
+    return ctn->refresh_owner;
+}
+
+
 /* Cold-miss single-flight claim (v10), LOCK-HELD core. Operates on a `ctn`
  * the caller already resolved via shm_lookup() under the SAME mutex hold --
  * factored out for S231-PERF-MISSLOCKS so resolve_miss() below can share one
@@ -3548,14 +3562,12 @@ ngx_http_cache_turbo_shm_claim_locked(ngx_http_cache_turbo_zone_t *z,
          * L2's contents, which a local single-flight does not change, so it
          * legitimately outlives the regen. unstub() no longer depends on this
          * reset -- it identifies a stub by kind + refreshing, not by shape. */
-        ctn->refreshing = 1;
-        ctn->refresh_lock_until = now + lock_ttl;
         /* CTXRDR-ADOPT-LEASE: a NEW lease, even though the node already carried
          * one. This is precisely the rollover the token exists for -- the
          * previous holder's token is now stale, so its unstub() and any adoption
          * it attempts will (correctly) no longer match. */
-        ctn->refresh_owner = ++ngx_http_cache_turbo_zone_sh(z)->owner_seq;
-        *owner = ctn->refresh_owner;
+        *owner = ngx_http_cache_turbo_shm_grant_lease_locked(z, ctn, now,
+                                                             lock_ttl);
         return NGX_HTTP_CACHE_TURBO_CLAIM_WINNER;
     }
 
@@ -3582,9 +3594,7 @@ ngx_http_cache_turbo_shm_claim_locked(ngx_http_cache_turbo_zone_t *z,
     ctn->len = 0;
     ctn->fresh_until = 0;
     ctn->stale_until = 0;
-    ctn->refreshing = 1;
-    ctn->refresh_lock_until = now + lock_ttl;
-    ctn->refresh_owner = ++ngx_http_cache_turbo_zone_sh(z)->owner_seq;   /* CTXRDR-ADOPT-LEASE */
+    *owner = ngx_http_cache_turbo_shm_grant_lease_locked(z, ctn, now, lock_ttl);
     ctn->miss_count = 0;
     ctn->l2_neg_until = 0;       /* brand-new node: no memo to preserve */
     ctn->last_access = now;      /* P1: init the coarse LRU stamp */
@@ -3613,8 +3623,6 @@ ngx_http_cache_turbo_shm_claim_locked(ngx_http_cache_turbo_zone_t *z,
     /* S8: every new node enters PROBATION (see lru_insert_new). */
     ngx_http_cache_turbo_lru_insert_new(z, vhost, ctn);
 
-    *owner = ctn->refresh_owner;
-
     return NGX_HTTP_CACHE_TURBO_CLAIM_WINNER;
 }
 
@@ -3640,6 +3648,47 @@ ngx_http_cache_turbo_shm_claim(ngx_http_cache_turbo_zone_t *z,
     rc = ngx_http_cache_turbo_shm_claim_locked(z, vhost, hash, key_hash,
              lock_ttl,
              owner, ctn, now, NULL, NULL);
+    ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
+
+    return rc;
+}
+
+
+ngx_int_t
+ngx_http_cache_turbo_shm_claim_place(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_vhost_slot_t *vhost,
+    u_char *key_hash, uint32_t hash, time_t lock_ttl, const u_char *place,
+    ngx_uint_t flags, uint64_t *owner)
+{
+    ngx_int_t                     rc;
+    time_t                        now;
+    ngx_http_cache_turbo_node_t  *ctn;
+
+    now = ngx_time();
+
+    ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
+    ctn = ngx_http_cache_turbo_shm_lookup(z, key_hash, hash);
+
+    if (ctn != NULL && ctn->kind == NGX_HTTP_CACHE_TURBO_NODE_ENTRY
+        && ctn->len > 0 && now < ctn->fresh_until
+        && ngx_http_cache_turbo_blob_elsewhere(ctn->data, ctn->len, place,
+                                               flags))
+    {
+        if (ctn->refreshing && now < ctn->refresh_lock_until) {
+            *owner = 0;
+            rc = NGX_HTTP_CACHE_TURBO_CLAIM_LOSER;
+
+        } else {
+            *owner = ngx_http_cache_turbo_shm_grant_lease_locked(z, ctn, now,
+                                                                 lock_ttl);
+            rc = NGX_HTTP_CACHE_TURBO_CLAIM_WINNER;
+        }
+
+    } else {
+        rc = ngx_http_cache_turbo_shm_claim_locked(z, vhost, hash, key_hash,
+                 lock_ttl, owner, ctn, now, NULL, NULL);
+    }
+
     ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
 
     return rc;
@@ -4545,6 +4594,48 @@ ngx_http_cache_turbo_shm_brk_probe_age(ngx_http_cache_turbo_zone_t *z,
 
     return (time_t) ((rel - stamp)
                      & NGX_HTTP_CACHE_TURBO_BREAKER_PROBE_STAMP_MASK);
+}
+
+
+/* Would breaker_state() make its caller the probe now? Changes nothing, so a
+ * request can ask before it takes on work that only the probe needs. The answer
+ * is a hint: another request may be faster. The conditions are the ones of
+ * breaker_state(), which explains them. */
+ngx_uint_t
+ngx_http_cache_turbo_shm_breaker_due(ngx_http_cache_turbo_zone_t *z,
+    time_t open_for)
+{
+    time_t      now;
+    ngx_uint_t  word, probe_word;
+
+    if (open_for <= 0) {
+        return 0;
+    }
+
+    word = (ngx_uint_t) ngx_http_cache_turbo_zone_sh(z)->breaker_state;
+    now = ngx_time();
+
+    switch (ngx_http_cache_turbo_brk_state(word)) {
+
+    case NGX_HTTP_CACHE_TURBO_BREAKER_OPEN:
+        return now
+               - (time_t) ngx_http_cache_turbo_zone_sh(z)->breaker_opened_at
+               >= open_for;
+
+    case NGX_HTTP_CACHE_TURBO_BREAKER_HALF_OPEN:
+        probe_word = (ngx_uint_t) ngx_http_cache_turbo_zone_sh(z)->breaker_probe;
+
+        return ngx_http_cache_turbo_brk_probe_gen(probe_word)
+                   != NGX_HTTP_CACHE_TURBO_BREAKER_NO_PROBE
+               && ngx_http_cache_turbo_brk_probe_gen(probe_word)
+                   == (ngx_http_cache_turbo_brk_gen(word)
+                       & NGX_HTTP_CACHE_TURBO_BREAKER_PROBE_GEN_MASK)
+               && ngx_http_cache_turbo_shm_brk_probe_age(z, probe_word, now)
+                   >= (time_t) NGX_HTTP_CACHE_TURBO_BREAKER_PROBE_LEASE;
+
+    default:
+        return 0;
+    }
 }
 
 

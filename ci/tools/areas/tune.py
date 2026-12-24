@@ -9,6 +9,8 @@ star-imports this module, so every test stays reachable as
 
 from __future__ import annotations
 
+import contextlib
+
 # C1: a node with an HTTP/2 listener, and a client that sends any field byte.
 from abort_fixture import AbortNode
 
@@ -1798,7 +1800,7 @@ def test_l2_memcached_forged_vetted_bit_does_not_bypass_header_gate(
         "X-Split":            "ok\r\nInjected: yes",
         "Transfer-Encoding":  "chunked",
         "Set-Cookie":         "sess=attacker",
-    }, flags=BLOBF_HDRS_VETTED)
+    }, flags=BLOBF_HDRS_VETTED, location="/mc/")
 
     assert struct.unpack_from("<H", blob, 6)[0] & BLOBF_HDRS_VETTED, \
         "the seeded blob does not carry BLOBF_HDRS_VETTED; this test would " \
@@ -1911,6 +1913,37 @@ def test_l2_vary_language_region_purge(ng: Nginx, origin: Origin,
             (lang, "survived PURGE", status, h)
 
 
+@contextlib.contextmanager
+def _lang_node(ng: Nginx, mode: str):
+    """A second nginx with a cold L1 and the same Redis. Yields its port. In
+    `default` mode its /cor5lang/old/ has no cache_turbo_vary_language."""
+    node = Nginx(ng.binary, ng.module, ng.root.parent / f"server-b-lang-{mode}",
+                 ng.port + PORT_OFFSETS["l2_cross_instance_fill_b"],
+                 ng.origin_port, ng.runner_raw, ng.single_process,
+                 redis_port=ng.redis_port)
+    write = node.write_config
+
+    def write_mode(sr_off: bool = False) -> None:
+        write(sr_off)
+        conf = node.root / "conf" / "nginx.conf"
+        head, sep, tail = conf.read_text().partition("location /cor5lang/old/ {")
+        line = "cache_turbo_vary_language primary;"
+        assert sep and line in tail.partition("}")[0], "config moved"
+        conf.write_text(head + sep + tail.replace(line, "", 1))
+
+    if mode == "default":
+        node.write_config = write_mode
+    node.write_config()
+    node.config_test()
+    node.start()
+    try:
+        yield node.port
+        node.stop()
+        node.assert_clean_logs()
+    finally:
+        node.stop()
+
+
 def test_l2_vary_language_upgrade_keys(ng: Nginx, origin: Origin,
                                        redis: RedisServer) -> None:
     """C1 upgrade: releases before cache_turbo_vary_language stored language
@@ -1918,11 +1951,11 @@ def test_l2_vary_language_upgrade_keys(ng: Nginx, origin: Origin,
     body, so the default mode must never answer from it, not even for the bare
     subtag; `primary` must keep using exactly that key.
 
-    /cor5lang/old/ and /cor5lang/coarse/ are both `primary`; /cor5lang/tag/ is
-    the default. All share the cache key and Redis prefix, but /old/ has its own
-    L1 zone, so only L2 can carry its entry to the other two."""
-    old, tag, coarse = (f"/cor5lang/{name}/p?v=al&k=upgrade"
-                        for name in ("old", "tag", "coarse"))
+    A page belongs to its place, so the readers are two more nodes with a cold
+    L1 asking /cor5lang/old/ itself: one unchanged (`primary`) and one without
+    the directive (the default). All share the cache key and Redis prefix."""
+    old, coarse = (f"/cor5lang/{name}/p?v=al&k=upgrade"
+                   for name in ("old", "coarse"))
     key = "cor5lang:upgrade"
 
     _, first, h = _ok(ng.port, old, {"Accept-Language": "pt-PT"})
@@ -1933,14 +1966,17 @@ def test_l2_vary_language_upgrade_keys(ng: Nginx, origin: Origin,
     assert wait_for(lambda: redis.cli(
         "EXISTS", l2_key(f"{key}\x1fvarymark")) == "1"), "marker never reached Redis"
 
-    for lang in ("pt", "pt-PT", "pt-BR"):
-        status, body, h = fetch(ng.port, tag, {"Accept-Language": lang})
-        assert status == 200 and "x-cache" not in h and body != first, \
-            (f"default mode answered {lang!r} from an old coarse entry", status, h)
+    # Positive control: the entry is readable from L2 at this place.
+    with _lang_node(ng, "primary") as port:
+        _, body, h = _ok(port, old, {"Accept-Language": "pt-BR"})
+        assert h.get("x-cache") == "HIT" and body == first, (h, body)
 
-    # Positive control on the same L1 zone: the entry is readable from L2.
-    _, body, h = _ok(ng.port, coarse, {"Accept-Language": "pt-BR"})
-    assert h.get("x-cache") == "HIT" and body == first, (h, body)
+    with _lang_node(ng, "default") as port:
+        for lang in ("pt", "pt-PT", "pt-BR"):
+            status, body, h = fetch(port, old, {"Accept-Language": lang})
+            assert status == 200 and "x-cache" not in h and body != first, \
+                (f"default mode answered {lang!r} from an old coarse entry",
+                 status, h)
 
     # `primary` also keeps the old bytes of a value that starts oddly.
     for lang, old_class in (("\tpt-BR", "\tpt"), (",pt-BR", "")):

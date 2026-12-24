@@ -2171,11 +2171,292 @@ ngx_http_cache_turbo_merge_warm_sitemap(ngx_conf_t *cf,
 }
 
 
+/* One server while the servers get their place_id. */
+typedef struct {
+    u_char                            id[NGX_HTTP_CACHE_TURBO_PLACE_LEN];
+    ngx_uint_t                        n;     /* its number in http{} */
+    ngx_http_core_srv_conf_t         *cscf;
+    ngx_http_cache_turbo_srv_conf_t  *scf;
+} ngx_http_cache_turbo_place_server_t;
+
+
+/* By id; servers with the same id stay in the order of the configuration. */
+static int ngx_libc_cdecl
+ngx_http_cache_turbo_place_cmp(const void *one, const void *two)
+{
+    int                                         rc;
+    const ngx_http_cache_turbo_place_server_t  *a = one;
+    const ngx_http_cache_turbo_place_server_t  *b = two;
+
+    rc = ngx_memcmp(a->id, b->id, NGX_HTTP_CACHE_TURBO_PLACE_LEN);
+    if (rc != 0) {
+        return rc;
+    }
+
+    return a->n < b->n ? -1 : a->n > b->n;
+}
+
+
+/* Add the listen addresses of each place_dup server to its place_id. They are
+ * summed up as digests, so their order does not matter and an address listed
+ * twice (TCP and QUIC) does not cancel itself. */
+static void
+ngx_http_cache_turbo_place_addrs(ngx_http_core_main_conf_t *cmcf)
+{
+    u_char                            id[NGX_HTTP_CACHE_TURBO_PLACE_LEN];
+    u_char                            text[NGX_SOCKADDR_STRLEN];
+    ngx_str_t                         name;
+    ngx_uint_t                        p, a, s, i;
+    ngx_http_conf_port_t             *port;
+    ngx_http_conf_addr_t             *addr;
+    ngx_http_core_srv_conf_t        **server;
+    ngx_http_cache_turbo_srv_conf_t  *scf;
+
+    if (cmcf->ports == NULL) {
+        return;
+    }
+
+    port = cmcf->ports->elts;
+    for (p = 0; p < cmcf->ports->nelts; p++) {
+        addr = port[p].addrs.elts;
+        for (a = 0; a < port[p].addrs.nelts; a++) {
+            name.data = text;
+            name.len = ngx_sock_ntop(addr[a].opt.sockaddr,
+                                     addr[a].opt.socklen, text,
+                                     NGX_SOCKADDR_STRLEN, 1);
+            ngx_http_cache_turbo_place_digest(id, NULL, 'l', 0, &name);
+
+            server = addr[a].servers.elts;
+            for (s = 0; s < addr[a].servers.nelts; s++) {
+                scf = server[s]->ctx->srv_conf[
+                          ngx_http_cache_turbo_module.ctx_index];
+                if (!scf->place_dup) {
+                    continue;
+                }
+
+                for (i = 0; i < NGX_HTTP_CACHE_TURBO_PLACE_LEN; i++) {
+                    scf->place_id[i] = (u_char) (scf->place_id[i] + id[i]);
+                }
+            }
+        }
+    }
+}
+
+
+/* The place_id of a place_dup server: all its names and its addresses. */
+static void
+ngx_http_cache_turbo_place_names(ngx_http_cache_turbo_place_server_t *e)
+{
+    u_char                         out[32], len[4];
+    ngx_uint_t                     i;
+    ngx_http_server_name_t        *sn;
+    ngx_http_cache_turbo_digest_t  d;
+
+    ngx_http_cache_turbo_digest_init(&d);
+    ngx_http_cache_turbo_digest_update(&d, "S", 1);
+    ngx_http_cache_turbo_digest_update(&d, e->scf->place_id,
+                                       NGX_HTTP_CACHE_TURBO_PLACE_LEN);
+
+    sn = e->cscf->server_names.elts;
+    for (i = 0; i < e->cscf->server_names.nelts; i++) {
+        ngx_http_cache_turbo_put_u32(len, (uint32_t) sn[i].name.len);
+        ngx_http_cache_turbo_digest_update(&d, len, sizeof(len));
+        ngx_http_cache_turbo_digest_update(&d, sn[i].name.data,
+                                           sn[i].name.len);
+    }
+
+    if (ngx_http_cache_turbo_digest_final(&d, out) != NGX_OK) {
+        ngx_memzero(out, sizeof(out));
+    }
+
+    ngx_memcpy(e->id, out, NGX_HTTP_CACHE_TURBO_PLACE_LEN);
+}
+
+
+/*
+ * Give every server its place_id: a digest of its first name, so that nodes
+ * which share an L2 agree on it. Servers with the same first name also use all
+ * their names and their addresses, and their order if those are equal too.
+ */
+static ngx_int_t
+ngx_http_cache_turbo_place_servers(ngx_conf_t *cf,
+    ngx_http_core_main_conf_t *cmcf)
+{
+    ngx_str_t                             none = ngx_null_string;
+    ngx_uint_t                            i, k, n, dup;
+    ngx_http_core_srv_conf_t            **cscfp;
+    ngx_http_cache_turbo_place_server_t  *e;
+
+    n = cmcf->servers.nelts;
+    cscfp = cmcf->servers.elts;
+
+    e = ngx_palloc(cf->temp_pool,
+                   n * sizeof(ngx_http_cache_turbo_place_server_t));
+    if (e == NULL) {
+        return NGX_ERROR;
+    }
+
+    for (i = 0; i < n; i++) {
+        e[i].n = i;
+        e[i].cscf = cscfp[i];
+        e[i].scf = cscfp[i]->ctx->srv_conf[
+                       ngx_http_cache_turbo_module.ctx_index];
+        ngx_http_cache_turbo_place_digest(e[i].id, NULL, 's', 0,
+                                          &cscfp[i]->server_name);
+    }
+
+    ngx_qsort(e, n, sizeof(ngx_http_cache_turbo_place_server_t),
+              ngx_http_cache_turbo_place_cmp);
+
+    dup = 0;
+    for (i = 1; i < n; i++) {
+        if (ngx_http_cache_turbo_place_same(e[i - 1].id, e[i].id)) {
+            e[i - 1].scf->place_dup = 1;
+            e[i].scf->place_dup = 1;
+            dup = 1;
+        }
+    }
+
+    if (dup) {
+        ngx_http_cache_turbo_place_addrs(cmcf);
+
+        for (i = 0; i < n; i++) {
+            if (e[i].scf->place_dup) {
+                ngx_http_cache_turbo_place_names(&e[i]);
+            }
+        }
+
+        ngx_qsort(e, n, sizeof(ngx_http_cache_turbo_place_server_t),
+                  ngx_http_cache_turbo_place_cmp);
+    }
+
+    for (i = 0; i < n; i = k) {
+        ngx_memcpy(e[i].scf->place_id, e[i].id,
+                   NGX_HTTP_CACHE_TURBO_PLACE_LEN);
+
+        for (k = i + 1;
+             k < n && ngx_http_cache_turbo_place_same(e[i].id, e[k].id);
+             k++)
+        {
+            ngx_http_cache_turbo_place_digest(e[k].scf->place_id, e[i].id,
+                                              'o', k - i, &none);
+        }
+    }
+
+    return NGX_OK;
+}
+
+
+/* The number of earlier regex locations with this name in the same parent.
+ * nginx does not keep whether a regex was "~" or "~*", so two of them can have
+ * the same name. "$name" locations are counted for the same reason. */
+static ngx_int_t
+ngx_http_cache_turbo_place_twins(ngx_conf_t *cf,
+    ngx_http_cache_turbo_loc_conf_t *prev, ngx_str_t *name, ngx_uint_t *twins)
+{
+    ngx_str_t   *s;
+    ngx_uint_t   i;
+
+    if (prev->place_regex == NULL) {
+        prev->place_regex = ngx_array_create(cf->temp_pool, 4,
+                                             sizeof(ngx_str_t));
+        if (prev->place_regex == NULL) {
+            return NGX_ERROR;
+        }
+    }
+
+    s = prev->place_regex->elts;
+    for (i = 0; i < prev->place_regex->nelts; i++) {
+        if (s[i].len == name->len
+            && ngx_memcmp(s[i].data, name->data, name->len) == 0)
+        {
+            (*twins)++;
+        }
+    }
+
+    s = ngx_array_push(prev->place_regex);
+    if (s == NULL) {
+        return NGX_ERROR;
+    }
+
+    *s = *name;
+
+    return NGX_OK;
+}
+
+
+/* Set conf->place_id. During a merge cf->ctx holds the configuration of the
+ * block that is merged. */
+static ngx_int_t
+ngx_http_cache_turbo_merge_place(ngx_conf_t *cf,
+    ngx_http_cache_turbo_loc_conf_t *conf,
+    ngx_http_cache_turbo_loc_conf_t *prev)
+{
+    u_char                             kind;
+    ngx_uint_t                         twins;
+    ngx_http_core_loc_conf_t          *ccf;
+    ngx_http_core_srv_conf_t          *cscf, **cscfp;
+    ngx_http_core_main_conf_t         *cmcf;
+    ngx_http_cache_turbo_srv_conf_t   *scf;
+
+    ccf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
+    cscf = ngx_http_conf_get_module_srv_conf(cf, ngx_http_core_module);
+
+    if (ccf == cscf->ctx->loc_conf[ngx_http_core_module.ctx_index]) {
+        cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
+        cscfp = cmcf->servers.elts;
+
+        if (cscf == cscfp[0]
+            && ngx_http_cache_turbo_place_servers(cf, cmcf) != NGX_OK)
+        {
+            return NGX_ERROR;
+        }
+
+        scf = ngx_http_conf_get_module_srv_conf(cf,
+                                                ngx_http_cache_turbo_module);
+        ngx_memcpy(conf->place_id, scf->place_id,
+                   NGX_HTTP_CACHE_TURBO_PLACE_LEN);
+        return NGX_OK;
+    }
+
+    /* "if" and limit_except belong to the location they are in. */
+    if (ccf->noname) {
+        ngx_memcpy(conf->place_id, prev->place_id,
+                   NGX_HTTP_CACHE_TURBO_PLACE_LEN);
+        return NGX_OK;
+    }
+
+    kind = ccf->exact_match ? '=' : ccf->named ? '@' : '/';
+    twins = 0;
+
+#if (NGX_PCRE)
+    if (ccf->regex != NULL) {
+        kind = '~';
+    }
+#endif
+
+    if ((kind == '~' || (ccf->name.len > 0 && ccf->name.data[0] == '$'))
+        && ngx_http_cache_turbo_place_twins(cf, prev, &ccf->name, &twins)
+           != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    ngx_http_cache_turbo_place_digest(conf->place_id, prev->place_id, kind,
+                                      twins, &ccf->name);
+    return NGX_OK;
+}
+
+
 char *
 ngx_http_cache_turbo_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 {
     ngx_http_cache_turbo_loc_conf_t  *prev = parent;
     ngx_http_cache_turbo_loc_conf_t  *conf = child;
+
+    if (ngx_http_cache_turbo_merge_place(cf, conf, prev) != NGX_OK) {
+        return NGX_CONF_ERROR;
+    }
 
     ngx_http_cache_turbo_merge_basic(conf, prev);
     if (ngx_http_cache_turbo_compile_auto_presets(cf, conf) != NGX_CONF_OK) {

@@ -54,9 +54,9 @@
 
 typedef unsigned char u_char;
 
-#define BLOB_MAGIC    0x43544235u
-#define BLOB_VERSION  5u
-#define HDR_WIRE      76u
+#define BLOB_MAGIC    0x43544236u
+#define BLOB_VERSION  6u
+#define HDR_WIRE      92u
 /* CTB5: the fixed rendered-Date field every blob (markers included) carries. */
 #define DATE_LEN      29u
 #define DATE_OFF      45u
@@ -244,7 +244,8 @@ static int checks = 0, failures = 0;
         checks++;                                                            \
         if (!(cond)) {                                                       \
             failures++;                                                      \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, (msg));  \
+            (void) fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__,      \
+                           (msg));                                           \
         }                                                                    \
     } while (0)
 
@@ -257,7 +258,7 @@ static void
 test_new_gate_matches_old_on_real_marker_shape(void)
 {
     u_char blob[HDR_WIRE + 2];
-    u_char ob, nb, og = 0, ng = 0;
+    u_char ob = 0, nb = 0, og = 0, ng = 0;
     int    old_ok, new_ok, gen_present = 0;
     size_t i;
 
@@ -283,7 +284,7 @@ static void
 test_legacy_one_byte_marker_gen_defaults_absent(void)
 {
     u_char blob[HDR_WIRE + 1];
-    u_char ob, nb;
+    u_char ob = 0, nb = 0;
     int    old_ok, new_ok, gen_present = -1;
 
     build_marker(blob, sizeof(blob), BLOB_MAGIC, (uint16_t) BLOB_VERSION,

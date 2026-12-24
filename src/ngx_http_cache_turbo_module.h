@@ -1735,6 +1735,9 @@ typedef struct {
     ngx_http_cache_turbo_vhost_slot_t *slot;
 } ngx_http_cache_turbo_vhost_binding_t;
 
+/* Bytes that say where in the configuration a page was made. */
+#define NGX_HTTP_CACHE_TURBO_PLACE_LEN  16
+
 typedef struct {
     ngx_str_t                vhost_override;
 
@@ -1757,6 +1760,12 @@ typedef struct {
      * warm unit in this server. */
     ngx_array_t             *warm_units;
     unsigned                 warm_fetch:1;
+
+    /* This server as part of a place (see `place` in internal.h). Set at the
+     * first merge, for all servers at once. */
+    unsigned                 place_dup:1;   /* load only: shares its first
+                                             * name with another server      */
+    u_char                   place_id[NGX_HTTP_CACHE_TURBO_PLACE_LEN];
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
     && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
     /* cache_turbo_test_warm_fetch: one fetch from worker 0 at start. */
@@ -2881,6 +2890,13 @@ typedef struct {
      * it. Both are resolved in merge_loc_conf. */
     ngx_cache_turbo_l1_backend_t  *l1;
     ngx_cache_turbo_backend_t     *backend;
+
+    /* This location as a place (see `place` in internal.h). Zeros = not known,
+     * matches no page. */
+    u_char                    place_id[NGX_HTTP_CACHE_TURBO_PLACE_LEN];
+    ngx_array_t              *place_regex;  /* load only (temp_pool): ngx_str_t
+                                             * names of the regex locations
+                                             * merged in this one so far     */
 } ngx_http_cache_turbo_loc_conf_t;
 
 
@@ -2940,6 +2956,27 @@ typedef struct {
      * CLIENT request's ctx, unlike head_derived which lives on the
      * subrequest's. */
     unsigned                 head_warm_fired:1;
+    /* Where this pass of the request is in the configuration, and what the
+     * lookup found there. Set by place_set() in the access handler, before
+     * try_files can change r->uri; an internal redirect starts a new ctx. */
+    unsigned                 place_known:1; /* place_set() has run; place is
+                                             * zeros if the digest failed    */
+    unsigned                 place_by_name:1; /* place of the location,
+                                               * though REDIRECTED is set    */
+    unsigned                 place_other:1; /* the cached page was made at
+                                             * another place: not for this
+                                             * pass                          */
+    unsigned                 place_live:1;  /* ... and this request may have
+                                             * it, fresh or stale            */
+    unsigned                 place_fresh:1; /* ... and it is fresh           */
+    unsigned                 place_final:1; /* the content handler is next:
+                                             * such a page counts as absent  */
+    unsigned                 place_ask:1;   /* holds the claim to ask the
+                                             * first backend while the others
+                                             * get the stale page            */
+    unsigned                 place_renew:1; /* an earlier pass had place_ask:
+                                             * renew the stale page now,
+                                             * without the dice              */
     unsigned                 auth_shareable:1;
     unsigned                 captured:1;  /* response captured for store    */
     unsigned                 served:1;    /* we served from cache           */
@@ -2962,6 +2999,20 @@ typedef struct {
      * rather than suppressing the refresh"). Same reasoning: an outage must never
      * suppress the operation that would notice recovery. */
     ngx_int_t                l2_result;
+    u_char                   place[NGX_HTTP_CACHE_TURBO_PLACE_LEN];
+    u_char                   place_found[NGX_HTTP_CACHE_TURBO_PLACE_LEN];
+                                                /* of the page place_other
+                                                 * is about                 */
+    uint16_t                 place_flags;       /* BLOBF_REDIRECTED,
+                                                 * BLOBF_AFTER_BACKEND      */
+    uint16_t                 place_found_flags;
+    uint32_t                 place_found_status;
+    ngx_uint_t               place_status;  /* warm: code of the error page
+                                             * that is refreshed, 0 = none   */
+    ngx_str_t                place_key_uri; /* r->uri at the start of this
+                                             * pass, for the key             */
+    u_char                  *place_uri;   /* warm: URI at the start; another
+                                           * pointer = it was rewritten     */
     u_char                  *l2_blob;     /* L2-hit blob, copied to r->pool  */
     size_t                   l2_blob_len;
     const u_char             *refresh_blob; /* SWR blob pinned in main pool */
@@ -3401,7 +3452,8 @@ typedef struct {
      * cold_wait(), whose every re-poll re-enters this handler from the top.
      * Guarding on brk_armed alone would then re-register a pool cleanup and
      * re-acquire the blob on each poll, for the whole lock_timeout. This latch
-     * is set once and never cleared, which is what sie_armed relies on too. */
+     * is cleared only together with brk_consulted, for a waiter that finds the
+     * breaker no longer CLOSED. */
     unsigned                 brk_arm_done:1;  /* arming already attempted       */
     u_char                  *brk_snap;        /* blob bytes, any age            */
     size_t                   brk_snap_len;
@@ -3449,10 +3501,13 @@ typedef struct {
      * probe per window forever, which is exactly the failure the HALF_OPEN
      * pass-through is designed to prevent.
      *
-     * Latching also keeps the verdict COHERENT across a resume: a request must
-     * not be told PASS before parking and SERVE afterwards because a different
-     * worker tripped the breaker meanwhile. It committed to going to the
-     * origin; it goes.
+     * Latching also keeps the verdict COHERENT across a resume: a request that
+     * committed to going to the origin goes there.
+     *
+     * One exception: a request in cold_wait() has committed to nothing. If the
+     * breaker is no longer CLOSED when it wakes, the handler drops the PASS
+     * verdict and this gate runs again. Otherwise every waiter of a crowd would
+     * still go to the dead origin, one after the other.
      *
      * Same idempotence discipline as l2_miss_counted, min_uses_passed and
      * sie_armed, all of which guard the identical re-entry hazard. */
@@ -3626,6 +3681,9 @@ ngx_int_t ngx_http_cache_turbo_shm_owns(ngx_http_cache_turbo_zone_t *z,
  * stale token cannot resolve a lease that replaced it. */
 ngx_uint_t ngx_http_cache_turbo_shm_breaker_state(
     ngx_http_cache_turbo_zone_t *z, time_t open_for, ngx_uint_t *probe);
+/* Would _breaker_state() make its caller the probe now? Changes nothing. */
+ngx_uint_t ngx_http_cache_turbo_shm_breaker_due(
+    ngx_http_cache_turbo_zone_t *z, time_t open_for);
 void ngx_http_cache_turbo_shm_breaker_record(ngx_http_cache_turbo_zone_t *z,
     ngx_uint_t success, ngx_uint_t threshold, time_t window, ngx_uint_t probe);
 const char *ngx_http_cache_turbo_shm_breaker_state_str(ngx_uint_t state);

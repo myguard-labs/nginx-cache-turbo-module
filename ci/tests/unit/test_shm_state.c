@@ -400,6 +400,8 @@ static u_char *ngx_http_cache_turbo_blob_alloc(
     ngx_http_cache_turbo_candidate_t *cand);
 static void ngx_http_cache_turbo_blob_node_release(
     ngx_http_cache_turbo_zone_t *z, u_char *data);
+ngx_uint_t ngx_http_cache_turbo_blob_elsewhere(const u_char *blob, size_t len,
+    const u_char *place, ngx_uint_t flags);
 static ngx_int_t ngx_http_cache_turbo_shm_store_locked(
     ngx_http_cache_turbo_zone_t *z, ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash,
@@ -2386,6 +2388,89 @@ test_hash_crc32_invariant_check(void)
           "l2_neg_set() constructor did not report hash mismatch");
 }
 
+/* A page that was made at another place counts as absent for claim_place(),
+ * fresh or not, but stays for the requests that can use it. */
+static void
+test_claim_place(void)
+{
+    u_char                        page[NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE + 4];
+    u_char                        here[NGX_HTTP_CACHE_TURBO_PLACE_LEN];
+    u_char                        there[NGX_HTTP_CACHE_TURBO_PLACE_LEN];
+    u_char                        none[NGX_HTTP_CACHE_TURBO_PLACE_LEN];
+    uint64_t                      owner_a, owner_b;
+    ngx_uint_t                    red = NGX_HTTP_CACHE_TURBO_BLOBF_REDIRECTED;
+    ngx_http_cache_turbo_node_t  *ctn;
+
+    printf("claim_place(): a fresh page of another place is claimed over\n");
+
+    memset(here, 0x34, sizeof(here));
+    ngx_memcpy(there, here, sizeof(there));
+    there[NGX_HTTP_CACHE_TURBO_PLACE_LEN - 1] = 0x35;
+    ngx_memzero(none, sizeof(none));
+
+    /* place "here", made after an internal redirect */
+    ngx_memzero(page, sizeof(page));
+    page[6] = (u_char) (red & 0xff);
+    page[7] = (u_char) (red >> 8);
+    ngx_memcpy(page + NGX_HTTP_CACHE_TURBO_BLOB_PLACE_OFF, here, sizeof(here));
+
+    CHECK(!ngx_http_cache_turbo_blob_elsewhere(page, sizeof(page), here, red),
+          "the same place must match");
+    CHECK(ngx_http_cache_turbo_blob_elsewhere(page, sizeof(page), there, red),
+          "a place that differs in the last byte is another place");
+    CHECK(ngx_http_cache_turbo_blob_elsewhere(page, sizeof(page), here, 0),
+          "the same location reached directly is another place");
+    CHECK(!ngx_http_cache_turbo_blob_elsewhere(page, sizeof(page), here,
+                                               red | 0x0200),
+          "only the redirect bit is compared");
+    CHECK(ngx_http_cache_turbo_blob_elsewhere(page,
+              NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE - 1, here, red),
+          "a page too short for the header matches nothing");
+    CHECK(ngx_http_cache_turbo_blob_elsewhere(NULL, 0, here, red),
+          "no page matches nothing");
+    ngx_memzero(page + NGX_HTTP_CACHE_TURBO_BLOB_PLACE_OFF, sizeof(here));
+    CHECK(ngx_http_cache_turbo_blob_elsewhere(page, sizeof(page), none, red),
+          "an unknown place matches nothing, not even itself");
+    CHECK(ngx_http_cache_turbo_blob_elsewhere(page, sizeof(page), here, red),
+          "a page without a place matches nobody");
+    ngx_memcpy(page + NGX_HTTP_CACHE_TURBO_BLOB_PLACE_OFF, here, sizeof(here));
+
+    zone_reset();
+    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(0),
+                page, sizeof(page), 60, 0, 0, NULL, NULL, 1) == NGX_OK,
+            "could not store the page");
+
+    CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(0), 5,
+              here, red, &owner_a) == NGX_HTTP_CACHE_TURBO_CLAIM_FRESH,
+          "a fresh page of the same place must not be fetched again");
+    CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(0), 5,
+              there, red, &owner_a) == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER
+          && owner_a != 0, "the first request of another place must win");
+    CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(0), 5,
+              there, red, &owner_b) == NGX_HTTP_CACHE_TURBO_CLAIM_LOSER
+          && owner_b == 0, "the second one must wait");
+
+    ngx_test_advance_time(6);
+    CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(0), 5,
+              there, red, &owner_b) == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER
+          && owner_b != owner_a, "the claim must run out with its lease");
+
+    ctn = find(0);
+    REQUIRE(ctn != NULL, "the claim removed the page");
+    CHECK(ctn->kind == NGX_HTTP_CACHE_TURBO_NODE_ENTRY
+          && ctn->len == sizeof(page) && ctn->data[NGX_HTTP_CACHE_TURBO_BLOB_PLACE_OFF] == 0x34,
+          "the claim must leave the page alone");
+
+    /* no page at all: the plain claim */
+    CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(1), 5,
+              there, red, &owner_a) == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER,
+          "an absent key must be claimed");
+    CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(1), 5,
+              there, red, &owner_b) == NGX_HTTP_CACHE_TURBO_CLAIM_LOSER,
+          "an absent key must have one winner");
+    CHECK(ngx_test_lock_balanced(), "claim_place left the zone mutex held");
+}
+
 /* S231-PERF-MISSLOCKS: resolve_miss() merges count_miss()+claim() into one
  * lock/one rbtree lookup for the min_uses>1 && cache_turbo_lock-on cold path.
  * These pin that the merge reproduces count_miss() then claim() EXACTLY --
@@ -2842,6 +2927,84 @@ brk_set_probe(ngx_uint_t gen, time_t at)
 {
     g_sh.breaker_probe = (ngx_atomic_t) ngx_http_cache_turbo_brk_probe_pack(
         gen, (ngx_uint_t) (at - (time_t) g_sh.breaker_epoch));
+}
+
+
+/* breaker_due() asks what breaker_state() would do, without doing it. Every row
+ * is checked against the next real call, so the two cannot drift apart. */
+static void
+test_breaker_due_matches_the_next_promotion(void)
+{
+    enum { NOW = 100000, OPEN_FOR = 30 };
+    const time_t  lease = NGX_HTTP_CACHE_TURBO_BREAKER_PROBE_LEASE;
+    ngx_uint_t    i, due, probe, state, word, probe_word;
+
+    static const struct {
+        const char  *name;
+        ngx_uint_t   state;
+        ngx_uint_t   gen;
+        ngx_uint_t   probe_gen;     /* 0 = no probe published */
+        time_t       age;           /* of the open window, or of the probe */
+        time_t       open_for;
+        ngx_uint_t   due;
+    } rows[] = {
+        { "closed", NGX_HTTP_CACHE_TURBO_BREAKER_CLOSED, 3, 3, 9000,
+          OPEN_FOR, 0 },
+        { "open, one second early", NGX_HTTP_CACHE_TURBO_BREAKER_OPEN, 3, 3,
+          OPEN_FOR - 1, OPEN_FOR, 0 },
+        { "open, at the second", NGX_HTTP_CACHE_TURBO_BREAKER_OPEN, 3, 3,
+          OPEN_FOR, OPEN_FOR, 1 },
+        { "open, long ago", NGX_HTTP_CACHE_TURBO_BREAKER_OPEN, 3, 3, 9000,
+          OPEN_FOR, 1 },
+        { "open, no timed reopen", NGX_HTTP_CACHE_TURBO_BREAKER_OPEN, 3, 3,
+          9000, 0, 0 },
+        { "half open, live probe", NGX_HTTP_CACHE_TURBO_BREAKER_HALF_OPEN, 3, 3,
+          -1, OPEN_FOR, 0 },
+        { "half open, probe lost", NGX_HTTP_CACHE_TURBO_BREAKER_HALF_OPEN, 3, 3,
+          0, OPEN_FOR, 1 },
+        { "half open, probe not published",
+          NGX_HTTP_CACHE_TURBO_BREAKER_HALF_OPEN, 3, 0, 9000, OPEN_FOR, 0 },
+        { "half open, zeroed probe word of a zeroed generation",
+          NGX_HTTP_CACHE_TURBO_BREAKER_HALF_OPEN, 0, 0, 9000, OPEN_FOR, 0 },
+        { "half open, probe of another lease",
+          NGX_HTTP_CACHE_TURBO_BREAKER_HALF_OPEN, 3, 2, 9000, OPEN_FOR, 0 },
+        { "half open, probe lost, no timed reopen",
+          NGX_HTTP_CACHE_TURBO_BREAKER_HALF_OPEN, 3, 3, 9000, 0, 0 },
+    };
+
+    printf("breaker: due() says what the next state call does\n");
+
+    for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        zone_reset();
+        ngx_test_set_time(NOW);
+
+        g_sh.breaker_state = (ngx_atomic_t) ngx_http_cache_turbo_brk_pack(
+                                 rows[i].gen, rows[i].state);
+        g_sh.breaker_opened_at = (ngx_atomic_t) (NOW - rows[i].age);
+        g_sh.breaker_probe = 0;
+        if (rows[i].probe_gen != 0) {
+            brk_set_probe(rows[i].probe_gen,
+                          rows[i].state == NGX_HTTP_CACHE_TURBO_BREAKER_HALF_OPEN
+                          && rows[i].age <= 0
+                              ? NOW - lease - rows[i].age : NOW - rows[i].age);
+        }
+
+        word = (ngx_uint_t) g_sh.breaker_state;
+        probe_word = (ngx_uint_t) g_sh.breaker_probe;
+
+        due = ngx_http_cache_turbo_shm_breaker_due(&g_zone, rows[i].open_for);
+
+        CHECK((due != 0) == (rows[i].due != 0), rows[i].name);
+        CHECK((ngx_uint_t) g_sh.breaker_state == word
+              && (ngx_uint_t) g_sh.breaker_probe == probe_word
+              && g_sh.breaker_opened_at == (ngx_atomic_t) (NOW - rows[i].age),
+              "due() changed the breaker");
+
+        state = brk_probe_state(rows[i].open_for, &probe);
+        CHECK((state == NGX_HTTP_CACHE_TURBO_BREAKER_HALF_OPEN
+               && probe != NGX_HTTP_CACHE_TURBO_BREAKER_NO_PROBE)
+              == (due != 0), rows[i].name);
+    }
 }
 
 
@@ -9378,6 +9541,7 @@ main(void)
     test_cr_a_memo_survives_claim();
     test_cr_b_unstub_preserves_counter();
     test_claim_single_flight();
+    test_claim_place();
     test_lease_owner_identity();
     test_count_miss_semantics();
     test_count_miss_window_restarts();
@@ -9417,6 +9581,7 @@ main(void)
     test_breaker_action_mapping();
     test_breaker_probe_passes_and_recovery_completes();
     test_breaker_second_consult_loses_the_probe();
+    test_breaker_due_matches_the_next_promotion();
     test_breaker_only_the_probe_token_closes();
     test_breaker_probe_token_reopens();
     test_p4_1a_null_sketch_degrades_gracefully();

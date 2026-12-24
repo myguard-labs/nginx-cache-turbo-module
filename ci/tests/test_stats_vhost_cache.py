@@ -435,8 +435,12 @@ def attribution(args):
         server.start()
         server.exports()
         server.request("/cache/shared", "alpha", "miss")
+        # A page belongs to its server: the same key from the other server is a
+        # MISS that replaces it.
+        server.request("/cache/shared", "beta", "miss", host="s1.test", route="r1")
         server.request("/cache/shared", "beta", "hit", host="s1.test", route="r1")
         server.request("/cache/second", "beta", "miss", host="s1.test", route="r1")
+        server.request("/cache/second", "alpha", "miss")
         server.request("/cache/second", "alpha", "hit")
     finally:
         server.stop()

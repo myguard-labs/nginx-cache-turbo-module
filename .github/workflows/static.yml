@@ -1,4 +1,4 @@
-# sync-sha: 1af6818a299c620d2b062b031fe303a199771f4a555f6921033d1494b11285b8
+# sync-sha: b2542c4655fcd18de7b9e6ebf0fb7d280325700d064fe5a6cd91f2249e1598f3
 name: Static
 
 # Lane L-static (CI-L5): lint, validation, security scanners, fuzz smoke
@@ -761,9 +761,9 @@ jobs:
           # the oracle reads.
           # redis-connect-backoff (S17/S18) adds the missing Redis topology:
           # a closed peer must arm the window and one immediate retry must
-          # increment the fail-fast counter exactly once. Two cold L1 zones
-          # sharing a healthy Redis provide the negative control and must
-          # produce an L2 HIT without either failure oracle.
+          # increment the fail-fast counter exactly once. Two nodes sharing a
+          # healthy Redis provide the negative control: the cold second node
+          # must produce an L2 HIT without either failure oracle.
           # alloc-per-request / fd-starve / multi-worker (S25) are CT-authored
           # ports of testkit's generic prober scenarios of the same name,
           # rebuilt against a REAL cache_turbo HIT path

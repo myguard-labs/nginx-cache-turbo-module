@@ -352,7 +352,7 @@ ngx_http_cache_turbo_exit_process(ngx_cycle_t *cycle)
 
 
 /* ------------------------------------------------------------------------- *
- * STAB-4: fixed little-endian, padding-free blob wire header (76 bytes, CTB5).
+ * STAB-4: fixed little-endian, padding-free blob wire header (92 bytes, CTB6).
  * Written/read only through these helpers so the on-disk format is independent
  * of struct padding and host endianness. See the layout comment on
  * ngx_http_cache_turbo_blob_hdr_t in the header.
@@ -471,9 +471,15 @@ ngx_http_cache_turbo_blob_hdr_write(u_char *dst,
         }
     }
 
-    /* reserved, always 0 -- see the layout comment in _internal.h */
-    dst[74] = 0;
-    dst[75] = 0;
+    if (h->place != NULL) {
+        ngx_memcpy(dst + NGX_HTTP_CACHE_TURBO_BLOB_PLACE_OFF, h->place,
+                   NGX_HTTP_CACHE_TURBO_PLACE_LEN);
+    } else {
+        ngx_memzero(dst + NGX_HTTP_CACHE_TURBO_BLOB_PLACE_OFF,
+                    NGX_HTTP_CACHE_TURBO_PLACE_LEN);
+    }
+
+    ngx_http_cache_turbo_put_u16(dst + 90, 0);   /* reserved */
 }
 
 
@@ -492,7 +498,7 @@ ngx_http_cache_turbo_blob_hdr_write(u_char *dst,
  *
  * Deliberately unconditional and total: it rewrites the u16 rather than
  * testing first, so there is no "was it set?" branch whose inverse could be
- * got wrong, and it is a no-op on a buffer too short to hold the 76-byte wire
+ * got wrong, and it is a no-op on a buffer too short to hold the 92-byte wire
  * header (such a blob is rejected by blob_validate() anyway, but the bounds
  * check must not depend on that ordering).
  *
@@ -513,6 +519,69 @@ ngx_http_cache_turbo_blob_clear_vetted(u_char *blob, size_t len)
     flags = (uint16_t) ngx_http_cache_turbo_get_u16(blob + 6);
     flags = (uint16_t) (flags & ~NGX_HTTP_CACHE_TURBO_BLOBF_HDRS_VETTED);
     ngx_http_cache_turbo_put_u16(blob + 6, flags);
+}
+
+
+static const u_char
+    ngx_http_cache_turbo_place_none[NGX_HTTP_CACHE_TURBO_PLACE_LEN];
+
+
+ngx_uint_t
+ngx_http_cache_turbo_place_same(const u_char *a, const u_char *b)
+{
+    return ngx_memcmp(a, ngx_http_cache_turbo_place_none,
+                      NGX_HTTP_CACHE_TURBO_PLACE_LEN) != 0
+           && ngx_memcmp(a, b, NGX_HTTP_CACHE_TURBO_PLACE_LEN) == 0;
+}
+
+
+void
+ngx_http_cache_turbo_place_digest(u_char *id, const u_char *base,
+    u_char kind, ngx_uint_t n, const ngx_str_t *name)
+{
+    u_char                         out[32], head[5];
+    ngx_http_cache_turbo_digest_t  d;
+
+    if (base != NULL
+        && ngx_memcmp(base, ngx_http_cache_turbo_place_none,
+                      NGX_HTTP_CACHE_TURBO_PLACE_LEN) == 0)
+    {
+        ngx_memzero(id, NGX_HTTP_CACHE_TURBO_PLACE_LEN);
+        return;
+    }
+
+    head[0] = kind;
+    ngx_http_cache_turbo_put_u32(head + 1, (uint32_t) n);
+
+    ngx_http_cache_turbo_digest_init(&d);
+    if (base != NULL) {
+        ngx_http_cache_turbo_digest_update(&d, base,
+                                           NGX_HTTP_CACHE_TURBO_PLACE_LEN);
+    }
+    ngx_http_cache_turbo_digest_update(&d, head, sizeof(head));
+    ngx_http_cache_turbo_digest_update(&d, name->data, name->len);
+
+    if (ngx_http_cache_turbo_digest_final(&d, out) != NGX_OK) {
+        ngx_memzero(id, NGX_HTTP_CACHE_TURBO_PLACE_LEN);
+        return;
+    }
+
+    ngx_memcpy(id, out, NGX_HTTP_CACHE_TURBO_PLACE_LEN);
+}
+
+
+ngx_uint_t
+ngx_http_cache_turbo_blob_elsewhere(const u_char *blob, size_t len,
+    const u_char *place, ngx_uint_t flags)
+{
+    if (blob == NULL || len < NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE) {
+        return 1;
+    }
+
+    return !ngx_http_cache_turbo_place_same(
+                blob + NGX_HTTP_CACHE_TURBO_BLOB_PLACE_OFF, place)
+           || ((ngx_http_cache_turbo_get_u16(blob + 6) ^ flags)
+               & NGX_HTTP_CACHE_TURBO_BLOBF_REDIRECTED) != 0;
 }
 
 
@@ -593,6 +662,7 @@ ngx_http_cache_turbo_blob_validate(const u_char *blob, size_t len,
      * origin/class relationship is validated below because restore uses that
      * class to reconstruct Content-Encoding. */
     out->flags       = ngx_http_cache_turbo_get_u16(blob + 6);
+    out->place       = blob + NGX_HTTP_CACHE_TURBO_BLOB_PLACE_OFF;
 
     /*
      * AUD-HDR1: RANGE validation, not just framing. Everything below this point

@@ -148,6 +148,7 @@ DRIP_S = TIMEOUT_MS / 1000 * 0.4
 # location, 0.2 s inside REARM_TIMEOUT_MS -- with each gap past the lazy delay.
 INSIDE_S = LAZY_S + 0.05
 LOCK_TIMEOUT_S = 1.0      # cache_turbo_lock_timeout on /rl/
+_PLACE_OFF = 74           # the page's place in the CTB6 header
 MAX_SIZE = 65536          # cache_turbo_max_size: the GET payload ceiling
 SLACK_S = 0.3             # scheduling + close-detection slack on the bound
                           # (a dripping peer sees the close on its next send,
@@ -1037,9 +1038,10 @@ class _Rig:
     def peer_for(self, family: str) -> hp.Peer:
         return self.mc if family in MC_FAMILIES else self.redis
 
-    def harvest_blob(self, key: str) -> bytes:
+    def harvest_blob(self, key: str, loc: str) -> bytes:
         """Let nginx store a body for `key` (zone hh, same prefix) and return
-        the stored value as a RESP bulk reply."""
+        the stored value as a RESP bulk reply. A page is only served at the
+        place that made it, so /h/'s place is replaced by /{loc}/'s."""
         want = (PREFIX + _sha(key)).encode()
         st, _, _ = fetch(self.node.port, f"/h/harvest?k={key}")
         assert st == 200, f"harvest {key}: {st}"
@@ -1057,7 +1059,12 @@ class _Rig:
         assert found[0][:_ENV_LEN] == l2_envelope(
             PREFIX + _sha(key), b"")[:_ENV_LEN], \
             f"harvest {key}: stored value lacks the CTK1 key envelope"
-        return _bulk(found[0])
+        at = _ENV_LEN + _PLACE_OFF
+        made = loc_place("/h/")
+        assert found[0][at:at + len(made)] == made, \
+            f"harvest {key}: no /h/ place at blob offset {_PLACE_OFF}"
+        return _bulk(found[0][:at] + loc_place(f"/{loc}/")
+                     + found[0][at + len(made):])
 
 
 def _sha(key: str) -> str:
@@ -1489,9 +1496,11 @@ def run_matrix(ng: Nginx, only: set[str] | None = None) -> list[Result]:
             tag = f"{case.id.lower()}-{uuid.uuid4().hex[:8]}"
             planted = None
             if case.needs_planted:
-                planted = Planted(same=rig.harvest_blob(tag),
-                                  other=rig.harvest_blob(tag + "-other"),
-                                  probe=rig.harvest_blob(tag + "-probe"))
+                loc = _FAMILY_LOC[case.family]
+                planted = Planted(
+                    same=rig.harvest_blob(tag, loc),
+                    other=rig.harvest_blob(tag + "-other", loc),
+                    probe=rig.harvest_blob(tag + "-probe", loc))
             res = _run_case(rig, case, planted, tag)
             res.verdict = classify(case.id, set(res.failed),
                                    planted_served=res.planted_served)

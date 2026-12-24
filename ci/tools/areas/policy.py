@@ -2003,8 +2003,9 @@ def _page(size: int) -> bytes:
 
 @contextlib.contextmanager
 def _page_node(ng: Nginx, location: str, redis_port: int | None = None):
-    """A private one-worker nginx in front of a _PageOrigin. Yields (origin,
-    port_a, port_b, root); b has its own zone, so it fills from L2."""
+    """Two private one-worker nginx nodes in front of one _PageOrigin. Yields
+    (origin, port_a, port_b, root_a). Same config on each, own zone, so b
+    fills from L2 what a stored."""
     import pathlib
     import tempfile
 
@@ -2016,42 +2017,42 @@ def _page_node(ng: Nginx, location: str, redis_port: int | None = None):
     load = f"load_module {ng.module};\n" if ng.module else ""
     l2 = (f"cache_turbo_redis 127.0.0.1:{redis_port} prefix=rng:;\n"
           if redis_port else "")
-    with tempfile.TemporaryDirectory(prefix="ct-page-") as directory:
-        root = pathlib.Path(directory)
-        root.chmod(0o755)
-        servers = "".join(f"""
-    server {{
-        listen 127.0.0.1:{port};
-        location / {{
-            cache_turbo {zone};
-            cache_turbo_key $request_uri;
-            {l2}{location}
-            proxy_pass http://127.0.0.1:{origin_port};
-        }}
-        location = /_cache {{
-            cache_turbo_admin {zone};
-        }}
-    }}""" for zone, port in zip(("za", "zb"), ports, strict=True))
-        conf = f"""{load}pid {root}/nginx.pid;
+    with tempfile.TemporaryDirectory(prefix="ct-page-") as directory, \
+            contextlib.ExitStack() as cleanup:
+        base = pathlib.Path(directory)
+        base.chmod(0o755)
+        origin = _PageOrigin(origin_port)
+        cleanup.callback(origin.close)
+        roots = []
+        for name, port in zip(("a", "b"), ports, strict=True):
+            root = base / name
+            root.mkdir(mode=0o755)
+            roots.append(root)
+            conf = f"""{load}pid {root}/nginx.pid;
 daemon off;
 worker_processes 1;
 error_log {root}/error.log debug;
 events {{}}
 http {{
     access_log off;
-    cache_turbo_zone name=za 16m;
-    cache_turbo_zone name=zb 16m;{servers}
+    cache_turbo_zone name=z{name} 16m;
+    server {{
+        listen 127.0.0.1:{port};
+        location / {{
+            cache_turbo z{name};
+            cache_turbo_key $request_uri;
+            {l2}{location}
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}
+        location = /_cache {{
+            cache_turbo_admin z{name};
+        }}
+    }}
 }}
 """
-        origin = _PageOrigin(origin_port)
-        process = None
-        try:
-            process = _wf_start(ng, root, conf, ports[0])
-            yield origin, ports[0], ports[1], root
-        finally:
-            if process is not None:
-                _stop_admin_server(process)
-            origin.close()
+            cleanup.callback(_stop_admin_server,
+                             _wf_start(ng, root, conf, port))
+        yield origin, ports[0], ports[1], roots[0]
 
 
 def _range_get(port: int, path: str, value: str | None = None):

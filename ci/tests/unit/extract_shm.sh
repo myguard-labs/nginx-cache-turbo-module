@@ -12,6 +12,7 @@
 #   ngx_http_cache_turbo_shm_alloc_evict()   - alloc, evicting until it fits
 #   ngx_http_cache_turbo_shm_free_locked()   - P4-2-s3a used-bytes discharge
 #   ngx_http_cache_turbo_shm_claim()         - single-flight winner/loser/fresh
+#   ngx_http_cache_turbo_shm_claim_place()   - the same over a page of another place
 #   ngx_http_cache_turbo_shm_unstub()        - release stub, reclaim if empty
 #   ngx_http_cache_turbo_shm_owns()          - is this token the live lease holder
 #   ngx_http_cache_turbo_shm_count_miss()    - min_uses miss counter
@@ -572,7 +573,7 @@ awk -v source_name="$SRC_CANON" '
     /^static ngx_inline (uint32_t|uint64_t|ngx_uint_t|void)$/ {
         pending = 1; start = NR; buf = $0 ORS; next
     }
-    pending && /^ngx_http_cache_turbo_(shm_(key64|sketch_bump|sketch_estimate|admit|lookup|entry_removed|evict_one|alloc|alloc_evict|free_locked|drop_locked|purge_all|store_locked|freshen|decline_renewal|claim_locked|claim|resolve_miss|unstub|owns|count_miss_locked|count_miss|l2_neg_check|l2_neg_set|touch_lru|brk_probe_age|breaker_state|breaker_record|breaker_state_str|get_u32|get_u64|node_sie_live|victim)|lru_(link_head|unlink|insert_new|enforce_cap|relink)|sketch_(row_hash|rows|get|inc|halve|count)|blob_(alloc|free_locked|copy_tags|set_tags|tags|node_release|acquire|release|renew_declined))\(/ {
+    pending && /^ngx_http_cache_turbo_(shm_(key64|sketch_bump|sketch_estimate|admit|lookup|entry_removed|evict_one|alloc|alloc_evict|free_locked|drop_locked|purge_all|store_locked|freshen|decline_renewal|claim_locked|claim_place|grant_lease_locked|claim|resolve_miss|unstub|owns|count_miss_locked|count_miss|l2_neg_check|l2_neg_set|touch_lru|brk_probe_age|breaker_due|breaker_state|breaker_record|breaker_state_str|get_u32|get_u64|node_sie_live|victim)|lru_(link_head|unlink|insert_new|enforce_cap|relink)|sketch_(row_hash|rows|get|inc|halve|count)|blob_(alloc|free_locked|copy_tags|set_tags|tags|node_release|acquire|release|renew_declined))\(/ {
         capture = 1
         pending = 0
         printf "#line %d \"%s\"\n", start, source_name
@@ -688,10 +689,12 @@ extract_304_defines() {
         }
     ' "$header" >> "$OUT"
 }
-extract_304_defines "$HDR_INT" BLOB_HDR_WIRE BLOBF_AUTH_SHAREABLE \
-    BLOBF_ORIGIN_ENCODED BLOBF_HDRS_VETTED BLOBF_POLICY_KNOWN HROLE_OTHER \
+extract_304_defines "$HDR_INT" BLOB_HDR_WIRE BLOB_PLACE_OFF BLOBF_AUTH_SHAREABLE \
+    BLOBF_ORIGIN_ENCODED BLOBF_HDRS_VETTED BLOBF_POLICY_KNOWN BLOBF_REDIRECTED \
+    HROLE_OTHER \
     HROLE_CONTENT_TYPE HROLE_ETAG HROLE_LAST_MODIFIED HROLE_MAX
-extract_304_defines "$HDR" TTL_MAX STALE_MULTIPLIER MAX_TAGS MAX_TAG_LEN
+extract_304_defines "$HDR" TTL_MAX STALE_MULTIPLIER MAX_TAGS MAX_TAG_LEN \
+    PLACE_LEN
 
 extract_304_function() {
     awk -v name="$2" -v src="$(realpath "$1")" '
@@ -708,6 +711,13 @@ extract_304_function() {
 }
 extract_304_function "$UNIT_DIR/../../../src/ngx_http_cache_turbo_match.c" \
     ngx_http_cache_turbo_ascii_caseeq
+BLOBSRC="$UNIT_DIR/../../../src/ngx_http_cache_turbo_blob.c"
+grep -A1 -x 'static const u_char' "$BLOBSRC" >> "$OUT"
+grep -q 'ngx_http_cache_turbo_place_none\[' "$OUT"
+for fn in ngx_http_cache_turbo_get_u16 ngx_http_cache_turbo_place_same \
+          ngx_http_cache_turbo_blob_elsewhere; do
+    extract_304_function "$BLOBSRC" "$fn"
+done
 SWRSRC="$UNIT_DIR/../../../src/ngx_http_cache_turbo_swr.c"
 extract_304_function "$SWRSRC" ngx_http_cache_turbo_stale_ttl
 extract_304_function "$SWRSRC" ngx_http_cache_turbo_add_ttl_clamped
@@ -909,8 +919,10 @@ for fn in \
     'ngx_http_cache_turbo_shm_store_locked(' \
     'ngx_http_cache_turbo_shm_freshen(' \
     'ngx_http_cache_turbo_shm_decline_renewal(' \
+    'ngx_http_cache_turbo_shm_grant_lease_locked(' \
     'ngx_http_cache_turbo_shm_claim_locked(' \
     'ngx_http_cache_turbo_shm_claim(' \
+    'ngx_http_cache_turbo_shm_claim_place(' \
     'ngx_http_cache_turbo_shm_resolve_miss(' \
     'ngx_http_cache_turbo_shm_unstub(' \
     'ngx_http_cache_turbo_shm_owns(' \
@@ -918,6 +930,7 @@ for fn in \
     'ngx_http_cache_turbo_shm_count_miss(' \
     'ngx_http_cache_turbo_shm_l2_neg_check(' \
     'ngx_http_cache_turbo_shm_l2_neg_set(' \
+    'ngx_http_cache_turbo_shm_breaker_due(' \
     'ngx_http_cache_turbo_shm_breaker_state(' \
     'ngx_http_cache_turbo_shm_breaker_record(' \
     'ngx_http_cache_turbo_shm_breaker_state_str(' \
@@ -1132,8 +1145,24 @@ if ! awk '
     }
 ' "$ACCESSSRC" \
    | sed -E 's;/\*.*;;; s;^[[:space:]]*\*.*;;' \
-   | match_all_input 'brk_consulted'; then
-    echo "✗ O4.3 regression: the pre-origin breaker gate lost its" >&2
+   | match_all_input 'breaker_consult('; then
+    echo "✗ O4.3 regression: the pre-origin breaker gate no longer asks" >&2
+    echo "  breaker_consult(), which holds the once-per-request latch." >&2
+    exit 1
+fi
+
+# The latch itself is in breaker_consult(), which place_jump() calls too: leave
+# if set, set it, and only then ask the breaker. Nobody else in access.c may ask.
+consult_order=$(sed -n '/^ngx_http_cache_turbo_access_breaker_consult(/,/^}/p' \
+       "$ACCESSSRC" \
+   | strip_comments \
+   | grep -oE 'if \(ctx->brk_consulted\)|return;|brk_consulted = 1;|shm_breaker_state\(' \
+   | tr '\n' ' ')
+consult_calls=$(strip_comments < "$ACCESSSRC" \
+   | grep -c 'ngx_http_cache_turbo_shm_breaker_state(' || true)
+if [ "$consult_order" != 'if (ctx->brk_consulted) return; brk_consulted = 1; shm_breaker_state( ' ] \
+   || [ "$consult_calls" != 1 ]; then
+    echo "✗ O4.3 regression: breaker_consult() lost its" >&2
     echo "  ctx->brk_consulted latch. The handler is re-entered on every" >&2
     echo "  park/resume, so the promoted probe would be re-consulted, told" >&2
     echo "  OPEN, and answered from cache -- wedging the breaker." >&2

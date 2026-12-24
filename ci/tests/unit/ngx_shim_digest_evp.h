@@ -42,6 +42,18 @@ typedef unsigned char   u_char;
 
 #define NGX_SSL     1
 
+/* ---- what place_same()/place_digest() use ----------------------------- */
+
+#define NGX_HTTP_CACHE_TURBO_PLACE_LEN  16
+#define ngx_memcmp(a, b, n)   memcmp((a), (b), (n))
+#define ngx_memcpy(d, s, n)   memcpy((d), (s), (n))
+#define ngx_memzero(p, n)     memset((p), 0, (n))
+
+typedef struct {
+    size_t   len;
+    u_char  *data;
+} ngx_str_t;
+
 /* ---- ngx_http_cache_turbo_digest_t, verbatim from
  * ngx_http_cache_turbo_internal.h's NGX_SSL arm ------------------------- */
 

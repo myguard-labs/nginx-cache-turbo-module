@@ -8,6 +8,9 @@
 #   ngx_http_cache_turbo_digest_update    streaming update
 #   ngx_http_cache_turbo_digest_final     finalise into the 32-byte slot
 #   ngx_http_cache_turbo_digest           one-shot convenience wrapper
+#   ngx_http_cache_turbo_put_u32          (used by place_digest)
+#   ngx_http_cache_turbo_place_same       two places are known and equal
+#   ngx_http_cache_turbo_place_digest     the place of a server or location
 #
 # all from ../../../src/ngx_http_cache_turbo_blob.c.
 #
@@ -58,11 +61,17 @@ extract_fn() {
     ' "$src"
 }
 
+grep -A1 -x 'static const u_char' "$SRC" >> "$OUT"
+grep -q 'ngx_http_cache_turbo_place_none\[' "$OUT"
+
 for fn in \
+    ngx_http_cache_turbo_put_u32 \
     ngx_http_cache_turbo_digest_init \
     ngx_http_cache_turbo_digest_update \
     ngx_http_cache_turbo_digest_final \
-    ngx_http_cache_turbo_digest
+    ngx_http_cache_turbo_digest \
+    ngx_http_cache_turbo_place_same \
+    ngx_http_cache_turbo_place_digest
 do
     body="$(extract_fn "$fn" "$SRC")"
     if [ -z "$body" ]; then

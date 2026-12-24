@@ -148,7 +148,13 @@ def production():
         re.MULTILINE,
     )
     assert len(defines) == 6, "reachability constants changed"
-    types = "\n".join(defines) + "\n" + reasons.group() + "\n\n" + types
+    states = re.findall(
+        r"^#define NGX_HTTP_CACHE_TURBO_(?:BREAKER_CLOSED|CLAIMS_ASK) +\d+",
+        header + internal,
+        re.MULTILINE,
+    )
+    assert len(states) == 2, "breaker or claim constants changed"
+    types = "\n".join(defines + states) + "\n" + reasons.group() + "\n\n" + types
     functions = list(re.finditer(r"\n(ngx_http_cache_turbo_\w+)\([^;]*?\n\{", source))
     pattern = re.compile(
         r"^ +\(void\) ngx_atomic_fetch_add\("
@@ -324,6 +330,7 @@ def production():
         "access_min_uses",
         "cold_resume_locked",
         "access_l2_failed",
+        "place_decline",
         "access_handler",
     ):
         start, body = function(source, name)

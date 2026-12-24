@@ -20,7 +20,7 @@ typedef struct {
 #define NGX_ERROR                            -1
 #define NGX_DECLINED                         -5
 #define NGX_HTTP_OK                         200
-#define NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE   76
+#define NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE   92
 #define ngx_memzero(buf, n) memset((buf), 0, (n))
 
 typedef struct ngx_http_request_s ngx_http_request_t;

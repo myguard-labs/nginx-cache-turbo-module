@@ -34,13 +34,19 @@ typedef unsigned long ngx_msec_t;
     ((void) (a), (void) (b), (void) (c))
 #include "cache_types.h"
 
-typedef struct { ngx_atomic_t hits, misses, min_uses_skips, l2_lookup_errors; } ngx_http_cache_turbo_zone_t;
+typedef struct {
+    ngx_atomic_t hits, misses, min_uses_skips, l2_lookup_errors, breaker_state;
+} ngx_http_cache_turbo_zone_t;
 typedef struct {
     ngx_uint_t min_uses_passed, min_uses_skip, lock_done;
     ngx_int_t lock_result, l2_result;
     uint64_t pending_l1_owner;
     u_char key_hash[32];
     unsigned origin_outcome_counted:1, warm:1, l2_done:1, l2_lookup_error_counted:1;
+    ngx_uint_t brk_state;
+    unsigned waiting:1, brk_consulted:1, brk_arm_done:1;
+    unsigned vary_marker_revalidate:1, vary_marker_revalidate_inflight:1;
+    unsigned place_other:1, place_final:1, place_renew:1;
 } ngx_http_cache_turbo_ctx_t;
 typedef struct { u_char *data; size_t len; } ngx_http_cache_turbo_node_t;
 typedef struct {
@@ -77,12 +83,13 @@ struct ngx_http_request_s {
     ngx_http_request_t *main;
     ngx_http_upstream_t *upstream;
     ngx_array_t *upstream_states;
-    unsigned cached:1;
+    unsigned cached:1, internal:1;
     struct { ngx_uint_t status; } headers_out;
 };
 #define ngx_inline inline
 #define ngx_http_cache_turbo_zone_sh(z) (z)
 #define ngx_http_get_module_loc_conf(r, module) ((r)->conf)
+#define ngx_http_get_module_ctx(r, module) ((void) (r), &context)
 #define ngx_http_cache_turbo_zone_mutex(z) (z)
 /* module.h's helper, reproduced for the sliced access.c callers. */
 static ngx_inline ngx_http_cache_turbo_vhost_slot_t *
@@ -208,6 +215,25 @@ static void ngx_http_cache_turbo_access_l2_miss_account(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *c, ngx_http_cache_turbo_ctx_t *x,
     ngx_http_cache_turbo_zone_t *z, uint32_t h)
 { (void) r; (void) c; (void) x; (void) z; (void) h; miss_accounts++; }
+
+/* The page of another place: what the handler asks for, and the answers. */
+static ngx_uint_t claims_dropped, drop_calls, place_sets, jumps, consult;
+static ngx_int_t jump_result = NGX_DECLINED;
+static ngx_uint_t ngx_http_cache_turbo_claims_drop(ngx_http_request_t *r, ngx_uint_t which)
+{ (void) r; drop_calls += which == NGX_HTTP_CACHE_TURBO_CLAIMS_ASK; return claims_dropped; }
+static void ngx_http_cache_turbo_place_set(ngx_http_request_t *r,
+    ngx_http_cache_turbo_ctx_t *x)
+{ (void) r; (void) x; place_sets++; }
+static ngx_int_t ngx_http_cache_turbo_place_jump(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *c, ngx_http_cache_turbo_ctx_t *x,
+    ngx_http_cache_turbo_zone_t *z, uint32_t h, ngx_int_t *rc)
+{ (void) r; (void) c; (void) x; (void) z; (void) h; jumps++;
+  if (jump_result == NGX_DONE) { *rc = NGX_DONE; }
+  return jump_result; }
+static ngx_uint_t ngx_http_cache_turbo_breaker_should_consult(
+    ngx_http_cache_turbo_loc_conf_t *c)
+{ (void) c; return consult; }
+#define ngx_http_cache_turbo_brk_state(word) (word)
 
 #include "cache_bodies.h"
 
@@ -446,6 +472,81 @@ static void routing(void)
     }
 }
 
+
+
+/* A page made at another place: the first pass steps aside without a count or
+ * an L2 lookup, the last pass goes to the error page or is one plain miss. */
+static void places(void)
+{
+    ngx_http_cache_turbo_vhost_slot_t slot;
+    ngx_http_cache_turbo_vhost_binding_t binding = {0};
+    test_l1_t l1 = {count_miss};
+    ngx_http_cache_turbo_loc_conf_t conf = {0};
+    ngx_http_request_t r = {.conf = &conf}, sr = {.conf = &conf, .main = &r};
+    int site;
+
+    r.main = &r; conf.vhost_binding = &binding; conf.l1 = &l1;
+    binding.slot = &slot; phase_id = 99;
+
+    for (site = 0; site < 5; site++) {
+        memset(&slot, 0, sizeof(slot)); memset(&zone, 0, sizeof(zone));
+        memset(&context, 0, sizeof(context));
+        phase_calls = miss_accounts = 0; jumps = count_miss_calls = 0;
+        context.place_other = 1;
+        context.place_final = site >= 3;
+        context.vary_marker_revalidate = site == 1;
+        context.vary_marker_revalidate_inflight = site == 2;
+        context.waiting = site < 3;
+        jump_result = site == 3 ? NGX_DONE : NGX_DECLINED;
+        conf.min_uses = 2; count_result = NGX_DECLINED;
+
+        CHECK(ngx_http_cache_turbo_access_handler(&r)
+              == (site == 3 ? NGX_DONE : NGX_DECLINED), "other-place-return");
+        CHECK(phase_calls == (site == 0 || site == 3 ? 1 : site < 3 ? 2 : 5),
+              "other-place-phases");
+        CHECK(zone.misses == (unsigned long) (site == 4)
+              && slot.misses == (unsigned long) (site == 4)
+              && zone.hits == 0 && slot.hits == 0 && miss_accounts == (site == 4),
+              "other-place-only-the-last-pass-counts");
+        CHECK(jumps == (ngx_uint_t) (site < 3 ? 0 : site == 3 ? 1 : 2),
+              "other-place-error-page-asked-by-the-last-pass-only");
+        CHECK(!context.waiting && count_miss_calls == 0 && zone.min_uses_skips == 0,
+              "other-place-no-min-uses");
+    }
+    jump_result = NGX_DECLINED; conf.min_uses = 0;
+
+    /* The error page after a failed fetch renews itself, if a claim was held. */
+    for (site = 0; site < 4; site++) {
+        memset(&context, 0, sizeof(context));
+        r.internal = site & 1; claims_dropped = site >> 1; drop_calls = 0;
+        (void) ngx_http_cache_turbo_access_handler(&r);
+        CHECK(drop_calls == r.internal && context.place_renew == (site == 3),
+              "renewal-after-the-claim-of-the-first-pass");
+    }
+    r.internal = 0; claims_dropped = 0;
+
+    /* Only a warm subrequest takes its place here. */
+    for (site = 0; site < 3; site++) {
+        memset(&context, 0, sizeof(context));
+        context.warm = site > 0; place_sets = 0; sr.internal = 1; drop_calls = 0;
+        (void) ngx_http_cache_turbo_access_handler(site < 2 ? &sr : &r);
+        CHECK(place_sets == (site == 1) && drop_calls == 0, "place-of-a-warm-subrequest");
+    }
+
+    /* Bits: waiting, consulted, was open, has the lock, breaker used, now open. */
+    for (site = 0; site < 64; site++) {
+        memset(&context, 0, sizeof(context)); memset(&zone, 0, sizeof(zone));
+        context.waiting = site & 1; context.brk_consulted = context.brk_arm_done = site >> 1;
+        context.brk_state = site >> 2 & 1 ? 1 : NGX_HTTP_CACHE_TURBO_BREAKER_CLOSED;
+        context.lock_done = site >> 3 & 1; context.lock_result = NGX_OK;
+        consult = site >> 4 & 1; zone.breaker_state = site >> 5 & 1;
+        (void) ngx_http_cache_turbo_access_handler(&r);
+        CHECK(context.brk_consulted == ((site & 2) && site != 51)
+              && context.brk_arm_done == context.brk_consulted,
+              "woken-waiter-asks-the-breaker-again");
+    }
+    consult = 0;
+}
 
 
 static void gates(void)
@@ -884,7 +985,7 @@ static void after_xaccel_checks(void)
 
 int main(void)
 {
-    blocks(); vhost_only(); routing(); gates(); origin(); origin_retry(); l2_failed();
+    blocks(); vhost_only(); routing(); places(); gates(); origin(); origin_retry(); l2_failed();
     after_xaccel_checks();
     (void) printf("vhost cache accounting: %u checks passed; 20 sites, %d vhost-only sites, "
                   "5 complete bodies, origin classifier\n", checks,

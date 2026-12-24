@@ -236,6 +236,14 @@ ngx_int_t ngx_http_cache_turbo_shm_claim(ngx_http_cache_turbo_zone_t *z,
     ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash, time_t lock_ttl, uint64_t *owner);
 
+/* The same claim for a request that cannot use the cached page because it was
+ * made at another place (blob_elsewhere): such a page counts as absent even
+ * while it is fresh. The page stays for the requests that can use it. */
+ngx_int_t ngx_http_cache_turbo_shm_claim_place(ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_vhost_slot_t *vhost,
+    u_char *key_hash, uint32_t hash, time_t lock_ttl, const u_char *place,
+    ngx_uint_t flags, uint64_t *owner);
+
 /* min_uses miss counter (v15). See the L1 vtable `count_miss` comment. Returns
  * NGX_OK when the key has reached min_uses (store-eligible — proceed to the
  * normal cold path) or NGX_DECLINED when it is still below the threshold (go to
@@ -776,7 +784,7 @@ typedef struct {
 /*
  * Serialised cache blob layout (one contiguous slab allocation):
  *
- *   [ 76-byte fixed wire header (see ngx_http_cache_turbo_blob_hdr_write) ]
+ *   [ 92-byte fixed wire header (see ngx_http_cache_turbo_blob_hdr_write) ]
  *   [ nheaders * { u8 role, u32 name_len, name, u32 val_len, value } ] (u32 LE)
  *   [ body bytes ]
  *
@@ -791,7 +799,7 @@ typedef struct {
  * absolute serve-on-origin-error window from creation (fresh + stale-if-error N);
  * 0 = no serve-on-error past the normal stale window.
  *
- * STAB-4: the wire header is a FIXED little-endian, 76-byte, padding-free
+ * STAB-4: the wire header is a FIXED little-endian, 92-byte, padding-free
  * layout (NOT this struct's native ABI) written/read only via the
  * blob_hdr_write/blob_validate helpers in module.c — so the on-disk format is
  * independent of compiler struct padding and host endianness. This struct is
@@ -802,12 +810,12 @@ typedef struct {
  * parse stored first, then serve() failed = a poisoned L1 slot).
  *
  * Wire offsets (little-endian):
- *   0  u32 magic     ("CTB5")    16  u32 headers_len   32  u32 fresh_ttl
- *   4  u16 version   (= 5)       20  u32 body_len      36  u32 stale_ttl
+ *   0  u32 magic     ("CTB6")    16  u32 headers_len   32  u32 fresh_ttl
+ *   4  u16 version   (= 6)       20  u32 body_len      36  u32 stale_ttl
  *   6  u16 flags     (BLOBF_*)   24  s64 created       40  u32 sie_ttl
  *   8  u32 status    12 u32 nheaders
- *  44  u8  date_len  (== 29)     45  u8[29] date       74  u8[2] reserved (0)
- *                                                      76  = header size
+ *  44  u8  date_len  (== 29)     45  u8[29] date       74  u8[16] place
+ *  90  u16 reserved  (0)                               92  = header size
  *
  * CTB5 / PERF-AUD2-02: `date` holds the RFC-1123 rendering of `created`, as
  * ngx_http_time() would produce it -- the exact 29 bytes
@@ -824,9 +832,15 @@ typedef struct {
  * AND that every one of the 29 bytes is a printable non-CTL ASCII character
  * (0x20..0x7E, excluding CR/LF/NUL by construction) before the blob is
  * accepted at all. A blob failing either check is a MISS, exactly like a bad
- * magic. The `reserved` two bytes are written as 0 and never read; they exist
- * so the header stays a multiple of 4 and a future fixed field costs no
- * further turnover.
+ * magic.
+ *
+ * `place` says where in the configuration the page was made: a digest of the
+ * server and the location, or of the server and the URI after an internal
+ * redirect (see ngx_http_cache_turbo_place_digest()). A page is served only to
+ * a request that is at the same place, because each place can have its own
+ * access rules (see ngx_http_cache_turbo_blob_elsewhere()). All zeros means
+ * "not known" and matches no request. Auto-Vary markers are not pages and carry
+ * zeros.
  *
  * CTB5 / PERF-AUD2-03: each TLV entry is prefixed by a one-byte ROLE tag
  * (NGX_HTTP_CACHE_TURBO_HROLE_*) recording what the store path already knew
@@ -847,7 +861,7 @@ typedef struct {
  * rule. An old CTB4 blob reads back flags = 0, which is exactly "no bits set".
  */
 typedef struct {
-    uint32_t                 magic;       /* 0x43544235 = "CTB5"            */
+    uint32_t                 magic;       /* 0x43544236 = "CTB6"            */
     uint32_t                 version;
     uint32_t                 nheaders;
     uint32_t                 headers_len; /* bytes of the header block      */
@@ -858,6 +872,9 @@ typedef struct {
     uint32_t                 stale_ttl;   /* total serveable window (>=fresh) */
     uint32_t                 sie_ttl;     /* abs serve-on-error window; 0=none */
     uint32_t                 flags;       /* BLOBF_* bits (wire u16 at off 6) */
+    const u_char            *place;       /* PLACE_LEN bytes: where the page was
+                                           * made. Points into the blob like
+                                           * date; NULL writes zeros         */
     /* CTB5 / PERF-AUD2-02: points INTO the caller's blob buffer at the
      * validated 29-byte rendered Date field (same lifetime as the blob, no
      * copy -- exactly like blob_href_t's name/val). Never NULL on a blob
@@ -1022,7 +1039,8 @@ typedef struct {
  *
  * Bit choice: 0x0040 -- the next free bit after BLOBF_HDRS_VETTED (0x0020);
  * 0x0001, 0x0002, 0x000C, 0x0010 and 0x0020 are taken. 0x0080 is
- * BLOBF_POLICY_KNOWN. Next free is 0x0100.
+ * BLOBF_POLICY_KNOWN, 0x0100 and 0x0200 describe `place`. Next free is
+ * 0x0400.
  *
  * Fail-safe direction: a blob whose bit is 0 (every blob written before this
  * feature, and every blob written with the directive off) gets exactly
@@ -1034,6 +1052,41 @@ typedef struct {
 /* With HDRS_VETTED, proves the original freshness policy survived header
  * capture. Targeted TTLs and ignored fields cannot be recovered from CTB5. */
 #define NGX_HTTP_CACHE_TURBO_BLOBF_POLICY_KNOWN  0x0080
+
+/* The page was made after an internal redirect, a jump to a named location or
+ * a rewrite. Compared together with `place`: the same location reached
+ * directly is another place. */
+#define NGX_HTTP_CACHE_TURBO_BLOBF_REDIRECTED  0x0100
+
+/* With REDIRECTED: a backend had already answered this request before the
+ * redirect (error_page with proxy_intercept_errors). Not compared. */
+#define NGX_HTTP_CACHE_TURBO_BLOBF_AFTER_BACKEND  0x0200
+
+/* The bit that keeps a page with these flags from this request, or 0.
+ * `breaker`: the page would be the breaker's fallback. serve() enforces this;
+ * place_jump() asks before it sends a request to a page it cannot have. */
+static ngx_inline ngx_uint_t
+ngx_http_cache_turbo_blob_refused(ngx_http_request_t *r, ngx_uint_t flags,
+    ngx_uint_t breaker)
+{
+    if ((flags & NGX_HTTP_CACHE_TURBO_BLOBF_BREAKER_ONLY) && !breaker) {
+        return NGX_HTTP_CACHE_TURBO_BLOBF_BREAKER_ONLY;
+    }
+
+    if (r->headers_in.authorization != NULL
+        && !(flags & NGX_HTTP_CACHE_TURBO_BLOBF_AUTH_SHAREABLE))
+    {
+        return NGX_HTTP_CACHE_TURBO_BLOBF_AUTH_SHAREABLE;
+    }
+
+    if ((flags & NGX_HTTP_CACHE_TURBO_BLOBF_HEAD_DERIVED)
+        && !(r->method & NGX_HTTP_HEAD))
+    {
+        return NGX_HTTP_CACHE_TURBO_BLOBF_HEAD_DERIVED;
+    }
+
+    return 0;
+}
 
 /*
  * S231-PERF-HDRWALK: one parsed TLV header entry, as produced by the single
@@ -1064,6 +1117,18 @@ void ngx_http_cache_turbo_blob_hdr_write(u_char *dst,
  * is the whole security argument. Safe on a buffer too short to hold the wire
  * header (no-op) and on a blob that never had the bit. */
 void ngx_http_cache_turbo_blob_clear_vetted(u_char *blob, size_t len);
+/* Was this page made at another place than the one described by place and
+ * flags (BLOBF_REDIRECTED)? True for a page without a place, and for a buffer
+ * too short to hold the header. */
+ngx_uint_t ngx_http_cache_turbo_blob_elsewhere(const u_char *blob, size_t len,
+    const u_char *place, ngx_uint_t flags);
+/* Are these two places known and the same? */
+ngx_uint_t ngx_http_cache_turbo_place_same(const u_char *a, const u_char *b);
+/* Write the digest of (base, kind, n, name) to id. base is the place this one
+ * is in, NULL for a server. When base is not known, or the digest fails, id
+ * becomes zeros and matches nobody. id and base may be the same buffer. */
+void ngx_http_cache_turbo_place_digest(u_char *id, const u_char *base,
+    u_char kind, ngx_uint_t n, const ngx_str_t *name);
 /* refs_buf/refs_buf_cap (PERF-AUD2-06): an optional caller-owned array to
  * record decoded header refs into instead of pool-allocating one. Used when
  * refs_out != NULL and out->nheaders <= refs_buf_cap; refs_buf may be NULL
@@ -1075,10 +1140,11 @@ ngx_int_t ngx_http_cache_turbo_blob_validate(const u_char *blob, size_t len,
     ngx_http_cache_turbo_blob_href_t *refs_buf, ngx_uint_t refs_buf_cap);
 
 
-/* CTB5 (PERF-AUD2-02 + PERF-AUD2-03): fixed-endian versioned wire format. CTB5
- * adds the u8 date_len + 29-byte rendered Date + 2 reserved bytes after sie_ttl
- * (76-byte header) and a one-byte role tag in front of every TLV header entry.
- * Old CTB1..CTB4 blobs in L2 fail the magic/version check and are treated as a
+/* CTB6: fixed-endian versioned wire format. CTB5 (PERF-AUD2-02 + PERF-AUD2-03)
+ * added the u8 date_len + 29-byte rendered Date after sie_ttl and a one-byte
+ * role tag in front of every TLV header entry; CTB6 adds the 16-byte place and
+ * 2 reserved bytes (92-byte header).
+ * Old CTB1..CTB5 blobs in L2 fail the magic/version check and are treated as a
  * miss (cache self-heals), so no migration is needed — the keyspace turns over
  * once on upgrade.
  *
@@ -1093,11 +1159,13 @@ ngx_int_t ngx_http_cache_turbo_blob_validate(const u_char *blob, size_t len,
  * storing a compressed body to an identity one) does NOT bump it — a reload
  * clears L1 shm and short TTLs age out any L2 copy, so a global keyspace
  * turnover would be unwarranted churn for a not-yet-in-production module. */
-#define NGX_HTTP_CACHE_TURBO_BLOB_MAGIC    0x43544235
-#define NGX_HTTP_CACHE_TURBO_BLOB_VERSION  5
+#define NGX_HTTP_CACHE_TURBO_BLOB_MAGIC    0x43544236
+#define NGX_HTTP_CACHE_TURBO_BLOB_VERSION  6
 /* Fixed wire size of the blob header (NOT sizeof the struct — that carries
  * native padding). All blob offsets derive from this constant. */
-#define NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE 76
+#define NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE 92
+/* Offset of `place`; its size is NGX_HTTP_CACHE_TURBO_PLACE_LEN. */
+#define NGX_HTTP_CACHE_TURBO_BLOB_PLACE_OFF 74
 
 /*
  * GET-WRONG-KEY: L2 key-binding envelope. Every value the module stores in
@@ -1577,6 +1645,10 @@ ngx_uint_t ngx_http_cache_turbo_use_stale_triggers(ngx_uint_t mask,
     ngx_uint_t status, ngx_uint_t transport_failure);
 ngx_uint_t ngx_http_cache_turbo_transport_failure(ngx_http_request_t *r);
 ngx_uint_t ngx_http_cache_turbo_breaker_retry_failures(ngx_http_request_t *r);
+/* With cache_turbo_breaker_count_retries on, record each failed earlier
+ * upstream attempt in zone. Call it before the final outcome is recorded. */
+void ngx_http_cache_turbo_breaker_record_retries(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *zone);
 
 /* ---- filters.c (response header/body filter group, MAINT-SPLIT step E) ----
  *
@@ -1626,6 +1698,18 @@ ngx_uint_t ngx_http_cache_turbo_304_renewable(
  * either, so no inlining qualifier was dropped and the hot path gains no call
  * the compiler was previously required to inline. */
 ngx_int_t ngx_http_cache_turbo_access_handler(ngx_http_request_t *r);
+/* Runs between try_files and mirror. It acts only for a request that passed
+ * over a page of another place and goes to a backend next: that request must
+ * ask for the claim first. */
+ngx_int_t ngx_http_cache_turbo_final_handler(ngx_http_request_t *r);
+
+/* Give up cold-miss claims of earlier passes of this request. Returns how
+ * many. Which ones: */
+#define NGX_HTTP_CACHE_TURBO_CLAIMS_ALL    0
+#define NGX_HTTP_CACHE_TURBO_CLAIMS_FINAL  1   /* taken by final_handler */
+#define NGX_HTTP_CACHE_TURBO_CLAIMS_ASK    2   /* ctx->place_ask */
+ngx_uint_t ngx_http_cache_turbo_claims_drop(ngx_http_request_t *r,
+    ngx_uint_t which);
 ngx_int_t ngx_http_cache_turbo_precontent_handler(ngx_http_request_t *r);
 
 /* POST_READ: keeps the method name apart from the one error_page sets. */
