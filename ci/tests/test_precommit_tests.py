@@ -15,6 +15,7 @@ import ast
 import builtins
 import contextlib
 import fnmatch
+import io
 import os
 import pathlib
 import re
@@ -2362,9 +2363,7 @@ class PortBands(unittest.TestCase):
                 {"jobs:": shared, env: "    env:\n      <<: *band\n"},
                 {env: "    env: {A: 1, TEST_BASE_PORT: 19600}\n"},
                 {"TEST_BASE_PORT: 19600": '"TEST_BASE_PORT": "19600"'},
-                {"TEST_BASE_PORT: 19600": "TEST_BASE_PORT : 19600"},
-                {"TEST_BASE_PORT: 19600": "TEST_BASE_PORT: 19_600"},
-                {"TEST_BASE_PORT: 19600": "TEST_BASE_PORT: 019600"}):
+                {"TEST_BASE_PORT: 19600": "TEST_BASE_PORT : 19600"}):
             text = self.SWEEP
             for old, new in changes.items():
                 self.assertIn(old, text)
@@ -2377,6 +2376,27 @@ class PortBands(unittest.TestCase):
                 code, out = self.lint_ports(text.replace("TEST_BASE_PORT", "A", 1))
                 self.assertEqual(code, 1, out)
                 self.assertIn("job 'a' binds a port", out)
+
+    def test_a_base_that_bash_reads_otherwise_is_no_band(self):
+        for value in ("19_600", "019600", "010000", '"19_600"', '"019600"', '"010000"'):
+            with self.subTest(value):
+                text = self.SWEEP.replace("TEST_BASE_PORT: 19600", f"TEST_BASE_PORT: {value}")
+                self.assertEqual(port_bands.bands(text), [])
+                code, out = self.lint_ports(text)
+                self.assertEqual(code, 1, out)
+                self.assertIn("job 'a' binds a port", out)
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = pathlib.Path(tmp) / "w.yml"
+                    for base in ("19600", value):
+                        path.write_text(self.SWEEP.replace("19600", base, 1)
+                                        + f"      - env: {{TEST_BASE_PORT: {base}}}\n")
+                        err = io.StringIO()
+                        with (mock.patch.object(workflow_policy, "workflows", return_value=[path]),
+                              contextlib.redirect_stdout(err), contextlib.redirect_stderr(err)):
+                            workflow_policy.check_ports()
+                        for line in (4, 11):
+                            self.assertEqual(f"w.yml:{line} spells TEST_BASE_PORT" in err.getvalue(),
+                                             base != "19600", err.getvalue())
 
     def test_a_width_nobody_can_tell_is_refused(self):
         for old, new in (

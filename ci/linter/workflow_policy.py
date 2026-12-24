@@ -373,6 +373,30 @@ BAND_WIDTH = 64
 SHARDS_RE = re.compile(r"--shards(?:\s+|=)(\S+)")
 
 
+def _odd_bases(path: pathlib.Path) -> list[str]:
+    """Each TEST_BASE_PORT that bash arithmetic reads as another number than YAML does.
+
+    A leading zero is octal there and an underscore an error. The loaded
+    document no longer has the spelling, so this reads the nodes.
+    """
+    found = set()
+    stack = [yaml.compose(path.read_text(encoding="utf-8"))]
+    seen = set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen or not isinstance(node, yaml.CollectionNode):
+            continue
+        seen.add(id(node))
+        for item in node.value:
+            pair = item if isinstance(item, tuple) else (None, item)
+            stack += [part for part in pair if part is not None]
+            if (pair[0] is not None and pair[0].value == "TEST_BASE_PORT"
+                    and re.fullmatch(r"0[0-9_]+|[0-9]+_[0-9_]*", str(pair[1].value))):
+                found.add((pair[1].start_mark.line + 1, pair[1].value))
+    return [f"{path.name}:{line} spells TEST_BASE_PORT {value}, which bash arithmetic "
+            "does not read as that number" for line, value in sorted(found)]
+
+
 def _step_base(step: dict, job_base: int | None) -> int | None:
     env = step.get("env")
     if not isinstance(env, dict) or "TEST_BASE_PORT" not in env:
@@ -445,6 +469,7 @@ def check_ports() -> int:
 
     for path in workflows():
         doc = load(path)
+        errors += _odd_bases(path)
         for job, node in jobs(doc):
             body = _body(node)
             declared = re.search(r"(?m)^\s*TEST_BASE_PORT:\s*[\"']?(\d+)", body)

@@ -58,7 +58,8 @@ def _base(node, fallback):
     key, value = _fields(_child(node, "env")).get("TEST_BASE_PORT", (None, None))
     if key is None:
         return fallback, set()
-    number = isinstance(value, yaml.ScalarNode) and re.fullmatch(r"\d[\d_]*", value.value)
+    # Bash arithmetic reads a leading zero as octal and knows no underscores.
+    number = isinstance(value, yaml.ScalarNode) and re.fullmatch(r"[1-9][0-9]*", value.value)
     return int(value.value) if number else None, _lines(key)
 
 
