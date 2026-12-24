@@ -977,11 +977,15 @@ class FixtureOwners(unittest.TestCase):
         # A harmless process substitutes for nginx so the fixture observer
         # still exercises real pid files, executable and /proc child ownership.
         hold = """
-import subprocess, sys
+import subprocess, sys, time
 children = []
 try:
     for role in sys.argv[1:]:
         children.append(subprocess.Popen([f"nginx: {role}", "20"], executable="/bin/sleep"))
+    # Popen returns during exec, a moment before /proc shows the new title.
+    for child in children:
+        while child.poll() is None and not open(f"/proc/{child.pid}/cmdline", "rb").read():
+            time.sleep(0.01)
     print("ready", flush=True)
     sys.stdin.readline()
 finally:
