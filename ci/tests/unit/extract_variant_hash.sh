@@ -79,14 +79,14 @@ done
 # consequence, but this catches the specific regression at build time with a
 # message that names it.
 fold="$(sed -n '/PURGE generation/,/^    }/p' "$OUT")"
-if printf '%s' "$fold" | grep -qE 'if[[:space:]]*\([[:space:]]*gen[[:space:]]*[!>]'; then
+if grep -qE 'if[[:space:]]*\([[:space:]]*gen[[:space:]]*[!>]' <<<"$fold"; then
     echo "✗ the PURGE-generation fold is guarded on gen again (AUD-GEN1)" >&2
     echo "  folding must be UNCONDITIONAL; see the comment at the fold site" >&2
     rm -f "$OUT"
     exit 1
 fi
 
-if ! printf '%s' "$fold" | grep -qF '"gen="'; then
+if ! grep -qF '"gen="' <<<"$fold"; then
     echo "✗ the PURGE-generation fold no longer emits its \"gen=\" tag" >&2
     echo "  (renamed or removed? update extract_variant_hash.sh and the test)" >&2
     rm -f "$OUT"

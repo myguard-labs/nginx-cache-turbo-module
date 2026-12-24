@@ -1,4 +1,4 @@
-# sync-sha: b69ab2a6fbf7970d0f444539a673558c49f17522bdf39552edb62b1d826e8217
+# sync-sha: 1af6818a299c620d2b062b031fe303a199771f4a555f6921033d1494b11285b8
 name: Static
 
 # Lane L-static (CI-L5): lint, validation, security scanners, fuzz smoke
@@ -223,7 +223,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y checksec
-          checksec --version | head -1
+          checksec --version | sed -n '1p'
       - name: Python unit tests (ci/tests)
         # ci/tests/*.py (breadcrumb guard, abort-fixture accounting, pre-commit
         # selector) were run by no workflow. A venv keeps pytest off the system

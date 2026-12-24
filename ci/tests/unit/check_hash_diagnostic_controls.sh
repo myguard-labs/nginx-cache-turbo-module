@@ -6,7 +6,7 @@ set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$DIR/../../.." && pwd)"
 if [ -z "${NGINX_VERSION:-}" ] && [ -f "$REPO/.github/versions.env" ]; then
-    NGINX_VERSION=$(sed -n 's/^NGINX_VERSION=//p' "$REPO/.github/versions.env" | head -1)
+    NGINX_VERSION=$(sed -n 's/^NGINX_VERSION=//p' "$REPO/.github/versions.env" | sed -n '1p')
 fi
 NGINX_VERSION="${NGINX_VERSION:-1.31.3}"
 NGINX_SRC="${NGINX_SRC:-$REPO/.build/nginx-$NGINX_VERSION/src}"

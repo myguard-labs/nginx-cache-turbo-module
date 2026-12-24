@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -936,3 +937,20 @@ def test_old_pahole_unwritable_skip_stamp_fails_closed(extractor):
     assert "cannot write skip stamp" in done.stderr
     assert "SKIP (tool-version)" not in done.stderr
     assert stamp.is_dir()
+
+
+# Under pipefail a reader that leaves early (grep -q, head) can kill its writer
+# with SIGPIPE, and the pipeline then reports the wrong answer now and then.
+EARLY_READER = re.compile(r"(?<!\|)\|\s*(?:grep\s+-[a-zA-Z]*q|head\b)")
+
+
+@pytest.mark.parametrize("name", [
+    "tests/unit/extract_shm.sh", "tests/unit/extract_variant_hash.sh",
+    "tests/unit/check_digest_result_contract.sh", "tests/unit/check_constants.sh",
+    "fuzz/extract_parser.sh", "fuzz/extract_mc_parser.sh", "tools/sync-stamp.sh",
+])
+def test_no_pipeline_ends_in_a_reader_that_leaves_early(name):
+    text = (ROOT / "ci" / name).read_text(encoding="utf-8")
+    code = "\n".join(line for line in text.splitlines()
+                     if not line.lstrip().startswith("#"))
+    assert EARLY_READER.findall(code.replace("\\\n", " ")) == []

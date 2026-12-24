@@ -43,7 +43,7 @@ fi
 # sizeof(op->recv); a drift would fuzz a different cap than production.
 recv_decl() {
     grep -E '^[[:space:]]+u_char[[:space:]]+recv\[[0-9]+\];' "$1" \
-        | head -n1 | sed -E 's/.*recv\[([0-9]+)\].*/\1/'
+        | sed -n '1p' | sed -E 's/.*recv\[([0-9]+)\].*/\1/'
 }
 if ! got=$(recv_decl "$SRC") || [ -z "$got" ]; then
     echo "✗ op->recv[] scratch not found in $SRC (update extract_redis_readers.sh)" >&2

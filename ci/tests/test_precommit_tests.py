@@ -2309,6 +2309,163 @@ class PortBands(unittest.TestCase):
         self.assertEqual(groups, {19600: 10})
         self.assertNotIn("without a literal count", " ".join(errors))
 
+    SWEEP = ("jobs:\n  a:\n    env:\n      TEST_BASE_PORT: 19600\n    steps:\n"
+             "      - run: |\n"
+             "          for p in $(seq \"$TEST_BASE_PORT\" $((TEST_BASE_PORT + 63))); do\n"
+             "            fuser -k -TERM \"${p}/tcp\" || true\n"
+             "          done\n"
+             "          ci/tools/test_runtime.py --port \"$TEST_BASE_PORT\"\n")
+
+    def lint_ports(self, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "ci.yml"
+            path.write_text(text)
+            done = subprocess.run(["bash", str(REPO / "ci/tools/lint-ci-ports.sh"), str(path)],
+                                  capture_output=True, text=True, env=clean_git_env(), check=False)
+        return done.returncode, done.stdout + done.stderr
+
+    def test_a_quoted_jobs_key_is_read_like_a_plain_one(self):
+        for key in ("jobs", '"jobs"', "'jobs'"):
+            with self.subTest(key):
+                text = self.SWEEP.replace("jobs:", key + ":  # note")
+                self.assertEqual(port_bands.bands(text), [("a", 19600, 64)])
+                code, out = self.lint_ports(text)
+                self.assertEqual(code, 0, out)
+                self.assertIn("1 runtime-bearing jobs", out)
+                unbanded = text.replace("      TEST_BASE_PORT: 19600\n", "      A: 1\n")
+                code, out = self.lint_ports(unbanded)
+                self.assertEqual(code, 1, out)
+                self.assertIn("job 'a' binds a port", out)
+
+    def test_a_job_key_is_read_quoted_and_at_any_depth(self):
+        unbanded = self.SWEEP.replace("      TEST_BASE_PORT: 19600\n", "      A: 1\n")
+        deeper = "".join("  " + line if line.startswith(" ") else line
+                         for line in unbanded.splitlines(True))
+        for text in (unbanded.replace("  a:", '  "a":'), deeper):
+            with self.subTest(text[:20]):
+                code, out = self.lint_ports(text)
+                self.assertEqual(code, 1, out)
+                self.assertIn("job 'a' binds a port", out)
+
+    def test_every_yaml_spelling_gives_the_same_band(self):
+        env = "    env:\n      TEST_BASE_PORT: 19600\n"
+        shared = "x: &band\n  TEST_BASE_PORT: 19600\njobs:"
+        for changes in (
+                {"jobs:": "jobs :"},
+                {"jobs:": "? jobs\n:"},
+                {"jobs:": "jobs: &all"},
+                {"jobs:": '"j\\u006fbs":'},
+                {"  a:": "  a: &one"},
+                {"  a:": "  ? a\n  :"},
+                {"    steps:": "    steps: &s"},
+                {"jobs:": shared, env: "    env: *band\n"},
+                {"jobs:": shared, env: "    env:\n      <<: *band\n"},
+                {env: "    env: {A: 1, TEST_BASE_PORT: 19600}\n"},
+                {"TEST_BASE_PORT: 19600": '"TEST_BASE_PORT": "19600"'},
+                {"TEST_BASE_PORT: 19600": "TEST_BASE_PORT : 19600"},
+                {"TEST_BASE_PORT: 19600": "TEST_BASE_PORT: 19_600"},
+                {"TEST_BASE_PORT: 19600": "TEST_BASE_PORT: 019600"}):
+            text = self.SWEEP
+            for old, new in changes.items():
+                self.assertIn(old, text)
+                text = text.replace(old, new, 1)
+            with self.subTest(changes):
+                self.assertEqual(port_bands.bands(text), [("a", 19600, 64)])
+                code, out = self.lint_ports(text)
+                self.assertEqual(code, 0, out)
+                self.assertIn("OK (1 distinct port bands, 1 runtime-bearing jobs", out)
+                code, out = self.lint_ports(text.replace("TEST_BASE_PORT", "A", 1))
+                self.assertEqual(code, 1, out)
+                self.assertIn("job 'a' binds a port", out)
+
+    def test_a_width_nobody_can_tell_is_refused(self):
+        for old, new in (
+                ("ci/tools/test_runtime.py", "TEST_BASE_PORT=20000 ci/tools/test_runtime.py"),
+                ("ci/tools/test_runtime.py", "export TEST_BASE_PORT+=1; ci/tools/test_runtime.py"),
+                ("--port", '--shards "$N" --port'),
+                ("--port", "--shards 1$N --port"),
+                ("jobs:", "jobs: [")):
+            with self.subTest(new):
+                text = self.SWEEP.replace(old, new, 1)
+                with self.assertRaises((ValueError, yaml.YAMLError)):
+                    port_bands.bands(text)
+                code, out = self.lint_ports(text)
+                self.assertEqual(code, 2, out)
+                self.assertIn("port_bands:", out)
+
+    def test_a_sweep_shared_by_bands_of_different_widths_is_refused(self):
+        text = (self.SWEEP.replace("- run: |", "- run: &sweep |")
+                + "  b:\n    env:\n      TEST_BASE_PORT: 19800\n    steps:\n      - run: *sweep\n")
+        self.assertEqual(self.lint_ports(text)[0], 0)
+        wide = text + "      - run: ci/tools/test_runtime.py --shards 2\n"
+        self.assertEqual(port_bands.bands(wide), [("a", 19600, 64), ("b", 19800, 128)])
+        code, out = self.lint_ports(wide)
+        self.assertEqual(code, 2, out)
+        self.assertIn("different widths", out)
+
+    def test_steps_taken_from_another_job_count_for_this_job(self):
+        text = (self.SWEEP.replace("steps:", "steps: &s") + "  b:\n    steps: *s\n")
+        code, out = self.lint_ports(text)
+        self.assertEqual(code, 1, out)
+        self.assertIn("job 'b' binds a port", out)
+
+    def test_script_text_is_not_read_as_yaml(self):
+        run = "          ci/tools/test_runtime.py --shards 10\n"
+        for script in (
+                "          case $MODE in\n            name:*)" + run[9:-1] + " ;;\n          esac\n",
+                "          cat \\\n          <<EOF\n          TEST_BASE_PORT: 20000\n          EOF\n" + run,
+                "          cat <<EOF\n          - env:\n              TEST_BASE_PORT: 20000\n          EOF\n" + run):
+            with self.subTest(script):
+                text = ("jobs:\n  a:\n    env:\n      TEST_BASE_PORT: 19600\n    steps:\n"
+                        "      - run: |\n" + script)
+                self.assertEqual(port_bands.bands(text), [("a", 19600, 640)])
+                self.assertEqual(port_bands.line_widths(text), {4: 640})
+
+    def test_lines_are_those_of_the_file_in_every_scalar_style(self):
+        script = 'seq "$TEST_BASE_PORT" $((TEST_BASE_PORT + 63))'
+        for run, line in ((f"|\n\n          {script}\n", 8), (f">-\n          {script}\n", 7),
+                          (f"|\n          {script}", 7), (f"'\n          {script}'\n", 7),
+                          (f"{script}\n", 6)):
+            with self.subTest(run):
+                text = ("jobs:\n  a:\n    env:\n      TEST_BASE_PORT: 19600\n    steps:\n"
+                        "      - run: " + run)
+                self.assertEqual(port_bands.line_widths(text), {4: 64, line: 64})
+
+    def test_a_sweep_read_only_in_part_is_refused(self):
+        seq = '$(seq "$TEST_BASE_PORT" $((TEST_BASE_PORT + 63)))'
+        for old, new, want in (
+                (seq, "{19600..19800}", "fuser without"),
+                ('fuser -k -TERM "${p}/tcp" || true\n',
+                 'true\n          done\n          a\n          b\n          fuser "1/tcp" -k\n',
+                 "fuser without"),
+                ("          done\n", '          done\n          fuser -k "19700/tcp"\n', "fuser without"),
+                ("          done\n", '          done; fuser -k "19700/tcp"\n', "fuser without"),
+                (seq + '; do\n            fuser -k -TERM "${p}/tcp" || true\n          done\n',
+                 seq + '; do  # note\n            true\n          done\n          fuser -k "1/tcp"\n',
+                 "fuser without"),
+                (seq, seq.replace("$(seq", "$( seq"), "fuser without"),
+                (seq + "; do", "{1..9}; do # " + seq, "fuser without"),
+                (seq, seq.replace("63", "063"), "not exactly"),
+                (seq, seq + " $(seq 1 9)", "two $(seq"),
+                (seq, seq.replace("63", "31"), "expected +63")):
+            with self.subTest(new):
+                code, out = self.lint_ports(self.SWEEP.replace(old, new))
+                self.assertEqual(code, 1, out)
+                self.assertIn(want, out)
+
+    def test_text_that_only_looks_like_a_range_or_option_is_not_refused(self):
+        for old, new, width in (
+                ("; do\n", "; do # unlike $(seq 1 100)\n", 64),
+                ("          for p in", "          # a comment\n          for p in", 64),
+                ("            fuser", '            echo "done"\n            fuser', 64),
+                ("- run: |", "- name: Check --shards option\n        run: |", 64),
+                ("          done\n", "          done\n          cat \\\n          <<EOF\n          EOF\n", 64)):
+            with self.subTest(new):
+                text = self.SWEEP.replace(old, new, 1)
+                self.assertEqual(port_bands.bands(text), [("a", 19600, width)])
+                code, out = self.lint_ports(text)
+                self.assertEqual(code, 0, out)
+
     def test_both_band_readers_agree(self):
         paths = sorted((REPO / ".github/workflows").glob("*.y*ml"))
         plain = sorted((pathlib.Path(path).name + ":" + job, base, width)

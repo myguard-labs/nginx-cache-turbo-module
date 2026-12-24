@@ -87,7 +87,7 @@ case_ 2 "LINT_ONLY of only-bogus names exits 2" \
 # the pipeline run-all.sh's exit 2 and the assertion would read as failed no
 # matter what the message said.
 msg="$(env LINT_ONLY=nosuchchecker ci/linter/run-all.sh 2>&1)"
-if printf '%s\n' "$msg" | grep -q 'matched no checker; known: .*sh'; then
+if grep -q 'matched no checker; known: .*sh' <<<"$msg"; then
     echo "ok   unmatched-selector message names value and known checkers"
 else
     echo "FAIL unmatched-selector message is not actionable" >&2
@@ -133,7 +133,7 @@ policy_msg_() {
     local fixture="$1" cmd="$2" want_re="$3" out got
     out="$(env "WORKFLOW_POLICY_ROOT=ci/linter/fixtures/policy/$fixture" \
         python3 ci/linter/workflow_policy.py "$cmd" 2>&1)"; got=$?
-    if [ "$got" -eq 1 ] && printf '%s\n' "$out" | grep -qE "$want_re"; then
+    if [ "$got" -eq 1 ] && grep -qE "$want_re" <<<"$out"; then
         echo "ok   policy $cmd: $fixture (finding, not a crash)"
     else
         echo "FAIL policy $cmd: $fixture: expected exit 1 matching /$want_re/, got $got" >&2
@@ -190,7 +190,7 @@ ports_() {
     local want="$1" fixture="$2" want_re="$3" out got
     out="$(bash ci/tools/lint-ci-ports.sh \
         "ci/linter/fixtures/policy/$fixture/.github/workflows/ci.yml" 2>&1)"; got=$?
-    if [ "$got" -eq "$want" ] && printf '%s\n' "$out" | grep -qE "$want_re"; then
+    if [ "$got" -eq "$want" ] && grep -qE "$want_re" <<<"$out"; then
         echo "ok   lint-ci-ports: $fixture (exit $want)"
     else
         echo "FAIL lint-ci-ports: $fixture: expected exit $want matching /$want_re/, got $got" >&2
@@ -202,6 +202,8 @@ ports_ 0 sharded-ok 'OK \(2 distinct port bands'
 ports_ 1 sharded-overlap 'overlaps .*19600-19727'
 # A job with one band may not sweep the width of another job's groups.
 ports_ 1 sharded-foreign-sweep "sweep reaches \\\$TEST_BASE_PORT\\+127"
+# Nor may a job with two bands stop after the first.
+ports_ 1 sharded-narrow-sweep "128 ports wide \\(expected \\+127\\)"
 # Nor the width of another band of its own job.
 ports_ 1 sharded-step-sweep "sweep reaches \\\$TEST_BASE_PORT\\+127"
 ports_ 1 sharded-overlap-indent4 'overlaps .*19600-19727'

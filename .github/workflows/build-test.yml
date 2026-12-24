@@ -1,4 +1,4 @@
-# sync-sha: 0fd69e4e7bb81a4ca826966d069b985895049f6906dae9b409ff3ff1a532e0ee
+# sync-sha: 80a3a7938c4c08730f20ca90ed441e0f1fadc5e5a2657820279422a536744d81
 name: Build & Test
 
 # Lane L-build (CI-L3). One job, sequential, no artifact hop: build, unit
@@ -66,7 +66,8 @@ jobs:
           # to measure ngx_http_cache_turbo_node_t's size (P2-3 slab-class
           # assertion). Without it the check has nothing to skip TO but a
           # silent pass -- so it is a required dependency, not optional.
-          sudo apt-get install -y build-essential ccache clang curl dwarves eatmydata libpcre2-dev libssl-dev mold zlib1g-dev
+          # python3-yaml is what ci/tools/port_bands.py reads the workflows with.
+          sudo apt-get install -y build-essential ccache clang curl dwarves eatmydata libpcre2-dev libssl-dev mold python3-yaml zlib1g-dev
 
       # Upstream-tarball cache only (see .github/actions/build-cache). ccache is
       # off here: measured ~1% hit rate (15 of 1519 compiles), 600-750 MB
