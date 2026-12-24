@@ -1916,7 +1916,7 @@ class Http2Gate(unittest.TestCase):
     # name -> body: an h2 kind in the name, a loop over kinds (name carries no
     # h2 marker), a require_http2 call, the hostile matrix (by name) and two
     # plain tests (an http1 one and one that only mentions "http" in a comment).
-    BODIES = {
+    BODIES: ClassVar[dict[str, str]] = {
         "test_l2_abort_redis_get_basic": "    pass\n",
         "test_l2_abort_redis_get_h2_close_before": "    run_abort_arm(1)\n",
         "test_l2_abort_cold_wait_before_first_wake":
@@ -1925,9 +1925,10 @@ class Http2Gate(unittest.TestCase):
         "test_hostile_http2_matrix": "    pass\n",
         "test_l2_abort_scan_walk_x": "    # http only; the h2 twin calls require_http2\n    pass\n",
     }
-    H2 = ["test_l2_abort_redis_get_h2_close_before", "test_l2_abort_cold_wait_before_first_wake",
-          "test_l2_abort_clean_one", "test_hostile_http2_matrix"]
-    PLAIN_NAMES = ["test_l2_abort_redis_get_basic", "test_l2_abort_scan_walk_x"]
+    H2: ClassVar[list[str]] = [
+        "test_l2_abort_redis_get_h2_close_before", "test_l2_abort_cold_wait_before_first_wake",
+        "test_l2_abort_clean_one", "test_hostile_http2_matrix"]
+    PLAIN_NAMES: ClassVar[list[str]] = ["test_l2_abort_redis_get_basic", "test_l2_abort_scan_walk_x"]
     N = AreaShards.N
 
     def setUp(self):
@@ -2397,6 +2398,49 @@ class PortBands(unittest.TestCase):
                         for line in (4, 11):
                             self.assertEqual(f"w.yml:{line} spells TEST_BASE_PORT" in err.getvalue(),
                                              base != "19600", err.getvalue())
+
+    def test_every_test_nginx_port_of_a_prove_job_is_read(self):
+        def step(port, base=""):
+            return ("      - run: prove -r ci/t\n        env:\n"
+                    f"          TEST_NGINX_PORT: {port}\n{base}")
+
+        head = "jobs:\n  a:\n    env:\n      TEST_BASE_PORT: 19600\n    steps:\n"
+        own_base = "          TEST_BASE_PORT: 19800\n"
+        from_env = "${{ env.TEST_BASE_PORT }}"
+        bare = "      - run: prove -r ci/t\n"
+        job_env = head.replace("    steps:\n", "      TEST_NGINX_PORT: 19600\n    steps:\n")
+        cases = {
+            "both wired": (step("19600") + step(from_env), 0),
+            "step with its own base": (step("19800", own_base), 0),
+            "second is foreign": (step("19600") + step("1984"), 1),
+            "first is foreign": (step("1984") + step("19600"), 1),
+            "job base under a step base": (step("19600", own_base), 1),
+            "none": (bare, 1),
+            "second has none": (step("19600") + bare, 1),
+            "first has none": (bare + step("19600"), 1),
+            "set only inside the run text": (
+                step("19600") + "      - run: TEST_NGINX_PORT=19600 prove -r ci/t\n", 1),
+            "foreign, prove by its path": (
+                step("19600") + step("1984").replace("prove", "/usr/bin/prove"), 1),
+            "none, prove after a quoted hash": (
+                step("19600") + "      - run: |\n          echo ' # x'; prove -r ci/t\n", 1),
+            "a step without prove needs none": (
+                step("19600") + "      - run: make\n      - run: '# prove later'\n", 0),
+        }
+        cases = {name: (head + steps, want) for name, (steps, want) in cases.items()}
+        cases["job env covers every step"] = (job_env + bare + bare, 0)
+        cases["step env wins over the job env"] = (job_env + bare + step("1984"), 1)
+        for name, (workflow, want) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                path = pathlib.Path(tmp) / "w.yml"
+                path.write_text(workflow)
+                out = io.StringIO()
+                with (mock.patch.object(workflow_policy, "workflows", return_value=[path]),
+                      contextlib.redirect_stdout(out), contextlib.redirect_stderr(out)):
+                    code = workflow_policy.check_ports()
+                self.assertEqual(code, want, out.getvalue())
+                self.assertEqual("never passes it to prove" in out.getvalue(), bool(want),
+                                 out.getvalue())
 
     def test_a_width_nobody_can_tell_is_refused(self):
         for old, new in (
