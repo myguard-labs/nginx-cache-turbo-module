@@ -208,9 +208,33 @@ class CacheFixture(unittest.TestCase):
             [*self.cmd, "-t"], text=True, capture_output=True, check=False
         )
 
+    def _assert_clean_logs(self):
+        reports = [path.read_text(errors="replace")
+                   for path in self.home.glob("sanitizer.*")]
+        self.assertEqual(reports, [])
+        log = (self.home / "logs" / "error.log").read_text(errors="replace")
+        # "Can't open file": a worker could not write its report file.
+        for marker in ("[alert]", "[emerg]", "Sanitizer", "runtime error:",
+                       "Can't open file"):
+            self.assertNotIn(marker, log)
+
+    def ok(self, path, **headers):
+        """get() that requires a 200: an error answer has no X-Cache either."""
+        status, body, response = self.get(path, **headers)
+        self.assertEqual(status, 200, (path, headers, body))
+        return status, body, response
+
     def start(self, extra="", default=False, server=""):
         check = self.configure(extra, default, server)
         self.assertEqual(check.returncode, 0, check.stderr)
+        # A worker's sanitizer report or crash changes no response and no exit
+        # status seen here. Cleanups run last-in first-out, so this one reads
+        # the logs after nginx has exited.
+        self.addCleanup(self._assert_clean_logs)
+        report = f":log_path={self.home}/sanitizer"
+        self.enterContext(unittest.mock.patch.dict(os.environ, {
+            name: os.environ.get(name, "") + report
+            for name in ("ASAN_OPTIONS", "UBSAN_OPTIONS")}))
         thread = threading.Thread(target=self.origin.serve_forever, args=(0.02,))
         thread.start()
         self.addCleanup(thread.join)
@@ -276,7 +300,7 @@ class Responses(CacheFixture):
         self.assertEqual(
             self.get("/changed", **{"If-None-Match": '"A"'})[:2], (200, b"B")
         )
-        self.assertEqual(self.get("/changed")[2]["X-Cache"], "HIT")
+        self.assertEqual(self.ok("/changed")[2]["X-Cache"], "HIT")
         self.assertEqual(self.origin.calls["/changed"], 2)
 
     def test_H2_metadata(self):
@@ -382,7 +406,7 @@ class Responses(CacheFixture):
         self.assertEqual(headers["Cache-Control"], "no-store, max-age=60")
         self.assertEqual(self.origin.calls["/renew-no-store"], 2)
         time.sleep(3)
-        self.assertEqual(self.get("/renew-no-store")[2]["X-Cache"], None)
+        self.assertEqual(self.ok("/renew-no-store")[2]["X-Cache"], None)
         self.assertEqual(self.origin.calls["/renew-no-store"], 3)
 
     def test_H2_swr_windows(self):
@@ -488,7 +512,7 @@ class Responses(CacheFixture):
         # without it cannot prove the public max-age governs the renewed entry.
         for path in retained:
             with self.subTest(path=path):
-                self.assertIsNone(self.get(path)[2]["X-Cache"])
+                self.assertIsNone(self.ok(path)[2]["X-Cache"])
                 self.assertEqual(self.origin.calls[path], 3)
 
         # The first 304 supplied a new edge TTL, which wins over public max-age.
@@ -499,7 +523,7 @@ class Responses(CacheFixture):
         time.sleep(3)
         self.assertEqual(self.get(added, **{"If-None-Match": '"A"'})[0], 304)
         self.assertEqual(self.origin.calls[added], 3)
-        self.assertIsNone(self.get(added)[2]["X-Cache"])
+        self.assertIsNone(self.ok(added)[2]["X-Cache"])
         self.assertEqual(self.origin.calls[added], 4)
 
     def poll_refreshes(self, requests):
@@ -546,7 +570,7 @@ class Responses(CacheFixture):
     def test_H2_requires_origin_opt_in(self):
         self.start("cache_turbo_stale_mult 1; cache_turbo_require_header X-Cache-Opt-In;")
         self.renew("/renew-opt-in", '"A"')
-        self.assertIsNone(self.get("/renew-opt-in")[2]["X-Cache"])
+        self.assertIsNone(self.ok("/renew-opt-in")[2]["X-Cache"])
         self.assertEqual(self.origin.calls["/renew-opt-in"], 3)
         self.renew("/renew-opt-in-confirmed", '"A"')
         status, body, headers = self.get("/renew-opt-in-confirmed")
@@ -585,7 +609,7 @@ class Responses(CacheFixture):
     def test_H4_age(self):
         self.start()
         self.prime("/age-header")
-        headers = self.get("/age-header")[2]
+        headers = self.ok("/age-header")[2]
         self.assertEqual(headers["X-Cache"], "HIT")
         self.assertGreaterEqual(int(headers["Age"]), 55)
 
@@ -594,7 +618,7 @@ class Responses(CacheFixture):
         self.prime("/aged")
         self.prime("/zero")
         time.sleep(2)
-        self.assertEqual(self.get("/zero")[2]["X-Cache"], "HIT")
+        self.assertEqual(self.ok("/zero")[2]["X-Cache"], "HIT")
         self.assertEqual(self.get("/aged")[0], 200)
         self.assertEqual(self.origin.calls["/aged"], 2)
 
@@ -654,34 +678,6 @@ class Responses(CacheFixture):
 
 
 class Settings(CacheFixture):
-    def start(self, extra="", default=False, server=""):
-        if self._testMethodName.startswith("test_C1_"):
-            # A worker's sanitizer report or crash changes no response and no
-            # exit status seen here. Cleanups run last-in first-out, so this
-            # one reads the logs after nginx has exited.
-            self.addCleanup(self._assert_clean_logs)
-            report = f":log_path={self.home}/sanitizer"
-            self.enterContext(unittest.mock.patch.dict(os.environ, {
-                name: os.environ.get(name, "") + report
-                for name in ("ASAN_OPTIONS", "UBSAN_OPTIONS")}))
-        super().start(extra, default, server)
-
-    def _assert_clean_logs(self):
-        reports = [path.read_text(errors="replace")
-                   for path in self.home.glob("sanitizer.*")]
-        self.assertEqual(reports, [])
-        log = (self.home / "logs" / "error.log").read_text(errors="replace")
-        # "Can't open file": a worker could not write its report file.
-        for marker in ("[alert]", "[emerg]", "Sanitizer", "runtime error:",
-                       "Can't open file"):
-            self.assertNotIn(marker, log)
-
-    def ok(self, path, **headers):
-        """get() that requires a 200: an error answer has no X-Cache either."""
-        status, body, response = self.get(path, **headers)
-        self.assertEqual(status, 200, (path, headers, body))
-        return status, body, response
-
     def test_C1_language(self):
         self.start()
         self._languages()
@@ -989,7 +985,7 @@ class Settings(CacheFixture):
     def test_C3_defaults(self):
         self.start(default=True)
         self.prime("/default")
-        self.assertEqual(self.get("/default")[2]["X-Cache"], "HIT")
+        self.assertEqual(self.ok("/default")[2]["X-Cache"], "HIT")
         self.assertEqual(
             self.get("/unseen", **{"Cache-Control": "only-if-cached"})[0], 504
         )

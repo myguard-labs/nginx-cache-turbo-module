@@ -3436,6 +3436,13 @@ class _TagRenewRig:
         assert status == 200, f"purge of {tag}: {status} {body}"
         return int(json.loads(body)["purged"])
 
+    def refreshes_ended(self) -> int:
+        """Background refreshes nginx has finished, whatever their outcome."""
+        status, body, _ = fetch(self.node.port, "/_cache")
+        assert status == 200, f"stats: {status} {body}"
+        stats = json.loads(body)
+        return int(stats["refresh_successes"]) + int(stats["refresh_failures"])
+
 
 @contextlib.contextmanager
 def _tag_renew_rig(ng: Nginx, redis: RedisServer, slug: str,
@@ -3574,8 +3581,12 @@ def test_l2_tag_purge_during_304_wins(ng: Nginx, redis: RedisServer) -> None:
         rig.origin.tags[path] = ("r2", None)
         assert rig.purge("r1") == 1, "the purge missed the page"
         assert not rig.indexed("r1"), "the purge left the tag set behind"
+        ended = rig.refreshes_ended()
         rig.origin.release.set()
         assert rig.origin.answered.wait(10), "the held 304 was not sent"
+        # Sent is not handled: look only after nginx has finished the refresh.
+        assert wait_for(lambda: rig.refreshes_ended() > ended), \
+            "nginx did not finish the refresh that got the held 304"
 
         assert rig.get(path) == "v2", "the late 304 brought the page back"
         assert wait_for(lambda: rig.indexed("r2")), \
@@ -3982,7 +3993,7 @@ class _MarkerFaultMemcached:
     """A Memcached proxy in front of the real one that can answer the GETs of
     chosen keys with an error reply, while every other command passes through.
     `gets` logs (time.monotonic(), key) per GET and `sets` the key of every
-    SET whose reply was relayed. A GET of a key in `hold_keys` is answered
+    SET that Memcached has answered. A GET of a key in `hold_keys` is answered
     only once `release` is set."""
 
     def __init__(self, upstream: int) -> None:
@@ -4039,9 +4050,11 @@ class _MarkerFaultMemcached:
                 if reply.startswith(b"VALUE"):
                     reply += up_rd.read(int(reply.split()[3]) + 2)
                     reply += up_rd.readline()
-                conn.sendall(reply)
+                # Logged first: the value has landed even if nginx has given up
+                # on the reply.
                 if name == b"set":
                     self.sets.append(key)
+                conn.sendall(reply)
 
 
 class _L3Node(Nginx):
@@ -4107,6 +4120,26 @@ def _l3_node(ng: Nginx, mc: MemcachedServer, slug: str, directives: str = "",
         proxy.stop()
 
 
+def _wait_marker_writes(proxy: _MarkerFaultMemcached, marker: str,
+                        count: int) -> None:
+    """Wait until `count` writes of `marker` by node B have reached Memcached.
+
+    B writes the marker it reads from L2 back to L2, and writes it again with
+    every variant it stores; the client does not wait for either. Such a write
+    still has the old generation, so it must not land after A's PURGE."""
+    assert wait_for(lambda: proxy.sets.count(marker) >= count), (
+        f"B's {count} writes of {marker} never reached L2: {proxy.sets}")
+
+
+def _module_log_tail(ng: Nginx, start: int) -> str:
+    """The last 20 lines after byte offset `start` of the error log that name
+    the module or report a problem."""
+    log = (ng.root / "logs" / "error.log").read_bytes()[start:]
+    lines = [line for line in log.decode("utf-8", "replace").splitlines()
+             if re.search(r"cache_turbo|\[(warn|error|crit|alert|emerg)\]", line)]
+    return "\n".join(lines[-20:])
+
+
 def _l3_purge_during_failed_check(
         ng: Nginx, origin: Origin, mc: MemcachedServer, slug: str,
         body: Callable[[Nginx, _MarkerFaultMemcached, str, dict[str, bytes]],
@@ -4119,7 +4152,8 @@ def _l3_purge_during_failed_check(
     stay in L2. B's next warm "en" hit makes the one marker check of this
     interval, and that check fails. `body` then runs inside the same interval,
     in which every other warm hit is throttled. `prime` runs on B before the
-    PURGE; `directives` are for B only (see _l3_node()).
+    PURGE and stores one more variant of the URI; `directives` are for B only
+    (see _l3_node()).
 
     /mc/ has the default cache_turbo_vary_marker_revalidate of 2 seconds."""
     interval = 2.0
@@ -4144,11 +4178,16 @@ def _l3_purge_during_failed_check(
         assert headers.get("x-cache") == "HIT", headers
         if prime is not None:
             prime(b, uri)
+        _wait_marker_writes(proxy, marker, 1 if prime is None else 2)
 
+        log_start = _errlog_window_start(ng)
         status, reply, _ = fetch_raw(ng.port, uri, method="PURGE")
         assert status == 200 and json.loads(reply)["purged"] == 1, reply
-        assert wait_for(lambda: (mc.get(marker) or b"")[-1:] == b"\x01"), \
-            "A's PURGE did not advance the shared generation"
+        assert wait_for(lambda: (mc.get(marker) or b"")[-1:] == b"\x01"), (
+            "A's PURGE did not advance the shared generation: "
+            f"marker={mc.get(marker)!r}, B's marker writes="
+            f"{proxy.sets.count(marker)}, A's log since the PURGE:\n"
+            + _module_log_tail(ng, log_start))
 
         # The marker age is counted in whole seconds, so one extra second.
         time.sleep(interval + 1.1)
@@ -4419,6 +4458,7 @@ def _l3_checked_after_clock_step(
     with _l3_node(ng, mc, slug, directives, env=env) as (b, proxy):
         stored = time.monotonic()
         assert fetch(b.port, uri, hdr)[1] == old
+        _wait_marker_writes(proxy, marker, 1)
         status, reply, _ = fetch_raw(ng.port, uri, method="PURGE")
         assert status == 200 and json.loads(reply)["purged"] == 1, reply
         step(-back)
@@ -4551,6 +4591,8 @@ def test_L3_future_dated_marker_is_no_excuse_for_a_miss(
             get(b.port, slug, "nl")
             assert wait_for(lambda s=slug: get(b.port, s, "nl")[1] == "HIT"), \
                 f"{slug}: B never stored its variant"
+            _wait_marker_writes(proxy, marker(slug),
+                                3 if slug == "l3aheadstale" else 2)
         start = time.monotonic()
         for slug in old:
             status, reply, _ = fetch_raw(ng.port, f"/mc/{slug}?v=al",

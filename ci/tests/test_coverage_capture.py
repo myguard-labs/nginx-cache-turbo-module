@@ -2342,8 +2342,14 @@ def test_report_disables_forced_colour(tmp_path, monkeypatch, tool, force):
     result = capture._run(
         tmp_path, "report-colour", argv, tmp_path, capture._gcov_environment("/usr/bin/gcov")
     )
-    assert b"\033" not in Path(result["stderr"]).read_bytes()
-    capture._report_successful(result)
+    stderr = Path(result["stderr"]).read_bytes()
+    # The empty root makes every supported gcovr log something (7.2 its
+    # progress, 8.8 a warning), so there are bytes that could be coloured.
+    assert stderr
+    assert b"\033" not in stderr
+    # The report gate rightly rejects the empty-data warning of gcovr 8.8.
+    if b"(WARNING) All coverage data is filtered out." not in stderr:
+        capture._report_successful(result)
     assert result["environment"]["FORCE_COLOR"] is None
     assert result["environment"]["NO_COLOR"] == "1"
     assert os.environ["FORCE_COLOR"] == force
