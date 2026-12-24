@@ -2044,19 +2044,22 @@ ngx_http_cache_turbo_test_armings_header(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
-    /* "l1=<n>,l2=<n>" -- the two arming sites are reported separately so a
+    /* "l1=<n>,l2=<n>,refused=<n>" -- the last is what serve() refused, see
+     * test_serve_refused. The two arming sites are reported separately so a
      * test can attribute a delta to ONE of them. A single total cannot: the L1
      * site runs first on every request, so an L2 assertion against a shared
      * counter passes on L1's bump and the L2 mutation stays green (measured).
-     * Room for both values plus the "l1=" / ",l2=" literals. */
-    v = ngx_pnalloc(r->pool, sizeof("l1=,l2=") - 1 + 2 * NGX_ATOMIC_T_LEN);
+     * Room for the values plus the literals. */
+    v = ngx_pnalloc(r->pool, sizeof("l1=,l2=,refused=") - 1
+                             + 3 * NGX_ATOMIC_T_LEN);
     if (v == NULL) {
         return NGX_ERROR;
     }
 
-    vlen = ngx_sprintf(v, "l1=%uA,l2=%uA",
+    vlen = ngx_sprintf(v, "l1=%uA,l2=%uA,refused=%uA",
                        ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->test_brk_armings_l1, 0),
-                       ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->test_brk_armings_l2, 0)) - v;
+                       ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->test_brk_armings_l2, 0),
+                       ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->test_serve_refused, 0)) - v;
 
     h = ngx_list_push(&r->headers_out.headers);
     if (h == NULL) {
@@ -3168,14 +3171,11 @@ ngx_http_cache_turbo_serve(ngx_http_request_t *r, u_char *copy, size_t len,
      * core.NullDereference flagged exactly that path.
      */
     if (copy != NULL && len >= NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE) {
-        /* Read the blob flags word ONCE; the four guards below all test bits
-         * of the same already-bounds-checked u16 at copy + 6 (see the
-         * per-guard comments this replaces). `copy` is non-const and there
-         * are ngx_log_debug*() calls between the guards, so re-reading it
-         * each time relied on the compiler proving no intervening write --
-         * probable but not guaranteed. bflags removes that dependency. */
-        uint16_t    bflags = ngx_http_cache_turbo_get_u16(copy + 6);
-        ngx_uint_t  refused;
+        uint16_t                       bflags;
+        ngx_uint_t                     refused;
+        ngx_http_cache_turbo_reader_t  reader;
+
+        bflags = ngx_http_cache_turbo_get_u16(copy + 6);
 
         /* A page made at another place never leaves from here. The lookup
          * passes over such a page itself; this catches one that was stored
@@ -3204,10 +3204,24 @@ ngx_http_cache_turbo_serve(ngx_http_request_t *r, u_char *copy, size_t len,
                        NGX_HTTP_CACHE_TURBO_CLAIMS_FINAL);
         }
 
-        refused = ngx_http_cache_turbo_blob_refused(r, bflags,
+        /* Every page that leaves from the cache passes here, so this is where
+         * entry_refused() is enforced for all of them: a breaker-only page on
+         * the normal path, a page without RFC 9111 3.5 reuse permission for a
+         * request with Authorization, a page made by a HEAD for anything but a
+         * HEAD, and a coding the client does not take. The lookups and the
+         * claims ask the same question first and treat such a page as absent;
+         * what is refused here came in after they looked. Asked of the request
+         * itself, not of ctx->reader, so that a call site which did not come
+         * through the access prologue is covered too. */
+        ngx_http_cache_turbo_reader_set(r, &reader);
+        if (bflags & NGX_HTTP_CACHE_TURBO_BLOBF_ORIGIN_ENCODED) {
+            ngx_http_cache_turbo_reader_classes(r, &reader);
+        }
+
+        refused = ngx_http_cache_turbo_entry_refused(bflags, &reader,
                       xcache == NGX_HTTP_CACHE_TURBO_SR_STALE_BREAKER);
 
-        if (refused == NGX_HTTP_CACHE_TURBO_BLOBF_BREAKER_ONLY) {
+        if (refused) {
             if (ref_data != NULL && cc != NULL) {
                 /* The cleanup registered above owns the ref; disarm it and drop
                  * the reference now, the same way the breaker gate releases a
@@ -3220,124 +3234,18 @@ ngx_http_cache_turbo_serve(ngx_http_request_t *r, u_char *copy, size_t len,
                 cc->data = NULL;
                 ngx_http_cache_turbo_blob_release(z, ref_data);
             }
-            ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                           "cache_turbo: breaker-only entry \"%V\" refused on "
-                           "the normal path -> origin", &r->uri);
-            return NGX_DECLINED;
-        }
-
-        /*
-         * P3-4 / RFC 9111 SS3.5: this request carries Authorization. It only
-         * got past access_eligible() because cache_turbo_serve_authorized is
-         * on for its location. Anonymity of the stored copy is already
-         * guaranteed (response_policy()'s unconditional Authorization arm
-         * gates ctx->captured, the sole store trigger), but SS3.5 also
-         * requires the RESPONSE to have authorised reuse for an authenticated
-         * request. Enforce that here, at the same chokepoint and with the same
-         * fail-closed discipline as BLOBF_BREAKER_ONLY: an entry stored
-         * WITHOUT public / s-maxage / must-revalidate is refused
-         * (NGX_DECLINED -> caller proceeds to origin exactly as on a miss),
-         * including every blob written before the bit existed, whose flags
-         * word has the bit clear.
-         *
-         * Checked on the request's OWN Authorization header rather than on a
-         * ctx flag, so it holds on every serve path (L1 hit, L2 fill, SWR,
-         * SIE, cold wait) and cannot be bypassed by a call site that forgot
-         * to thread the state through.
-         *
-         * Reuses bflags, read once above from the same already-bounds-checked
-         * offset; `len >= BLOB_HDR_WIRE` from the outer `if` covers it.
-         */
-        if (refused == NGX_HTTP_CACHE_TURBO_BLOBF_AUTH_SHAREABLE) {
-            if (ref_data != NULL && cc != NULL) {
-                cc->data = NULL;
-                ngx_http_cache_turbo_blob_release(z, ref_data);
+#if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
+    && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
+            if (z != NULL) {
+                (void) ngx_atomic_fetch_add(
+                    &ngx_http_cache_turbo_zone_sh(z)->test_serve_refused, 1);
             }
-            ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                           "cache_turbo: entry \"%V\" lacks RFC 9111 3.5 "
-                           "reuse authorisation for a credentialed request "
-                           "-> origin", &r->uri);
+#endif
+            ngx_log_debug3(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                           "cache_turbo: entry \"%V\" flags=%04xi refused by "
+                           "bit %04xi -> origin", &r->uri,
+                           (ngx_int_t) bflags, (ngx_int_t) refused);
             return NGX_DECLINED;
-        }
-
-        /*
-         * P5-6: enforce BLOBF_HEAD_DERIVED at this SAME chokepoint, beside
-         * BLOBF_BREAKER_ONLY / BLOBF_AUTH_SHAREABLE / BLOBF_ORIGIN_ENCODED,
-         * and for the identical reason -- every live serve (L1 hit, L2 fill,
-         * SWR stale, SIE, cold wait, the breaker's own fallback) passes
-         * through here, and a per-call-site check would fail open on the
-         * next site added.
-         *
-         * THE INVARIANT: a HEAD-derived entry may answer a HEAD and MUST
-         * NEVER answer a GET (or any other method that reached a lookup).
-         * The blob's body is a real origin representation -- the warm
-         * subrequest that produced it was a genuine GET -- but the traffic
-         * that caused the fetch was HEAD-only, so nothing on this path has
-         * ever established that a GET client here should receive it from
-         * cache. Fail CLOSED: NGX_DECLINED, caller proceeds to the origin
-         * exactly as on a miss, and the store it performs then replaces the
-         * stamped entry with an ordinary one.
-         *
-         * Keyed on the REQUEST'S OWN METHOD rather than on r->header_only:
-         * header_only is also set by the 304-conditional path
-         * (module.c, the NOT_MODIFIED arm) and by core once headers are
-         * sent, so it is true for requests that are NOT HEAD and would let a
-         * conditional GET read a head-derived entry.
-         *
-         * Reuses bflags, read once above from the same already-bounds-checked
-         * offset; `len >= NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE` from the outer
-         * `if` covers it.
-         */
-        if (refused == NGX_HTTP_CACHE_TURBO_BLOBF_HEAD_DERIVED) {
-            if (ref_data != NULL && cc != NULL) {
-                cc->data = NULL;
-                ngx_http_cache_turbo_blob_release(z, ref_data);
-            }
-            ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                           "cache_turbo: head-derived entry \"%V\" refused "
-                           "for a non-HEAD request -> origin", &r->uri);
-            return NGX_DECLINED;
-        }
-
-        /*
-         * P3-2: enforce BLOBF_ORIGIN_ENCODED at this SAME chokepoint, right
-         * beside BLOBF_BREAKER_ONLY, for the same reason -- every live serve
-         * (L1 hit, L2 fill, stale-while-revalidate, cold wait, the breaker's
-         * own fallback) passes through here, and a per-call-site check would
-         * silently fail open on the next one added. This bit's whole point
-         * is belt-and-braces on top of the ae-class variant key
-         * (cache_turbo_key_encoded_origin, P3-2): vary.c:196-201 already
-         * documents ONE real bug where the variant hash alone let a
-         * zstd-only client read an identity entry, so the guard here must
-         * NOT rely on the variant key having routed the request to the
-         * right slot -- it independently re-checks the REQUEST's own
-         * Accept-Encoding against the class the blob says it was stored
-         * under, and fails closed (NGX_DECLINED -> caller proceeds to
-         * origin exactly as on a miss) on any mismatch, including a
-         * malformed/absent Accept-Encoding.
-         *
-         * (bflags & BLOBF_ORIGIN_ENCODED) reuses the same bflags read once
-         * above from the breaker check's offset -- no second length check
-         * needed, `len >= NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE` from the outer
-         * `if` already covers this offset. */
-        if (bflags & NGX_HTTP_CACHE_TURBO_BLOBF_ORIGIN_ENCODED) {
-            ngx_uint_t  class = (bflags
-                                  & NGX_HTTP_CACHE_TURBO_BLOBF_AE_CLASS_MASK)
-                                 >> NGX_HTTP_CACHE_TURBO_BLOBF_AE_CLASS_SHIFT;
-
-            if (class == NGX_HTTP_CACHE_TURBO_AE_CLASS_IDENTITY
-                || !ngx_http_cache_turbo_ae_class_accepted(r, class))
-            {
-                if (ref_data != NULL && cc != NULL) {
-                    cc->data = NULL;
-                    ngx_http_cache_turbo_blob_release(z, ref_data);
-                }
-                ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                               "cache_turbo: origin-encoded entry \"%V\" "
-                               "class=%ui invalid or not accepted by request "
-                               "Accept-Encoding -> origin", &r->uri, class);
-                return NGX_DECLINED;
-            }
         }
     }
 
@@ -4316,56 +4224,29 @@ ngx_http_cache_turbo_sie_rewrite(ngx_http_request_t *r,
     if (ctx->sie_snap != NULL
         && ctx->sie_snap_len >= NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE)
     {
-        uint16_t  snap_flags = ngx_http_cache_turbo_get_u16(ctx->sie_snap + 6);
+        uint16_t                       snap_flags;
+        ngx_uint_t                     refused;
+        ngx_http_cache_turbo_reader_t  reader;
 
-        /* P3-4: the same RFC 9111 SS3.5 reuse gate serve() applies, for the
-         * same reason -- this is the other path a stored body can reach a
-         * client on, so leaving it out would serve a non-shareable entry to a
-         * credentialed requester whenever the SIE window opened. Fail closed
-         * on a missing bit, exactly as serve() does. */
-        if (r->headers_in.authorization != NULL
-            && !(snap_flags & NGX_HTTP_CACHE_TURBO_BLOBF_AUTH_SHAREABLE))
-        {
-            ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                           "cache_turbo: SIE snapshot \"%V\" lacks RFC 9111 "
-                           "3.5 reuse authorisation for a credentialed "
-                           "request -> no SIE serve", &r->uri);
-            return NGX_DECLINED;
-        }
+        /* The same question serve() asks: this is the other path a stored body
+         * can reach a client on. Not the breaker's fallback, so a breaker-only
+         * snapshot is refused as well. */
+        snap_flags = ngx_http_cache_turbo_get_u16(ctx->sie_snap + 6);
 
-        /* P5-6: the same HEAD-derived gate serve() applies, for the same
-         * reason -- SIE is the other path a stored body can reach a client
-         * on, so leaving it out would let a GET read a head-derived entry
-         * for the whole stale-if-error window, which is precisely the
-         * "serve site added without the flag check" failure the chokepoint
-         * discipline exists to prevent. Fail closed on the bit being set for
-         * a non-HEAD request, exactly as serve() does. */
-        if ((snap_flags & NGX_HTTP_CACHE_TURBO_BLOBF_HEAD_DERIVED)
-            && !(r->method & NGX_HTTP_HEAD))
-        {
-            ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                           "cache_turbo: head-derived SIE snapshot \"%V\" "
-                           "refused for a non-HEAD request -> origin error "
-                           "stands", &r->uri);
-            return NGX_DECLINED;
-        }
-
+        ngx_http_cache_turbo_reader_set(r, &reader);
         if (snap_flags & NGX_HTTP_CACHE_TURBO_BLOBF_ORIGIN_ENCODED) {
-            ngx_uint_t  class = (snap_flags
-                                  & NGX_HTTP_CACHE_TURBO_BLOBF_AE_CLASS_MASK)
-                                 >> NGX_HTTP_CACHE_TURBO_BLOBF_AE_CLASS_SHIFT;
+            ngx_http_cache_turbo_reader_classes(r, &reader);
+        }
 
-            if (class == NGX_HTTP_CACHE_TURBO_AE_CLASS_IDENTITY
-                || !ngx_http_cache_turbo_ae_class_accepted(r, class))
-            {
-                ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                               "cache_turbo: origin-encoded SIE snapshot "
-                               "\"%V\" class=%ui invalid or not accepted by "
-                               "request "
-                               "Accept-Encoding -> origin error stands",
-                               &r->uri, class);
-                return NGX_DECLINED;
-            }
+        refused = ngx_http_cache_turbo_entry_refused(snap_flags, &reader, 0);
+
+        if (refused) {
+            ngx_log_debug3(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                           "cache_turbo: SIE snapshot \"%V\" flags=%04xi "
+                           "refused by bit %04xi -> origin error stands",
+                           &r->uri, (ngx_int_t) snap_flags,
+                           (ngx_int_t) refused);
+            return NGX_DECLINED;
         }
     }
 

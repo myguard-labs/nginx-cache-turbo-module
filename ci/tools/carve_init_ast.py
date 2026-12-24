@@ -97,7 +97,7 @@ TEST_FAULTS_DEFINE = "NGX_HTTP_CACHE_TURBO_TEST_FAULTS"
 # so it must count too.
 EXPECTED_MEMBER_COUNT = {
     False: 82,  # production configuration
-    True: 86,  # NGX_HTTP_CACHE_TURBO_TEST_FAULTS configuration
+    True: 87,  # NGX_HTTP_CACHE_TURBO_TEST_FAULTS configuration
 }
 
 # Calls that genuinely initialise what they are handed. A member set up by a

@@ -561,6 +561,70 @@ if [ -n "$SKIPPED_OBJ" ]; then
 SHM_SKIP_GUARD
 fi
 
+# claim_place() asks entry_refused() about the page it finds: the defines, the
+# reader and found types, get_u16(), get_u32() and the predicate go before the
+# sliced shm functions.
+#
+# Extract the exact validator proof and header classification used by 304
+# renewal. Preserve source line maps for production coverage.
+extract_304_defines() {
+    local header="$1"
+    shift
+    awk -v names="$*" '
+        BEGIN {
+            n = split(names, symbols, " ")
+            for (i = 1; i <= n; i++) {
+                required["NGX_HTTP_CACHE_TURBO_" symbols[i]] = 1
+            }
+        }
+        $1 == "#define" && NF > 2 && ($2 in required) {
+            print
+            found[$2]++
+        }
+        END {
+            for (name in required) {
+                if (found[name] != 1) {
+                    printf "%s: expected one definition of %s\n", FILENAME, name > "/dev/stderr"
+                    failed = 1
+                }
+            }
+            exit failed
+        }
+    ' "$header" >> "$OUT"
+}
+extract_304_function() {
+    awk -v name="$2" -v src="$(realpath "$1")" '
+        $0 ~ "^" name "\\(" {
+            printf "#line %d \"%s\"\n", NR - 1, src
+            print prev
+            capture = 1
+        }
+        capture { print }
+        capture && /^}$/ { found++; capture = 0 }
+        { prev = $0 }
+        END { if (found != 1) exit 1 }
+    ' "$1" >> "$OUT"
+}
+extract_304_defines "$HDR_INT" BLOBF_BREAKER_ONLY BLOBF_HEAD_DERIVED \
+    BLOBF_AE_CLASS_MASK BLOBF_AE_CLASS_SHIFT AE_CLASS_IDENTITY AE_CLASS_GZIP \
+    AE_CLASS_BR AE_CLASS_ZSTD BLOBF_AUTH_SHAREABLE BLOBF_ORIGIN_ENCODED \
+    BLOBF_HDRS_VETTED BLOBF_POLICY_KNOWN
+awk '
+    /^typedef struct \{$/ { buf = ""; capture = 1 }
+    capture { buf = buf $0 ORS }
+    capture && /^}/ {
+        if ($0 == "} ngx_http_cache_turbo_reader_t;" \
+            || $0 == "} ngx_http_cache_turbo_found_t;") { printf "%s", buf; found++ }
+        capture = 0
+    }
+    END { if (found != 2) exit 1 }
+' "$HDR" >> "$OUT"
+for fn in ngx_http_cache_turbo_get_u16 ngx_http_cache_turbo_get_u32; do
+    extract_304_function "$UNIT_DIR/../../../src/ngx_http_cache_turbo_blob.c" \
+        "$fn"
+done
+extract_304_function "$HDR_INT" ngx_http_cache_turbo_entry_refused
+
 # --- slice the function bodies in source order.
 # nginx style: a definition is a bare return-type line (`void`, `ngx_int_t`,
 # `static void *`, `ngx_http_cache_turbo_node_t *`, ...) immediately followed
@@ -662,59 +726,19 @@ if [ ! -f "$FILTERSRC" ]; then
     exit 1
 fi
 
-# Extract the exact validator proof and header classification used by 304
-# renewal. Preserve source line maps for production coverage.
-extract_304_defines() {
-    local header="$1"
-    shift
-    awk -v names="$*" '
-        BEGIN {
-            n = split(names, symbols, " ")
-            for (i = 1; i <= n; i++) {
-                required["NGX_HTTP_CACHE_TURBO_" symbols[i]] = 1
-            }
-        }
-        $1 == "#define" && NF > 2 && ($2 in required) {
-            print
-            found[$2]++
-        }
-        END {
-            for (name in required) {
-                if (found[name] != 1) {
-                    printf "%s: expected one definition of %s\n", FILENAME, name > "/dev/stderr"
-                    failed = 1
-                }
-            }
-            exit failed
-        }
-    ' "$header" >> "$OUT"
-}
-extract_304_defines "$HDR_INT" BLOB_HDR_WIRE BLOB_PLACE_OFF BLOBF_AUTH_SHAREABLE \
-    BLOBF_ORIGIN_ENCODED BLOBF_HDRS_VETTED BLOBF_POLICY_KNOWN BLOBF_REDIRECTED \
+extract_304_defines "$HDR_INT" BLOB_HDR_WIRE BLOB_PLACE_OFF \
+    BLOBF_REDIRECTED \
     HROLE_OTHER \
     HROLE_CONTENT_TYPE HROLE_ETAG HROLE_LAST_MODIFIED HROLE_MAX
 extract_304_defines "$HDR" TTL_MAX STALE_MULTIPLIER MAX_TAGS MAX_TAG_LEN \
     PLACE_LEN
 
-extract_304_function() {
-    awk -v name="$2" -v src="$(realpath "$1")" '
-        $0 ~ "^" name "\\(" {
-            printf "#line %d \"%s\"\n", NR - 1, src
-            print prev
-            capture = 1
-        }
-        capture { print }
-        capture && /^}$/ { found++; capture = 0 }
-        { prev = $0 }
-        END { if (found != 1) exit 1 }
-    ' "$1" >> "$OUT"
-}
 extract_304_function "$UNIT_DIR/../../../src/ngx_http_cache_turbo_match.c" \
     ngx_http_cache_turbo_ascii_caseeq
 BLOBSRC="$UNIT_DIR/../../../src/ngx_http_cache_turbo_blob.c"
 grep -A1 -x 'static const u_char' "$BLOBSRC" >> "$OUT"
 grep -q 'ngx_http_cache_turbo_place_none\[' "$OUT"
-for fn in ngx_http_cache_turbo_get_u16 ngx_http_cache_turbo_place_same \
+for fn in ngx_http_cache_turbo_place_same \
           ngx_http_cache_turbo_blob_elsewhere; do
     extract_304_function "$BLOBSRC" "$fn"
 done

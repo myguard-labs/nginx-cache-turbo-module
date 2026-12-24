@@ -691,6 +691,7 @@ ngx_http_cache_turbo_shm_init_zone(ngx_shm_zone_t *shm_zone, void *data)
      * these stores. */
     st->sh->test_brk_armings_l1 = 0;
     st->sh->test_brk_armings_l2 = 0;
+    st->sh->test_serve_refused = 0;
     st->sh->breaker_wedge_observed = 0;
     st->sh->test_hash_crc32_mismatch = 0;
 #endif
@@ -3627,8 +3628,8 @@ ngx_http_cache_turbo_shm_claim_locked(ngx_http_cache_turbo_zone_t *z,
 }
 
 
-/* Cold-miss single-flight claim (v10), public single-call form. See the L1
- * vtable `claim` comment in the header. Thin lock+lookup wrapper around the
+/* Cold-miss single-flight claim (v10), public single-call form. See the
+ * comment in internal.h. Thin lock+lookup wrapper around the
  * _locked core above -- unchanged behaviour, still one lock/one lookup per
  * call when used standalone (the min_uses<=1 case, where there is no
  * count_miss() to merge with). */
@@ -3658,23 +3659,48 @@ ngx_int_t
 ngx_http_cache_turbo_shm_claim_place(ngx_http_cache_turbo_zone_t *z,
     ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash, time_t lock_ttl, const u_char *place,
-    ngx_uint_t flags, uint64_t *owner)
+    ngx_uint_t flags, const ngx_http_cache_turbo_reader_t *reader,
+    const ngx_http_cache_turbo_found_t *found, uint64_t *owner)
 {
     ngx_int_t                     rc;
     time_t                        now;
+    ngx_uint_t                    refused, elsewhere;
     ngx_http_cache_turbo_node_t  *ctn;
 
     now = ngx_time();
 
     ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
     ctn = ngx_http_cache_turbo_shm_lookup(z, key_hash, hash);
+    refused = 0;
+    elsewhere = 0;
 
     if (ctn != NULL && ctn->kind == NGX_HTTP_CACHE_TURBO_NODE_ENTRY
-        && ctn->len > 0 && now < ctn->fresh_until
-        && ngx_http_cache_turbo_blob_elsewhere(ctn->data, ctn->len, place,
-                                               flags))
+        && ctn->len > 0 && now < ctn->fresh_until)
     {
-        if (ctn->refreshing && now < ctn->refresh_lock_until) {
+        refused = reader != NULL
+                  && ngx_http_cache_turbo_entry_refused(
+                         ngx_http_cache_turbo_get_u16(ctn->data + 6), reader,
+                         0) != 0;
+        elsewhere = place != NULL
+                    && ngx_http_cache_turbo_blob_elsewhere(ctn->data, ctn->len,
+                                                           place, flags);
+    }
+
+    if (refused || elsewhere) {
+        /* VETTED and POLICY_KNOWN do not say who may have the page, and one
+         * that came out of L2 has lost VETTED. */
+        if (!refused && found != NULL
+            && ((ngx_http_cache_turbo_get_u16(ctn->data + 6) ^ found->flags)
+                & ~(NGX_HTTP_CACHE_TURBO_BLOBF_HDRS_VETTED
+                    | NGX_HTTP_CACHE_TURBO_BLOBF_POLICY_KNOWN)) == 0
+            && !ngx_http_cache_turbo_blob_elsewhere(ctn->data, ctn->len,
+                                                    found->place, found->flags)
+            && ngx_http_cache_turbo_get_u32(ctn->data + 8) == found->status)
+        {
+            *owner = 0;
+            rc = NGX_HTTP_CACHE_TURBO_CLAIM_THERE;
+
+        } else if (ctn->refreshing && now < ctn->refresh_lock_until) {
             *owner = 0;
             rc = NGX_HTTP_CACHE_TURBO_CLAIM_LOSER;
 
@@ -5180,7 +5206,6 @@ ngx_cache_turbo_l1_backend_t  ngx_http_cache_turbo_shm_backend = {
     ngx_http_cache_turbo_shm_purge_key,
     ngx_http_cache_turbo_shm_purge_all,
     ngx_http_cache_turbo_shm_stats,
-    ngx_http_cache_turbo_shm_claim,
     ngx_http_cache_turbo_shm_count_miss,
     ngx_http_cache_turbo_shm_resolve_miss,
     ngx_http_cache_turbo_shm_l2_neg_check,

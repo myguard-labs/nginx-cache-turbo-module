@@ -46,7 +46,7 @@ typedef struct {
     ngx_uint_t brk_state;
     unsigned waiting:1, brk_consulted:1, brk_arm_done:1;
     unsigned vary_marker_revalidate:1, vary_marker_revalidate_inflight:1;
-    unsigned place_other:1, place_final:1, place_renew:1;
+    unsigned place_other:1, place_final:1, place_renew:1, entry_refused:1;
 } ngx_http_cache_turbo_ctx_t;
 typedef struct { u_char *data; size_t len; } ngx_http_cache_turbo_node_t;
 typedef struct {
@@ -604,8 +604,8 @@ static void gates(void)
             }
         }
     }
-    /* A fresh hit whose serve() declines (e.g. no RFC 9111 3.5 reuse
-     * authorisation) goes to origin: legacy zone hit, vhost miss. */
+    /* A fresh hit whose serve() declines (the page was stored after the
+     * lookup) goes to origin: legacy zone hit, vhost miss. */
     for (mode = 0; mode < 3; mode++) {
         memset(slots, 0, sizeof(slots)); memset(&zone, 0, sizeof(zone));
         binding.slot = mode < 2 ? &slots[mode] : NULL;

@@ -40,6 +40,7 @@ from areas.l2 import *
 from areas.l2 import test_l2_memcached_cold_purge_reports_incomplete
 from areas.place import *
 from areas.policy import *
+from areas.refusal import *
 from areas.tune import *
 from areas.xaccel import *
 from ci_asan_observation import REQUESTED, SESSION, RuntimeObservation
@@ -181,6 +182,28 @@ def run_all(ng: Nginx, origin: Origin,
     test_authreq_gate_after_try_files(ng)
     test_authreq_satisfy_any(ng)
     test_authreq_satisfy_all(ng)
+    test_refusal_controls(ng)
+    test_refusal_head_page_fresh(ng)
+    test_refusal_head_page_stale(ng)
+    test_refusal_login(ng)
+    test_refusal_open_breaker_fresh(ng)
+    test_refusal_open_breaker_stale(ng)
+    test_refusal_open_breaker_kept(ng)
+    test_refusal_only_if_cached(ng)
+    test_refusal_after_waiting(ng)
+    test_refusal_wait_timeout(ng)
+    test_refusal_only_if_cached_open_breaker(ng)
+    test_refusal_head_login(ng)
+    test_refusal_partial_answer(ng)
+    test_refusal_breaker_page_after_error(ng)
+    if redis is not None:
+        test_refusal_head_page_fresh_redis(ng, redis)
+        test_refusal_head_page_stale_redis(ng, redis)
+        test_refusal_login_redis(ng, redis)
+        test_refusal_open_breaker_redis(ng, redis)
+        test_refusal_only_if_cached_redis(ng, redis)
+    if mc is not None:
+        test_refusal_head_page_fresh_memcached(ng, mc)
     test_compressed_edge_identity_capture(ng)
     test_header_fidelity(ng)
     test_downstream_charset_conversion_repeats_on_hit(ng)

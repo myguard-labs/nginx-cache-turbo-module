@@ -20,7 +20,6 @@ from test_stats_endpoint import frozen_bodies, nginx_quote, raw
 from test_stats_vhost_registry import Server, children, require, wait_for
 
 # serve() declined before tagging the request, so $cache_turbo_status says MISS.
-DECLINED_STATUS = "MISS"
 # Held lifecycle headers finish after two holds, a reload (up to 2 x 15 s waits
 # plus 5 s probes) and three 5 s exports. The fixture's own deadline stays well
 # under nginx's header timer, so a slow run fails here instead of as a 408.
@@ -447,16 +446,16 @@ def attribution(args):
 
 
 def declined_serve(args):
-    """A fresh entry serve() refuses goes to origin: legacy zone hit, vhost miss."""
+    """A fresh entry this request may not have counts as one miss, zone and vhost."""
     server = CacheServer(args, "declined-serve")
     try:
         server.configure(["alpha", "beta"], 4)
         server.start()
         server.request("/auth/entry", "alpha", "miss")
-        # No RFC 9111 3.5 reuse authorisation on the entry: serve() declines.
-        server.request("/auth/entry", "alpha", "hit",
-                       request_headers=(("Authorization", "Basic eDp5"),),
-                       status_token=DECLINED_STATUS, vhost_outcome="miss")
+        # No RFC 9111 3.5 reuse authorisation on the entry: the lookup treats
+        # it as absent and the request goes to the origin.
+        server.request("/auth/entry", "alpha", "miss",
+                       request_headers=(("Authorization", "Basic eDp5"),))
         server.request("/auth/entry", "alpha", "hit")
     finally:
         server.stop()

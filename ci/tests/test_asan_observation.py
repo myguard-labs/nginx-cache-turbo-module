@@ -118,15 +118,16 @@ import test_runtime_base as base
 # confck adds two runtime tests: full 800 -> 802, PR 472 -> 473.
 # The cookie name tests: 802 -> 807 and 473 -> 478.
 # The auth_request and satisfy tests: 807 -> 812 and 478 -> 483.
+# The refusal tests: 812 -> 832 and 483 -> 503.
 ROSTER = {
-    "count": 812,
-    "sha256": "a297c64efbb7c7d015707ae4b1951d6c5d863cca7746bef89f31989816ecd70f",
+    "count": 832,
+    "sha256": "e1a4e85a65e46681410e3d1e5e33e46533f886ae79a7c0096c17017c34687a1c",
 }
-# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-483, the prefix before
+# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-503, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.
 ROSTER_PR = {
-    "count": 483,
-    "sha256": "0e7125cab45a3306acfdd35b88884a07ddb8f0adc311b2b0914eef9f245ec9d4",
+    "count": 503,
+    "sha256": "0fcaa5afe75f2d5d07ebf544f11ae9128a9a4d5b590f74379a4f706f707f8ed0",
 }
 ROSTERS = {"full": ROSTER, "pr": ROSTER_PR}
 

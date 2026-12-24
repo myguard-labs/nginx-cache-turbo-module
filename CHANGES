@@ -1,5 +1,13 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Bugfix: a cached page that may not answer a request (made by HEAD for a
+       GET, not shareable for a request with Authorization, or kept only for an
+       open breaker) sent every such request to the backend at once, also with
+       the breaker open or with only-if-cached. Such a request now counts as a
+       miss: one of a crowd fetches, an open breaker answers 503 and
+       only-if-cached gets 504. A HEAD with Authorization no longer replaces
+       the page with one that only HEAD may use.
+
     *) Bugfix: a login cookie, key cookie or login argument spelled in another
        way that PHP reads as the same name, such as "wordpress.logged_in_x",
        "xf[style_id" or "?%20action=login", was treated as unknown. Such a

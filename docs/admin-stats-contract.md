@@ -407,10 +407,12 @@ The four additional counter families and their exact HELP strings are:
 <!-- markdownlint-enable MD013 -->
 
 `result` is exactly `hit` or `miss`; backend/reason pairs are the fixed JSON
-pairs above. A fresh entry that the serve step refuses (for example a credentialed
-request against an entry without RFC 9111 section 3.5 reuse authorization) goes
-to origin and counts as a vhost `miss`; the legacy zone `hits` counter keeps its
-existing classification. Every cache-eligible request lands in exactly one of
+pairs above. A cached entry that may not answer the request (for example a
+credentialed request against an entry without RFC 9111 section 3.5 reuse
+authorization) counts as absent: the request is a `miss`, in the zone and in the
+vhost. An entry that is stored between the lookup and the serve step, and that
+the serve step then refuses, goes to origin and counts as a vhost `miss`; the
+legacy zone `hits` counter keeps its existing classification. Every cache-eligible request lands in exactly one of
 `hit` or `miss`, with one exception: an `only-if-cached` request that neither
 cache can answer gets a 504 that counts in neither the zone `hits`/`misses`
 nor the vhost `hit`/`miss` totals (one that also asks for revalidation with
@@ -423,7 +425,8 @@ vhost `miss`. A stale serve whose serve step declines goes to origin and counts
 as one `miss`. The zone counters are unchanged: `stale_serves` stays a separate
 zone total, so per-vhost `hit` + `miss` is not a per-zone `hits` + `misses`
 total. The breaker probe and the inline stale regeneration bump no zone counter
-and a declined fresh serve stays a zone `hit`, while each is one vhost `miss`. Drops have one sample per zone, including disabled zones. A drop
+and a fresh serve declined after the lookup stays a zone `hit`, while each is one
+vhost `miss`. Drops have one sample per zone, including disabled zones. A drop
 counts one refused distinct identity per configuration load (start or reload).
 An identity is refused when the registry is at capacity, or on a reload that
 reuses the mapping when the slab has no room for its slot or the registry
