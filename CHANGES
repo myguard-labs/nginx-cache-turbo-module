@@ -20,6 +20,18 @@ Changes with the nginx-cache-turbo-module (unreleased)
        so the page was not refreshed again until cache_turbo_lock_ttl ran
        out. The lock is now given back.
 
+    *) Bugfix: POST ?all=1 on the admin endpoint answered 200 although Redis
+       refused to delete the keys (an ACL user without UNLINK, a read-only
+       replica). It now waits for Redis to answer each delete and answers 500
+       with "l2":"incomplete" when one is refused, lost or timed out.
+
+    *) Bugfix: PURGE and POST ?key= on the admin endpoint could answer 200
+       although the L2 copy had not been deleted. With an L2 configured they
+       now wait for the delete to be answered. Each step of that delete
+       (connect, login, send, reply) has its own L2 timeout, so the wait can
+       be longer than one timeout, and answer 503 when it was not sent or
+       failed. See the README.
+
     *) Bugfix: a client connection could stop answering after a stale page
        was served, when the background refresh of that page ended in another
        location (error_page or X-Accel-Redirect). The answer of such a

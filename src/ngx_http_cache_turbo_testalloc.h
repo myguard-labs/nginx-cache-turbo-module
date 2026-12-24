@@ -350,17 +350,18 @@ void ngx_http_cache_turbo_test_park_stale_redis_get(ngx_http_request_t *r,
  * no blank line). The generation lives in a TEST_FAULTS-only r->pool slot
  * keyed by (r, key) instead, key being the op's address. A missing slot
  * checks as generation 0. A failed check logs the same alert and returns
- * without touching the request: these sites own no op to tear down.
+ * without touching the request: these sites own no op to tear down. A
+ * completion path that returns a value passes it after `site`.
  */
 #define CT_PARK_ENTER_SLOT(r, key)                                            \
     ngx_http_cache_turbo_test_park_enter_slot((r), (key));
 
-#define CT_PARK_CHECK_SLOT(r, key, site)                                      \
+#define CT_PARK_CHECK_SLOT(r, key, site, ...)                                 \
     do {                                                                      \
         if (ngx_http_cache_turbo_test_park_check_slot((r), (key), (site))     \
             != NGX_OK)                                                        \
         {                                                                     \
-            return;                                                           \
+            return __VA_ARGS__;                                               \
         }                                                                     \
     } while (0);
 

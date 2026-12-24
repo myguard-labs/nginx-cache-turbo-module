@@ -1694,6 +1694,14 @@ ngx_int_t ngx_http_cache_turbo_effective_beta(
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *z);
 ngx_int_t ngx_http_cache_turbo_effective_load(
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *z);
+typedef ngx_int_t (*ngx_http_cache_turbo_l2_del_reply_pt)(
+    ngx_http_request_t *r, void *data, ngx_int_t rc);
+
+ngx_int_t ngx_http_cache_turbo_l2_del_wait(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *clcf, u_char *key_hash,
+    ngx_http_cache_turbo_l2_del_reply_pt reply, void *data);
+ngx_int_t ngx_http_cache_turbo_l2_del_error(ngx_http_request_t *r,
+    ngx_int_t rc);
 ngx_int_t ngx_http_cache_turbo_purge_request(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf);
 void ngx_http_cache_turbo_req_serve_verdict(ngx_http_cache_turbo_ctx_t *ctx,

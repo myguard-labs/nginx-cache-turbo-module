@@ -659,7 +659,7 @@ static ngx_command_t  ngx_http_cache_turbo_commands[] = {
       offsetof(ngx_http_cache_turbo_loc_conf_t, test_warm_ctx_fail),
       NULL },
 
-    /* GRIND-C6-READSCAN: force the ?all=1 SCAN-del walk's per-page del_many()
+    /* GRIND-C6-READSCAN: force the ?all=1 SCAN-del walk's per-page UNLINK
      * to report NGX_ERROR, so the "UNLINK never launched" abandon-and-report-
      * INCOMPLETE branch is reachable without a real OOM/backoff. */
     { ngx_string("cache_turbo_test_scan_del_fail"),

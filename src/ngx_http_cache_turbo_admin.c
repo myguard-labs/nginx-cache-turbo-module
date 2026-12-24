@@ -510,17 +510,62 @@ ngx_http_cache_turbo_admin_purge_all(ngx_http_request_t *r,
 }
 
 
-/* ?key=<string> single-key purge (POST/PUT/DELETE). Always synchronous;
- * returns NGX_OK with *purged set so the caller emits the common
- * {"purged":N} reply, or 500 before touching either tier when key derivation
- * fails. */
+/* The common {"purged":N} reply. */
+static ngx_int_t
+ngx_http_cache_turbo_admin_purged_reply(ngx_http_request_t *r,
+    ngx_uint_t purged)
+{
+    u_char     *p;
+    ngx_str_t   body;
+
+    p = ngx_pnalloc(r->pool, sizeof("{\"purged\":4294967295}\n"));
+    if (p == NULL) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+    body.data = p;
+    body.len = ngx_sprintf(p, "{\"purged\":%ui}\n", purged) - p;
+
+    return ngx_http_cache_turbo_send_json(r, NGX_HTTP_OK, &body);
+}
+
+
+/* Reply of ?key= once the L2 delete is settled (rc as in
+ * ngx_http_cache_turbo_l2_del_wait); same replies as PURGE. */
+static ngx_int_t
+ngx_http_cache_turbo_admin_purge_key_reply(ngx_http_request_t *r, void *data,
+    ngx_int_t rc)
+{
+    ngx_uint_t  *purged = data;
+
+    /* NGX_DONE: a stale resume leaves the request alone */
+    CT_PARK_CHECK_SLOT(r, data, "admin_purge_key", NGX_DONE)
+
+    if (rc != NGX_OK) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      rc == NGX_DECLINED
+                      ? "cache_turbo: ?key= purge could not send the L2 delete"
+                      : "cache_turbo: ?key= purge got no confirmation of the "
+                        "L2 delete");
+        return ngx_http_cache_turbo_l2_del_error(r, rc);
+    }
+
+    return ngx_http_cache_turbo_admin_purged_reply(r, *purged);
+}
+
+
+/* ?key=<string> single-key purge (POST/PUT/DELETE). Sends its own reply:
+ * at once without L2, else after the server has answered the delete (NGX_DONE,
+ * parked). 500 before touching either tier when key derivation or an
+ * allocation fails. */
 static ngx_int_t
 ngx_http_cache_turbo_admin_purge_key(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *z,
-    ngx_str_t *arg, ngx_uint_t *purged)
+    ngx_str_t *arg)
 {
-    u_char     key_hash[32];
-    uint32_t   hash;
+    u_char       key_hash[32];
+    uint32_t     hash;
+    ngx_int_t    rc = NGX_OK;
+    ngx_uint_t  *purged;
 
     /* SEC-2: must match build_key's digest so ?key=<rendered key>
      * resolves to the same slot, so the key text is escaped as it is there. */
@@ -533,18 +578,33 @@ ngx_http_cache_turbo_admin_purge_key(ngx_http_request_t *r,
     }
     hash = ngx_crc32_short(key_hash, 32);
 
+    /* read by the reply, which can run after this frame is gone */
+    purged = ngx_palloc(r->pool, sizeof(ngx_uint_t));
+    if (purged == NULL) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
     *purged = clcf->l1->purge_key(z, key_hash, hash);
+    ngx_http_cache_turbo_audit_count(r, *purged);
 
     /* L2-aware purge (issue P6): also drop the entry from Redis, so a
      * purge that cleared L1 cannot be silently refilled from L2 on the
-     * next miss. Fire-and-forget; needs cache_turbo_redis on this admin
-     * location (inherit it from server/http level). Reported "purged"
-     * still reflects the L1 removal only. */
+     * next miss. Needs cache_turbo_redis or cache_turbo_memcached on this
+     * admin location (inherit it from server/http level). The reply waits for
+     * the server's answer. Reported "purged" still reflects the L1 removal
+     * only. */
     if (clcf->backend) {
-        clcf->backend->del(clcf, key_hash);
+        rc = ngx_http_cache_turbo_l2_del_wait(r, clcf, key_hash,
+                 ngx_http_cache_turbo_admin_purge_key_reply, purged);
+        if (rc == NGX_DONE) {
+            CT_PARK_ENTER_SLOT(r, purged)
+            /* content phase: the caller's finalize drops this reference */
+            r->main->count++;
+            return NGX_DONE;
+        }
     }
 
-    return NGX_OK;
+    return ngx_http_cache_turbo_admin_purge_key_reply(r, purged, rc);
 }
 
 
@@ -692,7 +752,6 @@ ngx_http_cache_turbo_admin_purge_dispatch(ngx_http_request_t *r,
 {
     ngx_str_t   arg;
     ngx_uint_t  purged = 0;
-    u_char     *p;
     ngx_str_t   body;
 
     /* Require all=1 explicitly (COR-10): mere presence of the arg used to
@@ -719,16 +778,9 @@ ngx_http_cache_turbo_admin_purge_dispatch(ngx_http_request_t *r,
     } else if (r->args.len
                && ngx_http_arg(r, (u_char *) "key", 3, &arg) == NGX_OK)
     {
-        ngx_int_t  rc;
-
         ngx_http_cache_turbo_audit_action(r,
                                           NGX_HTTP_CACHE_TURBO_AUDIT_PURGE_KEY);
-        rc = ngx_http_cache_turbo_admin_purge_key(r, clcf, z, &arg,
-                                                   &purged);
-        ngx_http_cache_turbo_audit_count(r, purged);
-        if (rc != NGX_OK) {
-            return rc;
-        }
+        return ngx_http_cache_turbo_admin_purge_key(r, clcf, z, &arg);
 
     } else if (r->args.len
                && ngx_http_arg(r, (u_char *) "tag", 3, &arg) == NGX_OK)
@@ -768,13 +820,7 @@ ngx_http_cache_turbo_admin_purge_dispatch(ngx_http_request_t *r,
                    &body);
     }
 
-    p = ngx_pnalloc(r->pool, sizeof("{\"purged\":4294967295}\n"));
-    if (p == NULL) {
-        return NGX_HTTP_INTERNAL_SERVER_ERROR;
-    }
-    body.data = p;
-    body.len = ngx_sprintf(p, "{\"purged\":%ui}\n", purged) - p;
-    return ngx_http_cache_turbo_send_json(r, NGX_HTTP_OK, &body);
+    return ngx_http_cache_turbo_admin_purged_reply(r, purged);
 }
 
 

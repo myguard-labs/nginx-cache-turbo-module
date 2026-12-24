@@ -442,6 +442,35 @@ class OwnerLifecycleTests(unittest.TestCase):
         self.assertIn("Loop failure: ValueError('run')", caught.exception.__notes__)
 
 
+class LateTimerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_timer_scheduled_by_a_task_during_drain_is_cancelled(self):
+        cls, _ = proxy_class()
+        proxy = cls(1, 2)
+        proxy._server = Server()
+        loop = asyncio.get_running_loop()
+        reply = asyncio.Event()
+        timers = []
+
+        async def relay():
+            await reply.wait()
+            timers.append(loop.call_later(60, lambda: None))
+            proxy._timers.add(timers[0])
+
+        proxy._spawn(relay())
+        await asyncio.sleep(0)
+        # The reply arrives after drain's first cancellation and before the
+        # task is cancelled.
+        proxy._server.on_close = reply.set
+        try:
+            await proxy._drain()
+            self.assertEqual(len(timers), 1, "no timer was scheduled during drain")
+            self.assertTrue(timers[0].cancelled(), "late timer was left pending")
+            self.assertEqual(proxy._timers, set())
+        finally:
+            for timer in timers:
+                timer.cancel()
+
+
 class StopTimeoutTests(unittest.TestCase):
     def test_timeout_keeps_owner_running_and_can_be_retried(self):
         cls, _ = proxy_class()

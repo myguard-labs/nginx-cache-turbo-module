@@ -524,13 +524,21 @@ class DelayProxy:
                 self._server.close()
             except Exception as error:
                 errors.append(error)
-        for timer in tuple(self._timers):
-            try:
-                timer.cancel()
-            except Exception as error:
-                errors.append(error)
-            else:
-                self._timers.discard(timer)
+        refused: set[asyncio.TimerHandle] = set()
+
+        def cancel_pending_timers() -> None:
+            for timer in tuple(self._timers):
+                if timer in refused:
+                    continue
+                try:
+                    timer.cancel()
+                except Exception as error:
+                    refused.add(timer)
+                    errors.append(error)
+                else:
+                    self._timers.discard(timer)
+
+        cancel_pending_timers()
         # Give callbacks queued before listener close a turn to register their
         # ownership. Recheck after every pass; this is no promise about future
         # accepts, whose synchronous callback still retains task and writer.
@@ -549,6 +557,9 @@ class DelayProxy:
                 if self._tasks and loop.time() >= deadline:
                     errors.append(TimeoutError("DelayProxy task drainage timed out"))
                     break
+            # A task may have read a reply, and scheduled its release, after
+            # the cancellation above.
+            cancel_pending_timers()
             for writer in tuple(self._writers):
                 try:
                     await self._close_writer(writer, deadline)
@@ -1268,7 +1279,7 @@ H2_FLAG_END_HEADERS = 0x4
 H2_CANCEL = 8
 H2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 # HPACK static table, indexed ":method" fields (RFC 7541 App A).
-H2_METHOD = {"GET": b"\x82", "POST": b"\x83"}
+H2_METHOD = {"GET": b"\x82", "POST": b"\x83", "PURGE": b"\x02\x05PURGE"}
 # HPACK static table entries for the indexed form of ":status" (RFC 7541 App A).
 H2_STATIC_STATUS = {8: 200, 9: 204, 10: 206, 11: 304, 12: 400, 13: 404, 14: 500}
 

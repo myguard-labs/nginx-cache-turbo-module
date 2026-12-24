@@ -109,9 +109,13 @@ import test_runtime_base as base
 # The list-file comma fix adds 4 tests: 738 -> 742 and 437 -> 441.
 # The refresh slot tests add 7 to the full roster: 742 -> 749.
 # The Expires tests add 5: 749 -> 754 and 441 -> 446.
+# The purge tests for a failed L2 delete: 754 -> 756 and 446 -> 446.
+# The purge tests for a failed L2 delete: 756 -> 768 and 446 -> 446.
+# The purge tests for a failed L2 delete: 768 -> 773 and 446 -> 446.
+# The purge tests for a failed L2 delete: 773 -> 773 and 446 -> 446.
 ROSTER = {
-    "count": 754,
-    "sha256": "2db50e533c6e234357abc45cad905a3ff2f000604a2a222be4be48c84fe81a44",
+    "count": 773,
+    "sha256": "d1990e9476c2df60127823991d369bff5fb678a8f112510dcfaf8796a4b17559",
 }
 # CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-446, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.

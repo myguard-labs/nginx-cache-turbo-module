@@ -85,6 +85,11 @@ typedef struct {
     ngx_pool_cleanup_t               *req_cln;
     void                            (*read_handler)(ngx_event_t *);
 
+    /* del_cb only: mc_op_done calls drain_cb once with drain_data (from
+     * op->pool, may be NULL) and the outcome. */
+    void                            (*drain_cb)(void *data, ngx_int_t rc);
+    void                             *drain_data;
+
     u_char                           *rbuf;     /* GET: growable reply buffer  */
     ngx_str_t                         key;      /* GET: requested key; the
                                                  * VALUE line must name it    */
@@ -783,6 +788,65 @@ ngx_http_cache_turbo_memcached_del(ngx_http_cache_turbo_loc_conf_t *clcf,
 }
 
 
+/* The backend's del_cb (contract in ngx_cache_turbo_backend_s): memcached_del,
+ * reporting the reply. */
+static ngx_int_t
+ngx_http_cache_turbo_memcached_del_cb(ngx_http_cache_turbo_loc_conf_t *clcf,
+    u_char *key_hash, void (*done)(void *data, ngx_int_t rc),
+    size_t done_data_size, void **done_data)
+{
+    ngx_buf_t                     *b;
+    ngx_http_cache_turbo_mc_op_t  *op;
+
+    *done_data = NULL;                    /* only a launch produces one */
+
+    if (!clcf->redis_enable) {
+        return NGX_OK;
+    }
+
+    op = ngx_http_cache_turbo_mc_op_create(clcf);
+    if (op == NULL) {
+        return NGX_ERROR;
+    }
+
+    b = ngx_create_temp_buf(op->pool, sizeof("delete ") - 1
+                                      + clcf->redis_prefix.len + 64 + 2);
+    if (b == NULL) {
+        goto failed;
+    }
+
+    b->last = ngx_cpymem(b->last, "delete ", sizeof("delete ") - 1);
+    b->last += ngx_http_cache_turbo_redis_key(&clcf->redis_prefix, key_hash,
+                                              b->last);
+    *b->last++ = CR;
+    *b->last++ = LF;
+    op->send = b;
+
+    op->drain_cb = done;
+
+    if (done_data_size > 0) {
+        op->drain_data = ngx_pcalloc(op->pool, done_data_size);
+        if (op->drain_data == NULL) {
+            goto failed;
+        }
+    }
+
+    if (ngx_http_cache_turbo_mc_connect(op, &clcf->redis_addr,
+            ngx_http_cache_turbo_mc_read_drain) != NGX_OK)
+    {
+        goto failed;
+    }
+
+    *done_data = op->drain_data;
+    return NGX_DONE;
+
+failed:
+
+    ngx_destroy_pool(op->pool);
+    return NGX_ERROR;
+}
+
+
 static ngx_int_t
 ngx_http_cache_turbo_memcached_get(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx)
@@ -1007,8 +1071,8 @@ ngx_http_cache_turbo_mc_error_reason(u_char *p, size_t len)
 }
 
 
-/* SET/DELETE reply drain. The command is durable the moment memcached ACKs, so
- * the RESULT is ignored — but the connection may only be POOLED once a COMPLETE
+/* SET/DELETE reply drain. The command is durable the moment memcached ACKs, and
+ * only a del_cb asks for the RESULT (mc_op_done reports it) — but the connection may only be POOLED once a COMPLETE
  * single-line ack is framed with nothing trailing it. A TCP fragment ("STOR"
  * now, "ED\r\n" later), a timeout, an EOF/error, an unrecognized/error reply, or
  * extra bytes past the ack's CRLF all leave clean=0 so the connection is closed
@@ -1113,8 +1177,8 @@ ngx_http_cache_turbo_mc_read_drain(ngx_event_t *rev)
          * prefix of a longer word: "STOREDX\r\n" reaches the classifier.
          * `word` marks an exact status word; `ack` additionally requires
          * that the word answers THIS op: STORED acknowledges a SET only,
-         * DELETED and NOT_FOUND a DELETE only. The drain has exactly two
-         * senders (mc_set and mc_delete), so op->is_store names the op. */
+         * DELETED and NOT_FOUND a DELETE only. The drain serves only SETs
+         * and DELETEs, so op->is_store names the op. */
         if (line == op->recv_len) {
             switch (op->recv[0]) {
             case 'S':
@@ -1542,6 +1606,13 @@ ngx_http_cache_turbo_mc_op_done(ngx_http_cache_turbo_mc_op_t *op)
         op->req_cln = NULL;
     }
 
+    /* Every end of a launched DELETE comes through here once, and only
+     * DELETED or NOT_FOUND sets op->clean. Before the pool goes: drain_data
+     * lives in it. */
+    if (op->drain_cb != NULL) {
+        op->drain_cb(op->drain_data, op->clean ? NGX_OK : NGX_ERROR);
+    }
+
     if (c) {
         if (ngx_http_cache_turbo_mc_ka_save(op)) {
             ngx_log_debug1(NGX_LOG_DEBUG_HTTP, c->log, 0,
@@ -1682,7 +1753,7 @@ ngx_http_cache_turbo_mc_op_fail(ngx_http_cache_turbo_mc_op_t *op)
 }
 
 
-/* L2 memcached backend instance. Only get/set/del/del_raw are implemented;
+/* L2 memcached backend instance. Only get/set/del/del_raw/del_cb exist;
  * tagkey/tag_add/purge_tag/scan_del/lock/unlock stay NULL — memcached has no
  * SADD/SCAN/atomic SET-NX, so tag-purge, ?all whole-keyspace purge and cross-
  * node single-flight are unavailable on this backend (call sites guard NULL). */
@@ -1699,6 +1770,7 @@ ngx_cache_turbo_backend_t  ngx_http_cache_turbo_memcached_backend = {
     NULL,   /* scan_del  — no SCAN       */
     NULL,   /* lock      — no atomic NX  */
     NULL,   /* unlock                    */
+    ngx_http_cache_turbo_memcached_del_cb,
 };
 
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \

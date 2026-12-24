@@ -382,6 +382,7 @@ typedef struct {
     void                                  *drain_data;
     unsigned                               drain_done:1;
     unsigned                               drain_failed:1;
+    unsigned                               drain_integers:1;
     unsigned                               suspended:1;
     unsigned                               resume_doomed:1;
     /* CT-SSCAN-TERMINATE-LEAK: the request-teardown detach state. EXERCISED --
@@ -450,6 +451,16 @@ extern ngx_int_t   ngx_test_redis_fill_result;
 static void ngx_http_cache_turbo_redis_sscan_resume(void *opaque, ngx_int_t rc);
 static void ngx_http_cache_turbo_redis_sscan_advance(
     ngx_http_cache_turbo_redis_op_t *op, ngx_str_t cursor);
+
+/* sscan_resume takes this for an ?all=1 SCAN walk (no tag key). No case here
+ * drives one, so reaching it is a test fault. */
+static void
+ngx_http_cache_turbo_redis_scan_advance(ngx_http_cache_turbo_redis_op_t *op,
+    ngx_str_t cursor)
+{
+    (void) op; (void) cursor;
+    abort();
+}
 
 /* NIT-E: forced ngx_del_event failure; NGX_OK (the reset default) disables. */
 extern ngx_int_t   ngx_test_del_event_result;
@@ -1171,6 +1182,16 @@ ngx_del_event(ngx_event_t *ev, ngx_int_t event, ngx_uint_t flags)
     }
     ev->active = 0;
     return NGX_OK;
+}
+
+/* read_drain calls it only for an awaited delete, which test_l2_del_cb.c
+ * covers with the real function. */
+static ngx_int_t
+ngx_http_cache_turbo_redis_resp_len_line(u_char *p, u_char *crlf,
+    ngx_int_t *len)
+{
+    (void) p; (void) crlf; (void) len;
+    abort();
 }
 
 static ngx_int_t

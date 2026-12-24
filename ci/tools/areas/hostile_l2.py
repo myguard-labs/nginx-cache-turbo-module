@@ -329,7 +329,9 @@ def _common(fam: str, ok: bytes) -> list[Case]:
     # A bad length header is sent where the command's reply has one: the
     # bulk itself for GET, the cursor for SCAN/SSCAN, top level elsewhere.
     wrap = (lambda b: b"*2\r\n" + b) if scan else (lambda b: b)
-    fail = "fail" if scan else "ok"
+    # The key purge waits for DEL's integer counts, the walk for its pages:
+    # anything else is a failed purge.
+    fail = "fail" if scan or fam == "del" else "ok"
     if bulky:
         drip = b"$40\r\n" + _JUNK40 + b"\r\n"
         mid = b"$40\r\n" + MARK
@@ -357,7 +359,8 @@ def _common(fam: str, ok: bytes) -> list[Case]:
              expect_close=strict, admin=fail,
              reason="auth_tls" if fam in PREAMBLE_FAMILIES else ""),
         # DEL's own reply is an integer: it gets a simple string instead.
-        Case(f"{up}-TYPE-SIMPLE", fam, _s(b"+OK\r\n"), expect_close=False)
+        Case(f"{up}-TYPE-SIMPLE", fam, _s(b"+OK\r\n"), expect_close=False,
+             admin=fail)
         if fam == "del" else
         Case(f"{up}-TYPE-INT", fam, _s(b":1\r\n"), expect_close=strict_type,
              admin=fail,
@@ -389,11 +392,15 @@ def _common(fam: str, ok: bytes) -> list[Case]:
         # second preamble line instead, refused as a malformed reply
         # (`protocol` too).
         Case(f"{up}-TRAIL", fam, lambda p, ok=ok: hp.Step(reply=ok + p.probe),
-             needs_planted=True, admin="any",
+             needs_planted=True,
+             # DEL: the trailing bulk answers the pipelined lock DEL.
+             admin=fail if fam == "del" else "any",
              reason=pre),
         Case(f"{up}-TRAIL-LATE", fam,
              lambda p, ok=ok: hp.Step(reply=ok, late=p.probe, late_delay=0.1),
              needs_planted=True, own_flow_ok=True,
+             # DEL: the late bulk answers the pipelined lock DEL.
+             admin=fail if fam == "del" else "ok",
              note="unsolicited reply on the idle connection"),
     ]
     if fam in ("set", "lock", "del", "scan", "sscan"):
@@ -406,7 +413,8 @@ def _common(fam: str, ok: bytes) -> list[Case]:
                           reason=_LEN_OVER_MAX_REASON.get(fam, "")))
     if fam in ("set", "del"):
         cases.append(Case(f"{up}-TYPE-NIL", fam, _s(b"$-1\r\n"),
-                          expect_close=False))
+                          expect_close=False,
+                          admin=fail if fam == "del" else "ok"))
     elif fam == "lock":
         # SET NX PX (no GET option) answers "+OK" or the nil "$-1"; a non-nil
         # bulk is another command's reply on a desynced stream, never "held".
@@ -1134,6 +1142,20 @@ def _own_flow(case: Case, key: str, cmd: hp.Command) -> bool:
     return cmd.args[1] in {_wire(key), (PREFIX + "lock:" + _sha(key)).encode()}
 
 
+def _later_commands(case: Case, key: str,
+                    after: list[hp.Command]) -> list[hp.Command]:
+    """The commands of `after` (what followed the faulted one on its
+    connection) that are a reuse of it. The key purge sends `DEL key` and
+    `DEL lock:key` in one write, so one lock DEL right behind the faulted
+    DEL was on the wire before the reply."""
+    lock = (PREFIX + "lock:" + _sha(key)).encode()
+    if (case.family == "del" and after
+            and [a.upper() for a in after[0].args[:1]] == [b"DEL"]
+            and list(after[0].args[1:]) == [lock]):
+        after = after[1:]
+    return [c for c in after if not _own_flow(case, key, c)]
+
+
 def _admin_request(rig: _Rig, case: Case, key: str,
                    bound: float) -> tuple[int, str, dict]:
     q = {"del": f"key={key}", "scan": "all=1", "sscan": f"tag={key}"}
@@ -1390,7 +1412,7 @@ def _run_case(rig: _Rig, case: Case, planted: Planted | None,
     if fire is not None:
         cmds = peer.connections[fire.cmd.conn].commands
         idx = next(i for i, c in enumerate(cmds) if c is fire.cmd)
-        later = [c for c in cmds[idx + 1:] if not _own_flow(case, key, c)]
+        later = _later_commands(case, key, cmds[idx + 1:])
         if case.expect_close and later:
             fail["P4-closed"] = (f"conn {fire.cmd.conn} reused after the "
                                  f"fault: {[c.line[:40] for c in later]}")

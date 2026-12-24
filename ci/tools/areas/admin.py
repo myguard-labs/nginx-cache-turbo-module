@@ -12,11 +12,16 @@ from __future__ import annotations
 import collections
 import collections.abc
 import contextlib
+import json
 import pathlib
 import shutil
+import socket
+import struct
+import time
 
 # Underscore-prefixed names are NOT re-exported by `import *`, so the
 # private helpers this module actually calls are imported explicitly.
+from abort_fixture import DelayProxy, H2Client, http2_style
 from test_runtime_base import *
 from test_runtime_base import (
     _admin_lock_waits,
@@ -79,7 +84,7 @@ def test_min_uses_lock_merged_concurrent_claim(ng: Nginx, origin: Origin) -> Non
     readers = 24
     barrier = threading.Barrier(readers)
 
-    def _burst_reader(_i: int) -> tuple[int, bytes, dict]:
+    def _burst_reader(_i: int) -> tuple[int, str, dict]:
         barrier.wait()
         return fetch(ng.port, uri)
 
@@ -1689,6 +1694,907 @@ def test_admin_purge_key(ng: Nginx) -> None:
     assert json.loads(b)["purged"] == 1, f"purge count: {b}"
     _, _, h2 = fetch(ng.port, "/c/purgeme")
     assert "x-cache" not in h2, "entry should be gone after purge (a MISS)"
+
+
+def _keyl2_diagnostics(root: pathlib.Path) -> str:
+    """The end of each place a private nginx leaves text: its output, its
+    error.log (where nginx redirects fd 2) and the sanitizer reports."""
+    parts = []
+    for path in [root / "output.log", root / "error.log",
+                 *sorted(root.glob("asan-report.*"))]:
+        if path.exists():
+            text = path.read_text(errors="replace")
+            if text:
+                parts.append(f"--- {path.name} ---\n{text[-4000:]}")
+    return "\n".join(parts)
+
+
+def _keyl2_h2_port(ng: Nginx) -> int:
+    return ng.port + PORT_OFFSETS["admin_keyl2_h2"]
+
+
+def _keyl2_assert_reports(root: pathlib.Path) -> None:
+    """Fail on a runtime checker report, whatever the master's exit status:
+    a worker's report does not change it."""
+    for path in [root / "output.log", root / "error.log",
+                 *sorted(root.glob("asan-report.*"))]:
+        if path.exists():
+            assert_no_sanitizer_markers(path.read_text(errors="replace"))
+
+
+@contextlib.contextmanager
+def _keyl2_server(ng: Nginx, directive: str, l2_port: int,
+                  prefix: str, opts: str = "", timeout: str = "250ms",
+                  backoff_all: str = "0", lock: str = "off"
+                  ) -> collections.abc.Iterator[tuple[int, pathlib.Path]]:
+    """Private one-worker nginx with one zone, a location cached through the L2
+    at l2_port (/c/), an auto-Vary one (/v/), both accepting PURGE, one without
+    L2 (/n/) and admin locations whose L2 is that of /c/, absent, unreachable
+    at launch (broadcast peer: connect() fails synchronously) or refused with a
+    long connect_backoff. `opts` adds L2 options to the l2_port locations.
+    Yields the HTTP/1 port and the prefix directory (error.log, access.log);
+    HTTP/2 is on _keyl2_h2_port()."""
+    import subprocess
+    import tempfile
+
+    load = f"load_module {ng.module};\n" if ng.module else ""
+    with tempfile.TemporaryDirectory(prefix="admin-keyl2-") as directory:
+        root = pathlib.Path(directory)
+        root.chmod(0o755)
+        (root / "logs").mkdir()
+        port = ng.port + PORT_OFFSETS["admin_authn"]
+        marker = root.name
+        # two listeners, as in AbortNode: on nginx 1.22.1 a `listen ... http2`
+        # port stops speaking HTTP/1
+        style = http2_style(str(ng.binary))
+        h2_port = _keyl2_h2_port(ng)
+        h2 = ""
+        if style == "listen":
+            h2 = f"listen 127.0.0.1:{h2_port} http2; "
+        elif style == "on":
+            h2 = f"listen 127.0.0.1:{h2_port}; http2 on; "
+
+        def l2(host: str, peer: int, backoff: str = "0",
+               extra: str = "") -> str:
+            return (f"{directive} {host}:{peer} prefix={prefix} "
+                    f"timeout={timeout} connect_backoff={backoff} {extra}; ")
+
+        near = l2("127.0.0.1", l2_port, backoff_all, opts)
+
+        cached = ("cache_turbo k; cache_turbo_key $uri; "
+                  f"cache_turbo_valid 60s; cache_turbo_lock {lock}; "
+                  f"proxy_pass http://127.0.0.1:{ng.origin_port}/; ")
+        admins = {
+            "ok": near,
+            "nol2": "",
+            "unsent": l2("127.255.255.255",
+                         ng.port + PORT_OFFSETS["l2_launch_fail_peer"]),
+            "backoff": l2("127.0.0.1", ng.port + PORT_OFFSETS["redis_dead"],
+                          "60s"),
+        }
+        locations = "".join(
+            f"location = /_{name} {{ add_header X-Keyl2 {marker} always; "
+            f"cache_turbo_admin k; {conf}}} "
+            for name, conf in admins.items())
+        (root / "nginx.conf").write_text(
+            f"{load}pid {root}/nginx.pid;\ndaemon off;\n"
+            f"error_log {root}/error.log notice;\n"
+            "events {}\nhttp { log_format st '$request_method $uri $status $http_x_mark'; "
+            f"access_log {root}/access.log st; cache_turbo_zone name=k 4m; "
+            f"server {{ listen 127.0.0.1:{port}; {h2}{locations}"
+            f"location /c/ {{ cache_turbo_auto_vary off; "
+            f"cache_turbo_purge on; {cached}{near}}} "
+            "location /v/ { cache_turbo_auto_vary on; cache_turbo_purge on; "
+            f"{cached.replace('$uri', '$request_uri')}{near}}} "
+            f"location /n/ {{ cache_turbo_auto_vary off; {cached}}} }} }}\n")
+        command = ng.runner + [str(ng.binary), "-p", directory, "-c",
+                               str(root / "nginx.conf")]
+        env = ng.server_env()
+        # the last log_path wins: keep this server's reports in its own prefix
+        opts = env["ASAN_OPTIONS"]
+        env["ASAN_OPTIONS"] = f"{opts}:log_path={root}/asan-report"
+        with (root / "output.log").open("w") as output:
+            process = spawn_group(command, stdout=output,
+                                  stderr=subprocess.STDOUT, env=env)
+        try:
+            for _ in range(100):
+                try:
+                    _, _, probe = fetch(port, "/_nol2")
+                except OSError:
+                    time.sleep(0.05)
+                    continue
+                assert process.poll() is None, \
+                    f"isolated keyl2 nginx exited early rc={process.returncode}"
+                if probe.get("x-keyl2") == marker:
+                    break
+                time.sleep(0.05)
+            else:
+                raise AssertionError("isolated keyl2 nginx did not start")
+            if style:
+                wait_port(h2_port)
+            yield port, root
+        finally:
+            process.terminate()
+            try:
+                rc = wait_sweep_group(process, 30)
+            except subprocess.TimeoutExpired:
+                kill_group(process)
+                process.wait()
+                raise
+            assert rc == 0, (f"isolated keyl2 nginx exit rc={rc}\n"
+                             f"{_keyl2_diagnostics(root)}")
+            _keyl2_assert_reports(root)
+            # a crashed worker leaves the master's exit status clean
+            errors = (root / "error.log").read_text(errors="replace")
+            assert "[alert]" not in errors, errors
+
+
+def _keyl2_check(ng: Nginx, origin: Origin, directive: str, l2_port: int,
+                 prefix: str,
+                 in_l2: collections.abc.Callable[[str], bool]) -> None:
+    """?key= answers 503 when the L2 delete was not sent (L1 still dropped),
+    and 200 as before with a healthy L2 or none."""
+    error = '{"error":"l2 delete not sent"}\n'
+    tag = f"kl{time.time_ns()}"
+
+    def key(uri: str) -> str:
+        return l2_key(uri, prefix)
+
+    def prime(port: int, uri: str) -> None:
+        fetch(port, uri)
+        _, _, h = fetch(port, uri)
+        assert h.get("x-cache") == "HIT", f"{uri} not cached: {h}"
+        if uri.startswith("/c/"):
+            stored = key(uri)
+            assert wait_for(lambda: in_l2(stored)), f"{uri} not in L2"
+
+    def purge(port: int, admin: str, uri: str) -> tuple[int, str, dict]:
+        return fetch(port, f"/_{admin}?key={uri}", method="POST")
+
+    with _keyl2_server(ng, directive, l2_port, prefix) as (port, _):
+        # healthy L2 and no L2: the reply is unchanged, L2 copy removed
+        for admin in ("ok", "nol2"):
+            uri = f"/n/{tag}-{admin}"
+            prime(port, uri)
+            s, b, _ = purge(port, admin, uri)
+            assert (s, b) == (200, '{"purged":1}\n'), (admin, s, b)
+
+        # the refused connect itself is asynchronous; the backoff it arms is
+        # what later deletes see
+        assert wait_for(
+            lambda: purge(port, "backoff", f"/n/{tag}-arm")[0] == 503), \
+            "?key= never answered 503 inside the L2 connect backoff"
+
+        for admin in ("unsent", "backoff"):
+            uri = f"/n/{tag}-l1-{admin}"
+            prime(port, uri)
+            before = origin.hits_for(uri[2:])
+            s, b, h = purge(port, admin, uri)
+            assert (s, b) == (503, error), (admin, s, b)
+            assert h.get("content-type") == "application/json", h
+            fetch(port, uri)
+            assert origin.hits_for(uri[2:]) == before + 1, \
+                f"{admin}: a failed L2 delete must still drop the L1 entry"
+
+            # the L2 copy survives and refills, which is why it is a 503
+            uri = f"/c/{tag}-l2-{admin}"
+            prime(port, uri)
+            before = origin.hits_for(uri[2:])
+            s, b, _ = purge(port, admin, uri)
+            assert (s, b) == (503, error), (admin, s, b)
+            assert in_l2(key(uri)), f"{admin}: L2 copy should be untouched"
+            fetch(port, uri)
+            assert origin.hits_for(uri[2:]) == before, \
+                f"{admin}: expected the refill from L2"
+
+            # the retry against a healthy L2 removes it
+            s, _, _ = purge(port, "ok", uri)
+            assert s == 200, (admin, s)
+            gone = key(uri)
+            assert wait_for(lambda k=gone: not in_l2(k)), "retry left L2 copy"
+            fetch(port, uri)
+            assert origin.hits_for(uri[2:]) == before + 1, \
+                f"{admin}: retry did not purge"
+
+
+def test_admin_purge_key_l2_failure_redis(ng: Nginx, origin: Origin,
+                                          redis: RedisServer) -> None:
+    """CT1222W-PURGE-KEY-L2-FAIL, Redis L2."""
+    _keyl2_check(ng, origin, "cache_turbo_redis", redis.port, "ctkeyl2:",
+                 lambda k: redis.cli("EXISTS", k) == "1")
+
+
+def test_admin_purge_key_l2_failure_memcached(ng: Nginx, origin: Origin,
+                                              mc: MemcachedServer) -> None:
+    """CT1222W-PURGE-KEY-L2-FAIL, memcached L2."""
+    _keyl2_check(ng, origin, "cache_turbo_memcached", mc.port, "ctkeyl2m:",
+                 lambda k: mc.get(k) is not None)
+
+
+_L2_FAILED = '{"error":"l2 delete failed"}\n'
+_L2_NOT_SENT = '{"error":"l2 delete not sent"}\n'
+_EN = {"Accept-Language": "en"}
+_FR = {"Accept-Language": "fr"}
+
+
+def _keyl2_prime(port: int, uri: str,
+                 headers: dict | None = None) -> None:
+    fetch(port, uri, headers=headers)
+    _, _, h = fetch(port, uri, headers=headers)
+    assert h.get("x-cache") == "HIT", f"{uri} not cached: {h}"
+
+
+def _keyl2_variants(port: int, uri: str) -> None:
+    """Cache two language variants of an auto-Vary URI."""
+    for lang in (_EN, _FR):
+        _keyl2_prime(port, uri, lang)
+
+
+def _keyl2_missed(port: int, origin: Origin, uri: str, needle: str,
+                  headers: dict | None = None) -> bool:
+    """True when a GET of uri reaches the origin."""
+    before = origin.hits_for(needle)
+    fetch(port, uri, headers=headers)
+    return origin.hits_for(needle) == before + 1
+
+
+def _keyl2_purge(port: int, uri: str) -> tuple[int, str]:
+    s, b, _ = fetch_raw(port, uri, method="PURGE")
+    return s, b
+
+
+def _keyl2_key(port: int, uri: str) -> tuple[int, str]:
+    s, b, _ = fetch(port, f"/_ok?key={uri}", method="POST")
+    return s, b
+
+
+def _keyl2_incomplete(reply: tuple[int, str]) -> None:
+    s, b = reply
+    assert s == 500 and '"l2":"incomplete"' in b and '"purged":' in b, reply
+
+
+def test_purge_l2_refused_redis(ng: Nginx, origin: Origin,
+                                redis: RedisServer) -> None:
+    """CT1222W-PURGE-KEY-L2-FAIL: Redis refuses the delete (ACL without DEL),
+    or the AUTH or SELECT before it: 503 "l2 delete failed" from PURGE and
+    ?key=, L1 purged, the L2 copy still there. An auto-Vary PURGE whose
+    variant walk runs says "l2":"incomplete". The same node answers 200 once
+    the ACL allows DEL, with and without keepalive."""
+    pfx, user = "ctref:", "ctnodel"
+    tag = f"rf{time.time_ns()}"
+    creds = f"db=3 user={user} password=aclpw"
+
+    def acl(*rules: str) -> None:
+        redis.cli("ACL", "SETUSER", user, "reset", "on", ">aclpw", "~*",
+                  "+@all", *rules)
+
+    def in_l2(uri: str) -> bool:
+        return redis.cli("-n", "3", "EXISTS", l2_key(uri, pfx)) == "1"
+
+    def stored(port: int, uri: str) -> None:
+        _keyl2_prime(port, uri)
+        assert wait_for(lambda: in_l2(uri)), f"{uri} not in L2"
+
+    def refused(port: int, label: str, rules: tuple[str, ...]) -> None:
+        for route, purge in (("p", _keyl2_purge), ("k", _keyl2_key)):
+            uri = f"/c/{tag}-{label}-{route}"
+            acl()
+            stored(port, uri)
+            acl(*rules)
+            got = purge(port, uri)
+            assert got == (503, _L2_FAILED), (label, route, got)
+            assert in_l2(uri), f"{label}/{route}: L2 copy should be untouched"
+            # L1 is gone: the refill from L2 is not a memory HIT of the old
+            # node, so prove it by removing the L2 copy first
+            redis.cli("-n", "3", "DEL", l2_key(uri, pfx))
+            acl()
+            assert _keyl2_missed(port, origin, uri, uri[2:]), \
+                f"{label}/{route}: L1 entry survived the failed purge"
+            stored(port, uri)
+            got = purge(port, uri)
+            assert got == (200, '{"purged":1}\n'), (label, route, got)
+            assert not in_l2(uri), f"{label}/{route}: 200 but L2 copy left"
+
+    try:
+        for keepalive in ("", " keepalive=4 keepalive_timeout=30s"):
+            label = "pooled" if keepalive else "single"
+            acl()
+            with _keyl2_server(ng, "cache_turbo_redis", redis.port, pfx,
+                               opts=creds + keepalive) as (port, _):
+                refused(port, f"{label}-del", ("-del",))
+                if not keepalive:
+                    # without a pool every delete logs in again
+                    refused(port, "auth", ("off",))
+                    refused(port, "select", ("-select",))
+                else:
+                    # one connection carries refused and accepted deletes
+                    acl()
+                    warm = f"/c/{tag}-warm"
+                    stored(port, warm)
+                    conns = _redis_conns_received(redis)
+                    for i in range(3):
+                        acl("-del")
+                        got = _keyl2_key(port, warm)
+                        assert got == (503, _L2_FAILED), (i, got)
+                        acl()
+                        got = _keyl2_key(port, warm)
+                        assert got[0] == 200, (i, got)
+                    opened = _redis_conns_received(redis) - conns
+                    # one for the counting redis-cli call plus one per
+                    # SETUSER call; nginx adds none
+                    assert opened <= 7, f"pooled purges opened {opened} conns"
+
+                # auto-Vary: the walk runs although the base delete failed
+                uri = f"/v/{tag}-{label}?v=al"
+                needle = f"{tag}-{label}?v=al"
+                acl()
+                _keyl2_variants(port, uri)
+                acl("-del")
+                _keyl2_incomplete(_keyl2_purge(port, uri))
+                acl()
+                for lang in (_EN, _FR):
+                    assert _keyl2_missed(port, origin, uri, needle, lang), \
+                        f"{label}: variant {lang} survived the failed purge"
+                _keyl2_variants(port, uri)
+                got = _keyl2_purge(port, uri)
+                assert got[0] == 200, (label, got)
+    finally:
+        redis.cli("ACL", "DELUSER", user)
+
+
+def test_purge_l2_refused_memcached(ng: Nginx, origin: Origin) -> None:
+    """CT1222W-PURGE-KEY-L2-FAIL: memcached answers the delete with an error:
+    503 "l2 delete failed" from PURGE and ?key=, with and without auto-Vary
+    (its generation bump is not parked), with and without keepalive."""
+    pfx = "ctrefm:"
+    tag = f"rm{time.time_ns()}"
+    fake = DirtyMemcached(ng.port + PORT_OFFSETS["keyl2_peer"], trailer=b"")
+    fake.start()
+    try:
+        for keepalive in ("", "keepalive=4 keepalive_timeout=30s"):
+            label = "pooled" if keepalive else "single"
+            fake.delete_reply = None
+            with _keyl2_server(ng, "cache_turbo_memcached", fake.port, pfx,
+                               opts=keepalive) as (port, _):
+                for route, purge in (("p", _keyl2_purge), ("k", _keyl2_key)):
+                    uri = f"/c/{tag}-{label}-{route}"
+                    for i in range(2):
+                        _keyl2_prime(port, uri)
+                        fake.delete_reply = b"SERVER_ERROR busy\r\n"
+                        got = purge(port, uri)
+                        assert got == (503, _L2_FAILED), (label, route, got)
+                        fake.delete_reply = None
+                        got = purge(port, uri)
+                        assert got[0] == 200, (label, route, i, got)
+
+                uri = f"/v/{tag}-{label}?v=al"
+                _keyl2_variants(port, uri)
+                fake.delete_reply = b"SERVER_ERROR busy\r\n"
+                got = _keyl2_purge(port, uri)
+                assert got == (503, _L2_FAILED), (label, got)
+                fake.delete_reply = None
+                for lang in (_EN, _FR):
+                    assert _keyl2_missed(port, origin, uri,
+                                         f"{tag}-{label}?v=al", lang), \
+                        f"{label}: variant {lang} survived the failed purge"
+    finally:
+        fake.stop()
+
+
+def test_purge_l2_down(ng: Nginx, origin: Origin) -> None:
+    """CT1222W-PURGE-KEY-L2-FAIL: nothing listens on the L2 port. The refused
+    connect is "l2 delete failed"; inside the connect backoff it arms, later
+    deletes are "l2 delete not sent". L1 is purged each time."""
+    dead = ng.port + PORT_OFFSETS["redis_dead"]
+    tag = f"dn{time.time_ns()}"
+
+    for directive in ("cache_turbo_redis", "cache_turbo_memcached"):
+        kind = directive.rpartition("_")[2]
+        with _keyl2_server(ng, directive, dead, "ctdown:") as (port, _):
+            for route, purge in (("p", _keyl2_purge), ("k", _keyl2_key)):
+                uri = f"/c/{tag}-{kind}-{route}"
+                for i in range(2):
+                    _keyl2_prime(port, uri)
+                    got = purge(port, uri)
+                    assert got == (503, _L2_FAILED), (kind, route, i, got)
+                    assert _keyl2_missed(port, origin, uri, uri[2:]), \
+                        f"{kind}/{route}: L1 entry survived"
+            uri = f"/v/{tag}-{kind}?v=al"
+            _keyl2_variants(port, uri)
+            got = _keyl2_purge(port, uri)
+            if "redis" in directive:
+                _keyl2_incomplete(got)
+            else:
+                assert got == (503, _L2_FAILED), got
+            if "memcached" in directive:
+                # the generation bump orphans them; a Redis walk that cannot
+                # reach the server leaves them, which the 500 says
+                for lang in (_EN, _FR):
+                    assert _keyl2_missed(port, origin, uri,
+                                         f"{tag}-{kind}?v=al", lang), \
+                        f"{kind}: variant {lang} survived"
+
+        with _keyl2_server(ng, directive, dead, "ctdownb:",
+                           backoff_all="60s") as (port, _):
+            uri = f"/c/{tag}-{kind}-bo"
+            _keyl2_prime(port, uri)
+            got = _keyl2_purge(port, uri)
+            assert got[0] == 503, (kind, got)
+            assert wait_for(
+                lambda uri=uri: _keyl2_purge(port, uri) == (503, _L2_NOT_SENT)), \
+                f"{kind}: PURGE never answered 'not sent' in the backoff"
+            _keyl2_prime(port, uri)
+            got = _keyl2_key(port, uri)
+            assert got == (503, _L2_NOT_SENT), (kind, got)
+            assert _keyl2_missed(port, origin, uri, uri[2:]), \
+                f"{kind}: L1 entry survived a delete that was not sent"
+
+
+_DEL_SENT = b"$3\r\nDEL\r\n"
+
+
+@contextlib.contextmanager
+def _keyl2_proxy(ng: Nginx, redis: RedisServer
+                 ) -> collections.abc.Iterator[DelayProxy]:
+    """A proxy to Redis that holds back the replies a test marks."""
+    proxy = DelayProxy(ng.port + PORT_OFFSETS["keyl2_peer"], redis.port)
+    proxy.start()
+    try:
+        yield proxy
+    finally:
+        proxy.stop()
+
+
+def _keyl2_hold(proxy: DelayProxy, seconds: float,
+                marker: bytes = _DEL_SENT) -> None:
+    proxy.watch([marker])
+    proxy.hold(marker, seconds)
+
+
+def test_purge_l2_late_answer(ng: Nginx, origin: Origin,
+                              redis: RedisServer) -> None:
+    """CT1222W-PURGE-KEY-L2-FAIL: PURGE and ?key= answer only once Redis has
+    answered the delete. Within `timeout` that is 200, after it 503, and the
+    late answer does not disturb the next purge."""
+    pfx = "ctlate:"
+    tag = f"la{time.time_ns()}"
+
+    def timed(call, port: int, uri: str) -> tuple[float, tuple[int, str]]:
+        began = time.monotonic()
+        got = call(port, uri)
+        return time.monotonic() - began, got
+
+    with _keyl2_proxy(ng, redis) as proxy:
+        with _keyl2_server(ng, "cache_turbo_redis", proxy.port, pfx,
+                           timeout="10s") as (port, _):
+            for route, purge, uri in (
+                    ("p", _keyl2_purge, f"/c/{tag}-p"),
+                    ("k", _keyl2_key, f"/c/{tag}-k"),
+                    ("v", _keyl2_purge, f"/v/{tag}-v?v=al")):
+                if route == "v":
+                    _keyl2_variants(port, uri)
+                else:
+                    _keyl2_prime(port, uri)
+                _keyl2_hold(proxy, 0.6)
+                took, got = timed(purge, port, uri)
+                assert got[0] == 200 and '"purged":' in got[1], (route, got)
+                assert took >= 0.6, \
+                    f"{route}: answered in {took:.3f}s, before Redis did"
+
+        with _keyl2_server(ng, "cache_turbo_redis", proxy.port, pfx,
+                           timeout="300ms") as (port, _):
+            for route, purge, uri in (
+                    ("p", _keyl2_purge, f"/c/{tag}-tp"),
+                    ("k", _keyl2_key, f"/c/{tag}-tk"),
+                    ("v", _keyl2_purge, f"/v/{tag}-tv?v=al")):
+                if route == "v":
+                    _keyl2_variants(port, uri)
+                else:
+                    _keyl2_prime(port, uri)
+                _keyl2_hold(proxy, 5.0)
+                took, got = timed(purge, port, uri)
+                if route == "v":
+                    _keyl2_incomplete(got)
+                else:
+                    assert got == (503, _L2_FAILED), (route, got)
+                assert took >= 0.3, (route, took)
+                proxy.watch([])
+                if route != "v":
+                    _keyl2_prime(port, uri)
+                    got = purge(port, uri)
+                    assert got[0] == 200, (route, got)
+
+
+def _need_h2(ng: Nginx) -> None:
+    """Fail, never skip, a client-gone arm that needs HTTP/2."""
+    assert http2_style(str(ng.binary)) is not None, (
+        f"{ng.binary} was built without --with-http_v2_module, so the "
+        "HTTP/2 client-gone arms cannot run")
+
+
+def _ended_after_wait(ended, want: int, seen: float, held: float,
+                      what: str) -> None:
+    """The abandoned request ends, and not before the wait it was in (the
+    held reply or the timeout, `held` seconds from `seen`) is over."""
+    assert wait_for(lambda: ended() == want), f"{what}: never ended"
+    took = time.monotonic() - seen
+    # `seen` is taken when the peer has the command, after nginx sent it
+    assert took >= held - 0.25, f"{what}: ended early ({took:.3f}s)"
+
+
+def test_purge_l2_client_gone(ng: Nginx, origin: Origin,
+                              redis: RedisServer) -> None:
+    """CT1222W-PURGE-KEY-L2-FAIL: the client leaves while PURGE or ?key= waits
+    for Redis, by HTTP/2 RST or HTTP/1 close. A parked request ignores that
+    until the answer or its timeout, then ends; the worker stays clean and
+    serves the next purge. A delete that is answered after the client left
+    still drops every auto-Vary variant from L1 and L2."""
+    pfx = "ctgone:"
+    tag = f"gn{time.time_ns()}"
+
+    with _keyl2_proxy(ng, redis) as proxy, \
+            _keyl2_server(ng, "cache_turbo_redis", proxy.port, pfx,
+                          timeout="1s") as (port, root):
+
+        def log(name: str) -> str:
+            return (root / name).read_text(errors="replace")
+
+        def ended(line: str) -> int:
+            return log("access.log").count(line)
+
+        def pending(line: str, before: int, seen: float,
+                    held: float) -> None:
+            """The request has not ended while its reply is still held."""
+            assert ended(line) == before, f"{line}: ended before the answer"
+            late = time.monotonic() - seen
+            assert late < held, f"{line}: checked too late ({late:.3f}s)"
+
+        def close_h1(method: str, path: str) -> float:
+            """Send over HTTP/1, close once Redis has the delete and return
+            when that was. The later round trip shows nginx saw the close."""
+            with socket.create_connection(("127.0.0.1", port), 5) as sock:
+                sock.sendall(f"{method} {path} HTTP/1.1\r\nHost: x\r\n"
+                             "Content-Length: 0\r\n\r\n".encode())
+                proxy.wait_seen(_DEL_SENT)
+                seen = time.monotonic()
+            fetch(port, "/_nol2")
+            return seen
+
+        # HTTP/1: the reply is written to a closed socket
+        for method, path, line in (
+                ("PURGE", f"/c/{tag}-h1", f"PURGE /c/{tag}-h1 "),
+                ("POST", f"/_ok?key=/c/{tag}-h1k", "POST /_ok ")):
+            _keyl2_prime(port, path.rpartition("=")[2])
+            before = ended(line)
+            _keyl2_hold(proxy, 0.8)
+            seen = close_h1(method, path)
+            pending(line, before, seen, 0.8)
+            _ended_after_wait(lambda line=line: ended(line), before + 1,
+                              seen, 0.8, f"{method} {path}")
+            proxy.watch([])
+
+        # answered within the timeout, after the client left
+        def in_l2() -> set[str]:
+            return set(redis.cli("--scan", "--pattern", pfx + "*").split())
+
+        for how in ("close", "rst"):
+            needle = f"{tag}-{how}?v=al"
+            uri, line = f"/v/{needle}", f"PURGE /v/{tag}-{how} "
+            old = in_l2()
+            _keyl2_variants(port, uri)
+            # two variants, their marker and the variant index
+            assert wait_for(lambda old=old: len(in_l2() - old) >= 4), \
+                f"{how}: variants not in L2: {in_l2() - old}"
+            stored = in_l2() - old
+            before = ended(line)
+            _keyl2_hold(proxy, 0.8)
+            if how == "rst":
+                _need_h2(ng)
+                client = H2Client(_keyl2_h2_port(ng))
+                try:
+                    client.send_request(uri, "PURGE")
+                    proxy.wait_seen(_DEL_SENT)
+                    seen = time.monotonic()
+                    client.rst_stream()
+                    client.ping(b"ctgone03")
+                    client.wait_ping_ack(b"ctgone03")
+                    pending(line, before, seen, 0.8)
+                    _ended_after_wait(lambda line=line: ended(line),
+                                      before + 1, seen, 0.8, how)
+                finally:
+                    client.close()
+            else:
+                seen = close_h1("PURGE", uri)
+                pending(line, before, seen, 0.8)
+                _ended_after_wait(lambda line=line: ended(line), before + 1,
+                                  seen, 0.8, how)
+            proxy.watch([])
+            assert wait_for(lambda stored=stored: not stored & in_l2()), \
+                f"{how}: left in L2: {stored & in_l2()}"
+            for lang in (_EN, _FR):
+                assert _keyl2_missed(port, origin, uri, needle, lang), \
+                    f"{how}: variant {lang} survived"
+
+        _need_h2(ng)
+        cases = (
+            ("PURGE", f"/c/{tag}-p", f"PURGE /c/{tag}-p ", _DEL_SENT),
+            ("POST", f"/_ok?key=/c/{tag}-k", "POST /_ok ", _DEL_SENT),
+            ("PURGE", f"/v/{tag}-v?v=al", f"PURGE /v/{tag}-v ", _DEL_SENT),
+            ("PURGE", f"/v/{tag}-w?v=al", f"PURGE /v/{tag}-w ", b"SSCAN"),
+        )
+        for method, path, line, marker in cases:
+            if path.startswith("/v/"):
+                _keyl2_variants(port, path)
+            else:
+                _keyl2_prime(port, path.rpartition("=")[2])
+            before = ended(line)
+            # past the module's timeout: the delete (or walk) fails first
+            _keyl2_hold(proxy, 3.0, marker)
+            client = H2Client(_keyl2_h2_port(ng))
+            try:
+                client.send_request(path, method)
+                proxy.wait_seen(marker)
+                seen = time.monotonic()
+                client.rst_stream()
+                client.ping(b"ctgone01")
+                client.wait_ping_ack(b"ctgone01")
+                # the module's 1s timeout ends the wait before the hold does
+                pending(line, before, seen, 1.0)
+                _ended_after_wait(lambda line=line: ended(line), before + 1,
+                                  seen, 1.0, f"{method} {path}")
+            finally:
+                client.close()
+            proxy.watch([])
+
+        uri = f"/c/{tag}-after"
+        _keyl2_prime(port, uri)
+        got = _keyl2_purge(port, uri)
+        assert got == (200, '{"purged":1}\n'), got
+        assert "[crit]" not in log("error.log"), log("error.log")
+
+
+def test_purge_l2_wait_origin_fetches(ng: Nginx, origin: Origin,
+                                      redis: RedisServer) -> None:
+    """CT1222W-PURGE-KEY-L2-FAIL, "always protect the origin": 20 clients ask
+    for a page while its PURGE waits for Redis. The base costs one origin
+    fetch (single flight); auto-Vary variants are still served from L1 until
+    the walk that follows the answer."""
+    import concurrent.futures
+
+    pfx = "ctload:"
+    tag = f"ld{time.time_ns()}"
+    counts, waiting = {}, {}
+
+    with _keyl2_proxy(ng, redis) as proxy, \
+            _keyl2_server(ng, "cache_turbo_redis", proxy.port, pfx,
+                          timeout="30s", lock="on") as (port, _), \
+            concurrent.futures.ThreadPoolExecutor(21) as pool:
+        for kind, uri, needle, headers in (
+                ("base", f"/c/{tag}-b", f"{tag}-b", None),
+                ("variant", f"/v/{tag}-v?v=al", f"{tag}-v?v=al", _EN)):
+            if headers:
+                _keyl2_variants(port, uri)
+            else:
+                _keyl2_prime(port, uri)
+            origin.delay = 0.3
+            try:
+                before = origin.hits_for(needle)
+                _keyl2_hold(proxy, 4.0)
+                purge = pool.submit(_keyl2_purge, port, uri)
+                proxy.wait_seen(_DEL_SENT)
+                gets = [pool.submit(fetch, port, uri, headers)
+                        for _ in range(20)]
+                statuses = {g.result()[0] for g in gets}
+                waiting[kind] = not purge.done()
+                counts[kind] = origin.hits_for(needle) - before
+                assert statuses == {200}, (kind, statuses)
+                assert purge.result()[0] == 200, (kind, purge.result())
+            finally:
+                origin.reset_delay()
+            proxy.watch([])
+            print(f"purge-wait origin fetches, {kind}: {counts[kind]} "
+                  f"(PURGE still waiting: {waiting[kind]})")
+
+    assert counts["base"] <= 1 and counts["variant"] == 0, counts
+    assert all(waiting.values()), \
+        f"PURGE answered before Redis did: {waiting}"
+
+
+_UNLINK_SENT = b"$6\r\nUNLINK\r\n"
+
+
+def _keyl2_seed(redis: RedisServer, pfx: str, count: int) -> None:
+    """Write count keys under pfx in db 3."""
+    redis.cli("-n", "3", "EVAL",
+              "for i=1,tonumber(ARGV[2]) do "
+              "redis.call('SET', ARGV[1]..'seed:'..i, 'x') end",
+              "0", pfx, str(count))
+
+
+def _keyl2_left(redis: RedisServer, pfx: str) -> list[str]:
+    return redis.cli("-n", "3", "--scan", "--pattern", pfx + "*").split()
+
+
+def _keyl2_all(port: int) -> tuple[int, dict]:
+    s, b, _ = fetch(port, "/_ok?all=1", method="POST")
+    return s, json.loads(b)
+
+
+def _keyl2_all_incomplete(reply: tuple[int, dict]) -> None:
+    s, b = reply
+    assert s == 500 and b.get("l2") == "incomplete" \
+        and b.get("reason") == "error", reply
+
+
+def test_purge_l2_all_refused_redis(ng: Nginx, origin: Origin,
+                                    redis: RedisServer) -> None:
+    """CT1222W-PURGE-KEY-L2-FAIL: ?all=1 waits for each page's UNLINK. Redis
+    refusing it (ACL without UNLINK, or a read-only replica) is 500
+    "l2":"incomplete", the L2 keys stay and L1 is still purged."""
+    pfx, user = "ctallref:", "ctnounlink"
+    tag = f"ar{time.time_ns()}"
+
+    def acl(*rules: str) -> None:
+        redis.cli("ACL", "SETUSER", user, "reset", "on", ">aclpw", "~*",
+                  "+@all", *rules)
+
+    def read_only(on: bool) -> None:
+        # an unreachable master: the node keeps its keys, refuses writes
+        if on:
+            redis.cli("REPLICAOF", "127.0.0.1",
+                      str(ng.port + PORT_OFFSETS["redis_dead"]))
+        else:
+            redis.cli("REPLICAOF", "NO", "ONE")
+
+    try:
+        acl()
+        with _keyl2_server(ng, "cache_turbo_redis", redis.port, pfx,
+                           opts=f"db=3 user={user} password=aclpw") as (port, _):
+            for label, refuse, allow in (
+                    ("acl", lambda: acl("-unlink"), acl),
+                    ("readonly", lambda: read_only(True),
+                     lambda: read_only(False))):
+                uri = f"/c/{tag}-{label}"
+                key = l2_key(uri, pfx)
+                _keyl2_prime(port, uri)
+                assert wait_for(lambda key=key: redis.cli(
+                    "-n", "3", "EXISTS", key) == "1"), f"{uri} not in L2"
+                refuse()
+                got = _keyl2_all(port)
+                allow()
+                _keyl2_all_incomplete(got)
+                if ng.fault_injection:
+                    assert got[1].get("scan_pages") == 1, (label, got)
+                assert key in _keyl2_left(redis, pfx), (label, "L2 copy gone")
+                redis.cli("-n", "3", "DEL", key)
+                assert _keyl2_missed(port, origin, uri, uri[3:]), \
+                    f"{label}: L1 entry survived the failed purge"
+                got = _keyl2_all(port)
+                assert got[0] == 200 and "l2" not in got[1], (label, got)
+    finally:
+        read_only(False)
+        redis.cli("ACL", "DELUSER", user)
+
+
+def test_purge_l2_all_pages_redis(ng: Nginx, origin: Origin,
+                                  redis: RedisServer) -> None:
+    """CT1222W-PURGE-KEY-L2-FAIL: a healthy ?all=1 walk that parks on every
+    page's UNLINK reply reaches the end: 200 without "l2", several pages, the
+    prefix empty and L1 purged."""
+    pfx = "ctallpages:"
+    uri = f"/c/ap{time.time_ns()}"
+
+    with _keyl2_server(ng, "cache_turbo_redis", redis.port, pfx,
+                       opts="db=3", timeout="5s") as (port, _):
+        _keyl2_prime(port, uri)
+        assert wait_for(lambda: redis.cli(
+            "-n", "3", "EXISTS", l2_key(uri, pfx)) == "1"), f"{uri} not in L2"
+        _keyl2_seed(redis, pfx, 3000)
+        got = _keyl2_all(port)
+        assert got[0] == 200 and "l2" not in got[1], got
+        if ng.fault_injection:
+            assert got[1].get("scan_pages", 0) > 1, got
+        left = _keyl2_left(redis, pfx)
+        assert not left, f"{len(left)} keys left after a 200"
+        assert _keyl2_missed(port, origin, uri, uri[3:]), "L1 entry survived"
+
+
+def test_purge_l2_all_lost_redis(ng: Nginx, redis: RedisServer) -> None:
+    """CT1222W-PURGE-KEY-L2-FAIL: the UNLINK reply of an ?all=1 page comes
+    after `timeout`, or the connection closes before it: 500 "l2":"incomplete",
+    and the next purge answers 200."""
+    import concurrent.futures
+
+    pfx = "ctalllost:"
+
+    with _keyl2_proxy(ng, redis) as proxy, \
+            _keyl2_server(ng, "cache_turbo_redis", proxy.port, pfx,
+                          opts="db=3", timeout="300ms") as (port, _):
+        _keyl2_seed(redis, pfx, 3)
+        _keyl2_hold(proxy, 3.0, _UNLINK_SENT)
+        _keyl2_all_incomplete(_keyl2_all(port))
+        proxy.watch([])
+        _keyl2_seed(redis, pfx, 3)
+        got = _keyl2_all(port)
+        assert got[0] == 200 and "l2" not in got[1], got
+
+    with concurrent.futures.ThreadPoolExecutor(1) as pool, \
+            _keyl2_proxy(ng, redis) as proxy, \
+            _keyl2_server(ng, "cache_turbo_redis", proxy.port, pfx,
+                          opts="db=3", timeout="30s") as (port, _):
+        _keyl2_seed(redis, pfx, 3)
+        _keyl2_hold(proxy, 20.0, _UNLINK_SENT)
+        purge = pool.submit(_keyl2_all, port)
+        proxy.wait_replied(_UNLINK_SENT)
+        assert not purge.done(), "answered before the UNLINK reply"
+        began = time.monotonic()
+        proxy.stop()
+        _keyl2_all_incomplete(purge.result())
+        assert time.monotonic() - began < 15, "waited for the timeout"
+
+
+def test_purge_l2_all_client_gone(ng: Nginx, redis: RedisServer) -> None:
+    """CT1222W-PURGE-KEY-L2-FAIL: the client leaves while ?all=1 waits for a
+    page's UNLINK reply (HTTP/2 RST, HTTP/1 reset). The request keeps waiting,
+    then ends once, the worker stays clean and the next purge answers 200."""
+    pfx = "ctallgone:"
+    line = "POST /_ok "
+
+    with _keyl2_proxy(ng, redis) as proxy, \
+            _keyl2_server(ng, "cache_turbo_redis", proxy.port, pfx,
+                          opts="db=3", timeout="1s") as (port, root):
+
+        def ended() -> int:
+            return (root / "access.log").read_text(errors="replace").count(line)
+
+        _keyl2_seed(redis, pfx, 3)
+        before = ended()
+        _keyl2_hold(proxy, 3.0, _UNLINK_SENT)
+        _need_h2(ng)
+        client = H2Client(_keyl2_h2_port(ng))
+        try:
+            client.send_request("/_ok?all=1", "POST")
+            proxy.wait_seen(_UNLINK_SENT)
+            seen = time.monotonic()
+            client.rst_stream()
+            client.ping(b"ctgone02")
+            client.wait_ping_ack(b"ctgone02")
+            assert ended() == before, "h2: the reset ended the wait"
+            # the module's 1s timeout ends the wait before the hold does
+            assert time.monotonic() - seen < 1.0, "h2: checked too late"
+            _ended_after_wait(ended, before + 1, seen, 1.0, "h2")
+        finally:
+            client.close()
+        proxy.watch([])
+
+        _keyl2_seed(redis, pfx, 3)
+        before = ended()
+        _keyl2_hold(proxy, 0.8, _UNLINK_SENT)
+        with socket.create_connection(("127.0.0.1", port), 5) as sock:
+            sock.sendall(b"POST /_ok?all=1 HTTP/1.1\r\nHost: x\r\n"
+                         b"Content-Length: 0\r\n\r\n")
+            proxy.wait_seen(_UNLINK_SENT)
+            seen = time.monotonic()
+            # linger 0: close() sends a reset
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                            struct.pack("ii", 1, 0))
+        # the round trip shows nginx has seen the reset
+        fetch(port, "/_nol2")
+        assert ended() == before, "h1: the reset ended the wait"
+        assert time.monotonic() - seen < 0.8, "h1: checked too late"
+        _ended_after_wait(ended, before + 1, seen, 0.8, "h1")
+        proxy.watch([])
+
+        _keyl2_seed(redis, pfx, 3)
+        s, b, _ = fetch(port, "/_ok?all=1", method="POST",
+                        headers={"X-Mark": "ctlast"})
+        assert s == 200 and "l2" not in json.loads(b), (s, b)
+        assert wait_for(lambda: f"{line}200 ctlast" in
+                        (root / "access.log").read_text(errors="replace")), \
+            "the last purge never reached the access log"
+        assert ended() == before + 2, "a request ended more than once"
+        errors = (root / "error.log").read_text(errors="replace")
+        assert "[crit]" not in errors, errors
 
 
 def test_admin_all_zero_does_not_purge(ng: Nginx) -> None:
