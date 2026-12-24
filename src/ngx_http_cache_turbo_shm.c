@@ -3846,19 +3846,54 @@ ngx_http_cache_turbo_shm_bg_reap(ngx_http_cache_turbo_shctx_t *sh)
 }
 
 
-/* Dead owners are looked for only at the cap and once a second, so refused
- * refreshes on a busy zone stay cheap. */
+/* Dead owners are looked for only when a refresh would be refused, and once a
+ * second, so refused refreshes on a busy zone stay cheap. */
+static void
+ngx_http_cache_turbo_shm_bg_reap_due(ngx_http_cache_turbo_shctx_t *sh)
+{
+    if (sh->bg_reaped != ngx_time()) {
+        sh->bg_reaped = ngx_time();
+        ngx_http_cache_turbo_shm_bg_reap(sh);
+    }
+}
+
+
 ngx_uint_t
 ngx_http_cache_turbo_shm_bg_full(ngx_http_cache_turbo_zone_t *z, ngx_uint_t max)
 {
     ngx_http_cache_turbo_shctx_t  *sh = ngx_http_cache_turbo_zone_sh(z);
 
-    if (sh->bg_inflight >= max && sh->bg_reaped != ngx_time()) {
-        sh->bg_reaped = ngx_time();
-        ngx_http_cache_turbo_shm_bg_reap(sh);
+    if (sh->bg_inflight >= max) {
+        ngx_http_cache_turbo_shm_bg_reap_due(sh);
     }
 
     return sh->bg_inflight >= max;
+}
+
+
+/* This worker's entry, else the first free one, else NULL. */
+static ngx_http_cache_turbo_bg_owner_t *
+ngx_http_cache_turbo_shm_bg_find(ngx_http_cache_turbo_shctx_t *sh)
+{
+    ngx_uint_t                        i;
+    ngx_http_cache_turbo_bg_owner_t  *own, *mine;
+
+    mine = NULL;
+
+    for (i = 0; i < NGX_HTTP_CACHE_TURBO_BG_OWNERS; i++) {
+        own = &sh->bg_owners[i];
+
+        if (own->count == 0) {
+            if (mine == NULL) {
+                mine = own;
+            }
+
+        } else if (own->pid == ngx_pid) {
+            return own;
+        }
+    }
+
+    return mine;
 }
 
 
@@ -3867,29 +3902,21 @@ ngx_http_cache_turbo_shm_bg_acquire(ngx_http_cache_turbo_zone_t *z,
     ngx_uint_t max)
 {
     ngx_int_t                         rc;
-    ngx_uint_t                        i;
     ngx_http_cache_turbo_shctx_t     *sh = ngx_http_cache_turbo_zone_sh(z);
-    ngx_http_cache_turbo_bg_owner_t  *own, *mine;
+    ngx_http_cache_turbo_bg_owner_t  *mine;
 
     rc = NGX_DECLINED;
-    mine = NULL;
 
     ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
 
     if (!ngx_http_cache_turbo_shm_bg_full(z, max)) {
 
-        for (i = 0; i < NGX_HTTP_CACHE_TURBO_BG_OWNERS; i++) {
-            own = &sh->bg_owners[i];
+        mine = ngx_http_cache_turbo_shm_bg_find(sh);
 
-            if (own->count == 0) {
-                if (mine == NULL) {
-                    mine = own;
-                }
-
-            } else if (own->pid == ngx_pid) {
-                mine = own;
-                break;
-            }
+        /* A full table below the cap may hold the entries of dead workers. */
+        if (mine == NULL) {
+            ngx_http_cache_turbo_shm_bg_reap_due(sh);
+            mine = ngx_http_cache_turbo_shm_bg_find(sh);
         }
 
         /* No entry left means that many workers are refreshing already:

@@ -4669,7 +4669,7 @@ UNIT_ONLY_CASES = [
     (
         "access_marker_resolve",
         "test_access_marker_resolve",
-        233,
+        244,
         [],
         "access_marker_resolve",
         "generated slice only",
@@ -4677,7 +4677,7 @@ UNIT_ONLY_CASES = [
     (
         "marker_store_key",
         "test_marker_store_key",
-        242,
+        253,
         [],
         "marker_store_key",
         "generated slice only",
@@ -4685,7 +4685,7 @@ UNIT_ONLY_CASES = [
     (
         "admin_purge_all",
         "test_admin_purge_all",
-        263,
+        274,
         [],
         "admin_purge_all",
         "generated slice only",
@@ -4693,7 +4693,7 @@ UNIT_ONLY_CASES = [
     (
         "purge_digest_order",
         "test_purge_digest_order",
-        271,
+        282,
         [],
         "purge_digest_order",
         "generated slice only",
@@ -4701,7 +4701,7 @@ UNIT_ONLY_CASES = [
     (
         "stripe_resolver",
         "test_stripe_resolver",
-        323,
+        334,
         [],
         "stripe_resolver",
         "generated slice only",

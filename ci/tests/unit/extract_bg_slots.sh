@@ -25,7 +25,7 @@ awk -v source_name="$SRC_CANON" '
     last && $0 == "}" { exit }
 ' "$SRC" >"$OUT"
 
-for name in publish reap full acquire release forget init_process; do
+for name in publish reap reap_due full find acquire release forget init_process; do
 	if ! grep -q "^ngx_http_cache_turbo_shm_bg_${name}(" "$OUT"; then
 		echo "✗ failed to extract bg_${name} from $SRC" >&2
 		rm -f "$OUT" "$TYPES"

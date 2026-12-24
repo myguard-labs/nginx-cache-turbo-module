@@ -221,20 +221,52 @@ test_reap_once_a_second(void)
 }
 
 static void
-test_table_full(void)
+fill_table(ngx_pid_t pid)
 {
     ngx_uint_t  i;
 
-    reset();
     for (i = 0; i < NGX_HTTP_CACHE_TURBO_BG_OWNERS; i++) {
-        as_worker((ngx_pid_t) (100000 + i), (ngx_int_t) i);
-        CHECK(acquire(1000) == NGX_OK);
+        sh.bg_owners[i].pid = pid;
+        sh.bg_owners[i].process = (int32_t) i;
+        sh.bg_owners[i].count = 1;
     }
-    as_worker(200000, 999);
+    sh.bg_inflight = NGX_HTTP_CACHE_TURBO_BG_OWNERS;
+}
+
+/* 128 live owners: refused below the cap, and one look a second. */
+static void
+test_table_full(void)
+{
+    ngx_pid_t  dead;
+
+    dead = dead_pid();
+    reset();
+    fill_table(getppid());
     CHECK(acquire(1000) == NGX_DECLINED);
+    CHECK(sh.bg_reaped == test_now);
     CHECK(sh.bg_inflight == NGX_HTTP_CACHE_TURBO_BG_OWNERS);
-    as_worker(100000, 0);                /* has an entry already */
+    sh.bg_owners[7].pid = dead;
+    CHECK(acquire(1000) == NGX_DECLINED);   /* same second: no second look */
+    CHECK(sh.bg_owners[7].count == 1);
+    test_now++;
     CHECK(acquire(1000) == NGX_OK);
+    CHECK(sh.bg_owners[7].pid == getpid());
+    CHECK(sh.bg_inflight == NGX_HTTP_CACHE_TURBO_BG_OWNERS);
+    as_worker(getppid(), 1);                /* has an entry already */
+    CHECK(acquire(1000) == NGX_OK);
+}
+
+static void
+test_table_of_dead_owners_below_the_cap(void)
+{
+    ngx_pid_t  dead;
+
+    dead = dead_pid();
+    reset();
+    fill_table(dead);
+    CHECK(acquire(1000) == NGX_OK);
+    CHECK(sh.bg_inflight == 1);
+    CHECK(sh.bg_owners[0].pid == getpid());
 }
 
 static void
@@ -287,6 +319,7 @@ main(void)
     test_live_worker_kept();
     test_reap_once_a_second();
     test_table_full();
+    test_table_of_dead_owners_below_the_cap();
     test_init_process_frees_its_slot();
     CHECK(lock_depth == 0);
 
