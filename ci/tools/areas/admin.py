@@ -2205,6 +2205,23 @@ def test_purge_l2_late_answer(ng: Nginx, origin: Origin,
                     assert got[0] == 200, (route, got)
 
 
+def _need_h2(ng: Nginx) -> None:
+    """Fail, never skip, a client-gone arm that needs HTTP/2."""
+    assert http2_style(str(ng.binary)) is not None, (
+        f"{ng.binary} was built without --with-http_v2_module, so the "
+        "HTTP/2 client-gone arms cannot run")
+
+
+def _ended_after_wait(ended, want: int, seen: float, held: float,
+                      what: str) -> None:
+    """The abandoned request ends, and not before the wait it was in (the
+    held reply or the timeout, `held` seconds from `seen`) is over."""
+    assert wait_for(lambda: ended() == want), f"{what}: never ended"
+    took = time.monotonic() - seen
+    # `seen` is taken when the peer has the command, after nginx sent it
+    assert took >= held - 0.25, f"{what}: ended early ({took:.3f}s)"
+
+
 def test_purge_l2_client_gone(ng: Nginx, origin: Origin,
                               redis: RedisServer) -> None:
     """CT1222W-PURGE-KEY-L2-FAIL: the client leaves while PURGE or ?key= waits
@@ -2214,12 +2231,6 @@ def test_purge_l2_client_gone(ng: Nginx, origin: Origin,
     still drops every auto-Vary variant from L1 and L2."""
     pfx = "ctgone:"
     tag = f"gn{time.time_ns()}"
-
-    def need_h2() -> None:
-        """Fail, never skip, after the HTTP/1 checks (as require_http2 does)."""
-        assert http2_style(str(ng.binary)) is not None, (
-            f"{ng.binary} was built without --with-http_v2_module, so the "
-            "HTTP/2 ?key= client-gone arms cannot run")
 
     with _keyl2_proxy(ng, redis) as proxy, \
             _keyl2_server(ng, "cache_turbo_redis", proxy.port, pfx,
@@ -2256,10 +2267,10 @@ def test_purge_l2_client_gone(ng: Nginx, origin: Origin,
             _keyl2_prime(port, path.rpartition("=")[2])
             before = ended(line)
             _keyl2_hold(proxy, 0.8)
-            pending(line, before, close_h1(method, path), 0.8)
-            assert wait_for(
-                lambda line=line, before=before: ended(line) == before + 1), \
-                f"{method} {path}: the abandoned request never ended"
+            seen = close_h1(method, path)
+            pending(line, before, seen, 0.8)
+            _ended_after_wait(lambda line=line: ended(line), before + 1,
+                              seen, 0.8, f"{method} {path}")
             proxy.watch([])
 
         # answered within the timeout, after the client left
@@ -2278,7 +2289,7 @@ def test_purge_l2_client_gone(ng: Nginx, origin: Origin,
             before = ended(line)
             _keyl2_hold(proxy, 0.8)
             if how == "rst":
-                need_h2()
+                _need_h2(ng)
                 client = H2Client(_keyl2_h2_port(ng))
                 try:
                     client.send_request(uri, "PURGE")
@@ -2288,16 +2299,15 @@ def test_purge_l2_client_gone(ng: Nginx, origin: Origin,
                     client.ping(b"ctgone03")
                     client.wait_ping_ack(b"ctgone03")
                     pending(line, before, seen, 0.8)
-                    assert wait_for(lambda line=line, before=before:
-                                    ended(line) == before + 1), \
-                        f"{how}: the PURGE never ended"
+                    _ended_after_wait(lambda line=line: ended(line),
+                                      before + 1, seen, 0.8, how)
                 finally:
                     client.close()
             else:
-                pending(line, before, close_h1("PURGE", uri), 0.8)
-                assert wait_for(lambda line=line, before=before:
-                                ended(line) == before + 1), \
-                    f"{how}: the PURGE never ended"
+                seen = close_h1("PURGE", uri)
+                pending(line, before, seen, 0.8)
+                _ended_after_wait(lambda line=line: ended(line), before + 1,
+                                  seen, 0.8, how)
             proxy.watch([])
             assert wait_for(lambda stored=stored: not stored & in_l2()), \
                 f"{how}: left in L2: {stored & in_l2()}"
@@ -2305,7 +2315,7 @@ def test_purge_l2_client_gone(ng: Nginx, origin: Origin,
                 assert _keyl2_missed(port, origin, uri, needle, lang), \
                     f"{how}: variant {lang} survived"
 
-        need_h2()
+        _need_h2(ng)
         cases = (
             ("PURGE", f"/c/{tag}-p", f"PURGE /c/{tag}-p ", _DEL_SENT),
             ("POST", f"/_ok?key=/c/{tag}-k", "POST /_ok ", _DEL_SENT),
@@ -2330,9 +2340,8 @@ def test_purge_l2_client_gone(ng: Nginx, origin: Origin,
                 client.wait_ping_ack(b"ctgone01")
                 # the module's 1s timeout ends the wait before the hold does
                 pending(line, before, seen, 1.0)
-                assert wait_for(
-                    lambda line=line, before=before: ended(line) == before + 1), \
-                    f"{method} {path}: the reset request never ended"
+                _ended_after_wait(lambda line=line: ended(line), before + 1,
+                                  seen, 1.0, f"{method} {path}")
             finally:
                 client.close()
             proxy.watch([])
@@ -2541,6 +2550,7 @@ def test_purge_l2_all_client_gone(ng: Nginx, redis: RedisServer) -> None:
         _keyl2_seed(redis, pfx, 3)
         before = ended()
         _keyl2_hold(proxy, 3.0, _UNLINK_SENT)
+        _need_h2(ng)
         client = H2Client(_keyl2_h2_port(ng))
         try:
             client.send_request("/_ok?all=1", "POST")
@@ -2552,8 +2562,7 @@ def test_purge_l2_all_client_gone(ng: Nginx, redis: RedisServer) -> None:
             assert ended() == before, "h2: the reset ended the wait"
             # the module's 1s timeout ends the wait before the hold does
             assert time.monotonic() - seen < 1.0, "h2: checked too late"
-            assert wait_for(lambda: ended() == before + 1), \
-                "h2: the reset request never ended"
+            _ended_after_wait(ended, before + 1, seen, 1.0, "h2")
         finally:
             client.close()
         proxy.watch([])
@@ -2573,8 +2582,7 @@ def test_purge_l2_all_client_gone(ng: Nginx, redis: RedisServer) -> None:
         fetch(port, "/_nol2")
         assert ended() == before, "h1: the reset ended the wait"
         assert time.monotonic() - seen < 0.8, "h1: checked too late"
-        assert wait_for(lambda: ended() == before + 1), \
-            "h1: the abandoned request never ended"
+        _ended_after_wait(ended, before + 1, seen, 0.8, "h1")
         proxy.watch([])
 
         _keyl2_seed(redis, pfx, 3)

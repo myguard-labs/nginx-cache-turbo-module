@@ -898,3 +898,24 @@ def test_iter_reply_max_matches_c_define() -> None:
     assert value == hl.ITER_REPLY_MAX, (
         f"hostile_l2.ITER_REPLY_MAX={hl.ITER_REPLY_MAX} drifted from "
         f"{src.name} NGX_HTTP_CACHE_TURBO_REDIS_MAX_ITER_REPLY={value}")
+
+
+def test_later_commands_skips_only_the_pipelined_lock_del() -> None:
+    case = hl.Case("X", "del", hl._s(b"+OK\r\n"))
+    lock = (hl.PREFIX + "lock:" + hl._sha("k")).encode()
+    unlock = _cmd(b"DEL", lock)
+    other = _cmd(b"DEL", (hl.PREFIX + "lock:" + hl._sha("p")).encode())
+    probe = _cmd(b"GET", hl._wire("p"))
+    assert hl._later_commands(case, "k", [unlock]) == []
+    assert hl._later_commands(case, "k", [unlock, probe]) == [probe]
+    assert hl._later_commands(case, "k", [unlock, unlock]) == [unlock]
+    assert hl._later_commands(case, "k", [probe, unlock]) == [probe, unlock]
+    assert hl._later_commands(case, "k", [other]) == [other]
+    get = hl.Case("X", "get", hl._s(b"+OK\r\n"))
+    assert hl._later_commands(get, "k", [unlock]) == [unlock]
+
+
+def test_del_cases_expect_a_failed_purge_unless_the_reply_is_valid() -> None:
+    admin = {c.id: c.admin for c in hl.build_cases() if c.family == "del"}
+    assert {i for i, a in admin.items() if a != "fail"} == {"DEL-CRLF-SPLIT"}
+    assert admin["DEL-CRLF-SPLIT"] == "ok"
