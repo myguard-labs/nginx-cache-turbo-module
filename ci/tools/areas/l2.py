@@ -5712,6 +5712,17 @@ def _purge_del_error_leg(ng: Nginx,
             f"{peer.garbage_sent - garbage}, closed by nginx " \
             f"{peer.garbage_closed - closed})"
         settle(before, (0, 0, 0), "PURGE DEL with a classified error")
+
+        # "+OK" is a well-formed reply, but not the count a DEL answers with:
+        # it does not show that the key is gone.
+        s, _, _ = fetch(ng.port, uri)
+        assert s == 200, f"purge DEL refill: {s}"
+        peer.modes[b"DEL"] = "ok"
+        dels = peer.count(b"DEL")
+        s, pb, _ = fetch_raw(ng.port, uri, method="PURGE")
+        assert peer.count(b"DEL") > dels, "the DEL never reached the peer"
+        assert s == 503 and json.loads(pb) == {"error": "l2 delete failed"}, \
+            f"PURGE against a peer that answers DEL with +OK: {s} {pb}"
         assert not peer.expired, f"held replies expired: {peer.expired}"
     finally:
         peer.stop()

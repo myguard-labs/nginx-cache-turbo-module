@@ -28,7 +28,7 @@ ngx_close_connection(ngx_connection_t *c)
 static void
 ngx_test_wrong_finish(void)
 {
-    fprintf(stderr, "FAIL: a delete ended as another operation\n");
+    (void) fprintf(stderr, "FAIL: a delete ended as another operation\n");
     exit(1);
 }
 

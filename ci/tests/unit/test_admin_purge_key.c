@@ -132,7 +132,8 @@ main(void)
 {
     static const u_char expected[] =
         "admin-keyadmin-keyadmin-keyadmin";
-    fixture_t  f;
+    /* static: ngx_test_escape_pool points into it */
+    static fixture_t  f;
     ngx_int_t  rc;
 
     _Static_assert(sizeof(expected) - 1 == sizeof(l1_key),
@@ -202,6 +203,9 @@ main(void)
               && f.request.audit == 7,
           "a sent L2 delete must park the request and take a reference");
     CHECK(parked_reply != NULL, "a parked purge must hand over its reply");
+    if (parked_reply == NULL) {
+        return 1;
+    }
     rc = parked_reply(&f.request, parked_data, NGX_OK);
     CHECK(rc == NGX_OK && replied_purged(&f.request) && ngx_test_errors == 0,
           "a confirmed L2 delete must answer 200 with the L1 count");
@@ -209,6 +213,9 @@ main(void)
     reset(&f);
     wait_rc = NGX_DONE;
     (void) run(&f);
+    if (parked_reply == NULL) {
+        return 1;
+    }
     rc = parked_reply(&f.request, parked_data, NGX_ERROR);
     CHECK(rc == NGX_OK && f.request.sends == 1
               && f.request.status == NGX_HTTP_SERVICE_UNAVAILABLE

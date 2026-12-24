@@ -161,6 +161,10 @@ typedef struct {
     void                        *drain_data;
     unsigned                     drain_done:1;   /* drain_cb already fired */
     unsigned                     drain_failed:1; /* a framed reply was -ERR */
+    /* An awaited DEL or UNLINK: each reply must be the integer count of the
+     * keys removed (":0" included) or an error. Any other reply is refused as
+     * malformed, because it does not say that the keys are gone. */
+    unsigned                     drain_integers:1;
 
     /* COR5-PURGE-VARIDX-RACE: this op incremented the zone's varidx_inflight
      * counter before launch and owes it a decrement in op_done. Only the
@@ -288,6 +292,8 @@ typedef struct {
 static void ngx_http_cache_turbo_redis_write(ngx_event_t *wev);
 static void ngx_http_cache_turbo_redis_read_preamble(ngx_event_t *rev);
 static void ngx_http_cache_turbo_redis_read_drain(ngx_event_t *rev);
+static ngx_int_t ngx_http_cache_turbo_redis_resp_len_line(u_char *p,
+    u_char *crlf, ngx_int_t *len);
 static void ngx_http_cache_turbo_redis_read_get(ngx_event_t *rev);
 static void ngx_http_cache_turbo_redis_read_sscan(ngx_event_t *rev);
 static void ngx_http_cache_turbo_redis_sscan_advance(
@@ -1616,6 +1622,7 @@ ngx_http_cache_turbo_redis_del_cb(ngx_http_cache_turbo_loc_conf_t *clcf,
 
     op->expected_replies = 2;
     op->drain_cb = done;
+    op->drain_integers = 1;
 
     if (done_data_size > 0) {
         op->drain_data = ngx_pcalloc(op->pool, done_data_size);
@@ -1763,6 +1770,7 @@ ngx_http_cache_turbo_redis_cmd_many(ngx_http_cache_turbo_loc_conf_t *clcf,
 
     op->expected_replies = emitted;       /* one integer reply per command */
     op->drain_cb = done;                  /* NULL keeps fire-and-forget */
+    op->drain_integers = (done != NULL && !keep_empty);  /* awaited UNLINK */
 
     if (done != NULL && done_data_size > 0) {
         /* The completion's state is allocated HERE, from the op's own pool,
@@ -1809,7 +1817,7 @@ ngx_http_cache_turbo_redis_cmd_many(ngx_http_cache_turbo_loc_conf_t *clcf,
  * until its own TTL, behind an HTTP reply that claimed the purge succeeded.
  *
  * `done` is invoked EXACTLY ONCE, later and from the event loop, with NGX_OK
- * only when every pipelined reply framed cleanly and none was a RESP error.
+ * only when every pipelined reply framed cleanly and is an integer count.
  * It is invoked if and only if this function returns NGX_DONE. NGX_OK means
  * there was nothing to send (L2 disabled, or every key was empty), so the
  * caller may proceed immediately; NGX_ERROR means the command never launched
@@ -3174,7 +3182,7 @@ static void
 ngx_http_cache_turbo_redis_read_drain(ngx_event_t *rev)
 {
     ssize_t                           n;
-    ngx_int_t                         rc;
+    ngx_int_t                         rc, count;
     ngx_uint_t                        seen, expected, err_reply;
     u_char                           *p, *last, *next;
     ngx_connection_t                 *c;
@@ -3265,10 +3273,15 @@ ngx_http_cache_turbo_redis_read_drain(ngx_event_t *rev)
                 || (*p == '-'
                     && ngx_http_cache_turbo_redis_error_reason(p,
                            (size_t) (next - p))
-                       != NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER))
+                       != NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER)
+                || (op->drain_integers && *p != '-'
+                    && (*p != ':'
+                        || ngx_http_cache_turbo_redis_resp_len_line(p,
+                               next - 2, &count) != NGX_OK)))
             {
                 /* Malformed reply, including a line that ends in a bare LF
-                 * or holds a stray CR: drain is best-effort, don't pool. */
+                 * or holds a stray CR, and a reply to an awaited delete that
+                 * is no count: drain is best-effort, don't pool. */
                 ngx_http_cache_turbo_l2_reason(op,
                     NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL);
                 ngx_http_cache_turbo_redis_backoff_fail(op);
@@ -4645,7 +4658,10 @@ ngx_http_cache_turbo_redis_read_scan(ngx_event_t *rev)
          * ran), which is wrong for a walk that stopped here. */
         op->scan_pages++;
 
-        if (rc == NGX_ERROR) {
+        /* NGX_DONE always comes with done_data, only NGX_OK (nothing sent)
+         * comes without: the check of done_data only says so to the
+         * analyzer. */
+        if (rc == NGX_ERROR || (rc != NGX_OK && done_data == NULL)) {
             ngx_log_error(NGX_LOG_ERR, c->log, 0,
                           "cache_turbo: L2 all-purge abandoned at SCAN page "
                           "%ui: UNLINK never launched; purge is INCOMPLETE",
@@ -5639,7 +5655,8 @@ ngx_http_cache_turbo_redis_op_done(ngx_http_cache_turbo_redis_op_t *op)
      * The verdict is NGX_OK only when read_drain reached its clean-boundary
      * return (op->clean) AND no framed reply was a RESP `-ERR`. A timeout, a
      * peer close before the last reply framed, a malformed or oversized reply
-     * and a write-path failure all leave clean == 0 and therefore report
+     * (for an awaited delete, also one that is no integer count) and a
+     * write-path failure all leave clean == 0 and therefore report
      * NGX_ERROR. Treating a dropped connection as success is precisely the
      * silent-stranding bug this callback exists to close.
      *

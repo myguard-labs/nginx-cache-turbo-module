@@ -175,6 +175,9 @@ ngx_pnalloc(ngx_pool_t *pool, size_t size)
 }
 
 
+#define ngx_palloc  ngx_pnalloc
+
+
 static void *
 ngx_pcalloc(ngx_pool_t *pool, size_t size)
 {

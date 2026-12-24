@@ -155,7 +155,7 @@ ngx_palloc(ngx_pool_t *pool, size_t size)
 /* Not used by the sliced parsers (they only ngx_palloc), provided for surface
  * completeness so the .inc compiles even if a future slice pulls in a pnalloc
  * caller. Byte-aligned like upstream. */
-static void *
+static __attribute__((unused)) void *
 ngx_pnalloc(ngx_pool_t *pool, size_t size)
 {
     return ngx_palloc(pool, size);
@@ -213,12 +213,14 @@ typedef struct {
     ngx_msec_t  timeout;
     ngx_uint_t  preamble_replies;
     /* Fire-and-forget reply drain (read_drain): how many replies it frames
-     * before the connection may pool, and whether one was a framed -ERR. */
+     * before the connection may pool, whether one was a framed -ERR, and
+     * whether only integer replies count as success (an awaited delete). */
     ngx_uint_t  expected_replies;
     unsigned    in_preamble:1;
     unsigned    clean:1;
     unsigned    unconnected:1;
     unsigned    drain_failed:1;
+    unsigned    drain_integers:1;
     unsigned    incomplete_reply:1;
     /* CT-STATS-VHOST-BACKEND: failure reason the sliced readers tag (3 bits,
      * as the shipped op). */

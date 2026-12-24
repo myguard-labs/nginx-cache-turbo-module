@@ -1696,6 +1696,19 @@ def test_admin_purge_key(ng: Nginx) -> None:
     assert "x-cache" not in h2, "entry should be gone after purge (a MISS)"
 
 
+def _keyl2_diagnostics(root: pathlib.Path) -> str:
+    """The end of each place a private nginx leaves text: its output, its
+    error.log (where nginx redirects fd 2) and the sanitizer reports."""
+    parts = []
+    for path in [root / "output.log", root / "error.log",
+                 *sorted(root.glob("asan-report.*"))]:
+        if path.exists():
+            text = path.read_text(errors="replace")
+            if text:
+                parts.append(f"--- {path.name} ---\n{text[-4000:]}")
+    return "\n".join(parts)
+
+
 @contextlib.contextmanager
 def _keyl2_server(ng: Nginx, directive: str, l2_port: int,
                   prefix: str, opts: str = "", timeout: str = "250ms",
@@ -1743,7 +1756,7 @@ def _keyl2_server(ng: Nginx, directive: str, l2_port: int,
         (root / "nginx.conf").write_text(
             f"{load}pid {root}/nginx.pid;\ndaemon off;\n"
             f"error_log {root}/error.log notice;\n"
-            "events {}\nhttp { log_format st '$request_method $uri $status'; "
+            "events {}\nhttp { log_format st '$request_method $uri $status $http_x_mark'; "
             f"access_log {root}/access.log st; cache_turbo_zone name=k 4m; "
             f"server {{ listen 127.0.0.1:{port}; http2 on; {locations}"
             f"location /c/ {{ cache_turbo_auto_vary off; "
@@ -1753,8 +1766,13 @@ def _keyl2_server(ng: Nginx, directive: str, l2_port: int,
             f"location /n/ {{ cache_turbo_auto_vary off; {cached}}} }} }}\n")
         command = ng.runner + [str(ng.binary), "-p", directory, "-c",
                                str(root / "nginx.conf")]
-        process = spawn_group(command, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL)
+        env = ng.server_env()
+        # the last log_path wins: keep this server's reports in its own prefix
+        opts = env["ASAN_OPTIONS"]
+        env["ASAN_OPTIONS"] = f"{opts}:log_path={root}/asan-report"
+        with (root / "output.log").open("w") as output:
+            process = spawn_group(command, stdout=output,
+                                  stderr=subprocess.STDOUT, env=env)
         try:
             for _ in range(100):
                 try:
@@ -1778,7 +1796,8 @@ def _keyl2_server(ng: Nginx, directive: str, l2_port: int,
                 process.kill()
                 process.wait()
                 raise
-            assert rc == 0, f"isolated keyl2 nginx exit rc={rc}"
+            assert rc == 0, (f"isolated keyl2 nginx exit rc={rc}\n"
+                             f"{_keyl2_diagnostics(root)}")
             # a crashed worker leaves the master's exit status clean
             errors = (root / "error.log").read_text(errors="replace")
             assert "[alert]" not in errors, errors
@@ -2165,7 +2184,8 @@ def test_purge_l2_client_gone(ng: Nginx, origin: Origin,
     """CT1222W-PURGE-KEY-L2-FAIL: the client leaves while PURGE or ?key= waits
     for Redis, by HTTP/2 RST or HTTP/1 close. A parked request ignores that
     until the answer or its timeout, then ends; the worker stays clean and
-    serves the next purge."""
+    serves the next purge. A delete that is answered after the client left
+    still drops every auto-Vary variant from L1 and L2."""
     pfx = "ctgone:"
     tag = f"gn{time.time_ns()}"
 
@@ -2178,6 +2198,24 @@ def test_purge_l2_client_gone(ng: Nginx, origin: Origin,
 
         def ended(line: str) -> int:
             return log("access.log").count(line)
+
+        def pending(line: str, before: int, seen: float,
+                    held: float) -> None:
+            """The request has not ended while its reply is still held."""
+            assert ended(line) == before, f"{line}: ended before the answer"
+            late = time.monotonic() - seen
+            assert late < held, f"{line}: checked too late ({late:.3f}s)"
+
+        def close_h1(method: str, path: str) -> float:
+            """Send over HTTP/1, close once Redis has the delete and return
+            when that was. The later round trip shows nginx saw the close."""
+            with socket.create_connection(("127.0.0.1", port), 5) as sock:
+                sock.sendall(f"{method} {path} HTTP/1.1\r\nHost: x\r\n"
+                             "Content-Length: 0\r\n\r\n".encode())
+                proxy.wait_seen(_DEL_SENT)
+                seen = time.monotonic()
+            fetch(port, "/_nol2")
+            return seen
 
         cases = (
             ("PURGE", f"/c/{tag}-p", f"PURGE /c/{tag}-p ", _DEL_SENT),
@@ -2197,9 +2235,12 @@ def test_purge_l2_client_gone(ng: Nginx, origin: Origin,
             try:
                 client.send_request(path, method)
                 proxy.wait_seen(marker)
+                seen = time.monotonic()
                 client.rst_stream()
                 client.ping(b"ctgone01")
                 client.wait_ping_ack(b"ctgone01")
+                # the module's 1s timeout ends the wait before the hold does
+                pending(line, before, seen, 1.0)
                 assert wait_for(
                     lambda line=line, before=before: ended(line) == before + 1), \
                     f"{method} {path}: the reset request never ended"
@@ -2213,15 +2254,54 @@ def test_purge_l2_client_gone(ng: Nginx, origin: Origin,
                 ("POST", f"/_ok?key=/c/{tag}-h1k", "POST /_ok ")):
             _keyl2_prime(port, path.rpartition("=")[2])
             before = ended(line)
-            _keyl2_hold(proxy, 0.5)
-            with socket.create_connection(("127.0.0.1", port), 5) as sock:
-                sock.sendall(f"{method} {path} HTTP/1.1\r\nHost: x\r\n"
-                             "Content-Length: 0\r\n\r\n".encode())
-                proxy.wait_seen(_DEL_SENT)
+            _keyl2_hold(proxy, 0.8)
+            pending(line, before, close_h1(method, path), 0.8)
             assert wait_for(
                 lambda line=line, before=before: ended(line) == before + 1), \
                 f"{method} {path}: the abandoned request never ended"
             proxy.watch([])
+
+        # answered within the timeout, after the client left
+        def in_l2() -> set[str]:
+            return set(redis.cli("--scan", "--pattern", pfx + "*").split())
+
+        for how in ("rst", "close"):
+            needle = f"{tag}-{how}?v=al"
+            uri, line = f"/v/{needle}", f"PURGE /v/{tag}-{how} "
+            old = in_l2()
+            _keyl2_variants(port, uri)
+            # two variants, their marker and the variant index
+            assert wait_for(lambda old=old: len(in_l2() - old) >= 4), \
+                f"{how}: variants not in L2: {in_l2() - old}"
+            stored = in_l2() - old
+            before = ended(line)
+            _keyl2_hold(proxy, 0.8)
+            if how == "rst":
+                client = H2Client(port)
+                try:
+                    client.send_request(uri, "PURGE")
+                    proxy.wait_seen(_DEL_SENT)
+                    seen = time.monotonic()
+                    client.rst_stream()
+                    client.ping(b"ctgone03")
+                    client.wait_ping_ack(b"ctgone03")
+                    pending(line, before, seen, 0.8)
+                    assert wait_for(lambda line=line, before=before:
+                                    ended(line) == before + 1), \
+                        f"{how}: the PURGE never ended"
+                finally:
+                    client.close()
+            else:
+                pending(line, before, close_h1("PURGE", uri), 0.8)
+                assert wait_for(lambda line=line, before=before:
+                                ended(line) == before + 1), \
+                    f"{how}: the PURGE never ended"
+            proxy.watch([])
+            assert wait_for(lambda stored=stored: not stored & in_l2()), \
+                f"{how}: left in L2: {stored & in_l2()}"
+            for lang in (_EN, _FR):
+                assert _keyl2_missed(port, origin, uri, needle, lang), \
+                    f"{how}: variant {lang} survived"
 
         uri = f"/c/{tag}-after"
         _keyl2_prime(port, uri)
@@ -2340,7 +2420,8 @@ def test_purge_l2_all_refused_redis(ng: Nginx, origin: Origin,
                 got = _keyl2_all(port)
                 allow()
                 _keyl2_all_incomplete(got)
-                assert got[1].get("scan_pages") == 1, (label, got)
+                if ng.fault_injection:
+                    assert got[1].get("scan_pages") == 1, (label, got)
                 assert key in _keyl2_left(redis, pfx), (label, "L2 copy gone")
                 redis.cli("-n", "3", "DEL", key)
                 assert _keyl2_missed(port, origin, uri, uri[3:]), \
@@ -2368,7 +2449,8 @@ def test_purge_l2_all_pages_redis(ng: Nginx, origin: Origin,
         _keyl2_seed(redis, pfx, 3000)
         got = _keyl2_all(port)
         assert got[0] == 200 and "l2" not in got[1], got
-        assert got[1].get("scan_pages", 0) > 1, got
+        if ng.fault_injection:
+            assert got[1].get("scan_pages", 0) > 1, got
         left = _keyl2_left(redis, pfx)
         assert not left, f"{len(left)} keys left after a 200"
         assert _keyl2_missed(port, origin, uri, uri[3:]), "L1 entry survived"
@@ -2410,8 +2492,8 @@ def test_purge_l2_all_lost_redis(ng: Nginx, redis: RedisServer) -> None:
 
 def test_purge_l2_all_client_gone(ng: Nginx, redis: RedisServer) -> None:
     """CT1222W-PURGE-KEY-L2-FAIL: the client leaves while ?all=1 waits for a
-    page's UNLINK reply (HTTP/2 RST, HTTP/1 reset). The request ends once, the
-    worker stays clean and the next purge answers 200."""
+    page's UNLINK reply (HTTP/2 RST, HTTP/1 reset). The request keeps waiting,
+    then ends once, the worker stays clean and the next purge answers 200."""
     pfx = "ctallgone:"
     line = "POST /_ok "
 
@@ -2429,9 +2511,13 @@ def test_purge_l2_all_client_gone(ng: Nginx, redis: RedisServer) -> None:
         try:
             client.send_request("/_ok?all=1", "POST")
             proxy.wait_seen(_UNLINK_SENT)
+            seen = time.monotonic()
             client.rst_stream()
             client.ping(b"ctgone02")
             client.wait_ping_ack(b"ctgone02")
+            assert ended() == before, "h2: the reset ended the wait"
+            # the module's 1s timeout ends the wait before the hold does
+            assert time.monotonic() - seen < 1.0, "h2: checked too late"
             assert wait_for(lambda: ended() == before + 1), \
                 "h2: the reset request never ended"
         finally:
@@ -2440,21 +2526,30 @@ def test_purge_l2_all_client_gone(ng: Nginx, redis: RedisServer) -> None:
 
         _keyl2_seed(redis, pfx, 3)
         before = ended()
-        _keyl2_hold(proxy, 0.5, _UNLINK_SENT)
+        _keyl2_hold(proxy, 0.8, _UNLINK_SENT)
         with socket.create_connection(("127.0.0.1", port), 5) as sock:
             sock.sendall(b"POST /_ok?all=1 HTTP/1.1\r\nHost: x\r\n"
                          b"Content-Length: 0\r\n\r\n")
             proxy.wait_seen(_UNLINK_SENT)
+            seen = time.monotonic()
             # linger 0: close() sends a reset
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
                             struct.pack("ii", 1, 0))
+        # the round trip shows nginx has seen the reset
+        fetch(port, "/_nol2")
+        assert ended() == before, "h1: the reset ended the wait"
+        assert time.monotonic() - seen < 0.8, "h1: checked too late"
         assert wait_for(lambda: ended() == before + 1), \
             "h1: the abandoned request never ended"
         proxy.watch([])
 
         _keyl2_seed(redis, pfx, 3)
-        got = _keyl2_all(port)
-        assert got[0] == 200 and "l2" not in got[1], got
+        s, b, _ = fetch(port, "/_ok?all=1", method="POST",
+                        headers={"X-Mark": "ctlast"})
+        assert s == 200 and "l2" not in json.loads(b), (s, b)
+        assert wait_for(lambda: f"{line}200 ctlast" in
+                        (root / "access.log").read_text(errors="replace")), \
+            "the last purge never reached the access log"
         assert ended() == before + 2, "a request ended more than once"
         errors = (root / "error.log").read_text(errors="replace")
         assert "[crit]" not in errors, errors

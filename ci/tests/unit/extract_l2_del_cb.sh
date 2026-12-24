@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Slice both L2 drivers' del_cb and everything its operation runs through:
+# Slice both L2 drivers' del_cb, the Redis del_many_cb and everything their
+# operation runs through:
 # building the command, the write handler, the reply reader and the teardown
 # that calls `done`. The op structs come from the drivers too.
 set -euo pipefail
@@ -71,6 +72,10 @@ awk '
 ' "$REDIS_SRC" >>"$TMP" ||
 	die "Redis frame limits not found in $REDIS_SRC"
 
+awk '/^#define NGX_HTTP_CACHE_TURBO_REDIS_DEL_CHUNK[ \t]/ { print; n++ }
+    END { exit n != 1 }' "$REDIS_SRC" >>"$TMP" ||
+	die "UNLINK chunk size not found in $REDIS_SRC"
+
 awk '/^#define NGX_HTTP_CACHE_TURBO_L2ENV_/ { print; n++ }
     END { exit !n }' "$HDR_INT" >>"$TMP" ||
 	die "L2 envelope defines not found in $HDR_INT"
@@ -83,7 +88,7 @@ printf '#include "ngx_shim_l2_del_cb_ops.h"\n\n' >>"$TMP"
 
 for name in key lockkey encode_len encode_into resp_len resp_len_line \
 	error_reason line_end error_line_ready frame op_done op_fail \
-	read_drain write del_cb; do
+	read_drain write del_cb cmd_many del_many_cb; do
 	fn "$REDIS_SRC" "ngx_http_cache_turbo_redis_$name"
 done
 for name in mc_error_reason mc_op_done mc_op_fail mc_read_drain mc_write \

@@ -41,6 +41,16 @@ mutant 'Redis ignores a refusal' '[redis: first refused,' \
 	's/(op->clean && !op->drain_failed)/op->clean/'
 mutant 'Redis takes a lost connection for success' '[redis: first error over' \
 	's/(op->clean && !op->drain_failed)/!op->drain_failed/'
+mutant 'Redis accepts any framed answer to DEL' '[redis: first :bad,' \
+	's/op->drain_integers = 1;/op->drain_integers = 0;/'
+mutant 'Redis accepts any framed answer to UNLINK' '[redis UNLINK: :bad,' \
+	's/op->drain_integers = (done != NULL && !keep_empty);/op->drain_integers = 0;/'
+mutant 'Redis wants a count from SREM' '[redis SREM: +OK,' \
+	's/(done != NULL && !keep_empty)/(done != NULL)/'
+mutant 'Redis wants a count nobody waits for' '[redis UNLINK: no callback]' \
+	's/(done != NULL && !keep_empty)/!keep_empty/'
+mutant 'Redis does not read the digits' '[redis: first :bad,' \
+	's/next - 2, &count) != NGX_OK)))/next - 2, \&count) == NGX_AGAIN)))/'
 mutant 'memcached reports every end as success' '[memcached: SERVER_ERROR,' \
 	's/op->clean ? NGX_OK : NGX_ERROR/NGX_OK/'
 mutant 'memcached fires twice' '[memcached: DELETED,' \

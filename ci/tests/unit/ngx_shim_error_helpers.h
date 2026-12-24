@@ -382,6 +382,7 @@ typedef struct {
     void                                  *drain_data;
     unsigned                               drain_done:1;
     unsigned                               drain_failed:1;
+    unsigned                               drain_integers:1;
     unsigned                               suspended:1;
     unsigned                               resume_doomed:1;
     /* CT-SSCAN-TERMINATE-LEAK: the request-teardown detach state. EXERCISED --
@@ -1181,6 +1182,16 @@ ngx_del_event(ngx_event_t *ev, ngx_int_t event, ngx_uint_t flags)
     }
     ev->active = 0;
     return NGX_OK;
+}
+
+/* read_drain calls it only for an awaited delete, which test_l2_del_cb.c
+ * covers with the real function. */
+static ngx_int_t
+ngx_http_cache_turbo_redis_resp_len_line(u_char *p, u_char *crlf,
+    ngx_int_t *len)
+{
+    (void) p; (void) crlf; (void) len;
+    abort();
 }
 
 static ngx_int_t

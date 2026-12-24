@@ -1,6 +1,6 @@
 /*
- * del_cb of both L2 drivers: what is sent, which replies count as a delete,
- * and that `done` fires exactly once, after the call returned, with its data
+ * del_cb of both L2 drivers and del_many_cb of the Redis one: what is sent,
+ * which replies count as a delete, and that `done` fires exactly once, after the call returned, with its data
  * still valid. The operation is the shipped code from the command encoder to
  * the teardown (extract_l2_del_cb.sh); only the socket is scripted.
  */
@@ -20,10 +20,48 @@ typedef struct {
     const char  *command;
 } driver_t;
 
+static ngx_int_t
+unlink_one(ngx_http_cache_turbo_loc_conf_t *clcf, u_char *key_hash,
+    void (*done)(void *, ngx_int_t), size_t size, void **data)
+{
+    ngx_str_t  key = { 4, (u_char *) "ct:a" };
+
+    (void) key_hash;
+
+    return ngx_http_cache_turbo_redis_del_many_cb(clcf, &key, 1, done, size,
+                                                  data);
+}
+
+
+/* Same path as UNLINK, but the reply is only checked for an error. */
+static ngx_int_t
+srem_one(ngx_http_cache_turbo_loc_conf_t *clcf, u_char *key_hash,
+    void (*done)(void *, ngx_int_t), size_t size, void **data)
+{
+    ngx_str_t  key = { 4, (u_char *) "ct:a" };
+    ngx_str_t  lead[2] = {
+        { 4, (u_char *) "SREM" }, { 8, (u_char *) "ct:tag:t" }
+    };
+
+    (void) key_hash;
+
+    return ngx_http_cache_turbo_redis_cmd_many(clcf, lead, 2, &key, 1, 1,
+                                               done, size, data);
+}
+
+
 static const driver_t  redis = {
     "redis", ngx_http_cache_turbo_redis_del_cb,
     "*2\r\n$3\r\nDEL\r\n$67\r\nct:" HEX "\r\n"
     "*2\r\n$3\r\nDEL\r\n$72\r\nct:lock:" HEX "\r\n"
+};
+static const driver_t  redis_unlink = {
+    "redis UNLINK", unlink_one,
+    "*2\r\n$6\r\nUNLINK\r\n$4\r\nct:a\r\n"
+};
+static const driver_t  redis_srem = {
+    "redis SREM", srem_one,
+    "*3\r\n$4\r\nSREM\r\n$8\r\nct:tag:t\r\n$4\r\nct:a\r\n"
 };
 static const driver_t  memcached = {
     "memcached", ngx_http_cache_turbo_memcached_del_cb,
@@ -69,7 +107,7 @@ static char         label[256];
     do {                                                                      \
         checks++;                                                             \
         if (!(cond)) {                                                        \
-            fprintf(stderr, "FAIL [%s] %s:%d: %s\n", label, __FILE__,         \
+            (void) fprintf(stderr, "FAIL [%s] %s:%d: %s\n", label, __FILE__,  \
                     __LINE__, #cond);                                         \
             exit(1);                                                          \
         }                                                                     \
@@ -214,7 +252,7 @@ run_case(const case_t *tc, size_t first, size_t step)
     size_t    wakes;
     token_t  *t;
 
-    snprintf(label, sizeof(label), "%s: %s, first %zu step %zu",
+    (void) snprintf(label, sizeof(label), "%s: %s, first %zu step %zu",
              tc->drv->name, tc->name, first, step);
     reset(tc->reply, tc->end);
     t = launch_token(tc->drv);
@@ -282,6 +320,30 @@ test_replies(void)
           NGX_ERROR, 0 },
         { &redis, "not RESP", "HTTP/1.1 400 Bad Request\r\n", IDLE,
           NGX_ERROR, 0 },
+        { &redis, "large count", ":2147483647\r\n:1\r\n", IDLE, NGX_OK, 1 },
+        { &redis, "first :bad", ":bad\r\n:1\r\n", IDLE, NGX_ERROR, 0 },
+        { &redis, "second :bad", ":1\r\n:bad\r\n", IDLE, NGX_ERROR, 0 },
+        { &redis, "no digits", ":1\r\n:\r\n", IDLE, NGX_ERROR, 0 },
+        { &redis, "digits then text", ":1\r\n:1x\r\n", IDLE,
+          NGX_ERROR, 0 },
+        { &redis, "minus sign", ":1\r\n:-1\r\n", IDLE, NGX_ERROR, 0 },
+        { &redis, "plus sign", ":1\r\n:+1\r\n", IDLE, NGX_ERROR, 0 },
+        { &redis, "overflow", ":1\r\n:9223372036854775808\r\n", IDLE,
+          NGX_ERROR, 0 },
+        { &redis, "both +OK", "+OK\r\n+OK\r\n", IDLE, NGX_ERROR, 0 },
+        { &redis, "second +OK", ":1\r\n+OK\r\n", IDLE, NGX_ERROR, 0 },
+        { &redis, "bulk 1", ":1\r\n$1\r\n1\r\n", IDLE, NGX_ERROR, 0 },
+        { &redis, "nil", ":1\r\n$-1\r\n", IDLE, NGX_ERROR, 0 },
+        { &redis, "array of :1", ":1\r\n*1\r\n:1\r\n", IDLE,
+          NGX_ERROR, 0 },
+
+        { &redis_unlink, ":1", ":1\r\n", IDLE, NGX_OK, 1 },
+        { &redis_unlink, ":0", ":0\r\n", IDLE, NGX_OK, 1 },
+        { &redis_unlink, "refused", "-NOPERM no\r\n", IDLE, NGX_ERROR, 1 },
+        { &redis_unlink, ":bad", ":bad\r\n", IDLE, NGX_ERROR, 0 },
+        { &redis_unlink, "+OK", "+OK\r\n", IDLE, NGX_ERROR, 0 },
+        { &redis_srem, ":1", ":1\r\n", IDLE, NGX_OK, 1 },
+        { &redis_srem, "+OK", "+OK\r\n", IDLE, NGX_OK, 1 },
 
         { &memcached, "DELETED", "DELETED\r\n", IDLE, NGX_OK, 1 },
         { &memcached, "NOT_FOUND", "NOT_FOUND\r\n", IDLE, NGX_OK, 1 },
@@ -302,10 +364,10 @@ test_replies(void)
           NGX_ERROR, 0 },
     };
 
-    snprintf(long_first, sizeof(long_first), "-MISCONF %0300d\r\n:1\r\n", 0);
-    snprintf(long_second, sizeof(long_second), ":1\r\n-MISCONF %0300d\r\n",
+    (void) snprintf(long_first, sizeof(long_first), "-MISCONF %0300d\r\n:1\r\n", 0);
+    (void) snprintf(long_second, sizeof(long_second), ":1\r\n-MISCONF %0300d\r\n",
              0);
-    snprintf(long_mc, sizeof(long_mc), "SERVER_ERROR %0150d\r\n", 0);
+    (void) snprintf(long_mc, sizeof(long_mc), "SERVER_ERROR %0150d\r\n", 0);
 
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         len = strlen(cases[i].reply);
@@ -333,6 +395,21 @@ test_replies(void)
 }
 
 
+/* Nobody waits for the answer: any framed reply lets the connection pool. */
+static void
+test_no_callback(void)
+{
+    void  *data = NULL;
+
+    (void) snprintf(label, sizeof(label), "redis UNLINK: no callback");
+    reset("+OK\r\n", IDLE);
+    CHECK(unlink_one(&conf, hash, NULL, 0, &data) == NGX_DONE);
+    chunk_end = reply_len;
+    ngx_test_write.handler(&ngx_test_write);
+    CHECK(fired == 0 && ngx_test_pooled == 1 && ngx_test_live_pools == 0);
+}
+
+
 static void
 test_send_side(const driver_t *drv)
 {
@@ -341,7 +418,7 @@ test_send_side(const driver_t *drv)
     ngx_uint_t  i;
 
     /* The socket takes a few bytes at a time. */
-    snprintf(label, sizeof(label), "%s: short sends", drv->name);
+    (void) snprintf(label, sizeof(label), "%s: short sends", drv->name);
     reset(drv == &redis ? ":1\r\n:1\r\n" : "DELETED\r\n", IDLE);
     t = launch_token(drv);
     send_max = 7;
@@ -352,14 +429,14 @@ test_send_side(const driver_t *drv)
     check_end(t, NGX_OK);
 
     /* A connect that fails late shows as a failed send. */
-    snprintf(label, sizeof(label), "%s: failed send", drv->name);
+    (void) snprintf(label, sizeof(label), "%s: failed send", drv->name);
     reset("", IDLE);
     t = launch_token(drv);
     send_result = NGX_ERROR;
     ngx_test_write.handler(&ngx_test_write);
     check_end(t, NGX_ERROR);
 
-    snprintf(label, sizeof(label), "%s: send timeout", drv->name);
+    (void) snprintf(label, sizeof(label), "%s: send timeout", drv->name);
     reset("", IDLE);
     t = launch_token(drv);
     send_result = NGX_AGAIN;
@@ -370,7 +447,7 @@ test_send_side(const driver_t *drv)
     check_end(t, NGX_ERROR);
 
     /* No data asked for: done gets NULL. */
-    snprintf(label, sizeof(label), "%s: no data", drv->name);
+    (void) snprintf(label, sizeof(label), "%s: no data", drv->name);
     reset(drv == &redis ? ":1\r\n:1\r\n" : "DELETED\r\n", IDLE);
     CHECK(launch(drv, 0, &data) == NGX_DONE);
     CHECK(data == NULL);
@@ -379,14 +456,14 @@ test_send_side(const driver_t *drv)
     check_end(NULL, NGX_OK);
 
     /* Not sent: done never fires and nothing is left behind. */
-    snprintf(label, sizeof(label), "%s: L2 off", drv->name);
+    (void) snprintf(label, sizeof(label), "%s: L2 off", drv->name);
     reset("", IDLE);
     conf.redis_enable = 0;
     CHECK(launch(drv, sizeof(token_t), &data) == NGX_OK);
     CHECK(data == NULL && ngx_test_launches == 0);
     CHECK(ngx_test_live_pools == 0);
 
-    snprintf(label, sizeof(label), "%s: failed launch", drv->name);
+    (void) snprintf(label, sizeof(label), "%s: failed launch", drv->name);
     reset("", IDLE);
     ngx_test_launch_fails = 1;
     CHECK(launch(drv, sizeof(token_t), &data) == NGX_ERROR);
@@ -394,7 +471,7 @@ test_send_side(const driver_t *drv)
     CHECK(ngx_test_live_pools == 0);
 
     for (i = 0; ; i++) {
-        snprintf(label, sizeof(label), "%s: allocation %u fails", drv->name,
+        (void) snprintf(label, sizeof(label), "%s: allocation %u fails", drv->name,
                  (unsigned) i);
         reset("", IDLE);
         ngx_test_launch_fails = 1;
@@ -420,6 +497,7 @@ main(void)
     }
 
     test_replies();
+    test_no_callback();
     test_send_side(&redis);
     test_send_side(&memcached);
 
