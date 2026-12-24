@@ -101,6 +101,8 @@ ci/tests/unit/test_ae_class_guard.san
 ci/tests/unit/test_vary_encoding_collapse
 ci/tests/unit/test_stripe_resolver
 ci/tests/unit/generated_stripe_resolver.inc
+ci/tests/unit/test_cookie_names
+ci/tests/unit/generated_cookie_names.inc
 ci/tests/unit/test_mc_parse
 ci/tests/unit/test_mc_parse.san
 ci/tests/unit/test_sitemap

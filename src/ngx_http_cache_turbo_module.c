@@ -889,6 +889,47 @@ ngx_http_cache_turbo_key_cookie_queue(ngx_array_t *slots, ngx_str_t *name,
 
 
 /*
+ * Queue every cookie of the request that belongs to one of NAMES, in the order
+ * of NAMES. All of them, not just the first: a cookie the key ignores is one
+ * two different users can differ in while sharing an entry. NGX_ERROR when the
+ * cookies could not be read: no key may be built then.
+ */
+static ngx_int_t
+ngx_http_cache_turbo_key_cookies_queue(ngx_http_request_t *r,
+    ngx_http_cache_turbo_ctx_t *ctx, ngx_array_t *names, ngx_array_t *slots)
+{
+    ngx_int_t                              rc;
+    ngx_str_t                             *nm, name, val;
+    ngx_uint_t                             i;
+    ngx_http_cache_turbo_cookie_cursor_t   cur;
+
+    if (names == NULL) {
+        return NGX_OK;
+    }
+
+    nm = names->elts;
+
+    for (i = 0; i < names->nelts; i++) {
+        ngx_memzero(&cur, sizeof(cur));
+
+        while ((rc = ngx_http_cache_turbo_cookie_lookup(r, ctx, &nm[i], &cur,
+                                                        &name, &val))
+               != 0)
+        {
+            if (rc == NGX_ERROR
+                || ngx_http_cache_turbo_key_cookie_queue(slots, &name, &val)
+                   != NGX_OK)
+            {
+                return NGX_ERROR;
+            }
+        }
+    }
+
+    return NGX_OK;
+}
+
+
+/*
  * Append ONE queued key cookie into the key buffer under construction, with
  * the unforgeable length-prefixed framing both the preset and the DIY path
  * use: 0x1f tag, then the name length and the value length as fixed 4-byte
@@ -1268,27 +1309,13 @@ ngx_http_cache_turbo_build_key(ngx_http_request_t *r,
         }
     }
 
-    if (clcf->backend_key_cookies != 0) {
-        ngx_int_t   rc;
-        ngx_str_t   kcname, kcval;
-        ngx_uint_t  cursor = 0;
-
-        /* EVERY present key cookie is folded, not just the first: a preset may
-         * declare several, and a cookie the key ignores is one two different
-         * users can differ in while sharing an entry. */
-        while ((rc = ngx_http_cache_turbo_key_cookie(r, clcf, ctx, &cursor,
-                                                     &kcname, &kcval)) != 0)
-        {
-            if (rc == NGX_ERROR) {
-                return NGX_ERROR;
-            }
-
-            if (ngx_http_cache_turbo_key_cookie_queue(&slots, &kcname, &kcval)
-                != NGX_OK)
-            {
-                return NGX_ERROR;
-            }
-        }
+    if (clcf->backend_key_cookies != 0
+        && ngx_http_cache_turbo_key_cookies_queue(r, ctx,
+                                                  clcf->auto_key_cookies,
+                                                  &slots)
+           != NGX_OK)
+    {
+        return NGX_ERROR;
     }
 
     /*
@@ -1298,9 +1325,11 @@ ngx_http_cache_turbo_build_key(ngx_http_request_t *r,
      * length-prefixed framing (0x1f tag + 4B namelen + 4B vallen + name +
      * value) — see the preset block above for why length-prefixing (not a
      * delimiter) is required. Cookies are folded in config order, which is
-     * stable, so the key is deterministic. EXACT name match, ALL Cookie headers
-     * scanned (an attacker must not be able to hide the real cookie in a second
-     * header and pick the bucket). An absent cookie leaves the key unchanged
+     * stable, so the key is deterministic. ALL Cookie headers are scanned (an
+     * attacker must not be able to hide the real cookie in a second header and
+     * pick the bucket). A cookie PHP reads under the configured name although
+     * it is spelled in another way is folded under its own spelling, so it can
+     * never select or fill the entry of the exact name. An absent cookie leaves the key unchanged
      * (the anonymous entry), matching the preset semantics.
      *
      * SAFETY: like the presets, this DEPENDS on the Set-Cookie store floor in
@@ -1312,31 +1341,12 @@ ngx_http_cache_turbo_build_key(ngx_http_request_t *r,
      * is non-empty, precisely so this dependency cannot be configured away.
      * Do not weaken that veto.
      */
-    if (clcf->key_cookies != NULL
-        && clcf->key_cookies != NGX_CONF_UNSET_PTR)
+    if (clcf->key_cookies != NGX_CONF_UNSET_PTR
+        && ngx_http_cache_turbo_key_cookies_queue(r, ctx, clcf->key_cookies,
+                                                  &slots)
+           != NGX_OK)
     {
-        ngx_str_t   *nm = clcf->key_cookies->elts;
-        ngx_uint_t   i;
-
-        for (i = 0; i < clcf->key_cookies->nelts; i++) {
-            ngx_int_t  rc;
-            ngx_str_t  kcval;
-
-            rc = ngx_http_cache_turbo_cookie_lookup(r, ctx, &nm[i], &kcval);
-            if (rc == NGX_ERROR) {
-                return NGX_ERROR;
-            }
-
-            if (rc == 0) {
-                continue;
-            }
-
-            if (ngx_http_cache_turbo_key_cookie_queue(&slots, &nm[i], &kcval)
-                != NGX_OK)
-            {
-                return NGX_ERROR;
-            }
-        }
+        return NGX_ERROR;
     }
 
     /* Fold every queued cookie in ONE pass: size all of them, allocate a

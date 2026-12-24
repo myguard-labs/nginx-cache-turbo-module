@@ -196,6 +196,13 @@ UNIT_REPORTS = {
         "stripe_resolver",
         "generated slice only",
     ),
+    "test_cookie_names": (
+        "cookie_names",
+        357,
+        (),
+        "cookie_names",
+        "generated slice only",
+    ),
 }
 
 

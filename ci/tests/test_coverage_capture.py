@@ -4712,6 +4712,14 @@ UNIT_ONLY_CASES = [
         "stripe_resolver",
         "generated slice only",
     ),
+    (
+        "cookie_names",
+        "test_cookie_names",
+        357,
+        [],
+        "cookie_names",
+        "generated slice only",
+    ),
 ]
 
 
@@ -5411,7 +5419,7 @@ def test_unit_only_inventory_matches_independent_census():
         output: (stem, site, tuple(flags), generated, rationale)
         for stem, output, site, flags, generated, rationale in UNIT_ONLY_CASES
     }
-    assert len(expected) == 17
+    assert len(expected) == 18
     assert capture.UNIT_REPORTS == expected
 
 

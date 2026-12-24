@@ -1,5 +1,18 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Bugfix: a login cookie, key cookie or login argument spelled in another
+       way that PHP reads as the same name, such as "wordpress.logged_in_x",
+       "xf[style_id" or "?%20action=login", was treated as unknown. Such a
+       request now bypasses the cache or gets an entry of its own; entries of
+       ordinary names stay as they are. A key cookie configured with a dot
+       (my.cookie) that a client sends as my_cookie gets a separate entry, so
+       that one case starts cold.
+
+    *) Bugfix: with underscores_in_headers on, a request with
+       "X_HTTP_Method_Override", "X_Method_Override" or "X_HTTP_Method" was
+       not treated as a method override, and its answer could be stored as
+       the page. It now bypasses the cache like the spelling with "-".
+
     *) Bugfix: with cache_turbo_min_uses above 1, which "cache_turbo_preset
        aggressive" sets, the sitemap crawler fetched its pages and stored
        none of them, so the first visitor asked the origin again. A crawled

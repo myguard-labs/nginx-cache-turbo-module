@@ -348,6 +348,15 @@ bash "$DIR/extract_stripe_resolver.sh"
 "$CC" $CFLAGS "$DIR/test_stripe_resolver.c" -o "$DIR/test_stripe_resolver"
 "$DIR/test_stripe_resolver"
 
+# --- cookie and argument names the way PHP reads them ---------------------
+# The production matcher, sliced by the fuzz extractor, against names measured
+# with PHP 8.6.
+COOKIE_ARGS_OUT="$DIR/generated_cookie_names.inc" \
+    bash "$DIR/../../fuzz/extract_cookie_args.sh"
+# shellcheck disable=SC2086
+"$CC" $CFLAGS "$DIR/test_cookie_names.c" -o "$DIR/test_cookie_names"
+"$DIR/test_cookie_names"
+
 # --- L2 connect backoff table policy -------------------------------------
 # shellcheck disable=SC2086
 "$CC" $CFLAGS "$DIR/test_l2_backoff.c" -o "$DIR/test_l2_backoff"

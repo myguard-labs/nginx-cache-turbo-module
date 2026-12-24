@@ -2,10 +2,12 @@
  * libFuzzer harness for the cache-turbo Cookie index, Cookie Aho-Corasick scan
  * and query-string argument parser:
  *   ngx_http_cache_turbo_cookie_index_parse_one()  (+ cookie_index_add)
- *   ngx_http_cache_turbo_cookie_index_find()
+ *   ngx_http_cache_turbo_cookie_index_next()       (+ name_eq)
  *   ngx_http_cache_turbo_cookie_ac_scan_one()
+ *   ngx_http_cache_turbo_cookie_ac_scan_names()
  *   ngx_http_cache_turbo_argparse_tail_count()
  *   ngx_http_cache_turbo_argparse_build()          (+ hexval, qs_first_mangled)
+ *   ngx_http_cache_turbo_qs_name_eq()              (+ qs_skip_spaces)
  *
  * Why this target: these four are the attacker-reachable byte walkers behind
  * the key-cookie index, the auto-classify Cookie matcher and the preset query
@@ -45,17 +47,23 @@
  *   argparse: nspans equals the reference count of non-empty "&"/";" pairs;
  *     every span's name/value offsets equal the reference; the name_first[]
  *     set equals the reference (decode a valid %HH, then literal "+" / "." /
- *     " " -> "_"); BOUND ORACLE: tail_count(args) equals the reference count,
+ *     " " / "[" -> "_"; also the byte after leading spaces); BOUND ORACLE: tail_count(args) equals the reference count,
  *     tail_count of any suffix equals the suffix reference, nspans never
  *     exceeds capacity, and an overflowed array's allocation is exactly
  *     capacity * sizeof(span) with nspans == capacity (the computed size).
  *     With a failing pool the result must be NGX_ERROR iff more than
  *     NGX_HTTP_CACHE_TURBO_ARGS_MAX pairs exist, NGX_OK otherwise.
+ *   argument names: qs_name_eq(span name, needle) equals the reference for
+ *     every span and every kNeedles[] entry (percent and "+" decoding, spaces
+ *     in front dropped).
  *   cookie index: pair count, every name/value pointer+length and the bare
  *     flag equal the reference, with every duplicate kept in header order; an
  *     expanded array's allocation is exactly cap * sizeof(pair). With a
  *     failing pool the result must be NGX_ERROR iff more than 16 pairs exist.
- *   cookie_index_find: a name yields the value of its first occurrence.
+ *   cookie_index_next: a name yields its first exact occurrence, then every
+ *     other spelling PHP reads as that name, in header order.
+ *   cookie_ac_scan_names: a held needle occurs in a changed name as PHP reads
+ *     it, a needle ending in "=" also before the first "[".
  *   cookie_ac_scan_one: equals "any held needle occurs before the first NUL"
  *     (or 1 for a non-empty value when the empty needle is held), and 0 for
  *     NULL data, zero length and an empty automaton.
@@ -83,7 +91,8 @@
 #define NO_VALUE      ((size_t) -1)
 
 static const char *const kNeedles[] = {
-    "wordpress_logged_in_", "wp-settings-", "PHPSESSID", "_u", "sid", "a;b"
+    "wordpress_logged_in_", "wp-settings-", "PHPSESSID", "_u", "sid", "a;b",
+    "sid="
 };
 #define NNEEDLES  (sizeof(kNeedles) / sizeof(kNeedles[0]))
 
@@ -186,10 +195,55 @@ ref_first(const u_char *p, size_t a, size_t ne)
     if (c == '+' && !decoded) {
         return '_';
     }
-    if (c == '.' || c == ' ') {
+    if (c == '.' || c == ' ' || c == '[') {
         return '_';
     }
     return c;
+}
+
+/* Where the name starts once the spaces PHP drops are gone. */
+static size_t
+ref_unspaced(const u_char *p, size_t a, size_t ne)
+{
+    while (a < ne) {
+        if (p[a] == ' ' || p[a] == '+') {
+            a++;
+        } else if (ne - a >= 3 && memcmp(p + a, "%20", 3) == 0) {
+            a += 3;
+        } else {
+            break;
+        }
+    }
+    return a;
+}
+
+static int ref_php_name(const u_char *d, size_t m, const u_char *nm, size_t n);
+
+/* Does the argument name p[a..ne), once percent decoded, read as nm? */
+static int
+ref_arg_name(const u_char *p, size_t a, size_t ne, const char *nm)
+{
+    u_char  *d = malloc(ne - a + 1);
+    size_t   m = 0;
+    int      same;
+
+    if (d == NULL) {
+        abort();
+    }
+    while (a < ne) {
+        if (p[a] == '%' && ne - a >= 3 && ref_hex(p[a + 1]) >= 0
+            && ref_hex(p[a + 2]) >= 0)
+        {
+            d[m++] = (u_char) ((ref_hex(p[a + 1]) << 4) | ref_hex(p[a + 2]));
+            a += 3;
+        } else {
+            d[m++] = (p[a] == '+') ? ' ' : p[a];
+            a++;
+        }
+    }
+    same = ref_php_name(d, m, (const u_char *) nm, strlen(nm));
+    free(d);
+    return same;
 }
 
 static void
@@ -201,7 +255,7 @@ check_args(const uint8_t *src, size_t n, int pool_fail, unsigned sel)
     u_char                          *buf;
     ref_span_t                      *ref;
     unsigned char                    first[256];
-    size_t                           cnt, i, k, alloc_bytes;
+    size_t                           cnt, i, j, k, alloc_bytes;
     ngx_int_t                        rc;
 
     buf = dup_exact(src, n);
@@ -289,10 +343,27 @@ check_args(const uint8_t *src, size_t n, int pool_fail, unsigned sel)
     for (i = 0; i < cnt; i++) {
         if (ref[i].a < ref[i].ne) {
             first[ref_first(buf, ref[i].a, ref[i].ne)] = 1;
+            k = ref_unspaced(buf, ref[i].a, ref[i].ne);
+            if (k < ref[i].ne) {
+                first[ref_first(buf, k, ref[i].ne)] = 1;
+            }
         }
     }
     if (memcmp(first, ap.name_first, sizeof(first)) != 0) {
         FAIL("argparse_build name_first set differs from the reference");
+    }
+
+    for (i = 0; i < cnt; i++) {
+        k = ref_unspaced(buf, ref[i].a, ref[i].ne);
+        for (j = 0; j < NNEEDLES; j++) {
+            if (ngx_http_cache_turbo_qs_name_eq(ap.spans[i].name_start,
+                    ap.spans[i].name_end, kNeedles[j], strlen(kNeedles[j]))
+                != (ref_arg_name(buf, ref[i].a, ref[i].ne, kNeedles[j])
+                    || ref_arg_name(buf, k, ref[i].ne, kNeedles[j])))
+            {
+                FAIL("qs_name_eq differs from the reference");
+            }
+        }
     }
 
 done:
@@ -308,7 +379,50 @@ typedef struct {
     size_t  noff, nlen;
     size_t  voff, vlen;
     int     bare;
+    size_t  rawlen;     /* name up to "=", spaces in front of it kept */
 } ref_pair_t;
+
+static int
+ref_isspace(int c)
+{
+    return c == ' ' || (c >= 9 && c <= 13);
+}
+
+static int
+ref_special(const u_char *p, size_t n)
+{
+    size_t  i;
+
+    for (i = 0; i < n; i++) {
+        if (p[i] <= ' ' || p[i] == '.' || p[i] == '[') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int
+ref_fold(int c)
+{
+    return (c == '.' || c == ' ' || c == '[') ? '_' : c;
+}
+
+/* Does PHP, in either reading of "[", see the cookie name d[0..m) as nm? */
+static int
+ref_php_name(const u_char *d, size_t m, const u_char *nm, size_t n)
+{
+    size_t  i;
+
+    if (m < n) {
+        return 0;
+    }
+    for (i = 0; i < n; i++) {
+        if (d[i] != nm[i] && (d[i] == 0 || ref_fold(d[i]) != ref_fold(nm[i]))) {
+            return 0;
+        }
+    }
+    return m == n || d[n] == '[' || d[n] == 0;
+}
 
 /* strncmp-equal over exactly nlen bytes: a shared NUL ends the comparison. */
 static int
@@ -328,6 +442,21 @@ ref_nameq(const u_char *a, size_t na, const u_char *b, size_t nb)
         }
     }
     return 1;
+}
+
+/* Length of the pair at "off" without the blanks behind it. */
+static size_t
+plen_of(const u_char *p, size_t n, size_t off)
+{
+    size_t  e = off;
+
+    while (e < n && p[e] != ';') {
+        e++;
+    }
+    while (e > off && is_ows(p[e - 1])) {
+        e--;
+    }
+    return e - off;
 }
 
 static void
@@ -400,6 +529,7 @@ check_index(u_char *const *hv, const size_t *hl, size_t nh, int pool_fail)
             ref[nref].voff = v;
             ref[nref].vlen = (eq == NO_VALUE) ? 0 : e - v;
             ref[nref].bare = (eq == NO_VALUE);
+            ref[nref].rawlen = (eq == NO_VALUE) ? nl : eq - a;
             nref++;
         }
     }
@@ -456,6 +586,14 @@ check_index(u_char *const *hv, const size_t *hl, size_t nh, int pool_fail)
         if ((int) pr->bare != ref[i].bare) {
             FAIL("cookie index bare flag differs from the reference");
         }
+        if ((int) pr->special
+            != ref_special(base + ref[i].noff,
+                           ref[i].bare ? plen_of(base, hl[ref[i].hdr],
+                                                 ref[i].noff)
+                                       : ref[i].rawlen))
+        {
+            FAIL("cookie index special flag differs from the reference");
+        }
         /* Touch the bytes: an off-by-one in a bound only shows when read. */
         for (j = 0; j < pr->name.len; j++) {
             sink = (u_char) (sink ^ pr->name.data[j]);
@@ -467,20 +605,54 @@ check_index(u_char *const *hv, const size_t *hl, size_t nh, int pool_fail)
     (void) sink;
 
     for (i = 0; i < nref && i < FIND_NAMES; i++) {
-        ngx_str_t  name = idx.pairs[i].name, val;
+        ngx_str_t                             name = idx.pairs[i].name;
+        ngx_str_t                             got_name, got_val;
+        ngx_http_cache_turbo_cookie_cursor_t  cur;
+        int                                   seen = 0;
 
-        for (j = 0; j < i; j++) {
-            if (ref_nameq(hv[ref[j].hdr] + ref[j].noff, ref[j].nlen,
-                          name.data, name.len))
+        memset(&cur, 0, sizeof(cur));
+
+        for (j = 0; j < nref; j++) {
+            const u_char  *pn = hv[ref[j].hdr] + ref[j].noff;
+            size_t         raw = ref[j].rawlen, s = 0;
+            int            same, special;
+
+            same = ref_nameq(pn, ref[j].nlen, name.data, name.len);
+            special = idx.pairs[j].special;
+
+            if (same && raw == ref[j].nlen) {
+                if (seen) {
+                    continue;           /* exact name: first one only */
+                }
+                seen = 1;
+
+            } else if (!same) {
+                if (!special && !ref_special(name.data, name.len)) {
+                    continue;
+                }
+                while (s < raw && ref_isspace(pn[s])) {
+                    s++;
+                }
+                if (!ref_php_name(pn + s, raw - s, name.data, name.len)) {
+                    continue;
+                }
+            }
+
+            if (ngx_http_cache_turbo_cookie_index_next(&idx, &name, &cur,
+                                                       &got_name, &got_val)
+                    != 1
+                || got_name.data != pn || got_name.len != raw
+                || got_val.data != hv[ref[j].hdr] + ref[j].voff
+                || got_val.len != ref[j].vlen)
             {
-                break;                  /* first occurrence wins */
+                FAIL("cookie_index_next differs from the reference");
             }
         }
-        if (ngx_http_cache_turbo_cookie_index_find(&idx, &name, &val) != 1
-            || val.data != hv[ref[j].hdr] + ref[j].voff
-            || val.len != ref[j].vlen)
+
+        if (ngx_http_cache_turbo_cookie_index_next(&idx, &name, &cur,
+                                                   &got_name, &got_val) != 0)
         {
-            FAIL("cookie_index_find did not return the first occurrence");
+            FAIL("cookie_index_next returned a cookie too many");
         }
     }
 
@@ -593,6 +765,80 @@ ref_ac(const u_char *p, size_t n, unsigned mask, int empty)
     return 0;
 }
 
+/* A held needle occurs in s, or in s followed by "=" when eq is set. */
+static int
+ref_ac_text(const u_char *s, size_t n, int eq, unsigned mask)
+{
+    size_t   i, nl, off, m = n + (eq ? 1 : 0);
+    u_char  *t = malloc(m ? m : 1);
+    int      found = 0;
+
+    if (t == NULL) {
+        abort();
+    }
+    for (i = 0; i < n; i++) {
+        t[i] = (u_char) ref_fold(s[i]);
+    }
+    if (eq) {
+        t[n] = '=';
+    }
+    for (i = 0; i < NNEEDLES && !found; i++) {
+        if (!(mask >> i & 1)) {
+            continue;
+        }
+        nl = strlen(kNeedles[i]);
+        for (off = 0; off + nl <= m; off++) {
+            if (memcmp(t + off, kNeedles[i], nl) == 0) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    free(t);
+    return found;
+}
+
+static int
+ref_ac_names(const u_char *p, size_t n, unsigned mask, int empty)
+{
+    size_t  pos = 0, q, len, k;
+    int     eq;
+
+    while (pos < n) {
+        while (pos < n && (p[pos] == ';' || ref_isspace(p[pos]))) {
+            pos++;
+        }
+        for (q = pos; q < n && p[q] != '=' && p[q] != ';'; q++) {
+            /* the name ends here */
+        }
+        if (ref_special(p + pos, q - pos)) {
+            eq = q < n && p[q] == '=';
+            for (len = 0; len < q - pos && p[pos + len] != 0; len++) {
+                /* a NUL ends it for PHP */
+            }
+            if (empty) {
+                if (len > 0 || eq) {
+                    return 1;
+                }
+            } else {
+                for (k = 0; k < len && p[pos + k] != '['; k++) {
+                    /* first "[" */
+                }
+                if (ref_ac_text(p + pos, len, 0, mask)
+                    || (eq && ref_ac_text(p + pos, len, 1, mask))
+                    || (k < len && ref_ac_text(p + pos, k, 1, mask)))
+                {
+                    return 1;
+                }
+            }
+        }
+        for (pos = q; pos < n && p[pos] != ';'; pos++) {
+            /* skip the value */
+        }
+    }
+    return 0;
+}
+
 static void
 check_ac(u_char *const *hv, const size_t *hl, size_t nh, unsigned mask,
     int empty, int no_nodes, int null_data)
@@ -616,6 +862,14 @@ check_ac(u_char *const *hv, const size_t *hl, size_t nh, unsigned mask,
                ? 0 : ref_ac(hv[h], hl[h], mask, empty);
         if (got != want) {
             FAIL("cookie_ac_scan_one differs from the reference");
+        }
+
+        got = ngx_http_cache_turbo_cookie_ac_scan_names(
+                  &ac, null_data ? NULL : hv[h], hl[h]);
+        want = (no_nodes || null_data || hl[h] == 0)
+               ? 0 : ref_ac_names(hv[h], hl[h], mask, empty);
+        if (got != want) {
+            FAIL("cookie_ac_scan_names differs from the reference");
         }
     }
     if (ngx_http_cache_turbo_cookie_ac_scan_one(&ac, NULL, 0) != 0) {

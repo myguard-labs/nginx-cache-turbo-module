@@ -379,18 +379,20 @@ ngx_http_cache_turbo_request_has_method_override(ngx_http_request_t *r)
             continue;
         }
 
+        /* "_" and "-" are one name to a CGI-style backend, and nginx passes
+         * "X_HTTP_Method_Override" on with underscores_in_headers on. */
         if ((h[i].key.len == sizeof("X-HTTP-Method-Override") - 1
-             && ngx_strncasecmp(h[i].key.data,
+             && ngx_http_cache_turbo_hdr_name_eq(h[i].key.data,
                     (u_char *) "X-HTTP-Method-Override",
-                    sizeof("X-HTTP-Method-Override") - 1) == 0)
+                    sizeof("X-HTTP-Method-Override") - 1))
             || (h[i].key.len == sizeof("X-Method-Override") - 1
-                && ngx_strncasecmp(h[i].key.data,
+                && ngx_http_cache_turbo_hdr_name_eq(h[i].key.data,
                     (u_char *) "X-Method-Override",
-                    sizeof("X-Method-Override") - 1) == 0)
+                    sizeof("X-Method-Override") - 1))
             || (h[i].key.len == sizeof("X-HTTP-Method") - 1
-                && ngx_strncasecmp(h[i].key.data,
+                && ngx_http_cache_turbo_hdr_name_eq(h[i].key.data,
                     (u_char *) "X-HTTP-Method",
-                    sizeof("X-HTTP-Method") - 1) == 0))
+                    sizeof("X-HTTP-Method") - 1)))
         {
             return 1;
         }

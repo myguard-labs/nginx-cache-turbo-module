@@ -23,9 +23,9 @@
  * read ngx_http_cache_turbo_loc_conf_t, which the fuzz shim does not model,
  * and they sat outside module.c's END marker before the split too.
  *
- * Export surface: six functions lose `static` because module.c still calls
- * them across the TU boundary (auto_skip, key_cookie, cookie_lookup,
- * bypass_uri_match, bypass_stale_uri_match, and hexval — which the hex-decode
+ * Export surface: five functions lose `static` because module.c still calls
+ * them across the TU boundary (auto_skip, cookie_lookup, bypass_uri_match,
+ * bypass_stale_uri_match, and hexval — which the hex-decode
  * helpers in module.c share, the reason the comment above hexval gives for it
  * living inside the FUZZ region). They are declared in
  * ngx_http_cache_turbo_internal.h. Everything else stays file-local static.
@@ -47,6 +47,108 @@
 
 
 /* >>> FUZZ-EXTRACT auto-classify BEGIN (ci/fuzz/extract_auto_classify.sh) <<< */
+/* One hex nibble -> 0..15, or -1 on a non-hex char. Lives inside the
+ * FUZZ-EXTRACT region because the query-string decoder below needs it; the
+ * hex-decode helpers further down share it. */
+ngx_int_t
+ngx_http_cache_turbo_hexval(u_char c)
+{
+    if (c >= '0' && c <= '9') { return c - '0'; }
+    if (c >= 'a' && c <= 'f') { return c - 'a' + 10; }
+    if (c >= 'A' && c <= 'F') { return c - 'A' + 10; }
+    return -1;
+}
+
+
+#if !defined(NGX_HTTP_CACHE_TURBO_FUZZ_SHIM_AUTO)
+/* PHP's isspace(): the bytes it drops in front of a cookie name. */
+static ngx_uint_t
+ngx_http_cache_turbo_is_space(u_char c)
+{
+    return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
+
+/* May a name with this byte have another name in PHP? Control bytes count:
+ * PHP drops some of them in front of a cookie name. */
+static ngx_uint_t
+ngx_http_cache_turbo_name_special(u_char c)
+{
+    return c <= ' ' || c == '.' || c == '[';
+}
+#endif /* !NGX_HTTP_CACHE_TURBO_FUZZ_SHIM_AUTO */
+
+
+/* The bytes PHP turns into "_" in a cookie or argument name. */
+static u_char
+ngx_http_cache_turbo_name_fold(u_char c)
+{
+    return (c == '.' || c == ' ' || c == '[') ? '_' : c;
+}
+
+
+/*
+ * Does the application see the name [p, end) as NEEDLE?
+ *
+ * PHP changes names before the application reads them
+ * (php_register_variable_ex): "." and " " become "_", "name[x]" is the array
+ * "name", a "[" that is never closed becomes "_", and a NUL ends the name. So
+ * "wordpress.logged_in_x" is a login cookie there and an unknown cookie in
+ * most other languages. The backend is not known here, so both readings of a
+ * name match, and so do both readings of "[" (the closing bracket is not
+ * looked for): a match too many costs a trip to the origin, a match too few
+ * stores a member's page.
+ *
+ * `arg` is set for an argument name, which is percent-decoded first. A literal
+ * "+" is a space there, a "%2B" stays a plus. A malformed escape is a plain
+ * "%". PHP does not decode cookie names.
+ *
+ * Leading spaces, which PHP drops, are the caller's. NEEDLE is folded too: a
+ * configured cookie name may hold a dot. Equal bytes never get that far, so
+ * an ordinary name costs one plain comparison.
+ */
+static ngx_int_t
+ngx_http_cache_turbo_name_eq(u_char *p, u_char *end, const char *needle,
+    size_t nlen, ngx_uint_t arg)
+{
+    size_t     i;
+    u_char     c;
+    ngx_int_t  hi, lo;
+
+    for (i = 0; p < end; i++) {
+
+        c = *p++;
+
+        if (arg) {
+            if (c == '%' && (size_t) (end - p) >= 2
+                && (hi = ngx_http_cache_turbo_hexval(p[0])) >= 0
+                && (lo = ngx_http_cache_turbo_hexval(p[1])) >= 0)
+            {
+                c = (u_char) ((hi << 4) | lo);
+                p += 2;
+
+            } else if (c == '+') {
+                c = ' ';
+            }
+        }
+
+        if (i == nlen) {
+            return c == '[' || c == '\0';
+        }
+
+        if (c != (u_char) needle[i]
+            && (c == '\0'
+                || ngx_http_cache_turbo_name_fold(c)
+                   != ngx_http_cache_turbo_name_fold((u_char) needle[i])))
+        {
+            return 0;
+        }
+    }
+
+    return i == nlen;
+}
+
+
 /*
  * S231-PERF-AUTOCLASSIFY: bounded Cookie substring classification. nginx's
  * default large_client_header_buffers size is 8 KiB, so a single accepted
@@ -333,6 +435,75 @@ ngx_http_cache_turbo_cookie_ac_scan_one(ngx_http_cache_turbo_cookie_ac_t *ac,
 
     return 0;
 }
+
+
+/*
+ * The same rules against the cookie NAMES as PHP reads them, for the names it
+ * changes (see ngx_http_cache_turbo_name_eq). The raw header was searched
+ * already, so a name without one of those bytes needs no second look, and a
+ * value is only skipped. A rule may end in "=": it then means the end of the
+ * name, which for "name[...]" is before the bracket.
+ */
+static ngx_int_t
+ngx_http_cache_turbo_cookie_ac_scan_names(
+    ngx_http_cache_turbo_cookie_ac_t *ac, u_char *data, size_t len)
+{
+    ngx_http_cache_turbo_cookie_ac_node_t  *n;
+    ngx_uint_t                              state, special, array;
+    u_char                                 *p, *q, *end;
+
+    if (ac->nodes == NULL || ac->nnodes == 0 || data == NULL || len == 0) {
+        return 0;
+    }
+
+    n = ac->nodes;
+    end = data + len;
+
+    for (p = data; p != NULL && p < end; p = memchr(p, ';', (size_t) (end - p))) {
+
+        while (p < end && (*p == ';' || ngx_http_cache_turbo_is_space(*p))) {
+            p++;
+        }
+
+        special = 0;
+        for (q = p; q < end && *q != '=' && *q != ';'; q++) {
+            special |= ngx_http_cache_turbo_name_special(*q);
+        }
+
+        if (!special) {
+            p = q;
+            continue;
+        }
+
+        state = 0;
+        array = 0;
+
+        for ( /* void */ ; p < q && *p != '\0'; p++) {
+            if (*p == '[' && !array) {
+                array = 1;
+                if (n[(ngx_uint_t) n[state].next['=']].match) {
+                    return 1;
+                }
+            }
+
+            state = (ngx_uint_t)
+                        n[state].next[ngx_http_cache_turbo_name_fold(*p)];
+            if (n[state].match) {
+                return 1;
+            }
+        }
+
+        if (q < end && *q == '='
+            && n[(ngx_uint_t) n[state].next['=']].match)
+        {
+            return 1;
+        }
+
+        p = q;
+    }
+
+    return 0;
+}
 #endif /* !NGX_HTTP_CACHE_TURBO_FUZZ_SHIM_AUTO */
 
 
@@ -362,7 +533,9 @@ ngx_http_cache_turbo_cookie_ac_match(ngx_http_request_t *r,
         ngx_atomic_fetch_add(&ngx_http_cache_turbo_test_cookie_scans, 1);
 #endif
         if (ngx_http_cache_turbo_cookie_ac_scan_one(ac, ck->value.data,
-                                                    ck->value.len))
+                                                    ck->value.len)
+            || ngx_http_cache_turbo_cookie_ac_scan_names(ac, ck->value.data,
+                                                         ck->value.len))
         {
             return 1;
         }
@@ -378,7 +551,10 @@ ngx_http_cache_turbo_cookie_ac_match(ngx_http_request_t *r,
         ngx_atomic_fetch_add(&ngx_http_cache_turbo_test_cookie_scans, 1);
 #endif
         if (ngx_http_cache_turbo_cookie_ac_scan_one(ac, ckp[i]->value.data,
-                                                    ckp[i]->value.len))
+                                                    ckp[i]->value.len)
+            || ngx_http_cache_turbo_cookie_ac_scan_names(ac,
+                                                         ckp[i]->value.data,
+                                                         ckp[i]->value.len))
         {
             return 1;
         }
@@ -814,7 +990,7 @@ ngx_http_cache_turbo_cookie_value(u_char *data, size_t len, const char *name,
 static ngx_int_t
 ngx_http_cache_turbo_cookie_index_add(ngx_http_request_t *r,
     ngx_http_cache_turbo_cookie_index_t *idx, u_char *name, size_t nlen,
-    u_char *value, size_t vlen, ngx_uint_t bare)
+    u_char *value, size_t vlen, ngx_uint_t bare, ngx_uint_t special)
 {
     ngx_http_cache_turbo_cookie_pair_t  *p, *expanded;
 
@@ -845,6 +1021,7 @@ ngx_http_cache_turbo_cookie_index_add(ngx_http_request_t *r,
     p->value.data = value;
     p->value.len = vlen;
     p->bare = bare ? 1 : 0;
+    p->special = special ? 1 : 0;
 
     return NGX_OK;
 }
@@ -854,8 +1031,9 @@ static ngx_int_t
 ngx_http_cache_turbo_cookie_index_parse_one(ngx_http_request_t *r,
     ngx_http_cache_turbo_cookie_index_t *idx, u_char *data, size_t len)
 {
-    u_char  *p, *end, *pair, *eq, *v;
-    size_t   plen, nlen;
+    u_char      *p, *end, *pair, *eq, *v;
+    size_t       plen, nlen;
+    ngx_uint_t   special;
 
     if (data == NULL || len == 0) {
         return NGX_OK;
@@ -885,9 +1063,12 @@ ngx_http_cache_turbo_cookie_index_parse_one(ngx_http_request_t *r,
             continue;
         }
 
-        eq = ngx_strlchr(pair, pair + plen, '=');
+        special = 0;
+        for (eq = pair; eq < pair + plen && *eq != '='; eq++) {
+            special |= ngx_http_cache_turbo_name_special(*eq);
+        }
 
-        if (eq == NULL) {
+        if (eq == pair + plen) {
             nlen = plen;
             while (nlen > 0
                    && (pair[nlen - 1] == ' ' || pair[nlen - 1] == '\t'))
@@ -896,7 +1077,7 @@ ngx_http_cache_turbo_cookie_index_parse_one(ngx_http_request_t *r,
             }
 
             if (ngx_http_cache_turbo_cookie_index_add(r, idx, pair, nlen,
-                                                      pair, 0, 1)
+                                                      pair, 0, 1, special)
                 != NGX_OK)
             {
                 return NGX_ERROR;
@@ -917,7 +1098,7 @@ ngx_http_cache_turbo_cookie_index_parse_one(ngx_http_request_t *r,
 
         if (ngx_http_cache_turbo_cookie_index_add(r, idx, pair, nlen, v,
                                                   (size_t) ((pair + plen) - v),
-                                                  0)
+                                                  0, special)
             != NGX_OK)
         {
             return NGX_ERROR;
@@ -989,42 +1170,120 @@ ngx_http_cache_turbo_cookie_index(ngx_http_request_t *r,
 }
 
 
-/* Value of the cookie with exactly this name; the first occurrence wins. */
+/*
+ * The next cookie that belongs in the cache key for this configured name; the
+ * caller zeroes *cur first. The first cookie with exactly this name is one, as
+ * in every request a browser sends. Every cookie with another spelling that
+ * PHP reads as this name is one too, under its own spelling: PHP makes the page
+ * from it, another backend does not, and with its own entry neither page is
+ * given to somebody else. Of a name sent twice PHP takes the first, but an
+ * array replaces a plain value, so all other spellings count.
+ */
 static ngx_int_t
-ngx_http_cache_turbo_cookie_index_find(
+ngx_http_cache_turbo_cookie_index_next(
     ngx_http_cache_turbo_cookie_index_t *idx, ngx_str_t *name,
+    ngx_http_cache_turbo_cookie_cursor_t *cur, ngx_str_t *name_out,
     ngx_str_t *val_out)
 {
-    ngx_http_cache_turbo_cookie_pair_t  *p;
-    ngx_uint_t                           i;
+    ngx_http_cache_turbo_cookie_pair_t  *p, *last;
+    ngx_uint_t                           same;
+    u_char                              *start, *end;
+    size_t                               i;
 
-    p = idx->pairs;
-    for (i = 0; i < idx->npairs; i++) {
-        if (p[i].name.len == name->len
-            && ngx_strncmp(p[i].name.data, name->data, name->len) == 0)
-        {
-            *val_out = p[i].value;
-            return 1;
+    if (cur->pos == 0) {
+        for (i = 0; i < name->len; i++) {
+            if (ngx_http_cache_turbo_name_special(name->data[i])) {
+                cur->special = 1;
+                break;
+            }
         }
+    }
+
+    last = idx->pairs + idx->npairs;
+
+    for (p = idx->pairs + cur->pos; p < last; p++) {
+
+        same = (p->name.len == name->len
+                && ngx_strncmp(p->name.data, name->data, name->len) == 0);
+
+        start = p->name.data;
+        end = start + p->name.len;
+
+        if (p->special && !p->bare) {
+            while (*end != '=') {
+                end++;                  /* "name =": PHP keeps the space */
+            }
+        }
+
+        if (same && end == start + p->name.len) {
+            if (cur->seen) {
+                continue;
+            }
+
+            cur->seen = 1;
+
+        } else if (!same) {
+            if (!p->special && !cur->special) {
+                continue;
+            }
+
+            while (start < end && ngx_http_cache_turbo_is_space(*start)) {
+                start++;
+            }
+
+            if (!ngx_http_cache_turbo_name_eq(start, end,
+                                              (char *) name->data,
+                                              name->len, 0))
+            {
+                continue;
+            }
+        }
+
+        name_out->data = p->name.data;
+        name_out->len = (size_t) (end - p->name.data);
+        *val_out = p->value;
+        cur->pos = (ngx_uint_t) (p - idx->pairs) + 1;
+        return 1;
     }
 
     return 0;
 }
 
 
-/* 1 = found, 0 = absent, NGX_ERROR = the cookies could not be read. */
+/* Does this pair's name end in the rule's suffix? 1 = yes, NGX_DECLINED = yes,
+ * as a PHP array ("board_u[x]=2"), whose value the rule cannot judge. */
 static ngx_int_t
-ngx_http_cache_turbo_cookie_index_lookup(ngx_http_request_t *r,
-    ngx_http_cache_turbo_ctx_t *ctx, ngx_str_t *name, ngx_str_t *val_out)
+ngx_http_cache_turbo_cookie_suffix_match(
+    ngx_http_cache_turbo_cookie_pair_t *p, ngx_str_t *suffix)
 {
-    ngx_http_cache_turbo_cookie_index_t  *idx;
+    u_char  *end, *bracket;
 
-    idx = ngx_http_cache_turbo_cookie_index(r, ctx);
-    if (idx == NULL) {
-        return NGX_ERROR;
+    if (suffix->len == 0 || p->name.len < suffix->len) {
+        return 0;
     }
 
-    return ngx_http_cache_turbo_cookie_index_find(idx, name, val_out);
+    end = p->name.data + p->name.len;
+
+    if (ngx_strncmp(end - suffix->len, suffix->data, suffix->len) == 0) {
+        return 1;
+    }
+
+    if (!p->special) {
+        return 0;
+    }
+
+    bracket = ngx_strlchr(p->name.data, end, '[');
+
+    if (bracket != NULL
+        && (size_t) (bracket - p->name.data) >= suffix->len
+        && ngx_http_cache_turbo_name_eq(bracket - suffix->len, bracket,
+                                        (char *) suffix->data, suffix->len, 0))
+    {
+        return NGX_DECLINED;
+    }
+
+    return ngx_http_cache_turbo_name_eq(end - suffix->len, end,
+                                        (char *) suffix->data, suffix->len, 0);
 }
 
 
@@ -1042,6 +1301,7 @@ ngx_http_cache_turbo_cookie_pred_index_match(ngx_http_request_t *r,
     ngx_http_cache_turbo_cookie_pair_t        *p;
     ngx_http_cache_turbo_auto_cookie_pred_t   *pr;
     ngx_uint_t                                 i, j;
+    ngx_int_t                                  rc;
 
     if (preds == NULL || preds->nelts == 0) {
         return 0;
@@ -1058,18 +1318,14 @@ ngx_http_cache_turbo_cookie_pred_index_match(ngx_http_request_t *r,
 
     for (i = 0; i < idx->npairs; i++) {
         for (j = 0; j < preds->nelts; j++) {
-            if (pr[j].name_suffix.len == 0
-                || p[i].name.len < pr[j].name_suffix.len
-                || ngx_strncmp(p[i].name.data
-                               + (p[i].name.len - pr[j].name_suffix.len),
-                               pr[j].name_suffix.data,
-                               pr[j].name_suffix.len) != 0)
-            {
+            rc = ngx_http_cache_turbo_cookie_suffix_match(&p[i],
+                                                          &pr[j].name_suffix);
+            if (rc == 0) {
                 continue;
             }
 
-            if (p[i].bare) {
-                return 1;               /* matched name with no value */
+            if (p[i].bare || rc == NGX_DECLINED) {
+                return 1;               /* matched name with no usable value */
             }
 
             switch (pr[j].op) {
@@ -1213,66 +1469,33 @@ ngx_http_cache_turbo_uri_trie_match(ngx_http_cache_turbo_uri_node_t *root,
 #endif /* !NGX_HTTP_CACHE_TURBO_FUZZ_SHIM_AUTO */
 
 
-/* One hex nibble -> 0..15, or -1 on a non-hex char. Lives inside the
- * FUZZ-EXTRACT region because the query-string decoder below needs it; the
- * hex-decode helpers further down share it. */
-ngx_int_t
-ngx_http_cache_turbo_hexval(u_char c)
-{
-    if (c >= '0' && c <= '9') { return c - '0'; }
-    if (c >= 'a' && c <= 'f') { return c - 'a' + 10; }
-    if (c >= 'A' && c <= 'F') { return c - 'A' + 10; }
-    return -1;
-}
-
-
 /*
- * Compare one raw query-string span against a plain needle, percent-DECODING
- * the span as it goes.
+ * Compare one raw argument VALUE against a plain needle, percent-DECODING the
+ * value as it goes.
  *
- * The backend routes on the decoded query string: PHP's $_GET turns "%61ction"
- * into "action" and "log%69n" into "login", and every forum family in the
- * preset table routes that way. Comparing the raw bytes therefore misses a
- * request the backend treats as identical to one the classifier does catch, so
- * an over-encoded (or deliberately encoded) login/logout/PM URL is classified
- * cacheable and gets stored. Decoding as we compare needs no buffer and no
- * length cap, so a megabyte-long value costs one walk and nothing else.
+ * The backend routes on the decoded query string: PHP's $_GET turns "log%69n"
+ * into "login", and every forum family in the preset table routes that way.
+ * Comparing the raw bytes would miss a request the backend treats as identical
+ * to one the classifier does catch, and store it. Decoding as we compare needs
+ * no buffer and no length cap, so a megabyte-long value costs one walk and
+ * nothing else.
  *
  * Malformed escapes ("%", "%A", "%GG") compare as a literal '%' followed by
- * whatever follows it, which is how PHP's parser leaves them.
- *
- * `name` selects PHP's key mangling, and only argument NAMES get it. PHP builds
- * $_GET keys through php_register_variable_ex(), which rewrites '.' and ' ' to
- * '_' — a habit inherited from register_globals, where a key had to be a legal
- * variable name. So "%2ExfToken", "xf+Token" and "ips4.hasJS" all arrive at the
- * application as "_xfToken" / "xf_Token" / "ips4_hasJS", and a matcher that
- * only percent-decodes misses every one of them. Underscores are common in the
- * needles (_xfToken, api_key, ips4_theme, woocommerce_cart_hash), so this is
- * the same fail-open as the encoding case, one alphabet further out.
- *
- * A LITERAL '+' is a space here (form encoding), so it mangles to '_' too; a
- * percent-escaped one ("%2B") decodes to a real '+' and PHP leaves it alone, so
- * the two are tracked apart. PHP additionally strips leading spaces from a key,
- * which this does not — a leading space folds to '_' instead. That direction
- * over-matches (an unnecessary bypass, hit rate only) where the alternative
- * would under-match, which is a cached private page.
- *
- * VALUES are never mangled by PHP and are not mangled here. A '+' in a value
- * stays a '+': every needle value is a fixed route token with no space in it,
- * so no treatment of '+' can create or destroy a match.
+ * whatever follows it, which is how PHP's parser leaves them. A '+' stays a
+ * '+': every needle value is a fixed route token with no space in it, so no
+ * treatment of '+' can create or destroy a match.
  */
 static ngx_int_t
 ngx_http_cache_turbo_qs_eq(u_char *p, u_char *end, const char *needle,
-    size_t nlen, ngx_uint_t name)
+    size_t nlen)
 {
     size_t     i;
     u_char     c;
-    ngx_int_t  hi, lo, decoded;
+    ngx_int_t  hi, lo;
 
     for (i = 0; p < end; i++) {
 
         c = *p++;
-        decoded = 0;
 
         if (c == '%' && (size_t) (end - p) >= 2
             && (hi = ngx_http_cache_turbo_hexval(p[0])) >= 0
@@ -1280,16 +1503,6 @@ ngx_http_cache_turbo_qs_eq(u_char *p, u_char *end, const char *needle,
         {
             c = (u_char) ((hi << 4) | lo);
             p += 2;
-            decoded = 1;
-        }
-
-        if (name) {
-            if (c == '+' && !decoded) {
-                c = '_';                /* literal '+' is a space, and mangles */
-
-            } else if (c == '.' || c == ' ') {
-                c = '_';
-            }
         }
 
         if (i >= nlen || c != (u_char) needle[i]) {
@@ -1298,6 +1511,58 @@ ngx_http_cache_turbo_qs_eq(u_char *p, u_char *end, const char *needle,
     }
 
     return i == nlen;
+}
+
+
+/* The argument name without the spaces in front, which PHP drops. */
+static u_char *
+ngx_http_cache_turbo_qs_skip_spaces(u_char *p, u_char *end)
+{
+    while (p < end) {
+        if (*p == ' ' || *p == '+') {
+            p++;
+
+        } else if (end - p >= 3 && p[0] == '%' && p[1] == '2'
+                   && p[2] == '0')
+        {
+            p += 3;
+
+        } else {
+            break;
+        }
+    }
+
+    return p;
+}
+
+
+/* Is this argument the one NEEDLE names, with or without the spaces PHP drops
+ * in front of it? */
+static ngx_int_t
+ngx_http_cache_turbo_qs_name_eq(u_char *p, u_char *end, const char *needle,
+    size_t nlen)
+{
+    u_char  *start, c;
+
+    /* Most names already differ in the first byte. */
+    if (p < end && nlen > 0) {
+        c = *p;
+        if (c != (u_char) needle[0] && c != '%' && c != '+' && c != ' '
+            && ngx_http_cache_turbo_name_fold(c)
+               != ngx_http_cache_turbo_name_fold((u_char) needle[0]))
+        {
+            return 0;
+        }
+    }
+
+    if (ngx_http_cache_turbo_name_eq(p, end, needle, nlen, 1)) {
+        return 1;
+    }
+
+    start = ngx_http_cache_turbo_qs_skip_spaces(p, end);
+
+    return start != p
+           && ngx_http_cache_turbo_name_eq(start, end, needle, nlen, 1);
 }
 
 
@@ -1326,30 +1591,31 @@ ngx_http_cache_turbo_qs_eq(u_char *p, u_char *end, const char *needle,
  *
  * A SECOND, independent first-byte presence set is built in the same pass,
  * keyed on each argument NAME's MANGLED first byte (the byte
- * ngx_http_cache_turbo_qs_eq() would compare at i=0), not the raw query-string
+ * ngx_http_cache_turbo_qs_name_eq() would compare at i=0), not the raw query-string
  * byte -- raw bytes would be WRONG here, unlike the cookie half's bitset:
- * qs_eq() percent-decodes and, for NAMES, folds '+' (literal, not %2B), '.'
- * and ' ' all to '_'. A raw-byte set built over r->args would therefore MISS
+ * qs_name_eq() percent-decodes and folds '+' (literal, not %2B), '.', ' ' and
+ * '[' all to '_', and tries the name without its leading spaces as well. A
+ * raw-byte set built over r->args would therefore MISS
  * '_'-needle matches spelled ".xfToken", "+xfToken", " xfToken", "%5FxfToken"
  * or "%2ExfToken" -- a fail-open that caches a private response. Folding the
- * first byte the same way qs_eq() would is what keeps the set sound.
+ * first byte the same way qs_name_eq() would is what keeps the set sound.
  *
- * PROOF this cannot fail open: if qs_eq(name_span, needle) returns 1 for some
+ * PROOF this cannot fail open: if qs_name_eq(name_span, needle) returns 1 for some
  * pair, then by construction (the `i >= nlen || c != (u_char) needle[i]`
- * check at i=0, which qs_eq() performs BEFORE any later byte) the span's
- * first byte, decoded and name-mangled exactly as qs_eq() does it, equals
+ * check at i=0, which qs_name_eq() performs BEFORE any later byte) the span's
+ * first byte, decoded and name-mangled exactly as qs_name_eq() does it, equals
  * needle[0]. The set below is built by applying that identical decode+mangle
  * step to every recorded name span's first byte and setting its bit, so
  * needle[0]'s bit is set whenever any span could have matched it -- the set
  * is a superset of "needles reachable by some span", never a subset. A
  * needle is skipped only when its first byte's bit is ABSENT, i.e. only when
- * no recorded span's mangled first byte can equal it, i.e. only when qs_eq()
+ * no recorded span's mangled first byte can equal it, i.e. only when qs_name_eq()
  * was certain to return 0 for every span against that needle. This holds
  * per-occurrence: with a repeated name ("action=profile&action=logout") both
  * spans are recorded and both contribute their (identical) first byte, so
  * repetition cannot suppress a bit either.
  *
- * nlen == 0 is guarded explicitly (skip is never applied) since qs_eq() with
+ * nlen == 0 is guarded explicitly (skip is never applied) since qs_name_eq() with
  * an empty needle has no i=0 byte to compare and the "first byte" concept is
  * undefined; every real needle in the registry is a nonempty literal, so this
  * is defence, not a live path.
@@ -1380,7 +1646,7 @@ typedef struct {
 
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
     && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
-/* Test-only observable: counts qs_eq() NAME comparisons actually performed
+/* Test-only observable: counts argument NAME comparisons actually performed
  * by arg_match() across the whole request, mirroring the cookie half's
  * ngx_http_cache_turbo_test_cookie_scans counter -- a COUNTER oracle, never a
  * wall-clock timing band. Process-global; tests read a DELTA, never an
@@ -1390,35 +1656,28 @@ typedef struct {
 ngx_atomic_uint_t  ngx_http_cache_turbo_test_arg_scans = 0;
 #endif
 
-/* Fold one raw (possibly percent-encoded) first byte the same way qs_eq()
- * would at i=0 for a NAME span: decode a valid %HH escape first, then apply
- * the name-mangling rule (literal '+' -> '_', '.' -> '_', ' ' -> '_'). `p`
- * must have at least one byte remaining (p < end checked by the caller). */
+/* The first byte of an argument name as ngx_http_cache_turbo_name_eq() compares
+ * it: percent-decoded and folded. `p` must have at least one byte (p < end
+ * checked by the caller). */
 static u_char
 ngx_http_cache_turbo_qs_first_mangled(u_char *p, u_char *end)
 {
     u_char     c;
-    ngx_int_t  hi, lo, decoded;
+    ngx_int_t  hi, lo;
 
     c = *p++;
-    decoded = 0;
 
     if (c == '%' && (size_t) (end - p) >= 2
         && (hi = ngx_http_cache_turbo_hexval(p[0])) >= 0
         && (lo = ngx_http_cache_turbo_hexval(p[1])) >= 0)
     {
         c = (u_char) ((hi << 4) | lo);
-        decoded = 1;
+
+    } else if (c == '+') {
+        c = ' ';
     }
 
-    if (c == '+' && !decoded) {
-        c = '_';
-
-    } else if (c == '.' || c == ' ') {
-        c = '_';
-    }
-
-    return c;
+    return ngx_http_cache_turbo_name_fold(c);
 }
 
 /* Count non-empty pairs in [p,end). Used only after the inline span array
@@ -1545,16 +1804,24 @@ ngx_http_cache_turbo_argparse_build(ngx_http_request_t *r,
 
         ap->nspans++;
 
-        /* Union this name's mangled first byte. nlen == 0 (an empty name,
-         * "?=x" or "?&=x&") has no first byte to fold -- leave the set
-         * untouched for it; qs_eq() against a nonempty needle already
-         * returns 0 for an empty span via the `i >= nlen` check, so no
-         * needle can legitimately match it and there is nothing to protect
-         * by adding a bit here. */
-        if (pair < ((eq != NULL) ? eq : pend)) {
-            b = ngx_http_cache_turbo_qs_first_mangled(pair,
-                                                       (eq != NULL) ? eq : pend);
+        /* Union this name's folded first byte, and that of the name without
+         * the spaces PHP drops. An empty name has no first byte and matches no
+         * needle, so it adds nothing to the set. */
+        pend = ap->spans[ap->nspans - 1].name_end;
+
+        if (pair < pend) {
+            b = ngx_http_cache_turbo_qs_first_mangled(pair, pend);
             ap->name_first[(u_char) b] = 1;
+
+            if (*pair != ' ' && *pair != '+' && *pair != '%') {
+                continue;               /* no spaces in front */
+            }
+
+            pair = ngx_http_cache_turbo_qs_skip_spaces(pair, pend);
+            if (pair < pend) {
+                b = ngx_http_cache_turbo_qs_first_mangled(pair, pend);
+                ap->name_first[(u_char) b] = 1;
+            }
         }
     }
 
@@ -1592,7 +1859,7 @@ ngx_http_cache_turbo_argparse_build(ngx_http_request_t *r,
  * S231-PERF-AUTOCLASSIFY: `ap` is the request's complete pre-parsed span array
  * (see the builder above). A needle is skipped only when its first byte is
  * absent from ap->name_first[] -- see the byteset builder's proof for why that
- * cannot skip a needle qs_eq() would have matched.
+ * cannot skip a needle qs_name_eq() would have matched.
  */
 #if defined(NGX_HTTP_CACHE_TURBO_FUZZ_SHIM_AUTO)
 static ngx_int_t
@@ -1614,8 +1881,8 @@ ngx_http_cache_turbo_arg_match(const ngx_http_cache_turbo_argparse_t *ap,
         ngx_atomic_fetch_add(&ngx_http_cache_turbo_test_arg_scans, 1);
 #endif
 
-        if (!ngx_http_cache_turbo_qs_eq(sp->name_start, sp->name_end,
-                                         name, nlen, 1))
+        if (!ngx_http_cache_turbo_qs_name_eq(sp->name_start, sp->name_end,
+                                              name, nlen))
         {
             continue;
         }
@@ -1633,7 +1900,7 @@ ngx_http_cache_turbo_arg_match(const ngx_http_cache_turbo_argparse_t *ap,
         }
 
         if (ngx_http_cache_turbo_qs_eq(sp->value_start, sp->value_end,
-                                        value, vlen, 0))
+                                        value, vlen))
         {
             return 1;
         }
@@ -1674,9 +1941,9 @@ ngx_http_cache_turbo_arg_rules_match(const ngx_http_cache_turbo_argparse_t *ap,
             ngx_atomic_fetch_add(&ngx_http_cache_turbo_test_arg_scans, 1);
 #endif
 
-            if (!ngx_http_cache_turbo_qs_eq(sp->name_start, sp->name_end,
-                                            (char *) ar[j].name.data,
-                                            ar[j].name.len, 1))
+            if (!ngx_http_cache_turbo_qs_name_eq(sp->name_start, sp->name_end,
+                                                 (char *) ar[j].name.data,
+                                                 ar[j].name.len))
             {
                 continue;
             }
@@ -1691,7 +1958,7 @@ ngx_http_cache_turbo_arg_rules_match(const ngx_http_cache_turbo_argparse_t *ap,
 
             if (ngx_http_cache_turbo_qs_eq(sp->value_start, sp->value_end,
                                            (char *) ar[j].value.data,
-                                           ar[j].value.len, 0))
+                                           ar[j].value.len))
             {
                 return 1;
             }
@@ -2027,7 +2294,7 @@ ngx_http_cache_turbo_key_cookie(ngx_http_request_t *r,
 /* Header-name equality for the preset tier: ASCII case-insensitive, and '_'
  * equal to '-' (see ngx_http_cache_turbo_auto_header_present). The caller
  * has already matched the lengths. */
-static ngx_uint_t
+ngx_uint_t
 ngx_http_cache_turbo_hdr_name_eq(u_char *a, u_char *b, size_t n)
 {
     u_char  c1, c2;
@@ -2550,69 +2817,6 @@ ngx_http_cache_turbo_compile_auto_presets(ngx_conf_t *cf,
 
 
 /*
- * Look the request's key cookie up across EVERY Cookie header. A client may
- * legally split its cookies over several Cookie headers, and Magento's own VCL
- * runs std.collect(req.http.Cookie) before it looks — without that, a request
- * that carries a decoy in the first header and the real cookie in the second
- * would key on the decoy, i.e. an attacker could CHOOSE which cache bucket to
- * read from or write to. Every header is scanned; the FIRST occurrence of the
- * name wins, which is the same rule a browser's own single header would give.
- *
- * This is an ITERATOR, not a single lookup. A preset may declare several key
- * cookies (and several presets may be enabled at once); returning only the
- * first present one made every cookie behind it dead — the key ignored it, so
- * two requests that differ only in that cookie shared an entry, which is the
- * cache leak the key cookie exists to prevent. The caller drives it to
- * exhaustion and folds EVERY present cookie into the key.
- *
- * *cursor must be 0 on the first call and is carried unchanged between calls;
- * it is the index (over the flattened enabled-preset x key-cookie sequence) of
- * the next candidate to examine. The sequence is walked from the start each
- * call — it is at most a dozen entries, and this keeps the iterator a pure
- * function of (request, presets, cursor).
- *
- * *name_out is set to the matched preset name so the key can record WHICH cookie
- * produced the value (two presets with key cookies must not produce the same key
- * suffix from different cookies). Returns 1 when a key cookie was found, 0 when
- * there are no more, and NGX_ERROR when the cookies could not be read; the
- * caller must then not build a key.
- */
-ngx_int_t
-ngx_http_cache_turbo_key_cookie(ngx_http_request_t *r,
-    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
-    ngx_uint_t *cursor, ngx_str_t *name_out, ngx_str_t *val_out)
-{
-    ngx_int_t    rc;
-    ngx_str_t   *names;
-    ngx_uint_t   i;
-
-    if (clcf->auto_key_cookies == NULL || clcf->auto_key_cookies->nelts == 0) {
-        *cursor = 0;
-        return 0;
-    }
-
-    names = clcf->auto_key_cookies->elts;
-
-    for (i = *cursor; i < clcf->auto_key_cookies->nelts; i++) {
-        rc = ngx_http_cache_turbo_cookie_index_lookup(r, ctx, &names[i],
-                                                      val_out);
-        if (rc == NGX_ERROR) {
-            return NGX_ERROR;
-        }
-
-        if (rc == 1) {
-            *name_out = names[i];
-            *cursor = i + 1;
-            return 1;
-        }
-    }
-
-    *cursor = clcf->auto_key_cookies->nelts;
-    return 0;
-}
-
-
-/*
  * DIY manual URI bypass (cache_turbo_bypass_uri). Returns 1 when r->uri matches
  * any configured prefix on a path-segment boundary, using the SAME matcher the
  * presets use (ngx_http_cache_turbo_uri_prefix) — so an app we ship no preset
@@ -2677,20 +2881,28 @@ ngx_http_cache_turbo_bypass_stale_uri_match(ngx_http_request_t *r,
 
 
 /*
- * Config-driven cookie lookup for cache_turbo_key_cookie: find NAME's value
- * across EVERY Cookie header (same all-headers scan and first-occurrence-wins
- * rule as ngx_http_cache_turbo_key_cookie for the presets, and the same reason
- * — an attacker must not hide the real cookie in a second header to pick a
- * bucket). NAME comes from config (an ngx_str_t) rather than the preset's
- * NUL-terminated C string, so it is matched by explicit length. Returns 1 and
- * fills *val_out when found, 0 when absent, and NGX_ERROR when the cookies
- * could not be read; the caller must then not build a key.
+ * The next cookie that belongs in the cache key for the configured NAME, over
+ * every Cookie header (see ngx_http_cache_turbo_cookie_index_next); *cur is
+ * zeroed before the first call. The caller must take them all: a cookie the key
+ * ignores is one two users can differ in while they share an entry. Returns 1
+ * and fills *name_out and *val_out, 0 when there are no more, and NGX_ERROR
+ * when the cookies could not be read; the caller must then not build a key.
  */
 ngx_int_t
 ngx_http_cache_turbo_cookie_lookup(ngx_http_request_t *r,
-    ngx_http_cache_turbo_ctx_t *ctx, ngx_str_t *name, ngx_str_t *val_out)
+    ngx_http_cache_turbo_ctx_t *ctx, ngx_str_t *name,
+    ngx_http_cache_turbo_cookie_cursor_t *cur, ngx_str_t *name_out,
+    ngx_str_t *val_out)
 {
-    return ngx_http_cache_turbo_cookie_index_lookup(r, ctx, name, val_out);
+    ngx_http_cache_turbo_cookie_index_t  *idx;
+
+    idx = ngx_http_cache_turbo_cookie_index(r, ctx);
+    if (idx == NULL) {
+        return NGX_ERROR;
+    }
+
+    return ngx_http_cache_turbo_cookie_index_next(idx, name, cur, name_out,
+                                                  val_out);
 }
 
 #pragma GCC visibility pop
