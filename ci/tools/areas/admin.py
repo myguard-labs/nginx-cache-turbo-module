@@ -5875,7 +5875,8 @@ def test_warm_crawl_lifecycle(ng: Nginx) -> None:
             except OSError:
                 return
 
-    threading.Thread(target=accept, daemon=True).start()
+    acceptor = threading.Thread(target=accept, daemon=True)
+    acceptor.start()
 
     def t8(node):
         assert node.wait(lambda: len(held) == 1, 10), "T8: page never in flight"
@@ -5892,9 +5893,14 @@ def test_warm_crawl_lifecycle(ng: Nginx) -> None:
                 t8, front_extra="        location = /p/slow "
                 f"{{ proxy_pass http://127.0.0.1:{hold_port}; }}\n")
     finally:
+        # close() alone does not wake accept(), and the port would stay in
+        # use for the next test
+        server.shutdown(socket.SHUT_RDWR)
+        acceptor.join(5)
         server.close()
         for conn in held:
             conn.close()
+    assert not acceptor.is_alive(), "T8: the holding server did not stop"
 
 
 def test_warm_crawl_shared_rate(ng: Nginx) -> None:
