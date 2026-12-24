@@ -405,6 +405,27 @@ def _step_base(step: dict, job_base: int | None) -> int | None:
     return int(value) if value.isdigit() else None
 
 
+def _nginx_ports(node: dict) -> list[tuple[str | None, int | None]]:
+    """(TEST_NGINX_PORT, TEST_BASE_PORT) in force, per step with prove or a port."""
+    env = node.get("env")
+    job_env = env if isinstance(env, dict) else {}
+    job_base = _step_base(node, None)
+    values = []
+    for step in node.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        env = step.get("env")
+        step_env = env if isinstance(env, dict) else {}
+        run = str(step.get("run") or "")
+        # A step that names the port is judged however it spells prove.
+        if ("TEST_NGINX_PORT" not in step_env
+                and not PROVE_RE.search(re.sub(r"(?m)^\s*#.*", "", run))):
+            continue
+        port = step_env.get("TEST_NGINX_PORT", job_env.get("TEST_NGINX_PORT"))
+        values.append((None if port is None else str(port), _step_base(step, job_base)))
+    return values
+
+
 def _job_bands(where: str, node: dict) -> tuple[dict[int, int], list[str]]:
     """{base: group count} of one job, and what is wrong with its sharded bands."""
     env = node.get("env")
@@ -506,7 +527,6 @@ def check_ports() -> int:
             if not declared:
                 continue
 
-            port = declared.group(1)
             groups, band_errors = _job_bands(where, node)
             errors += band_errors
             banded += 1
@@ -527,17 +547,19 @@ def check_ports() -> int:
             # bind 1984. Distinct from the driver case only in which variable
             # carries the value: there it is an argument, here an env var.
             if PROVE_RE.search(body):
-                nginx_port = re.search(
-                    r"(?m)^\s*TEST_NGINX_PORT:\s*[\"']?([^\"'\n]+)", body
-                )
+                # Every prove step is judged: its own env wins over the job
+                # env, and a step with neither binds the 1984 default.
+                values = _nginx_ports(node)
                 # Either spelling is correct: an expression referring to the
                 # band, or the literal band value. What matters is that the
                 # number prove binds is the one this job declared -- a
                 # TEST_NGINX_PORT naming some OTHER port is the same defect as
                 # not setting it at all.
-                wired = nginx_port is not None and (
-                    "TEST_BASE_PORT" in nginx_port.group(1)
-                    or nginx_port.group(1).strip() == port
+                wired = all(
+                    value is not None and (
+                        "TEST_BASE_PORT" in value
+                        or value.strip() in ({str(base)} if base else {str(b) for b in groups}))
+                    for value, base in values
                 )
                 # RETARGET (adoption step 32): TEST_NGINX_RANDOMIZE is the one
                 # case where a runtime-bearing job legitimately does NOT bind
