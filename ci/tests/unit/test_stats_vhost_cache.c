@@ -172,6 +172,9 @@ static ngx_int_t ngx_http_cache_turbo_after_xaccel(ngx_http_request_t *r)
 static ngx_int_t refusal_result = NGX_OK;
 static ngx_int_t ngx_http_cache_turbo_after_refusal(ngx_http_request_t *r)
 { (void) r; return refusal_result; }
+/* No request here is the crawler's. */
+static ngx_uint_t ngx_http_cache_turbo_crawled(ngx_http_request_t *r)
+{ (void) r; return 0; }
 static ngx_int_t ngx_http_cache_turbo_veto_request(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *c)
 { (void) r; (void) c; vetoes++; return veto_result; }

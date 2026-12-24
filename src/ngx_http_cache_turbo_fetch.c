@@ -842,11 +842,18 @@ ngx_http_cache_turbo_fetch_pick(ngx_http_cache_turbo_fetch_t *f,
 
 #define NGX_HTTP_CACHE_TURBO_FETCH_TAIL                                       \
     "\r\nUser-Agent: " NGX_HTTP_CACHE_TURBO_WARM_USER_AGENT                   \
-    "\r\nConnection: close\r\n\r\n"
+    "\r\nConnection: close\r\n"
 
 #define NGX_HTTP_CACHE_TURBO_FETCH_TAIL_LEN                                   \
     (sizeof(NGX_HTTP_CACHE_TURBO_FETCH_TAIL) - 1)
 
+#define NGX_HTTP_CACHE_TURBO_FETCH_MARK                                       \
+    NGX_HTTP_CACHE_TURBO_WARM_MARK_HEADER ": "
+
+#define NGX_HTTP_CACHE_TURBO_FETCH_MARK_LEN                                   \
+    (sizeof(NGX_HTTP_CACHE_TURBO_FETCH_MARK) - 1)
+
+/* The mark header goes last: the receiver looks for it there only. */
 static ngx_int_t
 ngx_http_cache_turbo_fetch_build(ngx_http_cache_turbo_fetch_t *f,
     ngx_http_cache_turbo_fetch_req_t *req)
@@ -855,7 +862,12 @@ ngx_http_cache_turbo_fetch_build(ngx_http_cache_turbo_fetch_t *f,
     size_t   len;
 
     len = sizeof("GET ") - 1 + req->uri.len + sizeof(" HTTP/1.1\r\nHost: ") - 1
-          + req->host.len + sizeof(NGX_HTTP_CACHE_TURBO_FETCH_TAIL) - 1;
+          + req->host.len + sizeof(NGX_HTTP_CACHE_TURBO_FETCH_TAIL) - 1
+          + 2;                                  /* the closing CRLF */
+
+    if (req->mark.len != 0) {
+        len += NGX_HTTP_CACHE_TURBO_FETCH_MARK_LEN + req->mark.len + 2;
+    }
 
     p = ngx_pnalloc(f->pool, len);
     if (p == NULL) {
@@ -868,8 +880,18 @@ ngx_http_cache_turbo_fetch_build(ngx_http_cache_turbo_fetch_t *f,
     p = ngx_cpymem(p, " HTTP/1.1\r\nHost: ",
                    sizeof(" HTTP/1.1\r\nHost: ") - 1);
     p = ngx_cpymem(p, req->host.data, req->host.len);
-    f->out_last = ngx_cpymem(p, NGX_HTTP_CACHE_TURBO_FETCH_TAIL,
-                             NGX_HTTP_CACHE_TURBO_FETCH_TAIL_LEN);
+    p = ngx_cpymem(p, NGX_HTTP_CACHE_TURBO_FETCH_TAIL,
+                   NGX_HTTP_CACHE_TURBO_FETCH_TAIL_LEN);
+    if (req->mark.len != 0) {
+        p = ngx_cpymem(p, NGX_HTTP_CACHE_TURBO_FETCH_MARK,
+                       NGX_HTTP_CACHE_TURBO_FETCH_MARK_LEN);
+        p = ngx_cpymem(p, req->mark.data, req->mark.len);
+        *p++ = CR;
+        *p++ = LF;
+    }
+    *p++ = CR;
+    *p++ = LF;
+    f->out_last = p;
 
     return NGX_OK;
 }

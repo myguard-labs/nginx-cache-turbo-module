@@ -651,6 +651,10 @@ typedef char ngx_http_cache_turbo_brk_probe_layout_assert
 #define NGX_HTTP_CACHE_TURBO_WARM_USER_AGENT                                   \
     "cache-turbo-warm (ngx_http_cache_turbo_module)"
 
+/* Last header of a crawled page's request. Its value is random and secret
+ * (ngx_http_cache_turbo_crawl.c); the receiving worker removes the header. */
+#define NGX_HTTP_CACHE_TURBO_WARM_MARK_HEADER  "X-Cache-Turbo-Warm-Mark"
+
 /* cache_turbo_warm_sitemap <path | same-host URL> (WS-DIRECTIVES), parsed by
  * ngx_http_cache_turbo_warm_sitemap() and judged against this server block's
  * server_name list / cache_turbo_warm_dir at merge time. */

@@ -5,8 +5,9 @@
  * Loopback warm fetch (WARM-SITEMAP, row WS-FETCH).
  *
  * Fetches one URL of a server block from that server's own listener, as an
- * anonymous client: "GET <uri> HTTP/1.1" with only Host, a fixed User-Agent
- * and "Connection: close". No cookie, authorization, Accept-Encoding or
+ * anonymous client: "GET <uri> HTTP/1.1" with only Host, a fixed User-Agent,
+ * "Connection: close" and, when req->mark is set, the crawler's mark header,
+ * which the receiving worker removes. No cookie, authorization, Accept-Encoding or
  * forwarded header is ever sent, and no redirect is followed. An http URL
  * uses the block's plain listeners only, an https URL its own "ssl"
  * listeners only (row WS-FETCH-TLS). Include it after
@@ -67,6 +68,8 @@ typedef struct {
     ngx_str_t                host;       /* literal Host value: host or
                                           * host:port */
     ngx_str_t                uri;        /* path[?query], starts with '/' */
+    ngx_str_t                mark;       /* value of the mark header; empty =
+                                          * send none */
     in_port_t                port;       /* preferred listener port; 0 =
                                           * scheme default */
     ngx_msec_t               timeout;    /* 0 = WARM_FETCH_TIMEOUT */

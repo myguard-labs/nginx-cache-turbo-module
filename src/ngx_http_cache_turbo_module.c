@@ -6134,6 +6134,12 @@ ngx_http_cache_turbo_init(ngx_conf_t *cf)
     }
     *h = ngx_http_cache_turbo_method_handler;
 
+    h = ngx_array_push(&cmcf->phases[NGX_HTTP_POST_READ_PHASE].handlers);
+    if (h == NULL) {
+        return NGX_ERROR;
+    }
+    *h = ngx_http_cache_turbo_crawl_mark_handler;
+
     /* The handlers of a phase run from the last one registered to the first.
      * final_handler belongs after try_files, which may still send the request
      * somewhere else, and before mirror, which must not copy a request that

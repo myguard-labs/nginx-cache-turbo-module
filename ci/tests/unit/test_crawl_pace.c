@@ -12,7 +12,9 @@
  * keeps its rate, the lowest rate of the running crawls counts, a slow page
  * holds up only its own sitemap), boundary (rounding, a clock that moved, a
  * counter that wraps), negative (a new cycle starts inside the gap of the
- * old one, a superseded or exiting worker sends nothing more).
+ * old one, a superseded or exiting worker sends nothing more). The mark of a
+ * page request: sent with pages only; the handler takes it off the header
+ * list and accepts the exact value alone.
  *
  *   make -C ci/tests/unit check-crawl-pace   (needs a configured nginx tree)
  */
@@ -106,6 +108,8 @@ static ngx_uint_t                         nsites;
 static struct {
     ngx_msec_t   at;
     ngx_uint_t   site;
+    ngx_uint_t   collect;
+    size_t       mark_len;
 } starts[MAX_STARTS];
 static ngx_uint_t                         nstarts;
 
@@ -128,6 +132,8 @@ ngx_http_cache_turbo_fetch_start(ngx_http_core_srv_conf_t *cscf,
     }
 
     starts[nstarts].at = ngx_current_msec;
+    starts[nstarts].collect = req->collect;
+    starts[nstarts].mark_len = req->mark.len;
     starts[nstarts++].site = (ngx_uint_t) (s - sites);
     s->starts++;
     s->handler = handler;
@@ -554,6 +560,124 @@ test_exiting_sends_nothing(void)
 }
 
 
+/* ---- the mark of a page request --------------------------------------- */
+
+static u_char  test_mark[] = "0123456789abcdef0123456789abcdef";
+
+
+static void
+test_mark_sent_with_pages_only(void)
+{
+    ngx_uint_t  i;
+
+    setup("mark_sent_with_pages_only", 1, 100, 3);
+    ngx_memcpy(ngx_http_cache_turbo_crawl_mark.data, test_mark,
+               sizeof(test_mark) - 1);
+    ngx_http_cache_turbo_crawl_mark.len = sizeof(test_mark) - 1;
+    beat();
+    run_until(5000 + 5000);
+    CHECK(nstarts == 4, "setup: one sitemap and three pages");
+    for (i = 0; i < nstarts; i++) {
+        CHECK(starts[i].mark_len
+              == (starts[i].collect ? 0 : sizeof(test_mark) - 1),
+              "a sitemap request with a mark, or a page request without");
+    }
+    teardown();
+}
+
+
+/* A request with `before` other headers and then name: value. Returns
+ * whether it counts as crawled; *left is the header count afterwards. */
+static ngx_uint_t
+mark_request(ngx_uint_t before, const char *name, const char *value,
+    ngx_uint_t *left)
+{
+    ngx_uint_t           i, crawled;
+    ngx_pool_t          *pool;
+    ngx_table_elt_t     *h;
+    ngx_http_request_t   r;
+
+    pool = ngx_create_pool(4096, &test_log);
+    ngx_memzero(&r, sizeof(r));
+    r.pool = pool;
+    if (pool == NULL
+        || ngx_list_init(&r.headers_in.headers, pool, 4,
+                         sizeof(ngx_table_elt_t)) != NGX_OK)
+    {
+        abort();
+    }
+
+    for (i = 0; i <= before; i++) {
+        h = ngx_list_push(&r.headers_in.headers);
+        if (h == NULL) {
+            abort();
+        }
+        ngx_str_set(&h->key, "Host");
+        ngx_str_set(&h->value, "warm.test");
+    }
+    h->key.data = (u_char *) name;
+    h->key.len = ngx_strlen(name);
+    h->value.data = (u_char *) value;
+    h->value.len = ngx_strlen(value);
+
+    CHECK(ngx_http_cache_turbo_crawled(&r) == 0, "crawled before the handler");
+    CHECK(ngx_http_cache_turbo_crawl_mark_handler(&r) == NGX_DECLINED,
+          "the handler ends the request");
+    crawled = ngx_http_cache_turbo_crawled(&r);
+    *left = r.headers_in.headers.part.nelts;
+
+    ngx_destroy_pool(pool);
+
+    return crawled;
+}
+
+
+static void
+test_mark_handler(void)
+{
+    char         value[sizeof(test_mark)];
+    ngx_uint_t   i, left;
+    const char  *name = NGX_HTTP_CACHE_TURBO_WARM_MARK_HEADER;
+    const char  *good = (const char *) test_mark;
+
+    test_name = "mark_handler";
+    ngx_memcpy(ngx_http_cache_turbo_crawl_mark.data, test_mark,
+               sizeof(test_mark) - 1);
+    ngx_http_cache_turbo_crawl_mark.len = sizeof(test_mark) - 1;
+
+    CHECK(mark_request(2, name, good, &left) == 1, "own mark refused");
+    CHECK(left == 2, "own mark still in the header list");
+    CHECK(mark_request(0, "x-cache-turbo-warm-mark", good, &left) == 1,
+          "the header name is case-sensitive");
+    CHECK(left == 0, "the only header was not removed");
+
+    for (i = 0; i < sizeof(test_mark) - 1; i++) {
+        ngx_memcpy(value, test_mark, sizeof(test_mark));
+        value[i] ^= 1;
+        CHECK(mark_request(2, name, value, &left) == 0,
+              "a mark with one wrong byte is accepted");
+        CHECK(left == 2, "a wrong mark goes to the origin");
+    }
+
+    CHECK(mark_request(2, name, "", &left) == 0, "an empty mark is accepted");
+    CHECK(mark_request(2, name, "0123456789abcdef0123456789abcde", &left) == 0,
+          "a short mark is accepted");
+    CHECK(mark_request(2, name, "0123456789abcdef0123456789abcdef0", &left)
+          == 0, "a long mark is accepted");
+    CHECK(mark_request(2, "X-Cache-Turbo-Warm-Marx", good, &left) == 0,
+          "another header is taken for the mark");
+    CHECK(left == 3, "another header was removed");
+    CHECK(mark_request(4, name, good, &left) == 0 && left == 4,
+          "a mark in a second list part: the crawler never sends that many");
+
+    /* no crawler in this cycle: nothing matches, the header still goes */
+    ngx_http_cache_turbo_crawl_mark.len = 0;
+    CHECK(mark_request(2, name, good, &left) == 0 && left == 2,
+          "an old mark is accepted or goes to the origin");
+    CHECK(mark_request(2, name, "", &left) == 0, "empty equals no mark");
+}
+
+
 int
 main(void)
 {
@@ -570,6 +694,8 @@ main(void)
     test_claim_clock();
     test_reload_keeps_the_rate();
     test_exiting_sends_nothing();
+    test_mark_sent_with_pages_only();
+    test_mark_handler();
 
     if (failures != 0) {
         (void) fprintf(stderr, "test_crawl_pace: %d of %d checks FAILED\n",
