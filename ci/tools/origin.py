@@ -1484,6 +1484,11 @@ class Origin:
                     # window well past the cache_turbo_stale_mult default.
                     self.send_header("Cache-Control",
                                      "stale-while-revalidate=10")
+                if "swrwide" in self.path:
+                    # A stale window of a minute for a node whose
+                    # cache_turbo_valid is 1s, wider than stale_mult can make it.
+                    self.send_header("Cache-Control",
+                                     "stale-while-revalidate=60")
                 if "siettl" in self.path:
                     # RFC-2 (CTB4): response stale-if-error=30 records an absolute
                     # serve-on-error window (fresh + 30) in the blob's sie_ttl.

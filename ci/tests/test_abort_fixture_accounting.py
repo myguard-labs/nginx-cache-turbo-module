@@ -469,6 +469,15 @@ class ClosedWindowCase(unittest.TestCase):
         self.assertIn("fixture error", msg)
         self.assertIn("log tail:", msg)
 
+    def test_abort_arm_failure_names_its_origin_requests(self) -> None:
+        with mock.patch.object(af, "_abort_one",
+                               side_effect=AssertionError("did not park")), \
+                self.assertRaisesRegex(
+                    AssertionError,
+                    "did not park\norigin requests counted so far: 1\nlog tail:"):
+            af.run_abort_arm(None, FakeOrigin(1), fake_site(),
+                             "http1_rst", "before")
+
     def reentry(self, closed_problems: list[str]) -> None:
         calls: list[str] = []
 
