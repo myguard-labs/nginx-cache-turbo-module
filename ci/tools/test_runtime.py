@@ -24,6 +24,7 @@ import traceback
 
 from areas.admin import *
 from areas.admission import *
+from areas.authreq import *
 from areas.breaker import *
 from areas.cookie import *
 from areas.core import *
@@ -175,6 +176,11 @@ def run_all(ng: Nginx, origin: Origin,
     test_place_error_page_from_head(ng)
     test_place_hit_sends_no_mirror_request(ng)
     test_min_uses_window_time_units(ng)
+    test_authreq_gate(ng)
+    test_authreq_gate_cached_subrequest(ng)
+    test_authreq_gate_after_try_files(ng)
+    test_authreq_satisfy_any(ng)
+    test_authreq_satisfy_all(ng)
     test_compressed_edge_identity_capture(ng)
     test_header_fidelity(ng)
     test_downstream_charset_conversion_repeats_on_hit(ng)
