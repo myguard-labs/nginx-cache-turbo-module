@@ -19,8 +19,8 @@ check_decl() {
 	fn="$1"
 	header="$2"
 
-	if ! sed -n "/ngx_int_t ${fn}(/,/;/p" "$header" |
-		grep -qF 'NGX_HTTP_CACHE_TURBO_MUST_CHECK'; then
+	if ! grep -qF 'NGX_HTTP_CACHE_TURBO_MUST_CHECK' \
+		<<<"$(sed -n "/ngx_int_t ${fn}(/,/;/p" "$header")"; then
 		echo "✗ $fn lost its must-check result contract" >&2
 		exit 1
 	fi
@@ -39,8 +39,8 @@ for fn in \
 	check_decl "$fn" "$INTERNAL_H"
 done
 
-if ! grep -B1 -F 'ngx_http_cache_turbo_vary_prepare_lazy(' "$INTERNAL_H" |
-	grep -qF 'NGX_HTTP_CACHE_TURBO_MUST_CHECK'; then
+if ! grep -qF 'NGX_HTTP_CACHE_TURBO_MUST_CHECK' \
+	<<<"$(grep -B1 -F 'ngx_http_cache_turbo_vary_prepare_lazy(' "$INTERNAL_H")"; then
 	echo "✗ ngx_http_cache_turbo_vary_prepare_lazy lost its must-check contract" >&2
 	exit 1
 fi

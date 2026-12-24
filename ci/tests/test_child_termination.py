@@ -257,7 +257,7 @@ print(json.dumps({'decision': decision, 'status': str(status), 'pid': os.getpid(
         text = (REPO / ".github/workflows/build-test.yml").read_text()
         step = text.split("      - name: Run runtime suite\n", 1)[1].split("      - name:", 1)[0]
         self.assertIn('CT_OUTCOME_OBSERVE: "1"', step)
-        self.assertIn('--outcome-dir "$GITHUB_WORKSPACE/ci-hang-artifacts"', step)
+        self.assertIn('--outcome-dir "$GITHUB_WORKSPACE/ci-hang-artifacts/group-@GROUP@"', step)
 
 
 class StandaloneDeadlineTests(unittest.TestCase):

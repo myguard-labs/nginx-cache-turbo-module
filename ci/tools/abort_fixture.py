@@ -1985,13 +1985,14 @@ class AbortRig:
 
 
 def _arm_failure(arm: str, rig: AbortRig, i: int, keys: int,
-                 exc: BaseException) -> AssertionError:
+                 exc: BaseException, note: str = "") -> AssertionError:
     """The arm's failure for key `i`: fatal lines first, then the log tail."""
     fatal = rig.node.fatal_lines()
     cause = f"{len(fatal)} fatal lines, first: {fatal[0]}\n" if fatal else ""
     log = rig.node.diagnostics().splitlines()[-8:]
     return AssertionError(
-        f"{arm}: {cause}key {i}/{keys}: {exc}\nlog tail:\n" + "\n".join(log))
+        f"{arm}: {cause}key {i}/{keys}: {exc}\n{note}log tail:\n"
+        + "\n".join(log))
 
 
 def run_abort_arm(ng: Nginx, origin: Origin, site: AbortSite, kind: str,
@@ -2039,7 +2040,11 @@ def run_abort_arm(ng: Nginx, origin: Origin, site: AbortSite, kind: str,
                         raise _arm_failure(arm, rig, i, keys, exc) from exc
                     continue
                 except (AssertionError, OSError) as exc:
-                    raise _arm_failure(arm, rig, i, keys, exc) from exc
+                    # A key that missed instead of parking shows up here.
+                    hits = origin.hits_for(f"{site.name}-") - base
+                    raise _arm_failure(
+                        arm, rig, i, keys, exc,
+                        f"origin requests counted so far: {hits}\n") from exc
                 break
             gaps.extend(rig.proxy.take_reply_gaps())
             landings.append(_landing(timing, aborted_at, anchor.times()))

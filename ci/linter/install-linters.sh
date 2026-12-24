@@ -91,7 +91,7 @@ APT_TOOLS=(
 # regex, so "degrade quietly to the old behaviour" is the one option that is
 # worse than failing the job.
 PY_MODULES=(
-    "yaml:python3-yaml"          # ci/linter/workflow_policy.py
+    "yaml:python3-yaml"          # ci/linter/workflow_policy.py, ci/tools/port_bands.py
 )
 # Not in Debian/Ubuntu at the versions this repo targets -> Python packaging.
 # pipx, not pip: PEP 668 marks the system interpreter externally-managed, so a

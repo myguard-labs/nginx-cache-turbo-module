@@ -60,6 +60,7 @@ from origin import (
     _bump_conn,
     wait_port,
 )
+from runtime_split import PORT_BAND, parse_shard
 
 # A test that raises before stop() would orphan every child we spawned:
 # an nginx master (or redis/memcached) keeps listening on its test port,
@@ -366,12 +367,20 @@ def parse_args() -> argparse.Namespace:
     # every other caller, including CI Deep, keeps the full roster.
     parser.add_argument("--roster", choices=("full", "pr"), default="full",
                         help="runtime roster tier (default: full)")
+    # One group of the roster. Its ports are the I-th 64-port band after --port,
+    # so groups started with the same --port never share a port.
+    parser.add_argument("--shard", type=parse_shard, metavar="I/N",
+                        help="run only group I of N of the roster, on its own port band")
     parser.add_argument("--port", type=int, default=18880)
     parser.add_argument("--redis-server")  # accepted; used by v2 L2 tests
     parser.add_argument("--memcached-server")  # v13: memcached L2 backend tests
     args = parser.parse_args()
     if args.outcome_dir == "":
         parser.error("--outcome-dir must not be empty")
+    if args.shard:
+        if not args.outcome_dir:
+            parser.error("--shard needs --outcome-dir")
+        args.port += PORT_BAND * (args.shard[0] - 1)
     return args
 
 
@@ -587,6 +596,28 @@ def _consume_outcome(data, receipt, *, expected_run, expected_source, expected_r
         return UNKNOWN
     return FAILURE if failed else SUCCESS
 
+
+
+def _not_run_roots(data: bytes, expected_roots: list[str]) -> list[str]:
+    """The expected tests that a journal shows no entry for, in roster order.
+
+    This only words a report; _consume_outcome alone decides the outcome.
+    """
+    entered = collections.Counter()
+    for line in data.split(b"\n"):
+        try:
+            _, _, _, parent, name, event = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if parent is None and event == "entry" and isinstance(name, str):
+            entered[name] += 1
+    missing = []
+    for name in expected_roots:
+        if entered[name]:
+            entered[name] -= 1
+        else:
+            missing.append(name)
+    return missing
 
 
 _LIFECYCLE_DEPTH = threading.local()

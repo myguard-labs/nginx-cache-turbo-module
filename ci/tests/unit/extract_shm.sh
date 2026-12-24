@@ -62,6 +62,15 @@ fi
 SRC_CANON="$(realpath "$SRC")"
 OUT_CANON="$(realpath -m "$GEN")"
 
+# Under pipefail, "writer | grep -q" fails when grep leaves at the first match
+# and the writer gets SIGPIPE. Read all input first, then search it. For the
+# same reason this script takes first lines with sed, not head.
+match_all_input() {
+    local input
+    input=$(cat)
+    grep -q "$@" <<<"$input"
+}
+
 # --- guard: the node-kind constants the tests assert on must still mean what
 # the tests think they mean. ENTRY == 0 is load-bearing (a node zeroed by
 # accident must read as ENTRY, the safe direction), so a silent flip of these
@@ -69,7 +78,7 @@ OUT_CANON="$(realpath -m "$GEN")"
 check_define() {
     name="$1"; want="$2"; where="${3:-$HDR}"
     got=$(grep -E "^#define[[:space:]]+${name}[[:space:]]" "$where" \
-          | head -n1 | sed -E "s/^#define[[:space:]]+${name}[[:space:]]+//" \
+          | sed -n '1p' | sed -E "s/^#define[[:space:]]+${name}[[:space:]]+//" \
           | sed -E 's;/\*.*;;' | tr -d '[:space:]')
     if [ -z "$got" ]; then
         echo "✗ $name not found in $where (renamed? update extract_shm.sh)" >&2
@@ -356,7 +365,7 @@ pahole_old_tool_skip() {
     grep -q 'Invalid argument' <<<"${1:-}" || return 1
     [ "${SHM_PAHOLE_OLD_TOOL_SKIP:-}" = 1 ] || return 1
     [ -z "${CT_COVERAGE_CAPTURE:-}" ] || return 1
-    ver=$(pahole --version 2>/dev/null | head -1)
+    ver=$(pahole --version 2>/dev/null | sed -n '1p')
     if [[ ! "$ver" =~ ^v([0-9]+)\.([0-9]+)$ ]]; then
         return 1
     fi
@@ -370,7 +379,7 @@ pahole_old_tool_skip() {
 
 pahole_old_tool_skip_record() {
     SKIPPED_OBJ="$1"
-    SKIP_VERSION=$(pahole --version 2>/dev/null | head -1) || exit 1
+    SKIP_VERSION=$(pahole --version 2>/dev/null | sed -n '1p') || exit 1
 }
 
 # Keep the last complete include and stamp intact until the new slice passes
@@ -451,7 +460,7 @@ check_node_size() {
             check_node_object "$obj" || return 1
         fi
         size=$(printf '%s\n' "$layout" | sed -nE \
-            's;^.*/\* size:[[:space:]]*([0-9]+)[,[:space:]].*;\1;p' | head -1)
+            's;^.*/\* size:[[:space:]]*([0-9]+)[,[:space:]].*;\1;p' | sed -n '1p')
         if [ -n "$size" ]; then
             # Ensure the node fits in the 256B slab class (>128, <=256).
             # A node that grows past 256B moves to the 512B class and is a
@@ -768,7 +777,7 @@ done
 # HEALTHY zone's breaker just by repeating a request header.
 if ! sed -n '/^ngx_http_cache_turbo_breaker_should_record(/,/^}/p' "$OUT" \
    | sed -E 's;/\*.*;;; s;^[[:space:]]*\*.*;;' \
-   | grep -q 'from_origin'; then
+   | match_all_input 'from_origin'; then
     echo "✗ O4.2 regression: the breaker admission rule dropped from_origin." >&2
     echo "  Locally generated 5xx (only-if-cached 504) would then count as" >&2
     echo "  origin failures — a client could trip a healthy breaker." >&2
@@ -789,7 +798,7 @@ fi
 # follows the filter. Comments stripped first, as everywhere here.
 if ! sed -n '/ngx_http_cache_turbo_breaker_should_record($/,/^    {$/p' "$FILTERSRC" \
    | sed -E 's;/\*.*;;; s;^[[:space:]]*\*.*;;' \
-   | grep -q 'r->cached'; then
+   | match_all_input 'r->cached'; then
     echo "✗ O4.2 regression: the breaker call site no longer excludes" >&2
     echo "  r->cached. Native proxy_cache/fastcgi_cache HITs would count as" >&2
     echo "  origin outcomes and blind the breaker during an outage." >&2
@@ -805,7 +814,7 @@ fi
 # would stay green exactly when the code had been broken.
 if sed -n '/^ngx_http_cache_turbo_breaker_is_origin_failure(/,/^}/p' "$OUT" \
    | sed -E 's;/\*.*;;; s;^[[:space:]]*\*.*;;' \
-   | grep -q 'use_stale'; then
+   | match_all_input 'use_stale'; then
     echo "✗ O4.2 regression: the breaker failure test now consults use_stale." >&2
     echo "  403/404/429 are a HEALTHY origin; counting them trips the breaker" >&2
     echo "  against a working backend. Keep the two predicates separate." >&2
@@ -825,7 +834,7 @@ fi
 # Comments stripped first, for the same reason as every check above.
 if ! sed -n '/^ngx_http_cache_turbo_breaker_action(/,/^}/p' "$OUT" \
    | sed -E 's;/\*.*;;; s;^[[:space:]]*\*.*;;' \
-   | grep -q 'state != NGX_HTTP_CACHE_TURBO_BREAKER_OPEN'; then
+   | match_all_input 'state != NGX_HTTP_CACHE_TURBO_BREAKER_OPEN'; then
     echo "✗ O4.3 regression: the serve-path action no longer keys on OPEN." >&2
     echo "  Only OPEN may divert a request. If HALF_OPEN stops passing to the" >&2
     echo "  origin the probe is answered locally, no outcome is ever recorded," >&2
@@ -840,7 +849,7 @@ fi
 # would stay green because they only ever pass "has_body".
 if sed -n '/^ngx_http_cache_turbo_breaker_action(/,/^}/p' "$OUT" \
    | sed -E 's;/\*.*;;; s;^[[:space:]]*\*.*;;' \
-   | grep -qE 'ngx_time|fresh|stale_until|sie_ttl|created'; then
+   | match_all_input -E 'ngx_time|fresh|stale_until|sie_ttl|created'; then
     echo "✗ O4.3 regression: the serve-path action grew an age/freshness test." >&2
     echo "  The breaker serves a cached body of ANY age once the origin is" >&2
     echo "  known down; an age condition turns it back into stale-if-error." >&2
@@ -861,7 +870,7 @@ fi
 # the explanation rather than the code.
 if ! sed -n '/^ngx_http_cache_turbo_shm_breaker_record(/,/^}/p' "$OUT" \
    | sed -E 's;/\*.*;;; s;^[[:space:]]*\*.*;;' \
-   | grep -q 'ngx_atomic_cmp_set(&ngx_http_cache_turbo_zone_sh(z)->breaker_window_start'; then
+   | match_all_input 'ngx_atomic_cmp_set(&ngx_http_cache_turbo_zone_sh(z)->breaker_window_start'; then
     echo "✗ O4.5 regression: the rolling-window re-anchor is no longer a CAS" >&2
     echo "  on breaker_window_start. Concurrent failures then clear each" >&2
     echo "  other's count and the breaker cannot trip during a real burst." >&2
@@ -963,7 +972,7 @@ fi
 # canary must scope to claim_locked() to keep testing the real code instead of
 # vacuously passing against a thin pass-through.
 if sed -n '/^ngx_http_cache_turbo_shm_claim_locked(/,/return NGX_HTTP_CACHE_TURBO_CLAIM_WINNER;/p' "$OUT" \
-   | grep -qE 'l2_neg_until[[:space:]]*=[[:space:]]*0;'; then
+   | match_all_input -E 'l2_neg_until[[:space:]]*=[[:space:]]*0;'; then
     echo "✗ CR-A regression: claim() clears l2_neg_until on stub takeover." >&2
     echo "  The memo must survive the claim that turns its node into a stub." >&2
     exit 1
@@ -974,7 +983,7 @@ fi
 # injecting the bug. A canary a comment can satisfy is not a canary.
 if ! sed -n '/^ngx_http_cache_turbo_shm_unstub(/,/^}/p' "$OUT" \
    | sed -E 's;/\*.*;;; s;^[[:space:]]*\*.*;;' \
-   | grep -q 'miss_count == 0'; then
+   | match_all_input 'miss_count == 0'; then
     echo "✗ CR-B regression: unstub() no longer checks miss_count." >&2
     echo "  Freeing a COUNTER mid-count silently resets min_uses progress." >&2
     exit 1
@@ -990,7 +999,7 @@ fi
 # explanation of the check rather than the check.
 if ! sed -n '/^ngx_http_cache_turbo_shm_unstub(/,/^}/p' "$OUT" \
    | sed -E 's;/\*.*;;; s;^[[:space:]]*\*.*;;' \
-   | grep -q 'refresh_owner == owner'; then
+   | match_all_input 'refresh_owner == owner'; then
     echo "✗ CTXRDR-ADOPT-LEASE regression: unstub() no longer compares the" >&2
     echo "  owner token. A stale holder can now clear the live winner's lease." >&2
     exit 1
@@ -1014,7 +1023,7 @@ fi
 if ! sed -n '/^ngx_http_cache_turbo_shm_touch_lru(/,/^}/p' "$OUT" \
    | sed -E 's;/\*.*;;; s;^[[:space:]]*\*.*;;' \
    | grep -nE 'sketch_bump|lru_relink|last_access < 1' \
-   | head -n2 \
+   | sed -n '1,2p' \
    | awk -F: 'NR==1 && $2 !~ /sketch_bump/ { bad=1 }
               NR==2 && $2 !~ /lru_relink/ { bad=1 }
               END { exit (bad || NR < 2) }'; then
@@ -1061,7 +1070,7 @@ admit_body=$(sed -n '/^ngx_http_cache_turbo_shm_admit(/,/^}/p' "$OUT" \
 for guard in '!ngx_http_cache_turbo_zone_sh(z)->admission' \
              'ngx_http_cache_turbo_zone_sh(z)->sketch == NULL' \
              'ngx_queue_empty(&ngx_http_cache_turbo_zone_sh(z)->lru)'; do
-    if ! printf '%s\n' "$admit_body" | grep -qF "$guard"; then
+    if ! grep -qF "$guard" <<<"$admit_body"; then
         echo "✗ P4-1b-FAIL-OPEN regression: shm_admit() no longer guards on" >&2
         echo "  '$guard' -- admission can now refuse on no evidence." >&2
         exit 1
@@ -1123,7 +1132,7 @@ if ! awk '
     }
 ' "$ACCESSSRC" \
    | sed -E 's;/\*.*;;; s;^[[:space:]]*\*.*;;' \
-   | grep -q 'brk_consulted'; then
+   | match_all_input 'brk_consulted'; then
     echo "✗ O4.3 regression: the pre-origin breaker gate lost its" >&2
     echo "  ctx->brk_consulted latch. The handler is re-entered on every" >&2
     echo "  park/resume, so the promoted probe would be re-consulted, told" >&2

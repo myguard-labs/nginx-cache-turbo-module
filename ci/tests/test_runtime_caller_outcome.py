@@ -260,10 +260,13 @@ class CallerOutcomeTests(unittest.TestCase):
             mock.patch.object(pathlib.Path, "read_bytes", read),
             mock.patch.object(runtime, "_instrument"),
             mock.patch.object(runtime, "run_all"),
+            contextlib.redirect_stdout(io.StringIO()) as output,
         ):
             self.assertEqual(
                 runtime._run_with_outcome(directory, ng, object(), refs, None)[0], "UNKNOWN"
             )
+            # An unreadable journal is no evidence: it names no test as not run.
+            self.assertNotIn("NOT RUN", output.getvalue())
         with (
             tempfile.TemporaryDirectory() as directory,
             mock.patch.object(runtime, "_instrument", side_effect=LookupError("instrument")),
@@ -325,6 +328,7 @@ class CallerOutcomeTests(unittest.TestCase):
             timings=False,
             outcome_dir="/tmp",
             roster="full",
+            shard=None,
         )
         ng, origin, mc = mock.Mock(unsafe=True), mock.Mock(), mock.Mock()
         redis, auth, tls, untrusted, expired = (mock.Mock() for _ in range(5))
@@ -385,6 +389,73 @@ class CallerOutcomeTests(unittest.TestCase):
             self.assertTrue(status.is_file())
             self.assertEqual(journal.parent.stat().st_mode & 0o777, 0o700)
 
+    def test_tests_that_did_not_run_are_named(self):
+        ran = []
+
+        def test_probe():
+            ran.append("test_probe")
+
+        def test_broken():
+            raise LookupError("planted")
+
+        def run(*args, **kwargs):
+            runtime.test_probe()
+            runtime.test_broken()
+
+        def skip(*args, **kwargs):
+            runtime.test_probe()
+
+        modules = [
+            m
+            for name, m in sys.modules.copy().items()
+            if m is not None and (name == "test_runtime" or name.startswith("areas."))
+        ]
+        roots = ["test_probe", "test_broken", "test_later", "test_last", "test_later"]
+        line = "OUTCOME NOT RUN ({}): {}"
+        def idle(*args, **kwargs):
+            pass
+
+        for body, want in (
+            (idle, line.format(5, " ".join(roots))),
+            (skip, line.format(4, "test_broken test_later test_last test_later")),
+            (run, line.format(3, "test_later test_last test_later")),
+        ):
+            output = io.StringIO()
+            with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+                for module in modules:
+                    stack.enter_context(mock.patch.dict(vars(module)))
+                for name, fn in (("test_probe", test_probe), ("test_broken", test_broken)):
+                    stack.enter_context(mock.patch.object(runtime, name, fn, create=True))
+                stack.enter_context(mock.patch.object(runtime, "run_all", body))
+                stack.enter_context(
+                    mock.patch.object(runtime, "_expected_roots", return_value=roots)
+                )
+                stack.enter_context(contextlib.redirect_stdout(output))
+                ng = types.SimpleNamespace(fault_injection=False)
+                with contextlib.suppress(LookupError):
+                    runtime._run_with_outcome(
+                        directory, ng, types.SimpleNamespace(hits=0), (None,) * 6, None
+                    )
+            self.assertIn(want, output.getvalue().splitlines())
+
+        # Nothing is named when every test ran.
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            for module in modules:
+                stack.enter_context(mock.patch.dict(vars(module)))
+            stack.enter_context(mock.patch.object(runtime, "test_probe", test_probe, create=True))
+            stack.enter_context(mock.patch.object(runtime, "run_all", skip))
+            stack.enter_context(
+                mock.patch.object(runtime, "_expected_roots", return_value=["test_probe"])
+            )
+            stack.enter_context(contextlib.redirect_stdout(output))
+            ng = types.SimpleNamespace(fault_injection=False)
+            decision = runtime._run_with_outcome(
+                directory, ng, types.SimpleNamespace(hits=0), (None,) * 6, None
+            )[0]
+        self.assertEqual(decision, "SUCCESS")
+        self.assertNotIn("NOT RUN", output.getvalue())
+
     def test_main_lifecycle_and_error_paths(self):
         for mode in (
             "disabled",
@@ -413,6 +484,7 @@ class CallerOutcomeTests(unittest.TestCase):
                 timings=mode == "timings",
                 outcome_dir=None if mode in ("disabled", "cleanup_disabled") else "/tmp",
                 roster="pr" if mode in ("disabled", "timings") else "full",
+                shard=None,
             )
             ng, origin = mock.Mock(unsafe=True), mock.Mock()
             if mode == "setup":

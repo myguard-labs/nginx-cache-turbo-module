@@ -28,8 +28,8 @@ class WorkflowOutcomeTest(unittest.TestCase):
                                                 'ci/tools/ci_asan_observation.py', 'run'])
                     # PR jobs run the run_all prefix; the tail moved to CI Deep.
                     self.assertIn(args[5], ('single', 'multi'))
-                    self.assertEqual(args[6:8], ['--roster', 'pr'])
-                    self.assertEqual(args[10:13], ['bash', 'ci/tools/ci-hang-guard.sh', '2700'])
+                    self.assertEqual(args[6:10], ['--roster', 'pr', '--shards', '3'])
+                    self.assertEqual(args[12:15], ['bash', 'ci/tools/ci-hang-guard.sh', '2700'])
         self.assertEqual(checked, 2)
 
     def test_asan_budgets_cover_all_steps(self):
@@ -61,7 +61,7 @@ class WorkflowOutcomeTest(unittest.TestCase):
                     if step.get('name') == 'Run runtime suite')
         args = shlex.split(step['run'], comments=True)
         hard = int(args[0].split('=', 1)[1])
-        soft = float(args[3])
+        soft = float(args[args.index('ci/tools/ci-hang-guard.sh') + 1])
         # CI 44673532243 completed all 594 tests: timings sum 826.770740s,
         # with normal teardown below 828s from the first test's start.
         # The earlier 588-test maximum of 761s excludes six hostile matrices.
@@ -93,8 +93,10 @@ class WorkflowOutcomeTest(unittest.TestCase):
                     if step.get('name') == 'Run runtime suite')
         self.assertEqual(step['env']['CT_HANG_QUIT'], '0')
         args = shlex.split(step['run'], comments=True)
-        self.assertEqual(args[:4], ['CT_HANG_HARD_SECONDS=2400', 'bash',
-                                   'ci/tools/ci-hang-guard.sh', '2100'])
+        self.assertEqual(args[:6], ['CT_HANG_HARD_SECONDS=2400', 'exec', 'python3',
+                                   'ci/tools/ci_asan_observation.py', 'run', 'debug'])
+        guard = args.index('ci/tools/ci-hang-guard.sh')
+        self.assertEqual(args[guard - 1:guard + 2], ['bash', 'ci/tools/ci-hang-guard.sh', '2100'])
         self.assertEqual(workflow['jobs']['build']['timeout-minutes'], 75)
 
     def test_build_runtime_outcome_and_status(self):
@@ -104,10 +106,10 @@ class WorkflowOutcomeTest(unittest.TestCase):
         self.assertEqual(len(commands), 1)
         command = commands[0]
         self.assertIn('set -o pipefail', command)
-        self.assertIn('--outcome-dir "$GITHUB_WORKSPACE/ci-hang-artifacts"', command)
-        args = shlex.split(command, comments=True)
-        self.assertEqual(args[:3], ['CT_HANG_HARD_SECONDS=2400', 'bash',
-                                    'ci/tools/ci-hang-guard.sh'])
+        self.assertIn('--outcome-dir "$GITHUB_WORKSPACE/ci-hang-artifacts/group-@GROUP@"',
+                      command)
+        # Run one group's guard command, as the observer would start it.
+        command = command[command.index('bash ci/tools/ci-hang-guard.sh'):].replace('@GROUP@', '2')
         with tempfile.TemporaryDirectory(prefix='workflow outcome ') as tmp:
             workspace = Path(tmp)
             tools_dir = workspace / 'ci/tools'
@@ -125,7 +127,8 @@ assert args[0] == 'ci/tools/test_runtime.py'
 assert args.count('--outcome-dir') == 1
 parent = args[args.index('--outcome-dir') + 1]
 assert parent and pathlib.Path(parent).is_dir()
-assert parent == os.path.join(os.environ['GITHUB_WORKSPACE'], 'ci-hang-artifacts')
+assert parent == os.path.join(os.environ['GITHUB_WORKSPACE'], 'ci-hang-artifacts', 'group-2')
+assert args[args.index('--shard') + 1] == '2/4'
 pathlib.Path(os.environ['ARG_CAPTURE']).write_text(json.dumps(args))
 sys.exit(int(os.environ['PRODUCER_STATUS']))
 ''')
@@ -148,6 +151,40 @@ sys.exit(int(os.environ['PRODUCER_STATUS']))
                     self.assertIn('--fault-injection', captured)
                     self.assertIn('--redis-server', captured)
                     self.assertIn('--memcached-server', captured)
+
+    def test_run_and_gate_of_each_job_ask_for_the_same_roster_and_groups(self):
+        for filename, name, mode, shards in (
+            ('build-test.yml', 'build', 'debug', '4'),
+            ('asan.yml', 'asan-single', 'single', '3'),
+            ('asan.yml', 'asan-multi', 'multi', '3'),
+        ):
+            with self.subTest(job=name):
+                workflow = yaml.safe_load((ROOT / '.github/workflows' / filename).read_text())
+                steps = workflow['jobs'][name]['steps']
+                run, = [step for step in steps if step.get('id') == 'runtime']
+                gate, = [step for step in steps
+                         if step.get('name', '').startswith('Assert the requested')]
+                self.assertEqual(gate['env']['CT_ASAN_RUNTIME'],
+                                 '${{ steps.runtime.outputs.observation }}')
+                words = [word for word in shlex.split(run['run'], comments=True) if word != '\n']
+                start = words.index('ci/tools/ci_asan_observation.py') + 1
+                observer = words[start:words.index('bash', start)]
+                body = [word for word in
+                        shlex.split(words[words.index('-c') + 1], comments=True) if word != '\n']
+                checker = shlex.split(gate['run'])
+                checker = checker[checker.index('ci/tools/ci_asan_observation.py') + 1:]
+                self.assertEqual(observer[:2], ['run', mode])
+                # Same --roster, --shards, --module, binary and log in both steps.
+                self.assertEqual(checker, ['gate', *observer[1:]])
+                value = lambda args, flag: (args[args.index(flag) + 1]
+                                            if flag in args else None)
+                self.assertEqual(value(observer, '--shards'), shards)
+                self.assertEqual(value(body, '--shard'), '@GROUP@/' + shards)
+                self.assertEqual(value(body, '--roster'), value(observer, '--roster'))
+                self.assertEqual(value(body, '--module'), value(observer, '--module'))
+                self.assertEqual(value(body, '--module') is not None, mode == 'debug')
+                self.assertEqual(value(body, '--nginx-binary'), observer[-2])
+                self.assertIn(observer[-1], body)
 
 
 if __name__ == '__main__':

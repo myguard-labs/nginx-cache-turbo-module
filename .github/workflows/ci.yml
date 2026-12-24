@@ -1,4 +1,4 @@
-# sync-sha: fd3ecb6c6c62786eb96e7cc8b239465c153f973eb72160eef1296c1cfb698a6e
+# sync-sha: 2cbc7e57d06ce703ebba1f9557fdc62abf70574e2ac9e6743cba68b05ed56139
 name: CI
 
 # Single entry point for the PR suite. The checks below used to be independent
@@ -141,11 +141,12 @@ jobs:
           fetch-depth: 2
       # Keep this assertion in the workflow so an edited selector or verdict
       # helper cannot certify its own skipped lanes. Workflow edits themselves
-      # still require review under the project's existing trust boundary.
+      # still require review under the project's existing trust boundary. The
+      # first parent is the base commit GitHub merged onto; the event can name
+      # an older one, which this checkout does not have.
       - name: Require all checks for CI policy edits
         if: ${{ github.event_name == 'pull_request' }}
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           RESULTS: ${{ join(needs.*.result, ' ') }}
           ALL_SELECTED: >-
             ${{ needs.changes.outputs.asan == 'true' && needs.changes.outputs.build == 'true' &&
@@ -154,7 +155,7 @@ jobs:
                 needs.changes.outputs.testkit == 'true' && needs.changes.outputs.width == 'true' }}
         run: |
           set -euo pipefail
-          policy=$(git diff --name-only --no-renames "$BASE_SHA" "$GITHUB_SHA" -- \
+          policy=$(git diff --name-only --no-renames "$GITHUB_SHA^1" "$GITHUB_SHA" -- \
             .gitattributes .github/workflows/ci.yml ci/tools/ci_impact.py ci/tools/ci-gate-verdict.py)
           if [[ -n "$policy" && ( "$RESULTS" != 'success success success success success success' ||
                                   "$ALL_SELECTED" != true ) ]]; then

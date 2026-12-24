@@ -12,6 +12,9 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 
 
+TEE = r"\| tee ci-hang-artifacts/group-\S+/runtime-suite"
+
+
 def pipelines():
     found = []
     for name in ("build-test.yml", "asan.yml"):
@@ -21,11 +24,12 @@ def pipelines():
                 command = step.get("run", "")
                 if (
                     "test_runtime.py" not in command
-                    or "| tee runtime-suite" not in command
+                    or not re.search(TEE, command)
                 ):
                     continue
                 args = shlex.split(command, comments=True)
-                found.append((name, job, args[args.index("-c") + 1]))
+                body = args[args.index("-c") + 1].replace("@GROUP@", "1")
+                found.append((name, job, body))
     return found
 
 
@@ -42,7 +46,7 @@ class RuntimeLogCaptureTest(unittest.TestCase):
                         'os.write(2,b"ERR\\0\\n"); sys.exit(' + str(status) + ")"
                     )
                     probe, count = re.subn(
-                        r"python3 ci/tools/test_runtime.py\s.*?(?=\| tee runtime-suite)",
+                        r"python3 ci/tools/test_runtime.py\s.*?(?=" + TEE + ")",
                         lambda match, producer=producer: (
                             producer + (" 2>&1 " if "2>&1" in match.group() else " ")
                         ),
@@ -51,17 +55,19 @@ class RuntimeLogCaptureTest(unittest.TestCase):
                     )
                     self.assertEqual(count, 1)
                     with tempfile.TemporaryDirectory() as directory:
+                        # The guard makes the group directory in CI.
+                        Path(directory, "ci-hang-artifacts/group-1").mkdir(parents=True)
                         result = subprocess.run(
                             ["bash", "-c", probe],
                             cwd=directory,
                             capture_output=True,
                             check=False,
                         )
-                        logs = list(Path(directory).glob("runtime-suite*.log"))
+                        logs = list(Path(directory).glob("ci-hang-artifacts/group-1/runtime-suite*.log"))
                         self.assertEqual(len(logs), 1)
                         self.assertEqual(result.returncode, status)
                         self.assertEqual(logs[0].read_bytes(), b"OUT\0\nERR\0\n")
-                        self.assertEqual(result.stdout, b"OUT\0\nERR\0\n")
+                        self.assertEqual(result.stdout, b"")
                         self.assertEqual(result.stderr, b"")
 
     def test_tee_failure_is_blocking(self):
@@ -70,7 +76,7 @@ class RuntimeLogCaptureTest(unittest.TestCase):
         for name, job, body in bodies:
             with self.subTest(workflow=name, job=job):
                 probe, count = re.subn(
-                    r"python3 ci/tools/test_runtime.py\s.*?(?=\| tee runtime-suite)",
+                    r"python3 ci/tools/test_runtime.py\s.*?(?=" + TEE + ")",
                     lambda match: (
                         "printf x " + ("2>&1 " if "2>&1" in match.group() else "")
                     ),
@@ -79,7 +85,7 @@ class RuntimeLogCaptureTest(unittest.TestCase):
                 )
                 self.assertEqual(count, 1)
                 probe, count = re.subn(
-                    r"tee runtime-suite[\w.-]*\.log", "tee /dev/full", probe
+                    r"tee \S+/runtime-suite[\w.-]*\.log", "tee /dev/full", probe
                 )
                 self.assertEqual(count, 1)
                 result = subprocess.run(

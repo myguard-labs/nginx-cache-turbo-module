@@ -36,7 +36,8 @@ def test_exports_rejects_duplicate_rows(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("expected, zone, name", [
     ({"alpha": 2, "beta": 1}, 3, None),
-    ({"alpha": 1, "beta": 1}, 3, "cache-native-exact-vhost-key-nodes"),
+    ({"alpha": 1, "beta": 1}, 3, "cache-native-counter-above-expected"),
+    ({"alpha": 3, "beta": 1}, 3, "cache-native-exact-vhost-key-nodes"),
     ({"alpha": 2, "beta": 1}, 4, "cache-native-exact-zone-key-nodes"),
 ])
 def test_exports_key_node_oracle(monkeypatch, tmp_path, expected, zone, name):
@@ -71,6 +72,8 @@ def check_exports(monkeypatch, tmp_path, labels, oracle=None):
     values = {"vhosts": rows, "hits": 0, "misses": 0, "vhost_registry_drops": 0,
               "key_nodes_created": zone_nodes}
     body = json.dumps(values).encode()
+    # The canned counters never move: read once instead of waiting for them.
+    monkeypatch.setattr(fixture, "SETTLE_DEADLINE", 0)
     monkeypatch.setattr(fixture, "raw", lambda *args, **kwargs: (200, body, {}))
     monkeypatch.setattr(fixture, "frozen_bodies", lambda *args: {"json": body, "prometheus": body})
     server.exports()

@@ -90,7 +90,7 @@
 #                        PORT + 64*s .. PORT + 64*s + 63 (the CI band width of
 #                        ci/tools/lint-ci-ports.sh; fixture offsets reach +59).
 #                        Default bands 20224-20735 (8 shards max) sit clear of
-#                        every CI TEST_BASE_PORT band (18880-19711), the ci/t
+#                        every CI TEST_BASE_PORT band (19072-19711 and 23040-23679), the ci/t
 #                        pinned ports and the bench tool defaults; selector
 #                        tests check that. A band reaching the ephemeral range
 #                        or past 65535 is a usage error: at once when
@@ -201,7 +201,7 @@ SHARDS="${SHARDS:-0}"
 if [ "${#SHARDS}" -gt 3 ]; then
     echo "precommit-tests: PRECOMMIT_TEST_SHARDS must be 1..$SHARD_MAX, got '$SHARDS'" >&2; exit 2
 fi
-SHARDS=$((10#$SHARDS))
+SHARDS=$((10#${SHARDS}))
 if [ "$SHARDS" -lt 1 ] || [ "$SHARDS" -gt "$SHARD_MAX" ]; then
     echo "precommit-tests: PRECOMMIT_TEST_SHARDS must be 1..$SHARD_MAX, got $SHARDS" >&2; exit 2
 fi
@@ -213,7 +213,7 @@ PORT="${PORT:-0}"
 if [ "${#PORT}" -gt 5 ]; then
     echo "precommit-tests: port bands $PORT.. leave the safe listener range 1024..65535" >&2; exit 2
 fi
-PORT=$((10#$PORT))
+PORT=$((10#${PORT}))
 # The whole band set must stay below the kernel ephemeral range (as in
 # ci/tools/max-port.sh) so an outgoing connection can never own a fixture port.
 PORT_HI=$((PORT + PORT_BAND * SHARDS - 1))

@@ -154,7 +154,7 @@ content_sha() {
 }
 
 stamp_of() {
-    sed -n 's/^# sync-sha: \([0-9a-f]\{64\}\)$/\1/p' -- "$1" | head -1
+    sed -n 's/^# sync-sha: \([0-9a-f]\{64\}\)$/\1/p' -- "$1" | sed -n '1p'
 }
 
 # A file must carry exactly one stamp. content_sha() strips EVERY stamp line

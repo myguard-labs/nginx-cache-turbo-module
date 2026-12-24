@@ -209,8 +209,7 @@ class Impact(unittest.TestCase):
         jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())["jobs"]
         step = next(s for s in jobs["gate"]["steps"]
                     if s.get("name") == "Require all checks for CI policy edits")
-        env = dict(self.git_env, BASE_SHA=self.base if reference is None else reference,
-                   GITHUB_SHA=self.git("rev-parse", "HEAD"),
+        env = dict(self.git_env, GITHUB_SHA=reference or self.git("rev-parse", "HEAD"),
                    ALL_SELECTED=flags, RESULTS=results)
         return subprocess.run(["bash", "-c", step["run"]], cwd=self.root, env=env,
                               capture_output=True, check=False).returncode
@@ -235,6 +234,52 @@ class Impact(unittest.TestCase):
                 result, flags = self.select(event, base, head)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(flags)
+
+    def test_only_a_merge_of_the_head_onto_the_base_branch_is_accepted(self):
+        def commit(*parents):
+            args = [item for parent in parents for item in ("-p", parent)]
+            return self.git(*IDENTITY, "commit-tree", f"{tree}^{{tree}}", *args, "-m", "c")
+
+        self.change("README.md")
+        tree = self.git("rev-parse", "HEAD")
+        head = commit(self.base)
+        moved = commit(self.base, commit(self.base))  # the base branch after a merge
+        other = commit()
+        for name, parents, base, accepted in (
+            ("base moved on", (moved, head), self.base, True),
+            ("parent behind the base", (self.base, head), moved, False),
+            ("unrelated parent", (other, head), self.base, False),
+            ("unknown base", (moved, head), "f" * 40, False),
+            ("other head", (moved, other), self.base, False),
+            ("parents swapped", (head, moved), self.base, False),
+            ("third parent", (moved, head, other), self.base, False),
+            ("no head parent", (moved,), self.base, False),
+        ):
+            with self.subTest(name):
+                self.git("update-ref", "--no-deref", "HEAD", commit(*parents))
+                result, flags = self.select(base=base, head=head, use_checkout=True)
+                self.assertEqual(result.returncode == 0, accepted, result.stderr)
+                self.assertEqual(bool(flags), accepted)
+
+    def test_a_moved_base_counts_only_what_the_pull_request_changes(self):
+        source = self.root / "src/before.c"
+        old = source.read_text()
+        source.write_text("newer\n")
+        self.git("add", "src/before.c")
+        self.git(*COMMIT)
+        moved = self.git("rev-parse", "HEAD")
+        for name, text, expected in (("restored to the old base", old, FLAGS),
+                                     ("changed on the base branch only", "newer\n", set())):
+            with self.subTest(name):
+                self.git("reset", "-q", "--hard", moved)
+                source.write_text(text)
+                self.git("add", "src/before.c")
+                self.change("README.md")
+                tree = self.git("rev-parse", "HEAD^{tree}")
+                head = self.git(*IDENTITY, "commit-tree", tree, "-p", self.base, "-m", "head")
+                merge = self.git(*IDENTITY, "commit-tree", tree, "-p", moved, "-p", head, "-m", "m")
+                self.git("reset", "-q", "--hard", merge)
+                self.assert_selection(expected, base=self.base, head=head, use_checkout=True)
 
     def test_dispatch_requires_explicit_event(self):
         self.assert_selection(FLAGS, event="workflow_dispatch", base="", head="")

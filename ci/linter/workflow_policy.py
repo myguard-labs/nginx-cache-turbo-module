@@ -368,12 +368,108 @@ def _order_finding(where: str, node: dict) -> str | None:
     )
 
 
+# One 64-port band; a step that runs the suite with --shards N owns N of them.
+BAND_WIDTH = 64
+SHARDS_RE = re.compile(r"--shards(?:\s+|=)(\S+)")
+
+
+def _odd_bases(path: pathlib.Path) -> list[str]:
+    """Each TEST_BASE_PORT that bash arithmetic reads as another number than YAML does.
+
+    A leading zero is octal there and an underscore an error. The loaded
+    document no longer has the spelling, so this reads the nodes.
+    """
+    found = set()
+    stack = [yaml.compose(path.read_text(encoding="utf-8"))]
+    seen = set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen or not isinstance(node, yaml.CollectionNode):
+            continue
+        seen.add(id(node))
+        for item in node.value:
+            pair = item if isinstance(item, tuple) else (None, item)
+            stack += [part for part in pair if part is not None]
+            if (pair[0] is not None and pair[0].value == "TEST_BASE_PORT"
+                    and re.fullmatch(r"0[0-9_]+|[0-9]+_[0-9_]*", str(pair[1].value))):
+                found.add((pair[1].start_mark.line + 1, pair[1].value))
+    return [f"{path.name}:{line} spells TEST_BASE_PORT {value}, which bash arithmetic "
+            "does not read as that number" for line, value in sorted(found)]
+
+
+def _step_base(step: dict, job_base: int | None) -> int | None:
+    env = step.get("env")
+    if not isinstance(env, dict) or "TEST_BASE_PORT" not in env:
+        return job_base
+    value = str(env["TEST_BASE_PORT"])
+    return int(value) if value.isdigit() else None
+
+
+def _job_bands(where: str, node: dict) -> tuple[dict[int, int], list[str]]:
+    """{base: group count} of one job, and what is wrong with its sharded bands."""
+    env = node.get("env")
+    value = str(env.get("TEST_BASE_PORT", "")) if isinstance(env, dict) else ""
+    job_base = int(value) if value.isdigit() else None
+    groups = {job_base: 1} if job_base is not None else {}
+    runs: dict[int, list[str]] = {}
+    errors = []
+    for step in node.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        base = _step_base(step, job_base)
+        run = step.get("run")
+        code = re.sub(r"(?m)(^|\s)#.*", "", run) if isinstance(run, str) else ""
+        # The gate step repeats --shards but binds nothing.
+        # The shell joins a line that ends in a backslash with the next one.
+        joined = code.replace("\\\n", "")
+        counts = SHARDS_RE.findall(joined) if RUNTIME_DRIVER in joined else []
+        if counts and (base is None or not all(c.strip("\"'").isdigit() for c in counts)):
+            errors.append(f"{where} runs --shards without a literal count and "
+                          "a literal TEST_BASE_PORT, so its band has no known width")
+            continue
+        if base is None:
+            continue
+        groups[base] = max([groups.get(base, 1), *(int(c.strip("\"'")) for c in counts)])
+        runs.setdefault(base, []).append(code)
+    for base, count in groups.items():
+        if count < 2:
+            continue
+        width = BAND_WIDTH * count
+        sweep = re.compile(r'seq "\$TEST_BASE_PORT" \$\(\(TEST_BASE_PORT \+ '
+                           + str(width - 1) + r'\)\)')
+        if not any(sweep.search(code) and "fuser" in code for code in runs.get(base, [])):
+            errors.append(f"{where} runs {count} groups from {base} but no step sweeps "
+                          f"all {width} ports (TEST_BASE_PORT + {width - 1}) with fuser")
+        verify = re.compile(re.escape(BAND_VERIFIER) + rf' "\$TEST_BASE_PORT" {width}\b')
+        text = "\n".join(line for code in runs.get(base, [])
+                         for line in code.splitlines() if not NON_BINDING_RE.search(line))
+        checked, bound = verify.search(text), BINDER_RE.search(text)
+        if not checked or (bound and bound.start() < checked.start()):
+            errors.append(f"{where} runs {count} groups from {base} but never runs "
+                          f'{BAND_VERIFIER} "$TEST_BASE_PORT" {width} before the '
+                          "first binder of that band")
+    return groups, errors
+
+
+def port_bands() -> list[tuple[str, int, int]]:
+    """[("file:job", base, width)] of every band the workflows declare."""
+    result = []
+    for path in workflows():
+        for job, node in jobs(load(path)):
+            groups, _ = _job_bands(f"{path.name}:{job}", node)
+            result += [(f"{path.name}:{job}", base, BAND_WIDTH * count)
+                       for base, count in groups.items()]
+    return result
+
+
 def check_ports() -> int:
     errors: list[str] = []
-    bands: dict[str, str] = {}  # port value -> "file:job" that claimed it
+    bands: list[tuple[int, int, str]] = []  # (first, last, "file:job")
+    banded = 0
 
     for path in workflows():
         doc = load(path)
+        errors += _odd_bases(path)
         for job, node in jobs(doc):
             body = _body(node)
             declared = re.search(r"(?m)^\s*TEST_BASE_PORT:\s*[\"']?(\d+)", body)
@@ -411,13 +507,19 @@ def check_ports() -> int:
                 continue
 
             port = declared.group(1)
-            if port in bands:
-                errors.append(
-                    f"{where} and {bands[port]} both claim TEST_BASE_PORT "
-                    f"{port} -- bands must be disjoint across ALL workflows"
-                )
-            else:
-                bands[port] = where
+            groups, band_errors = _job_bands(where, node)
+            errors += band_errors
+            banded += 1
+            for base, count in groups.items():
+                last = base + BAND_WIDTH * count - 1
+                for first, end, other in bands:
+                    if base <= end and first <= last:
+                        errors.append(
+                            f"{where} and {other} both claim TEST_BASE_PORT "
+                            f"ports {max(base, first)}..{min(last, end)} -- bands "
+                            "must be disjoint across ALL workflows"
+                        )
+                bands.append((base, last, where))
 
             # The same requirement for a `prove` binder. Test::Nginx reads
             # TEST_NGINX_PORT and knows nothing about TEST_BASE_PORT, so a job
@@ -479,8 +581,8 @@ def check_ports() -> int:
     return report(
         "lint-ci-ports",
         errors,
-        f"{len(bands)} runtime job(s), all with distinct port bands"
-        if bands
+        f"{banded} runtime job(s), all with distinct port bands"
+        if banded
         else "no runtime-bearing jobs",
     )
 

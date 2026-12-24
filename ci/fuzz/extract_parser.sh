@@ -50,9 +50,9 @@ check_define() {
     name="$1"
     src="${2:-$SRC}"
     got=$(grep -E "^#define[[:space:]]+${name}[[:space:]]" "$src" \
-          | head -n1 | sed -E "s/^#define[[:space:]]+${name}[[:space:]]+//; s/[[:space:]]*$//")
+          | sed -n '1p' | sed -E "s/^#define[[:space:]]+${name}[[:space:]]+//; s/[[:space:]]*$//")
     shim=$(grep -E "^#define[[:space:]]+${name}[[:space:]]" "$SHIM" \
-          | head -n1 | sed -E "s/^#define[[:space:]]+${name}[[:space:]]+//; s/[[:space:]]*$//")
+          | sed -n '1p' | sed -E "s/^#define[[:space:]]+${name}[[:space:]]+//; s/[[:space:]]*$//")
     if [ -z "$got" ]; then
         echo "✗ $name not found in $src (renamed? update extract_parser.sh)" >&2
         exit 1

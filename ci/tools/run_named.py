@@ -159,6 +159,9 @@ def main() -> int:
     if args.timings:
         print("--timings is not supported by run_named.py", file=sys.stderr)
         return 2
+    if args.shard:
+        print("--shard is not supported by run_named.py", file=sys.stderr)
+        return 2
 
     binary = pathlib.Path(args.nginx_binary).resolve()
     module = pathlib.Path(args.module).resolve() if args.module else None

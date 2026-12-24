@@ -1,0 +1,20 @@
+---
+name: ci
+on:
+  pull_request:
+jobs:
+  grouped:
+    runs-on: ubuntu-latest
+    env:
+      TEST_BASE_PORT: 19600
+    steps:
+      - run: |
+          for p in $(seq "$TEST_BASE_PORT" $((TEST_BASE_PORT + 127))); do
+            fuser -k -TERM "${p}/tcp" || true
+          done
+      - run: bash ci/tools/max-port.sh "$TEST_BASE_PORT" 128
+      - env:
+          TEST_BASE_PORT: ${{ vars.PORT }}
+        run: |
+          python3 ci/tools/ci_asan_observation.py run debug --shards 2 bin log -- \
+            python3 ci/tools/test_runtime.py --shard @GROUP@/2 --port "$TEST_BASE_PORT"

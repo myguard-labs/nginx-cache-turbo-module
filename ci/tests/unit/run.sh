@@ -346,7 +346,7 @@ bash "$DIR/extract_stripe_resolver.sh"
 # explicitly. It was local runs that quietly tested nothing.)
 if [ -z "${NGINX_VERSION:-}" ] && [ -f "$DIR/../../../.github/versions.env" ]; then
     NGINX_VERSION=$(sed -n 's/^NGINX_VERSION=//p' \
-                        "$DIR/../../../.github/versions.env" | head -1)
+                        "$DIR/../../../.github/versions.env" | sed -n '1p')
 fi
 NGINX_VERSION="${NGINX_VERSION:-1.31.3}"
 NGX_SRC="${NGX_SRC:-$DIR/../../../.build/nginx-$NGINX_VERSION}"

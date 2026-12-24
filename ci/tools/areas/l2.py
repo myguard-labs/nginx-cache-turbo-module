@@ -6905,8 +6905,7 @@ def test_l2_abort_memcached_get_clean_http2(
     run_clean_test(ng, origin, _memcached_get_abort_site(mc), "http2")
 
 
-def _redis_lock_abort_site(redis: RedisServer, valid_s: int = 1,
-                           beta: int = 10000,
+def _redis_lock_abort_site(redis: RedisServer,
                            timeout: str = "2s") -> AbortSite:
     """Redis lock park: a stale L1 entry wins the refresh dice, redis_lock() takes
     r->main->count++, lock_finish() resumes. A peer holds the lock, so SET NX
@@ -6915,17 +6914,22 @@ def _redis_lock_abort_site(redis: RedisServer, valid_s: int = 1,
 
     The dice is what would make this flaky. should_refresh() compares
     elapsed/window * beta with a random number, and elapsed counts whole seconds
-    past fresh_until, so it is 0 at first and then can never win. Beta 10000 over
-    the 7s window beats the dice outright from elapsed 1, which the stale wait
-    below guarantees for every key; /lock/'s beta 5000 over 6s would lose about
-    one roll in six there. A stale_mult of 8 leaves the 6s the keys need.
-    A caller that needs longer passes a larger valid_s (stale_mult is capped at
-    8) with beta scaled by the same factor, so elapsed 1 still beats the dice
-    outright; the stale wait grows with valid_s.
+    past fresh_until, so it is 0 at first and then can never win. Beta 100000
+    over the 60s window beats the dice outright from elapsed 1, which the stale
+    wait below guarantees for every key; /lock/'s beta 5000 over 6s would lose
+    about one roll in six there.
+
+    The window is the origin's stale-while-revalidate=60 ("swrwide" in the name).
+    The keys run one after the other from one priming, and a key whose window has
+    closed goes to L2 and the origin and never sends SET NX. stale_mult stops at
+    8, so with valid 1s it leaves 7s, which a host that stalls for a few seconds
+    uses up. The peer's lock outlives the window.
     """
     def resp_set_nx(uri: str) -> bytes:
         raw = lock_key(uri).encode()
         return b"*6\r\n$3\r\nSET\r\n$%d\r\n%s\r\n" % (len(raw), raw)
+
+    valid_s = 1
 
     def go_stale_and_lose_lock(rig: AbortRig) -> None:
         # Wait to a clock-second deadline, not a fixed span. The store
@@ -6950,12 +6954,11 @@ def _redis_lock_abort_site(redis: RedisServer, valid_s: int = 1,
             redis.cli("SET", lock_key(uri), "peer-node", "PX", "60000")
 
     return AbortSite(
-        name="rlock",
+        name="rlock-swrwide",
         upstream=redis.port,
         directives="""cache_turbo_redis 127.0.0.1:{proxy_port} prefix=ct: timeout=%s;
-            cache_turbo_stale_mult 8;
-            cache_turbo_beta %d;
-            cache_turbo_lock off;""" % (timeout, beta),
+            cache_turbo_beta 100000;
+            cache_turbo_lock off;""" % timeout,
         anchor=lambda rig, uri: ProxyAnchor(rig.proxy, [resp_set_nx(uri)]),
         stored=lambda uri: redis.cli("EXISTS", l2_key(uri)) == "1",
         forget=lambda uri: redis.cli("DEL", l2_key(uri), lock_key(uri)),
@@ -8453,13 +8456,7 @@ def test_l2_shutdown_cold_wait_http1(ng: Nginx, origin: Origin) -> None:
 
 def test_l2_shutdown_redis_lock_http1(
         ng: Nginx, origin: Origin, redis: RedisServer) -> None:
-    # Each key waits out a full shutdown cycle, about the proxy's reply delay
-    # (doubled under ASan) plus the reload, so the third key can start some 7s
-    # after the stale wait, past the default site's 8s entry life. valid 2s
-    # doubles that life to 16s; beta doubles with it to keep the refresh forced.
-    run_shutdown_test(
-        ng, origin, _redis_lock_abort_site(redis, valid_s=2, beta=20000),
-        "http1")
+    run_shutdown_test(ng, origin, _redis_lock_abort_site(redis), "http1")
 
 
 def test_l2_shutdown_redis_lock_early_teardown(
@@ -8470,8 +8467,7 @@ def test_l2_shutdown_redis_lock_early_teardown(
     # worker exits before the timer, and no timeout line is logged. (A GET or
     # lock op never ends by its own timeout once the request is freed.)
     run_shutdown_test(
-        ng, origin, _redis_lock_abort_site(redis, valid_s=2, beta=20000,
-                                           timeout=own_timeout_ms()),
+        ng, origin, _redis_lock_abort_site(redis, timeout=own_timeout_ms()),
         "early_teardown")
 
 

@@ -37,7 +37,7 @@ CONSTS=(
 value_of() {
     local file="$1" name="$2"
     grep -E "^#define[[:space:]]+${name}[[:space:]]" "$file" \
-        | head -1 \
+        | sed -n '1p' \
         | sed -E "s/^#define[[:space:]]+${name}[[:space:]]+//; s|/\*.*\*/||; s|/\*.*||; s/[[:space:]]+/ /g; s/^ //; s/ $//"
 }
 

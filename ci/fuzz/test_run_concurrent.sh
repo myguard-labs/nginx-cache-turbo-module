@@ -50,8 +50,8 @@ for b in t_a t_b t_c t_d; do
 done
 # peak number of targets running at once, from the start/end stamps
 peak="$(for b in t_a t_b t_c t_d; do
-    s="$(sed -n 's/.* start \([0-9:.]*\) ===/\1/p' "$W/logs-green/$b.log" | head -1)"
-    e="$(sed -n 's/.* end \([0-9:.]*\) exit.*/\1/p' "$W/logs-green/$b.log" | head -1)"
+    s="$(sed -n 's/.* start \([0-9:.]*\) ===/\1/p' "$W/logs-green/$b.log" | sed -n '1p')"
+    e="$(sed -n 's/.* end \([0-9:.]*\) exit.*/\1/p' "$W/logs-green/$b.log" | sed -n '1p')"
     echo "S $s $b"; echo "E $e $b"; done | sort -k2,2 -k1,1r | awk '
     {c+=($1=="S")?1:-1; if(c>m)m=c} END{print m}')"
 chk "peak concurrency is 2 (FUZZ_JOBS=2, 4 targets queued), got $peak" [ "$peak" = 2 ]

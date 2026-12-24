@@ -1,10 +1,12 @@
 """Exercise the actual ASan shell, live channel and waits with benign test bodies."""
 
+import contextlib
 import hashlib
 import importlib
 import io
 import json
 import os
+import random
 import re
 import shutil
 import signal
@@ -180,6 +182,8 @@ class MemcachedFixture(Fixture):
         assert observe_startup is True, "ASan runtime did not opt into the startup binding"
         super().start()
 
+if "--shard" in sys.argv:  # Each group has its own fixture processes.
+    Fixture.next_pid += 100 * int(sys.argv[sys.argv.index("--shard") + 1].split("/")[0])
 rt.RedisServer = rt.Nginx = Fixture
 rt.MemcachedServer = MemcachedFixture
 rt.gen_tls_certs = lambda *a: {"ca": "", "ca_key": ""}
@@ -220,6 +224,51 @@ def _free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
+
+
+def _local_ports():
+    return map(int, Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split())
+
+
+def _band_ports(count):
+    """First ports above the workflow bands, and those of them outside the kernel's range."""
+    first, last = _local_ports()
+    width = 64 * (count - 1)
+    every = range(24000, 65536 - width)
+    return every, [port for port in every if port + width < first or port > last]
+
+
+def _free_bands(count):
+    """A port that is free together with the same port of the next count - 1 groups.
+
+    The run binds these ports only later. They come from outside the range the
+    kernel hands out, so that no bind(0) or connect() gets one in between. A
+    host whose range leaves no room gets any free band.
+    """
+    every, outside = _band_ports(count)
+    ports = outside or every
+    for _ in range(100):
+        port = random.choice(ports)
+        try:
+            with contextlib.ExitStack() as stack:
+                for index in range(count):
+                    stack.enter_context(socket.socket()).bind(("127.0.0.1", port + 64 * index))
+        except (OSError, OverflowError):
+            continue
+        return port
+    raise RuntimeError(f"no free ports for {count} groups")
+
+
+class FreeBands(unittest.TestCase):
+    def test_no_band_port_is_one_the_kernel_hands_out(self):
+        first, last = _local_ports()
+        for count in (3, 4):
+            if not _band_ports(count)[1]:
+                self.skipTest("the kernel's port range leaves no room for the bands")
+            for _ in range(20):
+                port = _free_bands(count)
+                for index in range(count):
+                    self.assertNotIn(port + 64 * index, range(first, last + 1))
 
 
 def _require_redis_tls():
@@ -401,17 +450,18 @@ class AsanWorkflowObservation(unittest.TestCase):
         shim.write_text(f"#!{sys.executable}\n" + PROBE)
         shim.chmod(0o700)
         env = dict(os.environ, GITHUB_WORKSPACE=directory, GITHUB_SHA=self.head,
-                   GITHUB_JOB=f"asan-{mode}", GITHUB_RUN_ID="1114", GITHUB_RUN_ATTEMPT="2",
+                   GITHUB_JOB="build" if mode == "debug" else f"asan-{mode}", GITHUB_RUN_ID="1114", GITHUB_RUN_ATTEMPT="2",
                    RUNNER_NAME="local-control", NGINX_VERSION="test",
-                   TEST_BASE_PORT=str(_free_port() - base.PORT_OFFSETS["origin"]),
+                   TEST_BASE_PORT=str(_free_bands(4) - base.PORT_OFFSETS["origin"]),
                    GITHUB_OUTPUT=str(workspace / "output"),
                    OBS_TEST_TOOLS=str(TOOLS), OBS_TEST_CONTROL=control,
                    PATH=f"{directory}:{os.environ['PATH']}", PYTHONDONTWRITEBYTECODE="1")
         env.pop("CT_ASAN_RUNTIME", None)
-        log = workspace / ("runtime-suite-single.log" if mode == "single"
-                           else "runtime-suite-multiworker.log")
+        log = workspace / "ci-hang-artifacts/group-1" / {
+            "single": "runtime-suite-single.log", "multi": "runtime-suite-multiworker.log",
+            "debug": "runtime-suite.log"}[mode]
         if control == "tee fails":
-            log.mkdir()
+            log.mkdir(parents=True)
         return env, workspace, log
 
     def _execute(self, command, env, workspace):
@@ -420,18 +470,28 @@ class AsanWorkflowObservation(unittest.TestCase):
             cwd=workspace, env=env, text=True, capture_output=True, timeout=30, check=False)
 
     def _commands(self, mode):
-        steps = self.jobs[f"asan-{mode}"]["steps"]
+        jobs = self.jobs
+        if mode == "debug":
+            jobs = yaml.safe_load((ROOT / ".github/workflows/build-test.yml").read_text())["jobs"]
+        steps = jobs["build" if mode == "debug" else f"asan-{mode}"]["steps"]
         guard, = [step["run"] for step in steps if step.get("id") == "runtime"]
         gate, = [step for step in steps if step["name"].startswith("Assert the requested")]
         self.assertNotIn("if", gate)  # GitHub's default successful-step dependency.
         self.assertEqual(gate["env"]["CT_ASAN_RUNTIME"], "${{ steps.runtime.outputs.observation }}")
         return guard, gate["run"]
 
-    def _runtime(self, command, env, workspace, code):
+    def _runtime(self, command, env, workspace, code, guard=0, groups=3):
+        """Run the step: it ends with code, and a guard that ended with guard."""
         result = self._execute(command, env, workspace)
         self.assertEqual(result.returncode, code, result.stdout[-3000:] + result.stderr[-3000:])
-        self.assertIn(f"ASAN GUARD wait={code}", result.stdout)
-        self.assertNotIn("ASAN OBSERVED", result.stdout)
+        label = "RUNTIME" if env["GITHUB_JOB"] == "build" else "ASAN"
+        waits = re.findall(rf"{label} GUARD group=\d/{groups} wait=(-?\d+)", result.stdout)
+        self.assertEqual(len(waits), groups, result.stdout[-3000:])
+        if guard:
+            self.assertIn(str(guard), waits)
+        else:
+            self.assertEqual(set(waits), {"0"}, result.stdout[-6000:] + result.stderr[-2000:])
+        self.assertNotIn(" OBSERVED", result.stdout)
         output = workspace / "output"
         if output.exists():
             env["CT_ASAN_RUNTIME"] = output.read_text().removeprefix("observation=").strip()
@@ -443,39 +503,58 @@ class AsanWorkflowObservation(unittest.TestCase):
                 env, workspace, _ = self._workspace(directory, mode, "success")
                 runtime, gate = self._commands(mode)
                 self._runtime(runtime, env, workspace, 0)
+                self._check_receipt(env, workspace, mode, ROSTER_PR, 3)
                 first = json.loads(env["CT_ASAN_RUNTIME"])
                 self.assertNotIn("fixture_gate_wait", first)
-                self.assertEqual(first["guard_wait"], 0)
-                self.assertEqual(first["observer"]["returncode"], 0)
-                self.assertEqual(first["runtime"]["roster"], ROSTER_PR)
-                self.assertEqual(first["runtime"]["identity"]["mode"], mode)
-                self.assertEqual(first["runtime"]["identity"]["commit"], self.head)
-                journals = list((workspace / "ci-hang-artifacts").glob("outcome-*/journal"))
-                self.assertEqual(len(journals), 1)
-                self.assertEqual(first["runtime"]["journal"],
-                                 hashlib.sha256(journals[0].read_bytes()).hexdigest())
                 result = self._execute(gate, env, workspace)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("ASAN FIXTURE GATE wait=0", result.stdout)
                 complete = json.loads(result.stdout.split("ASAN OBSERVED ")[1])
                 self.assertEqual(complete, {**first, "fixture_gate_wait": 0})
 
+    def _check_receipt(self, env, workspace, mode, roster, shards):
+        first = json.loads(env["CT_ASAN_RUNTIME"])
+        self.assertEqual((first["shards"], first["roster"]), (shards, roster))
+        self.assertEqual(len(first["groups"]), shards)
+        for index, group in enumerate(first["groups"], 1):
+            self.assertEqual(group["guard_wait"], 0)
+            self.assertEqual(group["observer"]["returncode"], 0)
+            self.assertEqual(group["runtime"]["shard"], [index, shards])
+            self.assertEqual(group["runtime"]["identity"]["mode"], mode)
+            self.assertEqual(group["runtime"]["identity"]["commit"], self.head)
+            journal, = (workspace / f"ci-hang-artifacts/group-{index}").glob("outcome-*/journal")
+            self.assertEqual(group["runtime"]["journal"],
+                             hashlib.sha256(journal.read_bytes()).hexdigest())
+        self.assertEqual(sum(group["runtime"]["roster"]["count"] for group in first["groups"]),
+                         roster["count"])
+
+    def test_the_build_job_completes_through_its_own_commands(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env, workspace, _ = self._workspace(directory, "debug", "success")
+            (workspace / ".build/nginx-test/objs/ngx_http_cache_turbo_module.so").write_bytes(b"m")
+            runtime, gate = self._commands("debug")
+            self._runtime(runtime, env, workspace, 0, groups=4)
+            self._check_receipt(env, workspace, "debug", ROSTERS["full"], 4)
+            result = self._execute(gate, env, workspace)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("RUNTIME OBSERVED ", result.stdout)
+
     def test_both_modes_fail_closed_at_the_actual_boundaries(self):
         for mode in ("single", "multi"):
             runtime, gate = self._commands(mode)
-            for control, code, marker in (
-                ("empty pipeline", 0, "missing, duplicate or out-of-order"),
-                ("missing observer", 0, "missing, duplicate or out-of-order"),
-                ("stale run ID", 0, "fixture, roster, runtime or child observation mismatch"),
-                ("readiness unobserved", 0, "ASAN FIXTURES unobserved"),
-                ("requested fixture absent", 1, "OUTCOME UNKNOWN"),
-                ("status only", 1, "OUTCOME UNKNOWN"),
-                ("root fails", 1, "OUTCOME UNKNOWN"),
-                ("suite did not return", 1, "OUTCOME UNKNOWN"),
-                ("runtime teardown fails", 1, "OUTCOME UNKNOWN"),
-                ("tee fails", 1, "Is a directory"),
-                ("guard cleanup fails", 125, "TERMINATION EXITED"),
-                ("gate rejects skip", 0, "FIXTURE SKIPPED"),
+            for control, code, guard, marker in (
+                ("empty pipeline", 1, 0, "missing, duplicate or foreign receipt"),
+                ("missing observer", 1, 0, "missing, duplicate or foreign receipt"),
+                ("stale run ID", 1, 0, "fixture, roster, runtime or child observation mismatch"),
+                ("readiness unobserved", 1, 0, "ASAN FIXTURES unobserved"),
+                ("requested fixture absent", 1, 1, "OUTCOME UNKNOWN"),
+                ("status only", 1, 1, "OUTCOME UNKNOWN"),
+                ("root fails", 1, 1, "OUTCOME UNKNOWN"),
+                ("suite did not return", 1, 1, "OUTCOME UNKNOWN"),
+                ("runtime teardown fails", 1, 1, "OUTCOME UNKNOWN"),
+                ("tee fails", 1, 1, "Is a directory"),
+                ("guard cleanup fails", 125, 125, "TERMINATION EXITED"),
+                ("gate rejects skip", 0, 0, "FIXTURE SKIPPED"),
             ):
                 with self.subTest(mode=mode, control=control), tempfile.TemporaryDirectory() as directory:
                     runtime, gate = self._commands(mode)
@@ -484,15 +563,14 @@ class AsanWorkflowObservation(unittest.TestCase):
                         # The failing root is in the full-roster tail the PR tier
                         # no longer runs; the pr tier is the next test.
                         runtime, gate = self._tier_commands(mode, "full", "full")
-                    result = self._runtime(runtime, env, workspace, code)
+                    result = self._runtime(runtime, env, workspace, code, guard)
                     self.assertIn(marker, result.stdout + result.stderr)
                     if code:
                         self.assertNotIn("CT_ASAN_RUNTIME", env)
                         continue  # This is GitHub's skipped gate; never a zero wait.
                     result = self._execute(gate, env, workspace)
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                    gate_code = int(control == "gate rejects skip")
-                    self.assertIn(f"ASAN FIXTURE GATE wait={gate_code}", result.stdout)
+                    self.assertIn("ASAN FIXTURE GATE wait=1", result.stdout)
                     self.assertNotIn("ASAN OBSERVED", result.stdout)
 
     def test_both_modes_pr_tier_fails_closed_on_an_absent_requested_fixture(self):
@@ -502,8 +580,9 @@ class AsanWorkflowObservation(unittest.TestCase):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 runtime, gate = self._commands(mode)
                 env, workspace, _ = self._workspace(directory, mode, "requested fixture absent")
-                result = self._runtime(runtime, env, workspace, 0)
-                self.assertIn("missing, duplicate or out-of-order", result.stdout + result.stderr)
+                result = self._runtime(runtime, env, workspace, 1)
+                self.assertIn("missing, duplicate or foreign receipt",
+                              result.stdout + result.stderr)
                 self.assertNotIn("CT_ASAN_RUNTIME", env)
                 result = self._execute(gate, env, workspace)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -531,7 +610,7 @@ class AsanWorkflowObservation(unittest.TestCase):
                     runtime, gate = self._tier_commands(mode, tier, tier)
                     self._runtime(runtime, env, workspace, 0)
                     first = json.loads(env["CT_ASAN_RUNTIME"])
-                    self.assertEqual(first["runtime"]["roster"], ROSTERS[tier])
+                    self.assertEqual(first["roster"], ROSTERS[tier])
                     result = self._execute(gate, env, workspace)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     complete = json.loads(result.stdout.split("ASAN OBSERVED ")[1])
@@ -545,8 +624,9 @@ class AsanWorkflowObservation(unittest.TestCase):
                       tempfile.TemporaryDirectory() as directory):
                     env, workspace, _ = self._workspace(directory, mode, "success")
                     runtime, gate = self._tier_commands(mode, observed, child)
-                    result = self._runtime(runtime, env, workspace, 0)
-                    self.assertIn("ASAN OBSERVATION incomplete: ASan " + marker, result.stdout)
+                    result = self._runtime(runtime, env, workspace, 1)
+                    self.assertIn("ASAN OBSERVATION incomplete: group 1: ASan " + marker,
+                                  result.stderr)
                     self.assertNotIn("CT_ASAN_RUNTIME", env)
                     result = self._execute(gate, env, workspace)
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
