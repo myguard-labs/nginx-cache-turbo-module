@@ -10,6 +10,7 @@
 src/ngx_http_cache_turbo_access.c	none	ut access_marker_resolve access_marker_resolve
 src/ngx_http_cache_turbo_access.c	build	@area policy
 src/ngx_http_cache_turbo_access.c	build	@area place
+src/ngx_http_cache_turbo_access.c	build	@area authreq
 src/ngx_http_cache_turbo_admin.c	none	ut admin_purge_key admin_purge_key && ut admin_purge_all admin_purge_all && ut error_helpers error_helpers
 src/ngx_http_cache_turbo_admin.c	build	@area admin
 src/ngx_http_cache_turbo_autotune.c	none	ut math -
@@ -52,6 +53,7 @@ src/*.c|src/*.h	none	@warning-baseline
 # --- runtime areas: an edited area file runs just that area -----------------
 ci/tools/areas/admin.py	build	@area admin
 ci/tools/areas/admission.py	build	@area admission
+ci/tools/areas/authreq.py	build	@area authreq
 ci/tools/areas/breaker.py	build	@area breaker
 ci/tools/areas/cookie.py	build	@area cookie
 ci/tools/areas/core.py	build	@area core

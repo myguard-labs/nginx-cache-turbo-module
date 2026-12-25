@@ -332,6 +332,7 @@ capture_configure ./configure \
     $WITH_DEBUG \
     $WITH_HTTP2 \
     --with-cc="$WITH_CC" \
+    --with-http_auth_request_module \
     --with-http_realip_module \
     --with-http_ssl_module \
     --with-cc-opt="$CC_OPT" \
