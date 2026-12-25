@@ -553,8 +553,17 @@ check_blobref_mirror() {
 check_blobref_mirror
 
 OUT=$(mktemp "$GEN.XXXXXX")
+# The marker functions sliced below read the blob header layout.
+if [ "$(grep -cE '^#define NGX_HTTP_CACHE_TURBO_BLOB_(HDR_WIRE|MAGIC|VERSION)[[:space:]]' \
+        "$HDR_INT")" -ne 3 ]; then
+    echo "✗ blob header defines not found in $HDR_INT" >&2
+    exit 1
+fi
+grep -E '^#define NGX_HTTP_CACHE_TURBO_BLOB_(HDR_WIRE|MAGIC|VERSION)[[:space:]]' \
+    "$HDR_INT" >> "$OUT"
+
 if [ -n "$SKIPPED_OBJ" ]; then
-    cat >"$OUT" <<'SHM_SKIP_GUARD'
+    cat >>"$OUT" <<'SHM_SKIP_GUARD'
 #if !defined(SHM_PAHOLE_OLD_TOOL_SKIP) || SHM_PAHOLE_OLD_TOOL_SKIP != 1
 #error "SHM layout check was skipped. Use a supported pahole or opt in with SHM_PAHOLE_OLD_TOOL_SKIP=1."
 #endif
@@ -637,7 +646,7 @@ awk -v source_name="$SRC_CANON" '
     /^static ngx_inline (uint32_t|uint64_t|ngx_uint_t|void)$/ {
         pending = 1; start = NR; buf = $0 ORS; next
     }
-    pending && /^ngx_http_cache_turbo_(shm_(key64|sketch_bump|sketch_estimate|admit|lookup|entry_removed|evict_one|alloc|alloc_evict|free_locked|drop_locked|purge_all|store_locked|freshen|decline_renewal|claim_locked|claim_place|grant_lease_locked|claim|resolve_miss|unstub|owns|count_miss_locked|count_miss|l2_neg_check|l2_neg_set|touch_lru|brk_probe_age|breaker_due|breaker_state|breaker_record|breaker_state_str|get_u32|get_u64|node_sie_live|victim)|lru_(link_head|unlink|insert_new|enforce_cap|relink)|sketch_(row_hash|rows|get|inc|halve|count)|blob_(alloc|free_locked|copy_tags|set_tags|tags|node_release|acquire|release|renew_declined))\(/ {
+    pending && /^ngx_http_cache_turbo_(shm_(key64|sketch_bump|sketch_estimate|admit|lookup|entry_removed|evict_one|alloc|alloc_evict|free_locked|drop_locked|purge_all|store_locked|freshen|decline_renewal|claim_locked|claim_place|grant_lease_locked|claim|resolve_miss|unstub|owns|count_miss_locked|count_miss|l2_neg_check|l2_neg_set|store_marker|touch_lru|brk_probe_age|breaker_due|breaker_state|breaker_record|breaker_state_str|get_u32|get_u64|node_sie_live|victim)|lru_(link_head|unlink|insert_new|enforce_cap|relink)|sketch_(row_hash|rows|get|inc|halve|count)|blob_(alloc|free_locked|copy_tags|set_tags|tags|node_release|acquire|release|renew_declined)|marker_(gen_newer|live_gen))\(/ {
         capture = 1
         pending = 0
         printf "#line %d \"%s\"\n", start, source_name
@@ -941,6 +950,9 @@ for fn in \
     'ngx_http_cache_turbo_shm_drop_locked(' \
     'ngx_http_cache_turbo_shm_purge_all(' \
     'ngx_http_cache_turbo_shm_store_locked(' \
+    'ngx_http_cache_turbo_marker_gen_newer(' \
+    'ngx_http_cache_turbo_marker_live_gen(' \
+    'ngx_http_cache_turbo_shm_store_marker(' \
     'ngx_http_cache_turbo_shm_freshen(' \
     'ngx_http_cache_turbo_shm_decline_renewal(' \
     'ngx_http_cache_turbo_shm_grant_lease_locked(' \

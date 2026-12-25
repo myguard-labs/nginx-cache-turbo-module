@@ -402,7 +402,7 @@ ngx_http_cache_turbo_purge_auto_vary(ngx_http_request_t *r,
     }
     rc = ngx_http_cache_turbo_marker_store_key(r, clcf, z, keys->marker, bits,
               next_gen, mttl,
-              ngx_http_cache_turbo_stale_ttl(mttl, clcf->stale_mult));
+              ngx_http_cache_turbo_stale_ttl(mttl, clcf->stale_mult), 0);
     if (rc != NGX_OK) {
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                       "cache_turbo: PURGE partially completed for \"%V\": "

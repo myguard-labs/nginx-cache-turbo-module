@@ -19,6 +19,7 @@ typedef struct {
 #define NGX_OK                                0
 #define NGX_ERROR                            -1
 #define NGX_DECLINED                         -5
+#define NGX_ABORT                            -6
 #define NGX_HTTP_OK                         200
 #define NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE   92
 #define ngx_memzero(buf, n) memset((buf), 0, (n))
@@ -62,6 +63,7 @@ ngx_http_cache_turbo_clcf_vhost_slot(ngx_http_cache_turbo_loc_conf_t *clcf)
 
 extern ngx_int_t   ngx_test_shm_result;
 extern ngx_uint_t  ngx_test_shm_calls;
+extern ngx_uint_t  ngx_test_shm_guard;
 extern ngx_uint_t  ngx_test_l2_calls;
 extern u_char      ngx_test_shm_key[32];
 extern u_char      ngx_test_l2_key[32];
@@ -110,11 +112,12 @@ static ngx_int_t
 ngx_http_cache_turbo_shm_store_marker(ngx_http_cache_turbo_zone_t *z,
     ngx_http_cache_turbo_vhost_slot_t *vhost, u_char *key, uint32_t hash,
     u_char *blob, size_t blob_len,
-    time_t ttl, time_t retain_ttl)
+    time_t ttl, time_t retain_ttl, ngx_uint_t guard)
 {
     (void) z;
     (void) hash;
     ngx_test_shm_calls++;
+    ngx_test_shm_guard = guard;
     ngx_test_shm_vhost = vhost;
     memcpy(ngx_test_shm_key, key, sizeof(ngx_test_shm_key));
     if (blob_len == sizeof(ngx_test_shm_blob)) {

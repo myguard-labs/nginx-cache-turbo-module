@@ -13,6 +13,7 @@ typedef unsigned char  u_char;
 
 #define NGX_OK                0
 #define NGX_ERROR            -1
+#define NGX_ABORT            -6
 #define NGX_LOG_WARN          4
 #define NGX_LOG_DEBUG_HTTP    0
 #define NGX_HTTP_OK           200
@@ -83,6 +84,9 @@ extern time_t      ngx_test_store_retain_ttl;
         ngx_test_warning_calls++;                                            \
         ngx_test_warning_level = (level);                                    \
     } while (0)
+
+#define ngx_log_debug1(...)                                                  \
+    do { ngx_test_debug_calls++; } while (0)
 
 #define ngx_log_debug2(...)                                                  \
     do { ngx_test_debug_calls++; } while (0)

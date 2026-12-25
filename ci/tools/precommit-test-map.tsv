@@ -7,7 +7,7 @@
 # ci/tests/unit/run.sh (a whole suite); that is asserted by the selector tests.
 #
 # --- src/<unit>.c -> its unit targets + matching runtime area ---------------
-src/ngx_http_cache_turbo_access.c	none	ut access_marker_resolve access_marker_resolve
+src/ngx_http_cache_turbo_access.c	none	ut access_marker_resolve access_marker_resolve && ut access_gen access_gen
 src/ngx_http_cache_turbo_access.c	build	@area policy
 src/ngx_http_cache_turbo_access.c	build	@area place
 src/ngx_http_cache_turbo_access.c	build	@area authreq
@@ -42,7 +42,7 @@ src/ngx_http_cache_turbo_shm.c	build	@area admission
 src/ngx_http_cache_turbo_sitemap.c|src/ngx_http_cache_turbo_sitemap.h|src/ngx_http_cache_turbo_sitemap_gz.c	none	make -C ci/tests/unit --no-print-directory check-sitemap
 src/ngx_http_cache_turbo_swr.c	none	ut math -
 src/ngx_http_cache_turbo_swr.c	build	@area tune
-src/ngx_http_cache_turbo_vary.c	none	ut marker_store_key marker_store_key && ut variant_gen variant_hash -lssl -lcrypto && ut tok_sort tok_sort
+src/ngx_http_cache_turbo_vary.c	none	ut marker_store_key marker_store_key && ut variant_gen variant_hash -lssl -lcrypto && ut tok_sort tok_sort && ut access_gen access_gen
 src/ngx_http_cache_turbo_vary.c	build	@area policy
 # Shared headers: no single owner; the unit make check is the cheapest broad net.
 src/*.h	build	@make-check
@@ -124,6 +124,8 @@ src/ngx_http_cache_turbo_l2_backoff.h|ci/tests/unit/test_l2_backoff.c	none	ut l2
 ci/tests/unit/test_bg_slots.c|ci/tests/unit/extract_bg_slots.sh	none	ut bg_slots bg_slots
 ci/tests/unit/test_breaker_retry.c|ci/tests/unit/extract_breaker_retry.sh	none	ut breaker_retry breaker_retry
 ci/tests/unit/test_access_marker_resolve.c|ci/tests/unit/extract_access_marker_resolve.sh|ci/tests/unit/ngx_shim_access_marker_resolve.h	none	ut access_marker_resolve access_marker_resolve
+ci/tests/unit/test_access_gen.c|ci/tests/unit/extract_access_gen.sh|ci/tests/unit/ngx_shim_access_gen.h	none	ut access_gen access_gen
+ci/tests/unit/test_cookie_names.c	none	COOKIE_ARGS_OUT=ci/tests/unit/generated_cookie_names.inc bash ci/fuzz/extract_cookie_args.sh && ut cookie_names -
 ci/tests/unit/test_stripe_resolver.c|ci/tests/unit/extract_stripe_resolver.sh	none	ut stripe_resolver stripe_resolver
 ci/tests/unit/test_frame_scan.c	none	make -C ci/tests/unit --no-print-directory check-frame-scan
 ci/tests/unit/test_mc_parse.c	none	make -C ci/tests/unit --no-print-directory check-mc-parse

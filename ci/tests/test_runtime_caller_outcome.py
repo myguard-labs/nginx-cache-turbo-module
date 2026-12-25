@@ -97,6 +97,7 @@ class CallerOutcomeTests(unittest.TestCase):
         # The refusal tests: 812 -> 832 and 483 -> 503.: 804 -> 824.
         # The validator header field tests: 832 -> 839 and 503 -> 509.: 824 -> 831.
         # The argument order tests: 831 -> 839.
+        # The purge generation tests: 847 -> 860 and 517 -> 520, without stats roots 839 -> 852.
         stats_roots = (
             "test_admin_wire_contract",
             "test_admin_stats_capacity",
@@ -109,12 +110,12 @@ class CallerOutcomeTests(unittest.TestCase):
         )
         for name in stats_roots:
             self.assertEqual(full.count(name), 1, name)
-        self.assertEqual(len([name for name in full if name not in stats_roots]), 839)
-        # CI-ASAN-DEEP-SPLIT (c1274): PR ASan runs the 517-root prefix before
+        self.assertEqual(len([name for name in full if name not in stats_roots]), 852)
+        # CI-ASAN-DEEP-SPLIT (c1274): PR ASan runs the 520-root prefix before
         # run_all's `if full_roster:` block; test_l2_outcome_counters is in the
-        # moved tail, so the pr non-stats count is 517 - 7 = 510.
-        self.assertEqual(len(pr), 517)
-        self.assertEqual(len([name for name in pr if name not in stats_roots]), 510)
+        # moved tail, so the pr non-stats count is 520 - 7 = 513.
+        self.assertEqual(len(pr), 520)
+        self.assertEqual(len([name for name in pr if name not in stats_roots]), 513)
 
     def test_manifest_rejects_unsupported_inactive_branch(self):
         source = b"def run_all():\n    if redis is not None:\n        arbitrary()\n"

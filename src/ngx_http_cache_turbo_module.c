@@ -5374,8 +5374,10 @@ ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
     wctx->place_uri = sr->uri.data;
 
     /* A refresh starts where the pass is that serves the page, so its page
-     * belongs to the place of that pass. */
+     * belongs to the place of that pass. It makes no cache lookup, so it also
+     * stores under the auto-Vary purge generation that pass resolved. */
     if (pctx != NULL && !clcf->admin) {
+        wctx->vary_gen = pctx->vary_gen;
         wctx->place_flags = pctx->place_flags;
         wctx->place_by_name = pctx->place_by_name;
         wctx->place_status = r->err_status;
@@ -5386,6 +5388,11 @@ ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
                        NGX_HTTP_CACHE_TURBO_PLACE_LEN);
             wctx->place_known = pctx->place_known;
         }
+    }
+
+    /* An admin warm has no such pass: its access handler reads the generation. */
+    if (clcf->admin) {
+        wctx->vary_gen_lookup = 1;
     }
 
     ngx_http_set_ctx(sr, wctx, ngx_http_cache_turbo_module);
@@ -5750,6 +5757,8 @@ static ngx_str_t  ngx_http_cache_turbo_status_name =
  *   STALE-IF-ERROR   RFC 5861 serve-on-error replacement
  *   STALE-BREAKER    served stale because the breaker is OPEN/HALF_OPEN
  *   BREAKER-503      breaker OPEN, no serveable copy -> local 503, no origin
+ *   LOCK-503         purges held a waiter until 4 * lock_timeout and another
+ *                    request still fetches the page -> local 503, no origin
  * A request cache-turbo never engaged, or one that has not yet reached a
  * serve/503 decision, resolves to "-" (not_found) -- same convention as
  * $cache_turbo_status.
@@ -5872,6 +5881,7 @@ ngx_http_cache_turbo_serve_reason_str(ngx_uint_t sr)
     static ngx_str_t  sie = ngx_string("STALE-IF-ERROR");
     static ngx_str_t  breaker = ngx_string("STALE-BREAKER");
     static ngx_str_t  b503 = ngx_string("BREAKER-503");
+    static ngx_str_t  l503 = ngx_string("LOCK-503");
 
     switch (sr) {
     case NGX_HTTP_CACHE_TURBO_SR_FRESH:           return fresh;
@@ -5879,6 +5889,7 @@ ngx_http_cache_turbo_serve_reason_str(ngx_uint_t sr)
     case NGX_HTTP_CACHE_TURBO_SR_STALE_IF_ERROR:  return sie;
     case NGX_HTTP_CACHE_TURBO_SR_STALE_BREAKER:   return breaker;
     case NGX_HTTP_CACHE_TURBO_SR_BREAKER_503:     return b503;
+    case NGX_HTTP_CACHE_TURBO_SR_LOCK_503:        return l503;
     default:                                      return none;
     }
 }
@@ -5903,8 +5914,8 @@ ngx_http_cache_turbo_serve_reason_str(ngx_uint_t sr)
  * fresh HIT. Dispatching on the enum makes that class of mistake impossible
  * rather than merely commented against.
  *
- * SR_NONE / SR_BREAKER_503 never reach a serve (the 503 path does not call
- * serve()), so they map to the HIT spelling only as an unreachable default;
+ * SR_NONE and the two 503 reasons never reach a serve (the 503 path does not
+ * call serve()), so they map to the HIT spelling only as an unreachable default;
  * every real caller passes one of the four serve reasons.
  */
 static const char *

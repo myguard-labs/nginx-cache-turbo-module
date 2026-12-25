@@ -204,6 +204,7 @@ reset_case(ngx_http_request_t *r, ngx_pool_t *pool,
     ngx_test_digest_fail_call = 0;
     ngx_test_marker_store_calls = 0;
     ngx_test_marker_store_generation = 0;
+    ngx_test_marker_store_guard = 99;
     ngx_test_marker_store_result = NGX_OK;
     ngx_test_warning_calls = 0;
     ngx_test_warning_level = 0;
@@ -339,6 +340,8 @@ test_L1_marker_store_outcome(ngx_int_t store_result, ngx_uint_t status,
     CHECK(ngx_test_marker_store_calls == 1
               && ngx_test_marker_store_generation == 8,
           "warm Memcached PURGE must attempt the next generation exactly once");
+    CHECK(ngx_test_marker_store_guard == 0,
+          "warm Memcached PURGE marker write must be unguarded");
     CHECK(rc == NGX_DONE && request.send_calls == 1
               && request.finalize_calls == 1 && request.finalized_rc == NGX_OK
               && request.count == 1 && request.write_event_handler == NULL,
@@ -642,6 +645,8 @@ main(void)
           "L1-only purge must delete the base and inspect the marker once");
     CHECK(ngx_test_marker_store_calls == 1,
           "L1-only purge must bump the marker generation once");
+    CHECK(ngx_test_marker_store_guard == 0,
+          "PURGE must never be refused by the generation guard");
     CHECK(memcmp(ngx_test_marker_store_key, marker, 32) == 0,
           "preflighted marker bytes must reach marker_store unchanged");
     CHECK(request.send_calls == 1 && request.sent_status == NGX_HTTP_OK,

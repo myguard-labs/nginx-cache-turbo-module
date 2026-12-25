@@ -4720,6 +4720,14 @@ UNIT_ONLY_CASES = [
         "cookie_names",
         "generated slice only",
     ),
+    (
+        "access_gen",
+        "test_access_gen",
+        364,
+        [],
+        "access_gen",
+        "generated slice only",
+    ),
 ]
 
 

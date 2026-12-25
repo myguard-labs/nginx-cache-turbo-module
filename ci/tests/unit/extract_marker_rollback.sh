@@ -63,7 +63,7 @@ done
 # call must request that token.  Otherwise the helper test could stay green
 # while production silently stopped using it.
 failure_arm=$(sed -n \
-	'/if (ngx_http_cache_turbo_body_filter_varidx_store/,/return NGX_DECLINED;/p' \
+	'/rc = ngx_http_cache_turbo_body_filter_varidx_store/,/return NGX_DECLINED;/p' \
 	"$FILTER_SRC")
 if ! grep -qF 'ngx_http_cache_turbo_body_filter_rollback_store' \
 	<<<"$failure_arm"; then

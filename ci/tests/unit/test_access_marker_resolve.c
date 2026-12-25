@@ -167,6 +167,21 @@ main(void)
     CHECK(ngx_test_warning_calls == 0 && ngx_test_debug_calls == 1,
           "successful self-heal must emit only its success debug log");
 
+    /* A local PURGE outran the L2 marker: the store is refused with
+     * NGX_ABORT. The request still resolves, and it is no failure to warn
+     * about. */
+    reset_faults();
+    ngx_test_marker_store_result = NGX_ABORT;
+    rc = ngx_http_cache_turbo_access_l2_marker_resolve(&request, &clcf, &ctx,
+                                                        &zone, &hash, 5, 9,
+                                                        20, 80);
+    CHECK(rc == NGX_OK && ngx_test_marker_store_calls == 1,
+          "a marker refused by a purge must not fail the resolved request");
+    CHECK(ngx_test_warning_calls == 0,
+          "a marker refused by a purge must not warn");
+    CHECK(ngx_test_debug_calls == 1,
+          "a marker refused by a purge must emit one debug line");
+
     /* Negative control: only the post-resolution replication failure is
      * best-effort. A variant-key digest failure still rejects the request and
      * must not attempt marker replication with invalid key state. */

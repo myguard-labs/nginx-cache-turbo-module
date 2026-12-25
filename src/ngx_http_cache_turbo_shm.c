@@ -2436,6 +2436,47 @@ ngx_http_cache_turbo_shm_store(ngx_http_cache_turbo_zone_t *z,
 }
 
 
+/* Is purge generation `a` newer than `b`? Generations run 1..255 and wrap back
+ * to 1; 0 means "never purged" and is older than all others. Up to 127 purges
+ * ahead counts as newer, anything further as older. */
+ngx_uint_t
+ngx_http_cache_turbo_marker_gen_newer(ngx_uint_t a, ngx_uint_t b)
+{
+    if (a == b || a == 0) {
+        return 0;
+    }
+
+    if (b == 0) {
+        return 1;
+    }
+
+    return (a + 255 - b) % 255 < 128;
+}
+
+
+/* Read the purge generation of a vary-marker node that vary_apply() would still
+ * resolve at `now`. Returns 0, with *gen unset, for no node, an expired one or
+ * a blob that is no marker. Zone mutex held. */
+ngx_uint_t
+ngx_http_cache_turbo_marker_live_gen(ngx_http_cache_turbo_node_t *ctn,
+    time_t now, ngx_uint_t *gen)
+{
+    if (ctn == NULL || ctn->data == NULL
+        || ctn->len < NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE + 2
+        || (ctn->stale_until != 0 && now >= ctn->stale_until)
+        || ngx_http_cache_turbo_get_u32(ctn->data)
+               != NGX_HTTP_CACHE_TURBO_BLOB_MAGIC
+        || ngx_http_cache_turbo_get_u16(ctn->data + 4)
+               != NGX_HTTP_CACHE_TURBO_BLOB_VERSION)
+    {
+        return 0;
+    }
+
+    *gen = ctn->data[NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE + 1];
+    return 1;
+}
+
+
 /* C3: marker store. Same wire contract as _shm_store() above, plus the
  * `markers` presence-counter bookkeeping, all under ONE lock/unlock pair so
  * the "was this key already a marker" read, the write itself, and the
@@ -2454,14 +2495,20 @@ ngx_http_cache_turbo_shm_store(ngx_http_cache_turbo_zone_t *z,
  * the NEXT free site's decrement check, no matter how many refreshes happen
  * in between -- markers are refreshed on every variant store (see
  * ngx_http_cache_turbo_marker_store()'s own comment), so that is the common
- * case, not the exception. */
+ * case, not the exception.
+ *
+ * With `guard` set, the write is refused (NGX_DECLINED, nothing changed) while
+ * the slot holds a live marker of a newer purge generation: the caller resolved
+ * its generation before that PURGE. An expired marker never refuses, or its URL
+ * could not be cached again until the node is evicted. */
 ngx_int_t
 ngx_http_cache_turbo_shm_store_marker(ngx_http_cache_turbo_zone_t *z,
     ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash, u_char *data, size_t len,
-    time_t fresh_ttl, time_t stale_ttl)
+    time_t fresh_ttl, time_t stale_ttl, ngx_uint_t guard)
 {
     ngx_int_t                     rc;
+    ngx_uint_t                    live_gen;
     ngx_uint_t                    was_marker;
     ngx_http_cache_turbo_node_t  *ctn;
     ngx_http_cache_turbo_node_t  *written;
@@ -2471,6 +2518,15 @@ ngx_http_cache_turbo_shm_store_marker(ngx_http_cache_turbo_zone_t *z,
     ctn = ngx_http_cache_turbo_shm_lookup(z, key_hash, hash);
     was_marker = (ctn != NULL
                   && ctn->kind == NGX_HTTP_CACHE_TURBO_NODE_MARKER);
+
+    if (guard
+        && ngx_http_cache_turbo_marker_live_gen(ctn, ngx_time(), &live_gen)
+        && ngx_http_cache_turbo_marker_gen_newer(live_gen,
+               data[NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE + 1]))
+    {
+        ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
+        return NGX_DECLINED;
+    }
 
     rc = ngx_http_cache_turbo_shm_store_locked(z, vhost, key_hash, hash,
                                                 data, len,

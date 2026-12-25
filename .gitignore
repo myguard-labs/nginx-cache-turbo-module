@@ -80,6 +80,8 @@ ci/tests/unit/generated_bg_slots.inc
 ci/tests/unit/generated_bg_types.inc
 ci/tests/unit/test_access_marker_resolve
 ci/tests/unit/generated_access_marker_resolve.inc
+ci/tests/unit/test_access_gen
+ci/tests/unit/generated_access_gen.inc
 ci/tests/unit/test_marker_store_key
 ci/tests/unit/generated_marker_store_key.inc
 ci/tests/unit/test_marker_rollback

@@ -530,6 +530,9 @@ def run_all(ng: Nginx, origin: Origin,
     test_stats_refresh_store_head(ng, origin)  # CT-STATS-REFRESH-SH-IT
     test_warm_root_and_trailing_slash_still_warm(ng, origin)
     # Historical #395 reproduction is manual-only.
+    test_gen_refresh_keeps_local_purge_generation(ng, origin)
+    test_gen_warm_after_purge_is_served(ng, origin)
+    test_gen_warm_keeps_purge_generation(ng, origin)
     test_warm_multi(ng, origin)
     test_warm_no_url(ng)
     test_warm_max_bound_enforced(ng, origin)
@@ -1001,6 +1004,16 @@ def run_all(ng: Nginx, origin: Origin,
             test_L3_overlapping_hits_share_one_marker_check(ng, origin, mc)
             test_L3_future_dated_marker_is_no_excuse_for_a_miss(ng, origin, mc)
             test_L3_unsent_marker_check_does_not_throttle(ng, origin, mc)
+            test_gen_refresh_keeps_shared_purge_generation(ng, origin, mc)
+            test_gen_purge_during_refresh_wins(ng, origin, mc)
+            test_gen_purge_keeps_waiting_crowd_off_origin(ng, origin, mc)
+            test_gen_second_purge_keeps_waiting_crowd_off_origin(ng, origin, mc)
+            test_gen_repeated_purge_wait_has_a_limit(ng, origin, mc)
+            test_gen_no_cache_request_keeps_purge_generation(ng, origin, mc)
+            test_gen_bypass_request_keeps_purge_generation(ng, origin, mc)
+            test_gen_bypass_stale_store_keeps_purge_generation(ng, origin, mc)
+            test_gen_refresh_without_purge_renews_marker(ng, origin, mc)
+            test_gen_older_shared_marker_does_not_revive_purged(ng, origin, mc)
             # P4-3: the memcached ingress point is a SEPARATE call site from
             # redis.c; without this the redis test alone would stay green while
             # memcached deployments kept the bypass.

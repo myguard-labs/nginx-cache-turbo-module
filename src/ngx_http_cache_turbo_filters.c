@@ -3640,18 +3640,21 @@ ngx_http_cache_turbo_body_filter_tag_index(ngx_http_request_t *r,
  * the caller then removes the just-stored variant rather than leave a cache
  * entry reachable through an invalid or stale marker. Variant-index
  * digest/transport failures use the existing pending/reissue accounting and
- * remain fire-and-forget. */
+ * remain fire-and-forget. NGX_ABORT, which also asks for that removal, means a
+ * PURGE on this node outdated the response while it was being fetched. */
 static ngx_int_t
 ngx_http_cache_turbo_body_filter_varidx_store(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
     ngx_http_cache_turbo_zone_t *z, u_char *store_key, uint32_t hash,
     time_t ttl, time_t retain_ttl)
 {
-    if (ngx_http_cache_turbo_marker_store(r, clcf, z, &ctx->cache_key,
-                                          ctx->vary_bits, ctx->vary_gen,
-                                          ttl, retain_ttl) != NGX_OK)
-    {
-        return NGX_ERROR;
+    ngx_int_t  rc;
+
+    rc = ngx_http_cache_turbo_marker_store(r, clcf, z, &ctx->cache_key,
+                                           ctx->vary_bits, ctx->vary_gen,
+                                           ttl, retain_ttl);
+    if (rc != NGX_OK) {
+        return rc;
     }
 
     /* COR-5 variant index: SADD this variant's L2 key into the
@@ -3764,6 +3767,7 @@ ngx_http_cache_turbo_body_filter_store_tail(ngx_http_request_t *r,
     ngx_str_t                     ct;
     time_t                        ttl, stale_window, sie_window;
     time_t                        retain_ttl;
+    ngx_int_t                     rc;
     ngx_uint_t                    stored, policy_known;
     ngx_http_cache_turbo_zone_t  *z;
     ngx_http_cache_turbo_hdr_verdicts_t  verdicts;
@@ -3891,11 +3895,26 @@ ngx_http_cache_turbo_body_filter_store_tail(ngx_http_request_t *r,
      * (node-local; self-heals if evicted), and index the variant for
      * base-URI PURGE enumeration. See _body_filter_varidx_store above. */
     if (clcf->auto_vary && ctx->vary_bits > 0) {
-        if (ngx_http_cache_turbo_body_filter_varidx_store(r, clcf, ctx, z,
-                store_key, hash, ttl, retain_ttl) != NGX_OK)
-        {
-            ngx_http_cache_turbo_body_filter_rollback_store(r, clcf, z,
-                store_key, hash, stored_data);
+        rc = ngx_http_cache_turbo_body_filter_varidx_store(r, clcf, ctx, z,
+                 store_key, hash, ttl, retain_ttl);
+
+        if (rc != NGX_OK) {
+            if (rc != NGX_ABORT) {
+                ngx_http_cache_turbo_body_filter_rollback_store(r, clcf, z,
+                    store_key, hash, stored_data);
+
+            } else if (stored_data != NULL) {
+                /* Lost to a PURGE: the same removal, but a normal race is no
+                 * reason for the warning. */
+                (void) clcf->l1->purge_if_blob(z, store_key, hash,
+                                               stored_data);
+                ngx_http_cache_turbo_blob_release(z, stored_data);
+
+                ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                               "cache_turbo: \"%V\" was purged during its "
+                               "fetch, not stored", &r->uri);
+            }
+
             return NGX_DECLINED;
         }
     }

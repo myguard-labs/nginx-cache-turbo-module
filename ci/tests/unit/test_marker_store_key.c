@@ -8,6 +8,7 @@ static int         failures;
 static ngx_int_t   l2_result;
 ngx_int_t          ngx_test_shm_result;
 ngx_uint_t         ngx_test_shm_calls;
+ngx_uint_t         ngx_test_shm_guard;
 ngx_uint_t         ngx_test_l2_calls;
 u_char             ngx_test_shm_key[32];
 u_char             ngx_test_l2_key[32];
@@ -53,6 +54,7 @@ reset_case(void)
     ngx_test_shm_result = NGX_OK;
     l2_result = NGX_OK;
     ngx_test_shm_calls = 0;
+    ngx_test_shm_guard = 99;
     ngx_test_l2_calls = 0;
     memset(ngx_test_shm_key, 0, sizeof(ngx_test_shm_key));
     memset(ngx_test_l2_key, 0, sizeof(ngx_test_l2_key));
@@ -83,7 +85,7 @@ main(void)
     ngx_test_shm_result = NGX_ERROR;
     rc = ngx_http_cache_turbo_marker_store_key(&request, &clcf, &zone,
                                                 marker_key, 0x35, 0x4a,
-                                                37, 91);
+                                                37, 91, 0);
     CHECK(rc == NGX_ERROR,
           "failed mandatory L1 marker store must propagate NGX_ERROR");
     CHECK(ngx_test_shm_calls == 1,
@@ -94,7 +96,7 @@ main(void)
     reset_case();
     rc = ngx_http_cache_turbo_marker_store_key(&request, &clcf, &zone,
                                                 marker_key, 0x35, 0x4a,
-                                                37, 91);
+                                                37, 91, 0);
     CHECK(rc == NGX_OK, "successful marker persistence must remain NGX_OK");
     CHECK(ngx_test_shm_calls == 1 && ngx_test_l2_calls == 1,
           "successful marker persistence must reach both tiers once");
@@ -116,7 +118,7 @@ main(void)
     l2_result = NGX_ERROR;
     rc = ngx_http_cache_turbo_marker_store_key(&request, &clcf, &zone,
                                                 marker_key, 0x35, 0x4a,
-                                                37, 91);
+                                                37, 91, 0);
     CHECK(rc == NGX_DECLINED && ngx_test_l2_calls == 1,
           "failed shared marker SET must report failure to launch");
 
@@ -124,7 +126,7 @@ main(void)
     l2_result = NGX_DECLINED;
     rc = ngx_http_cache_turbo_marker_store_key(&request, &clcf, &zone,
                                                 marker_key, 0x35, 0x4a,
-                                                37, 91);
+                                                37, 91, 0);
     CHECK(rc == NGX_DECLINED && ngx_test_l2_calls == 1,
           "declined shared marker SET must report failure to launch");
 
@@ -134,6 +136,33 @@ main(void)
                                             0x35, 0x4a, 37, 91);
     CHECK(rc == NGX_OK && ngx_test_shm_calls == 1 && ngx_test_l2_calls == 1,
           "ordinary marker write must remain best-effort in L2");
+    CHECK(ngx_test_shm_guard == 1,
+          "ordinary marker write must ask for the generation guard");
+
+    /* A refused write (a newer PURGE generation holds the slot). */
+    reset_case();
+    ngx_test_shm_result = NGX_DECLINED;
+    rc = ngx_http_cache_turbo_marker_store_key(&request, &clcf, &zone,
+                                                marker_key, 0x35, 0x4a,
+                                                37, 91, 1);
+    CHECK(rc == NGX_ABORT && ngx_test_shm_calls == 1 && ngx_test_shm_guard == 1,
+          "refused marker store must report NGX_ABORT");
+    CHECK(ngx_test_l2_calls == 0,
+          "refused marker store must send no L2 SET");
+
+    reset_case();
+    ngx_test_shm_result = NGX_DECLINED;
+    rc = ngx_http_cache_turbo_marker_store(&request, &clcf, &zone, &base,
+                                            0x35, 0x4a, 37, 91);
+    CHECK(rc == NGX_ABORT && ngx_test_l2_calls == 0 && ngx_test_shm_guard == 1,
+          "ordinary marker write must pass the refusal on, without L2 SET");
+
+    reset_case();
+    rc = ngx_http_cache_turbo_marker_store_key(&request, &clcf, &zone,
+                                                marker_key, 0x35, 0x4a,
+                                                37, 91, 0);
+    CHECK(rc == NGX_OK && ngx_test_shm_guard == 0,
+          "an unguarded marker write must forward guard 0");
 
     reset_case();
     ngx_test_shm_result = NGX_ERROR;
@@ -145,7 +174,7 @@ main(void)
     reset_case();
     rc = ngx_http_cache_turbo_marker_store_key(NULL, &clcf, &zone,
                                                 marker_key, 0x35, 0x4a,
-                                                37, 91);
+                                                37, 91, 0);
     CHECK(rc == NGX_OK && ngx_test_shm_calls == 1 && ngx_test_l2_calls == 0,
           "a marker write without a request must stay in L1");
 
@@ -153,7 +182,7 @@ main(void)
     backend.set = NULL;
     rc = ngx_http_cache_turbo_marker_store_key(&request, &clcf, &zone,
                                                 marker_key, 0x35, 0x4a,
-                                                37, 91);
+                                                37, 91, 0);
     CHECK(rc == NGX_OK && ngx_test_shm_calls == 1 && ngx_test_l2_calls == 0,
           "a backend without SET must preserve the L1 marker write");
 
@@ -161,7 +190,7 @@ main(void)
     clcf.backend = NULL;
     rc = ngx_http_cache_turbo_marker_store_key(&request, &clcf, &zone,
                                                 marker_key, 0x35, 0x4a,
-                                                37, 91);
+                                                37, 91, 0);
     CHECK(rc == NGX_OK && ngx_test_shm_calls == 1 && ngx_test_l2_calls == 0,
           "a marker write without an L2 backend must stay in L1");
 

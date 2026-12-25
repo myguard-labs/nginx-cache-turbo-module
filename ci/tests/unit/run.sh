@@ -357,6 +357,13 @@ COOKIE_ARGS_OUT="$DIR/generated_cookie_names.inc" \
 "$CC" $CFLAGS "$DIR/test_cookie_names.c" -o "$DIR/test_cookie_names"
 "$DIR/test_cookie_names"
 
+# --- purge-generation digest failures ------------------------------------
+# Lookup-less paths fail closed; a warm logs and keeps the old generation.
+bash "$DIR/extract_access_gen.sh"
+# shellcheck disable=SC2086
+"$CC" $CFLAGS "$DIR/test_access_gen.c" -o "$DIR/test_access_gen"
+"$DIR/test_access_gen"
+
 # --- L2 connect backoff table policy -------------------------------------
 # shellcheck disable=SC2086
 "$CC" $CFLAGS "$DIR/test_l2_backoff.c" -o "$DIR/test_l2_backoff"

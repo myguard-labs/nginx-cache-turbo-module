@@ -1827,6 +1827,21 @@ def _conf_01(dsn_loc, fault_loc, mc_loc, origin_port, port, redis_loc, root, sk_
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
 
+        # Auto-Vary with PURGE and no L2 backend: fresh for 1s, then stale for
+        # 7s more, and every stale hit may refresh. The purge generation
+        # tests (test_gen_*) use it.
+        location /genl1/ {{
+            cache_turbo            main;
+            cache_turbo_key        $uri;
+            cache_turbo_valid      1s;
+            cache_turbo_stale_mult 8;
+            cache_turbo_beta       5000;
+            cache_turbo_lock_timeout 2s;
+            cache_turbo_purge      on;
+            cache_turbo_bypass     $arg_nocache;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+        }}
+
         # HG-FOR-CONTROL-AUDIT: a location PURGE with no L2 backend, so the
         # audit-line test drives the synchronous PURGE reply without Redis.
         location /auditp/ {{
