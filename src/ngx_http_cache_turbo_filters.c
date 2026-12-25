@@ -236,6 +236,102 @@ ngx_http_cache_turbo_breaker_record_retries(ngx_http_request_t *r,
 }
 
 
+/*
+ * Report the outcome of the backend this pass asked, once, in the zone of the
+ * pass's own location. The status is the one the backend gave: error_page may
+ * have changed the one the client gets. `status` is used when nginx kept none:
+ * a name that did not resolve, a connect that failed at once. 0 = not known.
+ *
+ * A pass that has no outcome gives its probe slot back.
+ */
+static void
+ngx_http_cache_turbo_breaker_settle(ngx_http_cache_turbo_ctx_t *ctx,
+    ngx_uint_t status)
+{
+    ngx_uint_t                        asked, cached, failed, from_origin, probe;
+    ngx_http_request_t               *r;
+    ngx_http_upstream_state_t        *state;
+    ngx_http_cache_turbo_zone_t      *z;
+    ngx_http_cache_turbo_loc_conf_t  *clcf;
+
+    clcf = ctx->brk_clcf;
+    if (clcf == NULL) {
+        return;
+    }
+
+    r = ctx->brk_request;
+    z = clcf->shm_zone->data;
+    probe = ctx->brk_probe;
+
+    ctx->brk_clcf = NULL;
+    ctx->brk_probe = NGX_HTTP_CACHE_TURBO_BREAKER_NO_PROBE;
+
+#if (NGX_HTTP_CACHE)
+    cached = r->cached;
+#else
+    cached = 0;
+#endif
+
+    /* Did this pass ask a backend? nginx adds an entry for every attempt, and
+     * an empty one (see breaker_retry_failures()) before a second backend. */
+    asked = 0;
+
+    if (r->upstream_states != NULL
+        && r->upstream_states->nelts > ctx->brk_states)
+    {
+        state = r->upstream_states->elts;
+        state += r->upstream_states->nelts - 1;
+
+        if (state->peer != NULL || state->header_time == (ngx_msec_t) -1) {
+            asked = 1;
+
+            if (state->status != 0) {
+                status = state->status;
+            }
+        }
+    }
+
+    /* Without an attempt only an error of this pass's own upstream counts, not
+     * a page that nginx or this module made. A proxy_cache page says nothing
+     * about the backend, unless the probe asked it and it failed or answered
+     * 304. */
+    if (asked) {
+        from_origin = !cached || probe != NGX_HTTP_CACHE_TURBO_BREAKER_NO_PROBE;
+
+    } else {
+        from_origin = ngx_http_cache_turbo_breaker_from_origin(
+                          r->upstream != NULL
+                          && r->upstream != ctx->brk_upstream, cached)
+                      && ngx_http_cache_turbo_breaker_is_origin_failure(status);
+    }
+
+    if (status == 0
+        || !ngx_http_cache_turbo_breaker_should_record(0, from_origin,
+               r == r->main || ctx->warm, clcf->breaker_threshold))
+    {
+        ngx_http_cache_turbo_shm_breaker_release(z, probe, asked);
+        return;
+    }
+
+    /* S7.1: origin_failures counts exactly what the breaker is told. */
+    failed = ngx_http_cache_turbo_breaker_is_origin_failure(status);
+
+    if (failed) {
+        (void) ngx_atomic_fetch_add(
+            &ngx_http_cache_turbo_zone_sh(z)->origin_failures, 1);
+    }
+
+    if (asked) {
+        ngx_http_cache_turbo_breaker_record_retries(r, clcf, z);
+    }
+
+    /* The probe token lets only the probe's own outcome end HALF_OPEN. */
+    ngx_http_cache_turbo_shm_breaker_record(z, !failed,
+                                            clcf->breaker_threshold,
+                                            clcf->breaker_window, probe);
+}
+
+
 /* P6/O4.2: feed this origin outcome into the per-zone circuit breaker.
  *
  * Placement matters in three ways:
@@ -271,7 +367,8 @@ ngx_http_cache_turbo_breaker_record_retries(ngx_http_request_t *r,
  * by a transient outage could never close. Success recording has to be at
  * least as broad as failure recording, which is why both live here.
  *
- * ⚠ r->upstream is the load-bearing part of this condition, not decoration.
+ * ⚠ r->upstream is the load-bearing part of the condition in
+ * breaker_settle(), not decoration.
  * !ctx->served proves we are not replaying a cached body; it does NOT prove
  * the origin was ever contacted. This module generates 5xx locally: a
  * request carrying `Cache-Control: only-if-cached` that finds nothing
@@ -302,53 +399,113 @@ ngx_http_cache_turbo_breaker_record_retries(ngx_http_request_t *r,
  * mutex internally and nothing here holds it across the call. */
 static void
 ngx_http_cache_turbo_header_filter_record_breaker(ngx_http_request_t *r,
+    ngx_http_cache_turbo_ctx_t *ctx)
+{
+    ngx_http_cache_turbo_breaker_settle(ctx, r->headers_out.status);
+}
+
+
+/* The request ends, r->pool with it. Report what no filter and no later pass
+ * has seen, or give the probe slot back. */
+static void
+ngx_http_cache_turbo_breaker_cleanup(void *data)
+{
+    ngx_http_cache_turbo_breaker_settle(data, 0);
+}
+
+
+/*
+ * From here on this pass owes the breaker of its location one outcome.
+ *
+ * An internal redirect clears r->ctx, so the pass is also kept in r->pool's
+ * cleanup list. The entry is part of ctx: there is no allocation that could
+ * fail. A warm subrequest calls this again when its own location is known.
+ */
+void
+ngx_http_cache_turbo_breaker_watch(ngx_http_request_t *r,
     ngx_http_cache_turbo_ctx_t *ctx, ngx_http_cache_turbo_loc_conf_t *clcf)
 {
-    if (ngx_http_cache_turbo_breaker_should_consult(clcf)
-        && clcf->shm_zone != NULL
-        && ngx_http_cache_turbo_breaker_should_record(
-               0,                      /* ctx->served: excluded above already */
-               ngx_http_cache_turbo_breaker_from_origin(
-                   r->upstream != NULL,
-#if (NGX_HTTP_CACHE)
-                   r->cached),
-#else
-                   0),
-#endif
-               r == r->main || ctx->warm,
-               clcf->breaker_threshold))
-    {
-        /* ⚠ ctx->brk_probe is the lease token, non-zero only when THIS request
-         * won the promotion. Passing it is what stops an unrelated origin
-         * response -- one that started before the trip, or one this module
-         * served from a peer's L2 fill -- from closing a HALF_OPEN breaker no
-         * probe actually tested. Non-probe requests pass 0 (NO_PROBE) and can
-         * still count failures toward a CLOSED breaker's threshold, which is
-         * the one thing they legitimately observe. */
-        ngx_http_cache_turbo_zone_t  *bz = clcf->shm_zone->data;
-        ngx_uint_t  is_failure = ngx_http_cache_turbo_breaker_is_origin_failure(
-                                      r->headers_out.status);
+    ctx->brk_clcf = NULL;
 
-        /* S7.1: count the origin request as a failure right where the
-         * breaker itself is fed that verdict, so this counter and the
-         * breaker's own fail/window accounting can never disagree about what
-         * counts as a failure. Bumped before the record() call (not after)
-         * only as a matter of local ordering -- record() cannot fail and
-         * there is no early-return between the two, so the order is not
-         * load-bearing. */
-        if (is_failure) {
-            (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(bz)->origin_failures, 1);
+    if (!ngx_http_cache_turbo_breaker_should_consult(clcf)
+        || clcf->shm_zone == NULL)
+    {
+        return;
+    }
+
+    ctx->brk_clcf = clcf;
+    ctx->brk_request = r;
+    ctx->brk_upstream = r->upstream;
+    ctx->brk_states = r->upstream_states ? r->upstream_states->nelts : 0;
+
+    if (ctx->brk_watch.handler == NULL) {
+        ctx->brk_watch.handler = ngx_http_cache_turbo_breaker_cleanup;
+        ctx->brk_watch.data = ctx;
+        ctx->brk_watch.next = r->pool->cleanup;
+        r->pool->cleanup = &ctx->brk_watch;
+    }
+}
+
+
+/*
+ * Settle the earlier passes of this request: error_page or X-Accel-Redirect
+ * took the answer of their backend, or try_files went on without asking it.
+ * Called before the present pass can ask a backend of its own. Returns the zone
+ * of the present location if any earlier pass of this request has opened its
+ * breaker, or NULL.
+ */
+ngx_http_cache_turbo_zone_t *
+ngx_http_cache_turbo_breaker_settle_earlier(ngx_http_request_t *r)
+{
+    ngx_uint_t                        closed;
+    ngx_pool_cleanup_t               *c;
+    ngx_http_cache_turbo_ctx_t       *ctx, *prev;
+    ngx_http_cache_turbo_zone_t      *z, *own, *opened;
+    ngx_http_cache_turbo_loc_conf_t  *clcf;
+
+    ctx = ngx_http_get_module_ctx(r, ngx_http_cache_turbo_module);
+    clcf = ngx_http_get_module_loc_conf(r, ngx_http_cache_turbo_module);
+    own = clcf->shm_zone != NULL ? clcf->shm_zone->data : NULL;
+    opened = NULL;
+
+    for (c = r->pool->cleanup; c; c = c->next) {
+        if (c->handler != ngx_http_cache_turbo_breaker_cleanup) {
+            continue;
         }
 
-        ngx_http_cache_turbo_breaker_record_retries(r, clcf, bz);
+        prev = c->data;
 
-        ngx_http_cache_turbo_shm_breaker_record(
-            clcf->shm_zone->data,
-            !is_failure,
-            clcf->breaker_threshold,
-            clcf->breaker_window,
-            ctx->brk_probe);
+        /* A subrequest shares the pool of its main request. */
+        if (prev == ctx || prev->brk_request != r) {
+            continue;
+        }
+
+        if (prev->brk_clcf != NULL) {
+            z = prev->brk_clcf->shm_zone->data;
+            closed = ngx_http_cache_turbo_brk_state(
+                         ngx_http_cache_turbo_zone_sh(z)->breaker_state)
+                     == NGX_HTTP_CACHE_TURBO_BREAKER_CLOSED;
+
+            /* error_page can set any other code here; only an error counts. */
+            ngx_http_cache_turbo_breaker_settle(prev,
+                ngx_http_cache_turbo_breaker_is_origin_failure(r->err_status)
+                ? r->err_status : 0);
+
+            if (closed
+                && ngx_http_cache_turbo_brk_state(
+                       ngx_http_cache_turbo_zone_sh(z)->breaker_state)
+                   != NGX_HTTP_CACHE_TURBO_BREAKER_CLOSED)
+            {
+                prev->brk_opened = z;
+            }
+        }
+
+        if (prev->brk_opened != NULL && prev->brk_opened == own) {
+            opened = own;
+        }
     }
+
+    return opened;
 }
 
 
@@ -1885,7 +2042,7 @@ ngx_http_cache_turbo_origin_attempt_failed(ngx_http_request_t *r)
  *
  * Exactly once: origin_outcome_counted latches as soon as the response is
  * classified, whatever the verdict. An error_page internal redirect starts a
- * fresh ctx, so a redirected 5xx is not counted (the breaker's blind spot). */
+ * fresh ctx, so a redirected 5xx is not counted. */
 static void
 ngx_http_cache_turbo_header_filter_account_origin(ngx_http_request_t *r,
     ngx_http_cache_turbo_ctx_t *ctx, ngx_http_cache_turbo_loc_conf_t *clcf)
@@ -1953,6 +2110,12 @@ ngx_http_cache_turbo_header_filter(ngx_http_request_t *r)
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_cache_turbo_module);
 
+    /* "return" in the location of an error page answers before the access
+     * handler of this module could do it. */
+    if (r->internal) {
+        (void) ngx_http_cache_turbo_breaker_settle_earlier(r);
+    }
+
     if (ctx == NULL || ctx->served) {
         ngx_http_cache_turbo_header_filter_test_headers(r, ctx != NULL);
         return ngx_http_next_header_filter(r);
@@ -1960,7 +2123,7 @@ ngx_http_cache_turbo_header_filter(ngx_http_request_t *r)
 
     clcf = ngx_http_get_module_loc_conf(r, ngx_http_cache_turbo_module);
 
-    ngx_http_cache_turbo_header_filter_record_breaker(r, ctx, clcf);
+    ngx_http_cache_turbo_header_filter_record_breaker(r, ctx);
     ngx_http_cache_turbo_header_filter_account_origin(r, ctx, clcf);
 
     switch (ngx_http_cache_turbo_header_filter_try_sie(r, ctx, clcf)) {

@@ -43,7 +43,7 @@ typedef struct {
     uint64_t pending_l1_owner;
     u_char key_hash[32];
     unsigned origin_outcome_counted:1, warm:1, l2_done:1, l2_lookup_error_counted:1;
-    ngx_uint_t brk_state;
+    ngx_uint_t brk_state, brk_action;
     unsigned waiting:1, brk_consulted:1, brk_arm_done:1;
     unsigned vary_marker_revalidate:1, vary_marker_revalidate_inflight:1;
     unsigned place_other:1, place_final:1, place_renew:1, entry_refused:1;
@@ -237,6 +237,15 @@ static ngx_uint_t ngx_http_cache_turbo_breaker_should_consult(
     ngx_http_cache_turbo_loc_conf_t *c)
 { (void) c; return consult; }
 #define ngx_http_cache_turbo_brk_state(word) (word)
+/* The outcome of an earlier pass: who is asked for it, and the zone it opened. */
+static ngx_uint_t settles, watches;
+static ngx_http_cache_turbo_zone_t *opened_zone;
+static ngx_http_cache_turbo_zone_t *
+ngx_http_cache_turbo_breaker_settle_earlier(ngx_http_request_t *r)
+{ (void) r; settles++; return opened_zone; }
+static void ngx_http_cache_turbo_breaker_watch(ngx_http_request_t *r,
+    ngx_http_cache_turbo_ctx_t *x, ngx_http_cache_turbo_loc_conf_t *c)
+{ (void) r; (void) x; (void) c; watches++; }
 
 #include "cache_bodies.h"
 
@@ -532,23 +541,44 @@ static void places(void)
     for (site = 0; site < 3; site++) {
         memset(&context, 0, sizeof(context));
         context.warm = site > 0; place_sets = 0; sr.internal = 1; drop_calls = 0;
+        watches = 0;
         (void) ngx_http_cache_turbo_access_handler(site < 2 ? &sr : &r);
         CHECK(place_sets == (site == 1) && drop_calls == 0, "place-of-a-warm-subrequest");
+        CHECK(watches == place_sets, "breaker-of-a-warm-subrequest");
     }
 
-    /* Bits: waiting, consulted, was open, has the lock, breaker used, now open. */
-    for (site = 0; site < 64; site++) {
+    /* The request that opened this zone's breaker passes; one that opened
+     * another zone, or none, asks. Bits: internal, opened one, it is this. */
+    for (site = 0; site < 8; site++) {
+        static ngx_http_cache_turbo_zone_t  other;
+
+        memset(&context, 0, sizeof(context)); settles = 0;
+        context.brk_state = 99; r.internal = site & 1;
+        opened_zone = !(site & 2) ? NULL : site & 4 ? &zone : &other;
+        (void) ngx_http_cache_turbo_access_handler(&r);
+        CHECK(settles == r.internal, "outcome-of-the-earlier-pass");
+        CHECK(context.brk_consulted == (site == 7)
+              && context.brk_state == (site == 7
+                     ? NGX_HTTP_CACHE_TURBO_BREAKER_CLOSED : 99),
+              "request-that-opened-the-breaker");
+    }
+    r.internal = 0; opened_zone = NULL;
+
+    /* Bits: waiting, consulted, was open, has the lock, breaker used, now open,
+     * opened by this request, which then never asks. */
+    for (site = 0; site < 128; site++) {
+        r.internal = site >> 6 & 1; opened_zone = r.internal ? &zone : NULL;
         memset(&context, 0, sizeof(context)); memset(&zone, 0, sizeof(zone));
         context.waiting = site & 1; context.brk_consulted = context.brk_arm_done = site >> 1;
         context.brk_state = site >> 2 & 1 ? 1 : NGX_HTTP_CACHE_TURBO_BREAKER_CLOSED;
         context.lock_done = site >> 3 & 1; context.lock_result = NGX_OK;
         consult = site >> 4 & 1; zone.breaker_state = site >> 5 & 1;
         (void) ngx_http_cache_turbo_access_handler(&r);
-        CHECK(context.brk_consulted == ((site & 2) && site != 51)
-              && context.brk_arm_done == context.brk_consulted,
+        CHECK(context.brk_consulted == (r.internal || ((site & 2) && site != 51))
+              && context.brk_arm_done == ((site & 2) && site != 51),
               "woken-waiter-asks-the-breaker-again");
     }
-    consult = 0;
+    consult = 0; r.internal = 0; opened_zone = NULL;
 }
 
 

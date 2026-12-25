@@ -270,6 +270,14 @@ def run_all(ng: Nginx, origin: Origin,
     test_bypass_stale_never_serves_on_normal_path(ng, origin)        # S232 safety control
     test_bypass_stale_scoped_not_blanket(ng, origin)                 # S232 scope control
     test_bypass_stale_absent_directive_has_no_fallback(ng, origin)   # S232 default-unchanged control
+    test_breaker_probe_error_page(ng)
+    test_breaker_probe_accel_redirect(ng)
+    test_breaker_probe_client_leaves(ng)
+    test_breaker_probe_try_files(ng)
+    test_breaker_error_page_counts(ng)
+    test_breaker_error_page_after_more_redirects(ng)
+    test_breaker_error_page_retries(ng)
+    test_breaker_error_page_of_refresh(ng)
     test_breaker_open_vetoes_credentialed_stale(ng, origin)          # HG-EQUIV-BREAKER-AUTH
     if redis is not None:
         # O4.4-i (L2). Needs a real Redis: without an L2 backend the L2 arming

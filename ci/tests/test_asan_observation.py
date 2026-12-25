@@ -122,15 +122,16 @@ import test_runtime_base as base
 # The validator header field tests: 832 -> 839 and 503 -> 509.
 # The argument order tests add calls to both tiers: 839 -> 847 and 509 -> 517.
 # The purge generation tests: 847 -> 860 and 517 -> 520.
+# The breaker and answers that error_page takes add 8 tests: 860 -> 868 and 520 -> 528.
 ROSTER = {
-    "count": 860,
-    "sha256": "9ee83679eb356242357f0cd6b37e750bc1d109aed987d4c9e3fa7b407e717922",
+    "count": 868,
+    "sha256": "a1a4cb55632ab3aa0c249d8d2528e7ba75929f3ae9c93b2bc69a3797cdd54a6f",
 }
-# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-520, the prefix before
+# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-528, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.
 ROSTER_PR = {
-    "count": 520,
-    "sha256": "4f1b6a6064d1a65aeab38416ce4b7476c4fcc3d8d4cf59e154dd703dcf5c68b8",
+    "count": 528,
+    "sha256": "1dfa7c0e2e142b5e18f08c3d1f293c92237769f55a27240f8b27e773f1fe5570",
 }
 ROSTERS = {"full": ROSTER, "pr": ROSTER_PR}
 

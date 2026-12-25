@@ -3568,6 +3568,19 @@ typedef struct {
      * filter so that exactly that request's origin outcome resolves the lease;
      * every other request passes NO_PROBE and cannot. */
     ngx_uint_t               brk_probe;       /* lease token, 0 = not the probe */
+
+    /* The outcome this pass owes the breaker, see breaker_watch(). brk_clcf is
+     * NULL when there is none, or none any more. The next two are what the
+     * request had when the pass began: the rest is this pass's own backend. */
+    ngx_http_cache_turbo_loc_conf_t *brk_clcf;
+    ngx_http_upstream_t     *brk_upstream;    /* r->upstream                    */
+    ngx_uint_t               brk_states;      /* r->upstream_states->nelts      */
+    ngx_http_request_t      *brk_request;     /* the request of this pass       */
+    ngx_pool_cleanup_t       brk_watch;       /* linked into r->pool            */
+    /* The zone whose breaker this pass has opened, or NULL. Later passes of the
+     * same request read it, see breaker_settle_earlier(). */
+    ngx_http_cache_turbo_zone_t *brk_opened;
+
     /* Per-request serve outcome for $cache_turbo_status / access logging. One of
      * NGX_HTTP_CACHE_TURBO_ST_*; defaults to ST_MISS (0) via pcalloc and is
      * overridden to HIT/STALE at the X-Cache emit site, BYPASS on the
@@ -3734,6 +3747,8 @@ ngx_uint_t ngx_http_cache_turbo_shm_breaker_due(
     ngx_http_cache_turbo_zone_t *z, time_t open_for);
 void ngx_http_cache_turbo_shm_breaker_record(ngx_http_cache_turbo_zone_t *z,
     ngx_uint_t success, ngx_uint_t threshold, time_t window, ngx_uint_t probe);
+void ngx_http_cache_turbo_shm_breaker_release(ngx_http_cache_turbo_zone_t *z,
+    ngx_uint_t probe, ngx_uint_t asked);
 const char *ngx_http_cache_turbo_shm_breaker_state_str(ngx_uint_t state);
 
 

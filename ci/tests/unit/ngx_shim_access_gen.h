@@ -197,5 +197,6 @@ ngx_http_cache_turbo_build_key(ngx_http_request_t *r,
 #define ngx_http_cache_turbo_place_set(r, c)               ((void) 0)
 #define ngx_http_cache_turbo_reader_set(r, p)              ((void) 0)
 #define ngx_http_cache_turbo_reader_classes(r, p)          ((void) 0)
+#define ngx_http_cache_turbo_breaker_watch(r, c, l)        ((void) 0)
 
 #endif

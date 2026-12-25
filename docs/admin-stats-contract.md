@@ -89,11 +89,11 @@ completeness calculations are not writers.
 | refuse_partial, refuse_head | `filters:capture_count_head_partial` (corresponding request/response branch) |
 | cost_ms | Derived in `shm:shm_stats` from `cost_sum_ms` and `cost_count`, both advanced by `autotune:autotune_record_cost` |
 | autotuned_beta, autotuned_load | `autotune:autotune_recompute_locked` publishes both only for a nonnegative verdict |
-| breaker_state | `shm:shm_breaker_state` (OPEN promotion and lease reclaim), `shm_breaker_record` (failure/open, probe success/close and failure/reopen transitions) |
+| breaker_state | `shm:shm_breaker_state` (OPEN promotion and lease reclaim), `shm_breaker_record` (failure/open, probe success/close and failure/reopen transitions), `shm_breaker_release` (probe without an outcome, back to open) |
 | breaker_opens | `shm:shm_breaker_record` (successful CLOSED-to-OPEN transition) |
 | sie_serves | `filters:header_filter_try_sie`, `body_filter_midbody_rescue`, `access:cold_wait` |
 | breaker_serves | `access:access_only_if_cached`, `access_breaker_gate` |
-| origin_failures | `filters:header_filter_record_breaker` (response failure and retry-failure replay) |
+| origin_failures | `filters:breaker_settle` (response failure and retry-failure replay) |
 | varidx_drops | `filters:body_filter_varidx_store` (pre-transport index write failure) |
 | tag_index_drops, tag_cap_drops | `filters:body_filter_tag_index` (index write failure and tag cap truncation, respectively) |
 | bg_inflight | `module:warm_one` (bounded reservation and error unwind), `bginflight_cleanup` (subrequest pool cleanup) |

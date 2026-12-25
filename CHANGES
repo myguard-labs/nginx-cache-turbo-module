@@ -1,5 +1,28 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Bugfix: the circuit breaker did not see a backend's answer when
+       error_page or X-Accel-Redirect took it. A failing backend with an
+       error page did not open the breaker. When the breaker was testing the
+       backend with one request and such an answer came, other pages got 503
+       for up to five minutes, also when the backend was well again. Every
+       answer now counts once, with its failed attempts
+       (cache_turbo_breaker_count_retries), in the zone of the location that
+       asked. The visitor whose request opens the breaker still gets the
+       error page. While the breaker is open, a page without a cached copy
+       gets the 503 of the module, not the error page, also with 503 in
+       error_page. Set "cache_turbo_breaker off" in a location whose
+       error_page leads to a second backend that must always answer.
+
+    *) Bugfix: a visitor who left while his request was the one that tests
+       the backend blocked other pages for up to five minutes. The breaker now
+       waits cache_turbo_breaker_open and then lets one request try again.
+
+    *) Change: a request that the cache does not handle (POST, Authorization,
+       cache off) no longer counts for the circuit breaker. Until now its
+       error counted when error_page led to a location with a breaker. The
+       breaker of that location also no longer counts errors of a location
+       that has no breaker of its own.
+
     *) Change: $cache_turbo_normalized_args sorts arguments by name only.
        Arguments with the same name keep the order of the request, so
        "?a=1&a=2" and "?a=2&a=1" now get separate entries. A stripped argument

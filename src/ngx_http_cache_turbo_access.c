@@ -479,6 +479,7 @@ ngx_http_cache_turbo_veto_request(ngx_http_request_t *r,
             return NGX_ERROR;
         }
         ngx_http_set_ctx(r, ctx, ngx_http_cache_turbo_module);
+        ngx_http_cache_turbo_breaker_watch(r, ctx, clcf);
     }
 
     /* auto_skip is the filter-chain capture veto.  ct_active deliberately
@@ -694,6 +695,7 @@ ngx_http_cache_turbo_access_prologue(ngx_http_request_t *r,
             return NGX_ERROR;
         }
         ngx_http_set_ctx(r, ctx, ngx_http_cache_turbo_module);
+        ngx_http_cache_turbo_breaker_watch(r, ctx, clcf);
     }
 
     z = clcf->shm_zone->data;
@@ -4498,7 +4500,7 @@ ngx_http_cache_turbo_place_jump(ngx_http_request_t *r,
             ngx_http_cache_turbo_access_breaker_consult(r, clcf, ctx, z, hash);
 
             if (ctx->brk_action == NGX_HTTP_CACHE_TURBO_BRK_ACT_PROBE) {
-                /* claims_drop() reports the outcome of this claim. */
+                /* If the backend fails, the next pass frees this claim. */
                 ctx->place_ask = 1;
                 ctx->waiting = 0;
                 return ngx_http_cache_turbo_access_breaker_gate(r, clcf, ctx,
@@ -4617,10 +4619,15 @@ ngx_http_cache_turbo_access_handler(ngx_http_request_t *r)
     ngx_int_t                         prc, rc;
     ngx_uint_t                        asked;
     ngx_http_cache_turbo_ctx_t       *ctx;
-    ngx_http_cache_turbo_zone_t      *z;
+    ngx_http_cache_turbo_zone_t      *z, *opened;
     ngx_http_cache_turbo_loc_conf_t  *clcf;
 
     clcf = ngx_http_get_module_loc_conf(r, ngx_http_cache_turbo_module);
+
+    /* First of all: r->upstream still holds the answer of the earlier pass, and
+     * its probe slot must be free before this pass asks the breaker. */
+    opened = r->internal ? ngx_http_cache_turbo_breaker_settle_earlier(r)
+                         : NULL;
 
     /* An answer reached through X-Accel-Redirect is never looked up or stored.
      * Asked before the enable test: a location with the cache off can redirect
@@ -4667,6 +4674,7 @@ ngx_http_cache_turbo_access_handler(ngx_http_request_t *r)
         ctx = ngx_http_get_module_ctx(r, ngx_http_cache_turbo_module);
         if (ctx != NULL && ctx->warm) {
             ngx_http_cache_turbo_place_set(r, ctx);
+            ngx_http_cache_turbo_breaker_watch(r, ctx, clcf);
         }
     }
 
@@ -4698,10 +4706,18 @@ ngx_http_cache_turbo_access_handler(ngx_http_request_t *r)
         ctx->place_renew = 1;
     }
 
+    /* The request that opened the breaker still gets its error page, however
+     * many redirects lead there, and also when it had to wait for that page.
+     * The breaker was closed when it came in; the next request is refused. */
+    if (opened == z) {
+        ctx->brk_consulted = 1;
+        ctx->brk_state = NGX_HTTP_CACHE_TURBO_BREAKER_CLOSED;
+        ctx->brk_action = NGX_HTTP_CACHE_TURBO_BRK_ACT_PASS;
+
     /* Woken from cold_wait() and the breaker is no longer CLOSED: ask it again
      * (see brk_consulted), and let L1 or L2 arm its fallback again. A request
      * that has the cross-node lock is the one that fetches; it goes on. */
-    if (ctx->waiting && ctx->brk_consulted
+    } else if (ctx->waiting && ctx->brk_consulted
         && ctx->brk_state == NGX_HTTP_CACHE_TURBO_BREAKER_CLOSED
         && !(ctx->lock_done && (ctx->lock_result == NGX_OK
                                 || ctx->lock_result == NGX_ERROR))
@@ -5312,58 +5328,6 @@ ngx_http_cache_turbo_cold_cleanup(void *data)
 }
 
 
-/*
- * An error page took the answer of the first backend, so that answer never went
- * through the header filter. If the pass that asked was the breaker's probe,
- * tell the breaker the outcome here. Otherwise it would wait for the probe until
- * BREAKER_PROBE_LEASE runs out, and refuse other pages meanwhile.
- */
-static void
-ngx_http_cache_turbo_probe_report(ngx_http_request_t *r,
-    ngx_http_cache_turbo_ctx_t *prev)
-{
-    ngx_uint_t                        failed;
-    ngx_http_upstream_state_t        *state;
-    ngx_http_cache_turbo_loc_conf_t  *clcf = prev->cold_clcf;
-
-    if (prev->brk_probe == NGX_HTTP_CACHE_TURBO_BREAKER_NO_PROBE
-        || !ngx_http_cache_turbo_breaker_should_consult(clcf)
-        || r->upstream_states == NULL || r->upstream_states->nelts == 0)
-    {
-        return;
-    }
-
-#if (NGX_HTTP_CACHE)
-    if (r->cached) {
-        return;
-    }
-#endif
-
-    state = r->upstream_states->elts;
-    state += r->upstream_states->nelts - 1;
-
-    if (state->status == 0) {
-        return;
-    }
-
-    failed = ngx_http_cache_turbo_breaker_is_origin_failure(state->status);
-
-    ngx_http_cache_turbo_breaker_record_retries(r, clcf, prev->cold_zone);
-
-    if (failed) {
-        (void) ngx_atomic_fetch_add(
-            &ngx_http_cache_turbo_zone_sh(prev->cold_zone)->origin_failures, 1);
-    }
-
-    ngx_http_cache_turbo_shm_breaker_record(prev->cold_zone, !failed,
-                                            clcf->breaker_threshold,
-                                            clcf->breaker_window,
-                                            prev->brk_probe);
-
-    prev->brk_probe = NGX_HTTP_CACHE_TURBO_BREAKER_NO_PROBE;
-}
-
-
 ngx_uint_t
 ngx_http_cache_turbo_claims_drop(ngx_http_request_t *r, ngx_uint_t which)
 {
@@ -5386,10 +5350,6 @@ ngx_http_cache_turbo_claims_drop(ngx_http_request_t *r, ngx_uint_t which)
             || (which == NGX_HTTP_CACHE_TURBO_CLAIMS_ASK && !prev->place_ask))
         {
             continue;
-        }
-
-        if (prev->place_ask) {
-            ngx_http_cache_turbo_probe_report(r, prev);
         }
 
         /* The cross-node lock goes first: a waiter that takes over the local
