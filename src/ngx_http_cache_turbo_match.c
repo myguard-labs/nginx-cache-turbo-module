@@ -1064,7 +1064,7 @@ ngx_http_cache_turbo_cookie_index_parse_one(ngx_http_request_t *r,
         }
 
         special = 0;
-        for (eq = pair; eq < pair + plen && *eq != '='; eq++) {
+        for (eq = pair; (size_t) (eq - pair) < plen && *eq != '='; eq++) {
             special |= ngx_http_cache_turbo_name_special(*eq);
         }
 
