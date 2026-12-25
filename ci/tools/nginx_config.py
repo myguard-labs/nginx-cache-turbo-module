@@ -704,8 +704,8 @@ def _redis_loc_01(origin_port, redis_port) -> str:
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
 
-        # C1: one L2, same key and Redis prefix. /old/ and /coarse/ use the
-        # language keys of earlier releases; /old/ has its own L1 zone.
+        # C1: one L2, same key and Redis prefix. /old/ uses the language keys
+        # of earlier releases and has its own L1 zone.
         location /cor5lang/tag/ {{
             cache_turbo          main;
             cache_turbo_key      cor5lang:$arg_k;
@@ -716,14 +716,6 @@ def _redis_loc_01(origin_port, redis_port) -> str:
         }}
         location /cor5lang/old/ {{
             cache_turbo          langoldz;
-            cache_turbo_key      cor5lang:$arg_k;
-            cache_turbo_valid    30s;
-            cache_turbo_vary_language primary;
-            cache_turbo_redis    127.0.0.1:{redis_port} prefix=ct: timeout=250ms;
-            proxy_pass http://127.0.0.1:{origin_port}/;
-        }}
-        location /cor5lang/coarse/ {{
-            cache_turbo          main;
             cache_turbo_key      cor5lang:$arg_k;
             cache_turbo_valid    30s;
             cache_turbo_vary_language primary;

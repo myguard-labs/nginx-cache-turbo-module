@@ -629,7 +629,8 @@ ngx_int_t ngx_http_cache_turbo_redis_scan_del(ngx_http_request_t *r,
 #define NGX_HTTP_CACHE_TURBO_VARY_DEVICE    0x2
 /* auto-Vary (v11 other half): the same bits also drive the automatic variant
  * key derived from a response `Vary:` header (cache_turbo_auto_vary). LANG keys
- * on the first Accept-Language tag, lowercased (`en-US,en;q=0.9` -> "en-us"), or
+ * on the Accept-Language tag with the highest weight, lowercased
+ * (`en-US,en;q=0.9` -> "en-us"), or
  * with `cache_turbo_vary_language primary` on at most eight bytes of its primary
  * subtag ("en"); a header without a tag folds to the empty class, it is not
  * skipped (see lang_class in ngx_http_cache_turbo_vary.c); ORIGIN keys on the
@@ -647,9 +648,8 @@ ngx_int_t ngx_http_cache_turbo_redis_scan_del(ngx_http_request_t *r,
 #define NGX_HTTP_CACHE_TURBO_VARY_SUFFIX_MAX  32
 
 /* R3-1: default cap on the number of kept (post-strip) query params
- * $cache_turbo_normalized_args will sort. ngx_sort() is an insertion sort
- * (nginx src/core/ngx_string.c), so the cost is O(n^2) on a path that runs
- * BEFORE the cache lookup -- a hit cannot absorb it -- and `kept` is bounded
+ * $cache_turbo_normalized_args will sort. The sort is an insertion sort, so the
+ * cost is O(n^2) on a path that runs BEFORE the cache lookup -- a hit cannot absorb it -- and `kept` is bounded
  * only by r->args.len (~8k via large_client_header_buffers). Measured on this
  * shape at -O2, reverse-sorted worst case: 32 params 0.003 ms, 64 0.011 ms,
  * 128 0.041 ms, 1000 2.06 ms, 4000 23 ms of single-threaded worker CPU per
@@ -1485,14 +1485,23 @@ ngx_uint_t ngx_http_cache_turbo_ae_class_accepted(ngx_http_request_t *r,
 void ngx_http_cache_turbo_reader_classes(ngx_http_request_t *r,
     ngx_http_cache_turbo_reader_t *reader);
 
+/* One "name=value" part of the argument string, pointing into it; nlen is the
+ * length of the name and equals len when there is no '='. */
+typedef struct {
+    u_char  *data;
+    size_t   len;
+    size_t   nlen;
+} ngx_http_cache_turbo_tok_t;
+
 /* Called from ngx_http_cache_turbo_normalized_args_variable() in module.c. */
 size_t ngx_http_cache_turbo_vary_suffix(ngx_http_request_t *r,
     ngx_int_t vary, u_char *buf);
 ngx_int_t ngx_http_cache_turbo_var_set(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, u_char *src, size_t len);
-ngx_int_t ngx_http_cache_turbo_name_denied(ngx_http_cache_turbo_loc_conf_t *clcf,
-    u_char *name, size_t nlen);
-ngx_int_t ngx_http_cache_turbo_tok_cmp(const void *one, const void *two);
+ngx_int_t ngx_http_cache_turbo_tok_denied(ngx_http_cache_turbo_loc_conf_t *clcf,
+    ngx_http_cache_turbo_tok_t *tok);
+void ngx_http_cache_turbo_tok_sort(ngx_http_cache_turbo_tok_t *toks,
+    ngx_uint_t n);
 /* R3-3: build clcf->strip_bitmap[]/strip_bitmap_all from the combined
  * built-in + normalize_strip denylist. Config-time only; called once from
  * ngx_http_cache_turbo_merge_normalize() after normalize_strip is final. */

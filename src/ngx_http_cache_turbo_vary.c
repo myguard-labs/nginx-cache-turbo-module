@@ -10,7 +10,7 @@
  * response's own Vary header into the same bit/nocache pair the request-side
  * helpers above compute proactively.
  *
- * ngx_http_cache_turbo_vary_suffix, _var_set, _name_denied and _tok_cmp stay
+ * ngx_http_cache_turbo_vary_suffix, _var_set, _tok_denied and _tok_sort stay
  * non-static because module.c's ngx_http_cache_turbo_normalized_args_variable
  * (kept in module.c: it lives in the $cache_turbo_normalized_args variable
  * registration block, not this classification group) calls them directly.
@@ -176,7 +176,7 @@ ngx_http_cache_turbo_build_strip_bitmap(ngx_http_cache_turbo_loc_conf_t *clcf)
  * table at all. This does not change behaviour for any input: it only skips
  * calling _pat_match on entries that were always going to fail their own
  * first-byte comparison. */
-ngx_int_t
+static ngx_int_t
 ngx_http_cache_turbo_name_denied(ngx_http_cache_turbo_loc_conf_t *clcf,
     u_char *name, size_t nlen)
 {
@@ -216,19 +216,141 @@ ngx_http_cache_turbo_name_denied(ngx_http_cache_turbo_loc_conf_t *clcf,
 }
 
 
-/* Stable byte-wise compare of two "name=value" tokens for the sort. */
+/* May this whole "name=value" token be left out of the key? Some applications
+ * separate arguments with ';' as well, so the value of a denied name can hold
+ * another argument: "ref=x;topic=5" is left out only if "topic" is denied too.
+ * Otherwise the token stays in the key as it was sent. */
 ngx_int_t
-ngx_http_cache_turbo_tok_cmp(const void *one, const void *two)
+ngx_http_cache_turbo_tok_denied(ngx_http_cache_turbo_loc_conf_t *clcf,
+    ngx_http_cache_turbo_tok_t *tok)
 {
-    const ngx_str_t  *a = one;
-    const ngx_str_t  *b = two;
-    size_t            n = ngx_min(a->len, b->len);
-    ngx_int_t         rc = ngx_memcmp(a->data, b->data, n);
+    u_char  *p, *last, *end, *eq;
+
+    if (!ngx_http_cache_turbo_name_denied(clcf, tok->data, tok->nlen)) {
+        return 0;
+    }
+
+    last = tok->data + tok->len;
+
+    for (p = ngx_strlchr(tok->data, last, ';'); p != NULL;
+         p = (end < last) ? end : NULL)
+    {
+        p++;
+        end = ngx_strlchr(p, last, ';');
+        if (end == NULL) {
+            end = last;
+        }
+
+        if (end == p) {
+            continue;
+        }
+
+        eq = ngx_strlchr(p, end, '=');
+
+        if (!ngx_http_cache_turbo_name_denied(clcf, p,
+                                      (size_t) ((eq ? eq : end) - p)))
+        {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+
+/* Order of two tokens in the key. Different names: the bytes of the tokens, up
+ * to where they differ. The same name: the order in the request, because an
+ * application may use the first or the last value. The tokens point into the
+ * same argument string, so that order is the order of the addresses.
+ *
+ * A bare name ("a") and one with a value ("a=1") can have another name between
+ * them ("a1=2"). With bare_eq set a bare name sorts as if '=' followed it. */
+static ngx_int_t
+ngx_http_cache_turbo_tok_cmp(const ngx_http_cache_turbo_tok_t *a,
+    const ngx_http_cache_turbo_tok_t *b, ngx_uint_t bare_eq)
+{
+    size_t      n = ngx_min(a->nlen, b->nlen);
+    ngx_int_t   rc = ngx_memcmp(a->data, b->data, n);
+    ngx_uint_t  a_bare, b_bare;
 
     if (rc != 0) {
         return rc;
     }
-    return (ngx_int_t) a->len - (ngx_int_t) b->len;
+
+    a_bare = !bare_eq && a->len == a->nlen;
+    b_bare = !bare_eq && b->len == b->nlen;
+
+    if (a->nlen == b->nlen) {
+        if (a_bare != b_bare) {
+            return a_bare ? -1 : 1;
+        }
+
+        return a->data < b->data ? -1 : 1;
+    }
+
+    if (a->nlen < b->nlen) {
+        return a_bare ? -1 : (ngx_int_t) '=' - (ngx_int_t) b->data[n];
+    }
+
+    return b_bare ? 1 : (ngx_int_t) a->data[n] - (ngx_int_t) '=';
+}
+
+
+/* Insertion sort with a stack temporary: no allocation on the key path, so it
+ * cannot fail and leave the order to chance. */
+static void
+ngx_http_cache_turbo_tok_sort_pass(ngx_http_cache_turbo_tok_t *toks,
+    ngx_uint_t n, ngx_uint_t bare_eq)
+{
+    ngx_uint_t                  i, j;
+    ngx_http_cache_turbo_tok_t  tmp;
+
+    for (i = 1; i < n; i++) {
+        tmp = toks[i];
+
+        for (j = i;
+             j > 0
+             && ngx_http_cache_turbo_tok_cmp(&toks[j - 1], &tmp, bare_eq) > 0;
+             j--)
+        {
+            toks[j] = toks[j - 1];
+        }
+
+        toks[j] = tmp;
+    }
+}
+
+
+/* Sort the kept tokens by name; tokens with the same name keep their order. The
+ * result is part of the cache key: for a request without a repeated name it must
+ * stay the plain byte order of the tokens, or stored entries are lost.
+ *
+ * Only when a name occurs both bare and with a value is a second pass needed to
+ * bring the two together. After the first pass every name that starts with a
+ * bare one follows it directly. */
+void
+ngx_http_cache_turbo_tok_sort(ngx_http_cache_turbo_tok_t *toks, ngx_uint_t n)
+{
+    ngx_uint_t  i, j;
+
+    ngx_http_cache_turbo_tok_sort_pass(toks, n, 0);
+
+    for (i = 0; i < n; i++) {
+        if (toks[i].len != toks[i].nlen) {
+            continue;
+        }
+
+        for (j = i + 1;
+             j < n && toks[j].nlen >= toks[i].nlen
+             && ngx_memcmp(toks[j].data, toks[i].data, toks[i].nlen) == 0;
+             j++)
+        {
+            if (toks[j].nlen == toks[i].nlen && toks[j].len != toks[j].nlen) {
+                ngx_http_cache_turbo_tok_sort_pass(toks, n, 1);
+                return;
+            }
+        }
+    }
 }
 
 
@@ -526,8 +648,8 @@ ngx_http_cache_turbo_var_set(ngx_http_request_t *r,
 /* --- auto-Vary (v11 other half) helpers --- */
 
 /* Find a request header by (case-insensitive) name; returns its value or an
- * empty string when absent. Used for the raw-valued auto-Vary axes (Accept-
- * Language, Origin) that core does not expose as a typed field. */
+ * empty string when absent. Used for the raw-valued auto-Vary axis (Origin),
+ * which core does not expose as a typed field. */
 static ngx_str_t
 ngx_http_cache_turbo_req_header(ngx_http_request_t *r, const char *name,
     size_t nlen)
@@ -558,27 +680,126 @@ ngx_http_cache_turbo_req_header(ngx_http_request_t *r, const char *name,
 }
 
 
+/* Weight of a language range times 1000; p is the byte after "q=". Digits after
+ * the third only tell a tiny weight from 0. No number at all counts as 1. */
+static ngx_uint_t
+ngx_http_cache_turbo_lang_q(u_char *p, u_char *last)
+{
+    ngx_uint_t  q = 0, seen = 0, step;
+
+    for ( /* void */ ; p < last && *p >= '0' && *p <= '9'; p++) {
+        if (*p != '0') {
+            return 1000;
+        }
+        seen = 1;
+    }
+
+    if (p < last && *p == '.') {
+        p++;
+
+        for (step = 100; p < last && *p >= '0' && *p <= '9'; p++, step /= 10) {
+            seen = 1;
+
+            if (step) {
+                q += (ngx_uint_t) (*p - '0') * step;
+
+            } else if (q == 0 && *p != '0') {
+                q = 1;
+            }
+        }
+    }
+
+    return seen ? q : 1000;
+}
+
+
+/* Look through one Accept-Language line for a range with a higher weight than
+ * *best and keep its tag. A tag with a blank, a control byte or DEL in it takes
+ * part with its weight, but its value is the empty tag: the origin may read such
+ * a tag in any way, so its page must not land on the entry of a real one. */
+static void
+ngx_http_cache_turbo_lang_scan(ngx_str_t *line, ngx_str_t *tag,
+    ngx_uint_t *best)
+{
+    u_char      *p, *last, *start, *end;
+    ngx_uint_t   q, bad;
+
+    if (line->len == 0) {                       /* data may be NULL */
+        return;
+    }
+
+    p = line->data;
+    last = p + line->len;
+
+    while (p < last) {
+        if (*p == ' ' || *p == '\t' || *p == ',') {
+            p++;
+            continue;
+        }
+
+        start = p;
+        end = p;
+        bad = 0;
+
+        for ( /* void */ ; p < last && *p != ',' && *p != ';'; p++) {
+            if (*p == ' ' || *p == '\t') {
+                continue;
+            }
+
+            if (p != end || *p < 0x21 || *p == 0x7f) {
+                bad = 1;
+            }
+
+            end = p + 1;
+        }
+
+        q = 1000;
+
+        while (p < last && *p != ',') {         /* at a ';' */
+            p++;
+
+            while (p < last && (*p == ' ' || *p == '\t')) {
+                p++;
+            }
+
+            if (last - p >= 2 && (p[0] == 'q' || p[0] == 'Q') && p[1] == '=') {
+                q = ngx_http_cache_turbo_lang_q(p + 2, last);
+            }
+
+            while (p < last && *p != ',' && *p != ';') {
+                p++;
+            }
+        }
+
+        if (end != start && q > *best) {
+            *best = q;
+            tag->data = start;
+            tag->len = bad ? 0 : (size_t) (end - start);
+        }
+    }
+}
+
+
 /* Feed the Accept-Language part of the variant key, its tag included, to the
- * running digest d. Only the FIRST language-range counts: later ranges and
- * quality weights do not affect the class.
+ * running digest d. The range with the highest weight counts, over all header
+ * lines; of equal weights the first; weight 0 never. No such range (or no
+ * header) gives an empty class, NOT a skipped axis.
  *
- * cache_turbo_vary_language tag (default): "lang2=" + the whole range,
- * lowercased, so pt-BR / pt-PT and zh-Hans / zh-Hant stay apart. The range ends
- * at ',', ';' or any byte up to 0x20. Leading spaces, tabs and commas are
- * skipped first: an origin ignores them too, but nginx passes on a leading tab,
- * and over HTTP/2 a leading space, so without this "\tpt-BR" and "\tde-DE"
- * would both be the empty class. There is no length limit: cutting a long range
- * would merge two tags, and only its digest is stored.
+ * cache_turbo_vary_language tag (default): "lang2=" + the whole tag, lowercased,
+ * so pt-BR / pt-PT and zh-Hans / zh-Hant stay apart. There is no length limit:
+ * cutting a long tag would merge two, and only its digest is stored.
  *
- * cache_turbo_vary_language primary: "lang=" + the first eight bytes of the
- * prefix before '-', ';' or ','. These are exactly the bytes of the earlier
- * releases, so selecting it keeps the warm L1/L2 variants.
+ * cache_turbo_vary_language primary: "lang=" + the first eight bytes of the tag
+ * up to '-'. The name is that of the earlier releases, so selecting it keeps the
+ * warm L1/L2 variants.
  *
- * The two tags differ on purpose: an "en" entry written by the coarse rule may
+ * The two names differ on purpose: an "en" entry written by the coarse rule may
  * hold an en-GB body and must not answer a bare "en" request in tag mode.
  *
- * An absent or empty header, or one with no tag in it, gives an empty class (NOT
- * a skipped axis). */
+ * Work on a hostile header: one pass over its bytes, no allocation. The bound is
+ * nginx's large_client_header_buffers, which limits those bytes. There is no
+ * limit on the number of ranges: a range left out could be the one the origin
+ * picks, and its page would then be stored for another language. */
 #define NGX_HTTP_CACHE_TURBO_LANG_PRIMARY_MAX  8
 
 static void
@@ -586,45 +807,55 @@ ngx_http_cache_turbo_lang_class(ngx_http_request_t *r,
     ngx_http_cache_turbo_digest_t *d)
 {
     size_t                            n;
-    u_char                           *s, *last, *tag;
+    u_char                           *s, *last;
     u_char                            low[64];
-    ngx_str_t                         v;
+    ngx_str_t                         tag = ngx_null_string;
+    ngx_uint_t                        i, best = 0;
+    ngx_list_part_t                  *part;
+    ngx_table_elt_t                  *h;
     ngx_http_cache_turbo_loc_conf_t  *clcf;
 
     clcf = ngx_http_get_module_loc_conf(r, ngx_http_cache_turbo_module);
 
-    v = ngx_http_cache_turbo_req_header(r, "Accept-Language",
-                                        sizeof("Accept-Language") - 1);
-    s = v.len ? v.data : (u_char *) "";        /* data is NULL without one */
-    last = s + v.len;
-    tag = s;
+    for (part = &r->headers_in.headers.part; part; part = part->next) {
+        h = part->elts;
+
+        for (i = 0; i < part->nelts; i++) {
+            if (h[i].hash != 0
+                && h[i].key.len == sizeof("Accept-Language") - 1
+                && ngx_strncasecmp(h[i].key.data, (u_char *) "Accept-Language",
+                                   sizeof("Accept-Language") - 1) == 0)
+            {
+                ngx_http_cache_turbo_lang_scan(&h[i].value, &tag, &best);
+            }
+        }
+    }
 
     if (clcf->vary_language == NGX_HTTP_CACHE_TURBO_LANG_PRIMARY) {
         ngx_http_cache_turbo_digest_update(d, "lang=", 5);
 
-        while (s < last && *s != ',' && *s != '-' && *s != ';'
-               && s - tag < NGX_HTTP_CACHE_TURBO_LANG_PRIMARY_MAX)
+        for (n = 0;
+             n < tag.len && n < NGX_HTTP_CACHE_TURBO_LANG_PRIMARY_MAX
+             && tag.data[n] != '-';
+             n++)
         {
-            s++;
+            /* void */
         }
+        tag.len = n;
 
     } else {
         ngx_http_cache_turbo_digest_update(d, "lang2=", 6);
-
-        while (s < last && (*s == ' ' || *s == '\t' || *s == ',')) {
-            s++;
-        }
-
-        tag = s;
-
-        while (s < last && *s > ' ' && *s != ',' && *s != ';') {
-            s++;
-        }
     }
 
-    for ( /* void */ ; tag < s; tag += n) {
-        n = ngx_min((size_t) (s - tag), sizeof(low));
-        ngx_strlow(low, tag, n);
+    if (tag.len == 0) {
+        return;
+    }
+
+    last = tag.data + tag.len;
+
+    for (s = tag.data; s < last; s += n) {
+        n = ngx_min((size_t) (last - s), sizeof(low));
+        ngx_strlow(low, s, n);
         ngx_http_cache_turbo_digest_update(d, low, n);
     }
 }

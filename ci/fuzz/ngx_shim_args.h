@@ -1,6 +1,6 @@
 /*
  * Minimal nginx surface for fuzzing the cache-turbo query-string normaliser
- * (ngx_http_cache_turbo_normalized_args_variable + its tok_cmp comparator).
+ * (ngx_http_cache_turbo_normalized_args_variable + its token sort).
  *
  * Self-contained on purpose: only fuzz_norm_args.c includes it, so it can
  * redefine the same core types as ngx_shim.h without an ODR clash (different
@@ -110,37 +110,6 @@ ngx_fuzz_pool_reset(ngx_pool_t *pool)
         free(pool->allocs[i]);
     }
     pool->nallocs = 0;
-}
-
-/*
- * ngx_sort() — faithful copy of nginx src/core/ngx_array.c (insertion sort
- * with a scratch element). The normaliser relies on a STABLE sort; this is
- * upstream's exact algorithm.
- */
-static void
-ngx_sort(void *base, size_t n, size_t size,
-    ngx_int_t (*cmp)(const void *, const void *))
-{
-    u_char  *p1, *p2, *p;
-
-    p = (u_char *) malloc(size ? size : 1);
-    if (p == NULL) {
-        return;
-    }
-    for (p1 = (u_char *) base + size;
-         p1 < (u_char *) base + n * size;
-         p1 += size)
-    {
-        memcpy(p, p1, size);
-        for (p2 = p1 - size;
-             p2 >= (u_char *) base && cmp(p2, p) > 0;
-             p2 -= size)
-        {
-            memcpy(p2 + size, p2, size);
-        }
-        memcpy(p2 + size, p, size);
-    }
-    free(p);
 }
 
 /* --- request / loc-conf, reduced to the fields the sliced body reads --- */

@@ -366,6 +366,24 @@ test_escape_alloc_failure(void)
           "a failed escape must leave the key as it was");
 }
 
+/* An escaped key gets the NUL "esc=" mark, so it is not the raw text an older
+ * build stored: literal old text in, literal new text out. */
+static void
+test_escape_literal(void)
+{
+    static const char  old[] = "h/a\x1f" "b\x1f" "gen=0";
+    static const char  want[] = "\0esc=h/a\x1f\x1f\x1f\x1f\x1f" "b"
+                                "\x1f\x1f\x1f\x1f\x1f" "gen=0";
+    ngx_str_t          key = S(old);
+
+    ngx_shim_request_pool.used = 0;
+    CHECK(ngx_http_cache_turbo_key_escape(&ngx_shim_request_pool, &key)
+              == NGX_OK,
+          "escape should succeed");
+    CHECK(key.len == sizeof(want) - 1 && memcmp(key.data, want, key.len) == 0,
+          "an escaped key is the mark and each 0x1f five times");
+}
+
 /* --- key of the page shown after a refusal ------------------------------ */
 static ngx_int_t
 refused_rc(ngx_str_t *key, const char *location, ngx_str_t uri, ngx_str_t args)
@@ -659,6 +677,7 @@ main(void)
     test_name_length_width();
     test_escape_unchanged();
     test_escape_alloc_failure();
+    test_escape_literal();
     test_refused_key();
     test_refused_alloc_failure();
     test_escape_enumeration();

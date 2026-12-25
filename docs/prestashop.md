@@ -127,7 +127,7 @@ http {
             # smartyOutputContent() writes it for anonymous guests, so a bypass
             # on it bypasses every front-office request. See above.
 
-            cache_turbo_key           $scheme$host$uri$is_args$args;
+            cache_turbo_key           $scheme$host$request_uri;
             cache_turbo_valid         60s;
             cache_turbo_valid         404 410 1m;
             cache_turbo_preset        conservative;
@@ -181,7 +181,7 @@ curl -s -o /dev/null -D- https://shop.example.com/ | grep -i x-cache
   per-language, and shop owners rename them. A renamed `/cart` silently drops out
   of the bypass.
 - **Language is a URL path prefix (`/en/`, `/fr/`), not a cookie.** `id_lang`
-  lives inside the cipher, so `$uri` in the cache key already separates
+  lives inside the cipher, so `$request_uri` in the cache key already separates
   languages — provided the shop uses URL-prefixed locales. If it does not, do not
   cache: nginx has no way to vary on language.
 - **Modules add private routes.** Payment, wishlist, loyalty and B2B modules all

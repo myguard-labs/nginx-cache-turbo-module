@@ -2799,17 +2799,18 @@ def test_key_delim_alloc_failure(ng: Nginx) -> None:
 def test_key_delim_l2_names(ng: Nginx, redis: RedisServer) -> None:
     """L2 names of keys without the byte, and of the normalize_vary form, are
     the digest of the key text as before, so stored entries survive an upgrade.
-    A key holding the byte is named by its escaped text, and a key cookie is
-    folded in after that escape, so the fold's own 0x1F stays single."""
+    A key holding the byte is named by NUL "esc=" and its escaped text, so no
+    raw text an older build stored is a hit for it; a key cookie is folded in
+    after that escape, so the fold's own 0x1F stays single."""
     with _key_delim_node(ng, redis.port) as node:
         cases = (
             ("/l2/plain", None, "127.0.0.1/l2/plain"),
             ("/l2n/plain", {"Accept-Encoding": "gzip"},
              "/l2n/plain\x1fae=gzip"),
-            ("/l2/a%1Fb", None, "127.0.0.1/l2/a" + "\x1f" * 5 + "b"),
+            ("/l2/a%1Fb", None, "\0esc=127.0.0.1/l2/a" + "\x1f" * 5 + "b"),
             # tag, name length, value length (native uint32), name, value
             ("/l2c/a%1Fb", {"Cookie": "seg=blue"},
-             "/l2c/a" + "\x1f" * 5 + "b\x1f"
+             "\0esc=/l2c/a" + "\x1f" * 5 + "b\x1f"
              + struct.pack("<II", 3, 4).decode("ascii") + "segblue"),
         )
         for path, headers, text in cases:
@@ -2821,6 +2822,316 @@ def test_key_delim_l2_names(ng: Nginx, redis: RedisServer) -> None:
                     (f"{path}: no L2 entry {want} for {text!r}; have "
                      f"{redis.cli('--scan', '--pattern', 'kd:*')!r}")
                 time.sleep(0.02)
+
+
+def _uk_config(root: pathlib.Path, port: int, module: pathlib.Path | None,
+               origin_port: int, redis_port: int | None,
+               extra: str = "") -> str:
+    """Config of the cache key tests: a README-style try_files front
+    controller, normalized arguments, both language modes and admin ?key=."""
+    load = f"load_module {module};" if module is not None else ""
+    l2 = ("" if redis_port is None
+          else f"cache_turbo_redis 127.0.0.1:{redis_port} prefix=uk:;")
+    proxy = f"proxy_pass http://127.0.0.1:{origin_port};"
+    key = "cache_turbo_key $host$uri$cache_turbo_normalized_args;"
+    return f"""{load}worker_processes 1;
+pid {root}/nginx.pid;
+error_log {root}/logs/error.log notice;
+
+events {{ worker_connections 64; }}
+
+http {{
+    access_log off;
+    cache_turbo_zone name=uk 4m;
+
+    server {{
+        listen 127.0.0.1:{port};
+        root {root}/html;
+        cache_turbo_valid 300s;
+        cache_turbo_auto_vary on;
+{extra}
+        location / {{
+            try_files $uri /index.php?q=$uri;
+            cache_turbo          uk;
+            {key}
+            cache_turbo_purge    on;
+        }}
+
+        location = /index.php {{
+            cache_turbo          uk;
+            {key}
+            cache_turbo_purge    on;
+            {proxy}
+        }}
+
+        location /n/ {{
+            cache_turbo          uk;
+            {key}
+            cache_turbo_purge    on;
+            {l2}
+            {proxy}
+        }}
+
+        location /k/ {{
+            cache_turbo          uk;
+            cache_turbo_key      $host$uri;
+            {l2}
+            {proxy}
+        }}
+
+        location /lang/ {{
+            cache_turbo          uk;
+            cache_turbo_key      $host$request_uri;
+            cache_turbo_purge    on;
+            {l2}
+            {proxy}
+        }}
+
+        location /prim/ {{
+            cache_turbo          uk;
+            cache_turbo_key      $host$request_uri;
+            cache_turbo_vary_language primary;
+            cache_turbo_purge    on;
+            {l2}
+            {proxy}
+        }}
+
+        location = /adm {{
+            cache_turbo_admin    uk;
+        }}
+    }}
+}}
+"""
+
+
+@contextlib.contextmanager
+def _uk_node(ng: Nginx, redis_port: int | None = None):
+    """One-worker nginx for the cache key tests. It borrows the fault_alloc
+    port, as _key_delim_node does: each node lives only inside its own test."""
+    root = ng.root.parent / "uri-key"
+    node = Nginx(ng.binary, ng.module, root,
+                 ng.port + PORT_OFFSETS["fault_alloc"], ng.origin_port,
+                 ng.runner_raw, ng.single_process)
+
+    def write_config(sr_off: bool = False) -> None:
+        del sr_off
+        for sub in ("conf", "logs", "html"):
+            (root / sub).mkdir(parents=True, exist_ok=True)
+        (root / "conf" / "nginx.conf").write_text(
+            _uk_config(root, node.port, node.module, node.origin_port,
+                       redis_port),
+            encoding="ascii")
+
+    node.write_config = write_config  # type: ignore[method-assign]
+    node.write_config()
+    node.config_test()
+    node.start()
+    try:
+        yield node
+        node.stop()
+        node.assert_clean_logs()
+    finally:
+        node.stop()
+
+
+def _uk_admin_purge(port: int, key: str) -> None:
+    status, body, _ = fetch_raw(port, f"/adm?key={key}", method="POST")
+    assert status == 200 and body.strip() != '{"purged":0}', \
+        f"admin ?key={key}: {status} {body!r}"
+
+
+def _uk_lang(port: int, path: str, *values: str) -> tuple[str | None, str]:
+    """GET with one Accept-Language line per value."""
+    status, body, h = fetch_dup(port, path,
+                                [("Accept-Language", v) for v in values])
+    assert status == 200, f"GET {path!r} {values!r}: {status} {body!r}"
+    return h.get("x-cache"), body
+
+
+def test_uri_key_warning(ng: Nginx) -> None:
+    """A cache_turbo_key holding $uri or $document_uri, in any place of a
+    complex value, gets one warning at nginx -t; $request_uri gets none."""
+    want = "cache_turbo_key holds $uri, which is decoded"
+    cases = (
+        ("$uri", 1),
+        ("${uri}", 1),
+        ("$scheme$host$uri$is_args$args", 1),
+        ("$host$document_uri", 1),
+        ("$scheme$host$request_uri", 0),
+    )
+    root = ng.root.parent / "uri-key-warn"
+    for sub in ("conf", "logs"):
+        (root / sub).mkdir(parents=True, exist_ok=True)
+    conf = root / "conf" / "nginx.conf"
+    load = f"load_module {ng.module};" if ng.module is not None else ""
+    for key, count in cases:
+        conf.write_text(f"""{load}pid {root}/nginx.pid;
+error_log {root}/logs/error.log notice;
+events {{}}
+http {{
+    cache_turbo_zone name=w 1m;
+    server {{
+        listen 127.0.0.1:{ng.port + PORT_OFFSETS["fault_alloc"]};
+        location / {{
+            cache_turbo_key "{key}";
+        }}
+    }}
+}}
+""", encoding="ascii")
+        r = subprocess.run(
+            ng.runner + [str(ng.binary), "-p", str(root), "-c", str(conf),
+                         "-t"],
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            timeout=20, env=config_check_env())
+        assert r.returncode == 0, f"{key}: rejected:\n{r.stdout}"
+        assert r.stdout.count(want) == count, \
+            f"{key}: want {count} warning(s):\n{r.stdout}"
+
+
+def test_uri_key_try_files_pages_apart(ng: Nginx, origin: Origin) -> None:
+    """$cache_turbo_normalized_args read before try_files redirected to
+    /index.php?q=$uri is read again after it: two pages, two entries, one
+    origin fetch each; PURGE and ?key= find them."""
+    with _uk_node(ng) as node:
+        base = origin.hits_for("q=/tf-")
+        foo = _kd_prime(node.port, "/tf-foo")
+        bar = _kd_prime(node.port, "/tf-bar")
+        assert foo != bar
+        assert origin.hits_for("q=/tf-") - base == 2
+        fetch_raw(node.port, "/index.php?q=/tf-foo", method="PURGE")
+        state, fresh = _kd_get(node.port, "/tf-foo")
+        assert state != "HIT" and fresh != foo, (state, fresh)
+        assert _kd_get(node.port, "/tf-bar") == ("HIT", bar)
+        _uk_admin_purge(node.port, "127.0.0.1/index.php?q=/tf-bar")
+        state, fresh = _kd_get(node.port, "/tf-bar")
+        assert state != "HIT" and fresh != bar, (state, fresh)
+
+
+def test_uri_key_repeated_names(ng: Nginx, origin: Origin) -> None:
+    """Arguments with one name keep their order, so ?a=1&a=2 and ?a=2&a=1 are
+    two entries; arguments with different names still share one. One origin
+    fetch per entry; PURGE of a request URL drops its entry only."""
+    with _uk_node(ng) as node:
+        base = origin.hits_for("/n/rep")
+        one = _kd_prime(node.port, "/n/rep?a=1&a=2")
+        two = _kd_prime(node.port, "/n/rep?a=2&a=1")
+        assert one != two
+        mixed = _kd_prime(node.port, "/n/rep?b=2&a=1")
+        assert _kd_get(node.port, "/n/rep?a=1&b=2") == ("HIT", mixed)
+        assert origin.hits_for("/n/rep") - base == 3
+        fetch_raw(node.port, "/n/rep?a=2&a=1", method="PURGE")
+        state, fresh = _kd_get(node.port, "/n/rep?a=2&a=1")
+        assert state != "HIT" and fresh != two, (state, fresh)
+        assert _kd_get(node.port, "/n/rep?a=1&a=2") == ("HIT", one)
+
+
+def test_uri_key_semicolon_argument(ng: Nginx, origin: Origin) -> None:
+    """A stripped name does not take the arguments after a ';' with it:
+    ?ref=x;topic=5 and ?ref=x;topic=6 are two entries. One origin fetch per
+    entry; PURGE and ?key= find them."""
+    with _uk_node(ng) as node:
+        base = origin.hits_for("/n/semi")
+        five = _kd_prime(node.port, "/n/semi?ref=x;topic=5")
+        six = _kd_prime(node.port, "/n/semi?ref=x;topic=6")
+        assert five != six
+        plain = _kd_prime(node.port, "/n/semi?z=1")
+        assert _kd_get(node.port, "/n/semi?ref=y&z=1") == ("HIT", plain)
+        assert origin.hits_for("/n/semi") - base == 3
+        fetch_raw(node.port, "/n/semi?ref=x;topic=5", method="PURGE")
+        state, fresh = _kd_get(node.port, "/n/semi?ref=x;topic=5")
+        assert state != "HIT" and fresh != five, (state, fresh)
+        assert _kd_get(node.port, "/n/semi?ref=x;topic=6") == ("HIT", six)
+        _uk_admin_purge(node.port, "127.0.0.1/n/semi?ref=x;topic=6")
+        state, fresh = _kd_get(node.port, "/n/semi?ref=x;topic=6")
+        assert state != "HIT" and fresh != six, (state, fresh)
+
+
+def test_uri_key_language_weights(ng: Nginx, origin: Origin) -> None:
+    """The language of the variant is the one with the highest weight over all
+    ranges and header lines, the first of equal ones; weight 0 never. One
+    origin fetch per language, in both modes; PURGE finds them."""
+    with _uk_node(ng) as node:
+        for loc in ("/lang", "/prim"):
+            page = f"{loc}/w?v=al"
+            base = origin.hits_for(page)
+            fr = _kd_prime(node.port, page, {"Accept-Language": "fr"})
+            de = _kd_prime(node.port, page, {"Accept-Language": "de"})
+            assert fr != de
+            for value, want in (("de;q=0.5,fr", fr), ("fr;q=0.2, de;q=0.9", de),
+                                ("fr;q=0,de;q=0.1", de), ("de,fr", de),
+                                ("fr;q=1.000,de;q=0.999", fr)):
+                assert _uk_lang(node.port, page, value) == ("HIT", want), \
+                    (loc, value)
+            assert _uk_lang(node.port, page, "de;q=0.5", "fr") \
+                == ("HIT", fr), (loc, "second header line")
+            none = _kd_prime(node.port, page)
+            assert _uk_lang(node.port, page, "fr;q=0") == ("HIT", none), loc
+            assert origin.hits_for(page) - base == 3, \
+                (loc, origin.hits_for(page) - base)
+
+            fetch_raw(node.port, page, method="PURGE")
+            state, fresh = _uk_lang(node.port, page, "de;q=0.5,fr")
+            assert state != "HIT" and fresh != fr, (loc, state, fresh)
+
+
+def test_uri_key_language_bad_tag(ng: Nginx, origin: Origin) -> None:
+    """A tag holding a blank, a control byte or DEL is no language: it shares
+    the empty class with a request without the header and never the entry of a
+    real language, in both modes. One origin fetch for the two."""
+    with _uk_node(ng) as node:
+        for loc in ("/lang", "/prim"):
+            page = f"{loc}/b?v=al"
+            base = origin.hits_for(page)
+            fr = _kd_prime(node.port, page, {"Accept-Language": "fr"})
+            none = _kd_prime(node.port, page)
+            for value in ("fr\x7f", "fr\x01", "f r", "fr\x01-CH;q=0.9,de;q=0.1",
+                          "f\x7fr"):
+                assert _uk_lang(node.port, page, value) == ("HIT", none), \
+                    (loc, value)
+            assert _uk_lang(node.port, page, "x\x7f;q=0.1,fr;q=0.5") \
+                == ("HIT", fr), loc
+            assert origin.hits_for(page) - base == 2, \
+                (loc, origin.hits_for(page) - base)
+
+
+def test_uri_key_unchanged_requests(ng: Nginx, redis: RedisServer) -> None:
+    """Requests with none of the changed cases keep the key earlier builds
+    wrote: the L2 names are those of these literal key texts."""
+    with _uk_node(ng, redis.port) as node:
+        cases = (
+            ("/k/lit", None, "127.0.0.1/k/lit"),
+            ("/n/lit?b=2&a=1", None, "127.0.0.1/n/lit?a=1&b=2"),
+            ("/n/lit?a=1&a=2", None, "127.0.0.1/n/lit?a=1&a=2"),
+            ("/n/lit?ref=x&z=1", None, "127.0.0.1/n/lit?z=1"),
+            ("/lang/lit?v=al", {"Accept-Language": "en-US,en;q=0.9"},
+             "127.0.0.1/lang/lit?v=al\x1fgen=0\x1flang2=en-us"),
+            ("/prim/lit?v=al", {"Accept-Language": "en-US,en;q=0.9"},
+             "127.0.0.1/prim/lit?v=al\x1fgen=0\x1flang=en"),
+        )
+        for path, headers, text in cases:
+            _kd_get(node.port, path, headers)
+            want = l2_key(text, "uk:")
+            assert wait_for(lambda want=want: redis.cli("EXISTS", want) == "1"), \
+                (f"{path}: no L2 entry for {text!r}; have "
+                 f"{redis.cli('--scan', '--pattern', 'uk:*')!r}")
+
+
+def test_uri_key_old_l2_entry(ng: Nginx, origin: Origin,
+                              redis: RedisServer) -> None:
+    """An entry an older build left in a shared L2 under the raw key text of a
+    path with five 0x1F bytes is not a hit for the path with one: the escaped
+    key has a name of its own. One origin fetch for it."""
+    with _uk_node(ng, redis.port) as node:
+        seed = _kd_prime(node.port, "/k/seed-donor")
+        donor = l2_key("127.0.0.1/k/seed-donor", "uk:")
+        assert wait_for(lambda: redis.cli("EXISTS", donor) == "1")
+        blob = redis.get_raw(donor)
+        old = l2_key("127.0.0.1/k/old" + "\x1f" * 5 + "b", "uk:")
+        redis.set_raw(old, blob, 60000)
+        base = origin.hits_for("/k/old")
+        body = _kd_prime(node.port, "/k/old%1Fb")
+        assert body != seed, "the old entry under the raw name was served"
+        assert origin.hits_for("/k/old") - base == 1
 
 
 def test_invalid_cache_turbo_mode(ng: Nginx) -> None:

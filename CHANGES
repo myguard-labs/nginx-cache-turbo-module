@@ -1,5 +1,34 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Change: $cache_turbo_normalized_args sorts arguments by name only.
+       Arguments with the same name keep the order of the request, so
+       "?a=1&a=2" and "?a=2&a=1" now get separate entries. A stripped argument
+       that holds ";" is dropped only if every ";" part is stripped too. The
+       variable is no longer cacheable, so it follows the arguments after an
+       internal redirect.
+
+    *) Change: auto-Vary takes the Accept-Language tag with the highest quality
+       weight over all header lines, not the first one; a tag with "q=0" does
+       not count. A tag with a blank, a control byte or 0x7f gives an empty
+       language class.
+
+    *) Bugfix: an entry that an older release stored in a shared L2 could
+       answer for another path whose key holds the byte 0x1F. Such keys now
+       have their own names.
+
+    *) Change: nginx -t warns about a cache_turbo_key that holds $uri or
+       $document_uri, which are decoded. Use $request_uri instead. The
+       examples in README and the application guides are corrected.
+
+    *) Change: upgrade note: these pages are fetched from the backend once
+       more after the upgrade: requests with a repeated argument name that was
+       not already in value order; stripped arguments that hold ";"; requests
+       where the first Accept-Language tag is not the heaviest one, has "q=0"
+       or holds a byte named above; keys with the byte 0x1F; and sites that
+       change cache_turbo_key away from $uri. While old and new nodes share an
+       L2, each side fetches its own copy, and a purge sent to one build does
+       not remove the entry of the other: purge on both or wait for expiry.
+
     *) Change: a cached page now fills the same nginx header fields as a page
        that comes from the origin: ETag, Last-Modified, Cache-Control and
        Expires. If-Match and If-Unmodified-Since no longer get a 412 from the

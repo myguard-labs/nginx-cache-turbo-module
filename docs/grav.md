@@ -119,7 +119,7 @@ http {
             cache_turbo_bypass        $grav_private;
             cache_turbo_no_store      $grav_private;
 
-            cache_turbo_key           $scheme$host$uri$is_args$args;
+            cache_turbo_key           $scheme$host$request_uri;
             cache_turbo_valid         120s;
             cache_turbo_valid         404 410 1m;
             cache_turbo_preset        balanced;
@@ -186,9 +186,9 @@ curl -s -o /dev/null -D- -H 'Cookie: grav-site-a1b2c3d=x' \
 - **`?task=` and nonce parameters mutate state** and are bypassed above. Grav's
   own nonce parameters ride alongside `task`, so the single check covers them.
 - **Language is a URL prefix, not a cookie.** `languages.session_store_active`
-  defaults to `false`, so `/en/…` and `/fr/…` are distinct keys via `$uri`
-  already. If you enable session-stored language, per-language content collapses
-  into one cache entry — do not enable it behind this cache.
+  defaults to `false`, so `/en/…` and `/fr/…` are distinct keys via
+  `$request_uri` already. If you enable session-stored language, per-language
+  content collapses into one cache entry — do not enable it behind this cache.
 - **Grav has its own page cache.** It is a *rendering* cache, not an HTTP cache,
   so it composes fine with cache-turbo (it reduces MISS cost). Leave it on.
 - **`Set-Cookie` responses are never stored** and `Authorization` requests are

@@ -160,9 +160,8 @@ uses the original request line: `?printable=yes` then splits into its own entry.
 Do **not** hand-write `cache_turbo_key $uri$is_args$args` here. It is actively
 wrong on a pretty-URL wiki: the `/wiki/` location
 rewrites to `/index.php` before the module runs, so `$uri` is `/index.php` for
-every article and the whole wiki collapses onto a single cache entry. The
-configured default also uses `$uri`, so this vhost explicitly keys on
-`$host$request_uri` instead.
+every article and the whole wiki collapses onto a single cache entry. This
+vhost keys on `$host$request_uri` instead.
 
 ## Vhost
 

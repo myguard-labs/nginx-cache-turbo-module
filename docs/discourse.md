@@ -102,7 +102,7 @@ cache_turbo_key_cookie theme_ids forced_color_mode;
 ```
 
 Use `cache_turbo_key_cookie`, **not** a hand-written
-`cache_turbo_key $uri$cookie_theme_ids$cookie_forced_color_mode`. The directive
+`cache_turbo_key $request_uri$cookie_theme_ids$cookie_forced_color_mode`. The directive
 folds each value in with a length prefix; a plain `$cookie_*` splice has no
 delimiter between the fields, so a visitor can pick a `theme_ids` value that
 reproduces another page's key and store their content under that URL.

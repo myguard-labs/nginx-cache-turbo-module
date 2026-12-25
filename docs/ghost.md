@@ -130,7 +130,7 @@ http {
             cache_turbo               ct;
             cache_turbo_backend       ghost;   # implies cache_control honor
 
-            cache_turbo_key           $scheme$host$uri$is_args$args;
+            cache_turbo_key           $scheme$host$request_uri;
             cache_turbo_valid         300s;    # a blog tolerates a long TTL
             cache_turbo_valid         404 410 1m;
             cache_turbo_preset        balanced;

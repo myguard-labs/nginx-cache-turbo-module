@@ -154,7 +154,7 @@ http {
 
             # CRAFT_CSRF_TOKEN is NOT in the key. Keying on it would give one
             # entry per visitor and put authenticated HTML in a shared cache.
-            cache_turbo_key           $scheme$host$uri$is_args$args;
+            cache_turbo_key           $scheme$host$request_uri;
             cache_turbo_valid         120s;
             cache_turbo_valid         404 410 1m;
             cache_turbo_preset        conservative;
@@ -229,7 +229,7 @@ curl -s -o /dev/null -D- \
   authenticated HTML in a shared cache. It is guest-issued and worthless as a
   discriminator.
 - **Locale comes from site URL patterns, not a cookie.** Craft's multi-site
-  locales are URL-based, so `$uri` already separates them. There is no stock
+  locales are URL-based, so `$request_uri` in the key already separates them. There is no stock
   language or theme cookie to vary on.
 - **The `_username` cookie is not authentication.** Bears repeating: it persists
   after logout. The regex above matches only `_identity` for exactly this reason.

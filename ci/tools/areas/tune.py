@@ -61,10 +61,9 @@ def test_normalize_arg_order(ng: Nginx, origin: Origin) -> None:
 
 
 def test_normalize_arg_order_many_permutations(ng: Nginx, origin: Origin) -> None:
-    """R3-2 ordering equivalence. The sort is open-coded (a stack temp) instead
-    of ngx_sort(), which malloc/free'd a 16-byte scratch slot per request on the
-    key path. The order it produces -- and therefore the cache key -- must be
-    byte-identical to ngx_sort()'s for every input.
+    """R3-2 ordering equivalence. The sort is open-coded (a stack temp) and does
+    not allocate on the key path. Without a repeated name the order it produces
+    -- and therefore the cache key -- is the byte order of the whole tokens.
 
     Two params in two orders (test_normalize_arg_order above) cannot see an
     ordering divergence: almost any comparison-based sort agrees on a pair. This
@@ -76,13 +75,14 @@ def test_normalize_arg_order_many_permutations(ng: Nginx, origin: Origin) -> Non
 
     The token set is chosen to exercise the parts of the comparator a random
     set would not:
-      * `a`, `a=1`, `aa=1`, `a=10` share a prefix, so ordering is decided by the
-        comparator's `a->len - b->len` length tiebreak after ngx_memcmp ties;
-      * `d=2` and `d=2` cannot appear twice, but `c=1`/`c=2` tie on the first
-        two bytes, exercising the equal-prefix path;
+      * `a`, `a1=1`, `aa=1`, `ab=10` share a prefix, so ordering is decided by
+        the byte after the shorter name;
+      * `c=1`/`c0=2` and `d=9`/`dd` differ only there as well;
       * mixed-length names make the memcmp min(len) truncation matter.
+
+    No name occurs twice: arguments with one name keep the request order.
     """
-    toks = ["a", "a=1", "aa=1", "a=10", "b=2", "c=1", "c=2", "dd", "d=9", "e=0"]
+    toks = ["a", "a1=1", "aa=1", "ab=10", "b=2", "c=1", "c0=2", "dd", "d=9", "e=0"]
     perms = [
         toks,                       # already sorted-ish input order
         list(reversed(toks)),       # worst case for insertion sort
@@ -2061,8 +2061,7 @@ def test_l2_vary_language_upgrade_keys(ng: Nginx, origin: Origin,
     A page belongs to its place, so the readers are two more nodes with a cold
     L1 asking /cor5lang/old/ itself: one unchanged (`primary`) and one without
     the directive (the default). All share the cache key and Redis prefix."""
-    old, coarse = (f"/cor5lang/{name}/p?v=al&k=upgrade"
-                   for name in ("old", "coarse"))
+    old = "/cor5lang/old/p?v=al&k=upgrade"
     key = "cor5lang:upgrade"
 
     _, first, h = _ok(ng.port, old, {"Accept-Language": "pt-PT"})
@@ -2078,19 +2077,21 @@ def test_l2_vary_language_upgrade_keys(ng: Nginx, origin: Origin,
         _, body, h = _ok(port, old, {"Accept-Language": "pt-BR"})
         assert h.get("x-cache") == "HIT" and body == first, (h, body)
 
+        # A tab or comma in front is not part of the tag, in `primary` mode
+        # either: the value is of the class "pt" and no "\tpt" entry is written.
+        for lang in ("\tpt-BR", ",pt-BR"):
+            _, body, h = _ok(port, old, {"Accept-Language": lang})
+            assert h.get("x-cache") == "HIT" and body == first, (lang, h, body)
+    assert redis.cli(
+        "EXISTS", l2_key(f"{key}\x1fgen=0\x1flang=\tpt")) == "0", \
+        "a leading tab reached the key"
+
     with _lang_node(ng, "default") as port:
         for lang in ("pt", "pt-PT", "pt-BR"):
             status, body, h = fetch(port, old, {"Accept-Language": lang})
             assert status == 200 and "x-cache" not in h and body != first, \
                 (f"default mode answered {lang!r} from an old coarse entry",
                  status, h)
-
-    # `primary` also keeps the old bytes of a value that starts oddly.
-    for lang, old_class in (("\tpt-BR", "\tpt"), (",pt-BR", "")):
-        _ok(ng.port, coarse, {"Accept-Language": lang})
-        assert wait_for(lambda old_class=old_class: redis.cli(
-            "EXISTS", l2_key(f"{key}\x1fgen=0\x1flang={old_class}")) == "1"), \
-            f"primary mode moved the key of {lang!r}"
 
 
 def test_l2_backend_inheritance_child_redis_over_parent_memcached(

@@ -15,7 +15,7 @@ its own `extract_*.sh` slicer (no hand-maintained copy):
 - **`fuzz_norm_args`** → `ngx_http_cache_turbo_normalized_args_variable()`,
   which builds `$cache_turbo_normalized_args` from the **fully attacker-
   controlled** request query string: it splits on `&`/`=` with pointer
-  arithmetic, drops denied params, stable-sorts the rest, then sizes and
+  arithmetic, drops denied params, sorts the rest by name, then sizes and
   writes a `?`-prefixed buffer. Bug classes: an OOB-read in the splitter
   and an OOB-write if the size computation ever under-counts the build
   loop. The harness feeds non-NUL-terminated args (exact-sized alloc) so

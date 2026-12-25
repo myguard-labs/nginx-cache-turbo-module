@@ -1075,12 +1075,20 @@ ngx_http_cache_turbo_key_fold_all(ngx_http_request_t *r,
  * No fold or base-key suffix starts that way, so it is not ambiguous, and
  * escaping it would drop every stored entry of those sites on upgrade.
  *
+ * An escaped key also gets a mark in front: NUL "esc=". Releases without the
+ * escape hashed the key text as it was, and a path with five %1F is, unescaped,
+ * the same bytes as the escaped form of a path with one. The entries they left
+ * in a shared L2 must not answer for another path. No client can put a NUL into
+ * a path, an argument or a header, so no such text starts with the mark.
+ *
  * The result can be read back in only one way, so different key texts stay
  * different, and a key without the byte is returned untouched (same digest, no
  * allocation). key->data may be shared configuration memory: never written.
  */
 #define NGX_HTTP_CACHE_TURBO_KEY_ESC      0x1f
 #define NGX_HTTP_CACHE_TURBO_KEY_ESC_LEN  5
+#define NGX_HTTP_CACHE_TURBO_KEY_ESC_MARK      "\0" "esc="
+#define NGX_HTTP_CACHE_TURBO_KEY_ESC_MARK_LEN  5
 
 
 /* p is the byte after a 0x1f in the key text. */
@@ -1121,13 +1129,14 @@ ngx_http_cache_turbo_key_escape(ngx_pool_t *pool, ngx_str_t *key)
         return NGX_OK;
     }
 
-    k = ngx_pnalloc(pool,
-                    key->len + n * (NGX_HTTP_CACHE_TURBO_KEY_ESC_LEN - 1));
+    k = ngx_pnalloc(pool, NGX_HTTP_CACHE_TURBO_KEY_ESC_MARK_LEN + key->len
+                          + n * (NGX_HTTP_CACHE_TURBO_KEY_ESC_LEN - 1));
     if (k == NULL) {
         return NGX_ERROR;
     }
 
-    w = k;
+    w = ngx_cpymem(k, NGX_HTTP_CACHE_TURBO_KEY_ESC_MARK,
+                   NGX_HTTP_CACHE_TURBO_KEY_ESC_MARK_LEN);
 
     for (p = key->data; p < last; /* void */ ) {
         *w++ = *p;
@@ -5528,29 +5537,32 @@ ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
 
 /*
  * $cache_turbo_normalized_args: rebuild r->args dropping denylisted params and
- * sorting what remains, prefixed with '?', then append the Vary-aware suffix
+ * sorting what remains by name, prefixed with '?', then append the Vary-aware suffix
  * (v3-4) if enabled. Empty string when there is nothing to keep AND no suffix, so
  * the variable can be concatenated straight into a cache key. The suffix is
  * appended on every path — including the argless ones — so two requests that
  * differ only by encoding/device still split into separate slots. Computed in
  * r->pool; r->args is left untouched so application logic still sees the original
  * query string.
+ *
+ * Not cacheable, like nginx's own $args: a value read before an internal
+ * redirect (try_files) must not stand for the arguments after it.
  */
 static ngx_int_t
 ngx_http_cache_turbo_normalized_args_variable(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data)
 {
     ngx_http_cache_turbo_loc_conf_t  *clcf;
-    ngx_str_t                        *toks;
+    ngx_http_cache_turbo_tok_t       *toks;
     u_char                           *p, *last, *amp, *eq, *out, *w;
     u_char                            vbuf[NGX_HTTP_CACHE_TURBO_VARY_SUFFIX_MAX];
-    size_t                            nlen, total, vlen;
+    size_t                            total, vlen;
     ngx_uint_t                        n, i, kept;
 
     clcf = ngx_http_get_module_loc_conf(r, ngx_http_cache_turbo_module);
 
     v->valid = 1;
-    v->no_cacheable = 0;
+    v->no_cacheable = 1;
     v->not_found = 0;
 
     vlen = ngx_http_cache_turbo_vary_suffix(r, clcf->normalize_vary, vbuf);
@@ -5570,13 +5582,13 @@ ngx_http_cache_turbo_normalized_args_variable(ngx_http_request_t *r,
         }
     }
 
-    if (n > NGX_MAX_SIZE_T_VALUE / sizeof(ngx_str_t)) {
+    if (n > NGX_MAX_SIZE_T_VALUE / sizeof(ngx_http_cache_turbo_tok_t)) {
         return NGX_ERROR;
     }
 
-    /* ngx_str_t array needs pointer alignment -> ngx_palloc, NEVER ngx_pnalloc
+    /* the token array needs pointer alignment -> ngx_palloc, NEVER ngx_pnalloc
      * (byte-aligned -> UBSan misalign trap; same class as issues C3 / v2c). */
-    toks = ngx_palloc(r->pool, n * sizeof(ngx_str_t));
+    toks = ngx_palloc(r->pool, n * sizeof(ngx_http_cache_turbo_tok_t));
     if (toks == NULL) {
         return NGX_ERROR;
     }
@@ -5594,11 +5606,13 @@ ngx_http_cache_turbo_normalized_args_variable(ngx_http_request_t *r,
 
         if (amp > p) {                       /* skip empty tokens ("&&", "&") */
             eq = ngx_strlchr(p, amp, '=');
-            nlen = eq ? (size_t) (eq - p) : (size_t) (amp - p);
 
-            if (!ngx_http_cache_turbo_name_denied(clcf, p, nlen)) {
-                toks[kept].data = p;
-                toks[kept].len = amp - p;
+            /* toks has room for every token, so fill the slot first */
+            toks[kept].data = p;
+            toks[kept].len = (size_t) (amp - p);
+            toks[kept].nlen = (size_t) ((eq ? eq : amp) - p);
+
+            if (!ngx_http_cache_turbo_tok_denied(clcf, &toks[kept])) {
                 total += toks[kept].len;
                 kept++;
             }
@@ -5616,8 +5630,7 @@ ngx_http_cache_turbo_normalized_args_variable(ngx_http_request_t *r,
         return ngx_http_cache_turbo_var_set(r, v, vbuf, vlen);
     }
 
-    /* R3-1 DoS bound. The sort below is an insertion sort (ngx_sort, nginx
-     * src/core/ngx_string.c) -- O(n^2) -- and this variable is the DEFAULT
+    /* R3-1 DoS bound. The sort below is an insertion sort -- O(n^2) -- and this variable is the DEFAULT
      * cache key's args component, evaluated BEFORE the cache lookup, so a hit
      * cannot absorb the cost. `kept` is bounded only by r->args.len (~8k), i.e.
      * thousands of params from one unauthenticated request: 4000 params cost
@@ -5648,35 +5661,9 @@ ngx_http_cache_turbo_normalized_args_variable(ngx_http_request_t *r,
         return NGX_OK;
     }
 
-    /* Stable alpha sort so ?b=2&a=1 and ?a=1&b=2 normalize identically.
-     *
-     * R3-2: open-coded rather than ngx_sort(). ngx_sort() (nginx
-     * src/core/ngx_string.c) is exactly this insertion sort, but it ngx_alloc()s
-     * and ngx_free()s a `size`-byte scratch slot -- here 16 bytes,
-     * sizeof(ngx_str_t) -- on EVERY call, i.e. a real malloc/free pair per
-     * request on a key path nginx otherwise keeps allocation-free. A stack temp
-     * removes the pair. Two further consequences of dropping ngx_sort():
-     *   - ngx_sort() silently returns the array UNSORTED if that ngx_alloc()
-     *     fails, which would have produced an order-dependent (i.e. inconsistent)
-     *     cache key under memory pressure. This cannot fail.
-     *   - it no longer needs ngx_cycle->log to be valid.
-     * The loop shape and the comparison (`cmp(prev, tmp) > 0`, strictly greater,
-     * so equal elements keep their relative order) are ngx_sort()'s verbatim, so
-     * the resulting order -- and therefore the cache key -- is byte-identical
-     * for every input. */
-    for (i = 1; i < kept; i++) {
-        ngx_str_t  tmp = toks[i];
-        ngx_uint_t j = i;
-
-        while (j > 0
-               && ngx_http_cache_turbo_tok_cmp(&toks[j - 1], &tmp) > 0)
-        {
-            toks[j] = toks[j - 1];
-            j--;
-        }
-
-        toks[j] = tmp;
-    }
+    /* Sort by name so ?b=2&a=1 and ?a=1&b=2 normalize identically, while
+     * ?a=1&a=2 and ?a=2&a=1 stay different. */
+    ngx_http_cache_turbo_tok_sort(toks, kept);
 
     total += 1 + (kept - 1);                  /* leading '?' + '&' separators  */
     total += vlen;                            /* Vary suffix (v3-4)            */
@@ -5994,7 +5981,7 @@ ngx_http_cache_turbo_add_variables(ngx_conf_t *cf)
 #endif
 
     var = ngx_http_add_variable(cf, &ngx_http_cache_turbo_normalized_args_name,
-                                0);
+                                NGX_HTTP_VAR_NOCACHEABLE);
     if (var == NULL) {
         return NGX_ERROR;
     }

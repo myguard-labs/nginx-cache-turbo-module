@@ -562,13 +562,31 @@ either; see [The cache key](#the-cache-key) for the `nginx -t` warning about
 zones shared across ports or schemes):
 
 ```nginx
+# in http {}
+map $request_uri $request_path {       # path as the client sent it
+    "~^(?<rp>[^?]*)" $rp;
+}
+
+# in server {}
 location / {
     cache_turbo                 ct;
-    cache_turbo_key             $host$uri$cache_turbo_normalized_args;  # explicit — enables param stripping
-    cache_turbo_normalize_strip sid sessionid "tmp_*";                  # already built in
+    cache_turbo_key             $host$request_path$cache_turbo_normalized_args;  # explicit — enables param stripping
+    cache_turbo_normalize_strip sid sessionid "tmp_*";   # already built in
     proxy_pass http://127.0.0.1:8080;
 }
 ```
+
+The path comes from `$request_uri`, not from `$uri`: `$uri` is decoded, so two
+different URLs can give the same key text, and after an internal redirect
+(`try_files ... /index.php`) it names the script, not the page. `nginx -t` warns
+about a key that holds `$uri` or `$document_uri`. It cannot see `$uri` behind a
+`set` or `map` variable.
+
+With this key a front controller must pass the query on:
+`try_files $uri /index.php?$args;` or `/index.php$is_args$args`.
+`$cache_turbo_normalized_args` holds the arguments as they are after the
+redirect. With `try_files $uri /index.php;` they are gone, and `/list?page=1`
+and `/list?page=2` share one entry.
 
 Curl it twice and look at the `X-Cache` header:
 
@@ -824,7 +842,7 @@ to pre-declare the axes. It honours a safe whitelist:
 `Accept-Encoding` (bucketed br/gzip/identity/zstd — but only for a response the
 module actually stores encoded; the identity body it normally captures makes
 this axis a no-op, see the note below), `User-Agent` (mobile/desktop
-class), `Accept-Language` (first language tag) and `Origin` (raw value,
+class), `Accept-Language` (heaviest language tag) and `Origin` (raw value,
 unfolded: it's a CORS security boundary, collapsing distinct origins into one
 class would let one origin's response serve another's CORS headers). A response
 with `Vary: *`, or one that varies on `Cookie` or `Authorization`, is treated as
@@ -833,22 +851,23 @@ users). **Any other named header is also treated as uncacheable** — the module
 can't key on it, and caching a single representation for every value of that
 header would serve the wrong one (RFC 9110 §12.5.5).
 
-Auto-Vary keys `Accept-Language` on the **first language tag** of the header,
-lowercased, so `pt-BR` and `pt-PT`, or `zh-Hans` and `zh-Hant`, are stored
-apart. Spaces, tabs and commas before the tag are skipped; the tag ends at a
-comma, a semicolon, or a byte with value 32 (space) or lower. A header that is
-absent, empty or has no tag in it gives an empty class.
+Auto-Vary keys `Accept-Language` on the **language tag with the highest quality
+weight**, over all header lines, lowercased, so `pt-BR` and `pt-PT`, or `zh-Hans`
+and `zh-Hant`, are stored apart. Of equal weights the first counts; a tag with
+`q=0` never counts; an unreadable weight counts as 1. A tag that holds a blank,
+a control byte or `0x7f` gives an empty class, never another language. A header
+that is absent, empty or has no usable tag also gives an empty class. The header
+is read once without allocation; `large_client_header_buffers` bounds its size.
 
 If the origin serves the same content to every region and script of a
 language, set `cache_turbo_vary_language primary;`. It keys on the first eight
-bytes before the first comma, hyphen or semicolon, so `en-US` and `en-GB` share
-one `en` variant.
+bytes of the chosen tag before a hyphen, so `en-US` and `en-GB` share one `en`
+variant.
 
-Neither mode looks at later ranges or quality weights. An origin that does can
-still give two clients of one class different content: `en;q=0.1,fr` is classed
-as `en`. In that case, add the locale the origin selects to the existing
-explicit `cache_turbo_key`, keeping every other key component, and name
-`Accept-Language` in `cache_turbo_vary_ignore`. If the key cannot match the
+An origin that picks the language by other rules can still give two clients of
+one class different content. In that case, add the locale the origin selects to
+the existing explicit `cache_turbo_key`, keeping every other key component, and
+name `Accept-Language` in `cache_turbo_vary_ignore`. If the key cannot match the
 origin's locale selection, bypass caching on the affected routes with
 `cache_turbo off;`.
 
@@ -856,11 +875,13 @@ Clients choose the header, so neither mode limits how many variants one URL can
 collect; the zone size and TTLs bound what is kept. A key with a fixed set of
 locales, as above, also bounds the number of variants.
 
-**Upgrading:** in the default mode every `Accept-Language` variant gets a new
-key. Each one is fetched from the origin once after the upgrade, and the old
-entries expire. While nodes on old and new versions share an L2, they do not
-share language variants, so each version fetches its own copy; neither serves
-the other's. `primary` keeps the earlier keys and shares them with old nodes.
+**Upgrading:** in the default mode every `Accept-Language` variant of a release
+that had only the `primary` rule gets a new key. From a release that classed the
+first tag, the key changes where the first tag is not the heaviest one, has
+`q=0` or holds a byte named above. In `primary` mode the same requests change.
+Each changed variant is fetched from the origin once, and the old entries
+expire. While old and new nodes share an L2, each side fetches its own copy of
+these.
 Nodes that share an L2 should use one mode.
 
 > Don't double-partition the same axis. If you both turn on
@@ -1484,7 +1505,7 @@ key-cookies, same engine as `magento`/`shopware6`) — you do not add them to
 ```nginx
 # WRONG — a per-session key gives every visitor their own private copy.
 # Hit rate collapses to ~0, and logged-in pages still get *stored*.
-cache_turbo_key $host$uri$cookie_xf_session$cache_turbo_normalized_args;
+cache_turbo_key $host$request_path$cookie_xf_session$cache_turbo_normalized_args;
 ```
 
 Keying on the *session* cookie does not make a logged-in page safely shareable —
@@ -1494,7 +1515,7 @@ on the *variant*, bypass the *identity* — and the preset does both for you:
 
 ```nginx
 cache_turbo_backend xenforo;   # bypasses identity, value-keys style/language
-cache_turbo_key     $host$uri$cache_turbo_normalized_args;   # plain key is enough
+cache_turbo_key     $host$request_path$cache_turbo_normalized_args;   # plain key is enough; map as in Quick start
 ```
 
 This is the same split LiteSpeed's own XenForo plugin makes (bypass on
@@ -1592,7 +1613,18 @@ not, so the closer nginx-variable equivalent is `$host$request_uri`. Two
 vhosts sharing a zone never collide (the Host is in the key), but by default
 `?utm_*` tracking params and arg-reordering create separate entries. To
 enable normalized matching (params stripped, args sorted), set
-`cache_turbo_key` to `$host$uri$cache_turbo_normalized_args` explicitly.
+`cache_turbo_key` to `$host$request_path$cache_turbo_normalized_args`
+explicitly, with this `map` in `http {}`:
+
+```nginx
+map $request_uri $request_path {       # path as the client sent it
+    "~^(?<rp>[^?]*)" $rp;
+}
+```
+
+A front controller must then pass the query on
+(`try_files $uri /index.php?$args;`). Without it, pages that differ only in the
+query share one entry; see [Quick start](#quick-start).
 
 > **Scheme and port are not in the default key.** The default key has no
 > `$scheme` and no listener port, so an HTTP request and an HTTPS request for
@@ -1624,12 +1656,20 @@ can a request fall through to the server-level settings.
 Set your own with `cache_turbo_key` using any nginx variables:
 
 ```nginx
-cache_turbo_key $scheme$host$uri$is_args$args;
+cache_turbo_key $scheme$host$request_uri;
 ```
+
+Do not build the path part from `$uri` or `$document_uri`. They are decoded:
+`/p%3Fid=5` and `/p?id=5` give the same key text, so one URL can be answered
+with the other's page. After an internal redirect they also name the new target,
+not the URL asked for. `nginx -t` warns about a `cache_turbo_key` that holds
+either of them. It does not see one that comes in through `set` or `map`.
 
 Decoded values such as `$uri` can hold a `0x1F` byte, which the module uses as
 its own delimiter. The module escapes it, so key text cannot match another
-entry's internal key. It leaves `0x1F` before `ae=` or `dev=` as it is, because
+entry's internal key. An escaped key also starts with a mark no client can send,
+so an entry that an older release stored in a shared L2 under the unescaped text
+is not a hit for another path. It leaves `0x1F` before `ae=` or `dev=` as it is, because
 `cache_turbo_normalize_vary` writes that form. If two locations share a zone and
 build the same key text, give `cache_turbo_normalize_vary` the same tokens in
 both, or leave it out of both. Otherwise a request path that spells out the
@@ -1749,12 +1789,20 @@ your origin does not use; never replace it with `$http_...` of the same header.
 ### Cache-key normalization
 
 `$cache_turbo_normalized_args` rebuilds the query string so equivalent requests
-share one slot: it sorts args (`?b=2&a=1` == `?a=1&b=2`) and drops tracking
+share one slot: it sorts args by name (`?b=2&a=1` == `?a=1&b=2`) and drops tracking
 params (built-in denylist: `utm_*`, `fbclid`, `gclid`, `msclkid`, `mc_eid`,
 `_ga`, `ref`, `sid`, `sessionid`, `tmp_*`). Add more with
 `cache_turbo_normalize_strip`, or nuke them all with
 `cache_turbo_normalize_strip *` (a bare `*` is a zero-length prefix that matches
 every arg name).
+
+Arguments with the same name keep the order of the request, so `?a=1&a=2` and
+`?a=2&a=1` get separate entries. Some applications also split arguments at `;`.
+A stripped name is therefore dropped only if every `;` part of that argument is
+stripped too: `?ref=x;topic=5` stays in the key as sent. A bare `*` still drops
+everything. The variable is not cacheable: after an internal redirect it is
+built again from the arguments the request has then. A rewrite that replaces the
+query string replaces them too.
 
 > **Alias caveat.** Because `$cache_turbo_normalized_args` *strips*
 > `sid`/`sessionid`/`ref`
@@ -1771,15 +1819,16 @@ every arg name).
 > `cache_turbo_key $scheme$host$request_uri;` (or the default raw key).
 
 ```nginx
-cache_turbo_key             $host$uri$cache_turbo_normalized_args;
+cache_turbo_key             $host$request_path$cache_turbo_normalized_args;  # map as in Quick start
 cache_turbo_normalize_strip sid sessionid "tmp_*";
 cache_turbo_normalize_vary  encoding device;   # keep gzip≠brotli, mobile≠desktop
 ```
 
 ### Sort bound (`cache_turbo_normalize_max_args`)
 
-Normalizing means sorting the surviving params, and that sort is nginx's
-`ngx_sort()` — an insertion sort, O(n²). It runs whenever an explicit
+Normalizing means sorting the surviving params, and that sort is an insertion
+sort, O(n²). A second pass runs when one name appears both with and without a
+value (`?a&a=1`). It runs whenever an explicit
 `cache_turbo_key` uses `$cache_turbo_normalized_args`, *before* the cache
 lookup, so a hit cannot absorb it. The raw built-in key does no normalization
 work. For an opted-in normalized key, the param count is bounded only by the
@@ -2701,6 +2750,10 @@ the load thresholds resets beta to its configured preset and the load factor to
 load_module modules/ngx_http_cache_turbo_module.so;
 
 http {
+    map $request_uri $request_path {       # path as the client sent it
+        "~^(?<rp>[^?]*)" $rp;
+    }
+
     cache_turbo_zone name=ct 512m;
 
     # cluster-shared L2 in Redis (optional). Inherited by everything below.
@@ -2719,7 +2772,7 @@ http {
             cache_turbo_valid  60s;
 
             # collapse junk so ?utm_source=… and arg-reordering hit one slot
-            cache_turbo_key             $host$uri$cache_turbo_normalized_args;
+            cache_turbo_key             $host$request_path$cache_turbo_normalized_args;
 
             # let pages be purged in groups (needs Redis)
             cache_turbo_tag    $upstream_http_x_cache_tags;
@@ -2945,6 +2998,10 @@ to one with all of them present.
 load_module modules/ngx_http_cache_turbo_module.so;
 
 http {
+    map $request_uri $request_path {       # path as the client sent it
+        "~^(?<rp>[^?]*)" $rp;
+    }
+
     # ── http context only ───────────────────────────────────────────────
     cache_turbo_zone name=ct 256m;          # declare the shm zone (min 8 pages)
 
@@ -2967,7 +3024,7 @@ http {
             cache_turbo_backend           wordpress; # presets stack with '|' or spaces; see the directive table/docs for the full list; 'none' = off; implies cache_control honor
 
             # ── what is "the same page" ─────────────────────────────────
-            cache_turbo_key               $host$uri$cache_turbo_normalized_args;  # explicit normalized opt-in
+            cache_turbo_key               $host$request_path$cache_turbo_normalized_args;  # explicit normalized opt-in
             cache_turbo_key_encoded_origin off;  # require explicit encoded-origin opt-in
             cache_turbo_normalize_strip   sid sessionid "tmp_*";   # extra args to drop (trailing * = prefix; bare * = all)
             cache_turbo_normalize_max_args 64;        # cap sorted query args
@@ -3085,7 +3142,7 @@ http {
 | `cache_turbo NAME` / `off` | `server`, `location` | `off` | Turn caching on (bind a zone) or off. Takes a zone name and nothing else — the old `auto` shorthand is gone (see `cache_turbo_backend`). |
 | `cache_turbo_backend NAME...` | `server`, `location` | — | Auto-classify dynamic (uncacheable) request surfaces for one or more application presets: `wordpress`, `woocommerce`, `joomla`, `xenforo`, `discourse`, `phpbb`, `drupal`, `mediawiki`, `magento`, `shopware6`, `ghost`, `wagtail`, `kirby`, `typo3`, `invision`, `smf`, `vanilla`, `punbb`, `phorum`, `yabb`, `mybb`, `vbulletin`, `textpattern`, `bludit`, `spip`, `bugzilla`, `mantisbt` (`mantis`), `plone`, `umbraco`, `dotclear`, `wikijs`, `redmine`, `flarum`, `opencart`, `nextjs`, `servarr` (`sonarr`, `radarr`, `lidarr`), `calibre`, `calibreweb` (`calibre-web`); aliases: `classicpress` → `wordpress`, `backdrop` → `drupal`; or `none`. A matching request (login/session cookie, admin URI, dynamic arg) skips lookup **and storage** and goes straight to origin. **Every preset is opt-in**; names **stack**, separated by spaces or `\|` (`wordpress\|woocommerce` == `wordpress woocommerce`). Implies `cache_turbo_cache_control honor`. **`none`** means no preset here and exists to override one inherited from the `server` block; it is exclusive and does not imply `honor`. **`generic`/`auto` were removed** and are now a config error — the union was never a safe default ([why](#cms-backends-cache_turbo_backend)). Cookie names that an app lets you rename still need an explicit local rule; see each [application guide](docs/README.md). There is **no `django`/`laravel` preset** and never will be ([why](docs/frameworks.md)); Jira, Request Tracker and several other session-eager trackers are intentional non-presets ([research](docs/README.md#apps-we-deliberately-do-not-ship-a-preset-for)). |
 | `cache_turbo_suppress_native on` | `server`, `location` | `off` | Make `$cache_turbo_active` read `1` while cache-turbo owns a request, so a stacked native `proxy_cache` can defer via `proxy_no_cache $cache_turbo_active; proxy_cache_bypass $cache_turbo_active;`. Off (default) keeps the variable always `0` (the wiring stays inert). |
-| `cache_turbo_key STRING` | `server`, `location` | raw | What makes two requests "the same page". The built-in default is the Host header + raw unparsed path/query (not `$host$uri$query_string` — closer to `$host$request_uri`, since `unparsed_uri` is undecoded), with **no argument normalization** and **no scheme/port**. To enable normalized matching, set it to `$host$uri$cache_turbo_normalized_args`; to separate HTTP/HTTPS entries, use `$scheme$host$request_uri`. |
+| `cache_turbo_key STRING` | `server`, `location` | raw | What makes two requests "the same page". The built-in default is the Host header + raw unparsed path/query (not `$host$uri$query_string` — closer to `$host$request_uri`, since `unparsed_uri` is undecoded), with **no argument normalization** and **no scheme/port**. To enable normalized matching, set it to `$host$request_path$cache_turbo_normalized_args` (with a `map` for `$request_path`, see [The cache key](#the-cache-key)); to separate HTTP/HTTPS entries, use `$scheme$host$request_uri`. |
 | `cache_turbo_preset NAME` | `server`, `location` | `balanced` | `micro` / `conservative` / `balanced` / `aggressive` — sets the five knobs below at once (`valid`, `beta`, `lock_ttl`, `stale_mult`, `min_uses`). `micro` = 1s microcaching (valid 1s, lock_ttl 1s, ×2 stale). |
 | `cache_turbo_valid [CODE...] TIME` | `server`, `location` | preset (`60s`) | How long a copy stays *fresh* (then *stale*, still served). Bare `TIME` = the default/200 TTL. `TIME` of `0` = cache forever (stays fresh, never expires). With leading status codes (`cache_turbo_valid 301 404 1m;`) it makes those statuses cacheable too — redirects + negative caching. Repeatable. |
 | `cache_turbo_beta N` | `server`, `location` | preset (`1000`) | Refresh eagerness, ×1000 (1000 = 1.0). Higher = refresh sooner/more often. Values under 10 count as 10; `0` also warns at `nginx -t` (it does not turn early refresh off). Above `1000000000` warns and `1000000000` is used. |
@@ -3132,11 +3189,11 @@ http {
 | `cache_turbo_warm_sitemap path \| URL` | `server`, `location` | unset | Sitemap for the in-process warm crawler, which fetches the listed pages through this server block's own listener so they are cached before a visitor asks (details, limits and log levels: [Sitemap warm crawler](#sitemap-warm-crawler)). A URL must be `http://` or `https://` with a path, and its host must equal, case-insensitively, a literal `server_name` of the same server block (wildcard and regex names never match); userinfo (`@`), a fragment (`#`), `%` or brackets in the authority, a port outside `1`-`65535`, and a path (query included) the crawler could never fetch, over 2048 bytes or holding a byte outside `0x21`-`0x7e` (percent-encode non-ASCII), fail `nginx -t`. Any other value is a file path relative to `cache_turbo_warm_dir`, refused like `?url_file=` (absolute, `..`, empty component, control byte), and needs `cache_turbo_warm_dir` set and a literal `server_name` in the block (its `<loc>`s may be on any of them). A gzip sitemap is detected by its body, not its name: a body that starts with the gzip magic (`1f 8b`), top level or index child, `.gz` or not, is inflated before parsing, under the same 10 MiB cap on the inflated document; a gzip body that inflates past it (a gzip bomb), is corrupt or truncated, fails its CRC or length check, or carries more than one gzip member or trailing bytes is refused at `[error]` (`GZIP_TOO_LARGE` or `GZIP_CORRUPT`). Gzip sitemaps need zlib inflate support, which the module compiles out in two builds: an nginx built without zlib (no `http_gzip_module` or `http_gunzip_module`), and a dynamic module for an nginx built with `--with-zlib=<source>` and without `http_gunzip_module` (that binary links only zlib's deflate side, so a module that called `inflate` could not be loaded at all). There, a path or URL path ending in `.gz` fails `nginx -t`, and a gzip body found at crawl time is refused at `[error]` (`GZIP_NO_ZLIB`). Builds that link the system zlib (`-lz`, the usual package build) keep gzip support. |
 | `cache_turbo_warm_interval time` | `server`, `location` | `0` | Re-crawl period of the sitemap warm crawler; `0` crawls only after start/reload. A value above about 24.8 days (the 32-bit millisecond timer limit) re-crawls every 24.8 days. A bad or negative value fails `nginx -t`. No effect without `cache_turbo_warm_sitemap`. |
 | `cache_turbo_warm_rate N` | `server`, `location` | `1` | Requests per second cap of the sitemap warm crawler, shared by all sitemaps of the nginx (the lowest rate among those being crawled counts), `1` to `1000`; `0`, negatives and non-numeric values fail `nginx -t`. No effect without `cache_turbo_warm_sitemap`. |
-| `cache_turbo_normalize_strip NAME...` | `server`, `location` | — | Extra query args to drop from `$cache_turbo_normalized_args` (trailing `*` = prefix; a bare `*` matches every name = drop all), on top of the built-ins. An empty name `""` also drops all, with a warning at `nginx -t`. |
+| `cache_turbo_normalize_strip NAME...` | `server`, `location` | — | Extra query args to drop from `$cache_turbo_normalized_args` (trailing `*` = prefix; a bare `*` matches every name = drop all), on top of the built-ins. An argument that holds `;` is dropped only if every `;` part is stripped. An empty name `""` also drops all, with a warning at `nginx -t`. |
 | `cache_turbo_normalize_max_args N` | `server`, `location` | `64` | Cap on how many kept (post-strip) query params `$cache_turbo_normalized_args` will sort. Above the cap normalization is **skipped** and the raw query string is keyed instead — the request is still served and still keys consistently, it just is not order-/junk-normalized. Bounds the O(n²) sort an unauthenticated request can trigger *before* the cache lookup. `0` = unlimited (no cap). |
 | `cache_turbo_normalize_vary TOKEN...` | `server`, `location` | off | Append a variant bucket to `$cache_turbo_normalized_args`: `encoding` (br/gzip/identity) and/or `device` (mobile/desktop). |
-| `cache_turbo_auto_vary on\|off` | `server`, `location` | `on` | Read the response's own `Vary` header and split the cache by the named request header automatically. Safe whitelist: `Accept-Encoding`, `User-Agent` (device class), `Accept-Language` (first language tag, see `cache_turbo_vary_language`), `Origin` (raw — CORS boundary, never folded). `Vary: *`/`Cookie`/`Authorization` — **or any other header not on the whitelist** — ⇒ uncacheable (so an un-split Vary axis can never serve the wrong representation). Two-level keying with node-local L1 markers and optional configured L2 marker recovery. See [Auto-Vary](#auto-vary-read-the-response-vary). |
-| `cache_turbo_vary_language tag\|primary` | `server`, `location` | `tag` | How Auto-Vary classes `Accept-Language`: the whole first tag (`pt-br`), or only its primary subtag (`pt`). See [Auto-Vary](#auto-vary-read-the-response-vary). |
+| `cache_turbo_auto_vary on\|off` | `server`, `location` | `on` | Read the response's own `Vary` header and split the cache by the named request header automatically. Safe whitelist: `Accept-Encoding`, `User-Agent` (device class), `Accept-Language` (heaviest language tag, see `cache_turbo_vary_language`), `Origin` (raw — CORS boundary, never folded). `Vary: *`/`Cookie`/`Authorization` — **or any other header not on the whitelist** — ⇒ uncacheable (so an un-split Vary axis can never serve the wrong representation). Two-level keying with node-local L1 markers and optional configured L2 marker recovery. See [Auto-Vary](#auto-vary-read-the-response-vary). |
+| `cache_turbo_vary_language tag\|primary` | `server`, `location` | `tag` | How Auto-Vary classes `Accept-Language`: the whole tag with the highest weight (`pt-br`), or only its primary subtag (`pt`). See [Auto-Vary](#auto-vary-read-the-response-vary). |
 | `cache_turbo_vary_marker_revalidate N` | `server`, `location` | `2` seconds | A time in the range `0` through `60` seconds; nginx time units (`1m`) are accepted and a plain number is seconds. A warm L1 auto-Vary marker at least N seconds old may be checked against L2, once per N seconds for all requests answered from a fresh L1 object; `0` disables the check. It has no effect without an L2 backend. To disable the check explicitly, use `cache_turbo_vary_marker_revalidate 0;`. |
 | `cache_turbo_vary_ignore HEADER...` | `server`, `location` | off (empty) | Drop the named header(s) from a response's `Vary` line **before** `cache_turbo_auto_vary`'s whitelist/unknown-axis check — the ignored token is treated as if the origin never listed it: it does not contribute to the variant key and is **not** promoted into the safe whitelist. Case-insensitive. Only takes effect when `cache_turbo_auto_vary` is also on. **Cache-correctness override, not a free win** — only ignore an axis you have verified does not select a different body for your traffic; see the warning in [Auto-Vary](#cache_turbo_vary_ignore--opt-out-of-one-axiss-refusal). `*`, `Cookie` and `Authorization` are rejected at config time — their veto cannot be disabled this way. Give one header name per argument: a name with a comma or blank, or an empty one, is a config error. |
 
@@ -3259,7 +3316,7 @@ counter wraps the bound no longer holds; 64-bit counters do not wrap in practice
 
 | Variable | Value |
 | --- | --- |
-| `$cache_turbo_normalized_args` | The request's query string with tracking params stripped and the rest sorted, plus the optional Vary bucket (`cache_turbo_normalize_vary`). It affects cache identity only when selected by an explicit `cache_turbo_key`; the built-in key uses the raw request URI. |
+| `$cache_turbo_normalized_args` | The request's query string with tracking params stripped and the rest sorted by name (same name: request order), plus the optional Vary bucket (`cache_turbo_normalize_vary`). It affects cache identity only when selected by an explicit `cache_turbo_key`; the built-in key uses the raw request URI. |
 | `$cache_turbo_active` | `1` when cache-turbo is engaged for this request (enabled, cacheable method, main request) **and** `cache_turbo_suppress_native on`; else `0`. Wire it into a stacked `proxy_cache` via `proxy_no_cache`/`proxy_cache_bypass` so the native cache defers. |
 | `$cache_turbo_beta` | The effective refresh `beta` ×1000 in force for this request (preset/explicit/autotuned). Handy for debugging/logging. |
 | `$cache_turbo_status` | The per-request serve outcome, for access logging. Tokens mirror nginx's `$upstream_cache_status` so the two graph together: `HIT` (served fresh), `STALE` (served stale while refreshing, incl. stale-if-error), `EXPIRED` (a cached entry was found past its serveable window and refetched from origin), `MISS` (no serveable entry anywhere → origin, or an only-if-cached request the cache couldn't satisfy → 504), `BYPASS` (`cache_turbo_bypass` or a CMS backend preset skipped to origin). `-` when cache-turbo never engaged. E.g. `log_format ct '$request "$cache_turbo_status" rt=$request_time';`. |

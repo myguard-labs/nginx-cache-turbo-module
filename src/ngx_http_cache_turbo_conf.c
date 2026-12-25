@@ -3125,6 +3125,17 @@ ngx_http_cache_turbo_key(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         return NGX_CONF_ERROR;
     }
 
+    /* warn, not fail: such a key loads, and works for plain paths */
+    if (ngx_http_cache_turbo_key_has_var(clcf->key, (u_char *) "uri")
+        || ngx_http_cache_turbo_key_has_var(clcf->key,
+                                            (u_char *) "document_uri"))
+    {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+            "cache_turbo_key holds $uri, which is decoded: \"/p%%3Fid=5\" and "
+            "\"/p?id=5\" can share one entry. Use $request_uri instead of "
+            "$uri and the arguments, or leave cache_turbo_key out");
+    }
+
     return NGX_CONF_OK;
 }
 
