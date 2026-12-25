@@ -613,11 +613,14 @@ interval sets the minimum spacing between `still unreachable` summaries.
 
 ## Admin and purge replies
 
-This covers the admin location and `PURGE`. A reply the module writes is JSON.
+This covers the admin location and `PURGE`. A reply the module writes is JSON,
+except the Prometheus text of the stats.
 A failed or partial outcome carries `"complete":false`, and every failed one
-except a partial warm also carries an `"error"` string or an `"l2"` state.
+except a partial warm and a purge with index writes still outstanding also
+carries an `"error"` string or an `"l2"` state.
 Success bodies keep their fields. "L2 down" is `503` on `PURGE`, `?key=`,
-`?tag=` and `?all=1`. Every one of these replies, including the `401`/`403` of
+`?tag=` and `?all=1`; with auto-Vary and Redis a `PURGE` can answer `500`, see the
+table. Every one of these replies, including the `401`/`403` of
 `allow`/`deny` or `auth_basic`, carries `Cache-Control: no-store`. A reply of an
 earlier phase (`return`, `limit_req`) does not.
 
@@ -656,8 +659,9 @@ read. A request with neither header is not affected.
 | `?url_file=` | unreadable, too large, or cannot be scheduled | 500 | `error`, `complete:false` |
 | `POST`/`PUT`/`DELETE` | none of the arguments above | 400 | `error`, `complete:false` |
 | `PURGE` | done, or nothing found | 200 | `{"purged":N}`; `N` includes the base entry |
-| `PURGE` | L2 down, delete refused or not sent | 503 | `error`, `complete:false` |
-| `PURGE` | auto-Vary variants not all invalidated | 500 | `purged`, `l2:"incomplete"`, `error`, `complete:false` |
+| `PURGE` | done, but auto-Vary index writes are still outstanding | 200 | `purged`, `complete:false` |
+| `PURGE` | L2 down, delete refused or not sent, except as in the next row | 503 | `error`, `complete:false` |
+| `PURGE` | auto-Vary: variants not all invalidated, or (Redis) the base delete failed although the variant walk ran | 500 | `purged`, `l2:"incomplete"`, `error`, `complete:false` |
 | any state change | sent by another website | 403 | `error`, `complete:false` |
 | any | refused by `allow`/`deny` or auth | 401/403 | nginx error page |
 | admin | method not allowed | 405 | nginx error page |

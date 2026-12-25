@@ -581,9 +581,18 @@ ngx_http_cache_turbo_mc_op_done(ngx_http_cache_turbo_mc_op_t *op)
     ngx_test_mc_done_op = op;
 }
 
+/* The state of the op's read event when op_done ran: op_done closes the
+ * connection, so the event must be quiet by then. */
+static unsigned  ngx_test_redis_done_timer_set;
+static unsigned  ngx_test_redis_done_active;
+
 static void
 ngx_http_cache_turbo_redis_op_done(ngx_http_cache_turbo_redis_op_t *op)
 {
+    if (op->peer.connection != NULL && op->peer.connection->read != NULL) {
+        ngx_test_redis_done_timer_set = op->peer.connection->read->timer_set;
+        ngx_test_redis_done_active = op->peer.connection->read->active;
+    }
     ngx_http_cache_turbo_redis_l2_account(op);
     ngx_test_redis_done_calls++;
     ngx_test_redis_done_op = op;

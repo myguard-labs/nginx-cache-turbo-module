@@ -168,6 +168,8 @@ reset_observations(void)
     ngx_test_redis_arm_delay = 0;
     ngx_test_redis_clear_calls = 0;
     ngx_test_redis_done_calls = 0;
+    ngx_test_redis_done_timer_set = 0;
+    ngx_test_redis_done_active = 0;
     ngx_test_redis_done_op = NULL;
     ngx_test_pnalloc_fails = 0;
     ngx_test_pnalloc_used = 0;
@@ -757,26 +759,6 @@ suspending_members_callback(ngx_http_request_t *r, void *data,
 
 
 /*
- * TODO-UNLINK-REPLY-WINDOW: the SSCAN connection must be DISARMED while its
- * walk is parked awaiting a page's UNLINK reply.
- *
- * This is the deterministic negative control for that fix, and it needs no
- * Redis. redis_write arms ngx_add_timer(c->read, redis_timeout) when it
- * finishes sending a page; if that timer and the read event survive the park,
- * they fire on their own schedule and re-enter read_sscan, whose walk_finish
- * destroys op->pool (the op lives in it) and finalizes the parked request --
- * while the UNLINK is still in flight on a separate connection holding both.
- *
- * The black-box hold test cannot go red against that, because its fault hook
- * (ngx_msleep) blocks the worker and the loop never runs during the park. Here
- * the assertion is direct: after read_sscan takes the NGX_AGAIN path, the read
- * event must be off the poller and its timer gone.
- *
- * A NON-terminal cursor is essential: a last page ("0") never suspends, so a
- * test left on the stub's default would assert this of a walk that completed
- * and pass against the un-disarmed code too.
- */
-/*
  * GRIND-C7: the suspended walk's read event must really be BACK ON THE POLLER
  * when the walk resumes.
  *
@@ -1023,6 +1005,27 @@ test_redis_sscan_resume_rearms_read_event(void)
     sus_done_data = NULL;
 }
 
+
+/*
+ * TODO-UNLINK-REPLY-WINDOW: the SSCAN connection must be DISARMED while its
+ * walk is parked awaiting a page's UNLINK reply.
+ *
+ * This is the deterministic negative control for that fix, and it needs no
+ * Redis. redis_write arms ngx_add_timer(c->read, redis_timeout) when it
+ * finishes sending a page; if that timer and the read event survive the park,
+ * they fire on their own schedule and re-enter read_sscan, whose walk_finish
+ * destroys op->pool (the op lives in it) and finalizes the parked request --
+ * while the UNLINK is still in flight on a separate connection holding both.
+ *
+ * The black-box hold test cannot go red against that, because its fault hook
+ * (ngx_msleep) blocks the worker and the loop never runs during the park. Here
+ * the assertion is direct: after read_sscan takes the NGX_AGAIN path, the read
+ * event must be off the poller and its timer gone.
+ *
+ * A NON-terminal cursor is essential: a last page ("0") never suspends, so a
+ * test left on the stub's default would assert this of a walk that completed
+ * and pass against the un-disarmed code too.
+ */
 static void
 test_redis_sscan_suspension_disarms_connection(void)
 {
@@ -1099,7 +1102,8 @@ test_redis_sscan_suspension_disarms_connection(void)
     /* And the cursor really was saved for the resume, rather than left
      * pointing into the reply buffer the rotation frees. */
     CHECK(op.resume_cursor.len == 2
-              && op.resume_cursor.data == op.resume_cursor_buf,
+              && op.resume_cursor.data == op.resume_cursor_buf
+              && memcmp(op.resume_cursor_buf, "17", 2) == 0,
           "the next page's cursor must be COPIED into the op's own inline "
           "buffer, which outlives the suspension");
 
@@ -1496,7 +1500,6 @@ test_redis_sscan_suspended_walk_ignores_stray_events(void)
  * that drifts from the real one is precisely the divergence these shims exist
  * to rule out. What is pinned here is that clearing `alive` before the
  * completion runs is observable to it, and that the ordering works both ways.
- * The production wiring is covered by the black-box tests.
  */
 typedef struct {
     void      *tp;
@@ -1681,10 +1684,10 @@ test_redis_walk_detach_on_request_teardown(void)
     /* The connection must be quiet before op_done closes it: a timer still
      * armed on a closed connection's read event is a use-after-free of its
      * own. */
-    CHECK(read.timer_set == 0,
+    CHECK(ngx_test_redis_done_timer_set == 0,
           "the detach must delete the walk's read TIMER before op_done closes "
           "the connection");
-    CHECK(read.active == 0,
+    CHECK(ngx_test_redis_done_active == 0,
           "the detach must take the walk's read EVENT off the poller before "
           "op_done closes the connection");
 
@@ -1767,11 +1770,10 @@ test_redis_walk_detach_on_request_teardown(void)
      * op_done once anyway. Identical observables: vacuous.
      *
      * The observable unique to the resume's detached arm is what it does for a
-     * detached walk that is NOT doomed. That state is reachable: read_sscan
-     * suspends a page and saves its cursor (resume_doomed stays 0), and the
-     * request is terminated afterwards -- walk_detach's suspended arm is the
-     * only writer of resume_doomed here, so clearing it models a walk detached
-     * through any future path that does not set it. Without the detached arm,
+     * detached walk that is NOT doomed. That state is built by hand here:
+     * walk_detach dooms every suspended walk it detaches, so today's code does
+     * not produce it. It models a walk detached through any future path that
+     * does not set resume_doomed. Without the detached arm,
      * rc == NGX_OK and resume_doomed == 0 route this straight into
      * sscan_advance, which issues ANOTHER SSCAN page on a connection that is
      * being torn down, for a request that no longer exists -- and never reaches

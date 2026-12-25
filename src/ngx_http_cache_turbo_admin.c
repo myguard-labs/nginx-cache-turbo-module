@@ -620,8 +620,8 @@ ngx_http_cache_turbo_all_purge_complete(ngx_http_request_t *r, void *data,
          * "the walk never happened". Zero pages consumed means no SCAN reply
          * was ever parsed -- L2 refused the connection, or died before the
          * first page -- so the whole keyspace is intact rather than partly
-         * purged. Both are 500; the field tells the operator which state L2 is
-         * actually in, and "incomplete" would overstate what was done. */
+         * purged. "unavailable" is answered with 503, "incomplete" with 500;
+         * "incomplete" would overstate what was done here. */
         state = (walk->pages == 0) ? "unavailable" : "incomplete";
     }
 
@@ -1409,6 +1409,8 @@ ngx_http_cache_turbo_admin_handler(ngx_http_request_t *r)
 
     return NGX_HTTP_NOT_ALLOWED;
 }
+
+
 static ngx_uint_t
 ngx_http_cache_turbo_warm_uri_is_safe(ngx_str_t *uri)
 {
@@ -1541,10 +1543,9 @@ ngx_http_cache_turbo_warm(ngx_http_request_t *r, ngx_str_t *urls,
              * this is what warm_one() needs as unparsed_uri_src (see
              * UB-PROXYNULLURI in module.c): sr->unparsed_uri is copied
              * verbatim onto the wire, so it must stay escaped, unlike `uri`
-             * below which the subrequest wants decoded. `sep` is the original
-             * end of this list entry (before the '\r' trim), so
-             * [uri.data, sep) covers uri+'?'+args contiguously in the source
-             * buffer whether or not a '?' was present. */
+             * below which the subrequest wants decoded. [uri.data, raw_end)
+             * covers uri+'?'+args contiguously in the source buffer whether or
+             * not a '?' was present, without a trailing '\r'. */
             {
                 ngx_str_t  raw;
 
