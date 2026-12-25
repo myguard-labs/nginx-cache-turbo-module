@@ -1930,7 +1930,8 @@ class _PageOrigin:
     `mode` makes it fail: "503" answers an error page, "drop" hangs up; "404"
     is a page with that status. `headers` go on every page, `error_headers` on
     the 503; `by_path` adds headers to one path. A request with the page's own
-    ETag gets a 304. `body_delay` is a pause in the middle of the body."""
+    ETag gets a 304. `body_delay` is a pause in the middle of the body. A path
+    in `hold` gets every answer after its first only once its event is set."""
 
     def __init__(self, port: int) -> None:
         import collections
@@ -1945,6 +1946,7 @@ class _PageOrigin:
         self.by_path: dict[str, dict[str, str]] = {}
         self.not_modified = collections.Counter()
         self.body_delay = 0.0
+        self.hold: dict[str, threading.Event] = {}
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -1956,6 +1958,8 @@ class _PageOrigin:
                 if outer.mode == "drop":
                     self.close_connection = True
                     return
+                if outer.hits[self.path] > 1 and self.path in outer.hold:
+                    outer.hold[self.path].wait(HTTP_TIMEOUT)
                 status = 404 if outer.mode == "404" else 200
                 more = outer.by_path.get(self.path, {})
                 extra = (list((outer.headers | more).items())
@@ -2455,29 +2459,46 @@ def test_conditional_fields_filters_hit_matches_miss(ng: Nginx) -> None:
 def test_conditional_fields_stale_and_renewed(ng: Nginx) -> None:
     """A stale page judges If-Match, If-Unmodified-Since and If-Range by its
     own fields but never answers 304. After a background 304 the page is fresh
-    again, with the same fields."""
-    with _page_node(ng, "cache_turbo_valid 1s;\ncache_turbo_stale_mult 8;\n"
-                        "cache_turbo_breaker off;",
-                    more={"/still/": "cache_turbo_beta 1; expires 1h;",
-                          "/renew/": "cache_turbo_valid 200 2s;"}) as node:
+    again, with the same fields. A crowd on a stale page starts one refresh;
+    the origin holds its answer so that the page stays stale for the checks."""
+    import threading
+
+    # A bare cache_turbo_valid in each location: a renewed /renew/ page has to
+    # stay fresh for at least one whole second.
+    with _page_node(ng, "cache_turbo_stale_mult 8;\ncache_turbo_breaker off;",
+                    more={"/still/": "cache_turbo_valid 1s; "
+                                     "cache_turbo_beta 1000000; "
+                                     "cache_turbo_lock_ttl 60s; expires 1h;",
+                          "/renew/": "cache_turbo_valid 2s; "
+                                     "cache_turbo_beta 1000000;"}) as node:
         origin, port, _, _ = node
         origin.headers = _VF_BOTH + [("Expires", _VF_LATER)]
         still, renew = "/still/p200", "/renew/p200"
         for path in (still, renew):
             assert _vf_get(port, path)[0] == 200
         time.sleep(2.3)
-        wrong = _vf_check(port, still, _VF_MATCH + _VF_STALE, "STALE")
-        got = _vf_get(port, still)[2]
-        if got.get("cache-control") != ["max-age=3600"]:
-            wrong.append(f"stale Cache-Control: {got.get('cache-control')}")
-        assert origin.hits[still] == 1, origin.hits[still]
+        # The high beta makes the first stale request start the refresh.
+        release = origin.hold[still] = threading.Event()
+        try:
+            wrong = _vf_check(port, still, _VF_MATCH + _VF_STALE, "STALE")
+            got = _vf_get(port, still)[2]
+            if got.get("cache-control") != ["max-age=3600"]:
+                wrong.append(f"stale Cache-Control: {got.get('cache-control')}")
+            for _ in range(100):
+                if origin.hits[still] > 1:
+                    break
+                time.sleep(0.02)
+            assert origin.hits[still] == 2, origin.hits[still]
+            assert origin.not_modified[still] == 0, "the refresh was not held"
+        finally:
+            release.set()
 
         for _ in range(100):
             if _vf_get(port, renew)[2].get("x-cache") == ["HIT"] \
-                    and origin.not_modified.total() == 1:
+                    and origin.not_modified[renew] == 1:
                 break
             time.sleep(0.02)
-        assert origin.not_modified.total() == 1, "the page was not renewed by a 304"
+        assert origin.not_modified[renew] == 1, "the page was not renewed by a 304"
         wrong += _vf_check(port, renew, _VF_MATCH[:4] + _VF_FRESH[:1], "HIT")
         assert origin.hits[renew] == 2, origin.hits[renew]
     assert not wrong, "\n".join(wrong)
