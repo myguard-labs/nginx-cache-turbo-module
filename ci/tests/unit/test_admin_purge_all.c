@@ -132,7 +132,8 @@ main(void)
     rc = invoke_saved_callback(&request, &walk);
     CHECK(rc == NGX_OK, "combined callback must propagate its send result");
     check_response(&request, NGX_HTTP_INTERNAL_SERVER_ERROR,
-                   "{\"purged\":513,\"l1\":\"incomplete\"}\n",
+                   "{\"purged\":513,\"l1\":\"incomplete\","
+                   "\"error\":\"purge incomplete\",\"complete\":false}\n",
                    "L1 residue must keep the async response at HTTP 500");
 
     /* Both tiers can be incomplete independently; neither fact may hide the
@@ -151,7 +152,8 @@ main(void)
     CHECK(rc == NGX_OK, "combined-failure callback must send its response");
     check_response(&request, NGX_HTTP_INTERNAL_SERVER_ERROR,
                    "{\"purged\":23,\"l1\":\"incomplete\","
-                   "\"l2\":\"incomplete\",\"reason\":\"deadline\"}\n",
+                   "\"l2\":\"incomplete\",\"reason\":\"deadline\","
+                   "\"error\":\"purge incomplete\",\"complete\":false}\n",
                    "combined incomplete purge must send HTTP 500");
 
     /* A synchronous L2 launch failure also retains L1 residue in the exact
@@ -161,13 +163,14 @@ main(void)
     l1_purged = 11;
     l2_result = NGX_ERROR;
     rc = ngx_http_cache_turbo_admin_purge_dispatch(&request, &clcf, &zone);
-    CHECK(rc == NGX_OK, "synchronous combined 500 must return send_json rc");
+    CHECK(rc == NGX_OK, "synchronous combined 503 must return send_json rc");
     CHECK(l1_calls == 1 && l2_calls == 1,
           "synchronous combined failure must attempt both tiers");
-    check_response(&request, NGX_HTTP_INTERNAL_SERVER_ERROR,
+    check_response(&request, NGX_HTTP_SERVICE_UNAVAILABLE,
                    "{\"purged\":11,\"l1\":\"incomplete\","
-                   "\"l2\":\"unavailable\"}\n",
-                   "combined synchronous failure must send HTTP 500");
+                   "\"l2\":\"unavailable\","
+                   "\"error\":\"l2 unavailable\",\"complete\":false}\n",
+                   "combined synchronous failure must send HTTP 503");
 
     /* Complete L1 + unavailable L2 preserves the established L2-only shape. */
     reset_request(&request, &pool);
@@ -175,12 +178,13 @@ main(void)
     l1_purged = 29;
     l2_result = NGX_ERROR;
     rc = ngx_http_cache_turbo_admin_purge_dispatch(&request, &clcf, &zone);
-    CHECK(rc == NGX_OK, "dispatcher must propagate the L2 500 send result");
+    CHECK(rc == NGX_OK, "dispatcher must propagate the L2 503 send result");
     CHECK(l2_arg_purged == 29 && l2_arg_l1_incomplete == 0,
           "complete L1 state must reach the L2 path unchanged");
-    check_response(&request, NGX_HTTP_INTERNAL_SERVER_ERROR,
-                   "{\"purged\":29,\"l2\":\"unavailable\"}\n",
-                   "L2 unavailability must send HTTP 500");
+    check_response(&request, NGX_HTTP_SERVICE_UNAVAILABLE,
+                   "{\"purged\":29,\"l2\":\"unavailable\","
+                   "\"error\":\"l2 unavailable\",\"complete\":false}\n",
+                   "L2 unavailability must send HTTP 503");
 
     /* Complete async success remains a single 200 from the callback. */
     reset_request(&request, &pool);
@@ -208,7 +212,8 @@ main(void)
     CHECK(rc == NGX_OK && l2_calls == 0,
           "L1-only incomplete purge must stay synchronous");
     check_response(&request, NGX_HTTP_INTERNAL_SERVER_ERROR,
-                   "{\"purged\":17,\"l1\":\"incomplete\"}\n",
+                   "{\"purged\":17,\"l1\":\"incomplete\","
+                   "\"error\":\"purge incomplete\",\"complete\":false}\n",
                    "L1-only residue must preserve its HTTP 500 contract");
 
     reset_request(&request, &pool);

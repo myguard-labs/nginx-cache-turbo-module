@@ -1858,6 +1858,9 @@ typedef ngx_int_t (*ngx_http_cache_turbo_l2_del_reply_pt)(
 ngx_int_t ngx_http_cache_turbo_l2_del_wait(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, u_char *key_hash,
     ngx_http_cache_turbo_l2_del_reply_pt reply, void *data);
+/* cross-site refusal of a state-changing request (admin.c) */
+ngx_uint_t ngx_http_cache_turbo_cross_site(ngx_http_request_t *r);
+ngx_int_t ngx_http_cache_turbo_cross_site_refused(ngx_http_request_t *r);
 ngx_int_t ngx_http_cache_turbo_l2_del_error(ngx_http_request_t *r,
     ngx_int_t rc);
 ngx_int_t ngx_http_cache_turbo_purge_request(ngx_http_request_t *r,

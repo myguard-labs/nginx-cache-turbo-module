@@ -273,6 +273,169 @@ ngx_http_cache_turbo_audit_count(ngx_http_request_t *r, ngx_uint_t count)
 }
 
 
+/* Every reply of an admin location, and of a PURGE, is private to the caller:
+ * a cache in front must not keep it. Added before the access checks, so the
+ * 401/403 of a denied request has it too. Added once, also after an internal
+ * redirect back into an admin location. */
+static ngx_int_t
+ngx_http_cache_turbo_admin_no_store(ngx_http_request_t *r)
+{
+    ngx_list_part_t  *part;
+    ngx_table_elt_t  *h;
+    ngx_uint_t        i;
+
+    for (part = &r->headers_out.headers.part; part != NULL; part = part->next)
+    {
+        h = part->elts;
+        for (i = 0; i < part->nelts; i++) {
+            if (h[i].hash != 0
+                && h[i].key.len == sizeof("Cache-Control") - 1
+                && ngx_strncasecmp(h[i].key.data, (u_char *) "Cache-Control",
+                                   sizeof("Cache-Control") - 1) == 0
+                && h[i].value.len == sizeof("no-store") - 1
+                && ngx_strncmp(h[i].value.data, "no-store",
+                               sizeof("no-store") - 1) == 0)
+            {
+                return NGX_OK;
+            }
+        }
+    }
+
+    h = ngx_list_push(&r->headers_out.headers);
+    if (h == NULL) {
+        return NGX_ERROR;
+    }
+    h->hash = 1;
+#if (nginx_version >= 1023000)
+    h->next = NULL;
+#endif
+    ngx_str_set(&h->key, "Cache-Control");
+    ngx_str_set(&h->value, "no-store");
+
+    return NGX_OK;
+}
+
+
+/* The length of host[:port] without a trailing default port. */
+static size_t
+ngx_http_cache_turbo_authority_len(const u_char *p, size_t len,
+    const char *port)
+{
+    size_t  n = ngx_strlen(port);
+
+    if (len > n && ngx_strncmp(p + len - n, port, n) == 0) {
+        return len - n;
+    }
+
+    return len;
+}
+
+
+/* 1 when the Origin value names another host or port than the request's Host.
+ * "null" and anything that is not scheme://host[:port] is foreign. Only Host
+ * (or the :authority of HTTP/2 and HTTP/3) counts, never X-Forwarded-Host. */
+static ngx_uint_t
+ngx_http_cache_turbo_origin_foreign(ngx_http_request_t *r, ngx_str_t *origin)
+{
+    u_char      *p, *last;
+    size_t       olen, hlen;
+    ngx_str_t    host;
+    const char  *port;
+
+    /* HTTP/3 makes no Host header from :authority, and headers_in.server
+     * has no port, so take the authority itself. */
+    if (r->headers_in.host != NULL) {
+        host = r->headers_in.host->value;
+    } else if (r->host_start != NULL && r->host_end > r->host_start) {
+        host.data = r->host_start;
+        host.len = (size_t) (r->host_end - r->host_start);
+    } else {
+        host = r->headers_in.server;
+    }
+
+    p = origin->data;
+    last = p + origin->len;
+
+    if (origin->len > sizeof("http://") - 1
+        && ngx_strncasecmp(p, (u_char *) "http://", sizeof("http://") - 1) == 0)
+    {
+        p += sizeof("http://") - 1;
+        port = ":80";
+
+    } else if (origin->len > sizeof("https://") - 1
+               && ngx_strncasecmp(p, (u_char *) "https://",
+                                  sizeof("https://") - 1) == 0)
+    {
+        p += sizeof("https://") - 1;
+        port = ":443";
+
+    } else {
+        return 1;
+    }
+
+    olen = ngx_http_cache_turbo_authority_len(p, (size_t) (last - p),
+                                              port);
+    hlen = ngx_http_cache_turbo_authority_len(host.data, host.len, port);
+
+    return olen != hlen || ngx_strncasecmp(p, host.data, olen) != 0;
+}
+
+
+/* 1 when a browser says another website sent this request: Sec-Fetch-Site
+ * cross-site or same-site, or an Origin of another host. curl, scripts and
+ * server-side plugins send neither. */
+ngx_uint_t
+ngx_http_cache_turbo_cross_site(ngx_http_request_t *r)
+{
+    ngx_list_part_t  *part;
+    ngx_table_elt_t  *h;
+    ngx_uint_t        i;
+
+    for (part = &r->headers_in.headers.part; part != NULL; part = part->next) {
+        h = part->elts;
+        for (i = 0; i < part->nelts; i++) {
+            if (h[i].key.len == sizeof("Origin") - 1
+                && ngx_strncasecmp(h[i].key.data, (u_char *) "Origin",
+                                   sizeof("Origin") - 1) == 0)
+            {
+                if (ngx_http_cache_turbo_origin_foreign(r, &h[i].value)) {
+                    return 1;
+                }
+
+            } else if (h[i].key.len == sizeof("Sec-Fetch-Site") - 1
+                       && ngx_strncasecmp(h[i].key.data,
+                              (u_char *) "Sec-Fetch-Site",
+                              sizeof("Sec-Fetch-Site") - 1) == 0
+                       && ((h[i].value.len == sizeof("cross-site") - 1
+                            && ngx_strncasecmp(h[i].value.data,
+                                   (u_char *) "cross-site",
+                                   sizeof("cross-site") - 1) == 0)
+                           || (h[i].value.len == sizeof("same-site") - 1
+                               && ngx_strncasecmp(h[i].value.data,
+                                      (u_char *) "same-site",
+                                      sizeof("same-site") - 1) == 0)))
+            {
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
+
+/* The 403 of a state-changing request sent by another website. */
+ngx_int_t
+ngx_http_cache_turbo_cross_site_refused(ngx_http_request_t *r)
+{
+    ngx_str_t  body;
+
+    ngx_str_set(&body,
+        "{\"error\":\"cross-site request refused\",\"complete\":false}\n");
+    return ngx_http_cache_turbo_send_json(r, NGX_HTTP_FORBIDDEN, &body);
+}
+
+
 /* PREACCESS arm. An ACCESS-phase denial (allow/deny, auth_basic,
  * auth_request) finalizes the request before the admin content handler or
  * the PURGE precontent handler runs, so the record is armed here, after
@@ -296,9 +459,7 @@ ngx_http_cache_turbo_audit_preaccess_handler(ngx_http_request_t *r)
     }
 
     if (clcf->admin) {
-        if (clcf->admin_zone == NULL
-            || (r->method & (NGX_HTTP_GET|NGX_HTTP_HEAD)))
-        {
+        if (clcf->admin_zone == NULL) {
             return NGX_DECLINED;
         }
 
@@ -307,6 +468,14 @@ ngx_http_cache_turbo_audit_preaccess_handler(ngx_http_request_t *r)
                || ngx_strncmp(r->method_name.data, "PURGE",
                               sizeof("PURGE") - 1) != 0)
     {
+        return NGX_DECLINED;
+    }
+
+    if (ngx_http_cache_turbo_admin_no_store(r) != NGX_OK) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    if (clcf->admin && (r->method & (NGX_HTTP_GET|NGX_HTTP_HEAD))) {
         return NGX_DECLINED;
     }
 
@@ -346,15 +515,27 @@ ngx_http_cache_turbo_all_purge_reply(ngx_http_request_t *r,
     ngx_str_t    body;
     ngx_uint_t   status;
 
-    status = (ap->l1_incomplete || l2_state != NULL)
-             ? NGX_HTTP_INTERNAL_SERVER_ERROR : NGX_HTTP_OK;
+    /* L2 down is 503 as on every verb. "unsupported" is not a failure of
+     * this request: the reply stays 200 and says "complete":false. */
+    if (l2_state != NULL && ngx_strcmp(l2_state, "unavailable") == 0) {
+        status = NGX_HTTP_SERVICE_UNAVAILABLE;
+    } else if (ap->l1_incomplete
+               || (l2_state != NULL
+                   && ngx_strcmp(l2_state, "unsupported") != 0))
+    {
+        status = NGX_HTTP_INTERNAL_SERVER_ERROR;
+    } else {
+        status = NGX_HTTP_OK;
+    }
 
     p = ngx_pnalloc(r->pool,
                     sizeof("{\"purged\":4294967295,"
                            "\"l1\":\"incomplete\","
                            "\"l2\":\"unavailable\",\"reason\":\"page-cap\","
                            "\"scan_pages\":4294967295,"
-                           "\"scan_pool_blocks\":4294967295}\n"));
+                           "\"scan_pool_blocks\":4294967295,"
+                           "\"error\":\"purge incomplete\","
+                           "\"complete\":false}\n"));
     if (p == NULL) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
@@ -385,6 +566,14 @@ ngx_http_cache_turbo_all_purge_reply(ngx_http_request_t *r,
 #else
     (void) walk;
 #endif
+    if (status == NGX_HTTP_SERVICE_UNAVAILABLE) {
+        p = ngx_sprintf(p, ",\"error\":\"l2 unavailable\"");
+    } else if (status != NGX_HTTP_OK) {
+        p = ngx_sprintf(p, ",\"error\":\"purge incomplete\"");
+    }
+    if (status != NGX_HTTP_OK || l2_state != NULL) {
+        p = ngx_sprintf(p, ",\"complete\":false");
+    }
     p = ngx_sprintf(p, "}\n");
     body.len = p - body.data;
 
@@ -497,13 +686,15 @@ ngx_http_cache_turbo_admin_purge_all(ngx_http_request_t *r,
                                                      NULL, NULL);
     }
 
-    if (l1_incomplete) {
+    /* An L2 without a keyspace walk (memcached) keeps its objects. */
+    if (l1_incomplete || clcf->backend) {
         ngx_http_cache_turbo_allpurge_t  ap;
 
         ap.purged = *purged;
-        ap.l1_incomplete = 1;
+        ap.l1_incomplete = l1_incomplete;
         *responded = 1;
-        return ngx_http_cache_turbo_all_purge_reply(r, &ap, NULL, NULL, NULL);
+        return ngx_http_cache_turbo_all_purge_reply(r, &ap,
+                   clcf->backend ? "unsupported" : NULL, NULL, NULL);
     }
 
     return NGX_OK;
@@ -566,6 +757,14 @@ ngx_http_cache_turbo_admin_purge_key(ngx_http_request_t *r,
     uint32_t     hash;
     ngx_int_t    rc = NGX_OK;
     ngx_uint_t  *purged;
+
+    if (arg->len == 0) {
+        ngx_str_t  body;
+
+        ngx_str_set(&body,
+            "{\"error\":\"invalid key: empty\",\"complete\":false}\n");
+        return ngx_http_cache_turbo_send_json(r, NGX_HTTP_BAD_REQUEST, &body);
+    }
 
     /* SEC-2: must match build_key's digest so ?key=<rendered key>
      * resolves to the same slot, so the key text is escaped as it is there. */
@@ -630,7 +829,8 @@ ngx_http_cache_turbo_admin_purge_tag(ngx_http_request_t *r,
 
     if (clcf->backend == NULL || clcf->backend->purge_tag == NULL) {
         ngx_str_set(&body,
-            "{\"error\":\"tag purge requires cache_turbo_redis\"}\n");
+            "{\"error\":\"tag purge requires cache_turbo_redis\","
+            "\"complete\":false}\n");
         return ngx_http_cache_turbo_send_json(r,
                    NGX_HTTP_BAD_REQUEST, &body);
     }
@@ -646,7 +846,7 @@ ngx_http_cache_turbo_admin_purge_tag(ngx_http_request_t *r,
     if (arg->len == 0 || arg->len > NGX_HTTP_CACHE_TURBO_MAX_TAG_LEN) {
         ngx_str_set(&body,
             "{\"error\":\"invalid tag: empty or too long "
-            "(max 128 bytes)\"}\n");
+            "(max 128 bytes)\",\"complete\":false}\n");
         return ngx_http_cache_turbo_send_json(r,
                    NGX_HTTP_BAD_REQUEST, &body);
     }
@@ -658,7 +858,7 @@ ngx_http_cache_turbo_admin_purge_tag(ngx_http_request_t *r,
         {
             ngx_str_set(&body,
                 "{\"error\":\"invalid tag: contains a "
-                "space/tab/comma/CR/LF\"}\n");
+                "space/tab/comma/CR/LF\",\"complete\":false}\n");
             return ngx_http_cache_turbo_send_json(r,
                        NGX_HTTP_BAD_REQUEST, &body);
         }
@@ -736,8 +936,9 @@ ngx_http_cache_turbo_admin_purge_tag(ngx_http_request_t *r,
     }
 
     ngx_str_set(&body,
-        "{\"error\":\"tag purge backend unavailable\"}\n");
-    return ngx_http_cache_turbo_send_json(r, NGX_HTTP_BAD_GATEWAY,
+        "{\"purged\":0,\"l2\":\"unavailable\","
+        "\"error\":\"tag purge backend unavailable\",\"complete\":false}\n");
+    return ngx_http_cache_turbo_send_json(r, NGX_HTTP_SERVICE_UNAVAILABLE,
                &body);
 }
 
@@ -798,6 +999,12 @@ ngx_http_cache_turbo_admin_purge_dispatch(ngx_http_request_t *r,
          * how many warm subrequests were fired, not how many actually
          * stored. Sends its own JSON, so return its rc directly. */
         ngx_http_cache_turbo_audit_action(r, NGX_HTTP_CACHE_TURBO_AUDIT_WARM);
+        if (arg.len == 0) {
+            ngx_str_set(&body,
+                "{\"error\":\"invalid url: empty\",\"complete\":false}\n");
+            return ngx_http_cache_turbo_send_json(r, NGX_HTTP_BAD_REQUEST,
+                       &body);
+        }
         return ngx_http_cache_turbo_warm(r, &arg, clcf->warm_max, 1);
 
     } else if (r->args.len
@@ -810,12 +1017,20 @@ ngx_http_cache_turbo_admin_purge_dispatch(ngx_http_request_t *r,
          * see the FILE_MAX_SIZE/LINE_MAX_LEN comment above. */
         ngx_http_cache_turbo_audit_action(r,
                                           NGX_HTTP_CACHE_TURBO_AUDIT_WARM_FILE);
+        if (arg.len == 0) {
+            ngx_str_set(&body,
+                "{\"error\":\"invalid url_file: empty\","
+                "\"complete\":false}\n");
+            return ngx_http_cache_turbo_send_json(r, NGX_HTTP_BAD_REQUEST,
+                       &body);
+        }
         return ngx_http_cache_turbo_warm_file(r, &arg, clcf->warm_max);
 
     } else {
         ngx_str_set(&body,
             "{\"error\":\"specify ?all=1, ?key=<string>, ?tag=<name>, "
-            "?url=<path[,path...]> or ?url_file=<path>\"}\n");
+            "?url=<path[,path...]>, ?url_file=<path> or "
+            "?action=autotune&value=1\",\"complete\":false}\n");
         return ngx_http_cache_turbo_send_json(r, NGX_HTTP_BAD_REQUEST,
                    &body);
     }
@@ -1083,7 +1298,12 @@ ngx_http_cache_turbo_admin_stats_dispatch(ngx_http_request_t *r,
 
     format = ngx_http_cache_turbo_admin_stats_select(r, &escaping);
     if (format == CT_STATS_INVALID_QUERY) {
-        return NGX_HTTP_BAD_REQUEST;
+        ngx_str_t  body;
+
+        ngx_str_set(&body,
+            "{\"error\":\"invalid stats query (format=json or prometheus)\","
+            "\"complete\":false}\n");
+        return ngx_http_cache_turbo_send_json(r, NGX_HTTP_BAD_REQUEST, &body);
     }
     if (force_autotune) {
         ngx_http_cache_turbo_autotune_force(z);
@@ -1148,6 +1368,12 @@ ngx_http_cache_turbo_admin_handler(ngx_http_request_t *r)
         return ngx_http_cache_turbo_admin_stats_dispatch(r, clcf, z, 0);
     }
 
+    if ((r->method & (NGX_HTTP_POST|NGX_HTTP_PUT|NGX_HTTP_DELETE))
+        && ngx_http_cache_turbo_cross_site(r))
+    {
+        return ngx_http_cache_turbo_cross_site_refused(r);
+    }
+
     if ((r->method & NGX_HTTP_POST)
         && r->args.len
         && ngx_http_arg(r, (u_char *) "action", 6, &arg) == NGX_OK
@@ -1162,7 +1388,7 @@ ngx_http_cache_turbo_admin_handler(ngx_http_request_t *r)
         /* stats_dispatch answers 400 only for an invalid stats query, before
          * it forces the autotune; every other outcome applied it. */
         ngx_http_cache_turbo_audit_count(r,
-            (ngx_uint_t) (drc != NGX_HTTP_BAD_REQUEST));
+            (ngx_uint_t) (r->headers_out.status != NGX_HTTP_BAD_REQUEST));
         return drc;
     }
 
@@ -1261,7 +1487,7 @@ ngx_http_cache_turbo_warm(ngx_http_request_t *r, ngx_str_t *urls,
 {
     u_char     *p, *last, *sep, *raw_end, *q, *dst, *s;
     ngx_int_t   rc;
-    ngx_uint_t  warmed = 0, posted = 0;
+    ngx_uint_t  warmed = 0, posted = 0, skipped = 0, truncated = 0, before;
 
     ngx_str_t   uri, args, body;
     u_char     *out;
@@ -1279,7 +1505,8 @@ ngx_http_cache_turbo_warm(ngx_http_request_t *r, ngx_str_t *urls,
             sep = last;
         }
 
-        if (sep > p) {
+        if (sep > p && !(sep == p + 1 && *p == '\r')) {
+            before = warmed;
             uri.data = p;
             uri.len = sep - p;
 
@@ -1364,23 +1591,47 @@ ngx_http_cache_turbo_warm(ngx_http_request_t *r, ngx_str_t *urls,
                     }
                 }
             }
+
+            if (warmed == before) {
+                skipped++;
+            }
         }
 
         /* `sep == last` means this was the final unterminated entry. Do not
          * form `last + 1`: the scan is complete and that pointer is outside
          * the buffer's one-past boundary. */
         if (sep == last) {
+            p = last;
             break;
         }
         p = sep + 1;
     }
 
-    out = ngx_pnalloc(r->pool, sizeof("{\"warmed\":4294967295}\n"));
+    /* cut at warm_max: anything but separators left unread */
+    for ( /* void */ ; p < last; p++) {
+        if (*p != '\n' && *p != '\r' && !(split_commas && *p == ',')) {
+            truncated = 1;
+            break;
+        }
+    }
+
+    out = ngx_pnalloc(r->pool,
+              sizeof("{\"warmed\":4294967295,\"skipped\":4294967295,"
+                     "\"truncated\":false,\"complete\":false}\n"));
     if (out == NULL) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
     body.data = out;
-    body.len = ngx_sprintf(out, "{\"warmed\":%ui}\n", warmed) - out;
+    if (skipped == 0 && !truncated) {
+        body.len = (size_t) (ngx_sprintf(out, "{\"warmed\":%ui}\n", warmed)
+                             - out);
+    } else {
+        body.len = (size_t) (ngx_sprintf(out,
+                                 "{\"warmed\":%ui,\"skipped\":%ui,"
+                                 "\"truncated\":%s,\"complete\":false}\n",
+                                 warmed, skipped, truncated ? "true" : "false")
+                             - out);
+    }
     return ngx_http_cache_turbo_send_json(r, NGX_HTTP_OK, &body);
 }
 
@@ -1407,7 +1658,7 @@ ngx_http_cache_turbo_warm_file_finish(ngx_http_request_t *r, ngx_str_t *list,
             {
                 ngx_str_set(&body,
                     "{\"error\":\"warm url_file: a line exceeds the "
-                    "length limit\"}\n");
+                    "length limit\",\"complete\":false}\n");
                 return ngx_http_cache_turbo_send_json(r,
                            NGX_HTTP_INTERNAL_SERVER_ERROR, &body);
             }
@@ -1421,7 +1672,7 @@ ngx_http_cache_turbo_warm_file_finish(ngx_http_request_t *r, ngx_str_t *list,
     {
         ngx_str_set(&body,
             "{\"error\":\"warm url_file: a line exceeds the "
-            "length limit\"}\n");
+            "length limit\",\"complete\":false}\n");
         return ngx_http_cache_turbo_send_json(r,
                    NGX_HTTP_INTERNAL_SERVER_ERROR, &body);
     }
@@ -1441,7 +1692,7 @@ ngx_http_cache_turbo_warm_file_prereq_error(ngx_http_request_t *r)
         "and an available/default thread pool");
     ngx_str_set(&body,
         "{\"error\":\"warm url_file: nginx must be built with --with-threads "
-        "and have an available/default thread pool\"}\n");
+        "and have an available/default thread pool\",\"complete\":false}\n");
     return ngx_http_cache_turbo_send_json(r, NGX_HTTP_INTERNAL_SERVER_ERROR,
                &body);
 }
@@ -1455,7 +1706,7 @@ ngx_http_cache_turbo_warm_file_read_error(ngx_http_request_t *r)
 
     ngx_str_set(&body,
         "{\"error\":\"warm url_file: unreadable, not a regular file, "
-        "or over the size limit\"}\n");
+        "or over the size limit\",\"complete\":false}\n");
     return ngx_http_cache_turbo_send_json(r, NGX_HTTP_INTERNAL_SERVER_ERROR,
                &body);
 }
@@ -1471,7 +1722,7 @@ ngx_http_cache_turbo_warm_file_disabled_error(ngx_http_request_t *r)
         "cache_turbo: warm url_file refused: cache_turbo_warm_dir is not set");
     ngx_str_set(&body,
         "{\"error\":\"warm url_file: disabled (cache_turbo_warm_dir not "
-        "set)\"}\n");
+        "set)\",\"complete\":false}\n");
     return ngx_http_cache_turbo_send_json(r, NGX_HTTP_FORBIDDEN, &body);
 }
 
@@ -1487,7 +1738,7 @@ ngx_http_cache_turbo_warm_file_confine_error(ngx_http_request_t *r,
     ngx_str_set(&body,
         "{\"error\":\"warm url_file: path must be relative to "
         "cache_turbo_warm_dir, without .. components, control bytes, "
-        "malformed %-escapes, symlinks or hard links\"}\n");
+        "malformed %-escapes, symlinks or hard links\",\"complete\":false}\n");
     return ngx_http_cache_turbo_send_json(r, NGX_HTTP_FORBIDDEN, &body);
 }
 
@@ -1615,7 +1866,7 @@ ngx_http_cache_turbo_warm_file_schedule_error(ngx_http_request_t *r)
         "cache_turbo: warm url_file thread-pool task could not be scheduled");
     ngx_str_set(&body,
         "{\"error\":\"warm url_file: thread-pool task could not be "
-        "scheduled\"}\n");
+        "scheduled\",\"complete\":false}\n");
     return ngx_http_cache_turbo_send_json(r, NGX_HTTP_INTERNAL_SERVER_ERROR,
                &body);
 }

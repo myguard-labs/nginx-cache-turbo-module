@@ -451,10 +451,12 @@ static void dispatch_cases(void)
     for (force = 0; force <= 1; force++) {
         reset(&r, out); r.args = str("action=autotune&value=1&format=bad");
         CHECK("query-before-side-effects", ngx_http_cache_turbo_admin_stats_dispatch(
-              &r, &conf, &z, force) == 400 && snapshots == 0 && forces == 0 && sends == 0);
+              &r, &conf, &z, force) == 200 && r.headers_out.status == 400
+              && snapshots == 0 && forces == 0 && sends == 1);
         reset(&r, out); r.args = str("format=json&format=json");
         CHECK("query-duplicate-before-side-effects", ngx_http_cache_turbo_admin_stats_dispatch(
-              &r, &conf, &z, force) == 400 && snapshots == 0 && forces == 0 && sends == 0);
+              &r, &conf, &z, force) == 200 && r.headers_out.status == 400
+              && snapshots == 0 && forces == 0 && sends == 1);
         for (format = 0; format < 3; format++) {
             reset(&r, out); r.args = str(queries[format]);
             input = header("Accept", "application/openmetrics-text");

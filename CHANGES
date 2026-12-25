@@ -10,6 +10,30 @@ Changes with the nginx-cache-turbo-module (unreleased)
        so such requests get other cache keys than before and are fetched again
        once.
 
+    *) Change: the admin endpoint and PURGE answer one condition the same way.
+       A failed or partial reply is JSON with "complete":false. When the L2
+       cache is down, ?all=1 answers 503 instead of 500, and ?tag= answers
+       503 instead of 502, or instead of 500 when nothing could be read. An
+       empty ?key= or ?url= answers 400 instead of 200, and an empty
+       ?url_file= 400 instead of 403. An invalid ?format= answers 400 with a
+       JSON body, so "error_page 400" no longer applies to it. A warm request
+       with entries skipped or cut at cache_turbo_warm_max says so with
+       "skipped", "truncated" and "complete":false.
+
+    *) Change: every admin and PURGE reply has "Cache-Control: no-store".
+
+    *) Change: POST, PUT, DELETE and PURGE sent by another website, seen by
+       Sec-Fetch-Site or Origin, are refused with 403. Requests without these
+       headers work as before. A proxy that rewrites Host must pass it
+       unchanged or remove Origin.
+
+    *) Bugfix: PURGE with auto-Vary answered {"purged":0} after it had removed
+       the page. "purged":N now counts the base entry.
+
+    *) Bugfix: ?all=1 with a memcached L2 answered a plain 200 although the L2
+       entries stayed. The reply now has "l2":"unsupported" and
+       "complete":false.
+
     *) Bugfix: the circuit breaker did not see a backend's answer when
        error_page or X-Accel-Redirect took it. A failing backend with an
        error page did not open the breaker. When the breaker was testing the

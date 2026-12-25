@@ -634,6 +634,10 @@ static struct { void *log; }  ngx_cycle_stub;
  * always-fails behaviour every earlier test was written against. */
 static int  ngx_test_rotation_ok;
 
+/* Page rotations tried by sscan_advance. scan_pages counts pages READ, so this
+ * is what tells whether a walk went on. */
+static int  ngx_test_rotation_calls;
+
 static ngx_buf_t *
 ngx_http_cache_turbo_redis_sscan_cmd(ngx_pool_t *pool, ngx_str_t *tagkey,
     ngx_str_t *cursor)
@@ -652,6 +656,8 @@ ngx_create_pool(size_t size, void *log)
 
     (void) size;
     (void) log;
+
+    ngx_test_rotation_calls++;
 
     return ngx_test_rotation_ok ? &rotated : NULL;
 }

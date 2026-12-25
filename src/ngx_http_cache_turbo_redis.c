@@ -4367,8 +4367,8 @@ ngx_http_cache_turbo_redis_parse_scan(ngx_http_cache_turbo_redis_op_t *op,
  * send the next SCAN. read_scan calls this directly when the page held no keys;
  * sscan_resume calls it once Redis has confirmed the page's UNLINK.
  *
- * sscan_advance is the same step for the tag walk, which sends another command
- * and counts its pages there. read_scan counts this walk's pages, because a
+ * sscan_advance is the same step for the tag walk, which sends another command.
+ * Both walks count a page where it is read (read_scan, read_sscan), because a
  * page whose UNLINK fails counts too.
  *
  * `cursor` may point into op->rbuf: scan_cmd copies it before the buffer goes.
@@ -4968,8 +4968,6 @@ ngx_http_cache_turbo_redis_sscan_advance(
     }
 #endif
 
-    op->scan_pages++;
-
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
     && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
     /* Same page-boundary hold as read_scan, and placed BEFORE the
@@ -5284,6 +5282,12 @@ ngx_http_cache_turbo_redis_read_sscan(ngx_event_t *rev)
             return;
         }
 
+        /* This page was read, so it counts even when it cannot be dropped, as
+         * in read_scan. With 0 pages tag_purge_complete() reports "unavailable"
+         * (nothing could be read), which is wrong for a walk that stopped
+         * here. */
+        op->scan_pages++;
+
         /* Drop this page NOW. walk == NULL marks it a page delivery: the
          * callback purges and returns NGX_DONE without touching the response.
          * Members point into op->rbuf and must not outlive this call, exactly
@@ -5312,7 +5316,7 @@ ngx_http_cache_turbo_redis_read_sscan(ngx_event_t *rev)
                 ngx_log_error(NGX_LOG_ERR, c->log, 0,
                               "cache_turbo: L2 tag purge abandoned at SSCAN "
                               "page %ui: could not drop the page; purge is "
-                              "INCOMPLETE", op->scan_pages + 1);
+                              "INCOMPLETE", op->scan_pages);
                 ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
                 return;
             }
@@ -5341,7 +5345,7 @@ ngx_http_cache_turbo_redis_read_sscan(ngx_event_t *rev)
                                   "cache_turbo: L2 tag purge abandoned at "
                                   "SSCAN page %ui: the page callback parked "
                                   "the walk without suspending it; purge is "
-                                  "INCOMPLETE", op->scan_pages + 1);
+                                  "INCOMPLETE", op->scan_pages);
                     op->scan_status = NGX_ERROR;
                     ngx_http_cache_turbo_redis_walk_finish(op, NULL, 0);
                     return;

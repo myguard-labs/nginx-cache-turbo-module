@@ -269,28 +269,31 @@ typedef struct {
     ngx_connection_t  *connection;
 } ngx_http_request_t;
 
-/* ---- ngx_sprintf: the single "%ui" conversion warm() uses ---------------- */
+/* ---- ngx_sprintf: the "%ui" and "%s" conversions warm() uses ------------- */
 
 /* Unbounded on purpose (like the real one): the exact-sized destination makes
  * ASan report a reply that outgrows its allocation. */
 static u_char *
-ngx_sprintf(u_char *buf, const char *fmt, ngx_uint_t v)
+ngx_sprintf(u_char *buf, const char *fmt, ...)
 {
-    char    f[64];
-    size_t  n = strlen(fmt), i, o = 0;
+    va_list  ap;
+    u_char  *p = buf;
 
-    for (i = 0; i < n && o + 4 < sizeof(f); i++) {
-        if (fmt[i] == '%' && fmt[i + 1] == 'u' && fmt[i + 2] == 'i') {
-            f[o++] = '%';
-            f[o++] = 'l';
-            f[o++] = 'u';
-            i += 2;
+    va_start(ap, fmt);
+    while (*fmt) {
+        if (fmt[0] == '%' && fmt[1] == 'u' && fmt[2] == 'i') {
+            p += sprintf((char *) p, "%lu",
+                         (unsigned long) va_arg(ap, ngx_uint_t));
+            fmt += 3;
+        } else if (fmt[0] == '%' && fmt[1] == 's') {
+            p += sprintf((char *) p, "%s", va_arg(ap, const char *));
+            fmt += 2;
         } else {
-            f[o++] = fmt[i];
+            *p++ = (u_char) *fmt++;
         }
     }
-    f[o] = '\0';
-    return buf + sprintf((char *) buf, f, (unsigned long) v);
+    va_end(ap);
+    return p;
 }
 
 /* ---- out-of-slice collaborators: recorders ------------------------------- */

@@ -170,9 +170,11 @@ ngx_http_cache_turbo_l2_del_error(ngx_http_request_t *r, ngx_int_t rc)
     ngx_str_t  body;
 
     if (rc == NGX_DECLINED) {
-        ngx_str_set(&body, "{\"error\":\"l2 delete not sent\"}\n");
+        ngx_str_set(&body,
+            "{\"error\":\"l2 delete not sent\",\"complete\":false}\n");
     } else {
-        ngx_str_set(&body, "{\"error\":\"l2 delete failed\"}\n");
+        ngx_str_set(&body,
+            "{\"error\":\"l2 delete failed\",\"complete\":false}\n");
     }
 
     return ngx_http_cache_turbo_send_json(r, NGX_HTTP_SERVICE_UNAVAILABLE,
@@ -268,6 +270,8 @@ ngx_http_cache_turbo_purge_auto_vary(ngx_http_request_t *r,
         tp->zone = z;
         tp->is_auto_vary = 1;
         tp->base_failed = base_failed;
+        /* the base entry just dropped from L1 counts in the reply too */
+        tp->purged = *purged;
 
         /* c-1: snapshot the outstanding-drop gap before launching SSCAN.
          * varidx_drops counts every index write ever dropped before the
@@ -467,7 +471,18 @@ ngx_http_cache_turbo_purge_finish(ngx_http_request_t *r, void *data,
     }
 
     if (rc == NGX_HTTP_INTERNAL_SERVER_ERROR) {
-        ngx_str_set(&body, "{\"l2\":\"incomplete\"}\n");
+        p = ngx_pnalloc(r->pool,
+                sizeof("{\"purged\":4294967295,\"l2\":\"incomplete\","
+                       "\"error\":\"purge incomplete\",\"complete\":false}\n"));
+        if (p == NULL) {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+        body.data = p;
+        body.len = (size_t) (ngx_sprintf(p,
+                                 "{\"purged\":%ui,\"l2\":\"incomplete\","
+                                 "\"error\":\"purge incomplete\","
+                                 "\"complete\":false}\n",
+                                 st->purged) - p);
         return ngx_http_cache_turbo_send_json(r,
                    NGX_HTTP_INTERNAL_SERVER_ERROR, &body);
     }
@@ -503,6 +518,12 @@ ngx_http_cache_turbo_purge_request(ngx_http_request_t *r,
     drc = ngx_http_discard_request_body(r);
     if (drc != NGX_OK) {
         return drc;
+    }
+
+    if (ngx_http_cache_turbo_cross_site(r)) {
+        drc = ngx_http_cache_turbo_cross_site_refused(r);
+        ngx_http_finalize_request(r, drc);
+        return NGX_DONE;
     }
 
     /* Not attached to the request: that would run the cache's header filter on
@@ -1172,16 +1193,30 @@ ngx_http_cache_turbo_tag_purge_complete(ngx_http_request_t *r, void *data,
     ngx_http_cache_turbo_audit_count(r, tp->purged);
 
     if (walk == NULL || walk->status != NGX_OK || tp->base_failed) {
+        /* A ?tag= walk that read no page is "L2 down": 503, as on every verb.
+         * An auto-Vary PURGE stays 500 "incomplete": its base delete is
+         * already sent. */
+        ngx_uint_t  down = !tp->is_auto_vary
+                           && (walk == NULL || walk->pages == 0);
+
         p = ngx_pnalloc(r->pool,
-                sizeof("{\"purged\":4294967295,\"l2\":\"incomplete\"}\n"));
+                sizeof("{\"purged\":4294967295,\"l2\":\"unavailable\","
+                       "\"error\":\"purge incomplete\",\"complete\":false}\n"));
         if (p == NULL) {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
         body.data = p;
-        body.len = ngx_sprintf(p, "{\"purged\":%ui,\"l2\":\"incomplete\"}\n",
-                               tp->purged) - p;
-        return ngx_http_cache_turbo_send_json(
-                    r, NGX_HTTP_INTERNAL_SERVER_ERROR, &body);
+        body.len = (size_t) (ngx_sprintf(p,
+                                 "{\"purged\":%ui,\"l2\":\"%s\","
+                                 "\"error\":\"%s\",\"complete\":false}\n",
+                                 tp->purged,
+                                 down ? "unavailable" : "incomplete",
+                                 down ? "l2 unavailable" : "purge incomplete")
+                             - p);
+        return ngx_http_cache_turbo_send_json(r,
+                   down ? NGX_HTTP_SERVICE_UNAVAILABLE
+                        : NGX_HTTP_INTERNAL_SERVER_ERROR,
+                   &body);
     }
 
     /* Complete walk: NOTHING to delete here. Every page SREMs its own members,

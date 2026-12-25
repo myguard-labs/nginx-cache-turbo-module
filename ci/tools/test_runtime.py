@@ -852,6 +852,7 @@ def run_all(ng: Nginx, origin: Origin,
             # are the expensive pair (3000 / 2200 members).
             test_l2_tag_purge_sscan_empty_set(ng, redis)
             test_l2_tag_purge_sscan_unlink_reply_failure_keeps_tag(ng, redis)
+            test_l2_tag_purge_sscan_first_page_unlink_failure_is_incomplete(ng, redis)
             test_l2_tag_purge_sscan_unlink_failure_on_a_later_page(ng, redis)
             test_l2_tag_purge_sscan_suspension_disarms_the_read_timer(ng, redis)
             # HG-FOR-CONTROL-AUDIT-L2: one audit line per parked L2 walk
@@ -946,6 +947,7 @@ def run_all(ng: Nginx, origin: Origin,
             test_all_purge_reports_l2_unavailable_when_backend_is_down(ng, redis)
             test_purge_all_escapes_redis_prefix_glob(ng, redis)
             test_admin_purge_key_l2_failure_redis(ng, origin, redis)
+            test_admin_reply_table(ng, origin, redis)
             test_purge_l2_refused_redis(ng, origin, redis)
             test_purge_l2_down(ng, origin)
             test_purge_l2_late_answer(ng, origin, redis)
@@ -976,6 +978,7 @@ def run_all(ng: Nginx, origin: Origin,
         if mc is not None:
             test_l2_memcached_write_through(ng, origin, mc)        # v13
             test_admin_purge_key_l2_failure_memcached(ng, origin, mc)
+            test_admin_reply_table_memcached(ng, origin, mc)
             test_purge_l2_refused_memcached(ng, origin)
             test_l2_abort_memcached_get_parks(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF
             test_l2_abort_memcached_get_http1_rst_before(ng, origin, mc)  # CT-RESUME-FINALIZE-UAF

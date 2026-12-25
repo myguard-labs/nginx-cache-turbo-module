@@ -19,6 +19,7 @@ typedef unsigned char  u_char;
 #define NGX_DECLINED                       -5
 #define NGX_DONE                           -4
 #define NGX_HTTP_OK                       200
+#define NGX_HTTP_FORBIDDEN 403
 #define NGX_HTTP_SERVICE_UNAVAILABLE      503
 #define NGX_HTTP_INTERNAL_SERVER_ERROR    500
 #define NGX_LOG_ERR                         3
@@ -170,7 +171,8 @@ typedef struct {
 } ngx_http_cache_turbo_tagpurge_t;
 
 struct ngx_http_cache_turbo_redis_walk_s {
-    ngx_int_t  status;
+    ngx_int_t   status;
+    ngx_uint_t  pages;
 };
 
 static int     ngx_test_digest_call;
@@ -393,17 +395,26 @@ ngx_http_cache_turbo_build_key(ngx_http_request_t *r,
 static u_char *
 ngx_sprintf(u_char *buf, const char *fmt, ...)
 {
-    va_list      ap;
-    ngx_uint_t   purged;
-    const char  *tail = strstr(fmt, "%ui");
-    int          n;
+    va_list  ap;
+    char     xlat[160];
+    size_t   i, o = 0;
+    int      n;
+
+    /* the extracted code uses %ui and %s only; %ui becomes %lu */
+    for (i = 0; fmt[i] != '\0' && o + 4 < sizeof(xlat); i++) {
+        if (strncmp(fmt + i, "%ui", 3) == 0) {
+            memcpy(xlat + o, "%lu", 3);
+            o += 3;
+            i += 2;
+        } else {
+            xlat[o++] = fmt[i];
+        }
+    }
+    xlat[o] = '\0';
 
     va_start(ap, fmt);
-    purged = va_arg(ap, ngx_uint_t);
+    n = vsnprintf((char *) buf, 128, xlat, ap);
     va_end(ap);
-    /* every format of the extracted code is {"purged":%ui<tail> */
-    n = snprintf((char *) buf, 64, "{\"purged\":%lu%s",
-                 (unsigned long) purged, tail != NULL ? tail + 3 : "");
     return buf + n;
 }
 
@@ -424,6 +435,21 @@ ngx_http_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
     r->finalized_rc = rc;
     /* the real one installs its own handlers */
     r->write_event_handler = NULL;
+}
+
+/* the cross-site rule is tested at runtime; here every request is local */
+static ngx_uint_t
+ngx_http_cache_turbo_cross_site(ngx_http_request_t *r)
+{
+    (void) r;
+    return 0;
+}
+
+static ngx_int_t
+ngx_http_cache_turbo_cross_site_refused(ngx_http_request_t *r)
+{
+    (void) r;
+    return NGX_HTTP_FORBIDDEN;
 }
 
 static void

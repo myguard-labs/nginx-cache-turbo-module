@@ -159,6 +159,7 @@ reset_observations(void)
     ngx_test_add_event_calls = 0;
     ngx_test_add_event_result = NGX_OK;
     ngx_test_rotation_ok = 0;
+    ngx_test_rotation_calls = 0;
     ngx_test_redis_parse_cursor = NULL;
     ngx_test_redis_parse_members = NULL;
     ngx_test_redis_parse_nmembers = 0;
@@ -239,7 +240,7 @@ test_warm_prerequisite_error(void)
 {
     static const char body[] =
         "{\"error\":\"warm url_file: nginx must be built with --with-threads "
-        "and have an available/default thread pool\"}\n";
+        "and have an available/default thread pool\",\"complete\":false}\n";
     static const char log_format[] =
         "cache_turbo: warm url_file requires nginx built with --with-threads "
         "and an available/default thread pool";
@@ -280,7 +281,7 @@ test_warm_schedule_error(void)
 {
     static const char body[] =
         "{\"error\":\"warm url_file: thread-pool task could not be "
-        "scheduled\"}\n";
+        "scheduled\",\"complete\":false}\n";
     static const char log_format[] =
         "cache_turbo: warm url_file thread-pool task could not be scheduled";
     ngx_connection_t   connection;
@@ -319,7 +320,7 @@ test_warm_disabled_error(void)
 {
     static const char body[] =
         "{\"error\":\"warm url_file: disabled (cache_turbo_warm_dir not "
-        "set)\"}\n";
+        "set)\",\"complete\":false}\n";
     static const char log_format[] =
         "cache_turbo: warm url_file refused: cache_turbo_warm_dir is not set";
     ngx_connection_t   connection;
@@ -865,6 +866,8 @@ test_redis_sscan_resume_rearms_read_event(void)
 
     CHECK(op.suspended == 1,
           "the page callback must have suspended the walk");
+    CHECK(op.scan_pages == 1,
+          "a page counts once it is read, before its UNLINK is answered");
     CHECK(read.active == 0,
           "the suspension must have taken the read event off the poller");
     CHECK(read.ready == 1,
@@ -889,6 +892,8 @@ test_redis_sscan_resume_rearms_read_event(void)
     CHECK(read.active == 1,
           "the resumed walk's read event must be back on the poller");
     CHECK(op.scan_pages == 1,
+          "the resume must not count the same page again");
+    CHECK(ngx_test_rotation_calls == 1,
           "the resume must actually have advanced to the next page: a re-arm "
           "assertion on a walk that never advanced would prove nothing");
 
@@ -967,7 +972,7 @@ test_redis_sscan_resume_rearms_read_event(void)
 
     CHECK(op.suspended == 0,
           "the synchronous page must not have suspended the walk");
-    CHECK(op.scan_pages == 1,
+    CHECK(op.scan_pages == 1 && ngx_test_rotation_calls == 1,
           "the synchronous page must still have advanced: an assertion about "
           "not double-registering is vacuous on a path that never ran");
     CHECK(ngx_test_add_event_calls == 0,
@@ -1012,7 +1017,7 @@ test_redis_sscan_resume_rearms_read_event(void)
           "a DETACHED walk's resume must not re-register a read event: the "
           "connection is being closed, so putting its event back on the poller "
           "arms a wakeup on a freed connection");
-    CHECK(op.scan_pages == 0,
+    CHECK(ngx_test_rotation_calls == 0,
           "a detached walk's resume must not enter sscan_advance at all");
     reset_observations();
     sus_done_data = NULL;
@@ -1803,11 +1808,11 @@ test_redis_walk_detach_on_request_teardown(void)
     /* THE discriminating assertion. op_done alone cannot separate the two: an
      * advance that fails to build its next page falls into walk_finish, whose
      * detached guard reaches op_done once anyway -- identical count, vacuous.
-     * scan_pages is incremented by sscan_advance and by nothing else, so it is
+     * Only sscan_advance rotates the page pool here, so the rotation count is
      * the one observable that says whether the walk ADVANCED at all. */
-    CHECK(op.scan_pages == 0,
-          "a DETACHED walk's resume must NOT enter sscan_advance: it counts "
-          "another page and tries to issue another SSCAN on a connection being "
+    CHECK(ngx_test_rotation_calls == 0,
+          "a DETACHED walk's resume must NOT enter sscan_advance: it rotates "
+          "the page pool and tries to issue another SSCAN on a connection being "
           "torn down, for a request that no longer exists");
     CHECK(ngx_test_finalize_calls == 0,
           "an undoomed detached resume must still not finalize a request");

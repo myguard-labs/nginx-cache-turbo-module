@@ -96,6 +96,7 @@ struct ngx_http_cache_turbo_loc_conf_s {
     ngx_int_t                      warm_max;
 };
 
+#define ngx_strcmp(a, b)  strcmp((const char *) (a), (const char *) (b))
 #define ngx_str_set(str, text)                                               \
     do {                                                                      \
         (str)->len = sizeof(text) - 1;                                         \
