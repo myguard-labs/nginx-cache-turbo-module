@@ -21,7 +21,17 @@ import time
 
 # Underscore-prefixed names are NOT re-exported by `import *`, so the
 # private helpers this module actually calls are imported explicitly.
-from abort_fixture import DelayProxy, H2Client, http2_style
+from abort_fixture import (
+    H2_FLAG_END_HEADERS,
+    H2_FLAG_END_STREAM,
+    H2_HEADERS,
+    H2_METHOD,
+    DelayProxy,
+    H2Client,
+    _h2_frame,
+    _hpack_literal,
+    http2_style,
+)
 from test_runtime_base import *
 from test_runtime_base import (
     _admin_lock_waits,
@@ -1834,7 +1844,7 @@ def _keyl2_check(ng: Nginx, origin: Origin, directive: str, l2_port: int,
                  in_l2: collections.abc.Callable[[str], bool]) -> None:
     """?key= answers 503 when the L2 delete was not sent (L1 still dropped),
     and 200 as before with a healthy L2 or none."""
-    error = '{"error":"l2 delete not sent"}\n'
+    error = '{"error":"l2 delete not sent","complete":false}\n'
     tag = f"kl{time.time_ns()}"
 
     def key(uri: str) -> str:
@@ -1911,8 +1921,179 @@ def test_admin_purge_key_l2_failure_memcached(ng: Nginx, origin: Origin,
                  lambda k: mc.get(k) is not None)
 
 
-_L2_FAILED = '{"error":"l2 delete failed"}\n'
-_L2_NOT_SENT = '{"error":"l2 delete not sent"}\n'
+def _admin_table_h2(h2_port: int, path: str, method: str,
+                    origin_value: str) -> tuple[int, bytes]:
+    """One h2c request with an Origin header and :authority host:port."""
+    client = H2Client(h2_port)
+    try:
+        name = b"origin"
+        value = origin_value.encode()
+        block = (H2_METHOD[method] + b"\x86"
+                 + _hpack_literal(4, path.encode())
+                 + _hpack_literal(1, f"127.0.0.1:{h2_port}".encode())
+                 + b"\x00" + bytes([len(name)]) + name
+                 + bytes([len(value)]) + value)
+        client.sock.sendall(_h2_frame(
+            H2_HEADERS, H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM, 1, block))
+        return client.read_response()
+    finally:
+        client.close()
+
+
+class _AdminTable:
+    """Collect one failure per reply-table line, so each can fail alone."""
+
+    def __init__(self) -> None:
+        self.failures: list[str] = []
+
+    def line(self, name: str, port: int, path: str, status: int,
+             want: dict | str | None = None, method: str = "POST",
+             headers: dict | None = None) -> None:
+        """One request. `want` is the whole body (str) or fields it must
+        hold (dict). Every reply must carry Cache-Control: no-store."""
+        try:
+            s, b, h = fetch_raw(port, path, method=method, headers=headers)
+            ok = s == status and h.get("cache-control") == "no-store"
+            if isinstance(want, str):
+                ok = ok and b == want
+            elif want is not None:
+                got = json.loads(b)
+                ok = ok and all(k in got and got[k] == v
+                                for k, v in want.items())
+            detail = (s, b, h.get("cache-control"))
+        except (OSError, ValueError) as exc:
+            ok, detail = False, repr(exc)
+        self.check(name, ok, detail)
+
+    def check(self, name: str, ok: bool, detail: object = "") -> None:
+        if not ok:
+            self.failures.append(f"{name}: {detail!r}")
+
+    def done(self) -> None:
+        assert not self.failures, "\n".join(self.failures)
+
+
+def test_admin_reply_table(ng: Nginx, origin: Origin,
+                           redis: RedisServer) -> None:
+    """One line per admin and PURGE verb and outcome: status, body shape,
+    Cache-Control: no-store and the refusal of other websites' requests."""
+    t = _AdminTable()
+    tag = f"tbl{time.time_ns()}"
+    refused = {"error": "cross-site request refused", "complete": False}
+    with _keyl2_server(ng, "cache_turbo_redis", redis.port,
+                       f"cttbl{time.time_ns()}:") as (port, _):
+        here = f"http://127.0.0.1:{port}"
+        kept = f"/c/{tag}-kept"
+        _keyl2_prime(port, kept)
+        foreign = {
+            "fetch-cross": {"Sec-Fetch-Site": "cross-site"},
+            "fetch-same-site": {"Sec-Fetch-Site": "same-site"},
+            "origin-other": {"Origin": "http://evil.example"},
+            "origin-null": {"Origin": "null"},
+            "origin-port": {"Origin": "http://127.0.0.1:1"},
+            "forwarded-host": {"Origin": "http://evil.example",
+                               "X-Forwarded-Host": "evil.example"},
+        }
+        for label, headers in foreign.items():
+            for method, path in (("POST", f"/_ok?key={kept}"),
+                                 ("PUT", "/_ok?all=1"),
+                                 ("DELETE", f"/_ok?key={kept}"),
+                                 ("PURGE", kept)):
+                t.line(f"refused {label} {method}", port, path, 403, refused,
+                       method=method, headers=headers)
+        _, _, h = fetch(port, kept)
+        t.check("refused requests leave the entry", h.get("x-cache") == "HIT",
+                h)
+
+        allowed = {
+            "no header": {},
+            "same origin": {"Origin": here},
+            "scheme case": {"Origin": "HTTP://127.0.0.1:%d" % port},
+            "host case": {"Host": "Example.COM",
+                          "Origin": "http://example.com"},
+            "default port 80": {"Host": "example.com:80",
+                                "Origin": "http://example.com"},
+            "default port 443": {"Host": "example.com",
+                                 "Origin": "https://example.com:443"},
+            "fetch same-origin": {"Sec-Fetch-Site": "same-origin"},
+            "fetch none": {"Sec-Fetch-Site": "none"},
+            "forwarded-host ignored": {"Origin": here,
+                                       "X-Forwarded-Host": "evil.example"},
+        }
+        for label, headers in allowed.items():
+            t.line(f"allowed {label}", port, f"/_ok?key=/n/{tag}-none", 200,
+                   '{"purged":0}\n', headers=headers)
+        t.line("allowed same origin PURGE", port, kept, 200,
+               method="PURGE", headers={"Origin": here})
+
+        t.line("stats", port, "/_ok", 200, method="GET")
+        t.line("bad format", port, "/_ok?format=xml", 400,
+               {"complete": False}, method="GET")
+        t.line("method not allowed", port, "/_ok", 405, method="PATCH")
+        t.line("no argument", port, "/_ok?nothing=1", 400,
+               {"complete": False})
+        t.line("empty key", port, "/_ok?key=", 400,
+               {"error": "invalid key: empty", "complete": False})
+        t.line("empty url", port, "/_ok?url=", 400,
+               {"error": "invalid url: empty", "complete": False})
+        t.line("empty url_file", port, "/_ok?url_file=", 400,
+               {"error": "invalid url_file: empty", "complete": False})
+        t.line("empty tag", port, "/_ok?tag=", 400, {"complete": False})
+        t.line("key L2 not sent", port, f"/_unsent?key=/c/{tag}-x", 503,
+               {"error": "l2 delete not sent", "complete": False})
+        t.line("tag L2 down", port, f"/_unsent?tag={tag}", 503,
+               {"purged": 0, "l2": "unavailable", "complete": False})
+        t.line("all L2 down", port, "/_unsent?all=1", 503,
+               {"l2": "unavailable", "error": "l2 unavailable",
+                "complete": False})
+        t.line("tag without L2", port, f"/_nol2?tag={tag}", 400,
+               {"complete": False})
+
+        # PURGE with auto-Vary counts the base entry it dropped
+        base = f"/v/{tag}-base"
+        _keyl2_prime(port, base)
+        t.line("auto-vary PURGE counts base", port, base, 200,
+               '{"purged":1}\n', method="PURGE")
+
+        if http2_style(str(ng.binary)):
+            h2_port = _keyl2_h2_port(ng)
+            path = f"/_ok?key=/n/{tag}-none"
+            got = _admin_table_h2(h2_port, path, "POST",
+                                  f"http://127.0.0.1:{h2_port}")
+            t.check("h2 same origin", got == (200, b'{"purged":0}\n'), got)
+            _, body = _admin_table_h2(h2_port, path, "POST",
+                                      "http://127.0.0.1")
+            t.check("h2 other port", b"cross-site request refused" in body,
+                    body)
+
+    # warm: cut at warm_max and unusable entries are reported
+    wc = f"/_cache_wc?url=/{tag}-a"
+    t.line("warm done", ng.port, wc, 200, '{"warmed":1}\n')
+    t.line("warm cut", ng.port,
+           f"{wc}1,/{tag}-b,/{tag}-c,/{tag}-d", 200,
+           {"warmed": 3, "skipped": 0, "truncated": True, "complete": False})
+    t.line("warm skipped", ng.port, f"{wc}2,relative", 200,
+           {"warmed": 1, "skipped": 1, "truncated": False,
+            "complete": False})
+    t.done()
+
+
+def test_admin_reply_table_memcached(ng: Nginx, origin: Origin,
+                                     mc: MemcachedServer) -> None:
+    """?all=1 and ?tag= on an L2 that cannot list its keys."""
+    t = _AdminTable()
+    with _keyl2_server(ng, "cache_turbo_memcached", mc.port,
+                       f"cttblm{time.time_ns()}:") as (port, _):
+        uri = f"/c/tblm{time.time_ns()}"
+        _keyl2_prime(port, uri)
+        t.line("memcached tag", port, "/_ok?tag=x", 400, {"complete": False})
+        t.line("memcached all", port, "/_ok?all=1", 200,
+               {"l2": "unsupported", "complete": False})
+    t.done()
+
+
+_L2_FAILED = '{"error":"l2 delete failed","complete":false}\n'
+_L2_NOT_SENT = '{"error":"l2 delete not sent","complete":false}\n'
 _EN = {"Accept-Language": "en"}
 _FR = {"Accept-Language": "fr"}
 
@@ -3649,7 +3830,7 @@ def test_warm_url_file_binary_no_crash(ng: Nginx, origin: Origin) -> None:
 _URLFILE_CONFINE_BODY = (
     '{"error":"warm url_file: path must be relative to cache_turbo_warm_dir, '
     'without .. components, control bytes, malformed %-escapes, symlinks or '
-    'hard links"}\n')
+    'hard links","complete":false}\n')
 
 
 def _urlfile_confine_fixture(ng: Nginx, tag: str) -> tuple[pathlib.Path, str]:
@@ -3798,10 +3979,11 @@ def test_admin_audit_log_lines(ng: Nginx, origin: Origin) -> None:
     assert s == 200 and json.loads(b)["purged"] >= 1, b
 
     # error_page rewrites r->method to GET before the request is freed; the
-    # line keeps the method the client sent, with the final (400) status.
-    s, b = _audit_request(ng, f"/_cache_auditep?action=autotune&value=1&format={mk}",
-                          "POST", mk, {"action": "autotune", "count": 0})
-    assert (s, b) == (400, "audit-error-page\n"), (s, b)
+    # line keeps the method the client sent, with the final (405) status.
+    s, b = _audit_request(ng, f"/_cache_auditep?q={mk}",
+                          "PATCH", mk, {"action": "unknown", "count": 0,
+                                        "method": "OTHER"})
+    assert (s, b) == (405, "audit-error-page\n"), (s, b)
     # ACCESS-phase denials run before the admin content handler and the
     # PURGE precontent: armed in PREACCESS, logged as action=unknown.
     with _authn_server(ng, True) as (port, root):
@@ -3819,10 +4001,11 @@ def test_admin_audit_log_lines(ng: Nginx, origin: Origin) -> None:
     logs = ng.root / "logs"
     other0 = {f: (logs / f).stat().st_size if (logs / f).exists() else 0
               for f in ("audit-other.log", "error.log")}
-    s, b = _audit_request(ng, f"/_cache_auditlog?action=autotune&value=1&format={mk}",
-                          "POST", mk, {"action": "autotune", "count": 0},
+    s, b = _audit_request(ng, f"/_cache_auditlog?q={mk}",
+                          "PATCH", mk, {"action": "unknown", "count": 0,
+                                        "method": "OTHER"},
                           log=logs / "audit-admin.log")
-    assert (s, b) == (400, "audit-error-page\n"), (s, b)
+    assert (s, b) == (405, "audit-error-page\n"), (s, b)
     for f, off in other0.items():
         with (logs / f).open("rb") as fh:
             fh.seek(off)
@@ -3920,7 +4103,8 @@ def test_warm_url_file_disabled_without_warm_dir(ng: Nginx, origin: Origin) -> N
     for arg in (f"{tag}.txt", str(lists / f"{tag}.txt")):
         _assert_urlfile_refused(
             ng, origin, tag, arg,
-            '{"error":"warm url_file: disabled (cache_turbo_warm_dir not set)"}\n',
+            '{"error":"warm url_file: disabled (cache_turbo_warm_dir not set)",'
+            '"complete":false}\n',
             "warm url_file refused: cache_turbo_warm_dir is not set",
             admin="/_cache")
 
@@ -3948,7 +4132,6 @@ def test_warm_url_file_rejects_absolute_and_malformed(ng: Nginx, origin: Origin)
         str(ng.root / outside): "absolute path",
         str(lists / f"{tag}.txt"): "absolute path",
         f"%2F{tag}.txt": "absolute path",
-        "": "empty path",
         f"sub//{tag}.txt": "empty path component",
         f"{tag}.txt/": "empty path component",
         f"{tag}.txt%00": "control byte in path",
@@ -3963,6 +4146,9 @@ def test_warm_url_file_rejects_absolute_and_malformed(ng: Nginx, origin: Origin)
     for arg, why in cases.items():
         _assert_urlfile_refused(ng, origin, tag, arg, _URLFILE_CONFINE_BODY,
                                 f"warm url_file refused: {why}")
+    # an empty argument is a bad request before any path check
+    s, b, _ = fetch(ng.port, "/_cache_wc?url_file=", method="POST")
+    assert (s, json.loads(b)["error"]) == (400, "invalid url_file: empty"), b
 
     # control: complete escapes (a digit pair and a lowercase hex letter)
     # decode to "<tag>.txt" and warm.

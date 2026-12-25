@@ -2339,26 +2339,20 @@ def test_l2_tag_purge_sscan_reports_incomplete_when_backend_is_down(
     never bound, so the connect is refused before any page is read), applied
     to /_cache_sscandown instead.
 
-    The two transports do NOT converge on the same reply. read_scan's terminal
-    callback (ngx_http_cache_turbo_all_purge_complete, admin.c) branches on
-    walk->pages to tell "never started" (l2":"unavailable") apart from "started
-    and stopped early" (l2":"incomplete") -- that is what the ?all=1 sibling
-    test asserts. tag_purge_complete (purge.c) has no such branch: its terminal
-    check is bare `walk == NULL || walk->status != NGX_OK`, so a connect-refused
-    walk that consumed zero pages reports the SAME "l2":"incomplete" as a walk
-    that died on page 4. Asserting "unavailable" here would be wrong for this
-    transport and would never go red -- the field this code actually emits is
-    "incomplete", and that is the specific value pinned below.
+    A tag walk that read no page is "L2 down": the reply is 503 and says
+    "l2":"unavailable", as on ?all=1. A walk that read a page and then stopped
+    is 500 "incomplete"; see
+    test_l2_tag_purge_sscan_first_page_unlink_failure_is_incomplete.
 
     Two claims, and the first keeps the second from being vacuous:
 
       1. NEGATIVE CONTROL -- the SAME request shape (?tag=) against a LIVE L2
          (/_cache_sscan) answers 200 with no "l2" key. An endpoint that
-         reported incomplete unconditionally would satisfy claim 2 while
+         reported unavailable unconditionally would satisfy claim 2 while
          breaking every healthy tag purge.
-      2. Against the dead backend the reply is 500 AND carries
-         "l2":"incomplete". Asserting only "not 200" would pass on any
-         unrelated error path (a 404 from a misspelled location, the 400/502
+      2. Against the dead backend the reply is 503 AND carries
+         "l2":"unavailable". Asserting only "not 200" would pass on any
+         unrelated error path (a 404 from a misspelled location, the 400
          validation replies admin_purge_tag sends for other failures), so both
          status and field are pinned.
 
@@ -2378,12 +2372,11 @@ def test_l2_tag_purge_sscan_reports_incomplete_when_backend_is_down(
 
     # 2. the claim: L2 down, nothing walked
     s, down = _sscan_purge(ng, "/_cache_sscandown", "sscandown-claim")
-    assert s == 500, \
+    assert s == 503, \
         f"tag purge with L2 down must not report success: {s} {down}"
-    assert down.get("l2") == "incomplete", \
-        (f"tag purge with L2 down did not disclose the walk outcome as "
-         f"INCOMPLETE (this transport has no separate 'unavailable' state -- "
-         f"see mem_058c6ab1eff44d89b7425ac24c68e77c): {down}")
+    assert down.get("l2") == "unavailable" and down.get("complete") is False \
+        and "error" in down, \
+        f"tag purge with L2 down did not disclose the L2 state: {down}"
     assert type(down.get("purged")) is int and down["purged"] == 0, \
         (f"the connect is refused before the first SSCAN page, so the failed "
          f"walk must report EXACTLY 0 purged -- any other count means the "
@@ -2751,6 +2744,32 @@ def test_l2_tag_purge_sscan_unlink_reply_failure_keeps_tag(
     assert wait_for(lambda: _sscan_db(redis, "EXISTS", members[0]) == "0"), \
         "the retry reported success without deleting the objects"
 
+    _sscan_db(redis, "FLUSHDB")
+
+
+def test_l2_tag_purge_sscan_first_page_unlink_failure_is_incomplete(
+        ng: Nginx, redis: RedisServer) -> None:
+    """The first page of a longer set is read, then its UNLINK is refused. The
+    reply is 500 "incomplete": 503 "unavailable" is only for a walk that read
+    nothing, which the dead backend shows here as the control."""
+    _sscan_db(redis, "FLUSHDB")
+    s, down = _sscan_purge(ng, "/_cache_sscandown", "sscan-first-page")
+    assert s == 503 and down.get("l2") == "unavailable", \
+        f"control: a walk that read nothing must be 503 unavailable: {s} {down}"
+
+    tag = "sscan-first-page"
+    n = 1500
+    _sscan_fill(redis, tag, n)
+    tkey = _sscan_tag_key(tag)
+    s, body = _sscan_purge(ng, "/_cache_sscanunlinkfail", tag)
+    assert s == 500 and body.get("l2") == "incomplete", \
+        f"a walk that read its first page must be 500 incomplete: {s} {body}"
+    assert body.get("complete") is False \
+        and body.get("error") == "purge incomplete", body
+    assert body["purged"] < n, \
+        f"the walk went past the refused page, this is not page one: {body}"
+    assert _sscan_db(redis, "SCARD", tkey) == str(n), \
+        "members of the refused page left the tag set"
     _sscan_db(redis, "FLUSHDB")
 
 
@@ -3674,10 +3693,12 @@ def test_l2_memcached_cold_purge_reports_incomplete(
     try:
         status, body, _ = fetch_raw(purger.port, uri, method="PURGE")
         assert status == 500, f"cold peer acknowledged a base-only purge: {status} {body!r}"
-        assert json.loads(body) == {"l2": "incomplete"}
+        incomplete = {"purged": 0, "l2": "incomplete",
+                      "error": "purge incomplete", "complete": False}
+        assert json.loads(body) == incomplete
 
         status, body, _ = fetch_raw(purger.port, base_uri, method="PURGE")
-        assert status == 500 and json.loads(body) == {"l2": "incomplete"}
+        assert status == 500 and json.loads(body) == incomplete
         assert wait_for(lambda: not mc.exists(base_key)), "cold PURGE did not delete the base key"
 
         status, body, _ = fetch_raw(purger.port, "/cor5l1/cold-purge-absent", method="PURGE")
@@ -6236,7 +6257,8 @@ def _purge_del_error_leg(ng: Nginx,
         closed = peer.garbage_closed
         before = _l2_outcomes(ng)
         s, pb, _ = fetch_raw(ng.port, uri, method="PURGE")
-        assert s == 503 and json.loads(pb) == {"error": "l2 delete failed"}, \
+        assert s == 503 and json.loads(pb) == {
+            "error": "l2 delete failed", "complete": False}, \
             f"PURGE against a garbage-replying peer: {s} {pb}"
         assert wait_for(lambda: peer.count(b"DEL") > dels
                         and peer.garbage_sent > garbage), \
@@ -6264,7 +6286,8 @@ def _purge_del_error_leg(ng: Nginx,
         dels = peer.count(b"DEL")
         s, pb, _ = fetch_raw(ng.port, uri, method="PURGE")
         assert peer.count(b"DEL") > dels, "the DEL never reached the peer"
-        assert s == 503 and json.loads(pb) == {"error": "l2 delete failed"}, \
+        assert s == 503 and json.loads(pb) == {
+            "error": "l2 delete failed", "complete": False}, \
             f"PURGE against a peer that answers DEL with +OK: {s} {pb}"
         assert not peer.expired, f"held replies expired: {peer.expired}"
     finally:
@@ -6980,9 +7003,8 @@ def test_all_purge_reports_l2_unavailable_when_backend_is_down(
     that is indistinguishable from a purge that emptied both tiers. An operator
     purging before a config rollout reads 200 and believes L2 is empty; it is
     entirely intact. Same dishonesty class as AUD-SCAN1, which #174 fixed for
-    the walk that STARTS and ends early. Contract chosen 2026-08-01: 500 plus an
-    explicit "l2":"unavailable" -- non-2xx like the incomplete walk, a distinct
-    value because nothing was walked at all.
+    the walk that STARTS and ends early. The reply is 503 plus an explicit
+    "l2":"unavailable": nothing was walked at all.
 
     Two claims, and the first keeps the second from being vacuous:
 
@@ -6990,7 +7012,7 @@ def test_all_purge_reports_l2_unavailable_when_backend_is_down(
          (/_cache_scanwalk) answers 200 with no "l2" key. An endpoint that
          reported unavailable unconditionally would satisfy claim 2 while
          breaking every healthy purge.
-      2. Against the dead backend the reply is 500 AND carries
+      2. Against the dead backend the reply is 503 AND carries
          "l2":"unavailable". Asserting only "not 200" would pass on any
          unrelated error path (a 404 from a misspelled location, a 400 from a
          rejected arg), so both status and field are pinned.
@@ -7007,7 +7029,7 @@ def test_all_purge_reports_l2_unavailable_when_backend_is_down(
 
     # 2. the claim: L2 down, nothing walked
     s, down = _scan_purge(ng, "/_cache_scandown")
-    assert s == 500, \
+    assert s == 503, \
         f"purge with L2 down must not report success: {s} {down}"
     assert down.get("l2") == "unavailable", \
         f"purge with L2 down did not disclose the L2 state: {down}"

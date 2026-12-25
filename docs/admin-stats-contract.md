@@ -610,3 +610,62 @@ request reaches it and succeeds; the `outage=` age of that eventual record
 then includes the idle time. Low traffic can make summaries less frequent.
 For each (zone, vhost, backend) bucket, the reporting location's effective
 interval sets the minimum spacing between `still unreachable` summaries.
+
+## Admin and purge replies
+
+This covers the admin location and `PURGE`. A reply the module writes is JSON,
+except the Prometheus text of the stats.
+A failed or partial outcome carries `"complete":false`, and every failed one
+except a partial warm and a purge with index writes still outstanding also
+carries an `"error"` string or an `"l2"` state.
+Success bodies keep their fields. "L2 down" is `503` on `PURGE`, `?key=`,
+`?tag=` and `?all=1`; with auto-Vary and Redis a `PURGE` can answer `500`, see the
+table. Every one of these replies, including the `401`/`403` of
+`allow`/`deny` or `auth_basic`, carries `Cache-Control: no-store`. A reply of an
+earlier phase (`return`, `limit_req`) does not.
+
+A state-changing request (`POST`, `PUT`, `DELETE` on the admin location, or
+`PURGE`) from another website is refused with `403`
+`{"error":"cross-site request refused","complete":false}` and changes nothing.
+"Another website" means `Sec-Fetch-Site: cross-site` or `same-site`, or an
+`Origin` whose host and port differ from the request `Host` (the `:authority`
+of HTTP/2 and HTTP/3), compared without case, with the default port of the
+`Origin` scheme ignored. `Origin: null` is foreign. `X-Forwarded-Host` is not
+read. A request with neither header is not affected.
+
+| Verb | Outcome | Status | Body |
+| --- | --- | --- | --- |
+| `GET`/`HEAD` stats | done | 200 | stats JSON or Prometheus text |
+| `GET`/`HEAD` stats | bad `format` | 400 | `error`, `complete:false` |
+| `POST ?action=autotune&value=1` | done | 200 | stats JSON |
+| `POST ?action=autotune&value=1` | bad `format` | 400 | `error`, `complete:false` |
+| `?all=1` | done, or nothing to drop | 200 | `{"purged":N}` |
+| `?all=1` | L1 not emptied, or L2 walk unfinished | 500 | `purged`, `l1` and/or `l2:"incomplete"`, `reason` for L2, `error`, `complete:false` |
+| `?all=1` | L2 down | 503 | `purged`, `l2:"unavailable"`, `error`, `complete:false` |
+| `?all=1` | L2 cannot list its keys (memcached) | 200 | `purged`, `l2:"unsupported"`, `complete:false` |
+| `?key=` | done, or nothing found | 200 | `{"purged":N}` |
+| `?key=` | L2 down, delete refused or not sent | 503 | `error`, `complete:false` |
+| `?key=` | empty key | 400 | `error`, `complete:false` |
+| `?tag=` | done, or nothing found | 200 | `{"purged":N}` |
+| `?tag=` | done, but index writes are still outstanding | 200 | `purged`, `complete:false` |
+| `?tag=` | walk unfinished | 500 | `purged`, `l2:"incomplete"`, `error`, `complete:false` |
+| `?tag=` | L2 down (nothing read) | 503 | `purged`, `l2:"unavailable"`, `error`, `complete:false` |
+| `?tag=` | L2 cannot do it (no Redis) | 400 | `error`, `complete:false` |
+| `?tag=` | empty, too long or malformed tag | 400 | `error`, `complete:false` |
+| `?url=`, `?url_file=` | done | 200 | `{"warmed":N}` |
+| `?url=`, `?url_file=` | entries skipped, or list cut at `cache_turbo_warm_max` | 200 | `warmed`, `skipped`, `truncated`, `complete:false` |
+| `?url=`, `?url_file=` | empty argument | 400 | `error`, `complete:false` |
+| `?url_file=` | refused (no `cache_turbo_warm_dir`, or path not allowed) | 403 | `error`, `complete:false` |
+| `?url_file=` | unreadable, too large, or cannot be scheduled | 500 | `error`, `complete:false` |
+| `POST`/`PUT`/`DELETE` | none of the arguments above | 400 | `error`, `complete:false` |
+| `PURGE` | done, or nothing found | 200 | `{"purged":N}`; `N` includes the base entry |
+| `PURGE` | done, but auto-Vary index writes are still outstanding | 200 | `purged`, `complete:false` |
+| `PURGE` | L2 down, delete refused or not sent, except as in the next row | 503 | `error`, `complete:false` |
+| `PURGE` | auto-Vary: variants not all invalidated, or (Redis) the base delete failed although the variant walk ran | 500 | `purged`, `l2:"incomplete"`, `error`, `complete:false` |
+| any state change | sent by another website | 403 | `error`, `complete:false` |
+| any | refused by `allow`/`deny` or auth | 401/403 | nginx error page |
+| admin | method not allowed | 405 | nginx error page |
+
+A `500` from an allocation failure has an nginx error page instead of JSON.
+The JSON `400` replies are sent directly, so `error_page 400` does not apply to
+them.

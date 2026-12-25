@@ -3,6 +3,11 @@
 
 #include "generated_purge_digest_order.inc"
 
+/* the body of an auto-Vary PURGE whose variants were not all invalidated */
+#define INCOMPLETE(n) \
+    "{\"purged\":" n ",\"l2\":\"incomplete\"," \
+    "\"error\":\"purge incomplete\",\"complete\":false}\n"
+
 static int        failures;
 static int        l1_lookup_calls;
 static int        l1_purge_calls;
@@ -259,7 +264,7 @@ expected_index(u_char out[65])
 static void
 check_redis_walk_failure(size_t fail_alloc_call, const char *name)
 {
-    static const char                incomplete[] = "{\"l2\":\"incomplete\"}\n";
+    static const char                incomplete[] = INCOMPLETE("1");
     ngx_cache_turbo_l1_backend_t    l1 = { test_lookup, test_purge_key };
     ngx_cache_turbo_backend_t       redis = { test_del, test_purge_tag,
                                                test_tagkey, test_del_cb };
@@ -365,8 +370,10 @@ typedef struct {
     int          errors;        /* lines at NGX_LOG_ERR */
 } l2_case_t;
 
-#define NOT_SENT  "{\"error\":\"l2 delete not sent\"}\n"
-#define FAILED    "{\"error\":\"l2 delete failed\"}\n"
+#define NOT_SENT  \
+    "{\"error\":\"l2 delete not sent\",\"complete\":false}\n"
+#define FAILED    \
+    "{\"error\":\"l2 delete failed\",\"complete\":false}\n"
 
 /* The reply follows what L2 said about the base delete, and the variants are
  * purged whatever it said. */
@@ -389,7 +396,7 @@ check_l2_answers(void)
         { "not sent, no walk", NGX_ERROR, NGX_OK, 1, NGX_ERROR, 503, NOT_SENT,
           0, 1 },
         { "refused, no walk", NGX_DONE, NGX_ERROR, 1, NGX_ERROR, 500,
-          "{\"l2\":\"incomplete\"}\n", 0, 1 },
+          INCOMPLETE("1"), 0, 1 },
     };
     ngx_cache_turbo_l1_backend_t      l1 = { test_lookup, test_purge_key };
     ngx_cache_turbo_backend_t         redis = { test_del, test_purge_tag,
@@ -508,7 +515,7 @@ check_l2_answers(void)
 static void
 test_walk_terminal_base_failed(void)
 {
-    ngx_http_cache_turbo_redis_walk_t  walk = { NGX_OK };
+    ngx_http_cache_turbo_redis_walk_t  walk = { NGX_OK, 1 };
     ngx_http_cache_turbo_tagpurge_t    tp;
     ngx_http_request_t                 request;
     ngx_pool_t                         pool;
@@ -516,7 +523,9 @@ test_walk_terminal_base_failed(void)
 
     for (base_failed = 0; base_failed < 2; base_failed++) {
         const char  *want = base_failed
-                            ? "{\"purged\":3,\"l2\":\"incomplete\"}\n"
+                            ? "{\"purged\":3,\"l2\":\"incomplete\","
+                              "\"error\":\"purge incomplete\","
+                              "\"complete\":false}\n"
                             : "{\"purged\":3}\n";
 
         memset(&request, 0, sizeof(request));
@@ -525,6 +534,7 @@ test_walk_terminal_base_failed(void)
         request.pool = &pool;
         tp.purged = 3;
         tp.base_failed = base_failed;
+        tp.is_auto_vary = 1;
 
         (void) ngx_http_cache_turbo_tag_purge_terminal(&request, &tp, &walk);
         CHECK(request.send_calls == 1
@@ -675,7 +685,7 @@ main(void)
           "partial purge warning must name resolvable variant residue");
 
     test_L1_marker_store_outcome(NGX_DECLINED, NGX_HTTP_INTERNAL_SERVER_ERROR,
-                                 "{\"l2\":\"incomplete\"}\n");
+                                 INCOMPLETE("1"));
     test_L1_marker_store_outcome(NGX_OK, NGX_HTTP_OK, "{\"purged\":2}\n");
 
     check_l2_answers();

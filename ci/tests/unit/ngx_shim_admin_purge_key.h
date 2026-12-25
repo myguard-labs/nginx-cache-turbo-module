@@ -24,6 +24,9 @@ typedef unsigned char  u_char;
 #define CT_PARK_CHECK_SLOT(r, key, site, ...)
 #define NGX_HTTP_OK                    200
 #define NGX_HTTP_SERVICE_UNAVAILABLE   503
+#define NGX_HTTP_BAD_REQUEST           400
+#define ngx_str_set(str, text)                                               \
+    ((str)->len = sizeof(text) - 1, (str)->data = (u_char *) text)
 #define NGX_HTTP_INTERNAL_SERVER_ERROR 500
 
 typedef struct {

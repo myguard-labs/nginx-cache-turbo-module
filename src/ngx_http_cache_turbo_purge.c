@@ -170,9 +170,11 @@ ngx_http_cache_turbo_l2_del_error(ngx_http_request_t *r, ngx_int_t rc)
     ngx_str_t  body;
 
     if (rc == NGX_DECLINED) {
-        ngx_str_set(&body, "{\"error\":\"l2 delete not sent\"}\n");
+        ngx_str_set(&body,
+            "{\"error\":\"l2 delete not sent\",\"complete\":false}\n");
     } else {
-        ngx_str_set(&body, "{\"error\":\"l2 delete failed\"}\n");
+        ngx_str_set(&body,
+            "{\"error\":\"l2 delete failed\",\"complete\":false}\n");
     }
 
     return ngx_http_cache_turbo_send_json(r, NGX_HTTP_SERVICE_UNAVAILABLE,
@@ -237,6 +239,7 @@ ngx_http_cache_turbo_purge_auto_vary(ngx_http_request_t *r,
     if (clcf->backend && clcf->backend->purge_tag) {
         ngx_http_cache_turbo_tagpurge_t  *tp;
         ngx_int_t                         prc;
+        ngx_uint_t                        reissues, inflight, drops;
 
         (void) clcf->l1->purge_key(z, keys->marker,
                                    ngx_crc32_short(keys->marker, 32));
@@ -268,6 +271,8 @@ ngx_http_cache_turbo_purge_auto_vary(ngx_http_request_t *r,
         tp->zone = z;
         tp->is_auto_vary = 1;
         tp->base_failed = base_failed;
+        /* the base entry just dropped from L1 counts in the reply too */
+        tp->purged = *purged;
 
         /* c-1: snapshot the outstanding-drop gap before launching SSCAN.
          * varidx_drops counts every index write ever dropped before the
@@ -293,14 +298,19 @@ ngx_http_cache_turbo_purge_auto_vary(ngx_http_request_t *r,
          * variant of two and reports {"purged":1} as an unqualified success
          * while the other keeps serving.
          *
-         * Read inflight FIRST so the snapshot errs the safe way: a store that
-         * completes midway through these three reads can only inflate the gap
-         * (counted here, its decrement not yet reflected in the pair below),
-         * never hide it. */
-        tp->pending_at_launch =
-            (ngx_uint_t) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->varidx_inflight, 0)
-            + (ngx_uint_t) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->varidx_drops, 0)
-            - (ngx_uint_t) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->varidx_reissues, 0);
+         * One statement per read, because C does not order the operands of
+         * + and -. Reissues first: a re-issue raises inflight before reissues,
+         * so one that is subtracted here is still counted as in flight, unless
+         * L2 has it. Inflight before drops: a write that fails in between is
+         * counted twice, not missed. */
+        reissues = (ngx_uint_t) ngx_atomic_fetch_add(
+                       &ngx_http_cache_turbo_zone_sh(z)->varidx_reissues, 0);
+        inflight = (ngx_uint_t) ngx_atomic_fetch_add(
+                       &ngx_http_cache_turbo_zone_sh(z)->varidx_inflight, 0);
+        drops = (ngx_uint_t) ngx_atomic_fetch_add(
+                    &ngx_http_cache_turbo_zone_sh(z)->varidx_drops, 0);
+        tp->pending_at_launch = inflight + drops - reissues;
+
         tp->tag.data = ngx_pnalloc(r->pool, keys->variant_index_len);
         if (tp->tag.data == NULL) {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
@@ -467,7 +477,18 @@ ngx_http_cache_turbo_purge_finish(ngx_http_request_t *r, void *data,
     }
 
     if (rc == NGX_HTTP_INTERNAL_SERVER_ERROR) {
-        ngx_str_set(&body, "{\"l2\":\"incomplete\"}\n");
+        p = ngx_pnalloc(r->pool,
+                sizeof("{\"purged\":4294967295,\"l2\":\"incomplete\","
+                       "\"error\":\"purge incomplete\",\"complete\":false}\n"));
+        if (p == NULL) {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+        body.data = p;
+        body.len = (size_t) (ngx_sprintf(p,
+                                 "{\"purged\":%ui,\"l2\":\"incomplete\","
+                                 "\"error\":\"purge incomplete\","
+                                 "\"complete\":false}\n",
+                                 st->purged) - p);
         return ngx_http_cache_turbo_send_json(r,
                    NGX_HTTP_INTERNAL_SERVER_ERROR, &body);
     }
@@ -503,6 +524,12 @@ ngx_http_cache_turbo_purge_request(ngx_http_request_t *r,
     drc = ngx_http_discard_request_body(r);
     if (drc != NGX_OK) {
         return drc;
+    }
+
+    if (ngx_http_cache_turbo_cross_site(r)) {
+        drc = ngx_http_cache_turbo_cross_site_refused(r);
+        ngx_http_finalize_request(r, drc);
+        return NGX_DONE;
     }
 
     /* Not attached to the request: that would run the cache's header filter on
@@ -601,31 +628,6 @@ ngx_http_cache_turbo_hexdecode(u_char *src, size_t len, u_char *dst)
  * with the admin tag-purge path in admin.c). */
 
 
-/* Tag-purge walk callback, TWO-PHASE (TODO-REDIS-PAGINATION).
- *
- * The tag set is enumerated by a paginated SSCAN walk, not a single SMEMBERS,
- * so this runs once per page and once at the end:
- *
- *   walk == NULL  one page's members: evict each from L1, and pipeline its
- *                 object key + its `lock:` key into one UNLINK. The running
- *                 count goes into tp->purged. NO response, NO tag-key delete.
- *   terminal      emit the JSON reply. No tag-key delete: every page SREMs
- *                 its own members, so a complete walk empties the set and
- *                 Redis drops the emptied key itself. walk may be NULL here
- *                 when the transport failed before any page landed, which is
- *                 an abandoned walk.
- *
- * Dropping each page as it arrives is the whole point: accumulating members to
- * delete them in one final pass would reintroduce exactly the unbounded buffer
- * that replacing SMEMBERS removed. `members` point into a per-page reply buffer
- * released the moment this returns, so everything is acted on synchronously.
- *
- * Idempotent by construction, as SSCAN requires: purge_key on an absent L1 slot
- * and UNLINK on an absent L2 key are both no-ops, so a member returned on two
- * pages costs one redundant UNLINK argument. It does inflate tp->purged, which
- * is why that field counts members visited rather than distinct members.
- *
- * Non-static: called from admin.c too. */
 /*
  * TODO-UNLINK-REPLY-WINDOW: settle the page whose UNLINK has just been answered
  * (or has definitively failed), and release its scratch.
@@ -636,7 +638,9 @@ ngx_http_cache_turbo_hexdecode(u_char *src, size_t len, u_char *dst)
  * be in L2, so their tag membership, the only pointer to them, must stay.
  *
  * Returns the page's verdict: NGX_OK when the page is fully handled (UNLINK
- * acknowledged AND its members SREMed), NGX_ERROR otherwise.
+ * acknowledged AND the SREM of its members sent), NGX_ERROR otherwise. The
+ * SREM's own reply is not awaited: if Redis refuses it, the tag set keeps names
+ * of deleted objects, which a later purge removes.
  */
 static ngx_int_t
 ngx_http_cache_turbo_tag_purge_page_settle(
@@ -697,8 +701,8 @@ ngx_http_cache_turbo_tag_purge_page_settle(
          * SADDs "" precisely to hold this honest. */
         /* #491: tp->sscan_key is built ONCE at launch from r->pool, not rebuilt
          * per page. That matters more here than it did there: this SREM runs
-         * from the UNLINK's reply completion, after the page scratch has been
-         * released, so a per-page key would have had to outlive its own pool. */
+         * from the UNLINK's reply completion, long after the page delivery
+         * returned. The page scratch is released below, after the SREM. */
         if (ngx_http_cache_turbo_redis_srem_many(tp->clcf, &tp->sscan_key,
                 tp->page_members, tp->page_nmembers) != NGX_OK)
         {
@@ -763,15 +767,13 @@ ngx_http_cache_turbo_tag_purge_page_unlinked(void *data, ngx_int_t rc)
      * not a child of r->pool, so nobody else owns it), then run the
      * continuation.
      *
-     * ORDER MATTERS. The pool goes FIRST. The continuation is sscan_resume,
-     * which for a detached walk calls op_done -- destroying the op pool that
-     * `aw` itself is allocated from. Reading aw->page_pool afterwards would be
-     * a use-after-free, so the token must be fully consumed before control
-     * leaves for the continuation. The two are independent otherwise: the page
-     * scratch is nobody else's memory and the walk never reads it. */
+     * The continuation is sscan_resume, which for a detached walk calls
+     * op_done and destroys the WALK op's pool. `aw` is not in that pool, but
+     * the token is still emptied before control leaves for the continuation,
+     * so nothing in it can be released or run a second time. */
     if (!aw->alive) {
-        void  (*resume)(void *, ngx_int_t) = aw->resume;
-        void   *rdata = aw->resume_data;
+        resume = aw->resume;
+        rdata = aw->resume_data;
 
         if (aw->page_pool) {
             /* The pool was created with r->connection->log, which a
@@ -900,6 +902,32 @@ ngx_http_cache_turbo_tag_purge_page_unlinked_locally(
 }
 
 
+/* Tag-purge walk callback, TWO-PHASE (TODO-REDIS-PAGINATION).
+ *
+ * The tag set is enumerated by a paginated SSCAN walk, not a single SMEMBERS,
+ * so this runs once per page and once at the end:
+ *
+ *   walk == NULL  one page's members: evict each from L1, and pipeline its
+ *                 object key + its `lock:` key into one UNLINK. The running
+ *                 count goes into tp->purged. NO response, NO tag-key delete.
+ *   terminal      emit the JSON reply. No tag-key delete: every page SREMs
+ *                 its own members, so a complete walk empties the set and
+ *                 Redis drops the emptied key itself. walk may be NULL here
+ *                 when the transport failed before any page landed, which is
+ *                 an abandoned walk.
+ *
+ * Dropping each page as it arrives is the whole point: accumulating members to
+ * delete them in one final pass would reintroduce exactly the unbounded buffer
+ * that replacing SMEMBERS removed. `members` point into the page's reply buffer.
+ * When the page's UNLINK is sent, this returns NGX_AGAIN and the suspended walk
+ * keeps that buffer until the reply: the count and the SREM read it then.
+ *
+ * Idempotent by construction, as SSCAN requires: purge_key on an absent L1 slot
+ * and UNLINK on an absent L2 key are both no-ops, so a member returned on two
+ * pages costs one redundant UNLINK argument. It does inflate tp->purged, which
+ * is why that field counts members visited rather than distinct members.
+ *
+ * Non-static: called from admin.c too. */
 ngx_int_t
 ngx_http_cache_turbo_tag_purge_complete(ngx_http_request_t *r, void *data,
     ngx_str_t *members, ngx_uint_t nmembers,
@@ -994,8 +1022,8 @@ ngx_http_cache_turbo_tag_purge_complete(ngx_http_request_t *r, void *data,
                                   plen + sizeof("lock:") - 1 + 64);
                     if (lockbuf == NULL) {
                         ngx_destroy_pool(tmp);
-                        /* Out of memory mid-walk, same policy as delkeys and
-                         * tagkey failures: abandon the walk so the response says
+                        /* Out of memory mid-walk, same policy as a delkeys
+                         * failure: abandon the walk so the response says
                          * INCOMPLETE rather than claiming a clean purge while a
                          * stale lock survives to cause V-HANG on the next
                          * cold-miss winner. */
@@ -1010,22 +1038,10 @@ ngx_http_cache_turbo_tag_purge_complete(ngx_http_request_t *r, void *data,
             }
         }
 
-        /* CONFLICT RESOLUTION (#491 + TODO-UNLINK-REPLY-WINDOW), both kept.
-         *
-         * #491 hoisted the tag set key to tp->sscan_key, built ONCE at launch
-         * from r->pool by every caller (admin_purge_tag and the auto-Vary
-         * path). That is kept and is strictly better here than the per-page
-         * rebuild this change originally carried: the awaited SREM runs from
-         * the UNLINK's reply completion, long after this frame and its page
-         * scratch are gone, so a key allocated per page out of `tmp` would have
-         * had to outlive the pool that owned it. A launch-time key in r->pool
-         * sidesteps that entirely -- there is nothing left to allocate here,
-         * and nothing that can fail here.
-         *
-         * What replaces it is the SUSPENSION: the SREM strips the ONLY pointer
-         * to these objects, so it must not run until the UNLINK is known to
-         * have SUCCEEDED at the server, not merely to have been written to a
-         * socket.
+        /* The SREM strips the ONLY pointer to these objects, so it must not
+         * run until the server has answered the UNLINK: the walk is suspended
+         * until then. The SREM uses tp->sscan_key, built once at launch from
+         * r->pool, because `tmp` and this frame cannot hold a key for it.
          *
          * Suspend FIRST. Once del_many_cb returns NGX_DONE the completion is
          * already armed and may fire before this function returns to the walk;
@@ -1172,16 +1188,30 @@ ngx_http_cache_turbo_tag_purge_complete(ngx_http_request_t *r, void *data,
     ngx_http_cache_turbo_audit_count(r, tp->purged);
 
     if (walk == NULL || walk->status != NGX_OK || tp->base_failed) {
+        /* A ?tag= walk that read no page is "L2 down": 503, as on every verb.
+         * An auto-Vary PURGE stays 500 "incomplete": its base delete is
+         * already sent. */
+        ngx_uint_t  down = !tp->is_auto_vary
+                           && (walk == NULL || walk->pages == 0);
+
         p = ngx_pnalloc(r->pool,
-                sizeof("{\"purged\":4294967295,\"l2\":\"incomplete\"}\n"));
+                sizeof("{\"purged\":4294967295,\"l2\":\"unavailable\","
+                       "\"error\":\"purge incomplete\",\"complete\":false}\n"));
         if (p == NULL) {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
         body.data = p;
-        body.len = ngx_sprintf(p, "{\"purged\":%ui,\"l2\":\"incomplete\"}\n",
-                               tp->purged) - p;
-        return ngx_http_cache_turbo_send_json(
-                    r, NGX_HTTP_INTERNAL_SERVER_ERROR, &body);
+        body.len = (size_t) (ngx_sprintf(p,
+                                 "{\"purged\":%ui,\"l2\":\"%s\","
+                                 "\"error\":\"%s\",\"complete\":false}\n",
+                                 tp->purged,
+                                 down ? "unavailable" : "incomplete",
+                                 down ? "l2 unavailable" : "purge incomplete")
+                             - p);
+        return ngx_http_cache_turbo_send_json(r,
+                   down ? NGX_HTTP_SERVICE_UNAVAILABLE
+                        : NGX_HTTP_INTERNAL_SERVER_ERROR,
+                   &body);
     }
 
     /* Complete walk: NOTHING to delete here. Every page SREMs its own members,

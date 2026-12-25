@@ -581,9 +581,18 @@ ngx_http_cache_turbo_mc_op_done(ngx_http_cache_turbo_mc_op_t *op)
     ngx_test_mc_done_op = op;
 }
 
+/* The state of the op's read event when op_done ran: op_done closes the
+ * connection, so the event must be quiet by then. */
+static unsigned  ngx_test_redis_done_timer_set;
+static unsigned  ngx_test_redis_done_active;
+
 static void
 ngx_http_cache_turbo_redis_op_done(ngx_http_cache_turbo_redis_op_t *op)
 {
+    if (op->peer.connection != NULL && op->peer.connection->read != NULL) {
+        ngx_test_redis_done_timer_set = op->peer.connection->read->timer_set;
+        ngx_test_redis_done_active = op->peer.connection->read->active;
+    }
     ngx_http_cache_turbo_redis_l2_account(op);
     ngx_test_redis_done_calls++;
     ngx_test_redis_done_op = op;
@@ -634,6 +643,10 @@ static struct { void *log; }  ngx_cycle_stub;
  * always-fails behaviour every earlier test was written against. */
 static int  ngx_test_rotation_ok;
 
+/* Page rotations tried by sscan_advance. scan_pages counts pages READ, so this
+ * is what tells whether a walk went on. */
+static int  ngx_test_rotation_calls;
+
 static ngx_buf_t *
 ngx_http_cache_turbo_redis_sscan_cmd(ngx_pool_t *pool, ngx_str_t *tagkey,
     ngx_str_t *cursor)
@@ -652,6 +665,8 @@ ngx_create_pool(size_t size, void *log)
 
     (void) size;
     (void) log;
+
+    ngx_test_rotation_calls++;
 
     return ngx_test_rotation_ok ? &rotated : NULL;
 }

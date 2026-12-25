@@ -99,6 +99,7 @@ class CallerOutcomeTests(unittest.TestCase):
         # The argument order tests: 831 -> 839.
         # The purge generation tests: 847 -> 860 and 517 -> 520, without stats roots 839 -> 852.
         # The breaker and answers that error_page takes: 852 -> 860.
+        # CT1222W-ADMIN-REPLIES: 860 -> 863.
         stats_roots = (
             "test_admin_wire_contract",
             "test_admin_stats_capacity",
@@ -111,7 +112,7 @@ class CallerOutcomeTests(unittest.TestCase):
         )
         for name in stats_roots:
             self.assertEqual(full.count(name), 1, name)
-        self.assertEqual(len([name for name in full if name not in stats_roots]), 860)
+        self.assertEqual(len([name for name in full if name not in stats_roots]), 863)
         # CI-ASAN-DEEP-SPLIT (c1274): PR ASan runs the 528-root prefix before
         # run_all's `if full_roster:` block; test_l2_outcome_counters is in the
         # moved tail, so the pr non-stats count is 528 - 7 = 521.

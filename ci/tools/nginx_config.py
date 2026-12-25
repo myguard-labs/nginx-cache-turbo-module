@@ -1859,11 +1859,11 @@ def _conf_01(dsn_loc, fault_loc, mc_loc, origin_port, port, redis_loc, root, sk_
             deny all;
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
-        # An admin location whose 400 goes through a URI error_page (which
+        # An admin location whose 405 goes through a URI error_page (which
         # rewrites the method to GET); the audit line keeps the client's.
         location = /_cache_auditep {{
             cache_turbo_admin    main;
-            error_page 400 /auditerr;
+            error_page 405 /auditerr;
         }}
         location = /auditerr {{
             internal;
@@ -1876,7 +1876,7 @@ def _conf_01(dsn_loc, fault_loc, mc_loc, origin_port, port, redis_loc, root, sk_
         location = /_cache_auditlog {{
             cache_turbo_admin    main;
             error_log {root}/logs/audit-admin.log notice;
-            error_page 400 /auditerr2;
+            error_page 405 /auditerr2;
         }}
         location = /auditerr2 {{
             internal;

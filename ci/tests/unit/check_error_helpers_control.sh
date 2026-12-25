@@ -86,7 +86,7 @@ run_mutant CTRL_ERROR_HELPERS_REDIS_FINISH_DETACHED \
 	'Redis walk-finish detached guard'
 # The discriminating assertion, not the op_done count: with the detached arm
 # compiled out, an advance that cannot build its next page still falls into
-# walk_finish and reaches op_done once. scan_pages is what separates them.
+# walk_finish and reaches op_done once. The rotation count is what separates them.
 run_mutant CTRL_ERROR_HELPERS_REDIS_RESUME_DETACHED \
 	"a DETACHED walk's resume must NOT enter sscan_advance" \
 	'Redis sscan-resume detached arm'
