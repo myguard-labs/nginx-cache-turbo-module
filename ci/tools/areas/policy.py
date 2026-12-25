@@ -495,7 +495,7 @@ def test_default_key_admin_purge_reconstruction(ng: Nginx) -> None:
 
 def test_r31_normalize_max_args_over_cap_serves_and_keys_consistently(
         ng: Nginx) -> None:
-    """R3-1. $cache_turbo_normalized_args sorts kept params with ngx_sort, an
+    """R3-1. $cache_turbo_normalized_args sorts kept params with an
     O(n^2) insertion sort, on an EXPLICIT normalized key, BEFORE the cache
     lookup -- so a hit cannot absorb it and `kept` was bounded only by
     r->args.len (~8k):

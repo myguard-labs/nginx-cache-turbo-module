@@ -2,35 +2,21 @@
  * Copyright (C) 2026 Thijs Eilander
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * R3-2: $cache_turbo_normalized_args used to sort its kept query-param tokens
- * with nginx's ngx_sort() (src/core/ngx_string.c). ngx_sort() is an insertion
- * sort that ngx_alloc()s and ngx_free()s a `size`-byte scratch slot on EVERY
- * call -- here 16 bytes, sizeof(ngx_str_t) -- i.e. a real malloc/free pair per
- * request on a cache-key path nginx otherwise keeps allocation-free. It also
- * silently returns the array UNSORTED if that allocation fails, which under
- * memory pressure would have produced an order-dependent (inconsistent) cache
- * key. The fix open-codes the same insertion sort with a stack temp.
+ * The order in which $cache_turbo_normalized_args writes the kept query
+ * arguments IS the cache key. The rule under test:
  *
- * The order this sort produces IS the cache key. Any divergence from
- * ngx_sort()'s order silently splits or merges cache entries for every
- * deployment that upgrades. So the property under test is BYTE-IDENTITY, not
- * merely "is sorted":
+ *   - no name occurs twice: the plain byte order of the whole tokens, which is
+ *     what ngx_sort() with the whole-token comparator gave (stored entries
+ *     keep their keys);
+ *   - arguments with the same name keep the order of the request;
+ *   - between different names, byte order of the name, followed by '=' when
+ *     the name has a value; if one name is both bare and valued, every bare
+ *     name compares as if '=' followed it.
  *
- *     for every input, ct_tok_sort(a) and ngx_sort(a) must agree
- *     element-for-element -- same tokens in the same positions.
- *
- * "Is sorted" is deliberately NOT the oracle. Both a stable and an unstable
- * sort produce a "sorted" array; they differ only in where EQUAL-COMPARING
- * elements land, and the comparator here can compare two distinct tokens
- * equal only when they are byte-identical -- so the corpus below includes
- * duplicate tokens whose ngx_str_t.data pointers differ, making a stability
- * regression observable as a pointer mismatch that a value-only or
- * "is-sorted" check would sail straight past.
- *
- * ct_tok_sort() and the comparator are SLICED VERBATIM out of src/ by
- * extract_tok_sort.sh, so this exercises production's own loop rather than a
- * mirror that could stay correct while src/ drifted. The reference side is
- * ngx_sort() copied verbatim from the vendored nginx tree.
+ * The token type and the sort are SLICED VERBATIM out of src/ by
+ * extract_tok_sort.sh. The references are written here: ngx_sort() copied from
+ * the nginx tree with the whole-token comparator, and a qsort() on the key
+ * (name with or without '=', position in the request).
  */
 
 #include <stdio.h>
@@ -51,8 +37,23 @@ typedef struct {
 #define ngx_memcmp(s1, s2, n) memcmp((const char *) s1, (const char *) s2, n)
 #define ngx_memcpy(d, s, n)  memcpy(d, s, n)
 
-/* The production comparator + the production sort loop, sliced from src/. */
+/* The production token type and sort, sliced from src/. */
 #include "generated_tok_sort.inc"
+
+/* Whole-token order: bytes, then length. */
+static ngx_int_t
+ref_token_cmp(const void *one, const void *two)
+{
+    const ngx_str_t  *a = one;
+    const ngx_str_t  *b = two;
+    size_t            n = ngx_min(a->len, b->len);
+    ngx_int_t         rc = ngx_memcmp(a->data, b->data, n);
+
+    if (rc != 0) {
+        return rc;
+    }
+    return (ngx_int_t) a->len - (ngx_int_t) b->len;
+}
 
 /*
  * REFERENCE: nginx's own ngx_sort(), src/core/ngx_string.c, verbatim except
@@ -125,11 +126,11 @@ check_fault_injection(const char *what, int expected_attempts)
         || injected_alloc_failures != 1)
     {
         failures++;
-        fprintf(stderr,
-                "✗ %s: expected %d allocation attempts and one injected "
-                "failure, got %d attempts/%d failures\n",
-                what, expected_attempts, allocation_attempts,
-                injected_alloc_failures);
+        (void) fprintf(stderr,
+                       "✗ %s: expected %d allocation attempts and one injected "
+                       "failure, got %d attempts/%d failures\n",
+                       what, expected_attempts, allocation_attempts,
+                       injected_alloc_failures);
     }
 }
 
@@ -142,76 +143,142 @@ test_free(void *p)
     }
 }
 
-static void
-check_identical(const char *what, ngx_str_t *got, ngx_str_t *want, ngx_uint_t n)
+typedef struct {
+    u_char      text[64];
+    size_t      len;
+    size_t      pos;
+    size_t      index;
+} ref_key_t;
+
+static int
+ref_key_cmp(const void *one, const void *two)
 {
-    ngx_uint_t  i;
+    const ref_key_t  *a = one;
+    const ref_key_t  *b = two;
+    int               rc = memcmp(a->text, b->text, ngx_min(a->len, b->len));
 
-    checks++;
-
-    for (i = 0; i < n; i++) {
-        /* Compare the ngx_str_t FIELDS, not the bytes: two tokens can carry
-         * identical bytes from different source offsets, and a stability
-         * regression shows up only as a swapped .data pointer. */
-        if (got[i].len != want[i].len || got[i].data != want[i].data) {
-            failures++;
-            fprintf(stderr,
-                    "✗ %s: element %lu diverges from ngx_sort()\n"
-                    "    got  len=%lu \"%.*s\" (data=%p)\n"
-                    "    want len=%lu \"%.*s\" (data=%p)\n",
-                    what, (unsigned long) i,
-                    (unsigned long) got[i].len, (int) got[i].len, got[i].data,
-                    (void *) got[i].data,
-                    (unsigned long) want[i].len, (int) want[i].len, want[i].data,
-                    (void *) want[i].data);
-            return;
-        }
+    if (rc == 0 && a->len != b->len) {
+        rc = a->len < b->len ? -1 : 1;
     }
+    if (rc == 0) {
+        rc = a->pos < b->pos ? -1 : 1;
+    }
+    return rc;
 }
 
-/* Run one input through both implementations and require agreement. */
+static int
+same_name(const ngx_http_cache_turbo_tok_t *a,
+    const ngx_http_cache_turbo_tok_t *b)
+{
+    return a->nlen == b->nlen && memcmp(a->data, b->data, a->nlen) == 0;
+}
+
+static void
+fail(const char *what, const char *why, const u_char *args)
+{
+    failures++;
+    (void) fprintf(stderr, "✗ %s: %s for \"%s\"\n", what, why,
+                   (const char *) args);
+}
+
+/* in[] is one request: its tokens are laid out in one string, as in
+ * production, so their addresses give the request order. */
 static void
 both(const char *what, ngx_str_t *in, ngx_uint_t n)
 {
-    ngx_str_t  *a = test_malloc(n * sizeof(ngx_str_t) + 1);
-    ngx_str_t  *b;
+    static u_char               args[2048];
+    static ref_key_t            key[64];
+    ngx_http_cache_turbo_tok_t  *toks, orig[64];
+    ngx_str_t                   *old;
+    ngx_uint_t                  i, j, mixed, repeated, bare;
+    u_char                      *w = args, *eq;
 
-    if (a == NULL) {
+    toks = test_malloc(n * sizeof(*toks) + 1);
+    old = toks == NULL ? NULL : test_malloc(n * sizeof(*old) + 1);
+    if (old == NULL) {
         if (expected_alloc_failure) {
-            fprintf(stderr, "✓ %s: first comparison allocation handled\n",
-                    what);
+            (void) fprintf(stderr, "✓ %s: comparison allocation handled\n",
+                           what);
         } else {
             failures++;
-            fprintf(stderr, "✗ %s: unexpected first comparison allocation "
-                    "failure\n", what);
+            (void) fprintf(stderr, "✗ %s: unexpected allocation failure\n",
+                           what);
         }
+        test_free(toks);
         return;
     }
 
-    b = test_malloc(n * sizeof(ngx_str_t) + 1);
-    if (b == NULL) {
-        if (expected_alloc_failure) {
-            fprintf(stderr, "✓ %s: second comparison allocation handled\n",
-                    what);
-        } else {
-            failures++;
-            fprintf(stderr, "✗ %s: unexpected second comparison allocation "
-                    "failure\n", what);
+    for (i = 0; i < n; i++) {
+        memcpy(w, in[i].data, in[i].len);
+        eq = memchr(w, '=', in[i].len);
+        toks[i].data = w;
+        toks[i].len = in[i].len;
+        toks[i].nlen = eq ? (size_t) (eq - w) : in[i].len;
+        orig[i] = toks[i];
+        old[i].data = w;
+        old[i].len = in[i].len;
+        w += in[i].len;
+        *w++ = '&';
+    }
+    *w = '\0';
+
+    mixed = 0;
+    repeated = 0;
+    for (i = 0; i < n; i++) {
+        for (j = 0; j < n; j++) {
+            if (i != j && same_name(&orig[i], &orig[j])) {
+                repeated = 1;
+                mixed |= (orig[i].len == orig[i].nlen)
+                         != (orig[j].len == orig[j].nlen);
+            }
         }
-        test_free(a);
-        return;
     }
 
-    memcpy(a, in, n * sizeof(ngx_str_t));
-    memcpy(b, in, n * sizeof(ngx_str_t));
+    for (i = 0; i < n; i++) {
+        bare = !mixed;
+        for (j = 0; j < n; j++) {
+            if (same_name(&orig[i], &orig[j])
+                && orig[j].len != orig[j].nlen)
+            {
+                bare = 0;
+            }
+        }
+        memcpy(key[i].text, orig[i].data, orig[i].nlen);
+        key[i].len = orig[i].nlen;
+        if (!bare) {
+            key[i].text[key[i].len++] = '=';
+        }
+        key[i].pos = i;
+        key[i].index = i;
+    }
+    qsort(key, n, sizeof(key[0]), ref_key_cmp);
 
-    ct_tok_sort(a, n);
-    ref_ngx_sort(b, n, sizeof(ngx_str_t), ngx_http_cache_turbo_tok_cmp);
+    ngx_http_cache_turbo_tok_sort(toks, n);
 
-    check_identical(what, a, b, n);
+    checks++;
+    for (i = 0; i < n; i++) {
+        if (toks[i].data != orig[key[i].index].data
+            || toks[i].len != orig[key[i].index].len
+            || toks[i].nlen != orig[key[i].index].nlen)
+        {
+            fail(what, "order differs from the stated rule", args);
+            break;
+        }
+    }
 
-    test_free(a);
-    test_free(b);
+    if (!repeated) {
+        ref_ngx_sort(old, n, sizeof(*old), ref_token_cmp);
+        checks++;
+        for (i = 0; i < n; i++) {
+            if (toks[i].data != old[i].data) {
+                fail(what, "differs from the whole-token order", args);
+                break;
+            }
+        }
+    }
+
+    test_free(toks);
+    test_free(old);
 }
 
 static void
@@ -225,7 +292,8 @@ allocation_fault_checks(ngx_str_t *in)
     check_fault_injection("first allocation fault", 1);
     if (outstanding_allocs != 0) {
         failures++;
-        fprintf(stderr, "✗ first allocation fault leaked comparison storage\n");
+        (void) fprintf(stderr,
+                       "✗ first allocation fault leaked comparison storage\n");
     }
 
     allocation_attempts = 0;
@@ -235,7 +303,8 @@ allocation_fault_checks(ngx_str_t *in)
     check_fault_injection("second allocation fault", 2);
     if (outstanding_allocs != 0) {
         failures++;
-        fprintf(stderr, "✗ second allocation fault leaked comparison storage\n");
+        (void) fprintf(stderr,
+                       "✗ second allocation fault leaked comparison storage\n");
     }
     alloc_fail_after = -1;
     expected_alloc_failure = 0;
@@ -258,8 +327,9 @@ int
 main(void)
 {
     ngx_uint_t  i, n, round;
+    ngx_str_t   in[48];
 
-    /* ---- 1. n = 0 and n = 1: the loop must not touch anything ---------- */
+    /* n = 0 and n = 1: the sort must not touch anything. */
     {
         ngx_str_t  one[1] = { { 3, (u_char *) "a=1" } };
 
@@ -268,82 +338,68 @@ main(void)
         both("n=1", one, 1);
     }
 
-    /* ---- 2. hand-picked adversarial shapes ----------------------------- */
+    /* Hand-picked shapes, each also reversed. */
     {
-        /* Shared prefixes force the comparator past ngx_memcmp into its
-         * `a->len - b->len` length tiebreak; the bare "a" / "aa" pair is the
-         * min(len) truncation case. */
-        static u_char  *literals[] = {
-            (u_char *) "a", (u_char *) "aa", (u_char *) "a=1",
-            (u_char *) "a=10", (u_char *) "a=2", (u_char *) "b=1",
-            (u_char *) "", (u_char *) "z=9", (u_char *) "aaa",
-            (u_char *) "a=1"           /* duplicate VALUE, distinct pointer */
+        static const char  *shapes[][8] = {
+            { "a=1", "a=2" },
+            { "a=2", "a=1", "a=10" },
+            { "b=1", "a=1", "c" },
+            { "a", "aa", "a1=2", "a=1" },
+            { "a", "a1=2", "a=", "ab" },
+            { "a", "a=1", "b", "b1", "b0=" },
+            { "b", "b1", "a" },
+            { "a=1", "a1=2", "a[]=3", "a=0" },
+            { "=x", "=a", "z" },
+            { "same=1", "same=1", "same=1" },
         };
-        ngx_uint_t  nl = sizeof(literals) / sizeof(literals[0]);
-        ngx_str_t   in[16];
+        ngx_uint_t  k, pass;
 
-        /* ascending, descending and rotated presentations of the same set */
-        for (i = 0; i < nl; i++) {
-            in[i].data = literals[i];
-            in[i].len = strlen((char *) literals[i]);
-        }
-        both("literals as-given", in, nl);
+        for (k = 0; k < sizeof(shapes) / sizeof(shapes[0]); k++) {
+            for (n = 0; n < 8 && shapes[k][n] != NULL; n++) { /* count */ }
 
-        for (i = 0; i < nl; i++) {
-            in[i].data = literals[nl - 1 - i];
-            in[i].len = strlen((char *) literals[nl - 1 - i]);
-        }
-        both("literals reversed", in, nl);
+            for (pass = 0; pass < 2; pass++) {
+                for (i = 0; i < n; i++) {
+                    const char  *t = shapes[k][pass ? n - 1 - i : i];
 
-        /* all-equal input: nothing may move, and stability must hold, so
-         * every .data pointer must come back in its original slot. */
-        for (i = 0; i < nl; i++) {
-            in[i].data = (u_char *) "same=1";
-            in[i].len = 6;
+                    in[i].data = (u_char *) t;
+                    in[i].len = strlen(t);
+                }
+                both("hand-picked", in, n);
+            }
         }
-        both("all tokens compare equal", in, nl);
     }
 
-    /* ---- 3. randomized differential, incl. the empty-token edge -------- */
+    /* Randomized: a small alphabet repeats names often, a larger one seldom. */
     {
-        /* A pool of distinct backing buffers: duplicates in the token list
-         * therefore have DIFFERENT .data pointers, which is what makes a
-         * stability regression visible. */
-        enum { POOL = 64, MAXTOK = 40 };
-        static u_char  pool[POOL][8];
-        ngx_str_t      in[MAXTOK];
-
-        for (i = 0; i < POOL; i++) {
-            /* short, heavily-colliding alphabet -> many equal comparisons */
-            snprintf((char *) pool[i], sizeof(pool[i]), "%c%c=%c",
-                     'a' + (int) (i % 3), 'a' + (int) ((i / 3) % 3),
-                     '0' + (int) (i % 2));
-        }
+        enum { POOL = 96, MAXTOK = 40 };
+        static char  pool[POOL][8];
 
         rng_state = 0x5eed1234u;
 
-        for (round = 0; round < 20000; round++) {
-            n = 1 + (rnd() % MAXTOK);
+        for (i = 0; i < POOL; i++) {
+            static const char  *tail[] = { "", "=", "=0", "=1", "1=2", "a=1" };
+
+            (void) snprintf(pool[i], sizeof(pool[i]), "%c%s",
+                            'a' + (int) (i / 6), tail[i % 6]);
+        }
+
+        for (round = 0; round < 40000; round++) {
+            ngx_uint_t  span = (round & 1) ? POOL : 24;
+
+            n = 1 + (rnd() % ((round & 2) ? 4 : MAXTOK));
 
             for (i = 0; i < n; i++) {
-                ngx_uint_t  k = rnd() % POOL;
+                ngx_uint_t  k = rnd() % span;
 
-                in[i].data = pool[k];
-                in[i].len = strlen((char *) pool[k]);
-
-                /* ~1 in 16 tokens is zero-length: len==0 makes ngx_memcmp's
-                 * n zero, so the comparator falls straight to the length
-                 * tiebreak -- the path a non-empty corpus never reaches. */
-                if ((rnd() & 15) == 0) {
-                    in[i].len = 0;
-                }
+                in[i].data = (u_char *) pool[k];
+                in[i].len = strlen(pool[k]);
             }
 
-            both("randomized differential", in, n);
+            both("randomized", in, n);
 
             if (failures) {
-                fprintf(stderr, "  (seed 0x5eed1234, round %lu, n=%lu)\n",
-                        (unsigned long) round, (unsigned long) n);
+                (void) fprintf(stderr, "  (seed 0x5eed1234, round %lu, n=%lu)\n",
+                               (unsigned long) round, (unsigned long) n);
                 break;
             }
         }
@@ -352,13 +408,11 @@ main(void)
     printf("test_tok_sort: %d checks, %d failures\n", checks, failures);
 
     if (failures) {
-        fprintf(stderr,
-                "✗ the open-coded sort diverges from ngx_sort() -- this CHANGES "
-                "THE CACHE KEY\n");
+        (void) fprintf(stderr, "✗ the token sort changes the cache key\n");
         return 1;
     }
 
-    printf("OK: open-coded token sort is byte-identical to ngx_sort() "
-           "(stack temp, no malloc/free per request)\n");
+    printf("OK: names in byte order, the same name in request order, "
+           "no allocation\n");
     return 0;
 }

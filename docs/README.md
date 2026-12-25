@@ -232,11 +232,23 @@ Several rows above are load-bearing:
 plus the raw, unparsed request URI, so leaving `cache_turbo_key` unset preserves
 the original clean path and query across a typical `try_files ... /index.php`
 internal redirect. The PHP examples spell the equivalent intent explicitly as
-`cache_turbo_key $host$request_uri;`. Be careful when opting into
-`$host$uri$cache_turbo_normalized_args`: in the PHP location `$uri` is already
-`/index.php`, so different clean URLs can collapse onto one entry. An advanced
-configuration can classify the original path from `$request_uri` with a `map`
-and append `$cache_turbo_normalized_args`.
+`cache_turbo_key $host$request_uri;`. Never build a key from `$uri`: it is
+decoded, in the PHP location it is already `/index.php`, and `nginx -t` warns
+about it. To strip tracking arguments, take the path from `$request_uri`:
+
+```nginx
+map $request_uri $request_path {
+    "~^(?<rp>[^?]*)" $rp;
+}
+
+# in the cached location
+cache_turbo_key $host$request_path$cache_turbo_normalized_args;
+```
+
+This key needs a `try_files` that passes the query on, such as
+`/index.php?$args`, as the guides here do. With a plain `/index.php` the
+arguments are gone after the redirect, and pages that differ only in the query
+share one entry.
 
 The preset URI tier also evaluates the post-redirect `$uri`, **and so does
 `cache_turbo_bypass_uri`** — it matches `r->uri` through the same matcher. That

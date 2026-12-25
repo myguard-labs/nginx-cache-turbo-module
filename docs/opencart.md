@@ -101,7 +101,7 @@ http {
         location / {
             cache_turbo         ct;
             cache_turbo_backend opencart;
-            cache_turbo_key     $scheme$host$uri$is_args$args;
+            cache_turbo_key     $scheme$host$request_uri;
             cache_turbo_valid   60s;
             cache_turbo_preset  conservative;
 
@@ -115,8 +115,9 @@ http {
 }
 ```
 
-`cache_turbo_key` **must** include `$is_args$args`. With a `$uri`-only key every
-`?route=` variant collapses onto the single `/index.php` entry. With stock
+`cache_turbo_key` **must** keep the path and query as the client sent them, which
+`$request_uri` does. With a `$uri`-only key every `?route=` variant collapses
+onto the single `/index.php` entry. With stock
 OpenCart 4.1.0.4 headers this vhost is a safe integration check, not a useful
 page cache: expect origin responses rather than `MISS`/`HIT` storage.
 

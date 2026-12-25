@@ -11,12 +11,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULE = ROOT / "src/ngx_http_cache_turbo_module.c"
-GUARD = "if (n > NGX_MAX_SIZE_T_VALUE / sizeof(ngx_str_t))"
-ALLOCATION = "toks = ngx_palloc(r->pool, n * sizeof(ngx_str_t));"
+GUARD = "if (n > NGX_MAX_SIZE_T_VALUE / sizeof(ngx_http_cache_turbo_tok_t))"
+ALLOCATION = "toks = ngx_palloc(r->pool, n * sizeof(ngx_http_cache_turbo_tok_t));"
 GUARD_MARKER = "/* @PRODUCTION_GUARD@ */"
 # The harness compiles the production guard and its rejection branch verbatim.
 # Test-local definitions model the 32-bit width: NGX_MAX_SIZE_T_VALUE is the
-# 32-bit maximum and ngx_str_t is the 8-byte 32-bit layout.  This checks the
+# 32-bit maximum and the token is the 12-byte 32-bit layout.  This checks the
 # branch at the modeled width, not the production size_t width.
 CONTROL = r"""
 #include <stdint.h>
@@ -28,11 +28,12 @@ CONTROL = r"""
 #define NGX_MAX_SIZE_T_VALUE  UINT32_MAX
 
 typedef struct {
-    uint32_t  len;
     uint32_t  data;
-} ngx_str_t;
+    uint32_t  len;
+    uint32_t  nlen;
+} ngx_http_cache_turbo_tok_t;
 
-#define TOK_SIZE_32 ((uint32_t) sizeof(ngx_str_t))
+#define TOK_SIZE_32 ((uint32_t) sizeof(ngx_http_cache_turbo_tok_t))
 
 static int
 token_bytes(uint32_t n, uint32_t *bytes)
@@ -52,13 +53,13 @@ main(int argc, char **argv)
     uint32_t  limit = UINT32_MAX / TOK_SIZE_32;
     int       rc;
 
-    if (argc != 2 || TOK_SIZE_32 != 8u) {
+    if (argc != 2 || TOK_SIZE_32 != 12u) {
         return 64;
     }
 
     if (strcmp(argv[1], "positive") == 0) {
         rc = token_bytes(64, &bytes);
-        return rc == NGX_OK && bytes == 512 ? 0 : 1;
+        return rc == NGX_OK && bytes == 768 ? 0 : 1;
     }
 
     if (strcmp(argv[1], "boundary") == 0) {

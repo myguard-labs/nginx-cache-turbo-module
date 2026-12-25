@@ -94,9 +94,17 @@ def run_all(ng: Nginx, origin: Origin,
     test_key_delim_admin_key_purge(ng)
     test_key_delim_header_value(ng)
     test_key_delim_literal_percent_distinct(ng)
+    test_uri_key_warning(ng)
+    test_uri_key_try_files_pages_apart(ng, origin)
+    test_uri_key_repeated_names(ng, origin)
+    test_uri_key_semicolon_argument(ng, origin)
+    test_uri_key_language_weights(ng, origin)
+    test_uri_key_language_bad_tag(ng, origin)
     if redis is not None:
         test_key_delim_l2_names(ng, redis)
         test_cookie_name_ordinary_key(ng, redis)
+        test_uri_key_unchanged_requests(ng, redis)
+        test_uri_key_old_l2_entry(ng, origin, redis)
     if ng.fault_injection:
         test_key_delim_alloc_failure(ng)
     test_xaccel_l1_no_replay(ng)

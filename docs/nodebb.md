@@ -125,7 +125,7 @@ http {
             # (csrf_token: req.uid >= 0), so a bypass on it would bypass every
             # human request and cache only for spiders. See above.
 
-            cache_turbo_key           $scheme$host$uri$is_args$args;
+            cache_turbo_key           $scheme$host$request_uri;
             cache_turbo_valid         30s;
             cache_turbo_valid         404 410 1m;
             cache_turbo_preset        conservative;

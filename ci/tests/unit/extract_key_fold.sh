@@ -15,7 +15,7 @@
 #                                         ../../../src/ngx_http_cache_turbo_module.c)
 #   ngx_http_cache_turbo_key_esc_needed,
 #   ngx_http_cache_turbo_key_escape       0x1f escaping of the base key text
-#                                         (module.c, with its two defines)
+#                                         (module.c, with its four defines)
 #   ngx_http_cache_turbo_key_refused      key of the page shown after a
 #                                         refusal (module.c, with its defines)
 #
@@ -100,11 +100,11 @@ if [ "$(grep -c 'ngx_pnalloc' "$OUT")" -ne 1 ]; then
 fi
 
 # The key escape comes after the guard above: its own ngx_pnalloc is not part
-# of the fold. The two KEY_ESC defines are taken from the source so that the
+# of the fold. The KEY_ESC defines are taken from the source so that the
 # test always runs the shipped width.
-defines="$(grep -E '^#define NGX_HTTP_CACHE_TURBO_KEY_ESC(_LEN)? ' "$SRC" || true)"
-if [ "$(printf '%s\n' "$defines" | grep -c '^#define')" -ne 2 ]; then
-    echo "✗ failed to extract the two KEY_ESC defines from $SRC" >&2
+defines="$(grep -E '^#define NGX_HTTP_CACHE_TURBO_KEY_ESC(_LEN|_MARK|_MARK_LEN)? ' "$SRC" || true)"
+if [ "$(printf '%s\n' "$defines" | grep -c '^#define')" -ne 4 ]; then
+    echo "✗ failed to extract the four KEY_ESC defines from $SRC" >&2
     rm -f "$OUT"
     exit 1
 fi

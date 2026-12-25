@@ -119,7 +119,7 @@ The tempting one-liner is to add the session cookie to the cache key, so that
 
 ```nginx
 # WRONG.
-cache_turbo_key $host$uri$cookie_xf_session$cache_turbo_normalized_args;
+cache_turbo_key $host$request_path$cookie_xf_session$cache_turbo_normalized_args;
 ```
 
 This does not do what it looks like it does. Two separate problems:

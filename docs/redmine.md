@@ -97,7 +97,7 @@ http {
         location / {
             cache_turbo         ct;
             cache_turbo_backend redmine;
-            cache_turbo_key     $scheme$host$uri$is_args$args;
+            cache_turbo_key     $scheme$host$request_uri;
             cache_turbo_valid   60s;
             cache_turbo_preset  conservative;
 
