@@ -55,6 +55,9 @@ no_long_string();
 
 our $HttpConfig = ct_http_config();
 
+# Reply to a warm request whose only URL was refused.
+our $WarmRefused = qr/\{"warmed":0,"skipped":1,"truncated":false,"complete":false\}/;
+
 # One caching location per test group (warm targets) plus one admin location
 # per group sharing that group's zone-equivalent config. All locations share
 # the SAME `main` zone (ct_http_config's cache_turbo_zone main 16m;), so
@@ -99,7 +102,7 @@ POST /_cache_unlimited?url=/unlimited/a,/unlimited/b
 EOC
 --- request
 POST /_cache_capped?url=/capped/a,/capped/b
---- response_body_like: \{"warmed":1\}
+--- response_body_like: \{"warmed":1,"skipped":1,"truncated":false,"complete":false\}
 --- error_code: 200
 
 
@@ -122,7 +125,7 @@ EOC
 ["POST /_cache_leak?url=/leak/a", "GET /_cache_leak"]
 --- wait: 1
 --- response_body_like eval
-[qq{\\{"warmed":0\\}}, qr/"bg_inflight":0[,}]/]
+[$::WarmRefused, qr/"bg_inflight":0[,}]/]
 --- error_code eval
 [200, 200]
 
@@ -146,6 +149,6 @@ EOC
 ["POST /_cache_leak2?url=/leak2/a", "POST /_cache_leak2?url=/leak2/a", "POST /_cache_leak2?url=/leak2/a", "GET /_cache_leak2"]
 --- wait: 1
 --- response_body_like eval
-[qq{\\{"warmed":0\\}}, qq{\\{"warmed":0\\}}, qq{\\{"warmed":0\\}}, qr/"bg_inflight":0[,}]/]
+[$::WarmRefused, $::WarmRefused, $::WarmRefused, qr/"bg_inflight":0[,}]/]
 --- error_code eval
 [200, 200, 200, 200]
