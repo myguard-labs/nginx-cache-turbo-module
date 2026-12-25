@@ -384,6 +384,7 @@ typedef struct {
 #define NGX_HTTP_CACHE_TURBO_CLAIM_FRESH    0
 #define NGX_HTTP_CACHE_TURBO_CLAIM_WINNER   1
 #define NGX_HTTP_CACHE_TURBO_CLAIM_LOSER    2
+#define NGX_HTTP_CACHE_TURBO_CLAIM_THERE    3
 
 /* PERF-7 blob refcount layer. This used to be an abort() stub, on the argument
  * that every fixture here builds COUNTER nodes so the body path is unreachable.
@@ -2400,6 +2401,8 @@ test_claim_place(void)
     uint64_t                      owner_a, owner_b;
     ngx_uint_t                    red = NGX_HTTP_CACHE_TURBO_BLOBF_REDIRECTED;
     ngx_http_cache_turbo_node_t  *ctn;
+    ngx_http_cache_turbo_found_t   found;
+    ngx_http_cache_turbo_reader_t  plain, head;
 
     printf("claim_place(): a fresh page of another place is claimed over\n");
 
@@ -2441,18 +2444,18 @@ test_claim_place(void)
             "could not store the page");
 
     CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(0), 5,
-              here, red, &owner_a) == NGX_HTTP_CACHE_TURBO_CLAIM_FRESH,
+              here, red, NULL, NULL, &owner_a) == NGX_HTTP_CACHE_TURBO_CLAIM_FRESH,
           "a fresh page of the same place must not be fetched again");
     CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(0), 5,
-              there, red, &owner_a) == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER
+              there, red, NULL, NULL, &owner_a) == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER
           && owner_a != 0, "the first request of another place must win");
     CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(0), 5,
-              there, red, &owner_b) == NGX_HTTP_CACHE_TURBO_CLAIM_LOSER
+              there, red, NULL, NULL, &owner_b) == NGX_HTTP_CACHE_TURBO_CLAIM_LOSER
           && owner_b == 0, "the second one must wait");
 
     ngx_test_advance_time(6);
     CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(0), 5,
-              there, red, &owner_b) == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER
+              there, red, NULL, NULL, &owner_b) == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER
           && owner_b != owner_a, "the claim must run out with its lease");
 
     ctn = find(0);
@@ -2463,11 +2466,207 @@ test_claim_place(void)
 
     /* no page at all: the plain claim */
     CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(1), 5,
-              there, red, &owner_a) == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER,
+              there, red, NULL, NULL, &owner_a) == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER,
           "an absent key must be claimed");
     CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(1), 5,
-              there, red, &owner_b) == NGX_HTTP_CACHE_TURBO_CLAIM_LOSER,
+              there, red, NULL, NULL, &owner_b) == NGX_HTTP_CACHE_TURBO_CLAIM_LOSER,
           "an absent key must have one winner");
+
+    /* The request saw the page of `here` stale, and it is fresh by now. */
+    memset(&plain, 0, sizeof(plain));
+    head = plain;
+    head.head = 1;
+    found.place = here;
+    found.flags = red;
+    found.status = 200;
+
+    zone_reset();
+    page[8] = 200;
+    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(0),
+                page, sizeof(page), 2, 60, 0, NULL, NULL, 1) == NGX_OK,
+            "could not store the page to be renewed");
+    ngx_test_advance_time(3);
+    CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(0), 5,
+              there, red, &plain, &found, &owner_a)
+              == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER && owner_a != 0,
+          "one request must ask while the page is stale");
+    CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(0), 5,
+              there, red, &plain, &found, &owner_b)
+              == NGX_HTTP_CACHE_TURBO_CLAIM_LOSER && owner_b == 0,
+          "the others must not ask while the page is stale");
+    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(0),
+                page, sizeof(page), 60, 60, 0, NULL, NULL, 1) == NGX_OK,
+            "could not renew the page");
+
+    owner_b = 99;
+    CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(0), 5,
+              there, red, &plain, &found, &owner_b)
+              == NGX_HTTP_CACHE_TURBO_CLAIM_THERE && owner_b == 0,
+          "a late request must go to the renewed page");
+    found.flags = red | NGX_HTTP_CACHE_TURBO_BLOBF_HDRS_VETTED
+                  | NGX_HTTP_CACHE_TURBO_BLOBF_POLICY_KNOWN;
+    CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(0), 5,
+              there, red, &plain, &found, &owner_b)
+              == NGX_HTTP_CACHE_TURBO_CLAIM_THERE,
+          "the bits that do not say who may have the page must not count");
+    ctn = find(0);
+    REQUIRE(ctn != NULL, "the renewed page is gone");
+    CHECK(!ctn->refreshing, "the late request must leave no claim behind");
+
+    /* Fresh, but not the page this request can go to: it asks. */
+    found.flags = red;
+    found.place = there;
+    CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(0), 1,
+              there, red, &plain, &found, &owner_b)
+              == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER,
+          "a fresh page of a third place must be claimed over");
+    ngx_test_advance_time(2);
+    found.place = here;
+    found.status = 404;
+    CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(0), 1,
+              there, red, &plain, &found, &owner_b)
+              == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER,
+          "a fresh page with another status must be claimed over");
+    ngx_test_advance_time(2);
+    found.status = 200;
+    found.flags = red | NGX_HTTP_CACHE_TURBO_BLOBF_ORIGIN_ENCODED;
+    CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(0), 1,
+              there, red, &plain, &found, &owner_b)
+              == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER,
+          "a fresh page for other visitors must be claimed over");
+    found.flags = red;
+    CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(0), 5,
+              here, red, &plain, &found, &owner_b)
+              == NGX_HTTP_CACHE_TURBO_CLAIM_FRESH,
+          "a request of the page's own place must get it");
+
+    /* The page of `found` in every way, but not for this reader. */
+    found.flags = red | NGX_HTTP_CACHE_TURBO_BLOBF_HEAD_DERIVED;
+    page[6] = (u_char) (found.flags & 0xff);
+    page[7] = (u_char) (found.flags >> 8);
+    zone_reset();
+    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(0),
+                page, sizeof(page), 60, 60, 0, NULL, NULL, 1) == NGX_OK,
+            "could not store the page made by HEAD");
+    CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(0), 5,
+              there, red, &head, &found, &owner_a)
+              == NGX_HTTP_CACHE_TURBO_CLAIM_THERE && owner_a == 0,
+          "a reader that may have the page must go to it");
+    CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(0), 5,
+              there, red, &plain, &found, &owner_a)
+              == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER && owner_a != 0,
+          "a refused reader must claim, not go to the page");
+    CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(0), 5,
+              there, red, &plain, &found, &owner_b)
+              == NGX_HTTP_CACHE_TURBO_CLAIM_LOSER && owner_b == 0,
+          "the second refused reader must wait");
+    CHECK(ngx_test_lock_balanced(), "claim_place left the zone mutex held");
+}
+
+/* entry_refused(): which flag keeps a page from which reader. */
+static void
+test_entry_refused(void)
+{
+    ngx_http_cache_turbo_reader_t  plain, auth, head, br;
+    ngx_uint_t                     breaker, flags;
+
+    printf("entry_refused(): each flag, with and without the breaker\n");
+
+    memset(&plain, 0, sizeof(plain));
+    plain.classes_known = 1;
+    auth = plain;
+    auth.auth = 1;
+    head = plain;
+    head.head = 1;
+    br = plain;
+    br.classes = 1u << NGX_HTTP_CACHE_TURBO_AE_CLASS_BR;
+
+    for (breaker = 0; breaker <= 1; breaker++) {
+        CHECK(ngx_http_cache_turbo_entry_refused(0, &plain, breaker) == 0,
+              "a page without flags is for everyone");
+
+        flags = NGX_HTTP_CACHE_TURBO_BLOBF_BREAKER_ONLY;
+        CHECK(ngx_http_cache_turbo_entry_refused(flags, &plain, breaker)
+              == (breaker ? 0 : flags),
+              "a breaker-only page is for the breaker alone");
+
+        CHECK(ngx_http_cache_turbo_entry_refused(0, &auth, breaker)
+              == NGX_HTTP_CACHE_TURBO_BLOBF_AUTH_SHAREABLE,
+              "a login must not get a page that is not shareable");
+        CHECK(ngx_http_cache_turbo_entry_refused(
+                  NGX_HTTP_CACHE_TURBO_BLOBF_AUTH_SHAREABLE, &auth,
+                  breaker) == 0,
+              "a login may get a shareable page");
+
+        flags = NGX_HTTP_CACHE_TURBO_BLOBF_HEAD_DERIVED;
+        CHECK(ngx_http_cache_turbo_entry_refused(flags, &plain, breaker)
+              == flags, "a GET must not get a page made by HEAD");
+        CHECK(ngx_http_cache_turbo_entry_refused(flags, &head, breaker) == 0,
+              "a HEAD may get a page made by HEAD");
+
+        flags = NGX_HTTP_CACHE_TURBO_BLOBF_ORIGIN_ENCODED
+                | (NGX_HTTP_CACHE_TURBO_AE_CLASS_BR
+                   << NGX_HTTP_CACHE_TURBO_BLOBF_AE_CLASS_SHIFT);
+        CHECK(ngx_http_cache_turbo_entry_refused(flags, &plain, breaker)
+              == NGX_HTTP_CACHE_TURBO_BLOBF_ORIGIN_ENCODED,
+              "a coding the client does not take is refused");
+        CHECK(ngx_http_cache_turbo_entry_refused(flags, &br, breaker) == 0,
+              "a coding the client takes is served");
+        CHECK(ngx_http_cache_turbo_entry_refused(
+                  NGX_HTTP_CACHE_TURBO_BLOBF_ORIGIN_ENCODED, &br, breaker)
+              == NGX_HTTP_CACHE_TURBO_BLOBF_ORIGIN_ENCODED,
+              "an encoded page without a class matches nobody");
+    }
+}
+
+/* A page the reader may not have counts as absent for claim_place(): one
+ * winner, the rest wait, until unstub() or a store ends the claim. */
+static void
+test_claim_refused(void)
+{
+    u_char                         page[NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE + 4];
+    uint64_t                       owner_a, owner_b;
+    ngx_http_cache_turbo_reader_t  plain, head;
+
+    printf("claim_place(): a fresh page the reader may not have is claimed\n");
+
+    memset(&plain, 0, sizeof(plain));
+    head = plain;
+    head.head = 1;
+
+    ngx_memzero(page, sizeof(page));
+    page[6] = (u_char) NGX_HTTP_CACHE_TURBO_BLOBF_HEAD_DERIVED;
+    page[7] = (u_char) (NGX_HTTP_CACHE_TURBO_BLOBF_HEAD_DERIVED >> 8);
+
+    zone_reset();
+    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(0),
+                page, sizeof(page), 60, 0, 0, NULL, NULL, 1) == NGX_OK,
+            "could not store the page");
+
+    CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(0), 5,
+              NULL, 0, &head, NULL, &owner_a) == NGX_HTTP_CACHE_TURBO_CLAIM_FRESH
+          && owner_a == 0, "a reader that may have the page finds it fresh");
+    CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(0), 5,
+              NULL, 0, NULL, NULL, &owner_a) == NGX_HTTP_CACHE_TURBO_CLAIM_FRESH,
+          "without a reader the page is not asked about");
+    CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(0), 5,
+              NULL, 0, &plain, NULL, &owner_a) == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER
+          && owner_a != 0, "the first refused request must win");
+    CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(0), 5,
+              NULL, 0, &plain, NULL, &owner_b) == NGX_HTTP_CACHE_TURBO_CLAIM_LOSER
+          && owner_b == 0, "the second one must wait");
+
+    ngx_http_cache_turbo_shm_unstub(&g_zone, KEY(0), owner_a);
+    CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(0), 5,
+              NULL, 0, &plain, NULL, &owner_b) == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER
+          && owner_b != owner_a, "unstub() must free the claim");
+
+    REQUIRE(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, KEY(0),
+                page, sizeof(page), 60, 0, 0, NULL, NULL, 1) == NGX_OK,
+            "could not store the page again");
+    CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(0), 5,
+              NULL, 0, &plain, NULL, &owner_a) == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER,
+          "store() must end the claim");
     CHECK(ngx_test_lock_balanced(), "claim_place left the zone mutex held");
 }
 
@@ -9542,6 +9741,8 @@ main(void)
     test_cr_b_unstub_preserves_counter();
     test_claim_single_flight();
     test_claim_place();
+    test_entry_refused();
+    test_claim_refused();
     test_lease_owner_identity();
     test_count_miss_semantics();
     test_count_miss_window_restarts();

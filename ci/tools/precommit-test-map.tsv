@@ -76,6 +76,7 @@ contrib/cache-turbo-identity-probe.py|ci/tests/test_identity_probe_transport.py	
 ci/tools/areas/l2.py	build	@area l2
 ci/tools/areas/place.py	build	@area place
 ci/tools/areas/policy.py	build	@area policy
+ci/tools/areas/refusal.py	build	@area refusal
 ci/tools/areas/tune.py	build	@area tune
 ci/tools/areas/xaccel.py	build	@area xaccel
 

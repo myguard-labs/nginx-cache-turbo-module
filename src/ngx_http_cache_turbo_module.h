@@ -1625,6 +1625,10 @@ typedef struct ngx_http_cache_turbo_shctx_s {
     ngx_atomic_t             test_brk_armings_l1;
     ngx_atomic_t             test_brk_armings_l2;
 
+    /* Pages serve() refused (entry_refused()). The lookups and claims pass over
+     * such pages, so this moves only when one was stored after they looked. */
+    ngx_atomic_t             test_serve_refused;
+
     /* H-2/O4.4-j: lifetime count of times the reclaim predicate's `else`
      * (ngx_http_cache_turbo_shm.c, ngx_http_cache_turbo_shm_breaker_state())
      * was reached with an observed generation MISMATCH (open_for > 0 &&
@@ -2922,6 +2926,25 @@ ngx_http_cache_turbo_clcf_vhost_slot(ngx_http_cache_turbo_loc_conf_t *clcf)
 }
 
 
+/* What decides if this request may have a cached page (entry_refused()), read
+ * from the request once so that it can be asked under the zone mutex. */
+typedef struct {
+    unsigned                 auth:1;      /* sent an Authorization header    */
+    unsigned                 head:1;      /* is a HEAD                       */
+    unsigned                 classes_known:1; /* `classes` is filled in      */
+    unsigned                 classes:4;   /* bit n: accepts the coding with
+                                           * AE_CLASS n                      */
+} ngx_http_cache_turbo_reader_t;
+
+
+/* A cached page of another place that this request can go to. */
+typedef struct {
+    const u_char            *place;
+    ngx_uint_t               flags;       /* BLOBF_* of the page             */
+    uint32_t                 status;
+} ngx_http_cache_turbo_found_t;
+
+
 /* per-request context */
 typedef struct {
     unsigned                 ct_active:1; /* Q1: cache-turbo engaged for this
@@ -2989,6 +3012,10 @@ typedef struct {
     unsigned                 place_renew:1; /* an earlier pass had place_ask:
                                              * renew the stale page now,
                                              * without the dice              */
+    ngx_http_cache_turbo_reader_t  reader;  /* set in the access prologue    */
+    unsigned                 entry_refused:1; /* this request may not have
+                                               * the cached page: it counts
+                                               * as absent                   */
     unsigned                 auth_shareable:1;
     unsigned                 captured:1;  /* response captured for store    */
     unsigned                 served:1;    /* we served from cache           */
@@ -3978,20 +4005,6 @@ struct ngx_cache_turbo_l1_backend_s {
     void       (*stats)(ngx_http_cache_turbo_zone_t *z,
         ngx_http_cache_turbo_stats_t *out);
 
-    /* Cold-miss single-flight claim (v10). Atomically (under the zone mutex)
-     * decide whether this request regenerates the key or waits for someone else.
-     * Returns CLAIM_WINNER (took/created the in-flight stub — go to origin),
-     * CLAIM_LOSER (someone else is in flight — wait), or CLAIM_FRESH (a real
-     * fresh entry raced in — re-serve via lookup). lock_ttl bounds the stub.
-     *
-     * CTXRDR-ADOPT-LEASE: on CLAIM_WINNER, *owner receives the zone-wide token
-     * identifying THIS request as the lease holder; it must be stored in the ctx
-     * and handed back to unstub(). Set to 0 on every non-winner return. Callers
-     * must not treat a past win as current ownership -- ask shm_owns(). */
-    ngx_int_t  (*claim)(ngx_http_cache_turbo_zone_t *z,
-        ngx_http_cache_turbo_vhost_slot_t *vhost, u_char *key_hash,
-        uint32_t hash, time_t lock_ttl, uint64_t *owner);
-
     /* min_uses miss counter (v15). Atomically (under the zone mutex) count one
      * cold miss for the key and decide whether it has now been requested enough
      * times to be worth caching. Returns NGX_OK (>= min_uses — proceed to the
@@ -4059,6 +4072,8 @@ struct ngx_cache_turbo_l1_backend_s {
 #define NGX_HTTP_CACHE_TURBO_CLAIM_WINNER  0
 #define NGX_HTTP_CACHE_TURBO_CLAIM_LOSER   1
 #define NGX_HTTP_CACHE_TURBO_CLAIM_FRESH   2
+/* claim_place() only: the page at `found` is fresh again. No claim taken. */
+#define NGX_HTTP_CACHE_TURBO_CLAIM_THERE   3
 
 /* store_if() predicates (AUD-L2-PROMOTE-RACE / AUD-5XX-CTA) -- see the L1
  * vtable `store_if` comment for the exact refusal rule each one applies. */

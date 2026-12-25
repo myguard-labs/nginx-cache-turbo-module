@@ -230,19 +230,37 @@ ngx_int_t ngx_http_cache_turbo_shm_purge_all(ngx_http_cache_turbo_zone_t *z,
 void ngx_http_cache_turbo_shm_stats(ngx_http_cache_turbo_zone_t *z,
     ngx_http_cache_turbo_stats_t *out);
 
-/* Cold-miss single-flight claim (v10). See the L1 vtable `claim` comment.
- * Returns NGX_HTTP_CACHE_TURBO_CLAIM_{WINNER,LOSER,FRESH}. */
+/* Cold-miss single-flight claim (v10). Atomically (under the zone mutex)
+ * decide whether this request regenerates the key or waits for someone else.
+ * Returns CLAIM_WINNER (took/created the in-flight stub -- go to origin),
+ * CLAIM_LOSER (someone else is in flight -- wait), or CLAIM_FRESH (a real
+ * fresh entry raced in -- re-serve via lookup). lock_ttl bounds the stub.
+ *
+ * CTXRDR-ADOPT-LEASE: on CLAIM_WINNER, *owner receives the zone-wide token
+ * identifying THIS request as the lease holder; it must be stored in the ctx
+ * and handed back to unstub(). Set to 0 on every non-winner return. Callers
+ * must not treat a past win as current ownership -- ask shm_owns().
+ *
+ * Requests use shm_claim_place(); this is the same claim without a reader. */
 ngx_int_t ngx_http_cache_turbo_shm_claim(ngx_http_cache_turbo_zone_t *z,
     ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash, time_t lock_ttl, uint64_t *owner);
 
-/* The same claim for a request that cannot use the cached page because it was
- * made at another place (blob_elsewhere): such a page counts as absent even
- * while it is fresh. The page stays for the requests that can use it. */
+/* The same claim for a request that may not be able to use the cached page:
+ * one made at another place (blob_elsewhere) or one the reader may not have
+ * (entry_refused) counts as absent even while it is fresh. The page stays for
+ * the requests that can use it. `place` or `reader` NULL: do not ask that.
+ *
+ * `found` is for a request that can go to the page's place and only wants the
+ * claim because the page was stale at its lookup: when a page of that place,
+ * with that status and for the same visitors, is fresh by now, the answer is
+ * CLAIM_THERE. A page the reader may not have never gives it. NULL = no such
+ * place. */
 ngx_int_t ngx_http_cache_turbo_shm_claim_place(ngx_http_cache_turbo_zone_t *z,
     ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash, time_t lock_ttl, const u_char *place,
-    ngx_uint_t flags, uint64_t *owner);
+    ngx_uint_t flags, const ngx_http_cache_turbo_reader_t *reader,
+    const ngx_http_cache_turbo_found_t *found, uint64_t *owner);
 
 /* min_uses miss counter (v15). See the L1 vtable `count_miss` comment. Returns
  * NGX_OK when the key has reached min_uses (store-eligible — proceed to the
@@ -1064,28 +1082,51 @@ typedef struct {
 
 /* The bit that keeps a page with these flags from this request, or 0.
  * `breaker`: the page would be the breaker's fallback. serve() enforces this;
- * place_jump() asks before it sends a request to a page it cannot have. */
+ * the lookups and the claims ask first, so that a page the request cannot have
+ * counts as absent. Reads no request memory: it may run under the zone mutex.
+ * An ORIGIN_ENCODED page needs reader->classes (reader_classes()); without it
+ * the page is refused. */
 static ngx_inline ngx_uint_t
-ngx_http_cache_turbo_blob_refused(ngx_http_request_t *r, ngx_uint_t flags,
-    ngx_uint_t breaker)
+ngx_http_cache_turbo_entry_refused(ngx_uint_t flags,
+    const ngx_http_cache_turbo_reader_t *reader, ngx_uint_t breaker)
 {
+    ngx_uint_t  class;
+
     if ((flags & NGX_HTTP_CACHE_TURBO_BLOBF_BREAKER_ONLY) && !breaker) {
         return NGX_HTTP_CACHE_TURBO_BLOBF_BREAKER_ONLY;
     }
 
-    if (r->headers_in.authorization != NULL
-        && !(flags & NGX_HTTP_CACHE_TURBO_BLOBF_AUTH_SHAREABLE))
-    {
+    if (reader->auth && !(flags & NGX_HTTP_CACHE_TURBO_BLOBF_AUTH_SHAREABLE)) {
         return NGX_HTTP_CACHE_TURBO_BLOBF_AUTH_SHAREABLE;
     }
 
-    if ((flags & NGX_HTTP_CACHE_TURBO_BLOBF_HEAD_DERIVED)
-        && !(r->method & NGX_HTTP_HEAD))
-    {
+    if ((flags & NGX_HTTP_CACHE_TURBO_BLOBF_HEAD_DERIVED) && !reader->head) {
         return NGX_HTTP_CACHE_TURBO_BLOBF_HEAD_DERIVED;
     }
 
+    if (flags & NGX_HTTP_CACHE_TURBO_BLOBF_ORIGIN_ENCODED) {
+        class = (flags & NGX_HTTP_CACHE_TURBO_BLOBF_AE_CLASS_MASK)
+                >> NGX_HTTP_CACHE_TURBO_BLOBF_AE_CLASS_SHIFT;
+
+        if (class == NGX_HTTP_CACHE_TURBO_AE_CLASS_IDENTITY
+            || !(reader->classes & (1u << class)))
+        {
+            return NGX_HTTP_CACHE_TURBO_BLOBF_ORIGIN_ENCODED;
+        }
+    }
+
     return 0;
+}
+
+/* Start a reader from the request; the codings are filled on demand. */
+static ngx_inline void
+ngx_http_cache_turbo_reader_set(ngx_http_request_t *r,
+    ngx_http_cache_turbo_reader_t *reader)
+{
+    reader->auth = r->headers_in.authorization != NULL;
+    reader->head = (r->method & NGX_HTTP_HEAD) != 0;
+    reader->classes_known = 0;
+    reader->classes = 0;
 }
 
 /*
@@ -1441,6 +1482,8 @@ ngx_uint_t ngx_http_cache_turbo_response_encoded(ngx_http_request_t *r);
 ngx_uint_t ngx_http_cache_turbo_response_ae_class(ngx_http_request_t *r);
 ngx_uint_t ngx_http_cache_turbo_ae_class_accepted(ngx_http_request_t *r,
     ngx_uint_t class);
+void ngx_http_cache_turbo_reader_classes(ngx_http_request_t *r,
+    ngx_http_cache_turbo_reader_t *reader);
 
 /* Called from ngx_http_cache_turbo_normalized_args_variable() in module.c. */
 size_t ngx_http_cache_turbo_vary_suffix(ngx_http_request_t *r,

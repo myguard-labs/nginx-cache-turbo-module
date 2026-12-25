@@ -939,6 +939,7 @@ ngx_http_cache_turbo_vary_l1_fresh(ngx_http_request_t *r,
     uint16_t                      flags;
     ngx_int_t                     fresh_ok = 1, stale_ok;
     ngx_http_cache_turbo_node_t  *ctn;
+    ngx_http_cache_turbo_reader_t  reader;
 
     ctn = clcf->l1->lookup(z, ctx->key_hash, hash);
 
@@ -949,16 +950,12 @@ ngx_http_cache_turbo_vary_l1_fresh(ngx_http_request_t *r,
 
     flags = ngx_http_cache_turbo_get_u16(ctn->data + 6);
 
-    if ((flags & NGX_HTTP_CACHE_TURBO_BLOBF_BREAKER_ONLY)
-        || ((flags & NGX_HTTP_CACHE_TURBO_BLOBF_HEAD_DERIVED)
-            && !(r->method & NGX_HTTP_HEAD))
-        || (r->headers_in.authorization != NULL
-            && !(flags & NGX_HTTP_CACHE_TURBO_BLOBF_AUTH_SHAREABLE))
-        || ((flags & NGX_HTTP_CACHE_TURBO_BLOBF_ORIGIN_ENCODED)
-            && !ngx_http_cache_turbo_ae_class_accepted(r,
-                   (flags & NGX_HTTP_CACHE_TURBO_BLOBF_AE_CLASS_MASK)
-                   >> NGX_HTTP_CACHE_TURBO_BLOBF_AE_CLASS_SHIFT)))
-    {
+    ngx_http_cache_turbo_reader_set(r, &reader);
+    if (flags & NGX_HTTP_CACHE_TURBO_BLOBF_ORIGIN_ENCODED) {
+        ngx_http_cache_turbo_reader_classes(r, &reader);
+    }
+
+    if (ngx_http_cache_turbo_entry_refused(flags, &reader, 0)) {
         return 0;
     }
 
@@ -1367,6 +1364,33 @@ ngx_http_cache_turbo_ae_class_accepted(ngx_http_request_t *r,
     }
 
     return 0;
+}
+
+
+/* Fill reader->classes from Accept-Encoding, once per reader. */
+void
+ngx_http_cache_turbo_reader_classes(ngx_http_request_t *r,
+    ngx_http_cache_turbo_reader_t *reader)
+{
+    ngx_uint_t  class, classes;
+
+    if (reader->classes_known) {
+        return;
+    }
+
+    classes = 0;
+
+    for (class = NGX_HTTP_CACHE_TURBO_AE_CLASS_GZIP;
+         class <= NGX_HTTP_CACHE_TURBO_AE_CLASS_ZSTD;
+         class++)
+    {
+        if (ngx_http_cache_turbo_ae_class_accepted(r, class)) {
+            classes |= 1u << class;
+        }
+    }
+
+    reader->classes = classes & 0x0f;
+    reader->classes_known = 1;
 }
 
 

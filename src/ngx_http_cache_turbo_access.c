@@ -188,6 +188,21 @@ ngx_http_cache_turbo_jumped(ngx_http_request_t *r)
 }
 
 
+/* entry_refused() for a page a lookup just found. A page stored in the
+ * origin's coding needs the codings the client takes; the prologue filled them
+ * only where such pages are stored now. */
+static ngx_uint_t
+ngx_http_cache_turbo_access_refused(ngx_http_request_t *r,
+    ngx_http_cache_turbo_ctx_t *ctx, ngx_uint_t flags, ngx_uint_t breaker)
+{
+    if (flags & NGX_HTTP_CACHE_TURBO_BLOBF_ORIGIN_ENCODED) {
+        ngx_http_cache_turbo_reader_classes(r, &ctx->reader);
+    }
+
+    return ngx_http_cache_turbo_entry_refused(flags, &ctx->reader, breaker);
+}
+
+
 /* Work out where this pass of the request is in the configuration (see `place`
  * in internal.h). The first pass is known by its location, and so is a named
  * location. After an internal redirect the URI decides the location, so the
@@ -676,6 +691,13 @@ ngx_http_cache_turbo_access_prologue(ngx_http_request_t *r,
     }
 
     ngx_http_cache_turbo_place_set(r, ctx);
+
+    ngx_http_cache_turbo_reader_set(r, &ctx->reader);
+    ctx->entry_refused = 0;
+
+    if (clcf->key_encoded_origin) {
+        ngx_http_cache_turbo_reader_classes(r, &ctx->reader);
+    }
 
     /* Q1: cache-turbo is engaged for this request (enabled, cacheable method,
      * main request). The $cache_turbo_active variable reads this (gated by
@@ -1907,7 +1929,7 @@ ngx_http_cache_turbo_access_l1(ngx_http_request_t *r,
      * every terminal exit the caller returns *rc without reading hash again,
      * exactly as the inline code left its own `hash` local behind. */
     uint32_t                      hash = *hashp;
-    ngx_uint_t                    other;
+    ngx_uint_t                    other, refused;
     ngx_http_cache_turbo_node_t  *ctn;
     time_t                        now;
 
@@ -2028,13 +2050,21 @@ ngx_http_cache_turbo_access_l1(ngx_http_request_t *r,
             && ngx_http_cache_turbo_place_check(ctx, ctn->data, ctn->len,
                    now, ctn->fresh_until, ctn->stale_until);
 
+    /* Nor is a page this request may not have. serve() would refuse it, and
+     * then nobody would claim the fetch: it counts as absent instead. */
+    refused = ctn != NULL && ctn->kind == NGX_HTTP_CACHE_TURBO_NODE_ENTRY
+              && ctn->len > 0 && !other
+              && ngx_http_cache_turbo_access_refused(r, ctx,
+                     ngx_http_cache_turbo_get_u16(ctn->data + 6), 0);
+    ctx->entry_refused = refused != 0;
+
     /* COR-5(b): consume this node's dropped-index flag while we already hold
      * the mutex for the lookup above -- no extra acquisition, and the clear is
      * atomic with the read so two concurrent hits cannot both re-issue. The
      * re-issue itself happens AFTER each arm's unlock (see
      * ngx_http_cache_turbo_varidx_reissue); the retention is copied out by
      * value here because `ctn` must not be touched once the lock is gone. */
-    if (ctn != NULL && !other && ctn->varidx_pending) {
+    if (ctn != NULL && !other && !refused && ctn->varidx_pending) {
         ctn->varidx_pending = 0;
         ctx->varidx_reissue = 1;
         ctx->varidx_reissue_ttl = ctn->stale_until > 0
@@ -2042,7 +2072,16 @@ ngx_http_cache_turbo_access_l1(ngx_http_request_t *r,
                                   : 0;
     }
 
-    if (ctn != NULL && !other) {
+    if (refused) {
+        /* Not a hit at any age, but it may be the breaker's fallback. */
+        if (!ngx_http_cache_turbo_access_refused(r, ctx,
+                ngx_http_cache_turbo_get_u16(ctn->data + 6), 1))
+        {
+            ngx_http_cache_turbo_access_l1_breaker_arm(r, clcf, z, ctx, ctn,
+                hash);
+        }
+
+    } else if (ctn != NULL && !other) {
         time_t     fresh_until = ctn->fresh_until;
         time_t     stale_until = ctn->stale_until;
         ngx_int_t  fresh_ok = 1, stale_ok = 1;
@@ -2964,6 +3003,44 @@ ngx_http_cache_turbo_access_l2_get(ngx_http_request_t *r,
 
 
 
+/* Arm the breaker fallback from the L2 blob. Only ctx writes, no lock. */
+static void
+ngx_http_cache_turbo_access_l2_breaker_arm(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
+    ngx_http_cache_turbo_zone_t *z, uint32_t hash)
+{
+    /* P6/O4.3: arm the breaker fallback from the L2 blob too. This
+     * is the L1-absent / L1-evicted case -- a peer's copy that is
+     * past its serveable window. Same any-age rule and same
+     * breaker_should_consult() off-switch as the L1 site above. */
+    if (!ctx->brk_arm_done
+        && ngx_http_cache_turbo_breaker_should_consult(clcf))
+    {
+        /* No copy: ctx->l2_blob already lives in r->pool with the
+         * same lifetime as this request, so pointing at it is both
+         * correct and free. brk_ref stays NULL -- there is no shm
+         * slab reference to drop. */
+        ctx->brk_snap = ctx->l2_blob;
+        ctx->brk_snap_len = ctx->l2_blob_len;
+        ctx->brk_ref = NULL;
+        ctx->brk_arm_done = 1;
+        ctx->brk_armed = 1;
+#if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
+    && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
+        /* O4.4-i negative control for THIS site. Inside the
+         * should_consult() branch on purpose -- see field comment.
+         * Bumps the L2 field only, so a delta here cannot have come
+         * from the L1 site above. */
+        (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->test_brk_armings_l2, 1);
+#endif
+        ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                       "cache_turbo: breaker fallback armed from "
+                       "L2 \"%V\" key=%ui", &r->uri,
+                       (ngx_uint_t) hash);
+    }
+}
+
+
 /* MAINT-H4e phase helper for ngx_http_cache_turbo_access_l2().
  * PHASE 3a -- the L2 blob is present but past its serveable window: arm the
  * breaker/SIE fallbacks from it and mark EXPIRED. Stayed WHOLE rather than
@@ -2998,35 +3075,7 @@ ngx_http_cache_turbo_access_l2_expired_arm(ngx_http_request_t *r,
      * copy) and this L2 blob still carries a serve-on-error window
      * (created + sie_ttl) covering now, arm from it so a failing
      * origin below replays it instead of erroring. */
-    /* P6/O4.3: arm the breaker fallback from the L2 blob too. This
-     * is the L1-absent / L1-evicted case -- a peer's copy that is
-     * past its serveable window. Same any-age rule and same
-     * breaker_should_consult() off-switch as the L1 site above. */
-    if (!ctx->brk_arm_done
-        && ngx_http_cache_turbo_breaker_should_consult(clcf))
-    {
-        /* No copy: ctx->l2_blob already lives in r->pool with the
-         * same lifetime as this request, so pointing at it is both
-         * correct and free. brk_ref stays NULL -- there is no shm
-         * slab reference to drop. */
-        ctx->brk_snap = ctx->l2_blob;
-        ctx->brk_snap_len = ctx->l2_blob_len;
-        ctx->brk_ref = NULL;
-        ctx->brk_arm_done = 1;
-        ctx->brk_armed = 1;
-#if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
-    && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
-        /* O4.4-i negative control for THIS site. Inside the
-         * should_consult() branch on purpose -- see field comment.
-         * Bumps the L2 field only, so a delta here cannot have come
-         * from the L1 site above. */
-        (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->test_brk_armings_l2, 1);
-#endif
-        ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                       "cache_turbo: breaker fallback armed from "
-                       "L2 \"%V\" key=%ui", &r->uri,
-                       (ngx_uint_t) hash);
-    }
+    ngx_http_cache_turbo_access_l2_breaker_arm(r, clcf, ctx, z, hash);
 
     if (!ctx->sie_armed && bh->sie_ttl > 0
         && ngx_time() < (time_t) bh->created + (time_t) bh->sie_ttl)
@@ -3258,6 +3307,7 @@ ngx_http_cache_turbo_access_l2(ngx_http_request_t *r,
     if (!reserve && hash != asked) {
         /* The marker led to another key; L1 was not asked about that one. */
         ctx->place_other = 0;
+        ctx->entry_refused = 0;
     }
 
     if (ctx->place_other && !ctx->place_final) {
@@ -3306,6 +3356,28 @@ ngx_http_cache_turbo_access_l2(ngx_http_request_t *r,
                  * that may serve it then needs no second GET. A live L1 entry
                  * stays: a store ends the claim on it, and every visitor of a
                  * crowd comes here with the same page. */
+                if (rem_stale > 0) {
+                    (void) clcf->l1->store_if(z,
+                               ngx_http_cache_turbo_clcf_vhost_slot(clcf),
+                               ctx->key_hash, hash,
+                               ctx->l2_blob, ctx->l2_blob_len,
+                               rem_fresh, rem_stale,
+                               NGX_HTTP_CACHE_TURBO_STORE_IF_ABSENT_OR_DEAD,
+                               NULL);
+                }
+
+            } else if (ngx_http_cache_turbo_access_refused(r, ctx, bh.flags,
+                                                           0))
+            {
+                /* The same for a page this request may not have. */
+                ctx->entry_refused = 1;
+
+                if (!ngx_http_cache_turbo_access_refused(r, ctx, bh.flags, 1))
+                {
+                    ngx_http_cache_turbo_access_l2_breaker_arm(r, clcf, ctx,
+                        z, hash);
+                }
+
                 if (rem_stale > 0) {
                     (void) clcf->l1->store_if(z,
                                ngx_http_cache_turbo_clcf_vhost_slot(clcf),
@@ -3719,7 +3791,7 @@ ngx_http_cache_turbo_access_min_uses(ngx_http_request_t *r,
      * A page request of our own crawler is not counted here nor there: the
      * crawl exists to store the page. */
     if (clcf->min_uses > 1 && !ctx->min_uses_passed && !ctx->lock_done
-        && !clcf->lock && !ctx->place_final
+        && !clcf->lock && !ctx->place_final && !ctx->entry_refused
         && !ngx_http_cache_turbo_crawled(r))
     {
         if (clcf->l1->count_miss(z, ngx_http_cache_turbo_clcf_vhost_slot(clcf),
@@ -3814,7 +3886,7 @@ ngx_http_cache_turbo_cold_resume_locked(ngx_http_request_t *r,
  * the window is unchanged and `fresh`/`body` never escape it unpinned: the
  * blob_acquire() runs under the same hold that resolved the node, and the
  * reference is handed to serve() which registers the pool-lifetime drop.
- * l1->claim() and l1->resolve_miss() lock internally and are called with the
+ * shm_claim_place() and l1->resolve_miss() lock internally and are called with the
  * mutex NOT held, as before.
  *
  * ⚠ Can park (NGX_AGAIN on the cross-node NX lock); the lease token is
@@ -3870,7 +3942,7 @@ ngx_http_cache_turbo_access_cold(ngx_http_request_t *r,
          * already returned, so reaching here with merge_min_uses true always
          * means this is the first synchronous pass. */
         merge_min_uses = (clcf->min_uses > 1 && !ctx->min_uses_passed
-                          && !ctx->place_final
+                          && !ctx->place_final && !ctx->entry_refused
                           && !ngx_http_cache_turbo_crawled(r));
 
         if (merge_min_uses) {
@@ -3907,7 +3979,19 @@ ngx_http_cache_turbo_access_cold(ngx_http_request_t *r,
 
             ctx->min_uses_passed = 1;
 
-            if (cl == NGX_HTTP_CACHE_TURBO_CLAIM_FRESH) {
+            if (cl == NGX_HTTP_CACHE_TURBO_CLAIM_FRESH && fresh_data != NULL
+                && ngx_http_cache_turbo_access_refused(r, ctx,
+                       ngx_http_cache_turbo_get_u16(fresh_data + 6), 0))
+            {
+                /* The page that raced in is not for this request: ask again,
+                 * with a claim that counts it as absent. */
+                ngx_http_cache_turbo_blob_release(z, fresh_data);
+                fresh_data = NULL;
+                ctx->entry_refused = 1;
+                merge_min_uses = 0;
+            }
+
+            if (merge_min_uses && cl == NGX_HTTP_CACHE_TURBO_CLAIM_FRESH) {
                 /* Mirrors the CLAIM_FRESH branch below, but resolve_miss()
                  * already handed back the raced-in blob PRE-REFERENCED (the
                  * PERF-7 blob_acquire() ran inside claim_locked()'s own
@@ -3959,15 +4043,18 @@ ngx_http_cache_turbo_access_cold(ngx_http_request_t *r,
                 return NGX_DONE;
 
             }
-        } else if (ctx->place_final) {
+        }
+
+        if (!merge_min_uses) {
+            /* Before the content handler is next, a page of another place is
+             * not ours to claim over: only then is `place` passed. */
             cl = ngx_http_cache_turbo_shm_claim_place(z,
                      ngx_http_cache_turbo_clcf_vhost_slot(clcf),
-                     ctx->key_hash, hash, lock_ttl, ctx->place,
-                     ctx->place_flags, &claim_owner);
-        } else {
-            cl = clcf->l1->claim(z, ngx_http_cache_turbo_clcf_vhost_slot(clcf),
-                     ctx->key_hash, hash, lock_ttl, &claim_owner);
+                     ctx->key_hash, hash, lock_ttl,
+                     ctx->place_final ? ctx->place : NULL, ctx->place_flags,
+                     &ctx->reader, NULL, &claim_owner);
         }
+
         /* Stash the lease token now: if this claim is a CLAIM_WINNER that
          * goes on to fire the cross-node NX lock below, the request parks
          * (NGX_AGAIN) and resumes at the top of this block on a fresh call
@@ -4130,6 +4217,7 @@ ngx_http_cache_turbo_head_store_warm(ngx_http_request_t *r,
     if (!clcf->store_head
         || !(r->method & NGX_HTTP_HEAD)
         || ctx == NULL
+        || ctx->entry_refused       /* there is a page, only not for us */
         || ctx->head_warm_fired)
     {
         return;
@@ -4299,7 +4387,9 @@ ngx_http_cache_turbo_place_jump(ngx_http_request_t *r,
     }
 
     /* The target would not serve this page to this request either. */
-    if (ngx_http_cache_turbo_blob_refused(r, ctx->place_found_flags, down)) {
+    if (ngx_http_cache_turbo_access_refused(r, ctx, ctx->place_found_flags,
+                                            down))
+    {
         return NGX_DECLINED;
     }
 
@@ -4311,12 +4401,21 @@ ngx_http_cache_turbo_place_jump(ngx_http_request_t *r,
     }
 
     if (!ctx->place_fresh && (!down || due) && !ctx->req_only_if_cached) {
+        ngx_http_cache_turbo_found_t  found;
 
         lock_ttl = clcf->lock_ttl > 0 ? clcf->lock_ttl : 5;
 
+        /* Another worker may have stored a new error page since the lookup.
+         * Then nobody has to ask. A request with limits of its own on the age
+         * of a page still asks: the new page may not meet them either. */
+        found.place = ctx->place_found;
+        found.flags = ctx->place_found_flags;
+        found.status = ctx->place_found_status;
+
         cl = ngx_http_cache_turbo_shm_claim_place(z,
                  ngx_http_cache_turbo_clcf_vhost_slot(clcf), ctx->key_hash,
-                 hash, lock_ttl, ctx->place, ctx->place_flags, &owner);
+                 hash, lock_ttl, ctx->place, ctx->place_flags, &ctx->reader,
+                 ctx->has_req_bounds ? NULL : &found, &owner);
 
         if (cl == NGX_HTTP_CACHE_TURBO_CLAIM_FRESH) {
             return NGX_DECLINED;
@@ -4328,7 +4427,9 @@ ngx_http_cache_turbo_place_jump(ngx_http_request_t *r,
         }
 
         ask = cl == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER
-              || ngx_http_cache_turbo_cold_adopt_own_stub(r, ctx, z) == NGX_OK;
+              || (cl == NGX_HTTP_CACHE_TURBO_CLAIM_LOSER
+                  && ngx_http_cache_turbo_cold_adopt_own_stub(r, ctx, z)
+                     == NGX_OK);
 
         if (ask && due) {
             ngx_http_cache_turbo_access_breaker_consult(r, clcf, ctx, z, hash);
