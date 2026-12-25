@@ -444,6 +444,12 @@ def run_all(ng: Nginx, origin: Origin,
     test_conditional_ims_old_full(ng)
     test_conditional_inm_beats_ims(ng)
     test_conditional_inm_mismatch_beats_ims(ng, origin)
+    test_conditional_fields_hit(ng)
+    test_conditional_fields_other_status(ng)
+    test_conditional_if_modified_since_modes(ng)
+    test_conditional_fields_filters_hit_matches_miss(ng)
+    test_conditional_fields_stale_and_renewed(ng)
+    test_conditional_fields_sie(ng)
     test_rfc6_stale_conditional_full(ng, origin)
     test_rfc3_date_stable_across_hits(ng)
     test_rfc1_only_if_cached_miss_504(ng, origin)
@@ -852,6 +858,7 @@ def run_all(ng: Nginx, origin: Origin,
             test_l2_tag_purge_during_304_wins(ng, redis)
             test_cor5_redis_variant_purge(ng, origin, redis)  # COR-5 variant index
             test_range_multipart_l2_fill(ng, redis)
+            test_conditional_fields_l2_fill(ng, redis)
             test_l2_vary_language_region_purge(ng, origin, redis)  # C1
             test_l2_vary_language_upgrade_keys(ng, origin, redis)  # C1
             # COR-5(b): a variant-index write dropped before the wire self-heals

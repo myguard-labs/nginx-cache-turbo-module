@@ -1904,9 +1904,10 @@ ngx_http_cache_turbo_req_serve_verdict(ngx_http_cache_turbo_ctx_t *ctx,
 
 
 
-/* Add a simple response header (name/value already in a stable buffer). */
-ngx_int_t
-ngx_http_cache_turbo_add_header(ngx_http_request_t *r,
+/* Add a response header (name/value already in a stable buffer) and return its
+ * list entry, or NULL when out of memory. */
+static ngx_table_elt_t *
+ngx_http_cache_turbo_push_header(ngx_http_request_t *r,
     u_char *name, size_t nlen, u_char *val, size_t vlen)
 {
     ngx_table_elt_t  *h;
@@ -1914,7 +1915,7 @@ ngx_http_cache_turbo_add_header(ngx_http_request_t *r,
     h = ngx_http_cache_turbo_restore_alloc_fails(r)
             ? NULL : ngx_list_push(&r->headers_out.headers);
     if (h == NULL) {
-        return NGX_ERROR;
+        return NULL;
     }
 
     h->hash = 1;
@@ -1926,7 +1927,17 @@ ngx_http_cache_turbo_add_header(ngx_http_request_t *r,
     h->next = NULL;
 #endif
 
-    return NGX_OK;
+    return h;
+}
+
+
+/* Add a simple response header (name/value already in a stable buffer). */
+ngx_int_t
+ngx_http_cache_turbo_add_header(ngx_http_request_t *r,
+    u_char *name, size_t nlen, u_char *val, size_t vlen)
+{
+    return ngx_http_cache_turbo_push_header(r, name, nlen, val, vlen) == NULL
+           ? NGX_ERROR : NGX_OK;
 }
 
 
@@ -2527,28 +2538,36 @@ ngx_http_cache_turbo_not_modified_etag(ngx_http_request_t *r,
 
 
 /* Phase 2 of ngx_http_cache_turbo_not_modified(): check If-Modified-Since
- * header (time comparison). Returns non-zero if resource was not modified
- * (Last-Modified <= If-Modified-Since).
+ * header (time comparison) the way the location's if_modified_since says:
+ * "off" never matches, "exact" (nginx's default) wants the same date, "before"
+ * also takes a later one. Returns non-zero if the page was not modified.
  */
 static ngx_uint_t
 ngx_http_cache_turbo_not_modified_time(ngx_http_request_t *r,
     u_char *lm, size_t lm_len)
 {
-    ngx_table_elt_t  *ims = r->headers_in.if_modified_since;
-    time_t           ims_t, lm_t;
+    ngx_table_elt_t           *ims = r->headers_in.if_modified_since;
+    ngx_http_core_loc_conf_t  *clcf;
+    time_t                     ims_t, lm_t;
 
     if (ims == NULL || lm_len == 0) {
+        return 0;
+    }
+
+    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+    if (clcf->if_modified_since == NGX_HTTP_IMS_OFF) {
         return 0;
     }
 
     ims_t = ngx_parse_http_time(ims->value.data, ims->value.len);
     lm_t  = ngx_parse_http_time(lm, lm_len);
 
-    if (ims_t != NGX_ERROR && lm_t != NGX_ERROR && lm_t <= ims_t) {
-        return 1;
+    if (ims_t == NGX_ERROR || lm_t == NGX_ERROR) {
+        return 0;
     }
 
-    return 0;
+    return lm_t == ims_t
+           || (clcf->if_modified_since == NGX_HTTP_IMS_BEFORE && lm_t < ims_t);
 }
 
 
@@ -2685,14 +2704,91 @@ ngx_http_cache_turbo_restore_content_type(ngx_http_request_t *r,
 }
 
 
+/* Add one Cache-Control entry to the end of nginx's typed chain, as the
+ * upstream module does for a response with several of them. */
+static ngx_int_t
+ngx_http_cache_turbo_link_cache_control(ngx_http_request_t *r,
+    ngx_table_elt_t *h)
+{
+#if (nginx_version >= 1023000)
+    ngx_table_elt_t  **ph;
+
+    for (ph = &r->headers_out.cache_control; *ph; ph = &(*ph)->next) {
+        /* find the end */
+    }
+    *ph = h;
+#else
+    ngx_table_elt_t  **ph;
+
+    if (r->headers_out.cache_control.elts == NULL
+        && ngx_array_init(&r->headers_out.cache_control, r->pool, 2,
+                          sizeof(ngx_table_elt_t *)) != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    ph = ngx_array_push(&r->headers_out.cache_control);
+    if (ph == NULL) {
+        return NGX_ERROR;
+    }
+    *ph = h;
+#endif
+
+    return NGX_OK;
+}
+
+
+/* Point nginx's typed response fields at a replayed header, so that the core
+ * filters (conditions, ranges, "expires", sub_filter, gzip) treat a stored
+ * page as they treat the origin's own answer. */
+static ngx_int_t
+ngx_http_cache_turbo_link_header(ngx_http_request_t *r, ngx_table_elt_t *h,
+    ngx_uint_t role)
+{
+    switch (role) {
+
+    case NGX_HTTP_CACHE_TURBO_HROLE_ETAG:
+        r->headers_out.etag = h;
+        return NGX_OK;
+
+    case NGX_HTTP_CACHE_TURBO_HROLE_LAST_MODIFIED:
+        r->headers_out.last_modified = h;
+        /* NGX_ERROR for a broken date is nginx's own "no date" value, -1. */
+        r->headers_out.last_modified_time =
+            ngx_parse_http_time(h->value.data, h->value.len);
+        return NGX_OK;
+
+    default:
+        break;
+    }
+
+    if (h->key.len == sizeof("Expires") - 1
+        && ngx_strncasecmp(h->key.data, (u_char *) "Expires",
+                           sizeof("Expires") - 1) == 0)
+    {
+        r->headers_out.expires = h;
+        return NGX_OK;
+    }
+
+    if (h->key.len == sizeof("Cache-Control") - 1
+        && ngx_strncasecmp(h->key.data, (u_char *) "Cache-Control",
+                           sizeof("Cache-Control") - 1) == 0)
+    {
+        return ngx_http_cache_turbo_link_cache_control(r, h);
+    }
+
+    return NGX_OK;
+}
+
+
 /* Phase 2 of ngx_http_cache_turbo_restore_response(): replay every stored
  * header off the ref array the prologue's single validated walk already
  * built. Content-Type is mapped onto the typed field; ETag / Last-Modified
  * are also captured (via *etagp / *etag_lenp / *lastmodp / *lastmod_lenp) for the
  * conditional-request phase that follows; everything else goes onto the
- * headers list. Returns NGX_ERROR the moment ngx_http_cache_turbo_add_header()
- * fails to allocate — the caller must return NGX_ERROR immediately, same as
- * the inline loop this replaces. */
+ * headers list, and link_header() sets the typed fields nginx has for it.
+ * Returns NGX_ERROR the moment an allocation fails — the caller must return
+ * NGX_ERROR immediately. */
 static ngx_int_t
 ngx_http_cache_turbo_restore_response_headers(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf,
@@ -2701,9 +2797,10 @@ ngx_http_cache_turbo_restore_response_headers(ngx_http_request_t *r,
     u_char **etagp, size_t *etag_lenp,
     u_char **lastmodp, size_t *lastmod_lenp)
 {
-    uint32_t     i;
-    ngx_uint_t   dropped = 0;
-    ngx_uint_t   vetted;
+    uint32_t          i;
+    ngx_uint_t        dropped = 0;
+    ngx_uint_t        vetted;
+    ngx_table_elt_t  *h;
 
     /*
      * P4-3: skip the per-header re-validation when the blob carries
@@ -2788,7 +2885,10 @@ ngx_http_cache_turbo_restore_response_headers(ngx_http_request_t *r,
             break;
         }
 
-        if (ngx_http_cache_turbo_add_header(r, nm, nl, vv, vl) != NGX_OK) {
+        h = ngx_http_cache_turbo_push_header(r, nm, nl, vv, vl);
+        if (h == NULL
+            || ngx_http_cache_turbo_link_header(r, h, refs[i].role) != NGX_OK)
+        {
             return NGX_ERROR;
         }
     }
@@ -2843,7 +2943,7 @@ ngx_http_cache_turbo_restore_response_finalize(ngx_http_request_t *r,
      * with no body. Only 200 is validated this way (redirects and other cached
      * statuses serve normally); GET/HEAD only. Pre-converting the status keeps
      * core's not-modified header filter a no-op (it bails unless status == 200),
-     * so there is no double handling. (Core's own ngx_http_test_if_match /
+     * and send_stored_header() keeps it off a 200. (ngx_http_test_if_match /
      * ngx_http_test_if_modified are static in the not-modified filter module and
      * cannot be linked; ngx_http_cache_turbo_not_modified mirrors them with the
      * weak comparator.)
@@ -3096,6 +3196,30 @@ ngx_http_cache_turbo_restore_response(ngx_http_request_t *r, u_char *copy,
 }
 
 
+/* Send the header of a stored page. restore_response() has already decided
+ * between 200 and 304, and a stale page must stay a 200, so nginx's own filter
+ * must not judge If-None-Match and If-Modified-Since again. It still judges
+ * If-Match and If-Unmodified-Since. */
+static ngx_int_t
+ngx_http_cache_turbo_send_stored_header(ngx_http_request_t *r)
+{
+    ngx_int_t         rc;
+    ngx_table_elt_t  *inm, *ims;
+
+    inm = r->headers_in.if_none_match;
+    ims = r->headers_in.if_modified_since;
+    r->headers_in.if_none_match = NULL;
+    r->headers_in.if_modified_since = NULL;
+
+    rc = ngx_http_send_header(r);
+
+    r->headers_in.if_none_match = inm;
+    r->headers_in.if_modified_since = ims;
+
+    return rc;
+}
+
+
 /*
  * Send a fully validated cache blob as the response: rebuild r->headers_out
  * from it (ngx_http_cache_turbo_restore_response), then send the header and the
@@ -3284,7 +3408,7 @@ ngx_http_cache_turbo_serve(ngx_http_request_t *r, u_char *copy, size_t len,
      * NGX_OK` finalizes with rc. `rc > NGX_OK` is the status-code case (NGX_OK
      * is 0 and every HTTP status is positive); NGX_AGAIN/NGX_DONE are negative
      * and fall through to the body send, as they do for a normal serve. */
-    rc = ngx_http_send_header(r);
+    rc = ngx_http_cache_turbo_send_stored_header(r);
 
     if (rc == NGX_ERROR || rc > NGX_OK) {
         ngx_http_finalize_request(r, rc);
@@ -4254,10 +4378,10 @@ ngx_http_cache_turbo_sie_rewrite(ngx_http_request_t *r,
      * / Content-Length / Content-Encoding) so the snapshot's own headers are
      * authoritative. An encoded snapshot restores content_encoding from its
      * validated stamp; an identity snapshot must not inherit the error's coding.
-     * The special-response path has already cleared ETag/Last-Modified/
-     * Accept-Ranges, so a fresh list + these typed fields is a clean slate;
-     * restore_response sets status / Content-Type / Content-Length / status_line
-     * from the blob. */
+     * An error the origin sent itself also has its own ETag, Last-Modified,
+     * Cache-Control and Expires: their typed fields must not keep pointing at
+     * entries of the dropped list. restore_response sets status / Content-Type /
+     * Content-Length / status_line and those typed fields from the blob. */
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
     && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
     error_had_content_encoding = r->headers_out.content_encoding != NULL
@@ -4275,6 +4399,15 @@ ngx_http_cache_turbo_sie_rewrite(ngx_http_request_t *r,
     r->headers_out.content_length_n = -1;
     r->headers_out.content_length = NULL;
     r->headers_out.content_encoding = NULL;
+    r->headers_out.etag = NULL;
+    r->headers_out.last_modified = NULL;
+    r->headers_out.last_modified_time = -1;
+    r->headers_out.expires = NULL;
+#if (nginx_version >= 1023000)
+    r->headers_out.cache_control = NULL;
+#else
+    ngx_memzero(&r->headers_out.cache_control, sizeof(ngx_array_t));
+#endif
     r->headers_out.status_line.len = 0;
 
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \

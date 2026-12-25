@@ -1,5 +1,23 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Change: a cached page now fills the same nginx header fields as a page
+       that comes from the origin: ETag, Last-Modified, Cache-Control and
+       Expires. If-Match and If-Unmodified-Since no longer get a 412 from the
+       cache when the stored page matches them, and If-Range with the right
+       ETag or date gets the part asked for (206) instead of the whole page.
+
+    *) Change: "expires" now also replaces the stored Cache-Control and
+       Expires on a HIT. Before, the client got the old and the new fields
+       together. Filters that change the page, such as sub_filter, ssi and
+       gzip, remove or weaken the ETag and Last-Modified on a HIT as they do
+       on a MISS.
+
+    *) Change: the cache follows nginx's if_modified_since. With "off" a date
+       alone never gives a 304; with "exact", nginx's default, only the same
+       date does. Set "if_modified_since before;" to keep the old behaviour,
+       where a later date also gave a 304. None of these three sends extra
+       requests to the origin.
+
     *) Bugfix: a cached page that may not answer a request (made by HEAD for a
        GET, not shareable for a request with Authorization, or kept only for an
        open breaker) sent every such request to the backend at once, also with

@@ -1927,9 +1927,11 @@ def test_range_on_sie_serve(ng: Nginx, origin: Origin) -> None:
 
 class _PageOrigin:
     """/p<n> serves n distinct bytes; /cc?<value> sends it as Cache-Control.
-    `mode` makes it fail: "503" answers an error page, "drop" hangs up.
-    `by_path` adds headers to one path; a matching If-None-Match gets a 304.
-    `body_delay` is a pause in the middle of the body."""
+    `mode` makes it fail: "503" answers an error page, "drop" hangs up; "404"
+    is a page with that status. `headers` go on every page, `error_headers` on
+    the 503; `by_path` adds headers to one path. A request with the page's own
+    ETag gets a 304. `body_delay` is a pause in the middle of the body. A path
+    in `hold` gets every answer after its first only once its event is set."""
 
     def __init__(self, port: int) -> None:
         import collections
@@ -1939,10 +1941,12 @@ class _PageOrigin:
 
         self.hits = collections.Counter()
         self.mode = ""
-        self.headers: dict[str, str] = {}
+        self.headers: dict[str, str] | list[tuple[str, str]] = {}
+        self.error_headers: list[tuple[str, str]] = []
         self.by_path: dict[str, dict[str, str]] = {}
         self.not_modified = collections.Counter()
         self.body_delay = 0.0
+        self.hold: dict[str, threading.Event] = {}
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -1954,21 +1958,26 @@ class _PageOrigin:
                 if outer.mode == "drop":
                     self.close_connection = True
                     return
-                status = 200
-                extra = outer.headers | outer.by_path.get(self.path, {})
-                if (outer.mode == "" and "ETag" in extra
-                        and self.headers.get("If-None-Match") == extra["ETag"]):
+                if outer.hits[self.path] > 1 and self.path in outer.hold:
+                    outer.hold[self.path].wait(HTTP_TIMEOUT)
+                status = 404 if outer.mode == "404" else 200
+                more = outer.by_path.get(self.path, {})
+                extra = (list((outer.headers | more).items())
+                         if isinstance(outer.headers, dict)
+                         else [*outer.headers, *more.items()])
+                tag = self.headers.get("If-None-Match")
+                if outer.mode == "503":
+                    status, extra, body = 503, outer.error_headers, b"x" * 5000
+                elif tag and ("ETag", tag) in extra:
                     outer.not_modified[self.path] += 1
                     self.send_response(304)
-                    for name, value in extra.items():
+                    for name, value in extra:
                         self.send_header(name, value)
                     self.end_headers()
                     return
-                if outer.mode == "503":
-                    status, extra, body = 503, {}, b"x" * 5000
                 elif self.path.startswith("/cc"):
                     name, _, value = self.path.partition("?")[2].partition("=")
-                    extra = {name: urllib.parse.unquote(value)}
+                    extra = [(name, urllib.parse.unquote(value))]
                     body = b"cc"
                 elif self.path == "/probe":
                     body = b"ok"
@@ -1977,7 +1986,7 @@ class _PageOrigin:
                 self.send_response(status)
                 self.send_header("Content-Type", "text/plain")
                 self.send_header("Content-Length", str(len(body)))
-                for name, value in extra.items():
+                for name, value in extra:
                     self.send_header(name, value)
                 self.end_headers()
                 if outer.body_delay:
@@ -2002,10 +2011,12 @@ def _page(size: int) -> bytes:
 
 
 @contextlib.contextmanager
-def _page_node(ng: Nginx, location: str, redis_port: int | None = None):
+def _page_node(ng: Nginx, location: str, redis_port: int | None = None,
+               more: dict[str, str] | None = None):
     """Two private one-worker nginx nodes in front of one _PageOrigin. Yields
     (origin, port_a, port_b, root_a). Same config on each, own zone, so b
-    fills from L2 what a stored."""
+    fills from L2 what a stored. `more` maps a location name to what it has
+    on top of `location`."""
     import pathlib
     import tempfile
 
@@ -2028,6 +2039,14 @@ def _page_node(ng: Nginx, location: str, redis_port: int | None = None):
             root = base / name
             root.mkdir(mode=0o755)
             roots.append(root)
+            places = "".join(f"""
+        location {where} {{
+            cache_turbo z{name};
+            cache_turbo_key $request_uri;
+            {l2}{location}
+            {extra}
+            proxy_pass http://127.0.0.1:{origin_port};
+        }}""" for where, extra in ({"/": ""} | (more or {})).items())
             conf = f"""{load}pid {root}/nginx.pid;
 daemon off;
 worker_processes 1;
@@ -2037,13 +2056,7 @@ http {{
     access_log off;
     cache_turbo_zone name=z{name} 16m;
     server {{
-        listen 127.0.0.1:{port};
-        location / {{
-            cache_turbo z{name};
-            cache_turbo_key $request_uri;
-            {l2}{location}
-            proxy_pass http://127.0.0.1:{origin_port};
-        }}
+        listen 127.0.0.1:{port};{places}
         location = /_cache {{
             cache_turbo_admin z{name};
         }}
@@ -2203,6 +2216,352 @@ def test_range_sie_bytes(ng: Nginx) -> None:
                 assert body == want, f"{what}: wrong bytes ({len(body)})"
             assert _range_get(port, f"/p{size}")[:2] == (200, page)
             _assert_refused_keepalive(port, f"/p{size}", page, f"SIE {mode}")
+
+
+_VF_DATE = "Wed, 21 Oct 2015 07:28:00 GMT"
+_VF_EARLIER = "Tue, 20 Oct 2015 07:28:00 GMT"
+_VF_LATER = "Thu, 22 Oct 2015 07:28:00 GMT"
+_VF_BOTH = [("ETag", '"t"'), ("Last-Modified", _VF_DATE)]
+_VF_PART = {"Range": "bytes=2-5"}
+
+# (request headers, status) for a stored page with ETag "t" and _VF_DATE.
+_VF_MATCH: list[tuple[dict[str, str], int]] = [
+    ({"If-Match": '"t"'}, 200),
+    ({"If-Match": '"x", "t"'}, 200),
+    ({"If-Match": "*"}, 200),
+    ({"If-Match": '"x"'}, 412),
+    ({"If-Match": 'W/"t"'}, 412),
+    ({"If-Unmodified-Since": _VF_DATE}, 200),
+    ({"If-Unmodified-Since": _VF_LATER}, 200),
+    ({"If-Unmodified-Since": _VF_EARLIER}, 412),
+    (_VF_PART, 206),
+    ({"If-Range": '"t"'} | _VF_PART, 206),
+    ({"If-Range": '"x"'} | _VF_PART, 200),
+    ({"If-Range": _VF_DATE} | _VF_PART, 206),
+    ({"If-Range": _VF_EARLIER} | _VF_PART, 200),
+    ({"If-Match": '"t"', "Range": "bytes=900-"}, 416),
+]
+# The same page while it is fresh: the cache may answer 304.
+_VF_FRESH: list[tuple[dict[str, str], int]] = [
+    ({"If-None-Match": '"t"'}, 304),
+    ({"If-None-Match": 'W/"t"'}, 304),
+    ({"If-None-Match": '"x"'}, 200),
+    ({"If-Modified-Since": _VF_DATE}, 304),
+    ({"If-Modified-Since": _VF_EARLIER}, 200),
+    ({"If-None-Match": '"t"', "If-Modified-Since": _VF_EARLIER}, 304),
+    ({"If-None-Match": '"x"', "If-Modified-Since": _VF_DATE}, 200),
+    ({"If-None-Match": '"t"', "If-Match": '"t"'}, 304),
+    ({"If-None-Match": '"t"', "If-Match": '"x"'}, 304),
+    ({"If-None-Match": '"t"'} | _VF_PART, 304),
+]
+# While it is stale the cache cannot say "not modified": the whole page.
+_VF_STALE = [(headers, 200 if status == 304 else status)
+             for headers, status in _VF_FRESH[:-2]]
+
+
+def _vf_get(port: int, path: str, method: str = "GET",
+            headers: dict[str, str] | None = None):
+    """(status, body, {name: [values]})"""
+    import http.client
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=HTTP_TIMEOUT)
+    try:
+        conn.request(method, path, headers=headers or {})
+        resp = conn.getresponse()
+        body = resp.read()
+        fields: dict[str, list[str]] = {}
+        for name, value in resp.getheaders():
+            fields.setdefault(name.lower(), []).append(value)
+        return resp.status, body, fields
+    finally:
+        conn.close()
+
+
+def _vf_check(port: int, path: str, cases, state: str) -> list[str]:
+    """Every case as GET and HEAD against a stored 200 byte page. Returns what
+    is wrong, so that one run shows every wrong answer."""
+    page, wrong = _page(200), []
+    for headers, want in cases:
+        for method in ("GET", "HEAD"):
+            status, body, got = _vf_get(port, path, method, headers)
+            seen = f"{state} {path} {method} {headers}: {status}, want {want}"
+            if status != want:
+                wrong.append(seen)
+                continue
+            if status in (200, 206, 304):
+                full = page if status == 200 else page[2:6]
+                if body != (b"" if method == "HEAD" or status == 304
+                            else full):
+                    wrong.append(f"{seen}: body {body!r}")
+                if got.get("x-cache") != [state]:
+                    wrong.append(f"{seen}: x-cache {got.get('x-cache')}")
+            # A test build stamps its counters again on a 416 or 412.
+            twice = [name for name, values in got.items() if len(values) > 1
+                     and not name.startswith("x-cache-turbo-test-")]
+            if twice:
+                wrong.append(f"{seen}: sent twice: {twice}")
+    return wrong
+
+
+def test_conditional_fields_hit(ng: Nginx) -> None:
+    """If-Match, If-Unmodified-Since and If-Range see the stored ETag and
+    Last-Modified, and none of these requests reaches the origin."""
+    no_page = [
+        ({"If-Match": '"t"'}, 412),
+        ({"If-Match": "*"}, 200),
+        ({"If-Unmodified-Since": _VF_LATER}, 412),
+        ({"If-Modified-Since": _VF_LATER}, 200),
+        ({"If-None-Match": '"t"'}, 200),
+        ({"If-None-Match": "*"}, 304),
+        ({"If-Range": '"t"'} | _VF_PART, 200),
+        ({"If-Range": _VF_DATE} | _VF_PART, 200),
+    ]
+    weak = [
+        ({"If-None-Match": '"t"'}, 304),
+        ({"If-None-Match": 'W/"t"'}, 304),
+        ({"If-Match": '"t"'}, 412),
+        ({"If-Match": "*"}, 200),
+        ({"If-Range": '"t"'} | _VF_PART, 200),
+    ]
+    pages = (
+        ("/p200-both", _VF_BOTH, _VF_MATCH + _VF_FRESH),
+        ("/p200-none", [], no_page),
+        ("/p200-weak", [("ETag", 'W/"t"')], weak),
+        ("/p200-broken", [("Last-Modified", "yesterday")], no_page),
+    )
+    wrong = []
+    with _page_node(ng, "cache_turbo_valid 60s;") as node:
+        origin, port, _, _ = node
+        for path, headers, cases in pages:
+            origin.headers = headers
+            assert _vf_get(port, path)[:2] == (200, _page(200)), path
+            wrong += _vf_check(port, path, cases, "HIT")
+            _, _, got = _vf_get(port, path)
+            for name, value in headers:
+                if got.get(name.lower()) != [value]:
+                    wrong.append(f"{path}: {name} is {got.get(name.lower())}")
+            assert origin.hits[path] == 1, f"{path}: {origin.hits[path]}"
+    assert not wrong, "\n".join(wrong)
+
+
+def test_conditional_fields_other_status(ng: Nginx) -> None:
+    """Conditions are for a 200: a stored 404 stays a 404."""
+    with _page_node(ng, "cache_turbo_valid 60s;\n"
+                        "cache_turbo_valid 404 60s;") as node:
+        origin, port, _, _ = node
+        origin.headers, origin.mode = _VF_BOTH, "404"
+        assert _vf_get(port, "/p200")[0] == 404
+        for headers in ({}, {"If-Match": '"x"'}, {"If-None-Match": '"t"'},
+                        {"If-Unmodified-Since": _VF_EARLIER},
+                        {"If-Modified-Since": _VF_DATE}, _VF_PART):
+            status, body, got = _vf_get(port, "/p200", headers=headers)
+            assert (status, body) == (404, _page(200)), (headers, status)
+            assert got.get("x-cache") == ["HIT"], (headers, got)
+        assert origin.hits["/p200"] == 1
+
+
+def test_conditional_if_modified_since_modes(ng: Nginx) -> None:
+    """A HIT follows if_modified_since. If-None-Match decides alone when it is
+    there, whatever the mode."""
+    modes = {"/none/": "", "/off/": "if_modified_since off;",
+             "/exact/": "if_modified_since exact;",
+             "/before/": "if_modified_since before;"}
+    want = {"/none/": (200, 304, 200), "/off/": (200, 200, 200),
+            "/exact/": (200, 304, 200), "/before/": (200, 304, 304)}
+    wrong = []
+    with _page_node(ng, "cache_turbo_valid 60s;", more=modes) as node:
+        origin, port, _, _ = node
+        origin.headers = _VF_BOTH
+        for place, dates in want.items():
+            path = f"{place}p200"
+            assert _vf_get(port, path)[0] == 200
+            cases = [({"If-Modified-Since": date}, status)
+                     for date, status in zip(
+                         (_VF_EARLIER, _VF_DATE, _VF_LATER), dates,
+                         strict=True)]
+            cases += [
+                ({"If-Modified-Since": "yesterday"}, 200),
+                ({"If-None-Match": '"t"', "If-Modified-Since": _VF_EARLIER},
+                 304),
+                ({"If-None-Match": '"x"', "If-Modified-Since": _VF_DATE}, 200),
+            ]
+            wrong += _vf_check(port, path, cases, "HIT")
+            assert origin.hits[path] == 1, f"{path}: {origin.hits[path]}"
+    assert not wrong, "\n".join(wrong)
+
+
+def _vf_expiry(fields: dict[str, list[str]], now: float):
+    """Expires as [seconds from now] when it is a date near now."""
+    import email.utils
+    values = []
+    for value in fields.get("expires", []):
+        left = email.utils.parsedate_to_datetime(value).timestamp() - now
+        values.append(round(left / 20) if abs(left) < 86400 else value)
+    return values
+
+
+def test_conditional_fields_filters_hit_matches_miss(ng: Nginx) -> None:
+    """The filters behind the cache (expires, ssi, gzip and, when built in,
+    sub_filter) send the same header fields on a HIT as on the MISS."""
+    import subprocess
+
+    places = {
+        "/bare/": "",
+        "/hour/": "expires 1h;",
+        "/modified/": "expires modified 1h;",
+        "/epoch/": "expires epoch;",
+        "/add/": 'add_header Cache-Control "no-transform";',
+        "/ssi/": "ssi on; ssi_types text/plain;",
+        "/gzip/": "gzip on; gzip_types text/plain; gzip_min_length 1;",
+    }
+    built = subprocess.run([str(ng.binary), "-V"], capture_output=True,
+                           text=True).stderr
+    if "http_sub_module" in built:
+        places["/sub/"] = "sub_filter_types text/plain; sub_filter 0000 zzzz;"
+    base = _VF_BOTH + [("Cache-Control", "public, s-maxage=60"),
+                       ("Cache-Control", "max-age=60")]
+    old = [("Expires", _VF_LATER)]
+    ask = {"Accept-Encoding": "gzip"}
+    wrong = []
+    with _page_node(ng, "cache_turbo_valid 60s;", more=places) as node:
+        origin, port, _, _ = node
+        for place in places:
+            for kind, headers in (("new", base), ("old", base + old)):
+                path = f"{place}p2000-{kind}"
+                origin.headers = headers
+                now = time.time()
+                _, body, miss = _vf_get(port, path, headers=ask)
+                assert "x-cache" not in miss, (path, miss)
+                for method in ("GET", "HEAD"):
+                    _, again, hit = _vf_get(port, path, method, ask)
+                    assert hit.get("x-cache") == ["HIT"], (path, hit)
+                    if method == "GET" and again != body:
+                        wrong.append(f"{path}: body differs")
+                    for name in ("etag", "last-modified", "cache-control"):
+                        if hit.get(name) != miss.get(name):
+                            wrong.append(f"{path} {method} {name}: MISS "
+                                         f"{miss.get(name)} HIT "
+                                         f"{hit.get(name)}")
+                    if _vf_expiry(hit, now) != _vf_expiry(miss, now):
+                        wrong.append(f"{path} {method} expires: MISS "
+                                     f"{miss.get('expires')} HIT "
+                                     f"{hit.get('expires')}")
+                assert origin.hits[path] == 1, f"{path}: {origin.hits[path]}"
+        # The filters really did their work.
+        def sent(where: str, name: str):
+            return _vf_get(port, where, headers=ask)[2].get(name)
+        assert len(sent("/bare/p2000-old", "cache-control")) == 2
+        assert sent("/epoch/p2000-old", "cache-control") == ["no-cache"], wrong
+        assert sent("/gzip/p2000-new", "etag") == ['W/"t"'], wrong
+        assert sent("/ssi/p2000-new", "last-modified") is None, wrong
+    assert not wrong, "\n".join(wrong)
+
+
+def test_conditional_fields_stale_and_renewed(ng: Nginx) -> None:
+    """A stale page judges If-Match, If-Unmodified-Since and If-Range by its
+    own fields but never answers 304. After a background 304 the page is fresh
+    again, with the same fields. A crowd on a stale page starts one refresh;
+    the origin holds its answer so that the page stays stale for the checks."""
+    import threading
+
+    # A bare cache_turbo_valid in each location: a renewed /renew/ page has to
+    # stay fresh for at least one whole second.
+    with _page_node(ng, "cache_turbo_stale_mult 8;\ncache_turbo_breaker off;",
+                    more={"/still/": "cache_turbo_valid 1s; "
+                                     "cache_turbo_beta 1000000; "
+                                     "cache_turbo_lock_ttl 60s; expires 1h;",
+                          "/renew/": "cache_turbo_valid 2s; "
+                                     "cache_turbo_beta 1000000;"}) as node:
+        origin, port, _, _ = node
+        origin.headers = _VF_BOTH + [("Expires", _VF_LATER)]
+        still, renew = "/still/p200", "/renew/p200"
+        for path in (still, renew):
+            assert _vf_get(port, path)[0] == 200
+        time.sleep(2.3)
+        # The high beta makes the first stale request start the refresh.
+        release = origin.hold[still] = threading.Event()
+        try:
+            wrong = _vf_check(port, still, _VF_MATCH + _VF_STALE, "STALE")
+            got = _vf_get(port, still)[2]
+            if got.get("cache-control") != ["max-age=3600"]:
+                wrong.append(f"stale Cache-Control: {got.get('cache-control')}")
+            for _ in range(100):
+                if origin.hits[still] > 1:
+                    break
+                time.sleep(0.02)
+            assert origin.hits[still] == 2, origin.hits[still]
+            assert origin.not_modified[still] == 0, "the refresh was not held"
+        finally:
+            release.set()
+
+        for _ in range(100):
+            if _vf_get(port, renew)[2].get("x-cache") == ["HIT"] \
+                    and origin.not_modified[renew] == 1:
+                break
+            time.sleep(0.02)
+        assert origin.not_modified[renew] == 1, "the page was not renewed by a 304"
+        wrong += _vf_check(port, renew, _VF_MATCH[:4] + _VF_FRESH[:1], "HIT")
+        assert origin.hits[renew] == 2, origin.hits[renew]
+    assert not wrong, "\n".join(wrong)
+
+
+def test_conditional_fields_sie(ng: Nginx) -> None:
+    """A stale-if-error answer has the fields of the stored page, not those of
+    the error, for If-Range and for expires."""
+    error = [("ETag", '"error"'), ("Last-Modified", _VF_LATER),
+             ("Cache-Control", "no-store"), ("Cache-Control", "private"),
+             ("Expires", _VF_EARLIER)]
+    cases = [case for case in _VF_MATCH if "If-Range" in case[0]]
+    cases.append(({"If-Range": '"error"'} | _VF_PART, 200))
+    keep = [("Cache-Control", "max-age=1"),
+            ("Cache-Control", "stale-if-error=60")]
+    with _page_node(ng, "cache_turbo_cache_control honor;\n"
+                        "cache_turbo_stale_mult 1;\n"
+                        "cache_turbo_breaker off;",
+                    more={"/hour/": "expires 1h;"}) as node:
+        origin, port, _, _ = node
+        origin.headers = _VF_BOTH + keep
+        origin.error_headers = error
+        for path in ("/p200", "/hour/p200"):
+            assert _vf_get(port, path)[0] == 200
+        time.sleep(2.3)
+        origin.mode = "503"
+        wrong = _vf_check(port, "/hour/p200", cases, "STALE-IF-ERROR")
+        # No answer asked the origin more than once.
+        asked = origin.hits["/hour/p200"]
+        assert asked <= 1 + 2 * len(cases), asked
+        for path, control in (("/p200", [value for _, value in keep]),
+                              ("/hour/p200", ["max-age=3600"])):
+            got = _vf_get(port, path)[2]
+            seen = [got.get(name) for name in
+                    ("x-cache", "etag", "last-modified", "cache-control")]
+            if seen != [["STALE-IF-ERROR"], ['"t"'], [_VF_DATE], control]:
+                wrong.append(f"{path}: {seen}")
+    assert not wrong, "\n".join(wrong)
+
+
+def test_conditional_fields_l2_fill(ng: Nginx, redis: RedisServer) -> None:
+    """The same on a page another node stored: first the answer that fills
+    from L2, then the HIT on the copy it kept."""
+    wrong = []
+    with _page_node(ng, "cache_turbo_valid 60s;", redis.port,
+                    more={"/hour/": "expires 1h;"}) as node:
+        origin, a, b, _ = node
+        origin.headers = _VF_BOTH + [("Cache-Control", "public"),
+                                     ("Cache-Control", "max-age=60")]
+        for n, case in enumerate(_VF_MATCH + _VF_FRESH):
+            path = f"/hour/p200-{n}"
+            assert _vf_get(a, path)[0] == 200
+            for _ in range(100):
+                if redis.cli("EXISTS", l2_key(path, prefix="rng:")
+                             ).strip() == "1":
+                    break
+                time.sleep(0.05)
+            wrong += _vf_check(b, path, [case], "HIT")
+            got = _vf_get(b, path)[2].get("cache-control")
+            if got != ["max-age=3600"]:
+                wrong.append(f"{path}: Cache-Control {got}")
+            assert origin.hits[path] == 1, f"{path} was not filled from L2"
+    assert not wrong, "\n".join(wrong)
 
 
 def test_cache_control_malformed_refused(ng: Nginx) -> None:
@@ -2457,12 +2816,14 @@ def test_conditional_inm_mismatch_full(ng: Nginx) -> None:
 
 
 def test_conditional_ims_304(ng: Nginx) -> None:
-    """v11: If-Modified-Since later than the stored Last-Modified -> 304."""
+    """If-Modified-Since equal to the stored Last-Modified -> 304. A later date
+    needs `if_modified_since before`; see
+    test_conditional_if_modified_since_modes."""
     fetch_raw(ng.port, "/cond/cond-ims")                           # prime (LM=2015-10-21)
     s, b, h = fetch_raw(ng.port, "/cond/cond-ims",
                         headers={"If-Modified-Since":
-                                 "Thu, 22 Oct 2015 07:28:00 GMT"})
-    assert s == 304 and b == "", f"IMS-after-LM should be 304: {s} {b!r}"
+                                 "Wed, 21 Oct 2015 07:28:00 GMT"})
+    assert s == 304 and b == "", f"IMS equal to LM should be 304: {s} {b!r}"
     assert h.get("x-cache") == "HIT"
 
 

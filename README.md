@@ -770,7 +770,14 @@ trip. A `GET`/`HEAD` carrying `If-None-Match` (matched with the weak comparator,
 `*` matches any cached entry) or `If-Modified-Since` gets a `304 Not Modified`
 when the client's copy is still current; `If-None-Match` wins when both are
 present (RFC 7232). Anything else serves the full cached body. This is automatic
-— there is no directive to set.
+— there is no cache-turbo directive to set. Dates are compared the way nginx's
+own `if_modified_since` says: `exact` (the default) wants the same date,
+`before` also accepts a later one, and `off` ignores the date.
+
+`If-Match`, `If-Unmodified-Since` and `If-Range` are checked against the stored
+`ETag` and `Last-Modified` too, also without an origin round trip. nginx filters
+such as `expires`, `sub_filter` and `gzip` change the header fields of a cached
+page as they change those of the origin's own answer.
 
 A `304` is only answered from a **fresh** entry. A stale entry (being served
 while a refresh runs) has not been revalidated against the origin, so it serves
