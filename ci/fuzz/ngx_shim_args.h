@@ -41,6 +41,7 @@ typedef unsigned char u_char;
 #endif
 
 #define NGX_HTTP_CACHE_TURBO_VARY_SUFFIX_MAX  32
+#define NGX_HTTP_CACHE_TURBO_NORMALIZE_MAX_ARGS_DEFAULT  64
 
 typedef struct {
     size_t   len;

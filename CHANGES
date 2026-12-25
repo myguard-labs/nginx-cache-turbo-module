@@ -1,5 +1,12 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Change: $cache_turbo_normalized_args no longer sorts a request in which
+       two names written differently may be read as one, such as "a" and "%61",
+       "a" and "a[]", "a.b" and "a_b", "a[min]" and "a[max]", or a name after a
+       ";" inside a value. The kept arguments stay in the order they were sent,
+       so such requests get other cache keys than before and are fetched again
+       once.
+
     *) Bugfix: the circuit breaker did not see a backend's answer when
        error_page or X-Accel-Redirect took it. A failing backend with an
        error page did not open the breaker. When the breaker was testing the

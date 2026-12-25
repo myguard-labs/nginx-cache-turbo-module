@@ -87,6 +87,37 @@ ngx_http_cache_turbo_name_fold(u_char c)
 }
 
 
+/* The next byte of the name at *pp as PHP reads it, and *pp moved past it.
+ * *pp is below end. An argument name (`arg`) is percent-decoded and "+" is a
+ * space there; a malformed escape is a plain "%". */
+static u_char
+ngx_http_cache_turbo_name_next(u_char **pp, u_char *end, ngx_uint_t arg)
+{
+    u_char     *p, c;
+    ngx_int_t   hi, lo;
+
+    p = *pp;
+    c = *p++;
+
+    if (arg) {
+        if (c == '%' && (size_t) (end - p) >= 2
+            && (hi = ngx_http_cache_turbo_hexval(p[0])) >= 0
+            && (lo = ngx_http_cache_turbo_hexval(p[1])) >= 0)
+        {
+            c = (u_char) ((hi << 4) | lo);
+            p += 2;
+
+        } else if (c == '+') {
+            c = ' ';
+        }
+    }
+
+    *pp = p;
+
+    return c;
+}
+
+
 /*
  * Does the application see the name [p, end) as NEEDLE?
  *
@@ -111,26 +142,12 @@ static ngx_int_t
 ngx_http_cache_turbo_name_eq(u_char *p, u_char *end, const char *needle,
     size_t nlen, ngx_uint_t arg)
 {
-    size_t     i;
-    u_char     c;
-    ngx_int_t  hi, lo;
+    size_t  i;
+    u_char  c;
 
     for (i = 0; p < end; i++) {
 
-        c = *p++;
-
-        if (arg) {
-            if (c == '%' && (size_t) (end - p) >= 2
-                && (hi = ngx_http_cache_turbo_hexval(p[0])) >= 0
-                && (lo = ngx_http_cache_turbo_hexval(p[1])) >= 0)
-            {
-                c = (u_char) ((hi << 4) | lo);
-                p += 2;
-
-            } else if (c == '+') {
-                c = ' ';
-            }
-        }
+        c = ngx_http_cache_turbo_name_next(&p, end, arg);
 
         if (i == nlen) {
             return c == '[' || c == '\0';
@@ -1567,6 +1584,45 @@ ngx_http_cache_turbo_qs_name_eq(u_char *p, u_char *end, const char *needle,
 
 
 /*
+ * May the application read the two argument names [a, ae) and [b, be) as one
+ * variable? Same rules as ngx_http_cache_turbo_name_eq(): PHP drops the spaces
+ * in front, "." and " " become "_", a NUL ends the name, and "[" either starts
+ * an array index (the name ends there) or is read as "_".
+ */
+ngx_int_t
+ngx_http_cache_turbo_name_same(u_char *a, u_char *ae, u_char *b, u_char *be)
+{
+    u_char  c, d;
+
+    a = ngx_http_cache_turbo_qs_skip_spaces(a, ae);
+    b = ngx_http_cache_turbo_qs_skip_spaces(b, be);
+
+    for ( ;; ) {
+        c = (a < ae) ? ngx_http_cache_turbo_name_next(&a, ae, 1) : '\0';
+        d = (b < be) ? ngx_http_cache_turbo_name_next(&b, be, 1) : '\0';
+
+        if (c == '\0') {
+            return d == '\0' || d == '[';
+        }
+
+        if (d == '\0') {
+            return c == '[';
+        }
+
+        if (c == '[' && d == '[') {
+            return 1;
+        }
+
+        if (ngx_http_cache_turbo_name_fold(c)
+            != ngx_http_cache_turbo_name_fold(d))
+        {
+            return 0;
+        }
+    }
+}
+
+
+/*
  * S231-PERF-AUTOCLASSIFY (args half): parse r->args ONCE per request instead
  * of once per needle. auto_skip() below loops every enabled preset's args[]
  * row (~109 needles across the registry today) and, before this change, each
@@ -1662,22 +1718,8 @@ ngx_atomic_uint_t  ngx_http_cache_turbo_test_arg_scans = 0;
 static u_char
 ngx_http_cache_turbo_qs_first_mangled(u_char *p, u_char *end)
 {
-    u_char     c;
-    ngx_int_t  hi, lo;
-
-    c = *p++;
-
-    if (c == '%' && (size_t) (end - p) >= 2
-        && (hi = ngx_http_cache_turbo_hexval(p[0])) >= 0
-        && (lo = ngx_http_cache_turbo_hexval(p[1])) >= 0)
-    {
-        c = (u_char) ((hi << 4) | lo);
-
-    } else if (c == '+') {
-        c = ' ';
-    }
-
-    return ngx_http_cache_turbo_name_fold(c);
+    return ngx_http_cache_turbo_name_fold(
+               ngx_http_cache_turbo_name_next(&p, end, 1));
 }
 
 /* Count non-empty pairs in [p,end). Used only after the inline span array

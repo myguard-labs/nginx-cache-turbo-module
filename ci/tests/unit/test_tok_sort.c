@@ -13,6 +13,9 @@
  *     the name has a value; if one name is both bare and valued, every bare
  *     name compares as if '=' followed it.
  *
+ * One exception comes first: when two names written differently may be read as
+ * one (PHP's reading, or a ';' split), nothing is moved.
+ *
  * The token type and the sort are SLICED VERBATIM out of src/ by
  * extract_tok_sort.sh. The references are written here: ngx_sort() copied from
  * the nginx tree with the whole-token comparator, and a qsort() on the key
@@ -36,6 +39,7 @@ typedef struct {
 #define ngx_min(a, b)        ((a) < (b) ? (a) : (b))
 #define ngx_memcmp(s1, s2, n) memcmp((const char *) s1, (const char *) s2, n)
 #define ngx_memcpy(d, s, n)  memcpy(d, s, n)
+#define NGX_HTTP_CACHE_TURBO_NORMALIZE_MAX_ARGS_DEFAULT  64
 
 /* The production token type and sort, sliced from src/. */
 #include "generated_tok_sort.inc"
@@ -310,6 +314,113 @@ allocation_fault_checks(ngx_str_t *in)
     expected_alloc_failure = 0;
 }
 
+/* The sort of one request, written as its argument string: does every token
+ * stay where it was (`moved` 0) or not? Also checked reversed. */
+static void
+order(const char *args, int moved)
+{
+    static u_char               buf[2048];
+    ngx_http_cache_turbo_tok_t  toks[128], orig[128];
+    char                        copy[1024], *part[128], *save = NULL, *t;
+    ngx_uint_t                  i, n = 0, pass;
+    int                         changed;
+    u_char                     *w, *eq;
+
+    (void) snprintf(copy, sizeof(copy), "%s", args);
+    for (t = strtok_r(copy, "&", &save); t != NULL && n < 128;
+         t = strtok_r(NULL, "&", &save))
+    {
+        part[n++] = t;
+    }
+
+    changed = 0;
+    for (pass = 0; pass < 2; pass++) {
+        w = buf;
+        for (i = 0; i < n; i++) {
+            const char  *s = part[pass ? n - 1 - i : i];
+            size_t       len = strlen(s);
+
+            memcpy(w, s, len);
+            eq = memchr(w, '=', len);
+            toks[i].data = w;
+            toks[i].len = len;
+            toks[i].nlen = eq ? (size_t) (eq - w) : len;
+            orig[i] = toks[i];
+            w += len;
+            *w++ = '&';
+        }
+
+        ngx_http_cache_turbo_tok_sort(toks, n);
+
+        for (i = 0; i < n; i++) {
+            changed |= toks[i].data != orig[i].data;
+        }
+    }
+
+    checks++;
+    if (changed != moved) {
+        failures++;
+        (void) fprintf(stderr, "✗ %s: expected %s\n", args,
+                       moved ? "sorted" : "the order of the request");
+    }
+}
+
+static void
+read_as_one_checks(void)
+{
+    static const char  *kept[] = {
+        "a=1&%61=2",            /* percent-encoded name */
+        "a=1&a[]=2",            /* array and plain */
+        "a[]=1&a[0]=2",
+        "a%5B%5D=1&a=2",
+        "a=1&a%00z=2",          /* a NUL ends the name */
+        "a.b=1&a_b=2",
+        "a%2Eb=1&a.b=2",
+        "a+b=1&a_b=2",          /* a space in the name */
+        "a%20b=1&a+b=2",
+        "a[b=1&a_b=2",          /* a "[" that is never closed */
+        "+a=1&a=2",             /* leading space */
+        "%20a=1&a=2",
+        "topic=5;a=1&a=2",      /* ';' inside a value */
+        "x=1;a=1&y=2;%61=2",
+        "x;a=1&a=2",
+        "a;b=1&a%3Bb=2",
+        "zz=0&a=1&%61=2",       /* the other names stay too */
+    };
+    static const char  *sorted[] = {
+        "a=1&b=2",
+        "a%62=1&a=2",           /* "ab" and "a" */
+        "a%2Bb=1&a_b=2",        /* a %2B stays a plus */
+        "a%=1&a=2",
+        "a.b=1&a-b=2",
+        "A=1&a=2",
+        "x=1;b=1&a=2",
+        "topic=5;a=1&board=2",
+        "a[]=1&b[]=2",
+    };
+    char        many[1024];
+    size_t      off;
+    ngx_uint_t  i;
+
+    for (i = 0; i < sizeof(kept) / sizeof(kept[0]); i++) {
+        order(kept[i], 0);
+    }
+    for (i = 0; i < sizeof(sorted) / sizeof(sorted[0]); i++) {
+        order(sorted[i], 1);
+    }
+
+    /* 64 ';' parts are compared; with one more the order is kept. */
+    off = (size_t) snprintf(many, sizeof(many), "b=1&c=1");
+    for (i = 0; i < 62; i++) {
+        off += (size_t) snprintf(many + off, sizeof(many) - off, ";p%lu",
+                                 (unsigned long) i);
+    }
+    order(many, 1);
+    (void) snprintf(many + off, sizeof(many) - off, ";q");
+    order(many, 0);
+}
+
+
 /* Deterministic PRNG so a failure is reproducible from the printed seed. */
 static uint32_t rng_state;
 
@@ -333,6 +444,7 @@ main(void)
     {
         ngx_str_t  one[1] = { { 3, (u_char *) "a=1" } };
 
+        read_as_one_checks();
         allocation_fault_checks(one);
         both("n=0", one, 0);
         both("n=1", one, 1);
@@ -348,7 +460,7 @@ main(void)
             { "a", "a1=2", "a=", "ab" },
             { "a", "a=1", "b", "b1", "b0=" },
             { "b", "b1", "a" },
-            { "a=1", "a1=2", "a[]=3", "a=0" },
+            { "a=1", "a1=2", "c[]=3", "b=0" },
             { "=x", "=a", "z" },
             { "same=1", "same=1", "same=1" },
         };

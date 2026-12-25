@@ -321,9 +321,153 @@ ngx_http_cache_turbo_tok_sort_pass(ngx_http_cache_turbo_tok_t *toks,
 }
 
 
+/* The end of the ';' part that starts at p. */
+static u_char *
+ngx_http_cache_turbo_tok_part_end(u_char *p, u_char *end)
+{
+    while (p < end && *p != ';') {
+        p++;
+    }
+
+    return p;
+}
+
+
+/* The end of the name in the part [p, end). */
+static u_char *
+ngx_http_cache_turbo_tok_part_name(u_char *p, u_char *end)
+{
+    while (p < end && *p != '=') {
+        p++;
+    }
+
+    return p;
+}
+
+
+/* May a name in token a and a name in token b be one variable to the
+ * application? The whole names, as PHP reads them, and with `split` the names
+ * of the ';' parts, for the applications that split there too. */
+static ngx_int_t
+ngx_http_cache_turbo_tok_share_name(const ngx_http_cache_turbo_tok_t *a,
+    const ngx_http_cache_turbo_tok_t *b, ngx_uint_t split)
+{
+    u_char  *p, *pe, *pn, *q, *qe, *aend, *bend;
+
+    if (ngx_http_cache_turbo_name_same(a->data, a->data + a->nlen,
+                                       b->data, b->data + b->nlen))
+    {
+        return 1;
+    }
+
+    if (!split) {
+        return 0;
+    }
+
+    aend = a->data + a->len;
+    bend = b->data + b->len;
+
+    for (p = a->data; p < aend; p = pe + 1) {
+        pe = ngx_http_cache_turbo_tok_part_end(p, aend);
+        if (pe == p) {
+            continue;
+        }
+        pn = ngx_http_cache_turbo_tok_part_name(p, pe);
+
+        for (q = b->data; q < bend; q = qe + 1) {
+            qe = ngx_http_cache_turbo_tok_part_end(q, bend);
+
+            if (qe != q
+                && ngx_http_cache_turbo_name_same(p, pn, q,
+                       ngx_http_cache_turbo_tok_part_name(q, qe)))
+            {
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
+
+/* A plain token is read under its name as written and under no other: nothing
+ * in the name is decoded or changed, and no ';' splits the token. Two plain
+ * tokens with different names cannot share one. */
+static ngx_int_t
+ngx_http_cache_turbo_tok_plain(const ngx_http_cache_turbo_tok_t *tok)
+{
+    size_t  k;
+    u_char  c;
+
+    for (k = 0; k < tok->len; k++) {
+        c = tok->data[k];
+
+        if (c == ';'
+            || (k < tok->nlen && (c == '%' || c == '+' || c == '.' || c == ' '
+                                  || c == '[' || c == '\0')))
+        {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+
+/* Would sorting by name change what the application reads? Yes when two
+ * tokens with different names as written share a name as read: a=1&%61=2,
+ * a=1&a[]=2, a.b=1&a_b=2, x=1;a=1&a=2. Tokens with the same name as written
+ * keep their order in the sort, so they need no look. */
+static ngx_int_t
+ngx_http_cache_turbo_tok_order_matters(const ngx_http_cache_turbo_tok_t *toks,
+    ngx_uint_t n)
+{
+    size_t      k;
+    ngx_uint_t  i, j, parts;
+
+    /* The pairs of ';' parts grow with the square of their number, so many of
+     * them are not compared: the order is kept. */
+    parts = n;
+    for (i = 0; i < n; i++) {
+        for (k = 0; k < toks[i].len; k++) {
+            if (toks[i].data[k] == ';') {
+                parts++;
+            }
+        }
+    }
+
+    if (parts > n && parts > NGX_HTTP_CACHE_TURBO_NORMALIZE_MAX_ARGS_DEFAULT) {
+        return 1;
+    }
+
+    for (i = 0; i < n; i++) {
+        if (ngx_http_cache_turbo_tok_plain(&toks[i])) {
+            continue;
+        }
+
+        for (j = 0; j < n; j++) {
+            if (toks[i].nlen == toks[j].nlen
+                && ngx_memcmp(toks[i].data, toks[j].data, toks[i].nlen) == 0)
+            {
+                continue;
+            }
+
+            if (ngx_http_cache_turbo_tok_share_name(&toks[i], &toks[j],
+                                                    parts > n))
+            {
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
+
 /* Sort the kept tokens by name; tokens with the same name keep their order. The
  * result is part of the cache key: for a request without a repeated name it must
- * stay the plain byte order of the tokens, or stored entries are lost.
+ * stay the plain byte order of the tokens, or stored entries are lost. When
+ * names written differently may be read as one, nothing is moved.
  *
  * Only when a name occurs both bare and with a value is a second pass needed to
  * bring the two together. After the first pass every name that starts with a
@@ -332,6 +476,10 @@ void
 ngx_http_cache_turbo_tok_sort(ngx_http_cache_turbo_tok_t *toks, ngx_uint_t n)
 {
     ngx_uint_t  i, j;
+
+    if (ngx_http_cache_turbo_tok_order_matters(toks, n)) {
+        return;
+    }
 
     ngx_http_cache_turbo_tok_sort_pass(toks, n, 0);
 

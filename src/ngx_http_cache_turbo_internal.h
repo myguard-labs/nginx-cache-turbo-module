@@ -1523,6 +1523,9 @@ void ngx_http_cache_turbo_build_strip_bitmap(ngx_http_cache_turbo_loc_conf_t *cl
  * `static`; every other helper in that group stays file-local. None of them
  * carried `ngx_inline`, so no qualifier had to be dropped for the cross-TU
  * call. */
+
+ngx_int_t ngx_http_cache_turbo_name_same(u_char *a, u_char *ae, u_char *b,
+    u_char *be);
 ngx_int_t ngx_http_cache_turbo_auto_skip(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf);
 char *ngx_http_cache_turbo_compile_auto_presets(ngx_conf_t *cf,

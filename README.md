@@ -1804,6 +1804,13 @@ everything. The variable is not cacheable: after an internal redirect it is
 built again from the arguments the request has then. A rewrite that replaces the
 query string replaces them too.
 
+Some names are written differently but read as one: `%61` and `a`, `a[]` and
+`a`, `a.b` or `a+b` and `a_b`. PHP reads them that way, and an application that
+splits at `;` sees one `a` in `?x=1;a=1&a=2`. A request with such a pair is not
+sorted at all: the arguments that are kept stay in the order they were sent. The
+same holds for `a[min]` and `a[max]`, which are one array `a`, and for a request
+with `;` in it and more than 64 parts.
+
 > **Alias caveat.** Because `$cache_turbo_normalized_args` *strips*
 > `sid`/`sessionid`/`ref`
 > and *sorts* the rest, two distinct URLs that differ only in a stripped param
@@ -1828,7 +1835,9 @@ cache_turbo_normalize_vary  encoding device;   # keep gzip≠brotli, mobile≠de
 
 Normalizing means sorting the surviving params, and that sort is an insertion
 sort, O(n²). A second pass runs when one name appears both with and without a
-value (`?a&a=1`). It runs whenever an explicit
+value (`?a&a=1`). Before the sort, names that hold `%`, `+`, `.`, a space or `[`,
+and arguments that hold `;`, are compared with every other name, also O(n²): 64
+such arguments with a common prefix cost about 0.1 ms. It runs whenever an explicit
 `cache_turbo_key` uses `$cache_turbo_normalized_args`, *before* the cache
 lookup, so a hit cannot absorb it. The raw built-in key does no normalization
 work. For an opted-in normalized key, the param count is bounded only by the
@@ -3316,7 +3325,7 @@ counter wraps the bound no longer holds; 64-bit counters do not wrap in practice
 
 | Variable | Value |
 | --- | --- |
-| `$cache_turbo_normalized_args` | The request's query string with tracking params stripped and the rest sorted by name (same name: request order), plus the optional Vary bucket (`cache_turbo_normalize_vary`). It affects cache identity only when selected by an explicit `cache_turbo_key`; the built-in key uses the raw request URI. |
+| `$cache_turbo_normalized_args` | The request's query string with tracking params stripped and the rest sorted by name (same name: request order; names that may be read as one: nothing is sorted), plus the optional Vary bucket (`cache_turbo_normalize_vary`). It affects cache identity only when selected by an explicit `cache_turbo_key`; the built-in key uses the raw request URI. |
 | `$cache_turbo_active` | `1` when cache-turbo is engaged for this request (enabled, cacheable method, main request) **and** `cache_turbo_suppress_native on`; else `0`. Wire it into a stacked `proxy_cache` via `proxy_no_cache`/`proxy_cache_bypass` so the native cache defers. |
 | `$cache_turbo_beta` | The effective refresh `beta` ×1000 in force for this request (preset/explicit/autotuned). Handy for debugging/logging. |
 | `$cache_turbo_status` | The per-request serve outcome, for access logging. Tokens mirror nginx's `$upstream_cache_status` so the two graph together: `HIT` (served fresh), `STALE` (served stale while refreshing, incl. stale-if-error), `EXPIRED` (a cached entry was found past its serveable window and refetched from origin), `MISS` (no serveable entry anywhere → origin, or an only-if-cached request the cache couldn't satisfy → 504), `BYPASS` (`cache_turbo_bypass` or a CMS backend preset skipped to origin). `-` when cache-turbo never engaged. E.g. `log_format ct '$request "$cache_turbo_status" rt=$request_time';`. |
