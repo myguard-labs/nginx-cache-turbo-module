@@ -152,11 +152,11 @@ check-crawl-lease: unit-ngx-tree
 	@ASAN_OPTIONS=detect_leaks=1 $(HERE)/test_crawl_lease.san
 
 # CT-CRAWL-RATE-MINUSES: the request rate all crawls share, on a simulated
-# clock; ngx_string.c reads the page URLs.
+# clock, and the mark of its page requests; ngx_string.c reads the page URLs.
 check-crawl-pace: unit-ngx-tree
 	@$(UNIT_NGX_CC) -o $(HERE)/test_crawl_pace.san \
 	    $(HERE)/test_crawl_pace.c $(UNIT_NGX_CORE) \
-	    $(NGINX_SRC)/core/ngx_string.c
+	    $(NGINX_SRC)/core/ngx_string.c $(NGINX_SRC)/core/ngx_list.c
 	@ASAN_OPTIONS=detect_leaks=1 $(HERE)/test_crawl_pace.san
 
 # WS-PATH-READ-OFF-LOOP: the path-form read through the aio thread pool;

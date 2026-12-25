@@ -49,6 +49,12 @@
     ((time_t) (NGX_MAX_INT32_VALUE / 1000))
 
 
+/* The crawler's mark: 128 random bits, sent as hex. */
+#define NGX_HTTP_CACHE_TURBO_CRAWL_MARK_BYTES  16
+#define NGX_HTTP_CACHE_TURBO_CRAWL_MARK_LEN                                    \
+    (2 * NGX_HTTP_CACHE_TURBO_CRAWL_MARK_BYTES)
+
+
 /* The shared lease record, slab-allocated once per fresh mapping. */
 typedef struct {
     ngx_uint_t                generation;  /* committed cycle; bumped in
@@ -62,6 +68,9 @@ typedef struct {
                                             * crawl was allowed to start */
     ngx_msec_t                pace_gap;    /* gap it was allowed with; 0 =
                                             * no request yet */
+    u_char                    mark[NGX_HTTP_CACHE_TURBO_CRAWL_MARK_LEN];
+                                           /* hex; written once, before the
+                                            * mapping is live */
 } ngx_http_cache_turbo_crawl_sh_t;
 
 
@@ -206,6 +215,14 @@ static ngx_uint_t                       ngx_http_cache_turbo_crawl_tag;
  * units). Also keeps the cycle->pool objects reachable for LSan. */
 static ngx_http_cache_turbo_crawler_t  *ngx_http_cache_turbo_crawler;
 
+/* The mark of this cycle: copied from the zone by the master at init_module,
+ * inherited by its workers. len 0 = no crawler, so no request matches. */
+static u_char     ngx_http_cache_turbo_crawl_mark_buf[
+                      NGX_HTTP_CACHE_TURBO_CRAWL_MARK_LEN];
+static ngx_str_t  ngx_http_cache_turbo_crawl_mark = {
+    0, ngx_http_cache_turbo_crawl_mark_buf
+};
+
 
 static ngx_uint_t
 ngx_http_cache_turbo_crawl_exiting(void)
@@ -310,6 +327,8 @@ ngx_http_cache_turbo_crawl_init_zone(ngx_shm_zone_t *shm_zone, void *data)
     ngx_http_cache_turbo_crawl_zone_t  *octx = data;
     ngx_http_cache_turbo_crawl_zone_t  *ctx;
     ngx_slab_pool_t                    *shpool;
+    u_char                              bytes[
+                                     NGX_HTTP_CACHE_TURBO_CRAWL_MARK_BYTES];
 
     ctx = shm_zone->data;
 
@@ -328,6 +347,14 @@ ngx_http_cache_turbo_crawl_init_zone(ngx_shm_zone_t *shm_zone, void *data)
     if (ctx->rec == NULL) {
         return NGX_ERROR;
     }
+
+    if (getentropy(bytes, sizeof(bytes)) != 0) {
+        ngx_log_error(NGX_LOG_EMERG, shm_zone->shm.log, ngx_errno,
+                      "cache_turbo: getentropy() failed");
+        return NGX_ERROR;
+    }
+    (void) ngx_hex_dump(ctx->rec->mark, bytes, sizeof(bytes));
+
     shpool->data = ctx->rec;
 
     return NGX_OK;
@@ -344,12 +371,18 @@ ngx_http_cache_turbo_crawl_init_module(ngx_cycle_t *cycle)
     ngx_shm_zone_t                     *shm_zone;
     ngx_http_cache_turbo_crawl_zone_t  *ctx;
 
+    ngx_http_cache_turbo_crawl_mark.len = 0;
+
     shm_zone = ngx_http_cache_turbo_crawl_zone_find(cycle);
     if (shm_zone == NULL) {
         return NGX_OK;
     }
 
     ctx = shm_zone->data;
+
+    ngx_memcpy(ngx_http_cache_turbo_crawl_mark.data, ctx->rec->mark,
+               NGX_HTTP_CACHE_TURBO_CRAWL_MARK_LEN);
+    ngx_http_cache_turbo_crawl_mark.len = NGX_HTTP_CACHE_TURBO_CRAWL_MARK_LEN;
 
     ngx_shmtx_lock(&ctx->slab->mutex);
     ctx->generation = ++ctx->rec->generation;
@@ -367,6 +400,89 @@ ngx_http_cache_turbo_init_module(ngx_cycle_t *cycle)
     }
 
     return ngx_http_cache_turbo_crawl_init_module(cycle);
+}
+
+
+/* A pool cleanup with this handler marks a crawled request. The pool, unlike
+ * the module ctx, survives an internal redirect. */
+static void
+ngx_http_cache_turbo_crawled_note(void *data)
+{
+    (void) data;
+}
+
+
+/* Only the last header is looked at: the crawler sends its mark there, and
+ * taking the last element off the list moves no other header. The name alone
+ * is enough to remove it, so that a request sent by a worker of an earlier
+ * cycle does not carry that cycle's mark to the origin. */
+ngx_int_t
+ngx_http_cache_turbo_crawl_mark_handler(ngx_http_request_t *r)
+{
+    static const u_char  name[] = NGX_HTTP_CACHE_TURBO_WARM_MARK_HEADER;
+
+    u_char               diff;
+    ngx_uint_t           i;
+    ngx_list_t          *headers;
+    ngx_table_elt_t     *h;
+    ngx_pool_cleanup_t  *c;
+
+    headers = &r->headers_in.headers;
+
+    if (headers->last != &headers->part || headers->part.nelts == 0) {
+        return NGX_DECLINED;
+    }
+
+    h = (ngx_table_elt_t *) headers->part.elts + headers->part.nelts - 1;
+
+    if (h->key.len != sizeof(name) - 1
+        || ngx_strncasecmp(h->key.data, (u_char *) name, sizeof(name) - 1)
+           != 0)
+    {
+        return NGX_DECLINED;
+    }
+
+    headers->part.nelts--;
+
+    if (ngx_http_cache_turbo_crawl_mark.len == 0
+        || h->value.len != ngx_http_cache_turbo_crawl_mark.len)
+    {
+        return NGX_DECLINED;
+    }
+
+    /* no early exit: the time taken tells nothing about the value */
+    diff = 0;
+    for (i = 0; i < h->value.len; i++) {
+        diff |= h->value.data[i] ^ ngx_http_cache_turbo_crawl_mark.data[i];
+    }
+
+    if (diff != 0) {
+        return NGX_DECLINED;
+    }
+
+    c = ngx_pool_cleanup_add(r->pool, 0);
+    if (c == NULL) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    c->handler = ngx_http_cache_turbo_crawled_note;
+
+    return NGX_DECLINED;
+}
+
+
+ngx_uint_t
+ngx_http_cache_turbo_crawled(ngx_http_request_t *r)
+{
+    ngx_pool_cleanup_t  *c;
+
+    for (c = r->pool->cleanup; c != NULL; c = c->next) {
+        if (c->handler == ngx_http_cache_turbo_crawled_note) {
+            return 1;
+        }
+    }
+
+    return 0;
 }
 
 
@@ -1630,6 +1746,9 @@ ngx_http_cache_turbo_crawl_work(ngx_http_cache_turbo_crawl_t *crawl)
     req.port = u->port;
     req.https = u->https;
     req.collect = (handler == ngx_http_cache_turbo_crawl_sitemap_done);
+    if (!req.collect) {
+        req.mark = ngx_http_cache_turbo_crawl_mark;
+    }
 
     ngx_http_cache_turbo_crawl_fetch(crawl, &req, handler);
 }

@@ -2796,7 +2796,10 @@ that only exists when a sitemap is configured.
   request is `GET <path> HTTP/1.1` with this vhost's `Host`, a
   fixed `User-Agent: cache-turbo-warm (ngx_http_cache_turbo_module)` and
   `Connection: close`, and nothing else: no cookies, no `Authorization`, no
-  `Accept-Encoding`. It goes through the normal cache path, so a page that is
+  `Accept-Encoding`. (One more header, a random secret by which nginx knows
+  its own crawler, is removed on arrival; your backend never sees it.) A
+  crawled page is stored at once, also when `cache_turbo_min_uses` is above 1.
+  It goes through the normal cache path, so a page that is
   already fresh is a cache `HIT` that costs one loopback request and never an
   origin request (the crawl end line counts it as `fresh`). Only `200`
   succeeds; a redirect is never followed and its `Location` is never read.

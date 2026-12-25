@@ -1,5 +1,10 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Bugfix: with cache_turbo_min_uses above 1, which "cache_turbo_preset
+       aggressive" sets, the sitemap crawler fetched its pages and stored
+       none of them, so the first visitor asked the origin again. A crawled
+       page is now stored at once. Other pages keep the min_uses rule.
+
     *) Bugfix: with "cache_turbo_cache_control honor", which every CMS preset
        sets, a page with a past Expires and no max-age or s-maxage was stored
        and could be served stale without a time limit while the backend was

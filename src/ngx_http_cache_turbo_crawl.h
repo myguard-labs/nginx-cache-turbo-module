@@ -33,6 +33,11 @@
  *     across a reload and a change of owner. Waiting crawls take turns. A
  *     crawl waits for its own request only: as many requests as there are
  *     running crawls can be in flight.
+ *   - A page request carries a mark: a random value made when the lease zone
+ *     is created, known to this nginx's processes only. The worker that gets
+ *     the request removes it before any other phase and remembers the match;
+ *     cache_turbo_min_uses does not hold such a request back. The user agent
+ *     and the client address prove nothing and are never asked.
  *   - No crawl starts once the worker is exiting; every scheduler timer is
  *     cancelable, so a crawler never delays a graceful quit or reload.
  *   - master_process off: no crawler (one [notice] at process start).
@@ -53,6 +58,13 @@ typedef struct {
 } ngx_http_cache_turbo_crawl_decl_t;
 
 ngx_int_t ngx_http_cache_turbo_crawl_conf_init(ngx_conf_t *cf);
+
+/* POST_READ phase: takes the crawler's mark off a request. */
+ngx_int_t ngx_http_cache_turbo_crawl_mark_handler(ngx_http_request_t *r);
+
+/* 1 when r is a page request of this nginx's own crawler, also after an
+ * internal redirect. */
+ngx_uint_t ngx_http_cache_turbo_crawled(ngx_http_request_t *r);
 
 /* ngx_module_t slots of ngx_http_cache_turbo_module. */
 ngx_int_t ngx_http_cache_turbo_init_module(ngx_cycle_t *cycle);

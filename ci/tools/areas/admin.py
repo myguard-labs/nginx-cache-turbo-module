@@ -5875,7 +5875,8 @@ def test_warm_crawl_lifecycle(ng: Nginx) -> None:
             except OSError:
                 return
 
-    threading.Thread(target=accept, daemon=True).start()
+    acceptor = threading.Thread(target=accept, daemon=True)
+    acceptor.start()
 
     def t8(node):
         assert node.wait(lambda: len(held) == 1, 10), "T8: page never in flight"
@@ -5892,9 +5893,14 @@ def test_warm_crawl_lifecycle(ng: Nginx) -> None:
                 t8, front_extra="        location = /p/slow "
                 f"{{ proxy_pass http://127.0.0.1:{hold_port}; }}\n")
     finally:
+        # close() alone does not wake accept(), and the port would stay in
+        # use for the next test
+        server.shutdown(socket.SHUT_RDWR)
+        acceptor.join(5)
         server.close()
         for conn in held:
             conn.close()
+    assert not acceptor.is_alive(), "T8: the holding server did not stop"
 
 
 def test_warm_crawl_shared_rate(ng: Nginx) -> None:
@@ -5983,6 +5989,181 @@ def test_warm_crawl_shared_rate(ng: Nginx) -> None:
         node.no_alert()
 
     _wc_run(ng, "", files, t2, http_extra=extra)
+
+
+def test_warm_crawl_min_uses(ng: Nginx) -> None:
+    """CT-CRAWL-RATE-MINUSES: a crawled page is stored at its first fetch,
+    also with cache_turbo_min_uses above 1. A sitemap of 10 pages costs the
+    origin 10 page fetches, and the first visitor of each page gets a HIT:
+    min_uses 2 with cache_turbo_lock on and off, the aggressive preset alone,
+    a page made in a named location, and min_uses 1 as the control. A page
+    that is not in the sitemap keeps the min_uses rule."""
+    front = ng.port + PORT_OFFSETS["warm_crawl_front"]
+    origin = ng.port + PORT_OFFSETS["warm_crawl_origin"]
+    unit = (f"cache_turbo_warm_sitemap http://warm.test:{front}/sitemap.xml; "
+            "cache_turbo_warm_rate 50;")
+    zone = "    cache_turbo_zone name=wz 4m;\n"
+    pages = [f"/p/{i}" for i in range(10)]
+    files = {"sitemap.xml": lambda n: n.urlset(pages)}
+
+    def cached(rest: str) -> str:
+        return ("cache_turbo wz; cache_turbo_key $uri; "
+                f"cache_turbo_valid 60s; {rest} "
+                f"proxy_pass http://127.0.0.1:{origin};")
+
+    def scenario(label: str, places: str, needed: int) -> None:
+        def body(node):
+            assert node.wait(lambda: len(node.ends()) >= 1, 15), \
+                f"{label}: no end line"
+            assert "result=done" in node.ends()[0] \
+                and "fetched=10 " in node.ends()[0], f"{label}: {node.ends()}"
+            state = [fetch(front, page, {"Host": "warm.test"})[2].get("x-cache")
+                     for page in pages]
+            time.sleep(0.3)
+            assert sorted(node.pages()) == pages and state == ["HIT"] * 10, \
+                f"{label}: {len(node.pages())} origin fetches, visitors {state}"
+
+            state = [fetch(front, "/p/other", {"Host": "warm.test"})[2]
+                     .get("x-cache") for _ in range(needed + 1)]
+            time.sleep(0.3)
+            assert state[-1] == "HIT" and "HIT" not in state[:-1], \
+                f"{label}: page outside the sitemap {state}"
+            assert node.pages().count("/p/other") == needed, \
+                f"{label}: {node.pages().count('/p/other')} fetches"
+            node.no_alert()
+
+        _wc_run(ng, unit, files, body, http_extra=zone,
+                front_extra=f"        {places}\n")
+
+    for label, rest, needed in (
+            ("min_uses 1", "cache_turbo_min_uses 1;", 1),
+            ("min_uses 2, lock on",
+             "cache_turbo_min_uses 2; cache_turbo_lock on;", 2),
+            ("min_uses 2, lock off",
+             "cache_turbo_min_uses 2; cache_turbo_lock off;", 2),
+            ("preset aggressive", "cache_turbo_preset aggressive;", 2)):
+        scenario(label, f"location /p/ {{ {cached(rest)} }}", needed)
+
+    scenario("named location",
+             "location /p/ { try_files /none @app; } "
+             f"location @app {{ {cached('cache_turbo_min_uses 2;')} }}", 2)
+
+
+def test_warm_crawl_mark_private(ng: Nginx) -> None:
+    """CT-CRAWL-RATE-MINUSES: the mark that lets a crawled page past
+    cache_turbo_min_uses stays inside nginx. The origin, a server of its own
+    here, gets it in no request, the server block's access log never holds it
+    and no response carries it. A visitor who sends the crawler's user agent
+    and a mark of his own, in any place among his headers, is counted like
+    anyone else: his page is stored at the second miss."""
+    import http.server
+    import threading
+
+    front = ng.port + PORT_OFFSETS["warm_crawl_front"]
+    hold = ng.port + PORT_OFFSETS["warm_crawl_hold"]
+    agent = "cache-turbo-warm (ngx_http_cache_turbo_module)"
+    mark = "x-cache-turbo-warm-mark"
+    seen: list[tuple[str, dict]] = []
+    guesses: set[str] = set()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen.append((self.path,
+                         {k.lower(): v for k, v in self.headers.items()}))
+            self.send_response(200)
+            self.send_header("Content-Length", "5")
+            self.end_headers()
+            self.wfile.write(b"page\n")
+
+        def log_message(self, *args) -> None:
+            pass
+
+    def count(path: str) -> int:
+        return sum(p == path for p, _ in seen)
+
+    def body(node):
+        assert node.wait(lambda: len(node.ends()) >= 1, 15), "no end line"
+        assert "result=done" in node.ends()[0], f"end {node.ends()}"
+        crawled = [h for p, h in seen if p.startswith("/p/")]
+        assert len(crawled) == 3 and all(
+            h.get("user-agent") == agent for h in crawled), f"origin {seen}"
+
+        for i in range(3):
+            headers = fetch(front, f"/p/{i}", {"Host": "warm.test"})[2]
+            assert headers.get("x-cache") == "HIT", f"/p/{i}: {headers}"
+            assert mark not in headers, f"/p/{i}: {headers}"
+
+        ua = ("User-Agent", agent)
+        other = ("X-Other", "1")
+        filler = [(f"X-Fill-{i}", "1") for i in range(25)]
+
+        def forge(value: str) -> tuple[str, str]:
+            guesses.add(value)
+            return ("X-Cache-Turbo-Warm-Mark", value)
+
+        for path, forged in (
+                ("/p/zeros", [ua, forge("0" * 32)]),
+                ("/p/letters", [ua, forge("f" * 32)]),
+                ("/p/empty", [ua, forge("")]),
+                ("/p/first", [forge("1" * 32), ua, other]),
+                ("/p/middle", [ua, forge("2" * 32), other]),
+                ("/p/twice", [forge("3" * 32), ua, forge("4" * 32)]),
+                ("/p/late", [ua, *filler, forge("5" * 32)])):
+            state = []
+            for headers in (forged, [], []):
+                got = fetch_dup(front, path, headers)[2]
+                assert mark not in got, f"{path}: {got}"
+                state.append(got.get("x-cache"))
+            assert state[2] == "HIT" and "HIT" not in state[:2] \
+                and count(path) == 2, \
+                f"{path}: {state}, {count(path)} origin fetches"
+
+        # a location without a cache gets no mark either
+        fetch_dup(front, "/plain", [ua, forge("0" * 32)])
+        assert count("/plain") == 1 and count("/n/1") == 1, f"origin {seen}"
+
+        # what a visitor sent himself may pass; nothing else may
+        carried = [p for p, h in seen
+                   if mark in h and h[mark] not in guesses]
+        carried += [p for p, h in seen if mark in h and p in
+                    ("/p/0", "/p/1", "/p/2", "/n/1", "/p/zeros")]
+        assert not carried, f"the origin got the mark: {carried}"
+
+        time.sleep(0.3)
+        logged = [line.split("|", 1) for line in
+                  (node.root / "mark.log").read_text().splitlines()]
+        assert {"/p/0", "/p/1", "/p/2", "/n/1"} <= {p for p, _ in logged}, \
+            f"access log {logged}"
+        got = [(p, v) for p, v in logged
+               if v != "-" and not set(v.split(", ")) <= guesses]
+        assert not got, f"the access log got the mark: {got}"
+        node.no_alert()
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", hold), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        _wc_run(ng, f"cache_turbo_warm_sitemap http://warm.test:{front}"
+                "/sitemap.xml; cache_turbo_warm_rate 50;",
+                {"sitemap.xml": lambda n: n.urlset(
+                    ["/p/0", "/p/1", "/p/2", "/n/1"])},
+                body, http_extra=(
+                    "    cache_turbo_zone name=wz 4m;\n"
+                    "    log_format mk "
+                    "'$request_uri|$http_x_cache_turbo_warm_mark';\n"),
+                front_extra=(
+                    "        access_log mark.log mk;\n"
+                    "        location /p/ { cache_turbo wz; "
+                    "cache_turbo_key $uri; cache_turbo_valid 60s; "
+                    "cache_turbo_min_uses 2; "
+                    f"proxy_pass http://127.0.0.1:{hold}; }}\n"
+                    "        location /n/ { "
+                    f"proxy_pass http://127.0.0.1:{hold}; }}\n"
+                    "        location /plain { "
+                    f"proxy_pass http://127.0.0.1:{hold}; }}\n"))
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_warm_fetch_anonymous_after_client_cookie(ng: Nginx) -> None:

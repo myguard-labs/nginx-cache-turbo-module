@@ -58,6 +58,7 @@
 
 #include "ngx_http_cache_turbo_module.h"
 #include "ngx_http_cache_turbo_internal.h"
+#include "ngx_http_cache_turbo_crawl.h"
 
 /* R5-1 (perf-microtier-hitpath): default-hide every symbol this TU defines
  * so a module-internal call becomes a direct call instead of a PLT-indirect
@@ -3711,9 +3712,13 @@ ngx_http_cache_turbo_access_min_uses(ngx_http_request_t *r,
      * misses/min_uses_skips counters, min_uses_passed, the NGX_DECLINED
      * short-circuit) stays exactly as it was for the lock-off case, where
      * there is no claim() to merge with and the standalone count_miss() call
-     * is unchanged below. */
+     * is unchanged below.
+     *
+     * A page request of our own crawler is not counted here nor there: the
+     * crawl exists to store the page. */
     if (clcf->min_uses > 1 && !ctx->min_uses_passed && !ctx->lock_done
-        && !clcf->lock && !ctx->place_final)
+        && !clcf->lock && !ctx->place_final
+        && !ngx_http_cache_turbo_crawled(r))
     {
         if (clcf->l1->count_miss(z, ngx_http_cache_turbo_clcf_vhost_slot(clcf),
                 ctx->key_hash, hash, clcf->min_uses,
@@ -3863,7 +3868,8 @@ ngx_http_cache_turbo_access_cold(ngx_http_request_t *r,
          * already returned, so reaching here with merge_min_uses true always
          * means this is the first synchronous pass. */
         merge_min_uses = (clcf->min_uses > 1 && !ctx->min_uses_passed
-                          && !ctx->place_final);
+                          && !ctx->place_final
+                          && !ngx_http_cache_turbo_crawled(r));
 
         if (merge_min_uses) {
             ngx_int_t  count_miss_rc;

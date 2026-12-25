@@ -55,6 +55,13 @@ ngx_shmtx_unlock(ngx_shmtx_t *mtx)
 
 /* Not reached by these tests: abort loudly if a path ever does. */
 
+u_char *
+ngx_hex_dump(u_char *dst, u_char *src, size_t len)
+{
+    TEST_UNREACHED("ngx_hex_dump");
+}
+
+
 ngx_int_t
 ngx_atoi(u_char *line, size_t n)
 {
