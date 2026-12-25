@@ -57,7 +57,7 @@ class _AdmOrigin:
 
 
 def _adm_config(root: pathlib.Path, port: int, module: pathlib.Path | None,
-                origin_port: int) -> str:
+                origin_port: int, extra: str = "") -> str:
     load = f"load_module {module};\n" if module else ""
     pages = f"""
             cache_turbo_key      $uri;
@@ -95,6 +95,7 @@ http {{
             cache_turbo_min_uses_window 1;{pages}
         }}
 
+{extra.format(pages=pages)}
         location = /_adm   {{ cache_turbo_admin adm; }}
         location = /_plain {{ cache_turbo_admin plain; }}
     }}
@@ -103,7 +104,7 @@ http {{
 
 
 @contextlib.contextmanager
-def _adm_node(ng: Nginx) -> Iterator[tuple[Nginx, _AdmOrigin]]:
+def _adm_node(ng: Nginx, extra: str = "") -> Iterator[tuple[Nginx, _AdmOrigin]]:
     """One-worker nginx with its own origin. It borrows the fault_alloc port:
     the node lives only inside its own test."""
     origin = _AdmOrigin()
@@ -117,7 +118,8 @@ def _adm_node(ng: Nginx) -> Iterator[tuple[Nginx, _AdmOrigin]]:
         (root / "conf").mkdir(parents=True, exist_ok=True)
         (root / "logs").mkdir(parents=True, exist_ok=True)
         (root / "conf" / "nginx.conf").write_text(
-            _adm_config(root, node.port, node.module, origin.port),
+            _adm_config(root, node.port, node.module, origin.port,
+                        extra),
             encoding="ascii")
 
     node.write_config = write_config  # type: ignore[method-assign]
@@ -252,3 +254,34 @@ def test_min_uses_window_counts_again(ng: Nginx) -> None:
         _adm_get(node.port, "/mu/page")
         assert _adm_get(node.port, "/mu/page") == "HIT", "never stored"
         assert origin.hits["/mu/page"] == 3, origin.hits["/mu/page"]
+
+
+_ADM_WINDOW_UNITS = """
+        location /mus/ {{
+            cache_turbo                 plain;
+            cache_turbo_min_uses        2;
+            cache_turbo_min_uses_window 1s;{pages}
+        }}
+
+        location /mum/ {{
+            cache_turbo                 plain;
+            cache_turbo_min_uses        2;
+            cache_turbo_min_uses_window 1m;{pages}
+        }}
+"""
+
+
+def test_min_uses_window_time_units(ng: Nginx) -> None:
+    """A window given with a time unit is read with that unit: after 2.2s a
+    1s window has restarted the miss count, a 1m window has not."""
+    with _adm_node(ng, _ADM_WINDOW_UNITS) as (node, origin):
+        _adm_get(node.port, "/mus/page")
+        _adm_get(node.port, "/mum/page")
+        time.sleep(2.2)
+        _adm_get(node.port, "/mus/page")
+        _adm_get(node.port, "/mum/page")
+        assert _adm_get(node.port, "/mum/page") == "HIT", "1m: not stored"
+        assert origin.hits["/mum/page"] == 2, origin.hits["/mum/page"]
+        _adm_get(node.port, "/mus/page")
+        assert origin.hits["/mus/page"] == 3, origin.hits["/mus/page"]
+        assert _adm_get(node.port, "/mus/page") == "HIT", "1s: never stored"

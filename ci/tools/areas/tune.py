@@ -1409,6 +1409,113 @@ def test_stale_mult_rejects_out_of_range(ng: Nginx) -> None:
             f"cache_turbo_stale_mult {good} (a legal boundary) was rejected:\n{r.stdout}"
 
 
+def _conf_check(ng: Nginx, body: str, http: str = "",
+                size: str = "2m") -> subprocess.CompletedProcess[str]:
+    """nginx -t on a small config: `body` is the server block's content."""
+    root = ng.root.parent / "confck"
+    (root / "conf").mkdir(parents=True, exist_ok=True)
+    (root / "logs").mkdir(parents=True, exist_ok=True)
+    load = f"load_module {ng.module};\n" if ng.module else ""
+    conf = root / "conf" / "nginx.conf"
+    conf.write_text(
+        f"{load}pid {root}/nginx.pid;\n"
+        f"error_log {root}/logs/error.log notice;\nevents {{}}\n"
+        f"http {{\n  access_log off;\n"
+        f"  cache_turbo_zone name=ck {size};\n{http}"
+        f"  server {{ listen 127.0.0.1:{ng.port};\n{body}\n  }}\n}}\n",
+        encoding="ascii")
+    return subprocess.run(ng.runner + [str(ng.binary), "-p", str(root),
+                                       "-c", str(conf), "-t"],
+                          text=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, timeout=20, check=False,
+                          env=config_check_env())
+
+
+def test_conf_setting_checks(ng: Nginx) -> None:
+    """Settings that cannot work are refused or warned at nginx -t, and the
+    working forms next to them load without a warning."""
+    def loc(line: str) -> str:
+        return f"location / {{ cache_turbo ck; {line} return 204; }}"
+
+    def check(line: str, rc: int, say: str | None) -> str:
+        r = _conf_check(ng, loc(line))
+        assert (r.returncode == 0) == (rc == 0), f"{line}: {r.stdout}"
+        if say is None:
+            assert "[warn]" not in r.stdout, f"{line}: {r.stdout}"
+        else:
+            level = "[warn]" if rc == 0 else "[emerg]"
+            assert any(level in ln and say in ln
+                       for ln in r.stdout.splitlines()), f"{line}: {r.stdout}"
+        return r.stdout
+
+    never = "can never match"
+    check("cache_turbo_key_cookie currency;", 0, None)
+    check("cache_turbo_key_cookie currency=;", 1, never)
+    check('cache_turbo_key_cookie "a;b";', 1, never)
+    check('cache_turbo_key_cookie " a";', 1, never)
+    check('cache_turbo_key_cookie "a[0]";', 0, "not a valid cookie name")
+
+    no_auth = "user name without a password"
+    check("cache_turbo_redis redis://:hunter2@127.0.0.1:1;", 0, None)
+    check("cache_turbo_redis redis://u:hunter2@127.0.0.1:1;", 0, None)
+    check("cache_turbo_redis redis://hunter2@127.0.0.1:1 password=x;",
+          0, None)
+    out = check("cache_turbo_redis redis://hunter2@127.0.0.1:1;", 0, no_auth)
+    assert "hunter2" not in out, f"password printed: {out}"
+    for dsn in ("redis://:ab@hunter2@127.0.0.1:1",
+                "redis://u:ab@hunter2@127.0.0.1:1"):
+        check(f"cache_turbo_redis {dsn};", 0, None)
+    out = check("cache_turbo_redis redis:/:hunter2@127.0.0.1;", 1,
+                "invalid host")
+    assert "hunter2" not in out, f"password printed: {out}"
+
+    check("cache_turbo_lock_timeout 1s;", 0, None)
+    check("cache_turbo_lock_timeout 0;", 0, "goes to the backend")
+
+    for name, good, far in (("cache_turbo_min_uses_window", "1h", "2d"),
+                            ("cache_turbo_l2_negative_ttl", "1m", "1h"),
+                            ("cache_turbo_vary_marker_revalidate", "1m",
+                             "1h")):
+        check(f"{name} {good};", 0, None)
+        check(f"{name} 60;", 0, None)
+        check(f"{name} 0;", 0, None)
+        check(f"{name} {far};", 1, "out of range")
+        check(f"{name} 5ms;", 1, "bad value")
+        check(f"{name} -1;", 1, "bad value")
+
+    check("cache_turbo_beta 1;", 0, None)
+    check("cache_turbo_beta 1000000000;", 0, None)
+    check("cache_turbo_beta 0;", 0, "does not turn early refresh off")
+    check("cache_turbo_beta 1000000001;", 0, "too large")
+    check("cache_turbo_beta 100000000000000;", 0, "too large")
+
+    check("cache_turbo_vary_ignore Accept X-Foo;", 0, None)
+    for bad in ('Accept,X-Foo', '"Accept X-Foo"', '""'):
+        check(f"cache_turbo_vary_ignore {bad};", 1, never)
+    check("cache_turbo_normalize_strip sid;", 0, None)
+    check('cache_turbo_normalize_strip "";', 0, "drops every query argument")
+
+    check("location /o { cache_turbo off; }", 0, None)
+    check("location /o { cache_turbo off junk; }", 0, '"junk" is ignored')
+
+    r = _conf_check(ng, loc(""), size="1k")
+    least = f"the minimum is {8 * os.sysconf('SC_PAGE_SIZE')} bytes"
+    assert r.returncode != 0 and least in r.stdout, r.stdout
+
+    # a server block behind "location /" serves nothing itself
+    diverge = "diverges from another location"
+    r = _conf_check(ng, "cache_turbo ck;\n"
+                        "location / { cache_turbo_breaker_open 7s; }")
+    assert r.returncode == 0 and diverge not in r.stdout, r.stdout
+    for body in ("cache_turbo ck;\n"
+                 "location / { cache_turbo_breaker_open 7s; }\n"
+                 "location /b { cache_turbo_breaker_open 9s; }",
+                 "cache_turbo ck;\n"
+                 "location /b { cache_turbo_breaker_open 9s; }"):
+        r = _conf_check(ng, body)
+        assert r.returncode == 0 and diverge in r.stdout, r.stdout
+
+
 def test_preset_micro_default_ttl(ng: Nginx, origin: Origin) -> None:
     """micro preset: with NO explicit cache_turbo_valid the band's own 1s fresh
     TTL takes effect (stale_mult=2 -> entry hard-expires at ~2s). By t=3s the
