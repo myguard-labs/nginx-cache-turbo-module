@@ -646,7 +646,7 @@ awk -v source_name="$SRC_CANON" '
     /^static ngx_inline (uint32_t|uint64_t|ngx_uint_t|void)$/ {
         pending = 1; start = NR; buf = $0 ORS; next
     }
-    pending && /^ngx_http_cache_turbo_(shm_(key64|sketch_bump|sketch_estimate|admit|lookup|entry_removed|evict_one|alloc|alloc_evict|free_locked|drop_locked|purge_all|store_locked|freshen|decline_renewal|claim_locked|claim_place|grant_lease_locked|claim|resolve_miss|unstub|owns|count_miss_locked|count_miss|l2_neg_check|l2_neg_set|store_marker|touch_lru|brk_probe_age|breaker_due|breaker_state|breaker_record|breaker_state_str|get_u32|get_u64|node_sie_live|victim)|lru_(link_head|unlink|insert_new|enforce_cap|relink)|sketch_(row_hash|rows|get|inc|halve|count)|blob_(alloc|free_locked|copy_tags|set_tags|tags|node_release|acquire|release|renew_declined)|marker_(gen_newer|live_gen))\(/ {
+    pending && /^ngx_http_cache_turbo_(shm_(key64|sketch_bump|sketch_estimate|admit|lookup|entry_removed|evict_one|alloc|alloc_evict|free_locked|drop_locked|purge_all|store_locked|freshen|decline_renewal|claim_locked|claim_place|grant_lease_locked|claim|resolve_miss|unstub|owns|count_miss_locked|count_miss|l2_neg_check|l2_neg_set|store_marker|touch_lru|brk_probe_age|breaker_due|breaker_state|breaker_record|breaker_release|breaker_state_str|get_u32|get_u64|node_sie_live|victim)|lru_(link_head|unlink|insert_new|enforce_cap|relink)|sketch_(row_hash|rows|get|inc|halve|count)|blob_(alloc|free_locked|copy_tags|set_tags|tags|node_release|acquire|release|renew_declined)|marker_(gen_newer|live_gen))\(/ {
         capture = 1
         pending = 0
         printf "#line %d \"%s\"\n", start, source_name
@@ -834,14 +834,17 @@ fi
 # cache with r->upstream already allocated. Those hits would then clear a real
 # failure run, or close a HALF_OPEN breaker with no probe reaching the origin.
 #
-# Checked against filters.c rather than the slice: the call site is in the
-# header filter, which is not extracted -- and which MAINT-SPLIT step E moved
-# out of module.c into src/ngx_http_cache_turbo_filters.c. The predicate itself
-# still lives in module.c's UNIT-EXTRACT block, so only this call-site check
-# follows the filter. Comments stripped first, as everywhere here.
-if ! sed -n '/ngx_http_cache_turbo_breaker_should_record($/,/^    {$/p' "$FILTERSRC" \
-   | sed -E 's;/\*.*;;; s;^[[:space:]]*\*.*;;' \
-   | match_all_input 'r->cached'; then
+# Checked against filters.c rather than the slice: the call site is in
+# breaker_settle(), which is not extracted. It must read r->cached and use it in
+# both ways to from_origin: with and without an attempt on a backend. Comments
+# stripped first, as everywhere here.
+settle=$(sed -n '/^ngx_http_cache_turbo_breaker_settle(/,/^}/p' "$FILTERSRC" \
+   | sed -E 's;/\*.*;;; s;^[[:space:]]*\*.*;;' | tr -s '[:space:]' ' ')
+if ! match_all_input -F 'cached = r->cached;' <<<"$settle" \
+   || ! match_all_input -F 'from_origin = !cached || probe !=' <<<"$settle" \
+   || ! match_all_input -E 'breaker_from_origin\([^;]*, cached\)' <<<"$settle" \
+   || ! match_all_input -F 'breaker_should_record(0, from_origin,' <<<"$settle"
+then
     echo "✗ O4.2 regression: the breaker call site no longer excludes" >&2
     echo "  r->cached. Native proxy_cache/fastcgi_cache HITs would count as" >&2
     echo "  origin outcomes and blind the breaker during an outage." >&2
@@ -969,6 +972,7 @@ for fn in \
     'ngx_http_cache_turbo_shm_breaker_due(' \
     'ngx_http_cache_turbo_shm_breaker_state(' \
     'ngx_http_cache_turbo_shm_breaker_record(' \
+    'ngx_http_cache_turbo_shm_breaker_release(' \
     'ngx_http_cache_turbo_shm_breaker_state_str(' \
     'ngx_http_cache_turbo_blob_alloc(' \
     'ngx_http_cache_turbo_blob_free_locked(' \

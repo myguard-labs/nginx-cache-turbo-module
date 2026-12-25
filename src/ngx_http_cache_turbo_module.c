@@ -5396,6 +5396,8 @@ ngx_http_cache_turbo_warm_one(ngx_http_request_t *r, ngx_str_t *uri,
     }
 
     ngx_http_set_ctx(sr, wctx, ngx_http_cache_turbo_module);
+    ngx_http_cache_turbo_breaker_watch(sr, wctx,
+        ngx_http_get_module_loc_conf(sr, ngx_http_cache_turbo_module));
 
     /* CT-STATS-OUTCOMES-STORE-REFRESH: from here a live refresh is counted
      * exactly once. Admin warms are operator work, not traffic health, and are

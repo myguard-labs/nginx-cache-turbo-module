@@ -1714,6 +1714,12 @@ ngx_uint_t ngx_http_cache_turbo_breaker_retry_failures(ngx_http_request_t *r);
  * upstream attempt in zone. Call it before the final outcome is recorded. */
 void ngx_http_cache_turbo_breaker_record_retries(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *zone);
+/* One breaker outcome per pass: watch when the pass gets its ctx, settle the
+ * earlier passes when an internal redirect has started a new one. */
+void ngx_http_cache_turbo_breaker_watch(ngx_http_request_t *r,
+    ngx_http_cache_turbo_ctx_t *ctx, ngx_http_cache_turbo_loc_conf_t *clcf);
+ngx_http_cache_turbo_zone_t *ngx_http_cache_turbo_breaker_settle_earlier(
+    ngx_http_request_t *r);
 
 /* ---- filters.c (response header/body filter group, MAINT-SPLIT step E) ----
  *

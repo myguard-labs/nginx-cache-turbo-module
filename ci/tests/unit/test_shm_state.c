@@ -4313,6 +4313,69 @@ test_breaker_stale_probe_cannot_resolve_new_lease(void)
 }
 
 
+/* A probe that ends without an outcome gives its slot back, and only its own.
+ * If it asked the backend, a new open window starts; if not, the next request
+ * is the probe at once. */
+static void
+test_breaker_release_gives_the_slot_back(void)
+{
+    ngx_uint_t  asked, probe, next;
+
+    printf("breaker: a probe without an outcome gives its slot back\n");
+
+    for (asked = 0; asked <= 1; asked++) {
+        zone_reset();
+        ngx_test_set_time(1000);
+        brk_record(0, 1, 60);
+        ngx_test_advance_time(31);
+        REQUIRE(brk_probe_state(30, &probe)
+                    == NGX_HTTP_CACHE_TURBO_BREAKER_HALF_OPEN,
+                "breaker fixture: expected a probe");
+        ngx_test_advance_time(5);
+
+        /* Not the owner: no token, and a token of another generation. */
+        ngx_http_cache_turbo_shm_breaker_release(&g_zone,
+            NGX_HTTP_CACHE_TURBO_BREAKER_NO_PROBE, asked);
+        ngx_http_cache_turbo_shm_breaker_release(&g_zone, probe + 1, asked);
+        CHECK(ngx_http_cache_turbo_brk_state(g_sh.breaker_state)
+                  == NGX_HTTP_CACHE_TURBO_BREAKER_HALF_OPEN,
+              "a request that is not the probe gave the probe slot back");
+        CHECK(g_sh.breaker_opened_at == 1000,
+              "a request that is not the probe started a new open window");
+
+        ngx_http_cache_turbo_shm_breaker_release(&g_zone, probe, asked);
+        CHECK(ngx_http_cache_turbo_brk_state(g_sh.breaker_state)
+                  == NGX_HTTP_CACHE_TURBO_BREAKER_OPEN,
+              "the probe slot was not given back");
+        CHECK(g_sh.breaker_opens == 1, "giving the slot back counted a trip");
+
+        if (asked) {
+            CHECK(brk_probe_state(30, &next)
+                      == NGX_HTTP_CACHE_TURBO_BREAKER_OPEN,
+                  "a second probe in the window of one that asked the backend");
+            ngx_test_advance_time(31);
+        }
+
+        CHECK(brk_probe_state(30, &next)
+                  == NGX_HTTP_CACHE_TURBO_BREAKER_HALF_OPEN,
+              "no new probe after the slot was given back");
+        CHECK(next != probe && next != NGX_HTTP_CACHE_TURBO_BREAKER_NO_PROBE,
+              "the new probe has the token of the old one");
+
+        /* The old token is worth nothing now, nor is it on a closed breaker. */
+        ngx_http_cache_turbo_shm_breaker_release(&g_zone, probe, asked);
+        CHECK(ngx_http_cache_turbo_brk_state(g_sh.breaker_state)
+                  == NGX_HTTP_CACHE_TURBO_BREAKER_HALF_OPEN,
+              "an old token took the slot of the new probe");
+
+        ngx_http_cache_turbo_shm_breaker_record(&g_zone, 1, 1, 60, next);
+        ngx_http_cache_turbo_shm_breaker_release(&g_zone, next, asked);
+        CHECK(brk_state(30) == NGX_HTTP_CACHE_TURBO_BREAKER_CLOSED,
+              "giving a slot back opened a closed breaker");
+    }
+}
+
+
 /* threshold == 0 disables tripping entirely (the off switch O4.4's default
  * relies on). */
 static void
@@ -9951,6 +10014,7 @@ main(void)
     test_breaker_probe_slower_than_lease_recovers_late();
     test_breaker_stale_probe_cannot_resolve_new_lease();
     test_breaker_huge_durations_do_not_overflow();
+    test_breaker_release_gives_the_slot_back();
     test_breaker_threshold_zero_never_trips();
     test_breaker_zero_window_never_trips();
     test_breaker_state_strings();

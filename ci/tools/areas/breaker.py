@@ -9,7 +9,15 @@ star-imports this module, so every test stays reachable as
 
 from __future__ import annotations
 
+import concurrent.futures
+import contextlib
+import itertools
+import pathlib
 import re
+import socket
+import threading
+import time
+from collections.abc import Iterator
 
 # Underscore-prefixed names are NOT re-exported by `import *`, so the
 # private helpers this module actually calls are imported explicitly.
@@ -25,6 +33,8 @@ from test_runtime_base import (
     _config_test_result,
     _fetch_keepalive,
 )
+
+from areas.xaccel import _xa_node, _XaBackend
 
 _DSN_REDACTION_MARKER = "credential-must-not-appear"
 
@@ -1490,7 +1500,7 @@ def test_cold_wait_poll_timer_no_uaf(ng: Nginx, origin: Origin) -> None:
         try:
             while winner_sock.recv(4096):
                 pass
-        except (socket.timeout, ConnectionResetError, BrokenPipeError):
+        except (TimeoutError, ConnectionResetError, BrokenPipeError):
             pass
         winner_sock.close()
 
@@ -2163,3 +2173,406 @@ def test_breaker_open_vetoes_credentialed_stale(
     finally:
         origin.fail = False
         drain_origin(origin)
+
+
+# ---- One outcome for each backend that was asked ----
+#
+# error_page or X-Accel-Redirect can take the answer of the first backend (A).
+# That answer still counts, once, in the zone of A's own location.
+
+_BO_CROWD = 20
+_BO_OPEN = 3            # seconds an open breaker waits before it probes
+# How the error page of A's location is made. The zone of A is bo_<form>.
+_BO_FORMS = ("one", "two", "static", "return", "url")
+
+
+class _BoBackend(_XaBackend):
+    """/A/<form>/... is the first backend, /B/<form>/... that of the error
+    page. The answer of A is set for each form."""
+
+    def __init__(self) -> None:
+        self.status: dict[str, int] = {}
+        self.accel: set[str] = set()
+        self.slow: dict[str, float] = {}
+        super().__init__()
+
+    def answer(self, request, path: str, ok: bool) -> None:
+        del ok
+        _, side, form, _ = path.split("/", 3)
+        if side == "B" and form == "chain":
+            return request.reply(500, "B failed too")
+        if side == "B" and form == "wait":
+            time.sleep(1)
+            return request.reply(200, "B wait", Cache_Control="no-store")
+        if side != "A":
+            return request.reply(200, f"{side} {form}")
+        if path.endswith("/trip"):
+            return request.reply(500, "trip")
+        time.sleep(self.slow.get(form, 0))
+        status = self.status.get(form, 200)
+        if form in self.accel:
+            return request.reply(status, "",
+                                 X_Accel_Redirect=path.replace("/A/", "/T/"))
+        return request.reply(status, f"A {form}")
+
+
+def _bo_config(root: pathlib.Path, port: int, module: pathlib.Path | None,
+               backend: int, l2: str, faults: bool) -> str:
+    del l2, faults
+    load = f"load_module {module};\n" if module else ""
+    up = f"proxy_pass http://127.0.0.1:{backend};"
+    zones, places = [], []
+
+    def cache(zone: str, threshold: int = 1, valid: int = 60) -> str:
+        if zone not in zones:
+            zones.append(zone)
+            places.append(f"location = /adm/{zone} "
+                          f"{{ cache_turbo_admin {zone}; }}")
+        return (f"cache_turbo {zone}; cache_turbo_valid {valid}s; "
+                f"cache_turbo_breaker on; "
+                f"cache_turbo_breaker_threshold {threshold}; "
+                f"cache_turbo_breaker_window 60s; "
+                f"cache_turbo_breaker_open {_BO_OPEN}s;")
+
+    def first(form: str, target: str, more: str = "", how: str = up,
+              threshold: int = 1, valid: int = 60) -> None:
+        own = cache(f"bo_{form}", threshold, valid)
+        # /trip has no error page: it opens the breaker in any case.
+        places.append(f"location = /A/{form}/trip {{ {own} {up} }}")
+        places.append(f"location /A/{form}/ {{ {own} {more} "
+                      f"proxy_intercept_errors on; "
+                      f"error_page 404 500 503 {target}; {how} }}")
+
+    first("one", "= /B/one$uri")
+    places.append(f"location /B/one/ {{ {cache('bo_one')} {up} }}")
+    first("two", "= /B/two$uri")
+    places.append(f"location /B/two/ {{ {cache('bo_two2')} {up} }}")
+    first("static", "= /B/static/x.txt")
+    places.append(f"location /B/static/ {{ alias {root}/w/; }}")
+    first("return", "= /B/return/")
+    places.append(f"location /B/return/ {{ {cache('bo_return')} "
+                  f"return 200 'B return'; }}")
+    first("url", f"http://127.0.0.1:{port}/B/one/away")
+    # beta: the first visitor of a stale page refreshes it
+    first("stale", "= /B/stale$uri", "cache_turbo_stale_mult 8; "
+          "cache_turbo_beta 100000;", valid=1)
+    places.append(f"location /B/stale/ {{ {cache('bo_stale2')} {up} }}")
+
+    # X-Accel-Redirect: the target in the zone of A, in no zone at all.
+    first("xone", "= /B/one$uri")
+    places.append(f"location /T/xone/ {{ internal; {cache('bo_xone')} "
+                  f"proxy_pass http://127.0.0.1:{backend}/B/xone/; }}")
+    first("xoff", "= /B/one$uri")
+    places.append(f"location /T/xoff/ {{ internal; "
+                  f"proxy_pass http://127.0.0.1:{backend}/B/xoff/; }}")
+
+    # try_files leaves the location before it asks a backend.
+    places.append(f"location = /A/try/trip {{ {cache('bo_try')} {up} }}")
+    places.append(f"location /A/try/ {{ {cache('bo_try')} "
+                  f"try_files /none @try; }}")
+    places.append(f"location @try {{ {cache('bo_try')} {up} }}")
+
+    # The error page is more than one redirect away from A.
+    first("named", "= /B/named$uri")
+    places.append(f"location /B/named/ {{ {cache('bo_named')} "
+                  f"try_files /none @named; }}")
+    places.append(f"location @named {{ {cache('bo_named')} {up} }}")
+    # B, in a zone of its own, fails too. C is in the zone of A.
+    first("chain", "= /B/chain$uri", "recursive_error_pages on;")
+    places.append(f"location /B/chain/ {{ {cache('bo_chain2')} "
+                  f"recursive_error_pages on; proxy_intercept_errors on; "
+                  f"error_page 500 = /C/chain/x; {up} }}")
+    places.append(f"location /C/chain/ {{ {cache('bo_chain')} {up} }}")
+    # One error page for all, and it cannot be cached.
+    first("wait", "= /B/wait/x")
+    places.append(f"location /B/wait/ {{ {cache('bo_wait')} "
+                  f"cache_turbo_key $uri; {up} }}")
+
+    # Both backends have a dead first peer, and every failed attempt counts.
+    count, dead = "cache_turbo_breaker_count_retries on;", \
+        "proxy_pass http://dead_first;"
+    for form, zone in (("rone", "bo_rone"), ("rtwo", "bo_rtwo2")):
+        first(form, f"= /B/{form}$uri", count, dead, 100)
+        places.append(f"location /B/{form}/ {{ {cache(zone, 100)} {count} "
+                      f"{dead} }}")
+    first("rstatic", "= /B/rstatic/x.txt", count, dead, 100)
+    places.append(f"location /B/rstatic/ {{ {cache('bo_rstatic2', 100)} "
+                  f"{count} alias {root}/w/; }}")
+
+    body = "\n        ".join(places)
+    memory = "\n    ".join(f"cache_turbo_zone name={z} 1m;" for z in zones)
+    return f"""{load}worker_processes 1;
+pid {root}/nginx.pid;
+error_log {root}/logs/error.log notice;
+events {{ worker_connections 256; }}
+http {{
+    access_log off;
+    {memory}
+    upstream dead_first {{
+        server 127.0.0.1:1 max_fails=0;
+        server 127.0.0.1:{backend} backup;
+    }}
+    server {{
+        listen 127.0.0.1:{port};
+        {body}
+    }}
+}}
+"""
+
+
+class _BoSite:
+    """One form of the test site, and what its breaker knows."""
+
+    def __init__(self, node: Nginx, backend: _BoBackend, form: str) -> None:
+        self.port, self.backend, self.form = node.port, backend, form
+        self.serial = itertools.count(1)
+
+    def page(self) -> str:
+        """A page that nobody has asked for yet."""
+        return f"/A/{self.form}/p{next(self.serial)}"
+
+    def get(self, path: str = "", method: str = "GET",
+            **headers: str) -> tuple[int, str]:
+        return fetch_raw(self.port, path or self.page(), method, headers)[:2]
+
+    def fetches(self) -> int:
+        return self.backend.count(f"/A/{self.form}/")
+
+    def stats(self, zone: str = "") -> tuple[str, int]:
+        """(state of the breaker, failures it was told)"""
+        got = json.loads(fetch_raw(
+            self.port, f"/adm/{zone or 'bo_' + self.form}")[1])
+        return got["breaker_state"], got["origin_failures"]
+
+    def trip(self) -> None:
+        assert self.get(f"/A/{self.form}/trip")[0] == 500, self.form
+        assert self.stats()[0] == "open", (self.form, self.stats())
+
+    def crowd(self) -> tuple[int, list[int]]:
+        """_BO_CROWD visitors at once, each with a page of his own.
+        (fetches of A, the codes they got)"""
+        before = self.fetches()
+        barrier = threading.Barrier(_BO_CROWD)
+
+        def one(path: str) -> int:
+            barrier.wait()
+            return self.get(path)[0]
+
+        with concurrent.futures.ThreadPoolExecutor(_BO_CROWD) as pool:
+            codes = list(pool.map(one, [self.page()
+                                        for _ in range(_BO_CROWD)]))
+        time.sleep(0.2)         # for a fetch too many
+        return self.fetches() - before, sorted(codes)
+
+    def refused(self, when: str) -> None:
+        fetches, codes = self.crowd()
+        assert (fetches, codes) == (0, [503] * _BO_CROWD), \
+            f"{self.form}: {when}: {fetches} fetches, {codes}"
+
+    def one_probe(self, when: str) -> None:
+        """The cooldown is over: one of a crowd asks A, and that closes it."""
+        self.backend.status[self.form] = 200
+        self.backend.slow[self.form] = 0.7
+        fetches, codes = self.crowd()
+        self.backend.slow[self.form] = 0
+        assert (fetches, codes) == (1, [200] + [503] * (_BO_CROWD - 1)), \
+            f"{self.form}: {when}: {fetches} fetches, {codes}"
+        assert self.stats()[0] == "closed", (self.form, when, self.stats())
+
+
+@contextlib.contextmanager
+def _bo_sites(ng: Nginx, *forms: str) -> Iterator[list[_BoSite]]:
+    with _xa_node(ng, "", _bo_config, _BoBackend) as (node, backend):
+        yield [_BoSite(node, backend, form) for form in forms]
+
+
+def _bo_probe(sites: list[_BoSite], answer: int, want: str) -> None:
+    """Open each breaker, wait, and let the probe get `answer` from A."""
+    for site in sites:
+        site.trip()
+        site.refused("open")
+        site.backend.status[site.form] = answer
+    time.sleep(_BO_OPEN + 0.2)
+    wrong = []
+    for site in sites:
+        before = site.fetches()
+        got = site.get()
+        asked, state = site.fetches() - before, site.stats()[0]
+        print(f"{site.form}: probe answered {answer}: visitor {got}, "
+              f"{asked} fetches, then {state}")
+        if (asked, state) != (1, want):
+            wrong.append((site.form, answer, got, asked, state))
+    assert not wrong, f"expected 1 fetch, then {want}: {wrong}"
+
+
+def _bo_probe_good_and_bad(sites: list[_BoSite], good: int) -> None:
+    _bo_probe(sites, good, "closed")
+    for site in sites:
+        before = site.fetches()
+        site.backend.status[site.form] = 200
+        got = site.get()
+        assert got[0] == 200 and site.fetches() - before == 1, \
+            (site.form, "after a good probe", got)
+    _bo_probe(sites, 500, "open")
+    for site in sites:
+        site.refused("after a failed probe")
+    time.sleep(_BO_OPEN + 0.2)
+    for site in sites:
+        site.one_probe("after the second cooldown")
+
+
+def test_breaker_probe_error_page(ng: Nginx) -> None:
+    """An error page takes the answer to the probe, and nothing is cached. A
+    404 closes the breaker, a 500 starts a new cooldown. Of 20 visitors none
+    asks A while it is open, and one does after the cooldown."""
+    with _bo_sites(ng, *_BO_FORMS) as sites:
+        _bo_probe_good_and_bad(sites, 404)
+
+
+def test_breaker_probe_accel_redirect(ng: Nginx) -> None:
+    """The backend answers the probe with X-Accel-Redirect. That is a good
+    answer and closes the breaker, unless its code is a 5xx."""
+    with _bo_sites(ng, "xone", "xoff") as sites:
+        sites[0].backend.accel.update(site.form for site in sites)
+        _bo_probe_good_and_bad(sites, 200)
+
+
+def test_breaker_probe_client_leaves(ng: Nginx) -> None:
+    """The visitor whose request is the probe leaves before the answer. The
+    probe has asked A, so a new cooldown starts, and then one may ask again."""
+    with _bo_sites(ng, "one", "static") as sites:
+        for site in sites:
+            site.trip()
+            site.backend.slow[site.form] = 1.5
+        time.sleep(_BO_OPEN + 0.2)
+        for site in sites:
+            before = site.fetches()
+            with socket.create_connection(("127.0.0.1", site.port), 10) as s:
+                s.sendall(f"GET {site.page()} HTTP/1.1\r\nHost: x\r\n\r\n"
+                          .encode("ascii"))
+                deadline = time.monotonic() + 10
+                while (site.fetches() == before
+                       and time.monotonic() < deadline):
+                    time.sleep(0.02)
+                assert site.stats()[0] == "half-open", site.stats()
+            deadline = time.monotonic() + 1
+            while (site.stats()[0] == "half-open"
+                   and time.monotonic() < deadline):
+                time.sleep(0.02)
+            assert site.fetches() - before == 1, site.form
+            assert site.stats()[0] == "open", (site.form, site.stats())
+            site.refused("the client has left")
+        time.sleep(_BO_OPEN + 0.2)
+        for site in sites:
+            site.one_probe("after the client has left")
+
+
+def test_breaker_probe_try_files(ng: Nginx) -> None:
+    """The probe is a request that try_files sends on before it asked anybody.
+    The named location asks, once for a crowd, and its answer counts."""
+    with _bo_sites(ng, "try") as (site,):
+        site.trip()
+        site.refused("open")
+        time.sleep(_BO_OPEN + 0.2)
+        site.one_probe("after the cooldown")
+
+
+def test_breaker_error_page_counts(ng: Nginx) -> None:
+    """An error page takes the answer of A, and that answer opens the breaker.
+    The visitor who opens it still gets his error page, the next ones do not
+    reach A. They get 503, also with 503 in error_page. A request that the
+    cache does not handle (POST, Authorization) does not count."""
+    with _bo_sites(ng, *_BO_FORMS) as sites:
+        wrong = []
+        for site in sites:
+            site.backend.status[site.form] = 500
+            got = (site.get(method="POST"),
+                   site.get(Authorization="Basic eDp5"))
+            if site.stats() != ("closed", 0):
+                wrong.append((site.form, "not handled", got, site.stats()))
+            before = site.fetches()
+            got = site.get()
+            code = 302 if site.form == "url" else 200
+            asked, stats = site.fetches() - before, site.stats()
+            print(f"{site.form}: visitor {got}, {asked} fetches, then {stats}")
+            if (got[0], asked, stats) != (code, 1, ("open", 1)):
+                wrong.append((site.form, got, asked, stats))
+        assert not wrong, f"expected one failure, then open: {wrong}"
+        assert sites[1].stats("bo_two2") == ("closed", 0), "the zone of B"
+        for site in sites:
+            site.refused("opened behind an error page")
+
+
+def test_breaker_error_page_after_more_redirects(ng: Nginx) -> None:
+    """The visitor whose request opens the breaker gets his error page, also
+    when the way there has more redirects (try_files, a second error page), and
+    when he had to wait for another visitor who was asking for the same page.
+    Each backend on that way is asked once, as without a breaker. The next
+    visitors are refused, and nobody is asked for them."""
+    with _bo_sites(ng, "named", "chain", "wait") as sites:
+        backend = sites[0].backend
+
+        def asked(form: str) -> tuple[int, ...]:
+            return tuple(backend.count(f"/{side}/{form}/") for side in "ABC")
+
+        wrong = []
+        for site, page, want in zip(
+                sites, ("B named", "C chain", "B wait"),
+                ((1, 1, 0), (1, 1, 1), (1, 2, 0)), strict=True):
+            backend.status[site.form] = 500
+            with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                if site.form == "wait":
+                    other = pool.submit(site.get, "/B/wait/x")
+                    deadline = time.monotonic() + 10
+                    while (not backend.count("/B/wait/")
+                           and time.monotonic() < deadline):
+                        time.sleep(0.02)
+                got = site.get()
+                if site.form == "wait":
+                    assert other.result() == (200, "B wait"), other.result()
+            seen, stats = asked(site.form), site.stats()
+            print(f"{site.form}: visitor {got}, fetches of A, B, C {seen}, "
+                  f"then {stats}")
+            if (got, seen, stats) != ((200, page), want, ("open", 1)):
+                wrong.append((site.form, got, seen, stats))
+            site.refused("opened by the visitor before")
+            if asked(site.form) != seen:
+                wrong.append((site.form, "refused", asked(site.form), seen))
+        assert not wrong, f"expected the error page, then open: {wrong}"
+
+
+def test_breaker_error_page_retries(ng: Nginx) -> None:
+    """cache_turbo_breaker_count_retries, and an error page takes the answer of
+    A. Each failed attempt counts once, in the zone of its own backend."""
+    with _bo_sites(ng, "rone", "rtwo", "rstatic") as sites:
+        wrong = []
+        for site, second, want in zip(
+                sites, ("bo_rone", "bo_rtwo2", "bo_rstatic2"),
+                ((3, 3), (2, 1), (2, 0)), strict=True):
+            site.backend.status[site.form] = 500
+            got = site.get()
+            grew = site.stats()[1], site.stats(second)[1]
+            print(f"{site.form}: visitor {got}, failures {grew}")
+            if (got[0], site.fetches(), grew) != (200, 1, want):
+                wrong.append((site.form, got, site.fetches(), grew, want))
+        assert not wrong, f"(visitor, fetches of A, failures, expected): {wrong}"
+
+
+def test_breaker_error_page_of_refresh(ng: Nginx) -> None:
+    """A stale page is refreshed in the background, A fails and an error page
+    takes that answer: one failure in the zone of A. The visitor sees the stale
+    page."""
+    with _bo_sites(ng, "stale") as (site,):
+        path = site.page()
+        assert site.get(path) == (200, "A stale")
+        time.sleep(2.2)         # whole seconds count: 1s stale at least
+        site.backend.status["stale"] = 500
+        got = site.get(path)
+        deadline = time.monotonic() + 5
+        while site.stats()[1] == 0 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        time.sleep(0.2)
+        assert (got, site.fetches(), site.stats()) \
+            == ((200, "A stale"), 2, ("open", 1)), \
+            (got, site.fetches(), site.stats())
+        assert site.stats("bo_stale2") == ("closed", 0), "the zone of B"

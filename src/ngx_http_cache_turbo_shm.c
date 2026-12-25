@@ -5228,6 +5228,45 @@ ngx_http_cache_turbo_shm_breaker_record(ngx_http_cache_turbo_zone_t *z,
 }
 
 
+/*
+ * The probe ended without an outcome: the client left, or no backend was asked.
+ * Back to OPEN, so that another request can be the probe. If this one did ask
+ * the backend, a new open window starts: at most one request per window.
+ */
+void
+ngx_http_cache_turbo_shm_breaker_release(ngx_http_cache_turbo_zone_t *z,
+    ngx_uint_t probe, ngx_uint_t asked)
+{
+    ngx_uint_t  word;
+
+    if (probe == NGX_HTTP_CACHE_TURBO_BREAKER_NO_PROBE) {
+        return;
+    }
+
+    word = (ngx_uint_t) ngx_http_cache_turbo_zone_sh(z)->breaker_state;
+
+    if (ngx_http_cache_turbo_brk_state(word)
+            != NGX_HTTP_CACHE_TURBO_BREAKER_HALF_OPEN
+        || ngx_http_cache_turbo_brk_gen(word) != probe)
+    {
+        return;
+    }
+
+    if (asked) {
+        /* before the state, as in breaker_record() */
+        ngx_http_cache_turbo_zone_sh(z)->breaker_opened_at =
+            (ngx_atomic_t) ngx_time();
+    }
+
+    (void) ngx_atomic_cmp_set(&ngx_http_cache_turbo_zone_sh(z)->breaker_state,
+                              (ngx_atomic_uint_t) word,
+                              (ngx_atomic_uint_t)
+                                  ngx_http_cache_turbo_brk_pack(
+                                      probe,
+                                      NGX_HTTP_CACHE_TURBO_BREAKER_OPEN));
+}
+
+
 /* Map a breaker state to the string the admin JSON exposes. Returns a static
  * literal; never NULL, so a corrupted state renders as "unknown" rather than
  * crashing the admin endpoint. */

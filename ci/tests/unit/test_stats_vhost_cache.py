@@ -149,11 +149,11 @@ def production():
     )
     assert len(defines) == 6, "reachability constants changed"
     states = re.findall(
-        r"^#define NGX_HTTP_CACHE_TURBO_(?:BREAKER_CLOSED|CLAIMS_ASK) +\d+",
+        r"^#define NGX_HTTP_CACHE_TURBO_(?:BREAKER_CLOSED|BRK_ACT_PASS|CLAIMS_ASK) +\d+",
         header + internal,
         re.MULTILINE,
     )
-    assert len(states) == 2, "breaker or claim constants changed"
+    assert len(states) == 3, "breaker or claim constants changed"
     types = "\n".join(defines + states) + "\n" + reasons.group() + "\n\n" + types
     functions = list(re.finditer(r"\n(ngx_http_cache_turbo_\w+)\([^;]*?\n\{", source))
     pattern = re.compile(
