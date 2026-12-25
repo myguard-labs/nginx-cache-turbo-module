@@ -1,4 +1,4 @@
-# sync-sha: f82498def755ec695b6429ebe6241dfc27fa65567868f3ab16b1b3f709a35a7b
+# sync-sha: 47fe759a367813b98623e344853620a64d9b32e84601a39a8c6dc525d6ff16fc
 name: CI Deep
 
 # Exhaustive dynamic analysis — monthly cron + on-demand only, NEVER on PR.
@@ -1563,9 +1563,9 @@ jobs:
     runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
     # One fuzz wave (part c) plus the compatibility groups and the legacy
     # runtime: 600m keeps 14400s inputs; default and scheduled runs get the
-    # modeled 6947s (larger group walls of runs 49029819379 and 49047289224)
-    # +50%.
-    timeout-minutes: ${{ inputs.fuzz_seconds > 3600 && 600 || 174 }}
+    # modeled 7007s (larger group walls of runs 49029819379 and 49047289224,
+    # 60s for the oldstable build) +50%.
+    timeout-minutes: ${{ inputs.fuzz_seconds > 3600 && 600 || 176 }}
     env:
       TEST_BASE_PORT: 19328
     steps:
@@ -2138,6 +2138,18 @@ jobs:
           BUILD_ROOT: ${{ github.workspace }}/.build/deep/legacy-runtime
         continue-on-error: true
         if: always() && steps.legacy_runtime_06.outcome == 'success'
+      - name: legacy-runtime / Compile module against oldstable nginx
+        # Compile only: nginx 1.23.0 to 1.29.7 has the header lists of the new
+        # core but not all of its fields and function arguments.
+        run: |
+          bash ci/tools/ci-build.sh nginx "$OLDSTABLE_NGINX_VERSION" module
+          test -f "${BUILD_ROOT}/nginx-${OLDSTABLE_NGINX_VERSION}/objs/ngx_http_cache_turbo_module.so"
+
+        id: legacy_runtime_08
+        env:
+          BUILD_ROOT: ${{ github.workspace }}/.build/deep/legacy-runtime
+        continue-on-error: true
+        if: always() && steps.legacy_runtime_isolate.outcome == 'success'
       - name: testkit-sanitizer / Reset previous check environment
         id: testkit_sanitizer_reset
         if: always() && steps.checkout.outcome == 'success'
@@ -2643,7 +2655,7 @@ jobs:
             compat_stable_06 compat_stable_07 compat_angie_reset compat_angie_01 compat_angie_02 compat_angie_03
             compat_angie_04 compat_angie_isolate compat_angie_05 compat_angie_06 compat_angie_07
             legacy_runtime_reset legacy_runtime_01 legacy_runtime_02 legacy_runtime_03 legacy_runtime_isolate
-            legacy_runtime_04 legacy_runtime_05 legacy_runtime_06 legacy_runtime_07
+            legacy_runtime_04 legacy_runtime_05 legacy_runtime_06 legacy_runtime_07 legacy_runtime_08
             testkit_sanitizer_reset testkit_sanitizer_01 testkit_sanitizer_02 testkit_sanitizer_03 testkit_sanitizer_04
             testkit_sanitizer_isolate testkit_sanitizer_05 testkit_sanitizer_06 testkit_sanitizer_07
             testkit_sanitizer_08 testkit_sanitizer_09 testkit_angie_reset testkit_angie_01 testkit_angie_02

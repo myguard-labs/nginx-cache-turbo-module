@@ -1240,7 +1240,7 @@ ngx_http_cache_turbo_fetch_chunked(ngx_http_cache_turbo_fetch_t *f)
     ngx_int_t  rc;
 
     for ( ;; ) {
-#if (nginx_version >= 1023000)
+#if (nginx_version >= 1027002)
         rc = ngx_http_parse_chunked(f->r, &f->in, &f->chunked, 0);
 #else
         rc = ngx_http_parse_chunked(f->r, &f->in, &f->chunked);

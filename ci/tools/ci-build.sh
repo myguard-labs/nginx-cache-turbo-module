@@ -59,6 +59,7 @@ case "$FLAVOR" in
             "${NGINX_MAINLINE:-}") EXPECTED_SHA256="${NGINX_MAINLINE_SHA256:-}" ;;
             "${NGINX_STABLE:-}") EXPECTED_SHA256="${NGINX_STABLE_SHA256:-}" ;;
             "${LEGACY_NGINX_VERSION:-}") EXPECTED_SHA256="${LEGACY_NGINX_VERSION_SHA256:-}" ;;
+            "${OLDSTABLE_NGINX_VERSION:-}") EXPECTED_SHA256="${OLDSTABLE_NGINX_VERSION_SHA256:-}" ;;
             *) echo "no sha256 pin for nginx $VERSION" >&2; exit 2 ;;
         esac
         ;;
@@ -276,14 +277,15 @@ case "$MODE" in
         ;;
 esac
 
-# Legacy (pre-1.23) nginx core is built with -Werror and predates newer gcc
+# Legacy (1.22) and oldstable (1.26) nginx core is built with -Werror and predates newer gcc
 # diagnostics: 1.22.1's ngx_http_v2_filter_module.c trips
 # -Wunterminated-string-initialization on gcc 15 (a core-source warning, not
-# module code). Demote ONLY that one diagnostic to a warning, ONLY for the pinned
-# legacy version, and ONLY when the compiler knows the option (probed; an older
+# module code). Demote ONLY that one diagnostic to a warning, ONLY for these
+# two pinned versions, and ONLY when the compiler knows the option (probed; an older
 # compiler neither emits the warning nor needs the flag). Everything else,
 # including every module diagnostic, stays -Werror.
-if [ -n "${LEGACY_NGINX_VERSION:-}" ] && [ "$VERSION" = "$LEGACY_NGINX_VERSION" ] \
+if { [ "$VERSION" = "${LEGACY_NGINX_VERSION:-}" ] \
+        || [ "$VERSION" = "${OLDSTABLE_NGINX_VERSION:-}" ]; } \
    && echo 'int ct_probe;' | $CC -Werror -Wno-error=unterminated-string-initialization \
         -x c -fsyntax-only - >/dev/null 2>&1; then
     CC_OPT="$CC_OPT -Wno-error=unterminated-string-initialization"

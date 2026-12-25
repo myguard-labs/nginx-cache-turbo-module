@@ -88,7 +88,9 @@ MEASURED = {
     "compat-mainline": 335,
     "compat-stable": 434,
     "compat-angie": 450,
-    "legacy-runtime": 1264,
+    # The measured wall plus 60s for the module-only build against oldstable
+    # nginx, which no measured run had yet.
+    "legacy-runtime": 1264 + 60,
     "memcheck": 792,
     "testkit-sanitizer": 238,
     "testkit-angie": 211,

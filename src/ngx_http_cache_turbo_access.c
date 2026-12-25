@@ -4319,7 +4319,12 @@ ngx_http_cache_turbo_place_is_target(ngx_http_request_t *r,
 {
     u_char                             id[NGX_HTTP_CACHE_TURBO_PLACE_LEN];
     ngx_http_core_srv_conf_t          *cscf;
-    ngx_http_core_loc_conf_t         **clcfp;
+#if (defined(angie_version) && angie_version >= 1003000)
+    ngx_http_core_loc_t              **locp;
+#else
+    ngx_http_core_loc_conf_t         **locp;
+#endif
+    void                             **loc_conf;
     ngx_http_cache_turbo_loc_conf_t   *clcf;
     ngx_http_cache_turbo_srv_conf_t   *scf;
 
@@ -4331,15 +4336,22 @@ ngx_http_cache_turbo_place_is_target(ngx_http_request_t *r,
 
     cscf = ngx_http_get_module_srv_conf(r, ngx_http_core_module);
 
-    for (clcfp = cscf->named_locations; clcfp && *clcfp; clcfp++) {
+    for (locp = cscf->named_locations; locp && *locp; locp++) {
 
-        if (uri->len != (*clcfp)->name.len
-            || ngx_strncmp(uri->data, (*clcfp)->name.data, uri->len) != 0)
+        if (uri->len != (*locp)->name.len
+            || ngx_strncmp(uri->data, (*locp)->name.data, uri->len) != 0)
         {
             continue;
         }
 
-        clcf = (*clcfp)->loc_conf[ngx_http_cache_turbo_module.ctx_index];
+        /* Angie 1.3.0 and newer keep the name apart from the configuration. */
+#if (defined(angie_version) && angie_version >= 1003000)
+        loc_conf = (*locp)->conf->loc_conf;
+#else
+        loc_conf = (*locp)->loc_conf;
+#endif
+
+        clcf = loc_conf[ngx_http_cache_turbo_module.ctx_index];
         return ngx_http_cache_turbo_place_same(clcf->place_id,
                                                ctx->place_found);
     }

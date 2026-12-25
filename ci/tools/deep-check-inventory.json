@@ -399,6 +399,10 @@
     {
       "name": "Run runtime suite against legacy nginx",
       "sha256": "efe7e3392a4d27561ac5a9e6a16b740307272922ae38c152ba5bf3e1da87a0a5"
+    },
+    {
+      "name": "Compile module against oldstable nginx",
+      "sha256": "500ea4dd6bb849e3968bbd6819a2e7a14623fa560277770a4e74950b2996d7b1"
     }
   ],
   "testkit-sanitizer": [
