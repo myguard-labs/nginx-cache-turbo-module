@@ -5,14 +5,18 @@
 #
 #   ../../src/ngx_http_cache_turbo_module.h  (type blocks, verbatim)
 #     ngx_http_cache_turbo_cookie_ac_node_t / _cookie_ac_t
-#     ngx_http_cache_turbo_cookie_pair_t / _cookie_index_t
+#     ngx_http_cache_turbo_cookie_pair_t / _cookie_index_t / _cookie_cursor_t
 #   ../../src/ngx_http_cache_turbo_match.c
 #     NGX_HTTP_CACHE_TURBO_ARGS_MAX + argspan_t / argparse_t typedef block
+#     hexval(), is_space(), name_special(), name_fold(), name_eq()
+#                                 - how PHP reads a cookie or argument name
 #     cookie_index_add()          - helper of index_parse_one
 #     cookie_index_parse_one()    - request Cookie header -> name/value index
-#     cookie_index_find()         - value of the first cookie with a name
+#     cookie_index_next()         - next cookie that belongs to a key name
 #     cookie_ac_scan_one()        - Aho-Corasick scan of one Cookie value
-#     hexval(), qs_first_mangled() - helpers of argparse_build
+#     cookie_ac_scan_names()      - the same rules against changed names
+#     qs_first_mangled(), qs_skip_spaces() - helpers of argparse_build
+#     qs_name_eq()                - argument name against a needle
 #     argparse_tail_count()       - exact remaining-span count
 #     argparse_build()            - query string -> span array
 #
@@ -27,11 +31,12 @@ set -euo pipefail
 FUZZ_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="$FUZZ_DIR/../../src/ngx_http_cache_turbo_match.c"
 HDR="$FUZZ_DIR/../../src/ngx_http_cache_turbo_module.h"
-OUT="$FUZZ_DIR/generated_cookie_args.inc"
+# The unit test (ci/tests/unit/test_cookie_names.c) slices the same code.
+OUT="${COOKIE_ARGS_OUT:-$FUZZ_DIR/generated_cookie_args.inc}"
 # shellcheck source=ci/fuzz/atomic_out.sh
 . "$FUZZ_DIR/atomic_out.sh"
-TYPES="cookie_ac_node_t cookie_ac_t cookie_pair_t cookie_index_t"
-FUNCS="cookie_index_add cookie_index_parse_one cookie_index_find cookie_ac_scan_one hexval qs_first_mangled argparse_tail_count argparse_build"
+TYPES="cookie_ac_node_t cookie_ac_t cookie_pair_t cookie_index_t cookie_cursor_t"
+FUNCS="hexval is_space name_special name_fold name_eq cookie_index_add cookie_index_parse_one cookie_index_next cookie_ac_scan_one cookie_ac_scan_names qs_first_mangled argparse_tail_count qs_skip_spaces qs_name_eq argparse_build"
 
 for f in "$SRC" "$HDR"; do
     if [ ! -f "$f" ]; then
@@ -89,7 +94,7 @@ for f in $FUNCS; do
         # A capture must close on a bare "}". A top-level declaration reached
         # first (e.g. the closing brace gained a trailing comment) would swallow
         # the next function: reject the slice.
-        capture && ($0 ~ /^static / || $0 ~ /^[a-z_][a-z_0-9 ]*$/) { exit 3 }
+        capture && ($0 ~ /^static / || $0 ~ /^[a-z_][a-z_0-9 ]*[*]?$/) { exit 3 }
         capture {
             print
             if ($0 == "}") { capture = 0; print "" }
@@ -98,7 +103,7 @@ for f in $FUNCS; do
         pending && index($0, want) == 1 {
             capture = 1; pending = 0; printf "%s", buf; print; next
         }
-        /^(static )?[a-z_][a-z_0-9 ]*$/ { pending = 1; buf = $0 ORS; next }
+        /^(static )?[a-z_][a-z_0-9 ]*[*]?$/ { pending = 1; buf = $0 ORS; next }
         { pending = 0; buf = "" }
     ' "$SRC" > "$TMP_PART" || {
         fail "ngx_http_cache_turbo_${f}: slice reached the next top-level declaration before the closing brace"

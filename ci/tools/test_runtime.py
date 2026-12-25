@@ -94,6 +94,7 @@ def run_all(ng: Nginx, origin: Origin,
     test_key_delim_literal_percent_distinct(ng)
     if redis is not None:
         test_key_delim_l2_names(ng, redis)
+        test_cookie_name_ordinary_key(ng, redis)
     if ng.fault_injection:
         test_key_delim_alloc_failure(ng)
     test_xaccel_l1_no_replay(ng)
@@ -135,6 +136,10 @@ def run_all(ng: Nginx, origin: Origin,
     test_cookie_key_purge_auto_vary(ng)
     test_cookie_index_duplicates(ng)
     test_cookie_index_cost(ng)
+    test_cookie_name_member(ng)
+    test_cookie_name_key(ng)
+    test_cookie_name_args(ng)
+    test_method_override_underscore_bypass(ng)
     if ng.fault_injection:
         test_cookie_index_alloc_failure(ng)
     test_admission_new_page_stored_while_room(ng)

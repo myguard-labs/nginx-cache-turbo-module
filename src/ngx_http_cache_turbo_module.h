@@ -2056,7 +2056,15 @@ typedef struct {
     ngx_str_t   name;
     ngx_str_t   value;
     unsigned    bare:1;
+    unsigned    special:1;              /* PHP may read another name */
 } ngx_http_cache_turbo_cookie_pair_t;
+
+/* Where a search for the cookies of one configured name stands. */
+typedef struct {
+    ngx_uint_t  pos;
+    unsigned    seen:1;                 /* the exact name was returned */
+    unsigned    special:1;              /* the configured name is special */
+} ngx_http_cache_turbo_cookie_cursor_t;
 
 typedef struct {
     ngx_http_cache_turbo_cookie_pair_t  inline_pairs[16];

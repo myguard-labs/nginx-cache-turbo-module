@@ -116,15 +116,16 @@ import test_runtime_base as base
 # The tests for a page bound to its place: 773 -> 798 and 446 -> 470.
 # CRAWL-MINUSES adds test_warm_crawl_min_uses and test_warm_crawl_mark_private: 798 -> 800 and 470 -> 472.
 # confck adds two runtime tests: full 800 -> 802, PR 472 -> 473.
+# The cookie name tests: 802 -> 807 and 473 -> 478.
 ROSTER = {
-    "count": 802,
-    "sha256": "09ee423612a9c612f5af21d0513c62f26c1e9ebcd48406e2f3174e2eae32b48c",
+    "count": 807,
+    "sha256": "33920fcf0432faef46ed91622c9d3d4ff0f92d06861f62d895ca5d4ccacf3f11",
 }
-# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-473, the prefix before
+# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-478, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.
 ROSTER_PR = {
-    "count": 473,
-    "sha256": "48f50b84ccace321ff8041f59748cebd336fc3ad33d2f14c48b855ae9ec29382",
+    "count": 478,
+    "sha256": "ae48da29361a2aa210afd7bab2fd54811a5bf14a4faca3a18662c9b2436c2925",
 }
 ROSTERS = {"full": ROSTER, "pr": ROSTER_PR}
 

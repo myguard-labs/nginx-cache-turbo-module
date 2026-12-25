@@ -105,6 +105,7 @@ ci/tests/unit/test_math.c|ci/tests/unit/ngx_shim_math.h	none	ut math -
 ci/tests/unit/test_digest.c|ci/tests/unit/extract_digest.sh|ci/tests/unit/ngx_shim_digest*.h	none	ut digest digest -lssl -lcrypto
 ci/tests/unit/test_digest_fail.c	none	bash ci/tests/unit/check_digest_result_contract.sh && ut digest_fail - -lssl -lcrypto
 ci/tests/unit/test_key_fold.c|ci/tests/unit/extract_key_fold.sh|ci/tests/unit/ngx_shim_key_fold.h	none	ut key_fold key_fold -lssl -lcrypto
+ci/tests/unit/test_cookie_names.c	none	COOKIE_ARGS_OUT=ci/tests/unit/generated_cookie_names.inc bash ci/fuzz/extract_cookie_args.sh && ut cookie_names -
 ci/tests/unit/test_tok_sort.c|ci/tests/unit/extract_tok_sort.sh	none	ut tok_sort tok_sort
 ci/tests/unit/test_cc_delta.c|ci/tests/unit/extract_cc_delta.sh	none	ut cc_delta cc_delta
 ci/tests/unit/test_variant_gen.c|ci/tests/unit/extract_variant_hash.sh|ci/tests/unit/ngx_shim_variant.h	none	ut variant_gen variant_hash -lssl -lcrypto

@@ -12,7 +12,7 @@ import time
 
 from test_runtime_base import *
 
-from areas.core import _FaultAlloc, _kd_get, _kd_prime
+from areas.core import _FaultAlloc, _kd_get, _kd_prime, _key_delim_node
 
 _MATCH_C = "src/ngx_http_cache_turbo_match.c"
 
@@ -34,6 +34,9 @@ def _cookie_config(root: pathlib.Path, port: int,
             ("av", "cache_turbo_key_cookie seg; cache_turbo_auto_vary on;"),
             ("mg", "cache_turbo_backend magento;"),
             ("bb", "cache_turbo_backend phpbb;"),
+            ("wp", "cache_turbo_backend wordpress;"),
+            ("xf", "cache_turbo_backend xenforo;"),
+            ("smf", "cache_turbo_backend smf;"),
             ("plain", "")):
         locations += f"""
         location /{prefix}/ {{
@@ -56,6 +59,7 @@ http {{
         listen 127.0.0.1:{port};
         cache_turbo_valid 300s;
         cache_turbo_purge on;
+        underscores_in_headers on;
 {fault}{locations}
     }}
 }}
@@ -299,3 +303,118 @@ def test_cookie_index_cost(ng: Nginx) -> None:
         assert keyed < 8 * plain, \
             f"6000 cookies: key cookie {keyed * 1000:.2f} ms, " \
             f"plain {plain * 1000:.2f} ms"
+
+
+def test_cookie_name_member(ng: Nginx) -> None:
+    """A login cookie spelled as PHP would still read it ("." and " " become
+    "_", an array or an unclosed "[") is never stored, so the guest after it
+    gets the guest page. The origin numbers each body, so two different bodies
+    are two fetches."""
+    cases = (
+        ("wp", "wordpress.logged_in_x=1"),
+        ("wp", "wordpress logged_in_x=1"),
+        ("wp", "wordpress[logged_in_x=1"),
+        ("wp", "wordpress.logged_in_[x]=1"),
+        ("bb", "x.u=42"),
+        ("bb", "x[u=42"),
+        ("bb", "x.u[a]=42"),
+    )
+    with _cookie_node(ng) as node:
+        for i, (prefix, cookie) in enumerate(cases):
+            page = f"/{prefix}/member{i}"
+            member = []
+            for _ in range(2):
+                state, body = _kd_get(node.port, page, {"Cookie": cookie})
+                assert state is None, f"{cookie!r} was cached: {state} {body!r}"
+                member.append(body)
+            assert member[0] != member[1], f"{cookie!r} was stored: {member}"
+            guest = _kd_prime(node.port, page)
+            assert guest not in member, \
+                f"{cookie!r}: the guest got a member page {guest!r}"
+            state, body = _kd_get(node.port, page, {"Cookie": cookie})
+            assert state is None and body != guest, \
+                f"{cookie!r} read the guest page: {state} {body!r}"
+
+        anon = _kd_prime(node.port, "/wp/control")
+        _kept(node.port, "/wp/control",
+              {"Cookie": "_ga=GA1.2.3; theme.mode=x"}, anon)
+        anon = _kd_prime(node.port, "/bb/control")
+        _kept(node.port, "/bb/control", {"Cookie": "x.u=1"}, anon)
+
+
+def test_cookie_name_key(ng: Nginx) -> None:
+    """A key cookie spelled in another way PHP reads as the same name gets an
+    entry of its own: it neither reads nor fills the anonymous entry or the
+    entry of the exact name, for a preset's cookie and a configured one."""
+    cases = (
+        ("xf", "xf_style_id", ("xf.style_id=2", "xf[style_id=2",
+                               "xf_style_id[a]=2", "xf_style_id =2")),
+        ("diy", "seg", ("seg[a]=2", "seg =2")),
+    )
+    with _cookie_node(ng) as node:
+        for prefix, name, spellings in cases:
+            exact = {"Cookie": f"{name}=2"}
+            for i, cookie in enumerate(spellings):
+                page = f"/{prefix}/key{i}"
+                other = {"Cookie": cookie}
+                own = _kd_prime(node.port, page, other)
+                anon = _kd_prime(node.port, page)
+                named = _kd_prime(node.port, page, exact)
+                assert len({own, anon, named}) == 3, \
+                    f"{cookie!r} shares an entry: {own!r} {anon!r} {named!r}"
+                _kept(node.port, page, other, own)
+                _kept(node.port, page, None, anon)
+                _kept(node.port, page, exact, named)
+
+
+def test_cookie_name_args(ng: Nginx) -> None:
+    """A login argument name that PHP would still read as "action" bypasses:
+    leading spaces, an unclosed "[" and a NUL."""
+    with _cookie_node(ng) as node:
+        for i, query in enumerate(("+action=login", "%20%20action=login",
+                                   "action[=login", "action%5B=login",
+                                   "action%00x=login")):
+            page = f"/smf/arg{i}?{query}"
+            first = _kd_get(node.port, page)
+            second = _kd_get(node.port, page)
+            assert first[0] is None and second[0] is None \
+                and first[1] != second[1], \
+                f"{query!r} did not bypass: {first} {second}"
+        _kd_prime(node.port, "/smf/arg?+action=display")
+
+
+def test_method_override_underscore_bypass(ng: Nginx) -> None:
+    """CT1222A-METHOD-OVERRIDE: with underscores_in_headers on, nginx passes
+    "X_HTTP_Method_Override" on and a CGI-style backend reads it as
+    X-HTTP-Method-Override, so its answer is never stored as the page."""
+    with _cookie_node(ng) as node:
+        for i, name in enumerate(("X_HTTP_Method_Override",
+                                  "X_Method_Override", "X_HTTP_Method")):
+            page = f"/plain/override{i}"
+            other = {name: "DELETE"}
+            first = _kd_get(node.port, page, other)
+            second = _kd_get(node.port, page, other)
+            assert first[0] is None and second[0] is None \
+                and first[1] != second[1], \
+                f"{name} did not bypass: {first} {second}"
+            guest = _kd_prime(node.port, page)
+            assert guest not in (first[1], second[1]), \
+                f"{name}: its answer was stored as the page"
+
+
+def test_cookie_name_ordinary_key(ng: Nginx, redis: RedisServer) -> None:
+    """The stored name of an ordinary key-cookie request is unchanged, also
+    with other cookies beside it, so entries survive an upgrade."""
+    with _key_delim_node(ng, redis.port) as node:
+        headers = {"Cookie": "a.b=1; seg=blue; s.eg=3; seg_x=2"}
+        _kd_prime(node.port, "/l2c/plain", headers)
+        # tag, name length, value length (native uint32), name, value
+        text = ("/l2c/plain\x1f" + struct.pack("<II", 3, 4).decode("ascii")
+                + "segblue")
+        want = l2_key(text, "kd:")
+        deadline = time.monotonic() + 3.0 * sanitizer_time_scale()
+        while redis.cli("EXISTS", want) != "1":
+            assert time.monotonic() < deadline, \
+                (f"no L2 entry {want} for {text!r}; have "
+                 f"{redis.cli('--scan', '--pattern', 'kd:*')!r}")
+            time.sleep(0.02)

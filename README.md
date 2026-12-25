@@ -1105,7 +1105,9 @@ cookie names *and* values, not a lookup of a cookie name (the login/session
 cookies carry per-session suffixes, so it matches as a substring). Because the
 search is not anchored to a name, a cookie **value** can trip the rule as
 readily as a name: a rule's literal must be distinctive enough that it cannot
-plausibly appear as an arbitrary value.
+plausibly appear as an arbitrary value. Cookie and argument names are also
+compared the way PHP reads them (`.` and space as `_`, `name[x]` as `name`), so
+`wordpress.logged_in_x` or `?%20action=login` bypass too.
 
 The preset classifier inspects at most **8 KiB of Cookie value bytes in total**
 across all `Cookie` header fields. That matches nginx's default 8 KiB ceiling
@@ -1279,7 +1281,9 @@ Presence-keying would be a real leak (it collapses every non-default context —
 customer A, customer B, a EUR guest — into one shared bucket). Value-keying is
 neither: each vary context gets its own entry, exactly like upstream.
 
-Key-cookie name matching is **exact**, not by suffix like ∆ — the value goes
+Key-cookie name matching is **exact** (a cookie sent under another spelling that
+PHP reads as the same name, such as `xf[style_id`, gets an entry of its own), not
+by suffix like ∆ — the value goes
 straight into the cache key, so a loose match would let an attacker pick their
 own bucket with a cookie like `NOT-X-Magento-Vary`. The module parses the raw
 `Cookie:` header itself (scanning **every** `Cookie:` header a client sends, not
