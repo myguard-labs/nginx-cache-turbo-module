@@ -1453,8 +1453,8 @@ def test_unbuf_oversize_abort_mid_stream(ng: Nginx, origin: Origin) -> None:
     assert origin.hits > hits_before, \
         "second fetch did not reach the origin -- oversize entry may have " \
         "been served from a cache after all"
-    assert len(b1) == len(b0), \
-        f"second oversize body length {len(b1)} != first {len(b0)}"
+    # No comparison with the length of b0: the generation can have one digit
+    # more. The exact comparison below covers the length.
     gen1 = b1.split("-")[1]
     expected1 = "".join(f"big-{gen1}-{i:02d}-" + "Z" * 4000 + "\n"
                         for i in range(16))
