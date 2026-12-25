@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #
 # Slice the query-token sort of $cache_turbo_normalized_args out of src/ into
-# generated_tok_sort.inc: the token type from ngx_http_cache_turbo_internal.h
-# and ngx_http_cache_turbo_tok_cmp, _tok_sort_pass and _tok_sort from
+# generated_tok_sort.inc: the token type from ngx_http_cache_turbo_internal.h,
+# the name reader from ../../../src/ngx_http_cache_turbo_match.c and
+# ngx_http_cache_turbo_tok_sort() with its helpers from
 # ../../../src/ngx_http_cache_turbo_vary.c.
 #
 # The order this sort produces IS the cache key, so test_tok_sort.c checks the
@@ -19,9 +20,10 @@ set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC_HDR="$DIR/../../../src/ngx_http_cache_turbo_internal.h"
 SRC_VARY="$DIR/../../../src/ngx_http_cache_turbo_vary.c"
+SRC_MATCH="$DIR/../../../src/ngx_http_cache_turbo_match.c"
 OUT="$DIR/generated_tok_sort.inc"
 
-for f in "$SRC_HDR" "$SRC_VARY"; do
+for f in "$SRC_HDR" "$SRC_VARY" "$SRC_MATCH"; do
     if [ ! -f "$f" ]; then
         echo "✗ cannot find $f" >&2
         exit 1
@@ -47,15 +49,24 @@ fi
 printf '%s\n\n' "$typedef_body" >> "$OUT"
 
 # A function with its return type line, which precedes the name line.
-for fn in tok_cmp tok_sort_pass tok_sort; do
+for spec in hexval:"$SRC_MATCH" name_fold:"$SRC_MATCH" name_next:"$SRC_MATCH" \
+            qs_skip_spaces:"$SRC_MATCH" name_same:"$SRC_MATCH" \
+            tok_cmp:"$SRC_VARY" tok_part_end:"$SRC_VARY" \
+            tok_part_name:"$SRC_VARY" tok_share_name:"$SRC_VARY" \
+            tok_plain:"$SRC_VARY" tok_order_matters:"$SRC_VARY" \
+            tok_sort_pass:"$SRC_VARY" \
+            tok_sort:"$SRC_VARY"
+do
+    fn="${spec%%:*}"
+    src="${spec#*:}"
     body="$(awk -v name="ngx_http_cache_turbo_$fn(" '
         capture { print; if ($0 == "}") { exit }; next }
         index($0, name) == 1 { capture = 1; print prev; print; next }
         { prev = $0 }
-    ' "$SRC_VARY")"
+    ' "$src")"
 
     if [ -z "$body" ]; then
-        echo "✗ failed to extract ngx_http_cache_turbo_$fn from $SRC_VARY" >&2
+        echo "✗ failed to extract ngx_http_cache_turbo_$fn from $src" >&2
         echo "  (source layout changed? update extract_tok_sort.sh)" >&2
         rm -f "$OUT"
         exit 1

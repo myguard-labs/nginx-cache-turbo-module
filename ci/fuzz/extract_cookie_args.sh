@@ -36,7 +36,7 @@ OUT="${COOKIE_ARGS_OUT:-$FUZZ_DIR/generated_cookie_args.inc}"
 # shellcheck source=ci/fuzz/atomic_out.sh
 . "$FUZZ_DIR/atomic_out.sh"
 TYPES="cookie_ac_node_t cookie_ac_t cookie_pair_t cookie_index_t cookie_cursor_t"
-FUNCS="hexval is_space name_special name_fold name_eq cookie_index_add cookie_index_parse_one cookie_index_next cookie_ac_scan_one cookie_ac_scan_names qs_first_mangled argparse_tail_count qs_skip_spaces qs_name_eq argparse_build"
+FUNCS="hexval is_space name_special name_fold name_next name_eq cookie_index_add cookie_index_parse_one cookie_index_next cookie_ac_scan_one cookie_ac_scan_names qs_first_mangled argparse_tail_count qs_skip_spaces qs_name_eq argparse_build"
 
 for f in "$SRC" "$HDR"; do
     if [ ! -f "$f" ]; then
