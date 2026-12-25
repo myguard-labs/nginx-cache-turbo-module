@@ -80,7 +80,13 @@ Three steps, each tool exactly once:
    absolute once validated). The default port band is checked only when an
    `@area` group runs; an explicit `PRECOMMIT_TEST_PORT` or
    `PRECOMMIT_TEST_SHARDS` that leaves the safe range exits 2 even for a
-   docs-only commit.
+   docs-only commit. A change under `src/`, `config` or
+   `ci/prober-scenarios/` also runs the pull-request prober scenarios
+   (`TESTKIT_SCENARIOS_PLAIN`) on the testkit build made by
+   `ci/tools/testkit-stage.sh`; it needs a `nginx-module-testkit` checkout
+   beside the repo or in `TESTKIT_ROOT`, and `redis-server`. Without the
+   build or the checkout it prints a loud `SKIP`; a build older than `src/`
+   fails.
 
 Pre-commit wall budgets are advisory, one per `@area` group, in
 `ci/tools/precommit-area-budgets.tsv` (area, budget_s, measured_s, date,

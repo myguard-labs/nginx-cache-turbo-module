@@ -658,6 +658,80 @@ class WarningGate(unittest.TestCase):
         self.assertIn("SKIP warning-baseline: gate or baseline missing", r.stderr)
 
 
+class ProberRow(unittest.TestCase):
+    def setUp(self):
+        # unittest cleanups span setUp and the test.  # pylint: disable=R1732
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.root = pathlib.Path(self._td.name) / "repo"
+        self.kit = pathlib.Path(self._td.name) / "kit"
+        self.script(self.kit / "ci/prober/run-scenario.sh", "true")
+        self.script(self.root / "ci/tools/testkit-run.sh",
+                    'echo "RUN-PROBER $BUILD_ROOT $TESTKIT_ROOT $*"\n'
+                    'exit "${FAKE_PROBER_RC:-0}"')
+        self.script(self.root / "ci/tools/testkit-scenarios.sh",
+                    "TESTKIT_SCENARIOS_PLAIN=(one two)")
+        (self.root / "src").mkdir()
+        self.source = self.root / "src/a.c"
+        self.source.write_text("")
+        os.utime(self.source, (1000, 1000))
+        (self.root / "map.tsv").write_text("src/a.c\ttestkit\t@prober\n")
+
+    @staticmethod
+    def script(path, body):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"#!/usr/bin/env bash\n{body}\n")
+        path.chmod(0o755)
+
+    def build(self):
+        nginx = self.root / ".build/nginx-9.9.9-testkit/objs/nginx"
+        self.script(nginx, "true")
+        return nginx
+
+    def run_row(self, **env):
+        env.setdefault("TESTKIT_ROOT", str(self.kit))
+        return sh("--map", str(self.root / "map.tsv"), "--files", "src/a.c",
+                  root=self.root, env=env)
+
+    def test_runs_the_plain_scenario_list_on_the_testkit_build(self):
+        self.build()
+        r = self.run_row(PRECOMMIT_TESTS="require")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"RUN-PROBER {self.root}/.build {self.kit} "
+                      "--version 9.9.9 --port 20224 -- one two", r.stdout)
+
+    def test_failing_scenario_fails_the_hook(self):
+        self.build()
+        r = self.run_row(FAKE_PROBER_RC="3")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("FAIL: @prober", r.stderr)
+
+    def test_missing_testkit_checkout_is_a_loud_skip(self):
+        self.build()
+        gone = str(self.kit) + "-gone"
+        r = self.run_row(TESTKIT_ROOT=gone)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("*** SKIP ***", r.stderr)
+        self.assertIn(gone, r.stderr)
+        self.assertNotIn("RUN-PROBER", r.stdout)
+        r = self.run_row(TESTKIT_ROOT=gone, PRECOMMIT_TESTS="require")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+
+    def test_stale_build_fails_without_running(self):
+        nginx = self.build()
+        os.utime(nginx, (500, 500))
+        r = self.run_row()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("stale build", r.stderr)
+        self.assertNotIn("RUN-PROBER", r.stdout)
+
+    def test_missing_testkit_build_is_a_loud_skip(self):
+        r = self.run_row()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("*** SKIP ***", r.stderr)
+        self.assertNotIn("RUN-PROBER", r.stdout)
+
+
 class RealMap(unittest.TestCase):
     def plan(self, *files):
         r = sh("--dry-run", "--files", *files)
@@ -666,11 +740,12 @@ class RealMap(unittest.TestCase):
 
     def test_one_src_file_selects_only_its_mapped_tests(self):
         plan = self.plan("src/ngx_http_cache_turbo_vary.c")
-        self.assertEqual(len(plan), 3, plan)
+        self.assertEqual(len(plan), 4, plan)
         self.assertIn("ut marker_store_key", plan[0])
         self.assertIn("variant_gen", plan[0])
         self.assertIn("areas/policy.py", plan[1])
         self.assertIn("warning_baseline_gate.py", plan[2])  # every src/*.c
+        self.assertIn("TESTKIT_SCENARIOS_PLAIN", plan[3])  # every src/*.c
         for line in plan:
             self.assertNotIn("areas/core.py", line)
             self.assertNotIn("areas/l2.py", line)
@@ -712,6 +787,18 @@ class RealMap(unittest.TestCase):
                      "src/ngx_http_cache_turbo_stats_schema.h"):
             self.assertTrue(any("PLAN [build] run_named.py ci/tools/areas/admin.py"
                                 in ln for ln in self.plan(path)), path)
+
+    def test_prober_inputs_select_the_prober_row(self):
+        # #813 broke a prober scenario from src/ and only CI ran it.
+        for path in ("src/ngx_http_cache_turbo_access.c",
+                     "src/ngx_http_cache_turbo_module.h", "config",
+                     "ci/prober-scenarios/redis-connect-backoff/driver.sh",
+                     "ci/tools/testkit-run.sh", "ci/tools/testkit-scenarios.sh"):
+            plan = self.plan(path)
+            self.assertTrue(any(ln.startswith("PLAN [testkit] testkit-run.sh")
+                                for ln in plan), (path, plan))
+        for path in ("README.md", "ci/tools/areas/admin.py"):
+            self.assertNotIn("testkit-run.sh", "\n".join(self.plan(path)), path)
 
     def test_status_stats_sources_select_runtime_vhost_cache_test(self):
         # c1242 (PR #742 regression): a request-status change left main red

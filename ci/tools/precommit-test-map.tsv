@@ -49,6 +49,9 @@ src/*.h	build	@make-check
 src/ngx_http_cache_turbo_module.h	none	ut error_helpers error_helpers
 # Parser-file warning baseline: any C or header edit (SKIP line when no compile db).
 src/*.c|src/*.h	none	@warning-baseline
+# The prober scenarios boot the whole module (config, store, serve, L2, shm),
+# so any source file can turn one red: one row runs the CI pull-request list.
+src/*.c|src/*.h|config|ci/prober-scenarios/*|ci/tools/testkit-run.sh|ci/tools/testkit-scenarios.sh	testkit	@prober
 
 # --- runtime areas: an edited area file runs just that area -----------------
 ci/tools/areas/admin.py	build	@area admin

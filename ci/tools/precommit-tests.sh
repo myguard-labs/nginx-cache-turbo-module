@@ -34,6 +34,13 @@
 #            or one of the selector built-ins:
 #              @area A [A...]    run_named.py over every test in areas/A.py
 #              @make-check       make -C ci/tests/unit check (nginx tree)
+#              @prober           testkit-run.sh over TESTKIT_SCENARIOS_PLAIN
+#                                (ci/tools/testkit-scenarios.sh, the CI PR list)
+#                                on the testkit build, port PRECOMMIT_TEST_PORT.
+#                                Needs the testkit checkout (TESTKIT_ROOT,
+#                                default $ROOT/../nginx-module-testkit): a
+#                                missing one is a loud SKIP (FAIL under
+#                                require); a build older than src/ FAILS.
 #   Capability gating (same as run_all in ci/tools/test_runtime.py): tests that
 #   run_all calls only under `if ng.fault_injection:` are derived mechanically
 #   (ci/tools/fault_only_tests.py). On a build whose `nginx -V` lacks
@@ -130,6 +137,7 @@ BUILD_EXPLICIT=0
 [ "${PRECOMMIT_BUILD_DIR+x}" = x ] && BUILD_EXPLICIT=1
 BUILD_DIR="${PRECOMMIT_BUILD_DIR:-$ROOT/.build}"
 PORT="${PRECOMMIT_TEST_PORT:-20224}"
+TESTKIT="${TESTKIT_ROOT:-$ROOT/../nginx-module-testkit}"
 SHARDS="${PRECOMMIT_TEST_SHARDS:-4}"
 BAND_EXPLICIT=0
 { [ "${PRECOMMIT_TEST_PORT+x}" = x ] || [ "${PRECOMMIT_TEST_SHARDS+x}" = x ]; } && BAND_EXPLICIT=1
@@ -383,7 +391,7 @@ fi
 if [ "$BAND_EXPLICIT" = 0 ]; then
     for row in "${SEL[@]}"; do
         case "${row#*$'\t'}" in
-            "@area "*) check_band || exit 2; break ;;
+            "@area "*|@prober) check_band || exit 2; break ;;
         esac
     done
 fi
@@ -594,6 +602,29 @@ area_ok() {
     fi
     return 0
 }
+
+# Same contract as area_ok, for the @prober row.
+prober_ok() {
+    local ref stale
+    ref="${MODULE:-$NGX_OBJS/nginx}"
+    stale="$(find "$ROOT/src" -maxdepth 1 \( -name '*.c' -o -name '*.h' \) -newer "$ref" 2>/dev/null | head -1)"
+    if [ -n "$stale" ]; then
+        echo "stale build: ${stale#"$ROOT"/} is newer than ${ref#"$ROOT"/}; rebuild with ci/tools/testkit-stage.sh"
+        return 2
+    fi
+    [ -x "$TESTKIT/ci/prober/run-scenario.sh" ] \
+        || { echo "no nginx-module-testkit checkout at $TESTKIT (set TESTKIT_ROOT)"; return 1; }
+    return 0
+}
+
+# The plain scenario list CI runs on a pull request, against the testkit build.
+run_prober() (
+    cd "$ROOT" || exit 1
+    # shellcheck source=ci/tools/testkit-scenarios.sh
+    . ci/tools/testkit-scenarios.sh || exit 1
+    BUILD_ROOT="$(dirname "$NGX_DIR")" TESTKIT_ROOT="$TESTKIT" ci/tools/testkit-run.sh \
+        --version "$NGINX_VERSION" --port "$PORT" -- "${TESTKIT_SCENARIOS_PLAIN[@]}"
+)
 
 # Preflight a `needs` value; echo a reason and return 1 when unmet.
 need_ok() {
@@ -887,6 +918,8 @@ dry_describe() {
                 "${cmd#@area }" "$SHARDS" "$SHARDS" "$PORT" "$PORT_HI" ;;
         "@warning-baseline")
             echo "warning_baseline_gate.py over compile_commands.json (SKIP when none; FAIL under require)" ;;
+        "@prober")
+            echo "testkit-run.sh: TESTKIT_SCENARIOS_PLAIN, port $PORT, testkit $TESTKIT" ;;
         *) echo "$cmd" ;;
     esac
 }
@@ -924,8 +957,12 @@ for row in "${SEL[@]}"; do
             echo "precommit-tests: RUN $cmd"
             warning_baseline || { echo "precommit-tests: FAIL: $cmd" >&2; rc=1; }
             continue ;;
-        "@area "*)
-            why="$(area_ok "$cmd")"; aok=$?
+        "@area "*|"@prober")
+            if [ "$cmd" = "@prober" ]; then
+                why="$(prober_ok)"; aok=$?
+            else
+                why="$(area_ok "$cmd")"; aok=$?
+            fi
             if [ "$aok" -ne 0 ]; then
                 if [ "$aok" = 2 ]; then
                     echo "precommit-tests: FAIL (stale build): $why; needed by: $cmd" >&2
@@ -942,7 +979,9 @@ for row in "${SEL[@]}"; do
     esac
     echo "precommit-tests: RUN $cmd"
     area_t0="$(now)"
-    if ! run_one "$cmd"; then
+    if [ "$cmd" = "@prober" ]; then
+        run_prober || { echo "precommit-tests: FAIL: $cmd" >&2; rc=1; }
+    elif ! run_one "$cmd"; then
         echo "precommit-tests: FAIL: $cmd" >&2
         rc=1
     fi
