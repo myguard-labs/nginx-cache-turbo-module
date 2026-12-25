@@ -1187,6 +1187,20 @@ def test_l2_malformed_blob_rejected(ng: Nginx, origin: Origin,
         role_of={"content-type": 255},
         location="/l2/")
 
+    # The control: unspoiled, both builders give a blob that is served, so a
+    # refusal below comes from what the case spoils.
+    for name, blob in (("make", make_ctb5_blob(b"x", location="/l2/")),
+                       ("head", _ctb5_head(0, 0, 1) + b"x")):
+        uri = f"/l2/good-{name}"
+        redis.cli("DEL", l2_key(uri), lock_key(uri))
+        redis.set_raw(l2_key(uri), blob, 60_000)
+        before = origin.hits_for("/good-")
+        s, body, h = fetch(ng.port, uri)
+        assert (s, body, h.get("x-cache")) == (200, "x", "HIT"), \
+            f"good-{name}: a good planted blob was not served: {s} {body!r} {h}"
+        assert origin.hits_for("/good-") == before, \
+            f"good-{name}: went to the origin"
+
     for name, blob in cases.items():
         uri = f"/l2/bad-{name}"
         key = l2_key(uri)

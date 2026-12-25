@@ -34,7 +34,7 @@ PARALLEL = {
     "test_admin_fixture_contract.py::test_shutdown_normal_and_already_exited":
         (1, "stops own child"),
     "test_asan_observation.py::_free_port": (1, "binds port 0"),
-    "test_asan_observation.py::_free_bands": (1, "binds ports it then frees again"),
+    "test_asan_observation.py::_free_bands": (2, "claims a name per port; frees the ports again"),
     "test_asan_observation.py::GuardSignalForwarding": (11, "signal calls are mocks or own child"),
     "test_backend_outage_log.py::OutageServer": (1, "no collected test"),
     "test_drop_reply_memcached_stop.py::DropReplyMemcachedStopTest": (3, "binds port 0"),
@@ -64,7 +64,7 @@ PARALLEL = {
 FIXED = {
     "test_drop_reply_memcached_stop.py::DropReplyMemcachedStopTest":
         (2, "rebinds the address that a port 0 bind gave"),
-    "test_asan_observation.py::_free_bands": (1, "binds ports the test found free"),
+    "test_asan_observation.py::_free_bands": (2, "claims a name and a port no other run holds"),
     "test_stats_endpoint.py::main": (1, "no collected test"),
 }
 

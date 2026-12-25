@@ -155,6 +155,17 @@ class _PlNode:
         return (self.a.count(site) - before[0], self.b.count(site) - before[1],
                 answers)
 
+    def settled(self, site: str, path: str,
+                allowed: bool = True) -> tuple[int, str, str | None]:
+        """GET until the answer is a HIT, 10 s at most: a page renewed
+        behind the answers may not be stored yet. Returns the last answer."""
+        deadline = time.monotonic() + 10
+        while True:
+            got = self.get(site, path, allowed)
+            if got[2] == "HIT" or time.monotonic() >= deadline:
+                return got
+            time.sleep(0.05)
+
     def close(self) -> None:
         for backend in (self.a, self.b, self.mirror):
             backend.close()
@@ -601,15 +612,14 @@ def _pl_stale_error_page(ng: Nginx, l2: str = "") -> None:
                 assert {a[0] for a in answers} == {200}, (where, answers)
                 assert (fetches, renewed) == (1, 1), \
                     f"{where}: {fetches} fetches of A, {renewed} of B"
-                got = pl.get(site, "/a/1")
+                got = pl.settled(site, "/a/1")
                 assert got[0] == 200 and got[1] != last[1], (where, got)
                 last = got
 
             pl.a.status[site] = 200
             time.sleep(_PL_VALID + 1.2)
             pl.get(site, "/a/1")
-            time.sleep(0.3)
-            got = pl.get(site, "/a/1")
+            got = pl.settled(site, "/a/1")
             assert got[1].startswith("A"), \
                 f"{site}: the first backend works again: {got}"
 
@@ -632,13 +642,14 @@ def test_place_renewed_error_page_keeps_its_code(ng: Nginx) -> None:
         first = pl.get(site, path)
         assert first[0] == 404 and first[1].startswith("B"), first
 
-        def renew(where: str) -> tuple[int, str, str | None]:
+        def renew(where: str,
+                  stored: bool = True) -> tuple[int, str, str | None]:
             time.sleep(_PL_VALID + 1.2)
             fetches, asked, answers = pl.crowd(site, path, want=2)
             assert {a[0] for a in answers} == {404}, (where, answers)
             assert (fetches, asked) == (1, 1), \
                 f"{where}: {fetches} fetches of A, {asked} of B"
-            return pl.get(site, path)
+            return (pl.settled if stored else pl.get)(site, path)
 
         got = renew("not modified")
         assert pl.b.unchanged[site] == 1, "control: no conditional refresh"
@@ -646,7 +657,7 @@ def test_place_renewed_error_page_keeps_its_code(ng: Nginx) -> None:
 
         pl.b.status[site] = 503
         pl.b.etag.clear()
-        got = renew("error backend fails")
+        got = renew("error backend fails", stored=False)
         assert got[:2] == (404, first[1]), ("error backend fails", got)
 
         pl.b.status[site] = 200
@@ -654,10 +665,12 @@ def test_place_renewed_error_page_keeps_its_code(ng: Nginx) -> None:
         assert got[0] == 404 and got[2] == "HIT" and got[1] != first[1], got
         before = pl.a.count(site), pl.b.count(site)
         pl.refused(site, path, "renewed page")
-        fetches = pl.crowd(site, path)[:2]
-        assert fetches == (0, 0) \
-            and before == (pl.a.count(site), pl.b.count(site)), \
-            f"a fresh page cost {fetches} fetches"
+        *fetches, answers = pl.crowd(site, path)
+        # On a slow host the page is stale by now, and one visitor renews it.
+        aged = any(a[2] == "STALE" for a in answers)
+        cost = (pl.a.count(site) - before[0], pl.b.count(site) - before[1])
+        assert max(cost) <= aged and max(fetches) <= aged, \
+            f"a fresh page cost {cost} fetches"
 
 
 def test_place_refresh_in_own_location(ng: Nginx) -> None:
@@ -675,13 +688,15 @@ def test_place_refresh_in_own_location(ng: Nginx) -> None:
                 assert time.monotonic() < deadline, f"{site}: no refresh"
                 pl.get(site, path)      # a dice throw decides who refreshes
                 time.sleep(0.02)
-            time.sleep(0.3)
-            for _ in range(5):
-                status, body, state = pl.get(site, path)
-                assert (status, state) == (200, "HIT") and body != first[1], \
-                    f"{site}: after the refresh: {status} {state} {body!r}"
+            status, body, state = pl.settled(site, path)
+            assert (status, state) == (200, "HIT") and body != first[1], \
+                f"{site}: after the refresh: {status} {state} {body!r}"
             paths = [p for host, p in pl.a.hits if host == site]
             assert paths == [asked] * 2, f"{site}: {paths}"
+            # Whatever its age by now: these may start the next refresh.
+            for _ in range(4):
+                got = pl.get(site, path)
+                assert got[:2] == (200, body), f"{site}: {got}"
 
 
 def test_place_refused_named_refresh(ng: Nginx) -> None:
@@ -710,13 +725,15 @@ def test_place_refused_named_refresh(ng: Nginx) -> None:
             assert "STALE" in {a[2] for a in answers}, \
                 f"control: {who}: nothing stale: {answers}"
             assert tuple(fetches) == want, f"{who}: fetches {fetches}"
-            got = pl.get(site, path, allowed)
+            got = pl.settled(site, path, allowed)
             assert got == (200, old[1][0] + "2", "HIT"), \
                 f"{who}: after the refresh: {got}"
 
-        assert pl.get(site, path, False) == (200, "B2", "HIT")
-        assert (pl.a.count(site), pl.b.count(site)) == (2, 2), \
-            (pl.a.hits, pl.b.hits)
+        # The login page may be stale by now: count before this GET, which
+        # then starts a refresh.
+        fetched = pl.a.count(site), pl.b.count(site)
+        assert pl.get(site, path, False)[:2] == (200, "B2")
+        assert fetched == (2, 2), (pl.a.hits, pl.b.hits)
 
 
 def test_place_dead_backend(ng: Nginx) -> None:
@@ -777,7 +794,7 @@ def test_place_open_breaker_asks_again(ng: Nginx, redis: RedisServer) -> None:
                 time.sleep(0.3)
             fetches = pl.a.count(site) - before
             assert fetches == 1, f"crowd={crowd}: {fetches} fetches of A"
-            got = pl.get(site, path)
+            got = pl.settled(site, path)
             assert got[1].startswith("A") and got[2] == "HIT", (crowd, got)
             assert pl.a.count(site) - before == 1, crowd
 

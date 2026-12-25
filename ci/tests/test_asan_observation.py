@@ -250,21 +250,31 @@ def _band_ports(count):
     return every, [port for port in every if port + width < first or port > last]
 
 
+# The band reservations of this process, held until it exits.
+_RESERVED = []
+
+
 def _free_bands(count):
     """A port that is free together with the same port of the next count - 1 groups.
 
     The run binds these ports only later. They come from outside the range the
     kernel hands out, so that no bind(0) or connect() gets one in between. A
-    host whose range leaves no room gets any free band.
+    host whose range leaves no room gets any free band. Other test processes
+    draw from the same ports, so each port is also claimed by name: an abstract
+    unix socket, which has the reach of a TCP port and ends with the process.
     """
     every, outside = _band_ports(count)
     ports = outside or every
     for _ in range(100):
         port = random.choice(ports)
         try:
-            with contextlib.ExitStack() as stack:
+            with contextlib.ExitStack() as claims:
                 for index in range(count):
-                    stack.enter_context(socket.socket()).bind(("127.0.0.1", port + 64 * index))
+                    claim = claims.enter_context(socket.socket(socket.AF_UNIX))
+                    claim.bind(f"\0cache-turbo-test-port-{port + 64 * index}")
+                    with socket.socket() as probe:
+                        probe.bind(("127.0.0.1", port + 64 * index))
+                _RESERVED.append(claims.pop_all())
         except (OSError, OverflowError):
             continue
         return port
@@ -281,6 +291,17 @@ class FreeBands(unittest.TestCase):
                 port = _free_bands(count)
                 for index in range(count):
                     self.assertNotIn(port + 64 * index, range(first, last + 1))
+
+    def test_a_band_is_not_given_out_twice(self):
+        first = _free_bands(4)
+        taken = {first + 64 * index for index in range(4)}
+        draws = [first, first + 64]  # The same band, then one that overlaps it.
+        choice = random.choice
+        with mock.patch.object(random, "choice",
+                               lambda ports: draws.pop(0) if draws else choice(ports)):
+            second = _free_bands(4)
+        self.assertEqual(draws, [])
+        self.assertFalse(taken & {second + 64 * index for index in range(4)})
 
 
 def _require_redis_tls():
