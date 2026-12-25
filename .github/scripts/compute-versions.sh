@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sync-sha: ac8d25c0fb45535f7c1660ac47ab6fe7a9f247f0071de17de059851adf6a171b
+# sync-sha: 70f82e375ddaa8f92e20f29b9ccffe00b9d4f91d500cbe3f5071e25d76eabedb
 # Resolve current upstream server releases and rewrite .github/versions.env.
 set -euo pipefail
 
@@ -38,6 +38,8 @@ printf '%s\n' \
     "NGINX_VERSION=$mainline" "NGINX_VERSION_SHA256=$main_sha" \
     "LEGACY_NGINX_VERSION=$LEGACY_NGINX_VERSION" \
     "LEGACY_NGINX_VERSION_SHA256=$LEGACY_NGINX_VERSION_SHA256" \
+    "OLDSTABLE_NGINX_VERSION=$OLDSTABLE_NGINX_VERSION" \
+    "OLDSTABLE_NGINX_VERSION_SHA256=$OLDSTABLE_NGINX_VERSION_SHA256" \
     "ANGIE_VERSION=$angie" "ANGIE_SHA256=$angie_sha" > .github/versions.env
 
 printf 'nginx mainline=%s stable=%s; angie=%s\n' "$mainline" "$stable" "$angie"

@@ -5031,7 +5031,11 @@ ngx_http_cache_turbo_warm_rebuild_headers(ngx_http_request_t *sr,
         nh = &storage[sr->headers_in.headers.part.nelts++];
         *nh = *allowed[i];
 
-#if (nginx_version >= 1023000)
+        /* The core counts request headers since nginx 1.29.8 and Angie 1.8.0
+         * (which reports nginx 1.27.3). Older cores have no such field and
+         * no limit that needs it. */
+#if (nginx_version >= 1029008                                                 \
+     || (defined(angie_version) && angie_version >= 1008000))
         sr->headers_in.count++;
 #endif
 

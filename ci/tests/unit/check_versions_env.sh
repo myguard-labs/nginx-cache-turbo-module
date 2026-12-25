@@ -48,7 +48,7 @@ echo "versions loader: valid pins accepted, syntax and names constrained"
 pin_literals() {
     # Matches `KEY: "1.2.3"` / `KEY: 1.2.3` / `KEY=1.2.3` for pin-named keys.
     grep -nEH \
-        '^[[:space:]]*(NGINX_(VERSION|MAINLINE|STABLE)|LEGACY_NGINX_VERSION|ANGIE_VERSION)[[:space:]]*[:=][[:space:]]*["'"'"']?[0-9]+\.[0-9]+' \
+        '^[[:space:]]*(NGINX_(VERSION|MAINLINE|STABLE)|(LEGACY|OLDSTABLE)_NGINX_VERSION|ANGIE_VERSION)[[:space:]]*[:=][[:space:]]*["'"'"']?[0-9]+\.[0-9]+' \
         "$@" || true
 }
 # Lowercase action inputs (`nginx-version: 1.31.10`, `angie_version: 1.12.6`).
@@ -197,7 +197,7 @@ version_args() {
 # another spelling: they go stale unnoticed.
 default_literals() {
     grep -nEH \
-        '\$\{(NGINX_(VERSION|MAINLINE|STABLE)|LEGACY_NGINX_VERSION|ANGIE_VERSION):-[0-9]|\$\{[0-9]+:-1\.[0-9]+\.[0-9]+\}' \
+        '\$\{(NGINX_(VERSION|MAINLINE|STABLE)|(LEGACY|OLDSTABLE)_NGINX_VERSION|ANGIE_VERSION):-[0-9]|\$\{[0-9]+:-1\.[0-9]+\.[0-9]+\}' \
         "$@" || true
 }
 join_hits() {
@@ -230,6 +230,9 @@ ctl_expect() { # <name> <want: hit|clean> <function> <content>
     fi
 }
 # shellcheck disable=SC2016  # the controls are literal YAML/shell text, never expanded
+ctl_expect pin-literal-oldstable hit pin_literals '          OLDSTABLE_NGINX_VERSION: 1.26.3'
+# shellcheck disable=SC2016  # literal YAML/shell text, never expanded
+ctl_expect pin-env-oldstable clean pin_literals '          OLDSTABLE_NGINX_VERSION: ${{ env.OLDSTABLE_NGINX_VERSION }}'
 ctl_expect input-literal hit input_literals '        nginx-version: 1.31.10'
 ctl_expect input-literal-quoted hit input_literals '          angie_version: "1.12.6"'
 # shellcheck disable=SC2016  # literal YAML/shell text, never expanded
