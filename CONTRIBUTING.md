@@ -83,10 +83,12 @@ Three steps, each tool exactly once:
    docs-only commit. A change under `src/`, `config` or
    `ci/prober-scenarios/` also runs the pull-request prober scenarios
    (`TESTKIT_SCENARIOS_PLAIN`) on the testkit build made by
-   `ci/tools/testkit-stage.sh`; it needs a `nginx-module-testkit` checkout
-   beside the repo or in `TESTKIT_ROOT`, and `redis-server`. Without the
-   build or the checkout it prints a loud `SKIP`; a build older than `src/`
-   fails.
+   `ci/tools/testkit-stage.sh`. Only a plain stage
+   (`nginx-<version>-testkit`, not an `-asan`, `-coverage` or `-valgrind` one)
+   counts. It needs a `nginx-module-testkit` checkout beside the repo or in
+   `TESTKIT_ROOT`, and `redis-server` and `redis-cli` on `PATH`. Without the
+   build, the checkout or either tool it prints a loud `SKIP` (a failure under
+   `require`); a build older than `src/*.c`, `src/*.h` or `config` fails.
 
 Pre-commit wall budgets are advisory, one per `@area` group, in
 `ci/tools/precommit-area-budgets.tsv` (area, budget_s, measured_s, date,
@@ -123,9 +125,9 @@ the edits or set them aside. Untracked and ignored files (such as `.build`) do
 not count; `--files` mode is unchanged; `PRECOMMIT_TESTS=off` is the only
 opt-out.
 
-Knobs: an existing build older than `src/` fails the hook in every mode but
-`off` (rebuild with `ci/tools/ci-build.sh`); `PRECOMMIT_TESTS=require` turns a
-missing build or tool into a failure,
+Knobs: an existing build older than `src/*.c`, `src/*.h` or `config` fails the
+hook in every mode but `off` (rebuild with `ci/tools/ci-build.sh`);
+`PRECOMMIT_TESTS=require` turns a missing build or tool into a failure,
 `PRECOMMIT_TESTS=off` skips step 3. `AST_GREP_ESSENTIALS=<dir>` points step 1 at
 a checkout of `myguard-labs/ast-grep-essentials` (default
 `/opt/myguard/labs/ast-grep-essentials`; a missing pack is exit 2, not a pass).

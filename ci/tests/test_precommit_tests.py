@@ -676,6 +676,9 @@ class ProberRow(unittest.TestCase):
         self.source.write_text("")
         os.utime(self.source, (1000, 1000))
         (self.root / "map.tsv").write_text("src/a.c\ttestkit\t@prober\n")
+        self.bindir = pathlib.Path(self._td.name) / "bin"
+        for tool in ("redis-server", "redis-cli"):
+            self.script(self.bindir / tool, "true")
 
     @staticmethod
     def script(path, body):
@@ -690,6 +693,7 @@ class ProberRow(unittest.TestCase):
 
     def run_row(self, **env):
         env.setdefault("TESTKIT_ROOT", str(self.kit))
+        env.setdefault("PATH", f"{self.bindir}:{os.environ['PATH']}")
         return sh("--map", str(self.root / "map.tsv"), "--files", "src/a.c",
                   root=self.root, env=env)
 
@@ -730,6 +734,75 @@ class ProberRow(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("*** SKIP ***", r.stderr)
         self.assertNotIn("RUN-PROBER", r.stdout)
+
+    def test_config_newer_than_the_build_is_stale(self):
+        nginx = self.build()
+        config = self.root / "config"
+        config.write_text("")
+        os.utime(nginx, (2000, 2000))
+        os.utime(config, (1500, 1500))
+        r = self.run_row(PRECOMMIT_TESTS="require")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("RUN-PROBER", r.stdout)
+        os.utime(config, (3000, 3000))
+        r = self.run_row()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("stale build: config is newer", r.stderr)
+        self.assertNotIn("RUN-PROBER", r.stdout)
+
+    def path_without(self, missing):
+        """A PATH with every host tool and both redis stubs, except `missing`."""
+        farm = pathlib.Path(self._td.name) / f"no-{missing}"
+        farm.mkdir()
+        for d in (str(self.bindir), *os.environ["PATH"].split(os.pathsep)):
+            for f in pathlib.Path(d).glob("*"):
+                link = farm / f.name
+                if (f.name != missing and not link.is_symlink()
+                        and f.is_file() and os.access(f, os.X_OK)):
+                    link.symlink_to(f.absolute())
+        return str(farm)
+
+    def test_missing_redis_tool_skips_or_fails_under_require(self):
+        self.build()
+        for tool in ("redis-server", "redis-cli"):
+            with self.subTest(tool=tool):
+                path = self.path_without(tool)
+                r = self.run_row(PATH=path)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("*** SKIP ***", r.stderr)
+                self.assertIn(f"{tool} is not on PATH", r.stderr)
+                self.assertNotIn("RUN-PROBER", r.stdout)
+                r = self.run_row(PATH=path, PRECOMMIT_TESTS="require")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertNotIn("RUN-PROBER", r.stdout)
+
+    def instrumented_build(self, name):
+        objs = self.root / ".build" / name / "objs"
+        self.script(objs / "nginx", "true")
+        (objs / "ngx_http_test_ref_module.so").write_text("")
+
+    def test_instrumented_stage_is_never_the_prober_build(self):
+        self.instrumented_build("nginx-10.0.0-testkit-asan")
+        r = self.run_row()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("*** SKIP ***", r.stderr)
+        self.assertIn("nginx-<version>-testkit", r.stderr)
+        self.assertNotIn("RUN-PROBER", r.stdout)
+        r = self.run_row(PRECOMMIT_TESTS="require")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn("RUN-PROBER", r.stdout)
+        # Beside a plain stage the newer instrumented one is passed over, while
+        # another testkit row still takes it.
+        self.build()
+        (self.root / "map.tsv").write_text(
+            "src/a.c\ttestkit\t@prober\n"
+            "src/a.c\ttestkit\techo OTHER-ROW $NGX_OBJS\n")
+        r = self.run_row(PRECOMMIT_TESTS="require")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("--version 9.9.9 --port", r.stdout)
+        self.assertIn("OTHER-ROW "
+                      f"{self.root}/.build/nginx-10.0.0-testkit-asan/objs",
+                      r.stdout)
 
 
 class RealMap(unittest.TestCase):
@@ -1042,6 +1115,23 @@ class AreaL2(unittest.TestCase):
                           "PRECOMMIT_MEMCACHED_SERVER": "fake-mc"})
         self.assertEqual(r.returncode, 1)
         self.assertIn("redis-server is not available", r.stderr)
+
+    def test_config_newer_than_the_build_is_stale(self):
+        config = self.root / "config"
+        config.write_text("")
+        ngx = self.root / ".build/nginx-9.9.9/objs/nginx"
+        os.utime(ngx, (2000, 2000))
+        os.utime(config, (1500, 1500))
+        env = {"PRECOMMIT_REDIS_SERVER": "fake-redis",
+               "PRECOMMIT_MEMCACHED_SERVER": "fake-mc"}
+        r = self.run_sel(env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("RUN ", r.stdout)
+        os.utime(config, (3000, 3000))
+        r = self.run_sel(env)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("stale build: config is newer", r.stderr)
+        self.assertNotIn("RUN ", r.stdout)
 
     def test_missing_redis_still_skips_in_auto(self):
         r = self.run_sel({"PRECOMMIT_TESTS": "auto",

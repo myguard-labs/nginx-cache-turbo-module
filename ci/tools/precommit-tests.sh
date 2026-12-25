@@ -27,6 +27,9 @@
 #                       both flavors coexist each row gets its own: the newest
 #                       of each flavor. A row whose flavor is missing is a loud
 #                       SKIP (FAIL under require), never run on the other one.
+#                       @prober is narrower: only a plain stage named
+#                       nginx-<version>-testkit (no -asan, -coverage or
+#                       -valgrind suffix).
 #              clang  = clang on PATH
 #   command  run with `bash -c` from the repo root. Helpers available:
 #              ut NAME EXTRACT|- [cc flags]   extract + compile + run unit NAME
@@ -38,9 +41,11 @@
 #                                (ci/tools/testkit-scenarios.sh, the CI PR list)
 #                                on the testkit build, port PRECOMMIT_TEST_PORT.
 #                                Needs the testkit checkout (TESTKIT_ROOT,
-#                                default $ROOT/../nginx-module-testkit): a
-#                                missing one is a loud SKIP (FAIL under
-#                                require); a build older than src/ FAILS.
+#                                default $ROOT/../nginx-module-testkit) and
+#                                redis-server and redis-cli on PATH: a missing
+#                                one is a loud SKIP (FAIL under require); a
+#                                build older than src/*.c, src/*.h or config
+#                                FAILS.
 #   Capability gating (same as run_all in ci/tools/test_runtime.py): tests that
 #   run_all calls only under `if ng.fault_injection:` are derived mechanically
 #   (ci/tools/fault_only_tests.py). On a build whose `nginx -V` lacks
@@ -58,8 +63,8 @@
 #   silent PASS in <1s on a plain build (the matrix only prints its own
 #   "H2-ARM skip" line); its budget row is measured on an http_v2 build.
 #   An @area group FAILS (every mode but off) when an existing build is older
-#   than the module sources it exercises (stale build): the line names the
-#   newer source and the rebuild command. A stale build can only give a false
+#   than the module sources it exercises or than `config` (stale build): the
+#   line names the newer file and the rebuild command. A stale build can only give a false
 #   pass or a false failure; the fix is always a rebuild.
 #   An unmatched src/ path falls back to @make-check; any other unmatched
 #   path (docs, workflows, ...) selects nothing.
@@ -405,11 +410,14 @@ fi
 # name ending in -testkit, or a built ngx_http_test_ref_module.so.
 PLAIN_DIR=""
 TESTKIT_DIR=""
+# The newest plain stage; testkit-run.sh cannot use an instrumented one.
+PROBER_DIR=""
 if [ -d "$BUILD_DIR" ]; then
     find -L "$BUILD_DIR" -maxdepth 1 -type d -name 'nginx-*' >"$PCT_TMP/builds" 2>/dev/null
     sort -V "$PCT_TMP/builds" >"$PCT_TMP/builds.sorted"
     while IFS= read -r d; do
         [ -x "$d/objs/nginx" ] || continue
+        [[ "${d##*/}" =~ ^nginx-[0-9]+(\.[0-9]+)*-testkit$ ]] && PROBER_DIR="$d"
         case "$d" in
             *-testkit) TESTKIT_DIR="$d" ;;
             *) if [ -e "$d/objs/ngx_http_test_ref_module.so" ]; then TESTKIT_DIR="$d"; else PLAIN_DIR="$d"; fi ;;
@@ -467,10 +475,15 @@ use_build() {
     export NGX_SRC NGX_OBJS NGINX_SRC NGINX_OBJS NGINX_VERSION
 }
 
-# Select the build a row's `needs` value runs against.
+# Select the build a row runs against from its `needs` value and command.
 select_build() {
     case "$1" in
-        testkit) use_build "$TESTKIT_DIR" ;;
+        testkit)
+            if [ "${2:-}" = "@prober" ]; then
+                use_build "$PROBER_DIR"
+            else
+                use_build "$TESTKIT_DIR"
+            fi ;;
         *) use_build "$PLAIN_DIR" ;;
     esac
 }
@@ -580,6 +593,12 @@ area_budget_report() {
     return 0
 }
 
+# The first module source or `config` newer than file $1; empty when none is.
+stale_source() {
+    find "$ROOT/src" "$ROOT/config" -maxdepth 1 \( -name '*.c' -o -name '*.h' -o -name config \) \
+        -newer "$1" 2>/dev/null | head -1
+}
+
 # Echo a reason and return non-zero when an @area group cannot give a truthful
 # result: 1 = missing tool (loud SKIP, FAIL under require), 2 = stale build
 # (always FAIL: a build older than the sources it tests fails on the NEW
@@ -591,7 +610,7 @@ area_ok() {
     for a in ${1#@area }; do
         [ -n "$(area_l2_tests "$a" | head -1)" ] && l2=1
     done
-    stale="$(find "$ROOT/src" -maxdepth 1 \( -name '*.c' -o -name '*.h' \) -newer "$ref" 2>/dev/null | head -1)"
+    stale="$(stale_source "$ref")"
     if [ -n "$stale" ]; then
         echo "stale build: ${stale#"$ROOT"/} is newer than ${ref#"$ROOT"/}; rebuild with ci/tools/ci-build.sh"
         return 2
@@ -607,13 +626,20 @@ area_ok() {
 prober_ok() {
     local ref stale
     ref="${MODULE:-$NGX_OBJS/nginx}"
-    stale="$(find "$ROOT/src" -maxdepth 1 \( -name '*.c' -o -name '*.h' \) -newer "$ref" 2>/dev/null | head -1)"
+    stale="$(stale_source "$ref")"
     if [ -n "$stale" ]; then
         echo "stale build: ${stale#"$ROOT"/} is newer than ${ref#"$ROOT"/}; rebuild with ci/tools/testkit-stage.sh"
         return 2
     fi
     [ -x "$TESTKIT/ci/prober/run-scenario.sh" ] \
         || { echo "no nginx-module-testkit checkout at $TESTKIT (set TESTKIT_ROOT)"; return 1; }
+    # The scenarios look these up on PATH themselves; PRECOMMIT_REDIS_SERVER
+    # only reaches run_named.py.
+    local tool
+    for tool in redis-server redis-cli; do
+        command -v "$tool" >/dev/null 2>&1 \
+            || { echo "$tool is not on PATH; the prober scenarios need it"; return 1; }
+    done
     return 0
 }
 
@@ -626,12 +652,16 @@ run_prober() (
         --version "$NGINX_VERSION" --port "$PORT" -- "${TESTKIT_SCENARIOS_PLAIN[@]}"
 )
 
-# Preflight a `needs` value; echo a reason and return 1 when unmet.
+# Preflight a `needs` value for command $2; echo a reason and return 1 when unmet.
 need_ok() {
     case "$1" in
         none) return 0 ;;
         build) [ -n "$NGX_DIR" ] || { echo "no configured PLAIN nginx build under $BUILD_DIR (build with ci/tools/ci-build.sh; a -testkit build does not satisfy it)"; return 1; } ;;
-        testkit) [ -n "$NGX_DIR" ] || { echo "no configured TESTKIT nginx build under $BUILD_DIR (a nginx-*-testkit dir or one with ngx_http_test_ref_module.so; a plain build does not satisfy it)"; return 1; } ;;
+        testkit) if [ "${2:-}" = "@prober" ] && [ -z "$NGX_DIR" ]; then
+                     echo "no plain testkit stage nginx-<version>-testkit under $BUILD_DIR (build with ci/tools/testkit-stage.sh; an instrumented stage does not satisfy it)"
+                     return 1
+                 fi
+                 [ -n "$NGX_DIR" ] || { echo "no configured TESTKIT nginx build under $BUILD_DIR (a nginx-*-testkit dir or one with ngx_http_test_ref_module.so; a plain build does not satisfy it)"; return 1; } ;;
         clang) command -v clang >/dev/null 2>&1 || { echo "clang not on PATH"; return 1; } ;;
         *) echo "unknown needs value '$1' in map"; return 1 ;;
     esac
@@ -929,7 +959,7 @@ skipped=0
 for row in "${SEL[@]}"; do
     needs="${row%%$'\t'*}"
     cmd="${row#*$'\t'}"
-    select_build "$needs"
+    select_build "$needs" "$cmd"
     if [ "$DRY" = 1 ]; then
         printf 'PLAN [%s] %s\n' "$needs" "$(dry_describe "$cmd")"
         case "$needs" in
@@ -939,7 +969,7 @@ for row in "${SEL[@]}"; do
         esac
         continue
     fi
-    if ! why="$(need_ok "$needs")"; then
+    if ! why="$(need_ok "$needs" "$cmd")"; then
         if [ "$MODE" = require ]; then
             echo "precommit-tests: FAIL (PRECOMMIT_TESTS=require): $why; needed by: $cmd" >&2
             rc=1
