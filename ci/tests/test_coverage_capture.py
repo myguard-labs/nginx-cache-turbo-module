@@ -5427,7 +5427,7 @@ def test_unit_only_inventory_matches_independent_census():
         output: (stem, site, tuple(flags), generated, rationale)
         for stem, output, site, flags, generated, rationale in UNIT_ONLY_CASES
     }
-    assert len(expected) == 18
+    assert len(expected) == 19
     assert capture.UNIT_REPORTS == expected
 
 
