@@ -283,8 +283,9 @@ typedef struct {
  * struct in this file. The sliced production bodies now reach shm state only
  * through ngx_http_cache_turbo_zone_sh() / _zone_pool(), so the mirror has to
  * carry the same array-plus-resolver shape or nothing compiles. N is pinned at
- * 1 here for the same reason it is in production, so every test still exercises exactly one pool and one
- * mutex, and this harness stays behaviour-identical to the pre-seam one. */
+ * 1 here for the same reason it is in production, so every test exercises
+ * exactly one pool and one mutex, and this harness stays behaviour-identical to
+ * the pre-seam one. */
 typedef struct {
     ngx_http_cache_turbo_shctx_t  *sh;
     ngx_slab_pool_t               *shpool;
@@ -563,6 +564,10 @@ ngx_http_cache_turbo_blob_validate(const u_char *blob, size_t len,
     ngx_http_cache_turbo_blob_href_t **refs,
     ngx_http_cache_turbo_blob_href_t *refs_buf, ngx_uint_t refs_cap)
 {
+    (void) len;
+    (void) head;
+    (void) refs_cap;
+
     if (fixture == NULL || ngx_test_lock_depth != 0
         || CT_BLOBREF(blob)->refs < 2)
     {
@@ -676,6 +681,10 @@ static ngx_uint_t
 ngx_http_cache_turbo_header_admissible(ngx_http_cache_turbo_loc_conf_t *clcf,
     u_char *name, size_t nlen, u_char *value, size_t vlen)
 {
+    (void) clcf;
+    (void) value;
+    (void) vlen;
+
     return nlen != sizeof("Age") - 1 || memcmp(name, "Age", nlen) != 0;
 }
 
@@ -684,6 +693,9 @@ ngx_http_cache_turbo_response_policy(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_list_t *headers,
     ngx_http_cache_turbo_response_policy_t *policy)
 {
+    (void) r;
+    (void) clcf;
+
     *policy = renew_policy;
     renew_policy_field_count = headers->part.nelts;
 }
@@ -694,6 +706,10 @@ ngx_http_cache_turbo_classify_vary(ngx_http_request_t *r,
     ngx_uint_t response_encoded, ngx_int_t *bits, ngx_uint_t *nocache,
     ngx_uint_t *unsafe_axis)
 {
+    (void) r;
+    (void) clcf;
+    (void) unsafe_axis;
+
     ngx_table_elt_t *h = headers->part.elts;
 
     renew_vary_observed = headers->part.nelts == 1 && response_encoded
@@ -710,6 +726,10 @@ static ngx_int_t
 ngx_http_cache_turbo_build_key(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx)
 {
+    (void) r;
+    (void) clcf;
+    (void) ctx;
+
     return fail_renew_key ? NGX_ERROR : NGX_OK;
 }
 
@@ -728,6 +748,11 @@ static ngx_int_t
 ngx_http_cache_turbo_warm_add_validator(ngx_http_request_t *sr,
     const char *name, size_t name_len, u_char *value, size_t value_len)
 {
+    (void) sr;
+    (void) name_len;
+    (void) value;
+    (void) value_len;
+
     if (fail_warm_validator) {
         return NGX_ERROR;
     }
@@ -9092,6 +9117,162 @@ test_stats_entries_transitions(void)
 }
 
 
+/* --- auto-Vary marker purge-generation guard ----------------------------- */
+
+#define MARKER_LEN  (NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE + 2)
+
+/* Store a marker of purge generation `gen` under KEY(0): fresh 10s, kept 20s. */
+static ngx_int_t
+marker_put(ngx_uint_t gen, ngx_uint_t guard)
+{
+    u_char  blob[MARKER_LEN];
+
+    memset(blob, 0, sizeof(blob));
+    put_u32_le(blob, NGX_HTTP_CACHE_TURBO_BLOB_MAGIC);
+    blob[4] = NGX_HTTP_CACHE_TURBO_BLOB_VERSION;
+    blob[NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE] = 1;
+    blob[NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE + 1] = (u_char) gen;
+
+    return ngx_http_cache_turbo_shm_store_marker(&g_zone, NULL, KEY(0), blob,
+                                                 sizeof(blob), 10, 20, guard);
+}
+
+/* Generation of the resident marker; 999 when there is none. */
+static ngx_uint_t
+marker_gen(void)
+{
+    ngx_http_cache_turbo_node_t  *ctn = find(0);
+
+    if (ctn == NULL || ctn->data == NULL || ctn->len != MARKER_LEN) {
+        return 999;
+    }
+    return ctn->data[NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE + 1];
+}
+
+static void
+test_marker_gen_newer(void)
+{
+    printf("marker generation order: wrap and distance limit\n");
+#define NEWER(a, b)  ngx_http_cache_turbo_marker_gen_newer(a, b)
+    CHECK(NEWER(5, 4) && !NEWER(4, 5) && !NEWER(5, 5),
+          "marker gen: plain order, equal is not newer");
+    CHECK(NEWER(1, 255) && !NEWER(255, 1),
+          "marker gen: 255 -> 1 wrap in both directions");
+    CHECK(NEWER(128, 1) && !NEWER(129, 1),
+          "marker gen: 127 ahead is newer, 128 ahead is not");
+    CHECK(NEWER(1, 129) && !NEWER(1, 128),
+          "marker gen: the distance limit holds across the wrap");
+    CHECK(NEWER(1, 0) && NEWER(255, 0) && !NEWER(0, 1) && !NEWER(0, 0),
+          "marker gen: 0 (never purged) is older than all others");
+#undef NEWER
+}
+
+static void
+test_marker_live_gen(void)
+{
+    ngx_http_cache_turbo_node_t  *ctn;
+    ngx_uint_t                    gen = 77;
+    time_t                        until;
+
+    printf("marker live generation: liveness and blob checks\n");
+    zone_reset();
+    CHECK(!ngx_http_cache_turbo_marker_live_gen(NULL, ngx_test_now, &gen)
+          && gen == 77, "live gen: no node");
+    CHECK(marker_put(9, 0) == NGX_OK, "live gen: marker stored");
+    ctn = find(0);
+    REQUIRE(ctn != NULL && ctn->stale_until != 0, "live gen: node resident");
+    until = ctn->stale_until;
+    CHECK(ngx_http_cache_turbo_marker_live_gen(ctn, until - 1, &gen)
+          && gen == 9, "live gen: last live second");
+    gen = 77;
+    CHECK(!ngx_http_cache_turbo_marker_live_gen(ctn, until, &gen)
+          && gen == 77, "live gen: expired at stale_until");
+    ctn->data[0] ^= 0xff;
+    CHECK(!ngx_http_cache_turbo_marker_live_gen(ctn, ngx_test_now, &gen),
+          "live gen: wrong magic is no marker");
+    ctn->data[0] ^= 0xff;
+    ctn->data[4] ^= 0xff;
+    CHECK(!ngx_http_cache_turbo_marker_live_gen(ctn, ngx_test_now, &gen),
+          "live gen: wrong version is no marker");
+    ctn->data[4] ^= 0xff;
+    ctn->len = MARKER_LEN - 1;
+    CHECK(!ngx_http_cache_turbo_marker_live_gen(ctn, ngx_test_now, &gen),
+          "live gen: short blob is no marker");
+    ctn->len = MARKER_LEN;
+    {
+        u_char  *data = ctn->data;
+
+        ctn->data = NULL;
+        CHECK(!ngx_http_cache_turbo_marker_live_gen(ctn, ngx_test_now, &gen)
+              && gen == 77, "live gen: no blob is no marker");
+        ctn->data = data;
+    }
+}
+
+static void
+test_marker_store_guard(void)
+{
+    ngx_http_cache_turbo_node_t  *ctn;
+    u_char                       *data;
+    time_t                        fresh, stale;
+
+    printf("marker store guard: older refused, expired never blocks\n");
+    zone_reset();
+    CHECK(marker_put(5, 1) == NGX_OK && marker_gen() == 5
+          && g_sh.markers == 1, "guard: first marker stored");
+    ctn = find(0);
+    REQUIRE(ctn != NULL, "guard: marker resident");
+    data = ctn->data;
+    fresh = ctn->fresh_until;
+    stale = ctn->stale_until;
+
+    ngx_test_advance_time(3);
+    CHECK(marker_put(4, 1) == NGX_DECLINED, "guard: older generation refused");
+    CHECK(marker_put(0, 1) == NGX_DECLINED, "guard: generation 0 refused");
+    ctn = find(0);
+    REQUIRE(ctn != NULL, "guard: marker survives the refusal");
+    CHECK(marker_gen() == 5 && ctn->data == data && ctn->fresh_until == fresh
+          && ctn->stale_until == stale,
+          "guard: a refusal changes nothing");
+    CHECK(g_sh.markers == 1 && g_sh.n_entries == 1,
+          "guard: a refusal leaves the counters");
+    CHECK(ngx_test_lock_balanced(), "guard: a refusal releases the lock");
+
+    CHECK(marker_put(5, 1) == NGX_OK, "guard: equal generation accepted");
+    ctn = find(0);
+    REQUIRE(ctn != NULL, "guard: renewed marker resident");
+    CHECK(ctn->stale_until == stale + 3 && g_sh.markers == 1,
+          "guard: equal generation renews the lifetime");
+    CHECK(marker_put(6, 1) == NGX_OK && marker_gen() == 6,
+          "guard: newer generation stored");
+
+    CHECK(marker_put(2, 0) == NGX_OK && marker_gen() == 2
+          && g_sh.markers == 1, "guard: guard 0 is never refused");
+
+    ctn = find(0);
+    REQUIRE(ctn != NULL, "guard: marker resident before expiry");
+    ngx_test_now = ctn->stale_until - 1;
+    CHECK(marker_put(1, 1) == NGX_DECLINED, "guard: still blocks before expiry");
+    ngx_test_now = ctn->stale_until;
+    CHECK(marker_put(1, 1) == NGX_OK && marker_gen() == 1,
+          "guard: an expired marker never blocks");
+
+    zone_reset();
+    CHECK(marker_put(255, 1) == NGX_OK && marker_put(1, 1) == NGX_OK
+          && marker_gen() == 1, "guard: 1 replaces 255");
+    CHECK(marker_put(255, 1) == NGX_DECLINED && marker_gen() == 1,
+          "guard: 255 is refused over 1");
+
+    zone_reset();
+    CHECK(marker_put(128, 1) == NGX_OK && marker_put(1, 1) == NGX_DECLINED,
+          "guard: 127 ahead refuses");
+    zone_reset();
+    CHECK(marker_put(129, 1) == NGX_OK && marker_put(1, 1) == NGX_OK,
+          "guard: 128 ahead does not refuse");
+    CHECK(ngx_test_lock_balanced(), "guard: lock balanced");
+}
+
+
 /* HG-CARD-TELEMETRY: metadata_nodes tracks resident COUNTER nodes through
  * every kind transition and final removal; key_nodes_created moves once per
  * brand-new node and never on in-place reuse or removal. Run alone with
@@ -9825,6 +10006,9 @@ main(void)
     test_blob_alloc_propagates_slab_exhaustion();
     test_blob_concurrent_release_vs_lookup();
     test_304_renewal();
+    test_marker_gen_newer();
+    test_marker_live_gen();
+    test_marker_store_guard();
     run_negative_controls();
 
 finished:

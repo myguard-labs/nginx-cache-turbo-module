@@ -16,6 +16,8 @@ typedef unsigned long  ngx_atomic_t;
 
 #define NGX_OK  0
 #define NGX_ERROR  -1
+#define NGX_ABORT -6
+#define ngx_log_debug1(level, log, err, fmt, a1) do { (void) (log); (void) (a1); } while (0)
 #define NGX_DECLINED  -5
 #define NGX_HTTP_INTERNAL_SERVER_ERROR  500
 #define NGX_LOG_WARN  4

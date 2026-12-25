@@ -5278,7 +5278,7 @@ def test_redirect_location_never_reflects_attacker_authority(
 
 _HGFOR_STATUS_VOCAB = {"HIT", "STALE", "BYPASS", "EXPIRED", "MISS"}
 _HGFOR_REASON_VOCAB = {"FRESH", "STALE", "STALE-IF-ERROR", "STALE-BREAKER",
-                       "BREAKER-503"}
+                       "BREAKER-503", "LOCK-503"}
 _HGFOR_MARKERS = ("HGMKKEY", "HGMKCOOKIE", "HGMKTOKEN", "HGMKHOST")
 
 

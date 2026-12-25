@@ -179,6 +179,7 @@ static int     ngx_test_marker_store_calls;
 static ngx_int_t ngx_test_marker_store_result;
 static u_char  ngx_test_marker_store_key[32];
 static ngx_uint_t ngx_test_marker_store_generation;
+static ngx_uint_t ngx_test_marker_store_guard;
 static int     ngx_test_warning_calls;
 static ngx_uint_t ngx_test_warning_level;
 static const char *ngx_test_warning_format;
@@ -344,13 +345,14 @@ static ngx_int_t
 ngx_http_cache_turbo_marker_store_key(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf,
     ngx_http_cache_turbo_zone_t *z, u_char marker_key[32], ngx_int_t bits,
-    ngx_uint_t gen, time_t ttl, time_t retain_ttl)
+    ngx_uint_t gen, time_t ttl, time_t retain_ttl, ngx_uint_t guard)
 {
     (void) r;
     (void) clcf;
     (void) z;
     (void) bits;
     ngx_test_marker_store_generation = gen;
+    ngx_test_marker_store_guard = guard;
     (void) ttl;
     (void) retain_ttl;
     ngx_test_marker_store_calls++;

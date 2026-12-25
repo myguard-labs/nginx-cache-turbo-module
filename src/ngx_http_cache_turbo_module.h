@@ -3155,6 +3155,12 @@ typedef struct {
      * anything — giving up there sends every loser straight to the origin and
      * defeats the single-flight this loop exists to provide. */
     unsigned                 wait_polled:1;
+    /* When the wait began. A move to another key gives a new wait_deadline, but
+     * never one past wait_start + 4 * lock_timeout. */
+    ngx_msec_t               wait_start;
+    /* wait_deadline is that last moment: when it comes while another request
+     * fetches the page, answer 503 instead of going to the origin. */
+    unsigned                 wait_limited:1;
     ngx_msec_t               wait_deadline;/* give up + go to origin at this   */
     ngx_event_t              cold_wait_ev; /* poll timer for the wait loop     */
     /* This request is the cold-miss WINNER that owns the in-flight stub: it
@@ -3351,6 +3357,9 @@ typedef struct {
      * key on gen+1). variant_hash folds it ONLY when >0, so gen 0 keeps the
      * pre-COR-5 variant keys (no keyspace turnover on upgrade). */
     ngx_uint_t               vary_gen;
+    /* A warm subrequest without a caching parent (admin warm): the access
+     * handler reads vary_gen from the local marker before the origin fetch. */
+    unsigned                 vary_gen_lookup:1;
     /* min_uses (v15). min_uses_skip = this request is below the threshold, so the
      * header filter must NOT capture it (no store) and it runs to the origin.
      * min_uses_passed = the gate already counted this request and let it through

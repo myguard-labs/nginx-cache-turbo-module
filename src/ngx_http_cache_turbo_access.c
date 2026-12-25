@@ -86,6 +86,7 @@ typedef struct {
     ngx_http_cache_turbo_ctx_t  *ctx;
     ngx_msec_t                   next_l2;        /* next L2 re-poll due at   */
     u_char                       asked_key[32];  /* key L2 last answered for */
+    u_char                       wait_key[32];   /* key of the last park     */
 } ngx_http_cache_turbo_cold_wait_t;
 
 
@@ -532,6 +533,37 @@ ngx_http_cache_turbo_decline_ambiguous_request(ngx_http_request_t *r,
 }
 
 
+/* Give an admin warm the auto-Vary purge generation its object belongs to.
+ * Read before the origin fetch, so a PURGE during the fetch outdates the
+ * object like any other in flight. A failure leaves generation 0, which the
+ * store refuses if a live marker is newer; an error return from a subrequest
+ * would end the admin request instead. do_capture() builds the key again. */
+static void
+ngx_http_cache_turbo_access_warm_gen(ngx_http_request_t *r,
+    ngx_http_cache_turbo_loc_conf_t *clcf)
+{
+    ngx_http_cache_turbo_ctx_t   *ctx;
+    ngx_http_cache_turbo_zone_t  *z;
+
+    ctx = ngx_http_get_module_ctx(r, ngx_http_cache_turbo_module);
+    z = clcf->shm_zone->data;
+
+    if (ctx == NULL || !ctx->vary_gen_lookup || !clcf->auto_vary
+        || ngx_http_cache_turbo_zone_sh(z)->markers == 0)
+    {
+        return;
+    }
+
+    if (ngx_http_cache_turbo_build_key(r, clcf, ctx) != NGX_OK
+        || ngx_http_cache_turbo_vary_local_gen(clcf, z, ctx) != NGX_OK)
+    {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "cache_turbo: no purge generation for warm of \"%V\"",
+                      &r->uri);
+    }
+}
+
+
 static ngx_int_t
 ngx_http_cache_turbo_access_eligible(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf)
@@ -554,6 +586,7 @@ ngx_http_cache_turbo_access_eligible(ngx_http_request_t *r,
         /* subrequest (e.g. our own background refresh) — never serve from
          * cache, let it hit the origin and repopulate. A warm subrequest (v3-3)
          * builds its key + captures in the header/body filters. */
+        ngx_http_cache_turbo_access_warm_gen(r, clcf);
         return NGX_DECLINED;
     }
 
@@ -758,6 +791,10 @@ ngx_http_cache_turbo_access_prologue(ngx_http_request_t *r,
                            "-> lookup for a breaker-only fallback", &r->uri);
 
         } else {
+            if (ngx_http_cache_turbo_vary_local_gen(clcf, z, ctx) != NGX_OK) {
+                return NGX_ERROR;
+            }
+
             /* Engaged: unlike the auto_skip arm we DO store, so a stacked
              * native cache must keep deferring to us on this URL. */
             ctx->status = NGX_HTTP_CACHE_TURBO_ST_BYPASS;
@@ -878,6 +915,10 @@ ngx_http_cache_turbo_access_prologue(ngx_http_request_t *r,
                            "cache_turbo: request no-cache + breaker OPEN "
                            "\"%V\" -> honour cache", &r->uri);
         } else {
+            if (ngx_http_cache_turbo_vary_local_gen(clcf, z, ctx) != NGX_OK) {
+                return NGX_ERROR;
+            }
+
             (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->misses, 1);
             if (clcf->vhost_binding != NULL
                 && clcf->vhost_binding->slot != NULL)
@@ -938,6 +979,10 @@ ngx_http_cache_turbo_access_prologue(ngx_http_request_t *r,
         && !ctx->l2_done && !ctx->lock_done
         && ngx_http_test_predicates(r, clcf->bypass) != NGX_OK)
     {
+        if (ngx_http_cache_turbo_vary_local_gen(clcf, z, ctx) != NGX_OK) {
+            return NGX_ERROR;
+        }
+
         ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                        "cache_turbo: bypass \"%V\" key=%ui -> origin",
                        &r->uri, (ngx_uint_t) hash);
@@ -1101,10 +1146,13 @@ ngx_http_cache_turbo_brk_ref_drop(ngx_http_cache_turbo_ctx_t *ctx,
  * (breaker_open), and a client that ignores the hint simply gets another 503.
  * Emitting the operator's configured value rather than the breaker's remaining
  * open time also avoids leaking the zone's internal state to every visitor.
+ *
+ * cold_wait() refuses in the same form, with `reason` SR_LOCK_503 instead of
+ * SR_BREAKER_503; only X-Cache and $cache_turbo_serve_reason differ.
  */
 static ngx_int_t
 ngx_http_cache_turbo_breaker_unavailable(ngx_http_request_t *r,
-    ngx_http_cache_turbo_loc_conf_t *clcf)
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_uint_t reason)
 {
     ngx_int_t                    rc;
     u_char                      *ra;
@@ -1112,10 +1160,14 @@ ngx_http_cache_turbo_breaker_unavailable(ngx_http_request_t *r,
     time_t                       retry_after;
     ngx_http_cache_turbo_ctx_t  *ctx;
     ngx_str_t                    body = ngx_string("503 Service Unavailable\n");
+    ngx_str_t                    xc = ngx_string("BREAKER-503");
 
     static u_char  ra_name[] = "Retry-After";
     static u_char  xc_name[] = "X-Cache";
-    static u_char  xc_val[]  = "BREAKER-503";
+
+    if (reason == NGX_HTTP_CACHE_TURBO_SR_LOCK_503) {
+        ngx_str_set(&xc, "LOCK-503");
+    }
 
     /* BRK-RA1: breaker_retry_after can now legitimately be NGX_CONF_UNSET
      * (nobody set it anywhere, at any level) because the config-time merge
@@ -1150,7 +1202,7 @@ ngx_http_cache_turbo_breaker_unavailable(ngx_http_request_t *r,
     /* Flag the reason the same way every other serve path does, so a log format
      * carrying X-Cache can tell a breaker 503 from an origin one. */
     if (ngx_http_cache_turbo_add_header(r, xc_name, sizeof("X-Cache") - 1,
-            xc_val, sizeof("BREAKER-503") - 1) != NGX_OK)
+            xc.data, xc.len) != NGX_OK)
     {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
@@ -1170,12 +1222,12 @@ ngx_http_cache_turbo_breaker_unavailable(ngx_http_request_t *r,
      * $cache_turbo_status is deliberately left at its default (MISS): the
      * existing status ids have no value meaning "refused without contacting the
      * origin", so this path leaves it alone. $cache_turbo_serve_reason (S7.2)
-     * DOES record it, as SR_BREAKER_503 -- that variable exists precisely for
+     * DOES record it, as `reason` -- that variable exists precisely for
      * outcomes status's HIT/STALE/BYPASS/EXPIRED/MISS enum has no slot for. */
     ctx = ngx_http_get_module_ctx(r, ngx_http_cache_turbo_module);
     if (ctx != NULL) {
         ctx->served = 1;
-        ctx->serve_reason = NGX_HTTP_CACHE_TURBO_SR_BREAKER_503;
+        ctx->serve_reason = reason;
     }
 
     rc = ngx_http_cache_turbo_send_body(r, NGX_HTTP_SERVICE_UNAVAILABLE, &body,
@@ -2558,6 +2610,8 @@ ngx_http_cache_turbo_access_l2_marker_resolve(ngx_http_request_t *r,
     ngx_http_cache_turbo_zone_t *z, uint32_t *hashp, ngx_int_t bits,
     ngx_uint_t gen, time_t rem_fresh, time_t rem_stale)
 {
+    ngx_int_t  rc;
+
     if (ngx_http_cache_turbo_variant_hash(r, &ctx->cache_key, bits, gen,
             ctx->key_hash) != NGX_OK)
     {
@@ -2575,9 +2629,18 @@ ngx_http_cache_turbo_access_l2_marker_resolve(ngx_http_request_t *r,
     ctx->vary_marker_l2_bits = bits;
     ctx->vary_marker_l2_gen = gen;
 
-    if (ngx_http_cache_turbo_marker_store(r, clcf, z, &ctx->cache_key, bits,
-            gen, rem_fresh > 0 ? rem_fresh : 1, rem_stale) != NGX_OK)
-    {
+    rc = ngx_http_cache_turbo_marker_store(r, clcf, z, &ctx->cache_key, bits,
+             gen, rem_fresh > 0 ? rem_fresh : 1, rem_stale);
+
+    if (rc == NGX_ABORT) {
+        /* A PURGE on this node came first; its marker stays. */
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                       "cache_turbo: L2 vary-marker of \"%V\" is older than "
+                       "the L1 one, not stored", &r->uri);
+        return NGX_OK;
+    }
+
+    if (rc != NGX_OK) {
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                       "cache_turbo: L2 vary-marker hit \"%V\" resolved "
                       "variant key but marker self-heal failed",
@@ -2746,16 +2809,15 @@ ngx_http_cache_turbo_access_l2_marker_consume(ngx_http_request_t *r,
          * OLDER than what this pass's own vary_apply() already resolved
          * from L1 (ctx->vary_gen -- set immediately before access_l2() was
          * called, and re-set on every re-entry including the resume this
-         * function is consuming). AUD-GEN1's skip-0-on-wrap invariant
-         * means a strict >= is the right test throughout the non-wrapped
-         * range this feature operates in (generations bump by PURGE, not by
-         * client traffic, so the request volume needed to wrap a one-byte
-         * counter mid-revalidation-window is not a realistic race here).
+         * function is consuming). The comparison follows the 255 -> 1 wrap,
+         * so a peer's PURGE that wraps is still taken over.
          * Guards exactly the mid-flight-refresh case the guard above's
          * comment describes: if this node's own L1 self-healed to a newer
          * generation while this GET was in flight, an L2 reply still
          * carrying the OLDER generation must not clobber it. */
-        if (revalidate && bits > 0 && gen < ctx->vary_gen) {
+        if (revalidate && bits > 0
+            && ngx_http_cache_turbo_marker_gen_newer(ctx->vary_gen, gen))
+        {
             bits = 0;
         }
 
@@ -2809,7 +2871,7 @@ ngx_http_cache_turbo_access_l2_marker_consume(ngx_http_request_t *r,
      * L1-only/memcached ONLY, per that function's own doc comment), so a
      * peer's revalidation GET against the now-purged base gets a
      * well-formed NGX_DECLINED, not a lower generation to compare against.
-     * The `bits > 0 && gen < ctx->vary_gen` check above cannot catch this
+     * The generation check above cannot catch this
      * case at all (bits is already 0, nothing to compare) -- this is the
      * separate arm that closes it.
      *
@@ -3748,7 +3810,8 @@ ngx_http_cache_turbo_access_breaker_gate(ngx_http_request_t *r,
                            "cache_turbo: breaker OPEN, no body \"%V\" key=%ui "
                            "-> 503", &r->uri, (ngx_uint_t) hash);
 
-            *out_rc = ngx_http_cache_turbo_breaker_unavailable(r, clcf);
+            *out_rc = ngx_http_cache_turbo_breaker_unavailable(r, clcf,
+                          NGX_HTTP_CACHE_TURBO_SR_BREAKER_503);
             return NGX_DONE;
 
         }
@@ -4758,7 +4821,8 @@ ngx_http_cache_turbo_access_handler(ngx_http_request_t *r)
 /* Cold-miss single-flight waiter (v10). A request that lost the cold-miss claim
  * (or the cross-node NX) parks on a short timer and re-checks L1/L2 until the
  * winner fills the entry (a later re-entry then serves it) or lock_timeout
- * elapses, at which point it falls through to the origin itself. Mirrors the
+ * elapses, at which point it falls through to the origin itself, or is refused
+ * with a 503 if purges made it wait for the limit below. Mirrors the
  * redis park/resume dance: count++ here, finalize(NGX_DONE) in the timer handler,
  * ahead of the posted requests (CT-RESUME-FINALIZE-UAF). */
 static ngx_int_t
@@ -4776,8 +4840,27 @@ ngx_http_cache_turbo_cold_wait(ngx_http_request_t *r,
 
     if (!ctx->waiting) {
         ctx->waiting = 1;
+        ctx->wait_start = now;
         ctx->wait_deadline = now + clcf->lock_timeout;
         (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->lock_waits, 1);
+
+    } else if (ngx_memcmp(((ngx_http_cache_turbo_cold_wait_t *)
+                               ctx->cold_wait_ev.data)->wait_key,
+                          ctx->key_hash, 32) != 0)
+    {
+        /* A PURGE (or a new auto-Vary marker) moved this request to another
+         * key, and one request has just started to fetch that page. With what
+         * is left of the old deadline all waiters could time out during that
+         * fetch and go to the origin together, so give it the full time. The
+         * whole wait ends 4 * lock_timeout after it began: repeated purges must
+         * not hold a visitor forever. */
+        if ((now - ctx->wait_start) / 3 < clcf->lock_timeout) {
+            ctx->wait_deadline = now + clcf->lock_timeout;
+
+        } else {
+            ctx->wait_deadline = ctx->wait_start + 4 * clcf->lock_timeout;
+            ctx->wait_limited = 1;
+        }
     }
 
     /* V-HANG-2: a previous re-poll already found the key PRESENT in L2 but past
@@ -4868,6 +4951,20 @@ ngx_http_cache_turbo_cold_wait(ngx_http_request_t *r,
         {
             (void) ngx_atomic_fetch_add(&clcf->vhost_binding->slot->misses, 1);
         }
+
+        /* All waiters that purges held until the limit reach it together, and
+         * this pass has just lost the claim, so another request is fetching the
+         * page: refuse, or they would all go to the origin at once. With no
+         * such fetch this request would have won the claim instead. A request
+         * that lost the cross-node lock makes no claim (one per node). */
+        if (ctx->wait_limited && !ctx->lock_done) {
+            ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                           "cache_turbo: cold-miss wait limit \"%V\" -> 503",
+                           &r->uri);
+            return ngx_http_cache_turbo_breaker_unavailable(r, clcf,
+                       NGX_HTTP_CACHE_TURBO_SR_LOCK_503);
+        }
+
         ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                        "cache_turbo: cold-miss wait timeout \"%V\" -> origin",
                        &r->uri);
@@ -4960,6 +5057,7 @@ ngx_http_cache_turbo_cold_wait(ngx_http_request_t *r,
 
     cw = ctx->cold_wait_ev.data;
     cw->next_l2 = now + to_l2;
+    ngx_memcpy(cw->wait_key, ctx->key_hash, 32);
 
     CT_PARK_ENTER_SLOT(r, &ctx->cold_wait_ev)
     ngx_add_timer(&ctx->cold_wait_ev, delay);

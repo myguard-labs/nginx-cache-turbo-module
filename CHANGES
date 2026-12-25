@@ -224,6 +224,20 @@ Changes with the nginx-cache-turbo-module (unreleased)
        line never contains the key, tag, url, url_file path, query string,
        cookies or request headers; it needs "error_log ... notice;".
 
+    *) Bugfix: with auto-Vary, a purge could be undone on locations without
+       L2 or with Memcached. A background refresh, an admin warm, a reload
+       with "Cache-Control: no-cache" and a request matched by
+       cache_turbo_bypass or cache_turbo_bypass_stale_uri stored their page
+       as if the URL had never been purged, so other variants from before the
+       purge were served again, with Memcached also by other nodes. These
+       stores now keep the purge on a node that still knows it. A response
+       that was still being fetched when its node handled the purge is no
+       longer stored. Visitors who wait for such a response wait for the new
+       one instead: each purge starts their cache_turbo_lock_timeout again, up
+       to four times that time in total. If another request is still fetching
+       the page then, they get a 503 with Retry-After, and
+       $cache_turbo_serve_reason is LOCK-503.
+
     *) Security: an answer sent by X-Accel-Redirect is no longer cached or
        served from cache. Before, such an answer could be stored and served
        to a visitor the backend had not checked. The internal location named

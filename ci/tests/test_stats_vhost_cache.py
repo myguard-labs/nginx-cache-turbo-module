@@ -19,7 +19,6 @@ from pathlib import Path
 from test_stats_endpoint import frozen_bodies, nginx_quote, raw
 from test_stats_vhost_registry import Server, children, require, wait_for
 
-# serve() declined before tagging the request, so $cache_turbo_status says MISS.
 # Held lifecycle headers finish after two holds, a reload (up to 2 x 15 s waits
 # plus 5 s probes) and three 5 s exports. The fixture's own deadline stays well
 # under nginx's header timer, so a slow run fails here instead of as a 408.

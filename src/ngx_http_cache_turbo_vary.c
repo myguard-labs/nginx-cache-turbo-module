@@ -997,13 +997,16 @@ ngx_http_cache_turbo_variant_index_name(ngx_str_t *base, u_char *buf,
  * is mandatory and precedes the optional L2 write-through. The purge path uses
  * this entry point after preflighting every digest-derived key, so an EVP
  * failure cannot occur after it has deleted the base object. NGX_DECLINED
- * means L1 succeeded but the L2 SET could not be launched. */
+ * means L1 succeeded but the L2 SET could not be launched. NGX_ABORT, only with
+ * `guard` set: L1 holds a live marker of a newer purge generation, so neither
+ * tier was written. A PURGE passes guard 0, so it is never refused. */
 ngx_int_t
 ngx_http_cache_turbo_marker_store_key(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf,
     ngx_http_cache_turbo_zone_t *z, u_char marker_key[32], ngx_int_t bits,
-    ngx_uint_t gen, time_t ttl, time_t retain_ttl)
+    ngx_uint_t gen, time_t ttl, time_t retain_ttl, ngx_uint_t guard)
 {
+    ngx_int_t                        rc;
     u_char                           blob[NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE
                                           + 2];
     ngx_http_cache_turbo_blob_hdr_t  bh;
@@ -1049,12 +1052,12 @@ ngx_http_cache_turbo_marker_store_key(ngx_http_request_t *r,
      * folds both into the SAME lock hold (see its own comment in shm.c for why
      * that atomicity is required, not just tidy). The marker object itself is
      * not L1-only: a configured L2 receives the write-through below. */
-    if (ngx_http_cache_turbo_shm_store_marker(z,
-            ngx_http_cache_turbo_clcf_vhost_slot(clcf), marker_key,
-            ngx_crc32_short(marker_key, 32), blob, sizeof(blob), ttl,
-            retain_ttl) != NGX_OK)
-    {
-        return NGX_ERROR;
+    rc = ngx_http_cache_turbo_shm_store_marker(z,
+             ngx_http_cache_turbo_clcf_vhost_slot(clcf), marker_key,
+             ngx_crc32_short(marker_key, 32), blob, sizeof(blob), ttl,
+             retain_ttl, guard);
+    if (rc != NGX_OK) {
+        return rc == NGX_DECLINED ? NGX_ABORT : NGX_ERROR;
     }
 
     /* P3-5: write the marker through to L2 too, keyed by marker_hash (the
@@ -1084,7 +1087,8 @@ ngx_http_cache_turbo_marker_store_key(ngx_http_request_t *r,
  * active-axis bitmask and purge generation, wrapped in the standard blob
  * header so a later read can validate the magic before trusting it. The shm
  * store copies the stack blob into node-local L1; marker_store_key() also
- * mirrors it to a configured L2 backend. */
+ * mirrors it to a configured L2 backend. Returns NGX_ABORT when a PURGE on this
+ * node has advanced the generation past `gen` in the meantime. */
 ngx_int_t
 ngx_http_cache_turbo_marker_store(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf,
@@ -1099,7 +1103,7 @@ ngx_http_cache_turbo_marker_store(ngx_http_request_t *r,
     }
 
     rc = ngx_http_cache_turbo_marker_store_key(r, clcf, z, marker_key, bits,
-                                               gen, ttl, retain_ttl);
+                                               gen, ttl, retain_ttl, 1);
 
     /* Ordinary marker writes only require the local copy. */
     return rc == NGX_DECLINED ? NGX_OK : rc;
@@ -1117,6 +1121,37 @@ ngx_http_cache_turbo_vary_prepare(ngx_http_cache_turbo_ctx_t *ctx)
 {
     return ngx_http_cache_turbo_marker_hash(&ctx->cache_key,
                                              ctx->vary_marker_key);
+}
+
+
+/* Resolve only the purge generation, for a request that skips the cache lookup
+ * but stores its response: the variant must go under the generation in force
+ * before the origin fetch. Without a live local marker ctx->vary_gen keeps its
+ * value. Call with ctx->cache_key built and the zone mutex free. */
+ngx_int_t
+ngx_http_cache_turbo_vary_local_gen(ngx_http_cache_turbo_loc_conf_t *clcf,
+    ngx_http_cache_turbo_zone_t *z, ngx_http_cache_turbo_ctx_t *ctx)
+{
+    ngx_uint_t                    gen;
+    ngx_http_cache_turbo_node_t  *m;
+
+    if (!clcf->auto_vary || ngx_http_cache_turbo_zone_sh(z)->markers == 0) {
+        return NGX_OK;
+    }
+
+    if (ngx_http_cache_turbo_vary_prepare(ctx) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
+    m = clcf->l1->lookup(z, ctx->vary_marker_key,
+                         ngx_crc32_short(ctx->vary_marker_key, 32));
+    if (ngx_http_cache_turbo_marker_live_gen(m, ngx_time(), &gen)) {
+        ctx->vary_gen = gen;
+    }
+    ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
+
+    return NGX_OK;
 }
 
 

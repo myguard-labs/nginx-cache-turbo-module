@@ -203,6 +203,13 @@ UNIT_REPORTS = {
         "cookie_names",
         "generated slice only",
     ),
+    "test_access_gen": (
+        "access_gen",
+        364,
+        (),
+        "access_gen",
+        "generated slice only",
+    ),
 }
 
 

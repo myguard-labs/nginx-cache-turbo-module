@@ -275,6 +275,23 @@ test_store_tail_stores(ngx_http_request_t *request,
           "a failed tagged store has no pin to use or release");
     ngx_test_tags = 0;
 
+    /* auto-Vary store lost to a PURGE (NGX_ABORT): the same removal and pin
+     * release as the rollback, but no warning */
+    store_tail_scenario(&zone, &sh, &clcf, &ctx, NGX_OK, 1, 1,
+                        NGX_ABORT);
+    ctx.warm = 1;
+    rc = ngx_http_cache_turbo_body_filter_store_tail(request, &clcf, &ctx);
+    CHECK(rc == NGX_DECLINED && ngx_test_varidx_calls == 1,
+          "a store lost to a purge must be declined");
+    CHECK(!zone.present && zone.drops == 1,
+          "a store lost to a purge must remove the stored variant");
+    CHECK(ngx_test_release_calls == 1 && ngx_test_released_data == blob_a,
+          "a store lost to a purge must release its token exactly once");
+    CHECK(ngx_test_warning_calls == 0,
+          "a store lost to a purge must not warn");
+    CHECK(sh.stores == 0 && ctx.refresh_outcome == 0,
+          "a store lost to a purge must count neither store nor refresh");
+
     (void) pthread_mutex_destroy(&zone.mutex);
 }
 

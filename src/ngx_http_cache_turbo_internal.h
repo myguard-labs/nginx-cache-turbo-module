@@ -172,11 +172,16 @@ ngx_int_t ngx_http_cache_turbo_shm_store(ngx_http_cache_turbo_zone_t *z,
  * tagged marker does not bump it again). Called directly by
  * ngx_http_cache_turbo_marker_store() (vary.c), bypassing the l1 vtable on
  * purpose -- this bookkeeping is zone-shm-specific, not something a
- * hypothetical alternate L1 backend is asked to implement. */
+ * hypothetical alternate L1 backend is asked to implement. With `guard` set it
+ * returns NGX_DECLINED instead of replacing a live marker of a newer purge
+ * generation. */
 ngx_int_t ngx_http_cache_turbo_shm_store_marker(ngx_http_cache_turbo_zone_t *z,
     ngx_http_cache_turbo_vhost_slot_t *vhost,
     u_char *key_hash, uint32_t hash, u_char *data, size_t len,
-    time_t fresh_ttl, time_t stale_ttl);
+    time_t fresh_ttl, time_t stale_ttl, ngx_uint_t guard);
+ngx_uint_t ngx_http_cache_turbo_marker_gen_newer(ngx_uint_t a, ngx_uint_t b);
+ngx_uint_t ngx_http_cache_turbo_marker_live_gen(
+    ngx_http_cache_turbo_node_t *ctn, time_t now, ngx_uint_t *gen);
 
 /* Atomic decide-then-write store. See the L1 vtable `store_if` comment for
  * the return contract (NGX_OK / NGX_DECLINED / NGX_ERROR) and predicate
@@ -614,6 +619,7 @@ ngx_int_t ngx_http_cache_turbo_redis_scan_del(ngx_http_request_t *r,
 #define NGX_HTTP_CACHE_TURBO_SR_STALE_IF_ERROR  3
 #define NGX_HTTP_CACHE_TURBO_SR_STALE_BREAKER   4
 #define NGX_HTTP_CACHE_TURBO_SR_BREAKER_503     5
+#define NGX_HTTP_CACHE_TURBO_SR_LOCK_503        6
 
 
 /* VARY_* normalize-vary bits (module.c only) */
@@ -1457,6 +1463,9 @@ ngx_int_t ngx_http_cache_turbo_vary_apply(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *z,
     ngx_http_cache_turbo_ctx_t *ctx, uint32_t *hash)
     NGX_HTTP_CACHE_TURBO_MUST_CHECK;
+ngx_int_t ngx_http_cache_turbo_vary_local_gen(
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *z,
+    ngx_http_cache_turbo_ctx_t *ctx) NGX_HTTP_CACHE_TURBO_MUST_CHECK;
 ngx_int_t ngx_http_cache_turbo_variant_hash(ngx_http_request_t *r,
     ngx_str_t *base, ngx_int_t bits, ngx_uint_t gen, u_char out[32])
     NGX_HTTP_CACHE_TURBO_MUST_CHECK;
@@ -1465,7 +1474,7 @@ ngx_int_t ngx_http_cache_turbo_marker_hash(ngx_str_t *base, u_char out[32])
 ngx_int_t ngx_http_cache_turbo_marker_store_key(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf,
     ngx_http_cache_turbo_zone_t *z, u_char marker_key[32], ngx_int_t bits,
-    ngx_uint_t gen, time_t ttl, time_t retain_ttl)
+    ngx_uint_t gen, time_t ttl, time_t retain_ttl, ngx_uint_t guard)
     NGX_HTTP_CACHE_TURBO_MUST_CHECK;
 ngx_int_t ngx_http_cache_turbo_marker_store(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf,

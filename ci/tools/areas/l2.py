@@ -4130,15 +4130,16 @@ class _L3Node(Nginx):
 
 @contextlib.contextmanager
 def _l3_node(ng: Nginx, mc: MemcachedServer, slug: str, directives: str = "",
-             env: dict[str, str] | None = None, timeout: str = ""
+             env: dict[str, str] | None = None, timeout: str = "",
+             origin_port: int | None = None
              ) -> Iterator[tuple[Nginx, _MarkerFaultMemcached]]:
     """A second node that reaches the shared Memcached through a fault proxy.
-    `directives` replace "cache_turbo_valid 30s;" in its /mc/ location and
-    `timeout` its Memcached timeout."""
+    `directives` replace "cache_turbo_valid 30s;" in its /mc/ location,
+    `timeout` its Memcached timeout and `origin_port` the shared origin."""
     proxy = _MarkerFaultMemcached(mc.port)
     b = _L3Node(ng.binary, ng.module, ng.root.parent / f"server-{slug}",
                 ng.port + PORT_OFFSETS["l2_memcached_cold_reader"],
-                ng.origin_port, ng.runner_raw, ng.single_process,
+                origin_port or ng.origin_port, ng.runner_raw, ng.single_process,
                 ng.redis_port, memcached_port=proxy.port)
     b.l3_directives = directives
     b.l3_env = env
@@ -4781,6 +4782,513 @@ def test_L3_marker_retry_coalesced(
     finally:
         drain_origin(origin)
         redis.cli("FLUSHDB")
+
+
+class _HoldOrigin:
+    """An origin whose pages vary on Accept-Language and never repeat a body.
+    After hold(), GETs wait until release(); `arrived` counts all GETs.
+    answer_no_store() lets only the GETs that wait now go, with a no-store."""
+
+    def __init__(self) -> None:
+        self.arrived = 0
+        self._no_store = 0
+        self._gate = threading.Event()
+        self._gate.set()
+        lock = threading.Lock()
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                with lock:
+                    outer.arrived += 1
+                    n = outer.arrived
+                outer._gate.wait(15)
+                lang = self.headers.get("Accept-Language", "")
+                body = f"held-origin {n} {lang}\n".encode()
+                self.send_response(200)
+                self.send_header("Vary", "Accept-Language")
+                if n <= outer._no_store:
+                    self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                pass
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0),
+                                                       Handler)
+        self._server.daemon_threads = True
+        self.port = self._server.server_address[1]
+        threading.Thread(target=self._server.serve_forever, args=(0.05,),
+                         daemon=True).start()
+
+    def hold(self) -> None:
+        self._gate.clear()
+
+    def release(self) -> None:
+        self._gate.set()
+
+    def answer_no_store(self) -> None:
+        self._no_store = self.arrived
+        self._gate.set()
+        self._gate.clear()
+
+    def stop(self) -> None:
+        self.release()
+        self._server.shutdown()
+        self._server.server_close()
+
+
+# Fresh for 1s, then stale for 7s more, and every stale hit may refresh.
+_GEN_SHORT = ("cache_turbo_valid 1s; cache_turbo_stale_mult 8; "
+              "cache_turbo_beta 5000; cache_turbo_bypass $arg_nocache;")
+
+
+def _gen_get(node: Nginx, uri: str, lang: str,
+             **extra: str) -> tuple[str, str | None]:
+    if lang:
+        extra["Accept-Language"] = lang
+    status, body, headers = fetch(node.port, uri, extra)
+    assert status == 200, (uri, lang, status)
+    return body, headers.get("x-cache")
+
+
+def _gen_purge(node: Nginx, uri: str) -> None:
+    status, reply, _ = fetch_raw(node.port, uri, method="PURGE")
+    assert status == 200 and json.loads(reply)["purged"] == 1, reply
+
+
+def _gen_marker(mc: MemcachedServer, uri: str) -> bytes:
+    """The shared auto-Vary marker of `uri`; its last byte is the purge
+    generation."""
+    path = uri.partition("?")[0]
+    return mc.get(l2_key(f"{path}\x1fvarymark", prefix="mc:")) or b""
+
+
+def _gen_refresh(node: Nginx, uri: str, lang: str, seen: str) -> str:
+    """Send hits for a second after `seen` went stale, until a refreshed body
+    is served. Returns that body."""
+    time.sleep(1.2)
+    deadline = time.monotonic() + 1.0
+    stale = 0
+    while time.monotonic() < deadline:
+        stale += _gen_get(node, uri, lang)[1] == "STALE"
+        time.sleep(0.02)
+    assert stale, "inconclusive: no stale hit, so no refresh"
+    got: list[str] = []
+
+    def refreshed() -> bool:
+        got.append(_gen_get(node, uri, lang)[0])
+        return got[-1] != seen
+
+    assert wait_for(refreshed), "inconclusive: no refresh was stored"
+    return got[-1]
+
+
+def test_gen_refresh_keeps_shared_purge_generation(
+        ng: Nginx, origin: Origin, mc: MemcachedServer) -> None:
+    """Node A purges, node B takes the new generation over, refetches and
+    refreshes in the background. The refresh must store under the purge's
+    generation: writing an older one to the shared marker makes the purged
+    objects still in Memcached live again for a node without a copy."""
+    uri = "/mc/genshared?v=al"
+    old = {lang: _gen_get(ng, uri, lang)[0] for lang in ("en", "de")}
+    obj = l2_key("/mc/genshared\x1fgen=0\x1flang2=de", prefix="mc:")
+    assert wait_for(lambda: mc.exists(obj) and _gen_marker(mc, uri) != b"")
+
+    with _l3_node(ng, mc, "genshared", _GEN_SHORT) as (b, _):
+        assert _gen_get(b, uri, "en")[0] == old["en"], "B did not fill from L2"
+        _gen_purge(ng, uri)
+        assert wait_for(lambda: _gen_marker(mc, uri)[-1:] == b"\x01")
+
+        # B learns of the purge at its next marker check, then refetches.
+        assert wait_for(lambda: _gen_get(b, uri, "en")[0] != old["en"], 8), \
+            "B never took the peer's PURGE over"
+        _gen_refresh(b, uri, "en", _gen_get(b, uri, "en")[0])
+        assert mc.exists(obj), "inconclusive: the purged object left L2"
+        gen = _gen_marker(mc, uri)[-1:]
+
+        c = _spawn_node(ng, "server-genshared-c",
+                        PORT_OFFSETS["l2_memcached_cold_purger"])
+        try:
+            got, cache = _gen_get(c, uri, "de")
+            assert got != old["de"], \
+                f"a node without a copy got the purged page ({cache}, {gen!r})"
+            assert gen == b"\x01", f"the refresh changed the generation: {gen!r}"
+            c.stop()
+            c.assert_clean_logs()
+        finally:
+            c.stop()
+    drain_origin(origin)
+
+
+def test_gen_refresh_keeps_local_purge_generation(
+        ng: Nginx, origin: Origin) -> None:
+    """The same without L2: after a purge, a refetch and a refresh of one
+    variant, another variant from before the purge must not be served."""
+    uri = "/genl1/refresh?v=al"
+    old = {lang: _gen_get(ng, uri, lang)[0] for lang in ("en", "de")}
+    _gen_purge(ng, uri)
+    seen = _gen_get(ng, uri, "en")[0]
+    assert seen != old["en"], "the PURGE itself did not work"
+    _gen_refresh(ng, uri, "en", seen)
+    got, cache = _gen_get(ng, uri, "de")
+    assert got != old["de"], f"the refresh undid the PURGE ({cache})"
+    drain_origin(origin)
+
+
+def test_gen_purge_during_refresh_wins(
+        ng: Nginx, origin: Origin, mc: MemcachedServer) -> None:
+    """A PURGE while a refresh waits at the origin. The refresh belongs to the
+    generation before the PURGE, so neither its object nor its marker may be
+    stored, with and without L2. That is a normal race and logs no warning."""
+    held = _HoldOrigin()
+    try:
+        with _l3_node(ng, mc, "genheld", _GEN_SHORT,
+                      origin_port=held.port) as (b, _):
+            for uri in ("/mc/genheld", "/genl1/held"):
+                old = {lang: _gen_get(b, uri, lang)[0] for lang in ("en", "de")}
+                assert _gen_get(b, uri, "en")[0] == old["en"], "not cached"
+                time.sleep(1.2)
+
+                before = held.arrived
+                done = _gen_refreshes_done(b)
+                held.hold()
+                assert wait_for(lambda u=uri, n=before: (
+                    _gen_get(b, u, "en")[1] == "STALE"
+                    and held.arrived > n)), "no refresh reached the origin"
+                assert held.arrived == before + 1
+                _gen_purge(b, uri)
+                held.release()
+                assert wait_for(
+                    lambda n=done: _gen_refreshes_done(b) == n + 1), \
+                    "the held refresh never finished"
+
+                refreshed = f"held-origin {before + 1} en\n"
+                got, cache = _gen_get(b, uri, "en")
+                assert got not in (old["en"], refreshed), (
+                    f"{uri}: a page from before the PURGE was served "
+                    f"({cache}): {got!r}")
+                got, cache = _gen_get(b, uri, "de")
+                assert got != old["de"], (
+                    f"{uri}: the refresh undid the PURGE ({cache}): {got!r}")
+                if uri.startswith("/mc/"):
+                    assert _gen_marker(mc, uri)[-1:] == b"\x01", \
+                        "the refresh changed the shared generation"
+            log = (b.root / "logs" / "error.log").read_text(errors="replace")
+            noise = [ln for ln in log.splitlines()
+                     if "[warn]" in ln and "gen" in ln and "marker" in ln]
+            assert not noise, noise
+    finally:
+        held.stop()
+    drain_origin(origin)
+
+
+@contextlib.contextmanager
+def _gen_crowd(node: Nginx, held: _HoldOrigin, uri: str,
+               size: int = 20, refused: int = 0,
+               ) -> Iterator[list[tuple[int, str, dict[str, str]]]]:
+    """`size` visitors ask for the uncached "en" variant of `uri` while the
+    origin holds its answers, so one fetches and the others wait. Yields the
+    list their answers go to; on exit the origin answers and all are joined.
+    `refused` of them must have a 503, the others the page."""
+    _gen_get(node, uri, "de")
+    before = held.arrived
+    held.hold()
+    replies: list[tuple[int, str, dict[str, str]]] = []
+
+    def visit() -> None:
+        replies.append(fetch(node.port, uri, {"Accept-Language": "en"},
+                             timeout=15))
+
+    crowd = [threading.Thread(target=visit) for _ in range(size)]
+    waits = _admin_stat(node, "lock_waits")
+    for visitor in crowd:
+        visitor.start()
+    try:
+        assert wait_for(lambda: (
+            held.arrived == before + 1
+            and _admin_stat(node, "lock_waits") == waits + size - 1)), (
+            "inconclusive: the visitors did not wait for one fetch")
+        yield replies
+    finally:
+        held.release()
+        for visitor in crowd:
+            visitor.join(20)
+    assert sorted(r[0] for r in replies) \
+        == [200] * (size - refused) + [503] * refused, replies
+
+
+def _gen_crowd_purges(ng: Nginx, mc: MemcachedServer, tag: str,
+                      purges: tuple[float, ...]) -> None:
+    """20 visitors wait for one slow fetch when the page is purged, at each of
+    the times `purges` (seconds). An answer to a purged fetch is not stored, so
+    every PURGE costs one more fetch. The count is taken 1.5s after the last
+    PURGE: the wait before it is over by then, the new one (2s) is not."""
+    held = _HoldOrigin()
+    try:
+        with _l3_node(ng, mc, tag, "cache_turbo_valid 30s; "
+                      "cache_turbo_lock_timeout 2s;",
+                      origin_port=held.port) as (b, _):
+            for uri in (f"/mc/{tag}", f"/genl1/{tag}"):
+                before = held.arrived + 1
+                want = 1 + len(purges)
+                with _gen_crowd(b, held, uri) as replies:
+                    start = time.monotonic()
+                    for i, at in enumerate(purges):
+                        time.sleep(max(0.0, start + at - time.monotonic()))
+                        _gen_purge(b, uri)
+                        assert wait_for(
+                            lambda n=before + 2 + i: held.arrived >= n), \
+                            f"{uri}: no new fetch after the PURGE at {at}s"
+                    time.sleep(max(0.0, start + purges[-1] + 1.5
+                                   - time.monotonic()))
+                    late = time.monotonic() - start - purges[-1]
+                    assert late < 1.9, f"inconclusive: checked {late}s after"
+                    assert held.arrived == before + want, (
+                        f"{uri}: {held.arrived - before} origin fetches")
+                assert held.arrived == before + want, (
+                    f"{uri}: {held.arrived - before} origin fetches")
+                got = [r[1] for r in replies]
+                for i in range(1, want):
+                    old = f"held-origin {before + i} en\n"
+                    assert got.count(old) <= 1, (
+                        f"{uri}: visitors got a page from before a PURGE")
+    finally:
+        held.stop()
+
+
+def test_gen_purge_keeps_waiting_crowd_off_origin(
+        ng: Nginx, origin: Origin, mc: MemcachedServer) -> None:
+    """The fetch that starts after a PURGE gets the full
+    cache_turbo_lock_timeout: the waiting visitors must not go to the origin
+    together when the time of their first wait is over."""
+    _gen_crowd_purges(ng, mc, "gencrowd", (1.0,))
+    drain_origin(origin)
+
+
+def test_gen_second_purge_keeps_waiting_crowd_off_origin(
+        ng: Nginx, origin: Origin, mc: MemcachedServer) -> None:
+    """The same for the fetch after a second PURGE during one wait."""
+    _gen_crowd_purges(ng, mc, "gencrowd2", (1.5, 3.0))
+    drain_origin(origin)
+
+
+def test_gen_repeated_purge_wait_has_a_limit(
+        ng: Nginx, origin: Origin, mc: MemcachedServer) -> None:
+    """20 visitors and PURGEs at 1.5s, 3s, 4.5s, 6s and 7.5s. Every PURGE lets
+    one waiting visitor fetch and starts the 2s wait of the others again, but
+    the whole wait ends after four times cache_turbo_lock_timeout, at 8s. The
+    last fetch still runs then, so the visitors that are left get a 503: one
+    fetch per PURGE plus the first one, never the whole crowd.
+
+    On the second URI the last fetch ends without a page to store at 7.7s. One
+    visitor takes it over, so that is one fetch more, and the others get the
+    503."""
+    held = _HoldOrigin()
+    purges = (1.5, 3.0, 4.5, 6.0, 7.5)
+    try:
+        with _l3_node(ng, mc, "genlimit", "cache_turbo_valid 30s; "
+                      "cache_turbo_lock_timeout 2s;",
+                      origin_port=held.port) as (b, _):
+            for uri, ended in (("/mc/genlimit", False),
+                               ("/genl1/genlimit", True)):
+                before = held.arrived + 1
+                want = 1 + len(purges) + ended
+                with _gen_crowd(b, held, uri, refused=20 - want) as replies:
+                    start = time.monotonic()
+                    for i, at in enumerate(purges):
+                        time.sleep(max(0.0, start + at - time.monotonic()))
+                        assert held.arrived == before + 1 + i, (
+                            f"{uri}: {held.arrived - before} origin fetches "
+                            f"at {at}s: a PURGE did not start the wait again")
+                        _gen_purge(b, uri)
+                        assert wait_for(
+                            lambda n=before + 2 + i: held.arrived >= n), \
+                            f"{uri}: no new fetch after the PURGE at {at}s"
+                    if ended:
+                        time.sleep(max(0.0, start + 7.7 - time.monotonic()))
+                        held.answer_no_store()
+                    time.sleep(max(0.0, start + 8.7 - time.monotonic()))
+                    late = time.monotonic() - start
+                    assert late < 9.3, f"inconclusive: checked after {late}s"
+                    assert held.arrived == before + want, (
+                        f"{uri}: {held.arrived - before} origin fetches "
+                        f"after 8.7s, not {want}")
+                    refused = [r for r in replies if r[0] == 503]
+                    assert len(refused) == 20 - want, (
+                        f"{uri}: {len(refused)} visitors were refused after "
+                        "8.7s: the wait does not end at four times "
+                        "cache_turbo_lock_timeout")
+                    for _, _, headers in refused:
+                        assert (headers.get("x-cache"),
+                                headers.get("retry-after")) \
+                            == ("LOCK-503", "30"), headers
+                # The refused visitors left the last fetch and its claim alone.
+                got, cache = _gen_get(b, uri, "en")
+                assert (got, cache) == (
+                    f"held-origin {before + want} en\n", "HIT"), (
+                    f"{uri}: the last fetch was not stored ({cache}): {got!r}")
+                assert held.arrived == before + want
+    finally:
+        held.stop()
+    drain_origin(origin)
+
+
+def _gen_refreshes_done(node: Nginx) -> int:
+    return (_admin_stat(node, "refresh_successes")
+            + _admin_stat(node, "refresh_failures"))
+
+
+def _gen_store_without_lookup(ng: Nginx, origin: Origin, mc: MemcachedServer,
+                              slug: str, query: str, **extra: str) -> None:
+    """Purge, then let a request that skips the cache lookup store "en". Its
+    store must keep the purge's generation, or the old "de" is back."""
+    with _l3_node(ng, mc, slug, "cache_turbo_valid 30s; "
+                  "cache_turbo_bypass $arg_nocache;") as (b, _):
+        for path in (f"/mc/{slug}", f"/genl1/{slug}"):
+            uri = f"{path}?v=al"
+            old = {lang: _gen_get(b, uri, lang)[0] for lang in ("en", "de")}
+            _gen_purge(b, uri)
+            forced, cache = _gen_get(b, uri + query, "en", **extra)
+            assert forced != old["en"] and cache != "HIT", cache
+            got: list[tuple[str, str | None]] = []
+
+            def served(u: str = uri, seen: list = got) -> bool:
+                seen.append(_gen_get(b, u, "en"))
+                return seen[-1][1] == "HIT"
+
+            assert wait_for(served), f"{uri}: nothing was stored: {got[-1]}"
+            assert got[0][0] == forced, (
+                f"{uri}: the forced reload was not stored: {got[0]}")
+            page, cache = _gen_get(b, uri, "de")
+            assert page != old["de"], (
+                f"{uri}: the forced reload undid the PURGE ({cache})")
+            if path.startswith("/mc/"):
+                assert _gen_marker(mc, uri)[-1:] == b"\x01", \
+                    "the forced reload changed the shared generation"
+    drain_origin(origin)
+
+
+def test_gen_no_cache_request_keeps_purge_generation(
+        ng: Nginx, origin: Origin, mc: MemcachedServer) -> None:
+    """Purge, then "Cache-Control: no-cache"; see
+    _gen_store_without_lookup()."""
+    _gen_store_without_lookup(ng, origin, mc, "gennocache", "",
+                              **{"Cache-Control": "no-cache"})
+
+
+def test_gen_bypass_request_keeps_purge_generation(
+        ng: Nginx, origin: Origin, mc: MemcachedServer) -> None:
+    """Purge, then a cache_turbo_bypass request; see
+    _gen_store_without_lookup()."""
+    _gen_store_without_lookup(ng, origin, mc, "genbypass", "&nocache=1")
+
+
+def test_gen_bypass_stale_store_keeps_purge_generation(
+        ng: Nginx, origin: Origin, mc: MemcachedServer) -> None:
+    """A cache_turbo_bypass_stale_uri request always goes to the origin, but
+    its page is stored for the breaker. After a PURGE that store must keep the
+    new generation in the shared marker."""
+    uri = "/mc/genbstale?v=al"
+    with _l3_node(ng, mc, "genbstale", "cache_turbo_valid 30s; "
+                  "cache_turbo_bypass_stale_uri /mc/genbstale;") as (b, proxy):
+        old = _gen_get(b, uri, "en")[0]
+        assert wait_for(lambda: _gen_marker(mc, uri)[-1:] == b"\x00"), \
+            "inconclusive: the page was not stored"
+        _gen_purge(b, uri)
+        assert wait_for(lambda: _gen_marker(mc, uri)[-1:] == b"\x01")
+        proxy.sets.clear()
+        assert _gen_get(b, uri, "en")[0] != old
+        marker = l2_key("/mc/genbstale\x1fvarymark", prefix="mc:")
+        assert wait_for(lambda: marker in proxy.sets), \
+            "inconclusive: the second page was not stored"
+        assert _gen_marker(mc, uri)[-1:] == b"\x01", \
+            "the store changed the shared generation"
+    drain_origin(origin)
+
+
+def _gen_purge_then_warm(ng: Nginx, origin: Origin,
+                         slug: str) -> tuple[str, bytes]:
+    """Store the page without a language and "de", purge, warm the page through
+    the admin endpoint, which always asks without a language, and check that the
+    warmed page is served. Returns the URI and the old "de"."""
+    uri = f"/genl1/{slug}?v=al"
+    old = {lang: _gen_get(ng, uri, lang)[0] for lang in ("", "de")}
+    _gen_purge(ng, uri)
+    hits = origin.hits_for(f"/{slug}?")
+    stores = _admin_stat(ng, "stores")
+    status, reply, _ = fetch(ng.port, f"/_cache?url={uri}", method="POST")
+    assert status == 200 and json.loads(reply)["warmed"] == 1, reply
+    assert wait_for(lambda: _admin_stat(ng, "stores") > stores), \
+        "the warm was not stored"
+    assert origin.hits_for(f"/{slug}?") == hits + 1
+    got, cache = _gen_get(ng, uri, "")
+    assert cache in ("HIT", "STALE") and got != old[""], (cache, got)
+    return uri, old["de"]
+
+
+def test_gen_warm_after_purge_is_served(ng: Nginx, origin: Origin) -> None:
+    """Control: a page warmed after a PURGE is served from the cache."""
+    _gen_purge_then_warm(ng, origin, "warmserved")
+    drain_origin(origin)
+
+
+def test_gen_warm_keeps_purge_generation(ng: Nginx, origin: Origin) -> None:
+    """Warming one variant after a PURGE must not bring another back."""
+    uri, old_de = _gen_purge_then_warm(ng, origin, "warmgen")
+    got, cache = _gen_get(ng, uri, "de")
+    assert got != old_de, f"the warm undid the PURGE ({cache})"
+    drain_origin(origin)
+
+
+def test_gen_refresh_without_purge_renews_marker(
+        ng: Nginx, origin: Origin, mc: MemcachedServer) -> None:
+    """Control: with no PURGE, a refresh does write the shared marker again
+    and leaves its generation at 0."""
+    uri = "/mc/genrenew?v=al"
+    with _l3_node(ng, mc, "genrenew", _GEN_SHORT) as (b, _):
+        seen = _gen_get(b, uri, "en")[0]
+        assert wait_for(lambda: _gen_marker(mc, uri) != b"")
+        first = _gen_marker(mc, uri)
+        _gen_refresh(b, uri, "en", seen)
+        assert wait_for(lambda: _gen_marker(mc, uri) != first), \
+            "the refresh did not renew the shared marker"
+        assert _gen_marker(mc, uri)[-1:] == b"\x00"
+    drain_origin(origin)
+
+
+def test_gen_older_shared_marker_does_not_revive_purged(
+        ng: Nginx, origin: Origin, mc: MemcachedServer) -> None:
+    """The shared marker is left older than this node's own, as when the
+    PURGE's write to Memcached was lost. A marker check must keep the newer
+    local generation: the older one makes a purged variant live again. The
+    checked variant is one this node has not fetched again since the PURGE."""
+    uri = "/mc/genolder?v=al"
+    key = l2_key("/mc/genolder\x1fvarymark", prefix="mc:")
+    obj = l2_key("/mc/genolder\x1fgen=0\x1flang2=de", prefix="mc:")
+    directives = "cache_turbo_valid 30s; cache_turbo_vary_marker_revalidate 1;"
+    with _l3_node(ng, mc, "genolder", directives) as (b, proxy):
+        old = {lang: _gen_get(b, uri, lang)[0] for lang in ("en", "de")}
+        assert wait_for(lambda: mc.exists(obj) and _gen_marker(mc, uri) != b"")
+        first = _gen_marker(mc, uri)
+        _gen_purge(b, uri)
+        new = _gen_get(b, uri, "en")[0]
+        assert new != old["en"], "the PURGE did not take on this node"
+        assert wait_for(lambda: _gen_marker(mc, uri)[-1:] == b"\x01")
+        assert mc.exists(obj), "inconclusive: the purged object left L2"
+        reply = mc.command(b"set %s 0 0 %d\r\n%s\r\n"
+                           % (key.encode(), len(first), first))
+        assert reply == b"STORED\r\n", reply
+
+        time.sleep(1.7)
+        before = [k for _, k in proxy.gets].count(key)
+        got = _gen_get(b, uri, "de")[0]
+        assert [k for _, k in proxy.gets].count(key) > before, \
+            "inconclusive: no marker check"
+        assert got != old["de"], "the purged variant was served again"
+    drain_origin(origin)
 
 
 def test_cross_node_won_stale_body(ng: Nginx, origin: Origin,
