@@ -2321,8 +2321,18 @@ ngx_http_cache_turbo_place_servers(ngx_conf_t *cf,
 {
     ngx_str_t                             none = ngx_null_string;
     ngx_uint_t                            i, k, n, dup;
+    ngx_pool_cleanup_t                   *cln;
     ngx_http_core_srv_conf_t            **cscfp;
     ngx_http_cache_turbo_place_server_t  *e;
+
+    /* The first digests of a configuration are made here. The master has no
+     * use for their context once the configuration is read. */
+    cln = ngx_pool_cleanup_add(cf->temp_pool, 0);
+    if (cln == NULL) {
+        return NGX_ERROR;
+    }
+
+    cln->handler = ngx_http_cache_turbo_digest_release;
 
     n = cmcf->servers.nelts;
     cscfp = cmcf->servers.elts;

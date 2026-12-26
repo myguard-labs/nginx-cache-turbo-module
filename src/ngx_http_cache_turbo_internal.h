@@ -58,13 +58,13 @@ typedef struct {
 
 #if (NGX_SSL)
 /* Worker-persistent digest ctx (see blob.c digest_init for the safety
- * argument). Defined and freed in blob.c's exit_process(); extern only so a
+ * argument). Defined in blob.c, freed by digest_release(); extern only so a
  * future second TU could inspect it, same visibility it had pre-split. */
 extern EVP_MD_CTX  *ngx_http_cache_turbo_worker_md;
 
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined(LIBRESSL_VERSION_NUMBER)
 /* C0: worker-persistent fetched EVP_MD* for SHA2-256, same lazy-create/
- * exit_process-free lifecycle and single-threaded-worker safety argument as
+ * digest_release() lifecycle and single-threaded-worker safety argument as
  * ngx_http_cache_turbo_worker_md above (see blob.c digest_init). Guarded out
  * on pre-3.0 OpenSSL and on LibreSSL, neither of which has EVP_MD_fetch(). */
 extern EVP_MD  *ngx_http_cache_turbo_worker_sha256;
@@ -75,6 +75,9 @@ extern EVP_MD  *ngx_http_cache_turbo_worker_sha256;
  * ngx_http_cache_turbo_process_exit (crawl.c), which stops the warm crawler
  * and then calls this. */
 void ngx_http_cache_turbo_exit_process(ngx_cycle_t *cycle);
+
+/* Frees the digest ctx of this process; a pool cleanup handler too. */
+void ngx_http_cache_turbo_digest_release(void *data);
 
 /* module.c's variant_hash()/varymark/varidx sites stream digests directly
  * (not through the one-shot ngx_http_cache_turbo_digest(), whose prototype
