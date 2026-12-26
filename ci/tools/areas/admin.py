@@ -1706,6 +1706,125 @@ def test_admin_purge_key(ng: Nginx) -> None:
     assert "x-cache" not in h2, "entry should be gone after purge (a MISS)"
 
 
+def _purge_guide_blocks() -> tuple[str, str]:
+    """The PURGE rewrite and the PURGE allow rule as the WordPress-plugin guides
+    print them; all four must print the same text."""
+    import re
+
+    docs = pathlib.Path(__file__).resolve().parents[3] / "docs"
+    found = set()
+    for guide in ("hummingbird", "w3-total-cache", "wp-fastest-cache",
+                  "wp-rocket"):
+        text = (docs / f"{guide}.md").read_text(encoding="utf-8")
+        rewrite = re.search(
+            r"if \(\$request_method = PURGE\) \{[^}]*\}", text)
+        allow = re.search(
+            r"cache_turbo_purge +on;\s+limit_except [^{]*\{[^}]*\}", text)
+        assert rewrite and allow, f"{guide}: PURGE config block is missing"
+        assert "?key=' . rawurlencode" not in text, f"{guide}: encoded key="
+        found.add((rewrite.group(0), allow.group(0)))
+    assert len(found) == 1, f"guides differ: {found}"
+    return found.pop()
+
+
+def test_admin_purge_guide_recipe(ng: Nginx, origin: Origin) -> None:
+    """A percent-encoded ?key= purges nothing; PURGE of the page's own URL,
+    with the server configured as the guides print it, purges it."""
+    import subprocess
+    import tempfile
+    import urllib.parse
+
+    rewrite, allow = _purge_guide_blocks()
+    load = f"load_module {ng.module};\n" if ng.module else ""
+    with tempfile.TemporaryDirectory(prefix="admin-purge-guide-") as directory:
+        root = pathlib.Path(directory)
+        root.chmod(0o755)
+        (root / "logs").mkdir()
+        (root / "www").mkdir(mode=0o755)
+        (root / "www" / "index.php").write_text("x")
+        port = ng.port + PORT_OFFSETS["admin_authn"]
+        marker = root.name
+        (root / "nginx.conf").write_text(
+            f"{load}pid {root}/nginx.pid;\ndaemon off;\n"
+            f"error_log {root}/error.log notice;\nevents {{}}\n"
+            "http { access_log off; cache_turbo_zone name=g 4m; "
+            f"server {{ listen 127.0.0.1:{port}; root {root}/www; "
+            f"index index.php; {rewrite}\n"
+            "location / { try_files $uri $uri/ /index.php?$args; }\n"
+            "location ~ \\.php$ { cache_turbo g; "
+            "cache_turbo_key $host$request_uri; cache_turbo_valid 60s; "
+            f"{allow}\n"
+            f"proxy_pass http://127.0.0.1:{ng.origin_port}; }}\n"
+            f"location = /_cache {{ add_header X-Guide {marker} always; "
+            "cache_turbo_admin g; } } }\n")
+        command = ng.runner + [str(ng.binary), "-p", directory, "-c",
+                               str(root / "nginx.conf")]
+        with (root / "output.log").open("w") as output:
+            process = spawn_group(command, stdout=output,
+                                  stderr=subprocess.STDOUT,
+                                  env=ng.server_env())
+        try:
+            for _ in range(100):
+                try:
+                    _, _, probe = fetch(port, "/_cache")
+                except OSError:
+                    time.sleep(0.05)
+                    continue
+                assert probe.get("x-guide") == marker, probe
+                break
+            else:
+                raise AssertionError("purge-guide nginx did not start")
+
+            def state(uri: str) -> str | None:
+                s, _, h = fetch(port, uri)
+                assert s == 200, f"GET {uri}: {s}"
+                return h.get("x-cache")
+
+            def purged(uri: str, method: str) -> int:
+                s, b, _ = fetch(port, uri, method=method)
+                assert s == 200, f"{method} {uri}: {s} {b}"
+                return json.loads(b)["purged"]
+
+            # plain, percent escapes, & and =, space and +, the front page
+            for uri in ("/blog/p/", "/c%23/a%2520b/", "/?p=7&x=1%262",
+                        "/a%20b/?s=a+b%20c", "/"):
+                state(uri)
+                assert state(uri) == "HIT", f"{uri}: not stored"
+                key = urllib.parse.quote(f"127.0.0.1{uri}", safe="-_.~")
+                assert purged(f"/_cache?key={key}", "POST") == 0, uri
+                assert state(uri) == "HIT", f"{uri}: encoded key= purged"
+                assert purged(uri, "PURGE") == 1, f"{uri}: PURGE"
+                assert state(uri) is None, f"{uri}: still cached after PURGE"
+
+            conn = http.client.HTTPConnection(
+                "127.0.0.1", port, timeout=HTTP_TIMEOUT,
+                source_address=("127.0.0.2", 0))
+            try:
+                state("/")
+                conn.request("PURGE", "/", headers={
+                    "Host": f"127.0.0.1:{port}"})
+                reply = conn.getresponse()
+                reply.read()
+                assert reply.status == 403, f"remote PURGE: {reply.status}"
+            finally:
+                conn.close()
+            assert state("/") == "HIT", "a remote PURGE removed the page"
+        finally:
+            process.terminate()
+            try:
+                rc = wait_sweep_group(process, 30)
+            except subprocess.TimeoutExpired:
+                kill_group(process)
+                process.wait()
+                raise
+            if rc != 0:
+                # A refused directive can stop nginx before error.log exists.
+                raise AssertionError(f"purge-guide nginx exited {rc}: " + "".join(
+                    p.read_text(errors="replace")
+                    for p in (root / "output.log", root / "error.log")
+                    if p.exists()))
+
+
 def _keyl2_diagnostics(root: pathlib.Path) -> str:
     """The end of each place a private nginx leaves text: its output, its
     error.log (where nginx redirects fd 2) and the sanitizer reports."""

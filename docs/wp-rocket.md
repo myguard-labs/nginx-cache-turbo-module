@@ -160,6 +160,12 @@ http {
         root /var/www/wordpress;
         index index.php;
 
+        # The purge hook sends PURGE for a page's own URL. Send it straight to
+        # the front controller: the $uri/ step below answers 405 for "/".
+        if ($request_method = PURGE) {
+            rewrite ^ /index.php last;
+        }
+
         location / {
             try_files $uri $uri/ /index.php?$args;
         }
@@ -169,6 +175,14 @@ http {
             cache_turbo_backend       wordpress;
             # Preserve the original URL after try_files redirects to index.php.
             cache_turbo_key           $host$request_uri;
+
+            # PURGE from this host only. Behind a proxy on this host, set up
+            # realip first, or every visitor counts as 127.0.0.1.
+            cache_turbo_purge         on;
+            limit_except GET POST PUT DELETE OPTIONS PATCH {
+                allow 127.0.0.1;
+                deny  all;
+            }
 
             cache_turbo_valid         60s;
             cache_turbo_valid         404 410 1m;   # negative caching
@@ -196,7 +210,7 @@ http {
         # — it would race cache-turbo's own cache for the same URL space.
 
         location = /_cache {
-            cache_turbo_admin on;
+            cache_turbo_admin ct;
             allow 127.0.0.1;
             deny  all;
         }
@@ -228,28 +242,81 @@ addition, from the same mu-plugin):
 ```php
 <?php
 // mu-plugins/cache-turbo-purge.php
+// Send a request for one of the site's own URLs to the nginx on this host.
+// For PURGE, cache-turbo builds the key from that request, so nothing in the
+// path or query has to be escaped into an argument.
+function cache_turbo_request( $method, $url ) {
+    $p = wp_parse_url( $url );
+    if ( empty( $p['host'] ) ) {
+        return;
+    }
+    // A browser also sends an apostrophe in the query as %27.
+    $path = ( $p['path'] ?? '/' ) . ( isset( $p['query'] ) ? '?' . str_replace( "'", '%27', $p['query'] ) : '' );
+    // Percent-encode spaces, " < > and non-ASCII bytes, as a browser sends them.
+    $path = preg_replace_callback( '/[^\x21\x23-\x3b\x3d\x3f-\x7e]+/', function ( $m ) {
+        return rawurlencode( $m[0] );
+    }, $path );
+    // Ask for the site by name, so TLS picks its server block, but connect to
+    // this host. If a proxy in front of nginx ends TLS and nginx itself speaks
+    // HTTP, set $scheme = 'http' and $port = 80 here.
+    $scheme = $p['scheme'] ?? 'https';
+    $port   = $p['port'] ?? ( 'http' === $scheme ? 80 : 443 );
+    $ch     = curl_init( "$scheme://{$p['host']}:$port$path" );
+    curl_setopt_array( $ch, array(
+        CURLOPT_CUSTOMREQUEST  => $method,
+        CURLOPT_RESOLVE        => array( "{$p['host']}:$port:127.0.0.1" ),
+        CURLOPT_SSL_VERIFYPEER => false, // loopback: an origin certificate
+        CURLOPT_SSL_VERIFYHOST => 0,     // need not be publicly trusted
+        CURLOPT_PROXY          => '',
+        CURLOPT_PATH_AS_IS     => true,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT        => 5,
+    ) );
+    $body   = curl_exec( $ch );
+    $status = curl_getinfo( $ch, CURLINFO_RESPONSE_CODE );
+    if ( false === $body || $status < 200 || $status > 299 ) {
+        // Nothing was purged: the old page stays until it expires.
+        error_log( "cache-turbo: $method {$p['host']} failed: " . ( curl_error( $ch ) ?: "HTTP $status" ) );
+    }
+}
+
+function cache_turbo_purge_all() {
+    $p = wp_parse_url( home_url() );
+    cache_turbo_request( 'POST', $p['scheme'] . '://' . $p['host']
+        . ( isset( $p['port'] ) ? ':' . $p['port'] : '' ) . '/_cache?all=1' );
+}
+
 add_action( 'transition_post_status', function ( $new, $old, $post ) {
     if ( $new !== 'publish' && $old !== 'publish' ) {
         return;
     }
-    // The admin endpoint hashes ?key= verbatim -- it must equal the full
-    // cache key (host + original request URI), not just the path.
-    $permalink = get_permalink( $post );
-    $key = wp_parse_url( $permalink, PHP_URL_HOST ) . wp_parse_url( $permalink, PHP_URL_PATH );
-    wp_remote_post( 'http://127.0.0.1/_cache?key=' . rawurlencode( $key ) );
+    // The URL of the page while published: WordPress gives a draft another
+    // one and adds "__trashed" to the name of a trashed post. After a change
+    // of the slug, the copy under the old URL stays until it expires.
+    $shown              = clone $post;
+    $shown->post_status = 'publish';
+    if ( 'trash' === $post->post_status ) {
+        // A long slug is cut before the suffix; WordPress keeps the old one here.
+        $shown->post_name = get_post_meta( $post->ID, '_wp_desired_post_slug', true )
+            ?: preg_replace( '/__trashed(-\d+)?$/', '', $shown->post_name );
+    }
+    cache_turbo_request( 'PURGE', get_permalink( $shown ) );
     // Also purge the front page / relevant archive if this post appears there.
-    $front_key = wp_parse_url( home_url( '/' ), PHP_URL_HOST ) . '/';
-    wp_remote_post( 'http://127.0.0.1/_cache?key=' . rawurlencode( $front_key ) );
+    cache_turbo_request( 'PURGE', home_url( '/' ) );
 }, 10, 3 );
 
 // Optional: piggyback on WP Rocket's own full-clear event so "Clear cache"
 // in wp-admin also flushes cache-turbo's zone.
-add_action( 'after_rocket_clean_domain', function () {
-    wp_remote_post( 'http://127.0.0.1/_cache?all=1' );
-} );
+add_action( 'after_rocket_clean_domain', 'cache_turbo_purge_all', 10, 0 );
 ```
 
-Same key mechanics as [`wordpress.md` → Purging on
+The hook needs PHP's curl extension. It sends `PURGE` to the page's own URL, so the vhost above has to accept
+it (`cache_turbo_purge on`, limited to `127.0.0.1`, and the `PURGE` rewrite).
+`PURGE` removes the copy stored for that exact host, path and query as a visitor
+without cookies gets it. Do not use `POST /_cache?key=` with an encoded key:
+`key=` is not URL-decoded and ends at the first `&`.
+
+As in [`wordpress.md` → Purging on
 publish](wordpress.md#purging-on-publish): a 60s TTL means this is a
 nice-to-have for instant visibility, not a correctness requirement.
 

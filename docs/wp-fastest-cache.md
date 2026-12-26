@@ -120,6 +120,12 @@ http {
         root /var/www/wordpress;
         index index.php;
 
+        # The purge hook sends PURGE for a page's own URL. Send it straight to
+        # the front controller: the $uri/ step below answers 405 for "/".
+        if ($request_method = PURGE) {
+            rewrite ^ /index.php last;
+        }
+
         location / {
             try_files $uri $uri/ /index.php?$args;
         }
@@ -129,6 +135,14 @@ http {
             cache_turbo_backend       wordpress;
             # Preserve the original URL after try_files redirects to index.php.
             cache_turbo_key           $host$request_uri;
+
+            # PURGE from this host only. Behind a proxy on this host, set up
+            # realip first, or every visitor counts as 127.0.0.1.
+            cache_turbo_purge         on;
+            limit_except GET POST PUT DELETE OPTIONS PATCH {
+                allow 127.0.0.1;
+                deny  all;
+            }
 
             cache_turbo_valid         60s;
             cache_turbo_valid         404 410 1m;   # negative caching
@@ -149,7 +163,7 @@ http {
         }
 
         location = /_cache {
-            cache_turbo_admin on;
+            cache_turbo_admin ct;
             allow 127.0.0.1;
             deny  all;
         }
@@ -178,21 +192,71 @@ HTML caching disabled, but it purges *its own* (now-empty) disk cache, not
 cache-turbo's. Add cache-turbo's own purge alongside it in a mu-plugin:
 
 ```php
-add_action( 'transition_post_status', function ( $new_status, $old_status, $post ) {
-    if ( $new_status !== 'publish' ) {
+// Send a request for one of the site's own URLs to the nginx on this host.
+// For PURGE, cache-turbo builds the key from that request, so nothing in the
+// path or query has to be escaped into an argument.
+function cache_turbo_request( $method, $url ) {
+    $p = wp_parse_url( $url );
+    if ( empty( $p['host'] ) ) {
         return;
     }
-    // The admin endpoint hashes ?key= verbatim -- it must equal the full
-    // cache key (host + original request URI), not the scheme+host+path
-    // that get_permalink() returns.
-    $key = preg_replace( '#^https?://#', '', get_permalink( $post ) );
-    wp_remote_post( 'http://127.0.0.1/_cache?key=' . rawurlencode( $key ) );
+    // A browser also sends an apostrophe in the query as %27.
+    $path = ( $p['path'] ?? '/' ) . ( isset( $p['query'] ) ? '?' . str_replace( "'", '%27', $p['query'] ) : '' );
+    // Percent-encode spaces, " < > and non-ASCII bytes, as a browser sends them.
+    $path = preg_replace_callback( '/[^\x21\x23-\x3b\x3d\x3f-\x7e]+/', function ( $m ) {
+        return rawurlencode( $m[0] );
+    }, $path );
+    // Ask for the site by name, so TLS picks its server block, but connect to
+    // this host. If a proxy in front of nginx ends TLS and nginx itself speaks
+    // HTTP, set $scheme = 'http' and $port = 80 here.
+    $scheme = $p['scheme'] ?? 'https';
+    $port   = $p['port'] ?? ( 'http' === $scheme ? 80 : 443 );
+    $ch     = curl_init( "$scheme://{$p['host']}:$port$path" );
+    curl_setopt_array( $ch, array(
+        CURLOPT_CUSTOMREQUEST  => $method,
+        CURLOPT_RESOLVE        => array( "{$p['host']}:$port:127.0.0.1" ),
+        CURLOPT_SSL_VERIFYPEER => false, // loopback: an origin certificate
+        CURLOPT_SSL_VERIFYHOST => 0,     // need not be publicly trusted
+        CURLOPT_PROXY          => '',
+        CURLOPT_PATH_AS_IS     => true,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT        => 5,
+    ) );
+    $body   = curl_exec( $ch );
+    $status = curl_getinfo( $ch, CURLINFO_RESPONSE_CODE );
+    if ( false === $body || $status < 200 || $status > 299 ) {
+        // Nothing was purged: the old page stays until it expires.
+        error_log( "cache-turbo: $method {$p['host']} failed: " . ( curl_error( $ch ) ?: "HTTP $status" ) );
+    }
+}
+
+add_action( 'transition_post_status', function ( $new_status, $old_status, $post ) {
+    if ( $new_status !== 'publish' && $old_status !== 'publish' ) {
+        return;
+    }
+    // The URL of the page while published: WordPress gives a draft another
+    // one and adds "__trashed" to the name of a trashed post. After a change
+    // of the slug, the copy under the old URL stays until it expires.
+    $shown              = clone $post;
+    $shown->post_status = 'publish';
+    if ( 'trash' === $post->post_status ) {
+        // A long slug is cut before the suffix; WordPress keeps the old one here.
+        $shown->post_name = get_post_meta( $post->ID, '_wp_desired_post_slug', true )
+            ?: preg_replace( '/__trashed(-\d+)?$/', '', $shown->post_name );
+    }
+    cache_turbo_request( 'PURGE', get_permalink( $shown ) );
 }, 10, 3 );
 ```
 
+The hook needs PHP's curl extension. It sends `PURGE` to the page's own URL, so the vhost above has to accept
+it (`cache_turbo_purge on`, limited to `127.0.0.1`, and the `PURGE` rewrite).
+`PURGE` removes the copy stored for that exact host, path and query as a visitor
+without cookies gets it. Do not use `POST /_cache?key=` with an encoded key:
+`key=` is not URL-decoded and ends at the first `&`.
+
 ```bash
-curl -X POST 'http://127.0.0.1/_cache?key=example.com/blog/my-post/'
-curl -X POST 'http://127.0.0.1/_cache?all=1'          # after a theme/minify-settings change
+curl -k --noproxy '*' --resolve example.com:443:127.0.0.1 -X PURGE 'https://example.com/blog/my-post/'
+curl -k --noproxy '*' --resolve example.com:443:127.0.0.1 -X POST 'https://example.com/_cache?all=1'   # after a theme/minify-settings change
 ```
 
 As with stock WordPress, also purge the front page, relevant category

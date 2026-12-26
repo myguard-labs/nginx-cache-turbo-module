@@ -124,15 +124,16 @@ import test_runtime_base as base
 # The purge generation tests: 847 -> 860 and 517 -> 520.
 # The breaker and answers that error_page takes add 8 tests: 860 -> 868 and 520 -> 528.
 # CT1222W-ADMIN-REPLIES adds the reply table tests and the first-page UNLINK test: 868 -> 871 and 528 -> 528.
+# The guide purge test: 871 -> 872 and 528 -> 529.
 ROSTER = {
-    "count": 871,
-    "sha256": "b25eb4f1008904a2a428bf8f3caf21ca3a63fb64ff3b456c9628b91bbc69b757",
+    "count": 872,
+    "sha256": "4c059b12a0ec34664baf35d271ac3b652333aed9904e21b8bbbef7451ad064bc",
 }
-# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-528, the prefix before
+# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-529, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.
 ROSTER_PR = {
-    "count": 528,
-    "sha256": "1dfa7c0e2e142b5e18f08c3d1f293c92237769f55a27240f8b27e773f1fe5570",
+    "count": 529,
+    "sha256": "fe88db398114994c992c4dac985d50533a349cbc14e299564ac79ba7a826307a",
 }
 ROSTERS = {"full": ROSTER, "pr": ROSTER_PR}
 
