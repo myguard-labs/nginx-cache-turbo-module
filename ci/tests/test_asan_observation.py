@@ -125,9 +125,10 @@ import test_runtime_base as base
 # The breaker and answers that error_page takes add 8 tests: 860 -> 868 and 520 -> 528.
 # CT1222W-ADMIN-REPLIES adds the reply table tests and the first-page UNLINK test: 868 -> 871 and 528 -> 528.
 # The guide purge test: 871 -> 872 and 528 -> 529.
+# The nested "off" and repeat tests: 872 -> 879.
 ROSTER = {
-    "count": 872,
-    "sha256": "4c059b12a0ec34664baf35d271ac3b652333aed9904e21b8bbbef7451ad064bc",
+    "count": 879,
+    "sha256": "98d03015d190a5d664d53ff02fb86292a41a3618c6bc714e7b58491c6b8468e1",
 }
 # CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-529, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.

@@ -542,6 +542,27 @@ ngx_http_cache_turbo_redis_conf(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     value = cf->args->elts;
     arg1 = value[1];
 
+    if (clcf->redis_off) {
+        return "is duplicate";
+    }
+
+    /* "off": no inherited Redis here (see merge_l2_backend); an inherited or
+     * own memcached backend stays. */
+    if (ngx_strcmp(arg1.data, "off") == 0) {
+        if (clcf->redis_enable == 1 && clcf->memcached != 1) {
+            return "is duplicate";
+        }
+
+        if (cf->args->nelts > 2) {
+            return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
+                "\"%V\": \"off\" cannot be combined with other values",
+                &cmd->name);
+        }
+
+        clcf->redis_off = 1;
+        return NGX_CONF_OK;
+    }
+
     if (clcf->memcached == 1) {
         return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
             "cache_turbo_redis: an L2 backend (cache_turbo_memcached) is already "
@@ -1452,6 +1473,14 @@ ngx_http_cache_turbo_merge_l2_backend(ngx_conf_t *cf,
     ngx_http_cache_turbo_loc_conf_t *conf,
     ngx_http_cache_turbo_loc_conf_t *prev)
 {
+    /* "cache_turbo_redis off": set before the merges below, so that neither
+     * this block nor its children take the parent's Redis. */
+    if (conf->redis_off && conf->redis_addr.sockaddr == NULL
+        && prev->memcached != 1)
+    {
+        conf->redis_enable = 0;
+    }
+
     ngx_http_cache_turbo_merge_l2_connknobs(conf, prev);
     ngx_http_cache_turbo_merge_l2_backend_identity(conf, prev);
 
@@ -2703,6 +2732,10 @@ ngx_http_cache_turbo(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     value = cf->args->elts;
 
+    if (clcf->enable != NGX_CONF_UNSET) {
+        return "is duplicate";
+    }
+
     if (ngx_strcmp(value[1].data, "off") == 0) {
         /* warn, not fail: the extra word has always been ignored */
         if (cf->args->nelts > 2) {
@@ -3121,6 +3154,10 @@ ngx_http_cache_turbo_key(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     value = cf->args->elts;
 
+    if (clcf->key != NULL) {
+        return "is duplicate";
+    }
+
     clcf->key = ngx_palloc(cf->pool, sizeof(ngx_http_complex_value_t));
     if (clcf->key == NULL) {
         return NGX_CONF_ERROR;
@@ -3188,6 +3225,10 @@ ngx_http_cache_turbo_valid_conf(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     }
 
     if (cf->args->nelts == 2) {
+        if (clcf->valid_raw != NGX_CONF_UNSET) {
+            return "is duplicate";
+        }
+
         clcf->valid_raw = valid;           /* default / 200 TTL */
         return NGX_CONF_OK;
     }
@@ -3262,6 +3303,10 @@ ngx_http_cache_turbo_tag(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     value = cf->args->elts;
 
+    if (clcf->tag != NULL) {
+        return "is duplicate";
+    }
+
     clcf->tag = ngx_palloc(cf->pool, sizeof(ngx_http_complex_value_t));
     if (clcf->tag == NULL) {
         return NGX_CONF_ERROR;
@@ -3281,6 +3326,43 @@ ngx_http_cache_turbo_tag(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
 
 /*
+ * "off" as the only value of a list directive: this block has no list of its
+ * own and takes none from the parent (NULL; UNSET_PTR still means inherit).
+ * NGX_HTTP_CACHE_TURBO_PARAM_NOMATCH: no "off", go on and add the values.
+ */
+static char *
+ngx_http_cache_turbo_list_off(ngx_conf_t *cf, ngx_command_t *cmd,
+    ngx_array_t **list)
+{
+    ngx_str_t   *value = cf->args->elts;
+    ngx_uint_t   i, off = 0;
+
+    for (i = 1; i < cf->args->nelts; i++) {
+        if (ngx_strcmp(value[i].data, "off") == 0) {
+            off = 1;
+        }
+    }
+
+    if (off && cf->args->nelts == 2) {
+        if (*list == NULL) {
+            return "is duplicate";
+        }
+
+        if (*list == NGX_CONF_UNSET_PTR) {
+            *list = NULL;
+            return NGX_CONF_OK;
+        }
+
+    } else if (!off && *list != NULL) {
+        return NGX_HTTP_CACHE_TURBO_PARAM_NOMATCH;
+    }
+
+    return NGX_HTTP_CACHE_TURBO_CONF_ERROR(NGX_LOG_EMERG, cf, 0,
+        "\"%V\": \"off\" cannot be combined with other values", &cmd->name);
+}
+
+
+/*
  * cache_turbo_require_header <name>: the explicit upstream store opt-in.
  * A plain header NAME, not a complex value -- the module reads the RESPONSE
  * header of that name, and a $variable here would be evaluated against the
@@ -3295,8 +3377,14 @@ ngx_http_cache_turbo_require_header(ngx_conf_t *cf, ngx_command_t *cmd,
     ngx_str_t  *value = cf->args->elts;
     ngx_uint_t  i;
 
-    if (clcf->require_header.len) {
+    if (clcf->require_header.data) {
         return "is duplicate";
+    }
+
+    /* Empty and not NULL: no gate here, and none inherited. */
+    if (ngx_strcmp(value[1].data, "off") == 0) {
+        ngx_str_set(&clcf->require_header, "");
+        return NGX_CONF_OK;
     }
 
     if (value[1].len == 0) {
@@ -3426,8 +3514,8 @@ ngx_http_cache_turbo_stale_mult(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 }
 
 
-/* cache_turbo_beta N, x1000. 0 and huge values load, so they warn and do not
- * fail. The cap keeps elapsed_frac(<<20) * beta inside 64 bits in
+/* cache_turbo_beta N, x1000. Values under 10 and huge values load, so they
+ * warn and do not fail. The cap keeps elapsed_frac(<<20) * beta inside 64 bits in
  * ngx_http_cache_turbo_should_refresh(). */
 #define NGX_HTTP_CACHE_TURBO_BETA_CONF_MAX  1000000000
 
@@ -3446,6 +3534,11 @@ ngx_http_cache_turbo_beta(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
             "cache_turbo_beta 0 does not turn early refresh off: 10 (0.01) "
             "is used");
+
+    } else if (clcf->beta_raw < 10) {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+            "cache_turbo_beta %i is below the accepted range 10..%d: 10 is "
+            "used", clcf->beta_raw, NGX_HTTP_CACHE_TURBO_BETA_CONF_MAX);
 
     } else if (clcf->beta_raw > NGX_HTTP_CACHE_TURBO_BETA_CONF_MAX) {
         ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
@@ -4365,6 +4458,10 @@ ngx_http_cache_turbo_preset(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     ngx_str_t  *value = cf->args->elts;
 
+    if (clcf->preset != NGX_CONF_UNSET) {
+        return "is duplicate";
+    }
+
     if (ngx_strcmp(value[1].data, "conservative") == 0) {
         clcf->preset = NGX_HTTP_CACHE_TURBO_PRESET_CONSERVATIVE;
 
@@ -4399,6 +4496,10 @@ ngx_http_cache_turbo_admin(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     ngx_http_core_loc_conf_t  *core;
 
     value = cf->args->elts;
+
+    if (clcf->admin_zone != NULL) {
+        return "is duplicate";
+    }
 
     clcf->admin_zone = ngx_shared_memory_add(cf, &value[1], 0,
                                              &ngx_http_cache_turbo_module);
@@ -4476,6 +4577,12 @@ ngx_http_cache_turbo_normalize_strip(ngx_conf_t *cf, ngx_command_t *cmd,
     ngx_http_cache_turbo_loc_conf_t  *clcf = conf;
     ngx_str_t                        *value, *s;
     ngx_uint_t                        i;
+    char                             *rc;
+
+    rc = ngx_http_cache_turbo_list_off(cf, cmd, &clcf->normalize_strip);
+    if (rc != NGX_HTTP_CACHE_TURBO_PARAM_NOMATCH) {
+        return rc;
+    }
 
     if (clcf->normalize_strip == NGX_CONF_UNSET_PTR) {
         clcf->normalize_strip = ngx_array_create(cf->pool, 8,
@@ -4515,6 +4622,10 @@ ngx_http_cache_turbo_normalize_vary(ngx_conf_t *cf, ngx_command_t *cmd,
     ngx_str_t                        *value;
     ngx_uint_t                        i;
     ngx_int_t                         vary = 0;
+
+    if (clcf->normalize_vary != NGX_CONF_UNSET) {
+        return "is duplicate";
+    }
 
     value = cf->args->elts;
     for (i = 1; i < cf->args->nelts; i++) {
@@ -4562,8 +4673,14 @@ ngx_http_cache_turbo_vary_ignore(ngx_conf_t *cf, ngx_command_t *cmd,
     ngx_http_cache_turbo_loc_conf_t  *clcf = conf;
     ngx_str_t                        *value, *s;
     ngx_uint_t                        i;
+    char                             *rc;
 
-    if (clcf->vary_ignore == NULL || clcf->vary_ignore == NGX_CONF_UNSET_PTR) {
+    rc = ngx_http_cache_turbo_list_off(cf, cmd, &clcf->vary_ignore);
+    if (rc != NGX_HTTP_CACHE_TURBO_PARAM_NOMATCH) {
+        return rc;
+    }
+
+    if (clcf->vary_ignore == NGX_CONF_UNSET_PTR) {
         clcf->vary_ignore = ngx_array_create(cf->pool, 4, sizeof(ngx_str_t));
         if (clcf->vary_ignore == NULL) {
             return NGX_CONF_ERROR;
@@ -4783,6 +4900,12 @@ ngx_http_cache_turbo_key_cookie_conf(ngx_conf_t *cf, ngx_command_t *cmd,
     ngx_http_cache_turbo_loc_conf_t  *clcf = conf;
     ngx_str_t                        *value, *s;
     ngx_uint_t                        i;
+    char                             *rc;
+
+    rc = ngx_http_cache_turbo_list_off(cf, cmd, &clcf->key_cookies);
+    if (rc != NGX_HTTP_CACHE_TURBO_PARAM_NOMATCH) {
+        return rc;
+    }
 
     if (clcf->key_cookies == NGX_CONF_UNSET_PTR) {
         clcf->key_cookies = ngx_array_create(cf->pool, 4, sizeof(ngx_str_t));

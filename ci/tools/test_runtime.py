@@ -704,6 +704,12 @@ def run_all(ng: Nginx, origin: Origin,
         test_stale_mult_directive_beats_preset(ng, origin)
         test_stale_mult_rejects_out_of_range(ng)
         test_conf_setting_checks(ng)
+        test_conf_off_and_repeats(ng)
+        test_nested_off_require_header(ng)
+        test_nested_off_key_cookie(ng)
+        test_nested_off_normalize_strip(ng)
+        test_nested_off_vary_ignore(ng)
+        test_nested_redis_off_keeps_memcached(ng, origin)
         test_preset_micro_default_ttl(ng, origin)
         test_invalid_preset_name(ng)
         test_autotune_force_requires_post_action(ng, origin)
@@ -716,6 +722,7 @@ def run_all(ng: Nginx, origin: Origin,
         if redis is not None:
             test_refresh_refused_gives_redis_lock_back(ng, redis)
             test_l2_write_through(ng, origin, redis)
+            test_nested_off_redis(ng, redis)
             test_l2_abort_fixture_parks(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
             test_l2_abort_redis_get_http1_rst_before(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF
             test_l2_abort_redis_get_http1_rst_after(ng, origin, redis)  # CT-RESUME-FINALIZE-UAF

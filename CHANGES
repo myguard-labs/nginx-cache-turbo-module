@@ -1,5 +1,18 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Feature: a nested block can switch off cache_turbo_require_header,
+       cache_turbo_key_cookie, cache_turbo_normalize_strip, cache_turbo_vary_ignore
+       and cache_turbo_redis with "off" as the only value. Before, "off" was read as
+       a header, cookie, argument or host name; a setup that used that name
+       now behaves differently. "off" together with other values is an error.
+
+    *) Change: cache_turbo, cache_turbo_key, cache_turbo_tag, cache_turbo_preset,
+       cache_turbo_normalize_vary, cache_turbo_admin and cache_turbo_valid without
+       status codes are refused when given twice in one block ("is duplicate").
+       Before, the last one was used.
+
+    *) Change: cache_turbo_beta 1 to 9 still counts as 10 and now warns at nginx -t.
+
     *) Documentation: the purge hooks in the Hummingbird, W3 Total Cache, WP
        Fastest Cache and WP Rocket guides sent an encoded key to
        "/_cache?key=", which matches no page, so nothing was purged. If you

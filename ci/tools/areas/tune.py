@@ -1483,7 +1483,7 @@ def test_conf_setting_checks(ng: Nginx) -> None:
         check(f"{name} 5ms;", 1, "bad value")
         check(f"{name} -1;", 1, "bad value")
 
-    check("cache_turbo_beta 1;", 0, None)
+    check("cache_turbo_beta 1;", 0, "below the accepted range")
     check("cache_turbo_beta 1000000000;", 0, None)
     check("cache_turbo_beta 0;", 0, "does not turn early refresh off")
     check("cache_turbo_beta 1000000001;", 0, "too large")
@@ -1556,6 +1556,141 @@ def test_preset_micro_default_ttl(ng: Nginx, origin: Origin) -> None:
         ("micro (default valid 1s, stale_mult=2) should hard-expire by t=3s and "
          f"MISS; a >=30s default would still HIT. Got X-Cache={hc.get('x-cache')}")
     drain_origin(origin)       # settle any async bg refresh before the next test
+
+
+def test_conf_off_and_repeats(ng: Nginx) -> None:
+    """"off" alone switches a setting off and is not mixed with values; a
+    single-value directive given twice is refused; lists still add."""
+    def check(lines: str, rc: int, say: str | None = None) -> None:
+        r = _conf_check(
+            ng, f"location / {{ cache_turbo ck; {lines} return 204; }}")
+        assert (r.returncode == 0) == (rc == 0), f"{lines}: {r.stdout}"
+        if say is None:
+            assert "[warn]" not in r.stdout, f"{lines}: {r.stdout}"
+        else:
+            level = "[warn]" if rc == 0 else "[emerg]"
+            assert any(level in ln and say in ln
+                       for ln in r.stdout.splitlines()), f"{lines}: {r.stdout}"
+
+    mixed = "cannot be combined"
+    twice = "is duplicate"
+    for name in ("key_cookie", "normalize_strip", "vary_ignore"):
+        d = f"cache_turbo_{name}"
+        check(f"{d} off;", 0)
+        check(f"{d} a; {d} b;", 0)
+        check(f"{d} Off a;", 0)      # "Off" is a name, not the switch
+        for bad in (f"{d} off a;", f"{d} a off;", f"{d} off off;",
+                    f"{d} a; {d} off;", f"{d} off; {d} a;"):
+            check(bad, 1, mixed)
+        check(f"{d} off; {d} off;", 1, twice)
+
+    d = "cache_turbo_require_header"
+    check(f"{d} off;", 0)
+    for bad in (f"{d} off; {d} off;", f"{d} off; {d} X-A;",
+                f"{d} X-A; {d} off;", f"{d} X-A; {d} X-A;"):
+        check(bad, 1, twice)
+
+    d = "cache_turbo_redis"
+    check(f"{d} off;", 0)
+    check(f"{d} off; cache_turbo_memcached 127.0.0.1:1;", 0)
+    check(f"cache_turbo_memcached 127.0.0.1:1; {d} off;", 0)
+    check(f"{d} off prefix=x:;", 1, mixed)
+    for bad in (f"{d} off; {d} off;", f"{d} off; {d} 127.0.0.1:1;",
+                f"{d} 127.0.0.1:1; {d} off;"):
+        check(bad, 1, twice)
+
+    for bad in ("cache_turbo ck;", "cache_turbo off;",
+                "cache_turbo_key $uri; cache_turbo_key $uri;",
+                "cache_turbo_tag a; cache_turbo_tag b;",
+                "cache_turbo_preset micro; cache_turbo_preset micro;",
+                "cache_turbo_normalize_vary encoding; "
+                "cache_turbo_normalize_vary device;",
+                "cache_turbo_valid 10s; cache_turbo_valid 20s;"):
+        check(bad, 1, twice)
+    check("cache_turbo_valid 200 10s; cache_turbo_valid 404 5s; "
+          "cache_turbo_valid 20s;", 0)
+    check("cache_turbo_admin ck; cache_turbo_admin ck;", 1, twice)
+
+    low = "accepted range 10..1000000000"
+    check("cache_turbo_beta 1;", 0, low)
+    check("cache_turbo_beta 9;", 0, low)
+    check("cache_turbo_beta 10;", 0)
+
+
+def test_nested_off_require_header(ng: Nginx) -> None:
+    """The nested block stores without the parent's opt-in header."""
+    for path, want in (("/gql/noff", "MISS"), ("/gql/off/x", "HIT")):
+        fetch(ng.port, path)
+        _, _, h = fetch(ng.port, path)
+        assert h.get("x-ct-status") == want, f"{path}: {h}"
+
+
+def test_nested_off_key_cookie(ng: Nginx) -> None:
+    """With the list off two cookie values share one entry; a nested block
+    that names nothing still keys on the parent's cookie."""
+    for path, shared in (("/kc/off/n", True), ("/kc/keep/n", False),
+                         ("/kc/noff", False)):
+        _, b1, _ = fetch(ng.port, path, headers={"Cookie": "seg=a"})
+        _, b2, _ = fetch(ng.port, path, headers={"Cookie": "seg=b"})
+        assert (b1 == b2) == shared, f"{path}: {b1!r} {b2!r}"
+    # "off" is the switch here, not a cookie name
+    _, b1, _ = fetch(ng.port, "/kc/off/m", headers={"Cookie": "off=a"})
+    _, b2, _ = fetch(ng.port, "/kc/off/m", headers={"Cookie": "off=b"})
+    assert b1 == b2, f"a cookie named off keys the page: {b1!r} {b2!r}"
+
+
+def test_nested_off_normalize_strip(ng: Nginx) -> None:
+    """With the extra list off, "xtra" stays in the key."""
+    for path, shared in (("/nsx/n", True), ("/nsx/off/n", False)):
+        _, b1, _ = fetch(ng.port, path + "?xtra=1")
+        _, b2, _ = fetch(ng.port, path + "?xtra=2")
+        assert (b1 == b2) == shared, f"{path}: {b1!r} {b2!r}"
+    # "off" is the switch here, not an argument name
+    _, b1, _ = fetch(ng.port, "/nsx/off/m?off=1")
+    _, b2, _ = fetch(ng.port, "/nsx/off/m?off=2")
+    assert b1 != b2, f"an argument named off is stripped: {b1!r} {b2!r}"
+
+
+def test_nested_off_vary_ignore(ng: Nginx) -> None:
+    """With the list off, "Vary: Accept" refuses the store again."""
+    for path, shared in (("/avi/noff?v=acc", True),
+                         ("/avi/off/n?v=acc", False)):
+        _, b1, _ = fetch(ng.port, path)
+        _, b2, _ = fetch(ng.port, path)
+        assert (b1 == b2) == shared, f"{path}: {b1!r} {b2!r}"
+
+
+def test_nested_off_redis(ng: Nginx, redis: RedisServer) -> None:
+    """The nested block writes nothing to the parent's Redis."""
+    kept, off = l2_key("/l2off/on"), l2_key("/l2off/off/x")
+    redis.cli("DEL", kept, off)
+    fetch(ng.port, "/l2off/off/x")
+    fetch(ng.port, "/l2off/on")
+    assert wait_for(lambda: redis.cli("EXISTS", kept) == "1"), "no L2 write"
+    # The writes do not wait for each other: give a late one a second to show.
+    assert not wait_for(lambda: redis.cli("EXISTS", off) == "1", timeout=1.0), (
+        "nested block wrote to L2")
+    assert redis.cli("EXISTS", off) == "0", "no answer from Redis"
+    _, _, h = fetch(ng.port, "/l2off/off/x")
+    assert h.get("x-cache") == "HIT", f"L1 only block lost its L1: {h}"
+
+
+def test_nested_redis_off_keeps_memcached(ng: Nginx, origin: Origin) -> None:
+    """"cache_turbo_redis off" leaves an inherited memcached backend."""
+    if ng.memcached_port is None:
+        print("nested redis off: SKIPPED (no memcached)")
+        return
+    key = l2_key("/mc/noredis/x", "mc:")
+
+    def stored() -> bool:
+        with socket.create_connection(("127.0.0.1", ng.memcached_port),
+                                      timeout=2) as c:
+            c.sendall(f"get {key}\r\n".encode())
+            with c.makefile("rb") as reply:
+                return reply.readline(256).startswith(b"VALUE ")
+
+    fetch(ng.port, "/mc/noredis/x")
+    assert wait_for(stored), "inherited memcached was not written"
 
 
 def test_invalid_preset_name(ng: Nginx) -> None:

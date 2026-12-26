@@ -2523,6 +2523,7 @@ typedef struct {
      * only on an L1 miss (sync GET) and on store (async write-through); it is
      * never on the L1-hit hot path. */
     ngx_flag_t               redis_enable; /* cache_turbo_redis configured     */
+    unsigned                 redis_off:1;  /* "cache_turbo_redis off" */
     ngx_addr_t               redis_addr;   /* resolved host:port               */
     ngx_str_t                redis_prefix; /* key prefix, default "ct:"        */
     ngx_msec_t               redis_timeout;/* connect/read timeout             */
