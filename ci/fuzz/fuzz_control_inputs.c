@@ -48,9 +48,14 @@
  *     reference (cursor == end of value unless the count cap stopped it).
  *   warm: every subrequest call (decoded path, "?query" args, raw span)
  *     equals the reference; the number of successful subrequests never exceeds
- *     warm_max; the reply reports exactly that count; a failing pool returns
- *     500 with no reply; every decoded path is absolute, NUL-free and has no
- *     ".." segment, every raw span has no byte <= 0x20 or 0x7f.
+ *     warm_max; a failing pool returns 500 with no reply; every decoded path is
+ *     absolute, NUL-free and has no ".." segment, every raw span has no byte
+ *     <= 0x20 or 0x7f.
+ *   warm reply (docs/admin-stats-contract.md), compared as whole text: it is
+ *     {"warmed":N} when every entry was warmed, else it adds "skipped" (the
+ *     entries read and not warmed; an empty entry or a lone CR is no entry),
+ *     "truncated" (warm_max stopped the reading with something other than
+ *     separators left) and "complete":false.
  *   warm_file_finish: a list with any '\n'-delimited line over
  *     WARM_LINE_MAX_LEN gets the 500 error reply and fires nothing; otherwise
  *     it equals warm() with split_commas = 0.
@@ -336,6 +341,8 @@ typedef struct {
     ref_call_t  *calls;
     size_t       ncalls, cap;
     size_t       succ;
+    size_t       skipped;       /* entries read but not warmed */
+    int          truncated;     /* entries left unread at the warm_max cap */
     int          alloc_failed;
 } ref_warm_t;
 
@@ -414,6 +421,7 @@ ref_warm(const u_char *v, size_t n, size_t warm_max, unsigned pattern,
     size_t fail_at, int split_commas, ref_warm_t *out)
 {
     size_t  pos = 0, e, ulen, rend, qpos, plen, nreq = 0, calls = 0, k;
+    size_t  before;
     u_char *dec;
     int     dl;
 
@@ -423,6 +431,7 @@ ref_warm(const u_char *v, size_t n, size_t warm_max, unsigned pattern,
         while (e < n && v[e] != '\n' && !(split_commas && v[e] == ',')) {
             e++;
         }
+        before = out->succ;
         if (e > pos) {
             ulen = e - pos;
             rend = e;
@@ -475,11 +484,21 @@ ref_warm(const u_char *v, size_t n, size_t warm_max, unsigned pattern,
                     free(dec);
                 }
             }
+            /* a lone CR is a blank CRLF line, not an entry */
+            if (out->succ == before && !(e - pos == 1 && v[pos] == '\r')) {
+                out->skipped++;
+            }
         }
         if (e >= n) {
+            pos = n;
             break;
         }
         pos = e + 1;
+    }
+    for (k = pos; k < n; k++) {         /* what the cap left unread */
+        if (v[k] != '\n' && v[k] != '\r' && !(split_commas && v[k] == ',')) {
+            out->truncated = 1;
+        }
     }
     if (nreq++ >= fail_at) {            /* the reply buffer */
         out->alloc_failed = 1;
@@ -511,15 +530,24 @@ check_warm_result(const u_char *v, size_t n, size_t warm_max, ngx_int_t rc,
     const ref_warm_t *w)
 {
     size_t  i;
-    char    want[64];
+    char    want[128];
 
     if (w->alloc_failed) {
         if (rc != NGX_HTTP_INTERNAL_SERVER_ERROR || ngx_fuzz_replies != 0) {
             FAIL("a failing pool must return 500 with no reply");
         }
     } else {
-        (void) snprintf(want, sizeof(want), "{\"warmed\":%lu}\n",
-                 (unsigned long) w->succ);
+        if (w->skipped == 0 && !w->truncated) {
+            (void) snprintf(want, sizeof(want), "{\"warmed\":%lu}\n",
+                            (unsigned long) w->succ);
+        } else {
+            (void) snprintf(want, sizeof(want),
+                            "{\"warmed\":%lu,\"skipped\":%lu,"
+                            "\"truncated\":%s,\"complete\":false}\n",
+                            (unsigned long) w->succ,
+                            (unsigned long) w->skipped,
+                            w->truncated ? "true" : "false");
+        }
         if (w->succ > warm_max) {
             FAIL("reference exceeded warm_max (model bug)");
         }
@@ -527,7 +555,7 @@ check_warm_result(const u_char *v, size_t n, size_t warm_max, ngx_int_t rc,
             || rc != NGX_HTTP_OK
             || strcmp(ngx_fuzz_reply_body, want) != 0)
         {
-            FAIL("warm reply differs from the reference count");
+            FAIL("warm reply differs from the reference");
         }
     }
 
@@ -624,7 +652,9 @@ check_warm(const uint8_t *in, size_t n, size_t warm_max, unsigned pattern,
     if (too_long) {
         if (rc != NGX_HTTP_INTERNAL_SERVER_ERROR || ngx_fuzz_replies != 1
             || ngx_fuzz_reply_status != NGX_HTTP_INTERNAL_SERVER_ERROR
-            || strncmp(ngx_fuzz_reply_body, "{\"error\"", 8) != 0
+            || strcmp(ngx_fuzz_reply_body,
+                      "{\"error\":\"warm url_file: a line exceeds the "
+                      "length limit\",\"complete\":false}\n") != 0
             || ngx_fuzz_ncalls != 0)
         {
             FAIL("warm_file_finish accepted an over-long line");
