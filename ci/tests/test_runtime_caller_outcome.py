@@ -100,6 +100,7 @@ class CallerOutcomeTests(unittest.TestCase):
         # The purge generation tests: 847 -> 860 and 517 -> 520, without stats roots 839 -> 852.
         # The breaker and answers that error_page takes: 852 -> 860.
         # CT1222W-ADMIN-REPLIES: 860 -> 863.
+        # The guide purge test: 871 -> 872 and 528 -> 529, without stats roots 863 -> 864.
         stats_roots = (
             "test_admin_wire_contract",
             "test_admin_stats_capacity",
@@ -112,12 +113,12 @@ class CallerOutcomeTests(unittest.TestCase):
         )
         for name in stats_roots:
             self.assertEqual(full.count(name), 1, name)
-        self.assertEqual(len([name for name in full if name not in stats_roots]), 863)
-        # CI-ASAN-DEEP-SPLIT (c1274): PR ASan runs the 528-root prefix before
+        self.assertEqual(len([name for name in full if name not in stats_roots]), 864)
+        # CI-ASAN-DEEP-SPLIT (c1274): PR ASan runs the 529-root prefix before
         # run_all's `if full_roster:` block; test_l2_outcome_counters is in the
-        # moved tail, so the pr non-stats count is 528 - 7 = 521.
-        self.assertEqual(len(pr), 528)
-        self.assertEqual(len([name for name in pr if name not in stats_roots]), 521)
+        # moved tail, so the pr non-stats count is 529 - 7 = 522.
+        self.assertEqual(len(pr), 529)
+        self.assertEqual(len([name for name in pr if name not in stats_roots]), 522)
 
     def test_manifest_rejects_unsupported_inactive_branch(self):
         source = b"def run_all():\n    if redis is not None:\n        arbitrary()\n"
