@@ -8,6 +8,7 @@
 #   ngx_http_cache_turbo_digest_update    streaming update
 #   ngx_http_cache_turbo_digest_final     finalise into the 32-byte slot
 #   ngx_http_cache_turbo_digest           one-shot convenience wrapper
+#   ngx_http_cache_turbo_digest_release   free the context and the EVP_MD
 #   ngx_http_cache_turbo_put_u32          (used by place_digest)
 #   ngx_http_cache_turbo_place_same       two places are known and equal
 #   ngx_http_cache_turbo_place_digest     the place of a server or location
@@ -70,6 +71,7 @@ for fn in \
     ngx_http_cache_turbo_digest_update \
     ngx_http_cache_turbo_digest_final \
     ngx_http_cache_turbo_digest \
+    ngx_http_cache_turbo_digest_release \
     ngx_http_cache_turbo_place_same \
     ngx_http_cache_turbo_place_digest
 do

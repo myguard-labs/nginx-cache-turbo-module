@@ -240,6 +240,37 @@ test_place_digest(void)
           "a place under an unknown one is unknown");
 }
 
+/* The release leaves nothing behind, may run twice, and the next digest makes
+ * the context again. */
+static void
+test_release(void)
+{
+    u_char  out[32], want[32];
+
+    hex_to_bytes(VEC_ABC_HEX, want);
+
+    CHECK(ngx_http_cache_turbo_digest("abc", 3, out) == NGX_OK
+          && ngx_http_cache_turbo_worker_md != NULL,
+          "a digest should leave a context to release");
+
+    ngx_http_cache_turbo_digest_release(NULL);
+    CHECK(ngx_http_cache_turbo_worker_md == NULL,
+          "release must clear the context");
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined(LIBRESSL_VERSION_NUMBER)
+    CHECK(ngx_http_cache_turbo_worker_sha256 == NULL,
+          "release must clear the fetched algorithm");
+#endif
+
+    ngx_http_cache_turbo_digest_release(NULL);
+    CHECK(ngx_http_cache_turbo_worker_md == NULL,
+          "a second release must be harmless");
+
+    CHECK(ngx_http_cache_turbo_digest("abc", 3, out) == NGX_OK
+          && memcmp(out, want, 32) == 0,
+          "the digest after a release must give the same vector");
+    ngx_http_cache_turbo_digest_release(NULL);
+}
+
 int
 main(void)
 {
@@ -257,6 +288,7 @@ main(void)
                    "this OpenSSL/LibreSSL build, only the always-taken "
                    "EVP_sha256() path exists here)\n");
 #endif
+    test_release();
 
     (void) fprintf(stderr, "%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

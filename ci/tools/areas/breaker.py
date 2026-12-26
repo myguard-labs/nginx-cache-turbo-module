@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import functools
 import itertools
 import pathlib
 import re
@@ -2182,6 +2183,9 @@ def test_breaker_open_vetoes_credentialed_stale(
 
 _BO_CROWD = 20
 _BO_OPEN = 3            # seconds an open breaker waits before it probes
+# For a test that never waits for the probe: no crowd is late enough to be one.
+# The cooldown counts whole seconds, so _BO_OPEN can end after 2 seconds.
+_BO_LONG = 60
 # How the error page of A's location is made. The zone of A is bo_<form>.
 _BO_FORMS = ("one", "two", "static", "return", "url")
 
@@ -2217,7 +2221,8 @@ class _BoBackend(_XaBackend):
 
 
 def _bo_config(root: pathlib.Path, port: int, module: pathlib.Path | None,
-               backend: int, l2: str, faults: bool) -> str:
+               backend: int, l2: str, faults: bool,
+               open_for: int = _BO_OPEN) -> str:
     del l2, faults
     load = f"load_module {module};\n" if module else ""
     up = f"proxy_pass http://127.0.0.1:{backend};"
@@ -2232,7 +2237,7 @@ def _bo_config(root: pathlib.Path, port: int, module: pathlib.Path | None,
                 f"cache_turbo_breaker on; "
                 f"cache_turbo_breaker_threshold {threshold}; "
                 f"cache_turbo_breaker_window 60s; "
-                f"cache_turbo_breaker_open {_BO_OPEN}s;")
+                f"cache_turbo_breaker_open {open_for}s;")
 
     def first(form: str, target: str, more: str = "", how: str = up,
               threshold: int = 1, valid: int = 60) -> None:
@@ -2381,13 +2386,16 @@ class _BoSite:
 
 
 @contextlib.contextmanager
-def _bo_sites(ng: Nginx, *forms: str) -> Iterator[list[_BoSite]]:
-    with _xa_node(ng, "", _bo_config, _BoBackend) as (node, backend):
+def _bo_sites(ng: Nginx, *forms: str,
+              open_for: int = _BO_OPEN) -> Iterator[list[_BoSite]]:
+    config = functools.partial(_bo_config, open_for=open_for)
+    with _xa_node(ng, "", config, _BoBackend) as (node, backend):
         yield [_BoSite(node, backend, form) for form in forms]
 
 
 def _bo_probe(sites: list[_BoSite], answer: int, want: str) -> None:
-    """Open each breaker, wait, and let the probe get `answer` from A."""
+    """Open each breaker, wait, and let the probe get `answer` from A. A
+    breaker that the probe opens again refuses a crowd at once."""
     for site in sites:
         site.trip()
         site.refused("open")
@@ -2402,6 +2410,9 @@ def _bo_probe(sites: list[_BoSite], answer: int, want: str) -> None:
               f"{asked} fetches, then {state}")
         if (asked, state) != (1, want):
             wrong.append((site.form, answer, got, asked, state))
+        elif want == "open":
+            # now: the probes of the other forms would use up the cooldown
+            site.refused("after a failed probe")
     assert not wrong, f"expected 1 fetch, then {want}: {wrong}"
 
 
@@ -2414,8 +2425,6 @@ def _bo_probe_good_and_bad(sites: list[_BoSite], good: int) -> None:
         assert got[0] == 200 and site.fetches() - before == 1, \
             (site.form, "after a good probe", got)
     _bo_probe(sites, 500, "open")
-    for site in sites:
-        site.refused("after a failed probe")
     time.sleep(_BO_OPEN + 0.2)
     for site in sites:
         site.one_probe("after the second cooldown")
@@ -2482,7 +2491,7 @@ def test_breaker_error_page_counts(ng: Nginx) -> None:
     The visitor who opens it still gets his error page, the next ones do not
     reach A. They get 503, also with 503 in error_page. A request that the
     cache does not handle (POST, Authorization) does not count."""
-    with _bo_sites(ng, *_BO_FORMS) as sites:
+    with _bo_sites(ng, *_BO_FORMS, open_for=_BO_LONG) as sites:
         wrong = []
         for site in sites:
             site.backend.status[site.form] = 500
@@ -2509,7 +2518,7 @@ def test_breaker_error_page_after_more_redirects(ng: Nginx) -> None:
     when he had to wait for another visitor who was asking for the same page.
     Each backend on that way is asked once, as without a breaker. The next
     visitors are refused, and nobody is asked for them."""
-    with _bo_sites(ng, "named", "chain", "wait") as sites:
+    with _bo_sites(ng, "named", "chain", "wait", open_for=_BO_LONG) as sites:
         backend = sites[0].backend
 
         def asked(form: str) -> tuple[int, ...]:

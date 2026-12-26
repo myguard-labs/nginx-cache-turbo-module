@@ -126,9 +126,11 @@
  * so no residue carries between callers.
  *
  * Created lazily on first use rather than from an init_process hook, so a
- * digest issued before worker fork (config-time key derivation) still works.
- * Freed in exit_process; leaking it at shutdown would be harmless but shows up
- * under valgrind/ASan and the suite treats that as a failure.
+ * digest issued before worker fork (the place ids, made while the
+ * configuration is read) still works. The master frees that one when the
+ * configuration is done (a cleanup of cf->temp_pool, see conf.c): it runs no
+ * exit_process, and unloading a dynamic module drops the only pointer to it.
+ * A worker creates its own and frees it in exit_process.
  *
  * Non-static (declared `extern` in the internal header): module.c's
  * exit_process previously freed it directly; now exit_process itself lives
@@ -141,9 +143,9 @@
  * lookup) even though the algorithm never changes. Fetching the EVP_MD*
  * ONCE per worker and reusing it removes that repeated lookup from the hit
  * path. It is worker-persistent and lazily created for the identical
- * reason as the ctx: a digest can be issued before worker fork (config-time
- * key derivation), so an init_process hook would miss that call. Freed
- * alongside the ctx in exit_process. */
+ * reason as the ctx: a digest can be issued before worker fork, so an
+ * init_process hook would miss that call. Freed together with the ctx, in
+ * digest_release(). */
 EVP_MD_CTX  *ngx_http_cache_turbo_worker_md;
 
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined(LIBRESSL_VERSION_NUMBER)
@@ -285,7 +287,8 @@ ngx_http_cache_turbo_digest_final(ngx_http_cache_turbo_digest_t *d,
 
     if (d->ok && EVP_DigestFinal_ex(d->md, out, &n) == 1 && n == 32) {
         /* P6: the ctx is worker-persistent — do NOT free it here. The next
-         * digest_init() re-keys it via EVP_DigestInit_ex(); exit_process frees it. */
+         * digest_init() re-keys it via EVP_DigestInit_ex(); digest_release()
+         * frees it. */
         d->md = NULL;
         return NGX_OK;
     } else {
@@ -315,6 +318,26 @@ ngx_http_cache_turbo_digest(const void *data, size_t len, u_char out[32])
 }
 
 
+/* Free the digest ctx and the fetched algorithm of this process. The next
+ * digest_init() creates them again. Also a pool cleanup handler, hence the
+ * unused argument. */
+void
+ngx_http_cache_turbo_digest_release(void *data)
+{
+    (void) data;
+
+#if (NGX_SSL)
+    EVP_MD_CTX_free(ngx_http_cache_turbo_worker_md);
+    ngx_http_cache_turbo_worker_md = NULL;
+
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined(LIBRESSL_VERSION_NUMBER)
+    EVP_MD_free(ngx_http_cache_turbo_worker_sha256);
+    ngx_http_cache_turbo_worker_sha256 = NULL;
+#endif
+#endif
+}
+
+
 /* P6: release the worker-persistent digest ctx (see digest_init). Non-static:
  * ngx_http_cache_turbo_process_exit (crawl.c), the exit-process hook in
  * module.c's ngx_module_t, calls it. */
@@ -335,19 +358,7 @@ ngx_http_cache_turbo_exit_process(ngx_cycle_t *cycle)
     }
 #endif
 
-#if (NGX_SSL)
-    if (ngx_http_cache_turbo_worker_md != NULL) {
-        EVP_MD_CTX_free(ngx_http_cache_turbo_worker_md);
-        ngx_http_cache_turbo_worker_md = NULL;
-    }
-
-#if OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined(LIBRESSL_VERSION_NUMBER)
-    if (ngx_http_cache_turbo_worker_sha256 != NULL) {
-        EVP_MD_free(ngx_http_cache_turbo_worker_sha256);
-        ngx_http_cache_turbo_worker_sha256 = NULL;
-    }
-#endif
-#endif
+    ngx_http_cache_turbo_digest_release(NULL);
 }
 
 

@@ -1135,6 +1135,10 @@ Changes with the nginx-cache-turbo-module (unreleased)
        name and could be printed in an error message. The user name and
        password now end at the last "@" and are not printed.
 
+    *) Bugfix: the master process did not free the digest context that it made
+       while reading the configuration, and lost it when the module was
+       unloaded.
+
 
 Changes with the nginx-cache-turbo-module 1.1.0                 17 Aug 2026
 
