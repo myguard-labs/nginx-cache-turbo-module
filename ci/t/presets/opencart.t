@@ -74,7 +74,7 @@ our $HttpConfig = ct_http_config();
 # control -- a DIFFERENT preset.
 our $Config = ct_config(
     { path => '/oc/',  backend => 'opencart',
-      extra => 'cache_turbo_key $uri$is_args$args;' },
+      key => '$uri$is_args$args' },
     { path => '/gen/', backend => 'wordpress' },
 );
 

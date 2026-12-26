@@ -3442,12 +3442,14 @@ def test_zone_authority_warning(ng: Nginx) -> None:
         f"  server {{ listen 127.0.0.1:{p1}; listen 127.0.0.1:{p2} ssl; {{tls}} "
         "location / { cache_turbo zw; cache_turbo_key $scheme_x$server_port$uri; } }\n")
     _zone_authority_expect(out, "h2", "zw", port=False, scheme=True)
-    # (i) `cache_turbo off` in the second port's location: it does not cache
-    # into the zone, so no warning
+    # (i) `cache_turbo off` under a location that binds the zone, in the
+    # second port's server: the inner location inherits the zone, does not
+    # cache into it and its key omits $server_port, so no warning
     out = _zone_authority_check(ng, "i-cache-off",
         f"  server {{ listen 127.0.0.1:{p1}; location / {{ cache_turbo zw; }} }}\n"
         f"  server {{ listen 127.0.0.1:{p2}; "
-        "location /off { cache_turbo zw; cache_turbo off; } }\n")
+        "location /off { cache_turbo zw; cache_turbo_key $server_port$uri; "
+        "location /off/in { cache_turbo off; cache_turbo_key $uri; } } }\n")
     _zone_authority_expect(out, "i", "zw", port=False, scheme=False)
     # (j)-(m) HG-ZONE-WARN-PRECISION: a server-level binding counts only when
     # unmatched URIs can fall back to the server conf, i.e. no `location /`

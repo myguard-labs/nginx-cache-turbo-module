@@ -2436,6 +2436,14 @@ def _conf_03(origin_port) -> str:
             cache_turbo_key_cookie seg;
             add_header             X-CT-Status $cache_turbo_status always;
             proxy_pass http://127.0.0.1:{origin_port}/;
+
+            location /kc/off/ {{
+                cache_turbo_key_cookie off;
+                proxy_pass http://127.0.0.1:{origin_port}/;
+            }}
+            location /kc/keep/ {{
+                proxy_pass http://127.0.0.1:{origin_port}/;
+            }}
         }}
 
         # $cache_turbo_status access-log variable: echoed into a header so the
@@ -4015,6 +4023,11 @@ def _conf_09(origin_port) -> str:
             cache_turbo_require_header X-GraphQL-Cacheable;
             add_header               X-CT-Status $cache_turbo_status always;
             proxy_pass http://127.0.0.1:{origin_port}/;
+
+            location /gql/off/ {{
+                cache_turbo_require_header off;
+                proxy_pass http://127.0.0.1:{origin_port}/;
+            }}
         }}
         # Legal but awkward: the opt-in header name can be "Expires". This pins
         # the fused response-policy walk, where Expires is also parsed as a TTL.
@@ -4656,6 +4669,21 @@ def _conf_11(origin_port, sr_directive) -> str:
             }}
         }}
 
+        # "cache_turbo_normalize_strip off" in a nested block; "xtra" is not
+        # one of the built-ins
+        location /nsx/ {{
+            cache_turbo          main;
+            cache_turbo_key      $uri$cache_turbo_normalized_args;
+            cache_turbo_valid    30s;
+            cache_turbo_normalize_strip xtra;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+
+            location /nsx/off/ {{
+                cache_turbo_normalize_strip off;
+                proxy_pass http://127.0.0.1:{origin_port}/;
+            }}
+        }}
+
         # extra denylist patterns: exact "sid" + prefix "tmp_*", on top of the
         # built-in defaults (utm_*, fbclid, ...)
         location /ns/ {{
@@ -5055,6 +5083,11 @@ def _conf_12(origin_port) -> str:
             cache_turbo_auto_vary on;
             cache_turbo_vary_ignore Accept;
             proxy_pass http://127.0.0.1:{origin_port}/;
+
+            location /avi/off/ {{
+                cache_turbo_vary_ignore off;
+                proxy_pass http://127.0.0.1:{origin_port}/;
+            }}
         }}
 
         # auto-Vary with a SHORT fresh TTL so the variant (and its L1 vary marker)
@@ -5600,6 +5633,19 @@ def nginx_config(root: pathlib.Path, port: int, module: pathlib.Path | None,
     if redis_port is not None:
         dsn_loc += f"""
         # SELECT-only preamble (db 1, no auth) on the main instance
+        # "cache_turbo_redis off" in a nested block
+        location /l2off/ {{
+            cache_turbo       main;
+            cache_turbo_key   $uri;
+            cache_turbo_valid 30s;
+            cache_turbo_redis 127.0.0.1:{redis_port} prefix=ct: timeout=250ms;
+            proxy_pass http://127.0.0.1:{origin_port}/;
+            location /l2off/off/ {{
+                cache_turbo_redis off;
+                proxy_pass http://127.0.0.1:{origin_port}/;
+            }}
+        }}
+
         location /l2db/ {{
             cache_turbo       main;
             cache_turbo_key   $uri;
@@ -5796,6 +5842,11 @@ def nginx_config(root: pathlib.Path, port: int, module: pathlib.Path | None,
             cache_turbo_purge      on;
             cache_turbo_memcached  127.0.0.1:{memcached_port} prefix=mc: timeout=250ms;
             proxy_pass http://127.0.0.1:{origin_port}/;
+
+            location /mc/noredis/ {{
+                cache_turbo_redis off;
+                proxy_pass http://127.0.0.1:{origin_port}/;
+            }}
         }}
 
         # L2 memcached with a keepalive pool (D-O1): idle pooled conns must carry

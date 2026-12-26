@@ -55,7 +55,7 @@ our $Config = ct_config(
     { path => '/wp-json/',     backend => 'wordpress' },
     { path => '/wp/',          backend => 'wordpress' },
     { path => '/wpq/',         backend => 'wordpress',
-      extra => 'cache_turbo_key $request_uri;' },
+      key => '$request_uri' },
     { path => '/wp-json-extra', backend => 'wordpress' },
     { path => '/gen/',         backend => 'phpbb' },
 );

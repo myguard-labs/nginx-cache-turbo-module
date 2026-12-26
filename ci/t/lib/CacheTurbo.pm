@@ -244,6 +244,9 @@ sub ct_location {
     my $path    = $arg{path}    // die "ct_location: path required";
     my $backend = $arg{backend} // die "ct_location: backend required";
     my $extra   = $arg{extra}   // '';
+    # `key` replaces the default: a second cache_turbo_key in `extra` is a
+    # duplicate directive.
+    my $key     = $arg{key}     // '$uri';
 
     # $extra is interpolated at column 0 immediately before proxy_pass, so a
     # value with no trailing newline would weld the two together into
@@ -257,7 +260,7 @@ sub ct_location {
         location $path {
             cache_turbo         main;
             cache_turbo_backend $backend;
-            cache_turbo_key     \$uri;
+            cache_turbo_key     $key;
             cache_turbo_valid   30s;
 $extra            proxy_pass http://127.0.0.1:$op/;
         }

@@ -53,7 +53,7 @@ our $HttpConfig = ct_http_config();
 
 our $Config = ct_config(
     { path => '/woo/', backend => 'woocommerce',
-      extra => 'cache_turbo_key $uri$is_args$args;' },
+      key => '$uri$is_args$args' },
     { path => '/wooshop/', backend => 'woocommerce',
       extra => 'cache_turbo_backend_prefix /wooshop/;' },
 );
