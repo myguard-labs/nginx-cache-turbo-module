@@ -62,7 +62,7 @@ our $HttpConfig = ct_http_config();
 
 our $Config = ct_config(
     { path => '/smf/', backend => 'smf',
-      extra => 'cache_turbo_key $request_uri;' },
+      key => '$request_uri' },
     { path => '/xf/',  backend => 'xenforo'   },
     { path => '/dc/',  backend => 'discourse' },
 );

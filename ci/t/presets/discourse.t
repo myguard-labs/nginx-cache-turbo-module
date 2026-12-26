@@ -98,7 +98,7 @@ our $Config = ct_config(
     { path => '/u/',             backend => 'discourse' },
     { path => '/draft',          backend => 'discourse' },
     { path => '/dcarg/',         backend => 'discourse',
-      extra => 'cache_turbo_key $is_args$args;' },
+      key => '$is_args$args' },
     { path => '/gen/',           backend => 'wordpress' },
 );
 

@@ -55,9 +55,9 @@ our $HttpConfig = ct_http_config();
 # the differently-cased Host to the SAME location/entry in the first place.
 our $Config = ct_config(
     { path => '/na/', backend => 'wordpress',
-      extra => 'cache_turbo_key $uri$is_args$cache_turbo_normalized_args;' },
+      key => '$uri$is_args$cache_turbo_normalized_args' },
     { path => '/host/', backend => 'wordpress',
-      extra => 'cache_turbo_key $uri;' },
+      key => '$uri' },
 );
 
 run_tests();

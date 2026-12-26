@@ -620,7 +620,8 @@ and negative responses** by giving their status codes a TTL:
 cache_turbo_valid 30s;              # the default / 200 TTL
 cache_turbo_valid 301 302 308 1h;   # cache redirects
 cache_turbo_valid 404 410 1m;       # negative caching
-cache_turbo_valid 0;                # "cache forever" (stays fresh, never expires)
+# cache_turbo_valid 0;              # instead of the first line: "cache forever"
+                                    # (stays fresh, never expires)
 ```
 
 A `TIME` of `0` means **cache forever**: the copy stays *fresh* indefinitely (it
