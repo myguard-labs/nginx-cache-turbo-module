@@ -71,7 +71,7 @@
 #   visitor is served someone else's cart. This is the only cross-customer
 #   leak path the URI rules cannot close, which is why it is an ARG rule.
 #
-# TEST 6 fires wc-ajax on a NON-woo path (the home page, not /cart) --
+# TEST 5 fires wc-ajax on a NON-woo path (the home page, not /cart) --
 # that is the entire point of the rule, and a test that only ever hit
 # wc-ajax under /cart would leave the URI-independence unverified.
 #
@@ -292,9 +292,8 @@ Cookie: wp_woocommerce_session_a1b2c3d4=t1%3Da2b3c4
 === TEST 10: name-under-any-prefix -- a namespaced cart cookie still bypasses
 # The match is a SUBSTRING search over the header VALUE, so a proxy- or
 # multisite-prefixed variant whose name merely CONTAINS the needle is still a
-# cart signal, deliberately the safe-side asymmetry (same shape as
-# wordpress.t TEST 13, though that preset's matcher is name-suffix, not
-# substring-of-value).
+# cart signal, deliberately the safe-side asymmetry (the same substring
+# match as wordpress.t TEST 13).
 --- http_config eval: $::HttpConfig
 --- config eval: $::Config
 --- more_headers

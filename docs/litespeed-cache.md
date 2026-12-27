@@ -269,14 +269,36 @@ LiteSpeed/`ngx_lscache` box with two competing HTML caches.
 
 ## Origin failure: stale-if-error
 
-By default this module can serve a stale cached copy when the origin returns 5xx; nginx turns a refused connection into a 502 and a hung one into a 504, so a dead origin is covered. If the response supplies no `stale-if-error`, `cache_turbo_keep_stale` provides the fallback window — it defaults to `24h`, and `cache_turbo_keep_stale off` removes that fallback. An honored response `stale-if-error` takes precedence, while an honored `must-revalidate` forbids stale serving. `cache_turbo_use_stale` selects which statuses count as "down" (default: every 5xx); listing any tokens replaces the default rather than extending it. Nothing was ever cached for a URL ⇒ nothing to serve; `error_page 502 503 504 /maintenance.html` is the final fallback.
+By default this module can serve a stale cached copy when the origin returns
+5xx; nginx turns a refused connection into a 502 and a hung one into a 504, so
+a dead origin is covered. If the response supplies no `stale-if-error`,
+`cache_turbo_keep_stale` provides the fallback window — it defaults to `24h`,
+and `cache_turbo_keep_stale off` removes that fallback. An honored response
+`stale-if-error` takes precedence. An honored `must-revalidate` disables
+ordinary stale serving, including stale-if-error. `cache_turbo_use_stale`
+selects which statuses count as "down" (default: every 5xx); listing any
+tokens replaces the default rather than extending it. When no cache
+fallback handles the request, `error_page` can handle nginx-generated gateway
+errors. See [nginx error handling](../README.md#what-outage-handling-cannot-do)
+for the interception settings needed for eligible upstream response statuses.
+
+The open circuit breaker has a separate fallback. A cacheable request that
+reaches the open breaker can receive a retained copy selected for that request
+at any age, including outside the ordinary stale windows. If no such copy is
+available, the module sends its own `503` with `Retry-After` by default,
+bypassing the origin and `error_page`.
 
 ```nginx
 cache_turbo_keep_stale    2h;
 cache_turbo_valid         60s;
 ```
 
-The copy stays fresh for `60s`; if the origin starts failing after that, the expired copy keeps being served for up to `2h` (`cache_turbo_keep_stale`). Past that window, or with nothing cached at all, `error_page` is the fallback. See the README sections on [which failures count as "the origin is down"](../README.md#which-failures-count-as-the-origin-is-down) and [what outage handling cannot do](../README.md#what-outage-handling-cannot-do).
+This example configures a fresh TTL of `60s`. A location that honors origin
+freshness can use a lifetime from the response. For a qualifying origin
+failure, the ordinary `cache_turbo_keep_stale` fallback lasts up to `2h`
+when the response policy allows it.
+See [qualifying failures](../README.md#which-failures-count-as-the-origin-is-down)
+and [outage handling](../README.md#what-outage-handling-cannot-do).
 
 ## Gotchas
 

@@ -227,8 +227,8 @@ $REDIS_EDGE
 }
 EOF
 
-# Multi-key rotor (KEYS>1): each wrk connection walks the N-key range with a
-# per-connection offset, so requests spread over N distinct cache nodes instead
+# Multi-key rotor (KEYS>1): each wrk thread walks the N-key range with a
+# per-thread offset, so requests spread over N distinct cache nodes instead
 # of hammering one node's LRU linkage under the zone mutex. The path template is
 # passed in via WRK_PATH (e.g. "/tiny?k="); wrk appends the key index.
 if [ "$KEYS" -gt 1 ]; then

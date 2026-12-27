@@ -47,12 +47,11 @@ in a file it does not touch. Run the whole tree yourself with
 `ci/linter/run-all.sh`. What each checker covers, and how to prove one still
 bites, is in [ci/linter/README.md](ci/linter/README.md).
 
-**Do not run `pre-commit install`.** It writes `.git/hooks/pre-commit`, and
-`core.hooksPath` *replaces* `.git/hooks/` rather than adding to it — git reads
-one or the other, never both. The tracked hook already invokes
-`pre-commit run --hook-stage pre-commit` itself, so both gates fire; installing
-the other way silently disables every `.pre-commit-config.yaml` checker while
-looking correct from every angle you would think to check.
+**Do not run `pre-commit install`.** It refuses while `core.hooksPath` is set,
+and a `.git/hooks/pre-commit` shim written earlier is ignored once it is set:
+`core.hooksPath` *replaces* `.git/hooks/` rather than adding to it. The shim is
+not needed, because the tracked hook already invokes
+`pre-commit run --hook-stage pre-commit` itself, so both gates fire.
 
 ### What the hook runs
 
