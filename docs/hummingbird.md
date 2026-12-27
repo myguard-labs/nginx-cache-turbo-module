@@ -241,6 +241,11 @@ add_action( 'wphb_clear_cache_url', function ( $url ) {
 } );
 ```
 
+`POST /_cache?all=1` clears the entire zone named by `cache_turbo_admin ct`.
+If multiple sites share that zone, clearing one site's Hummingbird cache also
+purges the other sites' cache-turbo entries. Use the per-URL hook for
+site-scoped invalidation, or assign each site a separate zone.
+
 The hook needs PHP's curl extension. It sends `PURGE` to the page's own URL, so the vhost above has to accept
 it (`cache_turbo_purge on`, limited to `127.0.0.1`, and the `PURGE` rewrite).
 `PURGE` removes the copy stored for that exact host, path and query as a visitor
