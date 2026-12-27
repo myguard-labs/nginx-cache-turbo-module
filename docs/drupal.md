@@ -9,12 +9,19 @@ what it costs.
 
 - [The short version](#the-short-version)
 - [The preset ships the `SESS` cookie rule](#the-preset-ships-the-sess-cookie-rule)
+- [This preset used to ship no cookie rule. That was a leak.](#this-preset-used-to-ship-no-cookie-rule-that-was-a-leak)
+- [The collision is real, and it is the accepted price](#the-collision-is-real-and-it-is-the-accepted-price)
+- [Not `NO_CACHE`](#not-no_cache)
 - [Belt and braces](#belt-and-braces)
 - [Vhost](#vhost)
 - [Vhost + Redis L2](#vhost--redis-l2)
 - [Checking it works](#checking-it-works)
+- [Backdrop CMS: use the `backdrop` alias](#backdrop-cms-use-the-backdrop-alias)
+- [The header-authenticated surface (`/jsonapi`, `/oauth`)](#the-header-authenticated-surface-jsonapi-oauth)
+- [Origin failure: stale-if-error](#origin-failure-stale-if-error)
 - [Gotchas](#gotchas)
 - [PHP settings / gotchas](#php-settings--gotchas)
+- [See also](#see-also)
 
 ## The short version
 
