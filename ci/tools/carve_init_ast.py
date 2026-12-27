@@ -104,21 +104,13 @@ EXPECTED_MEMBER_COUNT = {
 # helper NOT named here reads as uninitialised, so adding a new initialiser
 # helper to the carve block means adding it here too -- the FAIL message
 # below says so.
-INIT_HELPERS = frozenset(
-    {
-        "ngx_rbtree_init",
-        "ngx_queue_init",
-        "ngx_memzero",
-        "ngx_rbtree_sentinel_init",
-    }
-)
-
 HELPER_DESTINATIONS = {
     "ngx_queue_init": (0,),
     "ngx_rbtree_init": (0, 1),
     "ngx_memzero": (0,),
     "ngx_rbtree_sentinel_init": (0,),
 }
+INIT_HELPERS = frozenset(HELPER_DESTINATIONS)
 
 
 class CouldNotRun(Exception):
@@ -713,7 +705,7 @@ def main(argv):
             "      ngx_slab_alloc() does not zero. Add an 'st->sh->NAME = ...;'\n"
             f"      to the carve block in {CARVE_FN}().\n"
             "      If NAME is instead set up by an initialiser helper taking\n"
-            "      its address, add that helper to INIT_HELPERS in\n"
+            "      its address, add that helper to HELPER_DESTINATIONS in\n"
             "      ci/tools/carve_init_ast.py.\n"
             "      Do NOT add it to the shm.exists reload branch: that path\n"
             "      deliberately inherits live state across a SIGHUP and\n"

@@ -157,6 +157,10 @@ stamp_of() {
     sed -n 's/^# sync-sha: \([0-9a-f]\{64\}\)$/\1/p' -- "$1" | sed -n '1p'
 }
 
+stamp_placed() {
+    awk 'NR == 1 && /^#!/ { next } { exit !(length($0) == 76 && /^# sync-sha: [0-9a-f]+$/) } END { if (NR == 0) exit 1 }' "$1"
+}
+
 # A file must carry exactly one stamp. content_sha() strips EVERY stamp line
 # while stamp_of() reads only the first, so a second line -- appended by a bad
 # merge, or injected to launder an edit past the gate -- is invisible to both
@@ -249,6 +253,9 @@ for f in "${targets_list[@]}"; do
             elif [ -z "$have" ]; then
                 echo "MISSING stamp: $f" >&2
                 rc=1
+            elif ! stamp_placed "$f"; then
+                echo "MISPLACED stamp: $f" >&2
+                rc=1
             elif [ "$have" != "$want" ]; then
                 echo "STALE stamp:   $f" >&2
                 echo "  recorded: $have" >&2
@@ -260,7 +267,7 @@ for f in "${targets_list[@]}"; do
             # The stamp_count test matters even when the sha matches: a file
             # carrying a duplicate line is not correctly stamped, and skipping
             # it here would leave --check permanently red.
-            if [ "$have" = "$want" ] && [ "$(stamp_count "$f")" -eq 1 ]; then
+            if [ "$have" = "$want" ] && [ "$(stamp_count "$f")" -eq 1 ] && stamp_placed "$f"; then
                 continue
             fi
             insert_stamp "$f" "$want"

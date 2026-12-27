@@ -305,7 +305,7 @@ Cookie: b1946ac92492d2347c6235b4d2611184=sessvalue
 --- http_config eval: $::HttpConfig
 --- config eval: $::Config
 --- request eval
-["GET /jm/article-c", "GET /jm/article-c"]
+["GET /jm/article-c?option=com_content", "GET /jm/article-c?option=com_content"]
 --- response_headers eval
 [qq{X-Cache: }, qq{X-Cache: HIT}]
 --- error_code eval

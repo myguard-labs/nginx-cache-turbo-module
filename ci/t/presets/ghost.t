@@ -424,21 +424,23 @@ Cookie: _ga=GA1.2.3.4
 # /gen/ runs the wordpress preset. The ghost URI, cookie and arg rules are
 # opt-in per location; if the registry ORed every preset's rows together
 # instead of selecting by bit, these would bypass here too. All three legs are
-# exercised: an arg row, a cookie row, and a URI row nested under /gen/.
+# exercised: an arg row, a cookie row, and a URI row under /ghost/control/.
 --- http_config eval: $::HttpConfig
---- config eval: $::Config
+--- config eval: $::Config . CacheTurbo::ct_config({ path => '/ghost/control/', backend => 'wordpress' })
 --- request eval
-["GET /gen/post-a?gift=abc123", "GET /gen/post-a?gift=abc123",
+["GET /ghost/control/a", "GET /ghost/control/a",
+ "GET /gen/post-a?gift=abc123", "GET /gen/post-a?gift=abc123",
  "GET /gen/post-b", "GET /gen/post-b"]
 --- more_headers eval
-["", "",
+["", "", "", "",
  "Cookie: ghost-members-ssr=abc123",
  "Cookie: ghost-members-ssr=abc123"]
 --- response_headers eval
 [qq{X-Cache: }, qq{X-Cache: HIT},
+ qq{X-Cache: }, qq{X-Cache: HIT},
  qq{X-Cache: }, qq{X-Cache: HIT}]
 --- error_code eval
-[200, 200, 200, 200]
+[200, 200, 200, 200, 200, 200]
 
 
 

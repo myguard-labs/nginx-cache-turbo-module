@@ -362,6 +362,531 @@ ports_ 1 sharded-sweep-literal 'sweep uses a hardcoded port literal'
 # An offset in a comment is not part of the range.
 ports_ 0 sharded-sweep-comment 'OK \(2 distinct port bands'
 
+# Every command needs its own expanded port, including shell quoting and
+# redirections. The original fixture remains a passing baseline.
+port_fixture="$(mktemp)"
+port_source=ci/linter/fixtures/policy/sharded-ok/.github/workflows/ci.yml
+cp "$port_source" "$port_fixture"
+case_ 0 "lint-ci-ports: original command fixture passes" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_syntax_count=0
+port_command() {
+    if python3 - "$port_source" "$port_fixture" "$1" <<'PYPORTFIXTURE'
+from pathlib import Path
+import json
+import re
+import subprocess
+import sys
+import yaml
+s = Path(sys.argv[1]).read_text()
+old = '      - run: python3 ci/tools/test_runtime.py --port "$TEST_BASE_PORT"'
+assert s.count(old) == 1
+script = sys.argv[3] + '\n'
+run = '      - run: ' + json.dumps(script, ensure_ascii=False) + '\n'
+fixture = s.replace(old, run + old)
+decoded = yaml.safe_load(fixture)['jobs']['next']['steps'][-2]['run']
+assert decoded == script, 'workflow YAML changed the Bash fixture'
+inners = re.findall(r"\b(bash|sh)\s+-c\s+'([^']*)'", decoded)
+for shell, shell_script in [('bash', decoded), *inners]:
+    result = subprocess.run([shell, '-n'], input=shell_script, text=True, capture_output=True, check=False)
+    if result.returncode or result.stderr:
+        print(result.stderr, file=sys.stderr)
+        raise SystemExit('invalid decoded Bash fixture')
+if inners:
+    print('ok   lint-ci-ports: inner bash -c syntax')
+Path(sys.argv[2]).write_text(fixture)
+PYPORTFIXTURE
+    then
+        port_syntax_count=$((port_syntax_count + 1))
+    else
+        echo "FAIL lint-ci-ports: invalid decoded Bash fixture" >&2
+        rc=1
+        return 1
+    fi
+}
+port_command 'python3 ci/tools/test_runtime.py'
+finding_case_ "lint-ci-ports: missing command port" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "python3 ci/tools/test_runtime.py --port '\$TEST_BASE_PORT'"
+finding_case_ "lint-ci-ports: single quoted port is literal" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'python3 ci/tools/test_runtime.py --port \$TEST_BASE_PORT'
+finding_case_ "lint-ci-ports: escaped port is literal" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'python3 ci/tools/test_runtime.py --port $TEST_BASE_PORT'
+case_ 0 "lint-ci-ports: unquoted port expands" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'python3 ci/tools/test_runtime.py >"runtime;log" --port "$TEST_BASE_PORT"'
+case_ 0 "lint-ci-ports: quoted semicolon and double quoted port" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'python3 ci/tools/test_runtime.py 2>&1 --port "$TEST_BASE_PORT"'
+case_ 0 "lint-ci-ports: descriptor redirect before port" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC1003,SC2016 # preserve the trailing backslash and variable
+port_command "$(printf '%s\n%s' 'python3 ci/tools/test_runtime.py 2>\' '&1 --port "$TEST_BASE_PORT"')"
+case_ 0 "lint-ci-ports: continued descriptor redirect before port" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC1003,SC2016 # preserve the trailing backslash and variable
+port_command "$(printf '%s\n%s' 'python3 ci/tools/test_runtime.py 2>\' '&1; echo --port "$TEST_BASE_PORT"')"
+finding_case_ "lint-ci-ports: continued redirect keeps following separator" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'python3 ci/tools/test_runtime.py 2>&1; echo --port "$TEST_BASE_PORT"'
+finding_case_ "lint-ci-ports: redirect does not hide command separator" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'python3 ci/tools/test_runtime.py --port "$TEST_BASE_PORT" --port 0'
+finding_case_ "lint-ci-ports: last port overrides band" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'python3 ci/tools/test_runtime.py --port=0 --port="$TEST_BASE_PORT"'
+case_ 0 "lint-ci-ports: last port restores band" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'python3 ci/tools/test_runtime.py > --port="$TEST_BASE_PORT"'
+finding_case_ "lint-ci-ports: redirect target is not an argument" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'python3 ci/tools/test_runtime.py >--port="$TEST_BASE_PORT"'
+finding_case_ "lint-ci-ports: adjacent redirect target is not an argument" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'echo test_runtime.py; python3 ci/tools/test_runtime.py --port "$TEST_BASE_PORT"'
+case_ 0 "lint-ci-ports: printed script is not an invocation" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC1003,SC2016 # preserve the trailing backslash and variable
+port_command "$(printf '%s\n%s' 'python3 ci/tools/test_runtime.py --po\' 'rt "$TEST_BASE_PORT"')"
+case_ 0 "lint-ci-ports: continuation joins an option word" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC1003,SC2016 # preserve the trailing backslash and variable
+port_command "$(printf '%s\n%s' 'python3 ci/tools/test_runtime.py --po\\' 'rt "$TEST_BASE_PORT"')"
+finding_case_ "lint-ci-ports: escaped backslash does not continue" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command $'python3 ci/tools/test_runtime.py --"po\\\nrt" "$TEST_BASE_PORT"'
+case_ 0 "lint-ci-ports: double quoted continuation joins word" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command $'python3 ci/tools/test_runtime.py --\x27po\\\nrt\x27 "$TEST_BASE_PORT"'
+finding_case_ "lint-ci-ports: single quoted continuation remains literal" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'python3 ci/tools/ci_asan_observation.py run debug bin log -- python3 ci/tools/test_runtime.py --port "$TEST_BASE_PORT"'
+case_ 0 "lint-ci-ports: observer wrapper passes port" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'python3 ci/tools/ci_asan_observation.py run debug bin log -- python3 ci/tools/test_runtime.py'
+finding_case_ "lint-ci-ports: observer wrapper missing port" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command "bash ci/tools/ci-hang-guard.sh 10 log -- bash -c 'python3 ci/tools/test_runtime.py --port \"\$TEST_BASE_PORT\"'"
+case_ 0 "lint-ci-ports: hang guard shell passes port" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "TEST_BASE_PORT=0 bash -c 'python3 ci/tools/test_runtime.py --port \"\$TEST_BASE_PORT\"'"
+case_ 2 "lint-ci-ports: workflow cannot replace the declared band in its script" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash ci/tools/ci-hang-guard.sh 10 log -- bash -c 'python3 ci/tools/test_runtime.py'"
+finding_case_ "lint-ci-ports: hang guard shell missing port" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'python3 -u ci/tools/test_runtime.py --port "$TEST_BASE_PORT"'
+case_ 0 "lint-ci-ports: Python flag before script" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command 'python3 -u ci/tools/test_runtime.py'
+finding_case_ "lint-ci-ports: Python flag missing port" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command './ci/tools/test_runtime.py --port "$TEST_BASE_PORT"'
+case_ 0 "lint-ci-ports: direct executable passes port" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command './ci/tools/test_runtime.py'
+finding_case_ "lint-ci-ports: direct executable missing port" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command "python3 ci/tools/ci_asan_observation.py run debug bin log bash ci/tools/ci-hang-guard.sh 10 log -- bash -c 'python3 ci/tools/test_runtime.py --port \"\$TEST_BASE_PORT\"'"
+case_ 0 "lint-ci-ports: nested observer and hang guard passes port" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "python3 ci/tools/ci_asan_observation.py run debug bin log bash ci/tools/ci-hang-guard.sh 10 log -- bash -c 'python3 ci/tools/test_runtime.py'"
+finding_case_ "lint-ci-ports: nested observer and hang guard missing port" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'python3 -m py_compile ci/tools/test_runtime.py; python3 ci/tools/test_runtime.py --port "$TEST_BASE_PORT"'
+case_ 0 "lint-ci-ports: py_compile is not an invocation" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'cat <<EOF\npython3 ci/tools/test_runtime.py\nEOF'
+case_ 0 "lint-ci-ports: plain heredoc body is data" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'cat <\\\n<EOF\npython3 ci/tools/test_runtime.py\nEOF'
+case_ 0 "lint-ci-ports: continued heredoc operator keeps body as data" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'value=$(cat <\\\n<EOF\npython3 ci/tools/test_runtime.py\nEOF\n)'
+case_ 0 "lint-ci-ports: nested continued heredoc keeps body as data" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'value=$(cat <\\\n<EOF\npython3 ci/tools/test_runtime.py\nEOF\n)\npython3 ci/tools/test_runtime.py'
+finding_case_ "lint-ci-ports: nested continued heredoc resumes checking" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'cat <<\x27EOF\x27\npython3 ci/tools/test_runtime.py\nEOF'
+case_ 0 "lint-ci-ports: quoted heredoc body is data" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'cat <<-EOF\n\tpython3 ci/tools/test_runtime.py\n\tEOF'
+case_ 0 "lint-ci-ports: tab stripped heredoc body is data" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'cat <<ONE <<-\x27TWO\x27\npython3 ci/tools/test_runtime.py\nONE\n\tpython3 ci/tools/test_runtime.py\n\tTWO\npython3 ci/tools/test_runtime.py'
+finding_case_ "lint-ci-ports: command after queued heredocs is checked" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+
+# shellcheck disable=SC2016 # preserve the literal workflow command
+port_command "printf '%s\\n' \$'don\\'t; python3 ci/tools/test_runtime.py tail'"
+case_ 0 "lint-ci-ports: ANSI-C quoted text remains an argument" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal workflow command
+port_command "printf '%s\\n' \$'don\\'t; python3 ci/tools/test_runtime.py' tail; python3 ci/tools/test_runtime.py"
+finding_case_ "lint-ci-ports: command after ANSI-C quoting needs port" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal workflow command
+port_command $'value=$(printf "%s" $\x27don\\\x27t; )\x27 tail; python3 ci/tools/test_runtime.py)'
+finding_case_ "lint-ci-ports: ANSI-C quote keeps substitution open" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'cat <<EOF\n$(python3 ci/tools/test_runtime.py)\nEOF'
+finding_case_ "lint-ci-ports: unquoted heredoc substitution needs port" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'cat <<\x27EOF\x27\n$(python3 ci/tools/test_runtime.py)\nEOF'
+case_ 0 "lint-ci-ports: quoted heredoc substitution remains data" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'cat <<EOF\n\\$(python3 ci/tools/test_runtime.py)\nEOF'
+case_ 0 "lint-ci-ports: escaped heredoc substitution remains data" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'cat <<EOF\n`python3 ci/tools/test_runtime.py`\nEOF'
+finding_case_ "lint-ci-ports: heredoc backtick substitution needs port" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'cat <<EOF\n\\`python3 ci/tools/test_runtime.py\\`\nEOF'
+case_ 0 "lint-ci-ports: escaped heredoc backticks remain literal" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'cat <<OUTER\n$\\\n(cat <<\x27INNER\x27\nordinary text\nINNER\npython3 ci/tools/test_runtime.py\n)\nOUTER'
+finding_case_ "lint-ci-ports: a folded nested heredoc substitution needs port" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'cat <<EOF\n$((1 + `python3 ci/tools/test_runtime.py`))\nEOF'
+finding_case_ "lint-ci-ports: heredoc arithmetic backtick needs port" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal workflow command
+port_command $'value=$(cat <<-EOF\n\t$(python3 ci/tools/test_runtime.py --port "$TEST_BASE_PORT")\n\tEOF\n)'
+case_ 0 "lint-ci-ports: nested heredoc substitution accepts band" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'value=$(cat <<-EOF\n\t$(python3 ci/tools/test_runtime.py)\n\tEOF\n)'
+finding_case_ "lint-ci-ports: nested heredoc substitution needs port" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'value=$(cat <<$\x27EOF\x27\n$(python3 ci/tools/test_runtime.py)\nEOF\n)'
+case_ 0 "lint-ci-ports: ANSI-C quoted delimiter keeps heredoc body literal" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'cat <<$\x27\\xc3\\xa9\x27\n$(python3 ci/tools/test_runtime.py)\n\u00e9'
+case_ 0 "lint-ci-ports: ANSI-C delimiter byte escapes match UTF-8 text" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'cat <<$\x27\\x04\x27\nordinary text\n\x04'
+case_ 0 "lint-ci-ports: ANSI-C delimiter retains its literal byte" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'cat <<$\x27\\x01\x27\nordinary text\n\x01\x01'
+case_ 0 "lint-ci-ports: ANSI-C delimiter matches Bash escaped control byte" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'cat <<OUTER\n$(cat <<\x27INNER\x27\nordinary text\nINNER\npython3 ci/tools/test_runtime.py\n)\nOUTER'
+finding_case_ "lint-ci-ports: command after inner heredoc needs port" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+
+# shellcheck disable=SC2016 # preserve the literal band expansion
+port_command 'python3 ci/tools/test_runtime.py --port "$TEST_BASE_PORT" --por=18880'
+finding_case_ "lint-ci-ports: abbreviated port overrides band" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal band expansion
+port_command 'python3 ci/tools/test_runtime.py --por=18880 --p "$TEST_BASE_PORT"'
+case_ 0 "lint-ci-ports: abbreviated port restores band" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+for prefix in '!' 'time' 'time -p' 'while' 'until'; do
+    suffix=
+    if [[ "$prefix" == while || "$prefix" == until ]]; then
+        suffix='; do :; done'
+    fi
+    port_command "$prefix python3 ci/tools/test_runtime.py$suffix"
+    finding_case_ "lint-ci-ports: $prefix command needs port" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+    port_command "$prefix python3 ci/tools/test_runtime.py --port \"\$TEST_BASE_PORT\"$suffix"
+    case_ 0 "lint-ci-ports: $prefix command accepts band" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+done
+
+# shellcheck disable=SC2016 # preserve the literal inner and outer expansions
+port_command "bash -c 'shift; python3 ci/tools/test_runtime.py --port \"\$1\"' _ ignored \"\$TEST_BASE_PORT\""
+case_ 0 "lint-ci-ports: shift moves the band into place" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal inner and outer expansions
+port_command "bash -c 'shift; python3 ci/tools/test_runtime.py --port \"\$1\"' _ \"\$TEST_BASE_PORT\" ignored"
+finding_case_ "lint-ci-ports: shift moves the band away" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal inner and outer expansions
+port_command "bash -c 'shift 2; set -- \"\$1\"; python3 ci/tools/test_runtime.py --port \"\$1\"' _ ignored ignored \"\$TEST_BASE_PORT\""
+case_ 0 "lint-ci-ports: counted shift and set forward the band" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal inner and outer expansions
+port_command "bash -c 'set -- \"\$TEST_BASE_PORT\"; python3 ci/tools/test_runtime.py --port \"\$1\"' _ ignored"
+case_ 0 "lint-ci-ports: set replaces positionals with the band" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal inner and outer expansions
+port_command "bash -c 'set -- ignored; python3 ci/tools/test_runtime.py --port \"\$1\"' _ \"\$TEST_BASE_PORT\""
+finding_case_ "lint-ci-ports: set replaces the band with another value" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal inner and outer expansions
+port_command "bash -c 'if true; then shift; fi; python3 ci/tools/test_runtime.py --port \"\$1\"' _ \"\$TEST_BASE_PORT\" ignored"
+finding_case_ "lint-ci-ports: conditional shift invalidates the earlier band" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'shift; set -- ignored; python3 ci/tools/test_runtime.py --port \"\$0\"' \"\$TEST_BASE_PORT\" ignored"
+case_ 0 "lint-ci-ports: positional updates preserve dollar zero" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal inner and outer expansions
+port_command "bash -c 'shift < missing; python3 ci/tools/test_runtime.py --port \"\$1\"' _ ignored \"\$TEST_BASE_PORT\""
+finding_case_ "lint-ci-ports: redirected shift cannot prove the band" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal inner and outer expansions
+port_command "bash -c 'set -euo pipefail; python3 ci/tools/test_runtime.py --port \"\$1\"' _ \"\$TEST_BASE_PORT\""
+case_ 0 "lint-ci-ports: shell option setup preserves positionals" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'true | true; while false; do :; done; (:); set -- \"\$TEST_BASE_PORT\"; python3 ci/tools/test_runtime.py --port \"\$1\"' _"
+case_ 0 "lint-ci-ports: a straight-line set after compound commands applies" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c '(false) && shift; python3 ci/tools/test_runtime.py --port \"\$1\"' _ ignored \"\$TEST_BASE_PORT\""
+finding_case_ "lint-ci-ports: conditional shift after a subshell does not prove the band" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'set -- {one,two} \"\$TEST_BASE_PORT\"; python3 ci/tools/test_runtime.py --port \"\$2\"' _"
+finding_case_ "lint-ci-ports: brace expansion cannot prove the argument index" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c '(shift); python3 ci/tools/test_runtime.py --port \"\$1\"' _ \"\$TEST_BASE_PORT\""
+case_ 0 "lint-ci-ports: subshell shift preserves parent arguments" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'shift 2; python3 ci/tools/test_runtime.py --port \"\$1\"' _ \"\$TEST_BASE_PORT\""
+case_ 0 "lint-ci-ports: out-of-range shift preserves arguments" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'set -- \$1 \"\$TEST_BASE_PORT\"; python3 ci/tools/test_runtime.py --port \"\$2\"' _ 'two words'"
+finding_case_ "lint-ci-ports: unquoted positional splitting cannot prove the argument index" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'set -- \"\$1\" \"\$TEST_BASE_PORT\"; python3 ci/tools/test_runtime.py --port \"\$2\"' _ 'two words'"
+case_ 0 "lint-ci-ports: quoted positional expansion preserves the argument index" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'IFS=:; set -- \$1 \"\$TEST_BASE_PORT\"; python3 ci/tools/test_runtime.py --port \"\$2\"' _ 123:456"
+finding_case_ "lint-ci-ports: custom field splitting cannot prove the argument index" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'f() { shift; }; f ignored; python3 ci/tools/test_runtime.py --port \"\$1\"' _ \"\$TEST_BASE_PORT\""
+case_ 0 "lint-ci-ports: function shift preserves caller positionals" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'setup-args() { set -- \"\$TEST_BASE_PORT\"; }; python3 ci/tools/test_runtime.py --port \"\$1\"' _ ignored"
+finding_case_ "lint-ci-ports: a hyphenated function cannot establish caller positionals" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'function f { set -- \"\$TEST_BASE_PORT\"; python3 ci/tools/test_runtime.py --port \"\$1\"; }; f' _"
+case_ 0 "lint-ci-ports: function-local set establishes the band" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'IFS=8; set -- \$TEST_BASE_PORT \"\$TEST_BASE_PORT\"; python3 ci/tools/test_runtime.py --port \"\$2\"' _"
+finding_case_ "lint-ci-ports: unquoted band cannot prove the argument index" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal workflow command
+port_command '{ set -- "$TEST_BASE_PORT"; }; python3 ci/tools/test_runtime.py --port "$1"'
+case_ 0 "lint-ci-ports: a brace group can establish the caller band" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal workflow command
+port_command '{ set -- "$TEST_BASE_PORT"; } | cat; python3 ci/tools/test_runtime.py --port "$1"'
+finding_case_ "lint-ci-ports: a piped brace group cannot establish the caller band" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'set -- ignored; {(:); set -- \"\$TEST_BASE_PORT\"; } | cat; python3 ci/tools/test_runtime.py --port \"\$1\"' _"
+finding_case_ "lint-ci-ports: a compact piped brace group cannot establish the caller band" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c '{ set -- \"\$TEST_BASE_PORT\"; } < missing; python3 ci/tools/test_runtime.py --port \"\$1\"' _ ignored"
+finding_case_ "lint-ci-ports: a redirected brace group cannot prove the caller band" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'true | { shift; python3 ci/tools/test_runtime.py --port \"\$1\"; }; python3 ci/tools/test_runtime.py --port \"\$1\"' _ \"\$TEST_BASE_PORT\" \"\$TEST_BASE_PORT\""
+case_ 0 "lint-ci-ports: a right-side pipeline group keeps separate arguments" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'true | { set -- \"\$TEST_BASE_PORT\"; python3 ci/tools/test_runtime.py --port \"\$1\"; }; python3 ci/tools/test_runtime.py --port \"\$1\"' _ ignored"
+finding_case_ "lint-ci-ports: right-side pipeline updates cannot establish the caller band" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c '! if false; then :; set -- \"\$TEST_BASE_PORT\"; fi; python3 ci/tools/test_runtime.py --port \"\$1\"' _ ignored"
+finding_case_ "lint-ci-ports: negating an if does not make its update certain" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'set -- \"\$TEST_BASE_PORT\" ignored; shopt -s lastpipe; true | { shift; }; python3 ci/tools/test_runtime.py --port \"\$1\"' _"
+finding_case_ "lint-ci-ports: lastpipe cannot prove an unchanged caller band" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c ': & shift 0; python3 ci/tools/test_runtime.py --port \"\$1\"' _ \"\$TEST_BASE_PORT\""
+case_ 0 "lint-ci-ports: a background separator starts an independent foreground command" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'shift && : & python3 ci/tools/test_runtime.py --port \"\$1\"' _ ignored \"\$TEST_BASE_PORT\""
+finding_case_ "lint-ci-ports: background AND-list shift cannot establish the foreground band" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c '{ shift; } && : & python3 ci/tools/test_runtime.py --port \"\$1\"' _ \"\$TEST_BASE_PORT\" ignored"
+case_ 0 "lint-ci-ports: a background AND-list group preserves the foreground band" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'shift && python3 ci/tools/test_runtime.py --port \"\$1\" & :' _ ignored \"\$TEST_BASE_PORT\""
+case_ 0 "lint-ci-ports: the background AND-list sees its own shift" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'coproc { :; shift; }; python3 ci/tools/test_runtime.py --port \"\$1\"' _ ignored \"\$TEST_BASE_PORT\""
+finding_case_ "lint-ci-ports: a coprocess shift cannot establish the caller band" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'coproc CHILD { :; shift; }; python3 ci/tools/test_runtime.py --port \"\$1\"' _ \"\$TEST_BASE_PORT\" ignored"
+case_ 0 "lint-ci-ports: a named coprocess preserves the caller band" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'true && { set -- \"\$TEST_BASE_PORT\"; python3 ci/tools/test_runtime.py --port \"\$1\"; }' _"
+case_ 0 "lint-ci-ports: a conditional group sees its own positional update" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'false && { set -- \"\$TEST_BASE_PORT\"; }; python3 ci/tools/test_runtime.py --port \"\$1\"' _"
+finding_case_ "lint-ci-ports: a conditional group cannot establish the caller band" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c '{ set -- \"\$TEST_BASE_PORT\"; } > \"\$(python3 ci/tools/test_runtime.py --port \"\$1\")\"' _ ignored"
+finding_case_ "lint-ci-ports: a group redirect uses the arguments before the group" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'set -- \"\$TEST_BASE_PORT\" ignored; for item in one two; do python3 ci/tools/test_runtime.py --port \"\$1\"; shift; done' _"
+finding_case_ "lint-ci-ports: a loop cannot rely on its first positional value" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'shift | cat; python3 ci/tools/test_runtime.py --port \"\$1\"' _ \"\$TEST_BASE_PORT\""
+case_ 0 "lint-ci-ports: a piped builtin preserves caller arguments" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c '! { :; set -- \"\$TEST_BASE_PORT\"; } | cat; python3 ci/tools/test_runtime.py --port \"\$1\"' _ ignored"
+finding_case_ "lint-ci-ports: a negated piped group cannot establish the caller band" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'for item in one two; do python3 ci/tools/test_runtime.py --port \"\$1\"; done' _ \"\$TEST_BASE_PORT\""
+case_ 0 "lint-ci-ports: a read-only loop preserves positional arguments" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'set -- \"\$TEST_BASE_PORT\" ignored; option=last; shopt -s \"\${option}pipe\"; true | { shift; }; python3 ci/tools/test_runtime.py --port \"\$1\"' _"
+finding_case_ "lint-ci-ports: computed shell options cannot prove pipeline isolation" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'set -- \"\$TEST_BASE_PORT\" ignored; builtin shift; python3 ci/tools/test_runtime.py --port \"\$1\"' _"
+finding_case_ "lint-ci-ports: explicit builtin shift changes the argument" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'set -- \"\$TEST_BASE_PORT\"; options=\"errexit ignored\"; set -o \$options; python3 ci/tools/test_runtime.py --port \"\$1\"' _"
+finding_case_ "lint-ci-ports: a split shell option can replace arguments" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'shopt -s lastpipe; set -- \"\$TEST_BASE_PORT\" ignored; value=\$(true | shift; python3 ci/tools/test_runtime.py --port \"\$1\")' _"
+finding_case_ "lint-ci-ports: substitutions inherit shell pipeline options" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'set -- \"\$TEST_BASE_PORT\" ignored; for item in one two; do python3 ci/tools/test_runtime.py --port \"\$1\"; true | shift; shopt -s lastpipe; done' _"
+finding_case_ "lint-ci-ports: a later loop option can change the next iteration" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'set -- \"\$TEST_BASE_PORT\" ignored; command -- shift; python3 ci/tools/test_runtime.py --port \"\$1\"' _"
+finding_case_ "lint-ci-ports: command option terminator still reaches shift" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'shift() { :; }; set -- ignored \"\$TEST_BASE_PORT\"; shift; python3 ci/tools/test_runtime.py --port \"\$1\"' _"
+finding_case_ "lint-ci-ports: a shadowed builtin cannot prove the argument index" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'set -- \"\$TEST_BASE_PORT\" ignored; command -p shift; python3 ci/tools/test_runtime.py --port \"\$1\"' _"
+finding_case_ "lint-ci-ports: default-path command still reaches shift" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'set -- ignored \"\$TEST_BASE_PORT\"; command -p -- shift; python3 ci/tools/test_runtime.py --port \"\$1\"' _"
+case_ 0 "lint-ci-ports: default-path shift forwards the new argument" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'bash -c \x27{ set -- "$TEST_BASE_PORT"; } <<EOF\n$(python3 ci/tools/test_runtime.py --port "$1")\nEOF\n\x27 _ ignored'
+finding_case_ "lint-ci-ports: a group heredoc expands with the incoming arguments" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'set -- \"\$TEST_BASE_PORT\" ignored; eval \"shift\"; python3 ci/tools/test_runtime.py --port \"\$1\"' _"
+finding_case_ "lint-ci-ports: evaluated shell code cannot preserve a positional proof" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'eval \"shift() { :; }\"; set -- ignored \"\$TEST_BASE_PORT\"; shift; python3 ci/tools/test_runtime.py --port \"\$1\"' _"
+finding_case_ "lint-ci-ports: evaluated shell code makes later builtin resolution uncertain" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'set -- \"\$TEST_BASE_PORT\" ignored; trap \"shift\" DEBUG; python3 ci/tools/test_runtime.py --port \"\$1\"' _"
+finding_case_ "lint-ci-ports: a trap makes positional updates uncertain" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'set -- \"\$TEST_BASE_PORT\" ignored; operation=shift; \"\$operation\"; python3 ci/tools/test_runtime.py --port \"\$1\"' _"
+finding_case_ "lint-ci-ports: a computed command cannot preserve a positional proof" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'operation=:; \"\$operation\"; python3 ci/tools/test_runtime.py --port \"\$TEST_BASE_PORT\"' _"
+case_ 0 "lint-ci-ports: a direct band remains valid after a computed command" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'shift() ( : ); set -- ignored \"\$TEST_BASE_PORT\"; shift; python3 ci/tools/test_runtime.py --port \"\$1\"' _"
+finding_case_ "lint-ci-ports: a subshell-bodied function can shadow shift" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'shift() if true; then :; fi; set -- ignored \"\$TEST_BASE_PORT\"; shift; python3 ci/tools/test_runtime.py --port \"\$1\"' _"
+finding_case_ "lint-ci-ports: an if-bodied function can shadow shift" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'bash -c \x27function shift\n{ :; }\nset -- ignored "$TEST_BASE_PORT"; shift; python3 ci/tools/test_runtime.py --port "$1"\x27'
+finding_case_ "lint-ci-ports: a function body on the next line can shadow shift" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'bash -c \x27shift() # preserve arguments\n{ :; }\nset -- ignored "$TEST_BASE_PORT"; shift; python3 ci/tools/test_runtime.py --port "$1"\x27'
+finding_case_ "lint-ci-ports: a comment before a function body cannot hide shadowing" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'if true; then shift() { :; }; fi; set -- ignored \"\$TEST_BASE_PORT\"; shift; python3 ci/tools/test_runtime.py --port \"\$1\"' _"
+finding_case_ "lint-ci-ports: a function after then can shadow shift" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'bash -c \x27shopt -s expand_aliases\nalias shift=:\nset -- ignored "$TEST_BASE_PORT"; shift; python3 ci/tools/test_runtime.py --port "$1"\x27'
+finding_case_ "lint-ci-ports: an alias makes positional builtin resolution uncertain" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'shift() {(:); }; set -- ignored \"\$TEST_BASE_PORT\"; shift; python3 ci/tools/test_runtime.py --port \"\$1\"' _"
+finding_case_ "lint-ci-ports: a compact brace-bodied function can shadow shift" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'shift() { :; }; value=\$(shift; python3 ci/tools/test_runtime.py --port \"\$1\")' _ ignored \"\$TEST_BASE_PORT\""
+finding_case_ "lint-ci-ports: a substitution cannot assume a positional builtin" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'shift() { :; }; value=\$(shift; python3 ci/tools/test_runtime.py --port \"\$TEST_BASE_PORT\")' _"
+case_ 0 "lint-ci-ports: a substitution can use an explicit band after a builtin call" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'shift; python3 ci/tools/test_runtime.py --port \"\$1\"; shift() { :; }' _ ignored \"\$TEST_BASE_PORT\""
+case_ 0 "lint-ci-ports: a later function declaration cannot shadow an earlier shift" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'enable -n shift; shift; python3 ci/tools/test_runtime.py --port \"\$1\"' _ ignored \"\$TEST_BASE_PORT\""
+finding_case_ "lint-ci-ports: a disabled shift cannot establish the band" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'f() if true; then set -- ignored; fi; f; python3 ci/tools/test_runtime.py --port \"\$1\"' _ \"\$TEST_BASE_PORT\""
+case_ 0 "lint-ci-ports: an if-bodied function preserves caller arguments" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'for item in one two; do set -- \"\$TEST_BASE_PORT\"; python3 ci/tools/test_runtime.py --port \"\$1\"; done' _"
+case_ 0 "lint-ci-ports: each loop iteration can establish its own band" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'for item in one; do set -- \"\$TEST_BASE_PORT\"; done > \"\$(python3 ci/tools/test_runtime.py --port \"\$1\")\"' _ ignored"
+finding_case_ "lint-ci-ports: a loop redirect cannot use the body positionals" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'for item in one; do :; done > \"\$(python3 ci/tools/test_runtime.py --port \"\$TEST_BASE_PORT\")\"' _"
+case_ 0 "lint-ci-ports: a loop redirect can use an explicit band" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'for item in one; do :; done > \"\$(python3 ci/tools/test_runtime.py --port \"\$1\")\"' _ \"\$TEST_BASE_PORT\""
+case_ 0 "lint-ci-ports: a read-only loop redirect can use the incoming band" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "python3 ci/tools/ci_asan_observation.py run debug bin log bash ci/tools/ci-hang-guard.sh 10 log -- sh -c 'python3 ci/tools/test_runtime.py --port \"\$1\"' _ \"\$TEST_BASE_PORT\""
+case_ 0 "lint-ci-ports: nested launch wrappers preserve a quoted forwarded band" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "python3 ci/tools/ci_asan_observation.py run debug bin log bash ci/tools/ci-hang-guard.sh 10 log -- sh -c 'python3 ci/tools/test_runtime.py --port \"\$1\"' _ \$TEST_BASE_PORT"
+finding_case_ "lint-ci-ports: nested launch wrappers cannot prove an unquoted forwarded band" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "name=ignored; bash -c 'set -- \"\$TEST_BASE_PORT\"; python3 ci/tools/test_runtime.py --port \"\$0\"' \"\$name\""
+finding_case_ "lint-ci-ports: a dynamic dollar zero cannot inherit the first set operand" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "name=ignored; bash -c 'set -- \"\$TEST_BASE_PORT\"; python3 ci/tools/test_runtime.py --port \"\$1\"' \"\$name\""
+case_ 0 "lint-ci-ports: set can establish the first argument with a dynamic dollar zero" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "$(cat <<'PORT_SHIFT'
+set -- "$TEST_BASE_PORT"
+extra=ignored
+bash -c 'shift 2; python3 ci/tools/test_runtime.py --port "$1"' _ "$1" "$extra" ignored
+PORT_SHIFT
+)"
+finding_case_ "lint-ci-ports: a counted shift cannot assume an unresolved argument list is short" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "$(cat <<'PORT_ANSI'
+bash -c $'printf "%s" $\'\xff\''
+PORT_ANSI
+)"
+case_ 0 "lint-ci-ports: nested ANSI-C quotes preserve non-UTF-8 bytes" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command 'builtin python3 ci/tools/test_runtime.py || :'
+case_ 0 "lint-ci-ports: a builtin-only probe cannot launch external Python" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command 'builtin command python3 ci/tools/test_runtime.py'
+finding_case_ "lint-ci-ports: builtin command can launch external Python" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'python3 ci/tools/test_runtime.py --port "\x04"'
+finding_case_ "lint-ci-ports: literal control bytes cannot prove an unquoted band" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'python3 ci/tools/test_runtime.py --port "\x01"'
+finding_case_ "lint-ci-ports: literal control bytes cannot prove a quoted band" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'printf "%s" "literal-\x04-\U00010437"'
+case_ 0 "lint-ci-ports: workflow fixture preserves a control byte and supplementary Unicode" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'  :\n:\n\n'
+case_ 0 "lint-ci-ports: workflow fixture preserves indentation and trailing blank lines" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'bash -c \x27set -- ignored; { set -- "$TEST_BASE_PORT"; "}"; } | cat; python3 ci/tools/test_runtime.py --port "$1"\x27 _'
+finding_case_ "lint-ci-ports: a quoted closer cannot end the group" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+
+port_command 'if true; then :; else python3 ci/tools/test_runtime.py; fi'
+finding_case_ "lint-ci-ports: else runtime needs port" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command 'if false; then :; elif python3 ci/tools/test_runtime.py; then :; fi'
+finding_case_ "lint-ci-ports: elif runtime needs port" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'python3 ci/tools/test_runtime.py -- --port "$TEST_BASE_PORT"'
+finding_case_ "lint-ci-ports: port after option terminator is ignored" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'python3 ci/tools/test_runtime.py --port "$TEST_BASE_PORT" --'
+case_ 0 "lint-ci-ports: port before option terminator applies" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command 'python3 ci/tools/ci_asan_observation.py run debug bin log python3 ci/tools/test_runtime.py'
+finding_case_ "lint-ci-ports: observer direct command needs port" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command 'python3 ci/tools/ci_asan_observation.py run debug bin log echo -- python3 ci/tools/test_runtime.py'
+case_ 0 "lint-ci-ports: observer echo is not runtime" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command 'bash ci/tools/ci-hang-guard.sh 10 log -- echo -- python3 ci/tools/test_runtime.py'
+case_ 0 "lint-ci-ports: guard echo is not runtime" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal arithmetic fixture
+port_command 'mask=$((8 << (1 + 1)))'
+case_ 0 "lint-ci-ports: unrelated arithmetic shift is valid" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal arithmetic fixture
+port_command $'(( count = 1 << 2 ))\npython3 ci/tools/test_runtime.py --port "$TEST_BASE_PORT"'
+case_ 0 "lint-ci-ports: standalone arithmetic shift is valid" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'if (( count = 1 << 2 )); then\npython3 ci/tools/test_runtime.py\nfi'
+finding_case_ "lint-ci-ports: standalone arithmetic does not hide runtime" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal arithmetic fixture
+port_command 'mask=$((8 << (1 + 1))); python3 ci/tools/test_runtime.py'
+finding_case_ "lint-ci-ports: arithmetic does not hide runtime" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'mask=$((8 << (1 + 1))); python3 ci/tools/test_runtime.py --port "$TEST_BASE_PORT"'
+case_ 0 "lint-ci-ports: arithmetic with banded runtime passes" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal arithmetic fixture
+port_command 'mask=$((1 + $(python3 ci/tools/test_runtime.py)))'
+finding_case_ "lint-ci-ports: runtime inside arithmetic needs port" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'mask=$((1 + $(python3 ci/tools/test_runtime.py --port "$TEST_BASE_PORT")))'
+case_ 0 "lint-ci-ports: runtime inside arithmetic accepts band" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command 'python3 -- ci/tools/test_runtime.py'
+finding_case_ "lint-ci-ports: Python terminator still runs script" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'python3 -u -- ci/tools/test_runtime.py --port "$TEST_BASE_PORT"'
+case_ 0 "lint-ci-ports: Python terminator accepts band" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command '( python3 ci/tools/test_runtime.py )'
+finding_case_ "lint-ci-ports: subshell runtime needs port" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command '(python3 ci/tools/test_runtime.py --port "$TEST_BASE_PORT")'
+case_ 0 "lint-ci-ports: subshell runtime passes port" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command 'echo "( python3 ci/tools/test_runtime.py )"'
+case_ 0 "lint-ci-ports: quoted parentheses are literal" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command 'echo \( python3 ci/tools/test_runtime.py \)'
+case_ 0 "lint-ci-ports: escaped parentheses are literal" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'python3 ci/tools/test_runtime.py --port "${TEST_BASE_PORT:?}"'
+case_ 0 "lint-ci-ports: required nonempty band expansion" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'python3 ci/tools/test_runtime.py --port "${TEST_BASE_PORT?}"'
+case_ 0 "lint-ci-ports: required set band expansion" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'python3 ci/tools/test_runtime.py --port "${TEST_BASE_PORT:-0}"'
+finding_case_ "lint-ci-ports: fallback expansion is not the band" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command '{ python3 ci/tools/test_runtime.py; }'
+finding_case_ "lint-ci-ports: brace group runtime needs port" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command '{ python3 ci/tools/test_runtime.py --port "$TEST_BASE_PORT"; }'
+case_ 0 "lint-ci-ports: brace group runtime passes port" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command 'echo { python3 ci/tools/test_runtime.py'
+case_ 0 "lint-ci-ports: brace argument is not a group" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command 'echo "{" python3 ci/tools/test_runtime.py'
+case_ 0 "lint-ci-ports: quoted brace is literal" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command 'echo \{ python3 ci/tools/test_runtime.py'
+case_ 0 "lint-ci-ports: escaped brace is literal" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'python3 ci/tools/test_runtime.py >$(mktemp) --port "$TEST_BASE_PORT"'
+case_ 0 "lint-ci-ports: redirect substitution preserves port" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'python3 ci/tools/test_runtime.py >$(python3 ci/tools/test_runtime.py) --port "$TEST_BASE_PORT"'
+finding_case_ "lint-ci-ports: runtime inside substitution needs port" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'python3 ci/tools/test_runtime.py >$(python3 ci/tools/test_runtime.py --port "$TEST_BASE_PORT") --port "$TEST_BASE_PORT"'
+case_ 0 "lint-ci-ports: runtime inside substitution passes port" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'python3 ci/tools/test_runtime.py >$(printf "%s" "$(printf x)") --port "$TEST_BASE_PORT"'
+case_ 0 "lint-ci-ports: nested redirect substitution preserves port" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command 'echo \$\(python3 ci/tools/test_runtime.py\)'
+case_ 0 "lint-ci-ports: escaped substitution is literal" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "echo '\$(python3 ci/tools/test_runtime.py)'"
+case_ 0 "lint-ci-ports: single quoted substitution is literal" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command 'echo "$(python3 ci/tools/test_runtime.py)"'
+finding_case_ "lint-ci-ports: double quoted substitution executes" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'cat <<EOF\ndata\\\nEOF\npython3 ci/tools/test_runtime.py\nEOF'
+case_ 0 "lint-ci-ports: unquoted heredoc continuation joins delimiter" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'cat <<-EOF\n\tdata\\\n\tEOF\n\tpython3 ci/tools/test_runtime.py\n\tEOF'
+case_ 0 "lint-ci-ports: tab stripped heredoc continuation joins delimiter" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'cat <<\x27EOF\x27\ndata\\\nEOF\npython3 ci/tools/test_runtime.py'
+finding_case_ "lint-ci-ports: quoted heredoc does not join delimiter" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'cat <<EOF\ndata\\\\\nEOF\npython3 ci/tools/test_runtime.py'
+finding_case_ "lint-ci-ports: escaped heredoc backslash does not join" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'result=$(printf x # note (\n)'
+case_ 0 "lint-ci-ports: substitution comment parentheses are ignored" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal substitution for the fixture
+port_command 'result=$(printf x#note\()'
+case_ 0 "lint-ci-ports: hash inside word is not a comment" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command $'python3 ci/tools/test_runtime.py --port $TEST_BASE_\\\nPORT'
+case_ 0 "lint-ci-ports: continued bare variable expands" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command $'python3 ci/tools/test_runtime.py --port "${TEST_BASE_\\\nPORT:?}"'
+case_ 0 "lint-ci-ports: continued braced variable expands" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC2016 # preserve the literal for the workflow fixture
+port_command $'python3 ci/tools/test_runtime.py --port \x27$TEST_BASE_\\\nPORT\x27'
+finding_case_ "lint-ci-ports: single quoted continued variable is literal" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+# shellcheck disable=SC1003,SC2016 # preserve the trailing backslashes and variable
+port_command "$(printf '%s\n%s' 'python3 ci/tools/test_runtime.py --port $TEST_BASE_\\' 'PORT')"
+finding_case_ "lint-ci-ports: escaped backslash does not continue variable" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'cat <<-EOF\nEO\\\n\tF\npython3 ci/tools/test_runtime.py\nEOF'
+case_ 0 "lint-ci-ports: interior tab survives heredoc continuation" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'cat <<-EOF\n\tEO\\\nF\npython3 ci/tools/test_runtime.py'
+finding_case_ "lint-ci-ports: continued heredoc delimiter resumes checking" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'result=$(cat <<\x27EOF\x27\n)\nEOF\n)'
+case_ 0 "lint-ci-ports: quoted heredoc inside substitution is data" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'result=$(cat <<EOF\n)\nEOF\n)'
+case_ 0 "lint-ci-ports: plain heredoc inside substitution is data" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'result=$(cat <<-EOF\n\t)\n\tEOF\n)'
+case_ 0 "lint-ci-ports: tab stripped heredoc inside substitution is data" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command $'result=$(cat <<\x27EOF\x27\n)\nEOF\npython3 ci/tools/test_runtime.py\n)'
+finding_case_ "lint-ci-ports: runtime after substitution heredoc needs port" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'python3 ci/tools/test_runtime.py --port \"\$1\"' _ \"\$TEST_BASE_PORT\""
+case_ 0 "lint-ci-ports: shell positional port passes band" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'python3 ci/tools/test_runtime.py --port \"\$1\"' _ 0 \"\$TEST_BASE_PORT\""
+finding_case_ "lint-ci-ports: wrong shell positional port rejected" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash -c 'python3 ci/tools/test_runtime.py --port \"\$1\"' \"\$TEST_BASE_PORT\""
+finding_case_ "lint-ci-ports: shell arg zero is not arg one" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash ci/tools/ci-hang-guard.sh 10 log -- bash -c 'python3 ci/tools/test_runtime.py --port \"\$1\"' _ \"\$TEST_BASE_PORT\""
+case_ 0 "lint-ci-ports: guard shell positional port passes band" bash ci/tools/lint-ci-ports.sh "$port_fixture"
+port_command "bash ci/tools/ci-hang-guard.sh 10 log -- bash -c 'python3 ci/tools/test_runtime.py --port \"\$1\"' _ 0 \"\$TEST_BASE_PORT\""
+finding_case_ "lint-ci-ports: guard wrong shell positional port rejected" 'runs test_runtime.py without --port from TEST_BASE_PORT' bash ci/tools/lint-ci-ports.sh "$port_fixture"
+echo "ok   lint-ci-ports: $port_syntax_count decoded fixture Bash syntax checks"
+rm -f "$port_fixture"
+
 # A job whose only binder is `prove` (not ci/tools/test_runtime.py) used to be
 # exempt from the "declare TEST_BASE_PORT" requirement, even though `prove` is
 # already a BINDERS member and the ordering check already treats it as one.
@@ -645,6 +1170,28 @@ case_ 2 "policy runners: unparsable YAML is exit 2, not clean" \
     env "WORKFLOW_POLICY_ROOT=$badroot" python3 ci/linter/workflow_policy.py runners
 
 # ----------------------------------------------------------------------------
+# A valid digest in the wrong position must fail and stamping must repair it.
+stamp_root="$(mktemp -d)"
+git -C "$stamp_root" init -q
+mkdir -p "$stamp_root/.github/workflows"
+printf 'name: fixture\n' > "$stamp_root/.github/workflows/ci.yml"
+case_ 0 "sync-stamp: stamp fixture" env -C "$stamp_root" bash "$ROOT/ci/tools/sync-stamp.sh"
+# shellcheck disable=SC2016 # awk-style sed command uses a literal address
+sed -i '1{h;d}; $G' "$stamp_root/.github/workflows/ci.yml"
+finding_case_ "sync-stamp: reject misplaced stamp" 'MISPLACED stamp:' env -C "$stamp_root" bash "$ROOT/ci/tools/sync-stamp.sh" --check
+case_ 0 "sync-stamp: repair misplaced stamp" env -C "$stamp_root" bash "$ROOT/ci/tools/sync-stamp.sh"
+case_ 0 "sync-stamp: repaired stamp checks" env -C "$stamp_root" bash "$ROOT/ci/tools/sync-stamp.sh" --check
+mkdir -p "$stamp_root/.github/scripts"
+printf '#!/bin/sh\necho fixture\n' > "$stamp_root/.github/scripts/example.sh"
+case_ 0 "sync-stamp: stamp shebang fixture" env -C "$stamp_root" bash "$ROOT/ci/tools/sync-stamp.sh"
+case_ 0 "sync-stamp: stamp after shebang checks" env -C "$stamp_root" bash "$ROOT/ci/tools/sync-stamp.sh" --check
+# shellcheck disable=SC2016 # the sed command refers to the last line
+sed -i '2{h;d}; $G' "$stamp_root/.github/scripts/example.sh"
+finding_case_ "sync-stamp: reject moved shebang stamp" 'MISPLACED stamp:' env -C "$stamp_root" bash "$ROOT/ci/tools/sync-stamp.sh" --check
+case_ 0 "sync-stamp: repair shebang stamp" env -C "$stamp_root" bash "$ROOT/ci/tools/sync-stamp.sh"
+case_ 0 "sync-stamp: repaired shebang checks" env -C "$stamp_root" bash "$ROOT/ci/tools/sync-stamp.sh" --check
+rm -rf "${stamp_root:?}"
+
 # Every lint wrapper must observe failure from its file-list producer.
 #
 # Process substitution returns mapfile's status, not lint_files' status. The
@@ -1824,6 +2371,16 @@ emit_fixture "" ""
 case_ 2 "carve-init: no configured nginx tree is exit 2, not clean" \
     env -C "$mutroot" NGX_SRC_TREE=/nonexistent ./ci/tools/lint-carve-init.sh
 
+# The configure-only tree lives outside .build; the hint must name its selector.
+# shellcheck disable=SC2329 # called by case_ through its argument
+carve_hint() {
+    local out status
+    out="$(env -C "$mutroot" NGX_SRC_TREE=/nonexistent ./ci/tools/lint-carve-init.sh 2>&1)"; status=$?
+    [ "$status" -eq 2 ] && [[ "$out" == *'Rejected NGX_SRC_TREE: /nonexistent'* ]] && \
+        [[ "$out" == *'Set NGX_SRC_TREE to the tree= path printed by that command.'* ]]
+}
+case_ 0 "carve-init: configure hint selects the printed tree" carve_hint
+
 # A tree carrying objs/Makefile but no nginx sources is NOT usable. ci-build.sh
 # leaves per-mode variant directories under .build/ that hold an objs/ and
 # nothing else, and one of those is usually the NEWEST match -- selecting one
@@ -1851,19 +2408,35 @@ case_ 2 "carve-init: an invalid configuration selector is exit 2" \
 # The wrapper must observe a work-list producer that fails after emitting a
 # plausible prefix. Process substitution used to discard that exit status and
 # turn the truncated list into a clean skip.
-mkdir -p "$mutroot/fakebin"
+mkdir -p "$mutroot/fakebin" "$mutroot/ci/linter"
+git -C "$mutroot" init -q
+cp ci/linter/lint-carve-init.sh ci/linter/lib.sh "$mutroot/ci/linter/"
 cat > "$mutroot/fakebin/git" <<'GITEOF'
 #!/usr/bin/env bash
 if [ "${1:-}" = "ls-files" ]; then
     printf '%s\0' src/ngx_http_cache_turbo_shm.c
-    exit 1
+    exit "${FAKE_GIT_STATUS:-1}"
 fi
 exec "${REAL_GIT:?}" "$@"
 GITEOF
 chmod +x "$mutroot/fakebin/git"
+case_ 0 "carve-init wrapper: clean fixture parses" \
+    env -C "$mutroot" PATH="$mutroot/fakebin:$PATH" REAL_GIT="$(command -v git)" \
+    FAKE_GIT_STATUS=0 LINT_MODE=all NGX_SRC_TREE=- CARVE_INIT_CONFIGS=default \
+    CARVE_INIT_PIN_COUNT=0 bash ci/linter/lint-carve-init.sh
 case_ 2 "carve-init wrapper: a failing file-list producer is exit 2" \
-    env PATH="$mutroot/fakebin:$PATH" REAL_GIT="$(command -v git)" LINT_MODE=all \
-    ci/linter/lint-carve-init.sh
+    env -C "$mutroot" PATH="$mutroot/fakebin:$PATH" REAL_GIT="$(command -v git)" \
+    FAKE_GIT_STATUS=1 LINT_MODE=all NGX_SRC_TREE=- CARVE_INIT_CONFIGS=default CARVE_INIT_PIN_COUNT=0 \
+    bash ci/linter/lint-carve-init.sh
+# shellcheck disable=SC2329 # called by case_ through its argument
+carve_producer_diagnostic() {
+    local out status
+    out="$(env -C "$mutroot" PATH="$mutroot/fakebin:$PATH" REAL_GIT="$(command -v git)" \
+        FAKE_GIT_STATUS=1 LINT_MODE=all NGX_SRC_TREE=- CARVE_INIT_CONFIGS=default \
+        CARVE_INIT_PIN_COUNT=0 bash ci/linter/lint-carve-init.sh 2>&1)"; status=$?
+    [ "$status" -eq 2 ] && [[ "$out" == *'Git file-list producer failed'* ]]
+}
+case_ 0 "carve-init wrapper: failed producer names the cause" carve_producer_diagnostic
 
 # ----------------------------------------------------------------------------
 # carve-init: the MALFORMED-INPUT TABLE.
