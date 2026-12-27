@@ -73,9 +73,9 @@ completeness calculations are not writers.
 
 | JSON field(s) | Writers and conditions beyond initialization |
 | --- | --- |
-| hits | `access:access_l1_serve_fresh`, `access_l2_promote_serve`, `access_cold` (fresh entry found on either cold-resolution path) |
+| hits | `access:access_l1_serve_fresh`, `access_l2_promote_serve` (fresh promotion), `access_cold` (fresh entry found on either cold-resolution path) |
 | misses | `access:veto_request`, `access_prologue` (bypass or expired/policy paths), `access_breaker_gate`, `access_min_uses`, `cold_resume_locked`, `access_cold`, `access_handler`, `cold_wait` (timeout/resume/fallback paths) |
-| stale_serves | `access:access_l1_serve_stale`, `access_only_if_cached`, `access_breaker_gate`, `cold_wait` (stale and error fallback delivery paths) |
+| stale_serves | `access:access_l1_serve_stale`, `access_l2_promote_serve` (stale promotion), `access_only_if_cached`, `access_breaker_gate`, `cold_wait` (stale and error fallback delivery paths) |
 | refreshes | `access:access_l1_serve_stale` (refresh initiation), `filters:header_filter_freshen_304` |
 | evictions | `shm:shm_evict_one` (both LRU victim branches) |
 | l2_hits, l2_misses | `access:access_l2_promote_serve`, `access_l2_miss_account`, respectively |

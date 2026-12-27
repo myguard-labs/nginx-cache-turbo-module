@@ -54,6 +54,7 @@ STALE_SITES = (
     ("access_l1_serve_stale", "hit"),
     ("access_l1_serve_stale", "hit"),
     ("access_only_if_cached", "hit"),
+    ("access_l2_promote_serve", "hit"),
     ("access_breaker_gate", "hit"),
     ("cold_wait", "hit"),
 )

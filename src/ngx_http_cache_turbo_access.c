@@ -3195,8 +3195,9 @@ ngx_http_cache_turbo_access_l2_promote_serve(ngx_http_request_t *r,
      * refreshed it), so evaluate it on its own age, not the L1
      * verdict. If it fails, revalidate at origin instead of serving
      * the rejected copy (req_reval blocks the cold-claim re-serve). */
-    ngx_int_t  l2_fresh_ok = 1, l2_stale_ok = 1;
-    ngx_int_t  promote_rc;
+    ngx_int_t   l2_fresh_ok = 1, l2_stale_ok = 1;
+    ngx_int_t   promote_rc;
+    ngx_uint_t  stale = (rem_fresh <= 0);
 
     /* P2: same gate as the L1 verdict above — only run the bounds
      * check when the client actually sent one. With none set the
@@ -3210,9 +3211,7 @@ ngx_http_cache_turbo_access_l2_promote_serve(ngx_http_request_t *r,
             &l2_fresh_ok, &l2_stale_ok);
     }
 
-    if ((rem_fresh > 0 && !l2_fresh_ok)
-        || (rem_fresh <= 0 && !l2_stale_ok))
-    {
+    if ((!stale && !l2_fresh_ok) || (stale && !l2_stale_ok)) {
         ctx->req_reval = 1;
         ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
             "cache_turbo: L2 blob fails request freshness bounds "
@@ -3285,7 +3284,11 @@ ngx_http_cache_turbo_access_l2_promote_serve(ngx_http_request_t *r,
                        &r->uri, (ngx_uint_t) hash);
     }
 
-    (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->hits, 1);
+    if (stale) {
+        (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->stale_serves, 1);
+    } else {
+        (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->hits, 1);
+    }
     (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->l2_hits, 1);
     ngx_log_debug3(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "cache_turbo: L2 HIT \"%V\" key=%ui len=%uz "
@@ -3293,8 +3296,8 @@ ngx_http_cache_turbo_access_l2_promote_serve(ngx_http_request_t *r,
                    ctx->l2_blob_len);
 
     *out_rc = ngx_http_cache_turbo_serve(r, ctx->l2_blob,
-              ctx->l2_blob_len, rem_fresh <= 0 ? 1 : 0,
-              z, NULL, NGX_HTTP_CACHE_TURBO_SR_NONE);
+              ctx->l2_blob_len, stale, z, NULL,
+              NGX_HTTP_CACHE_TURBO_SR_NONE);
     ngx_http_cache_turbo_vhost_account_serve(clcf, *out_rc);
     return NGX_DONE;
 

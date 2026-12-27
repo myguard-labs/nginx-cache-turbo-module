@@ -491,11 +491,13 @@ def test_l2_preserves_original_freshness(ng: Nginx, origin: Origin,
                                          redis: RedisServer) -> None:
     """An L2 hit restores remaining freshness instead of resetting the location
     TTL. Seed an already-stale object with one second left in its original
-    stale window: first read is STALE, then it expires and the origin is used."""
+    stale window: first read counts as a stale serve, then the origin is used."""
     uri = "/l2e/original-lifetime"
     key = l2_key(uri)
     redis.cli("DEL", key, lock_key(uri))
     seeded = b"l2-aged\n"
+    counters = ("hits", "stale_serves", "l2_hits")
+    before = tuple(_admin_stat(ng, name) for name in counters)
     blob = make_ctb5_blob(
         seeded, created=int(time.time()) - 2, fresh_ttl=1, stale_ttl=4)
     redis.set_raw(key, blob, 60_000)
@@ -506,6 +508,9 @@ def test_l2_preserves_original_freshness(ng: Nginx, origin: Origin,
     assert h.get("x-cache") == "STALE", \
         f"aged L2 object was re-promoted as {h.get('x-cache')}, expected STALE"
     assert origin.hits == origin_before, "stale L2 hit unexpectedly used origin"
+    deltas = tuple(_admin_stat(ng, name) - start
+                   for name, start in zip(counters, before, strict=True))
+    assert deltas == (0, 1, 1), f"stale L2 hit changed {counters} by {deltas}"
 
     time.sleep(2.3)
     origin_before_expired = origin.hits_for("/original-lifetime")
@@ -1457,6 +1462,8 @@ def test_security_nav_headers_replay_byte_identical_l2(
         "L1-only purge deleted the L2 key (test setup broken)"
 
     origin_before = origin.hits_for("hdrreplay-l2")
+    hits_before = _admin_stat(ng, "hits")
+    stale_before = _admin_stat(ng, "stale_serves")
     l2_before = _admin_stat(ng, "l2_hits")
     hit = fetch_header_pairs(ng.port, uri)
     assert [v for k, v in hit[2] if k.lower() == "x-cache"] == ["HIT"], \
@@ -1465,6 +1472,10 @@ def test_security_nav_headers_replay_byte_identical_l2(
         "L2 promote reached the origin"
     assert _admin_stat(ng, "l2_hits") == l2_before + 1, \
         "HIT was not served from L2 (l2_hits did not move by 1)"
+    assert _admin_stat(ng, "hits") == hits_before + 1, \
+        "fresh L2 serve did not count as one fresh hit"
+    assert _admin_stat(ng, "stale_serves") == stale_before, \
+        "fresh L2 serve counted as stale"
     assert_hdr_replay_identical(miss, hit, "L2")
 
     again = fetch_header_pairs(ng.port, uri)          # now an L1 HIT
