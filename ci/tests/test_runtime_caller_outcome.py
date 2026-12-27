@@ -102,6 +102,7 @@ class CallerOutcomeTests(unittest.TestCase):
         # CT1222W-ADMIN-REPLIES: 860 -> 863.
         # The guide purge test: 871 -> 872 and 528 -> 529, without stats roots 863 -> 864.
         # The nested "off" and repeat tests: 864 -> 871.
+        # WS-METRICS adds test_warm_crawl_metrics: 871 -> 872.
         stats_roots = (
             "test_admin_wire_contract",
             "test_admin_stats_capacity",
@@ -114,12 +115,14 @@ class CallerOutcomeTests(unittest.TestCase):
         )
         for name in stats_roots:
             self.assertEqual(full.count(name), 1, name)
-        self.assertEqual(len([name for name in full if name not in stats_roots]), 871)
-        # CI-ASAN-DEEP-SPLIT (c1274): PR ASan runs the 529-root prefix before
+        self.assertEqual(len([name for name in full if name not in stats_roots]), 872)
+        # CI-ASAN-DEEP-SPLIT (c1274): PR ASan runs the 530-root prefix before
         # run_all's `if full_roster:` block; test_l2_outcome_counters is in the
-        # moved tail, so the pr non-stats count is 529 - 7 = 522.
-        self.assertEqual(len(pr), 529)
-        self.assertEqual(len([name for name in pr if name not in stats_roots]), 522)
+        # moved tail, so the pr non-stats count is 530 - 7 = 523.
+        for roster in (full, pr):
+            self.assertEqual(roster.count("test_warm_crawl_metrics"), 1)
+        self.assertEqual(len(pr), 530)
+        self.assertEqual(len([name for name in pr if name not in stats_roots]), 523)
 
     def test_manifest_rejects_unsupported_inactive_branch(self):
         source = b"def run_all():\n    if redis is not None:\n        arbitrary()\n"
