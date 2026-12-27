@@ -178,9 +178,10 @@ cache_turbo_keep_stale   2h;
 cache_turbo_valid   60s;
 ```
 
-The copy stays fresh for `60s`. For a qualifying origin failure, the
-ordinary `cache_turbo_keep_stale` fallback lasts up to `2h` when the response
-policy allows it.
+This example configures a fresh TTL of `60s`. A location that honors origin
+freshness can use a lifetime from the response. For a qualifying origin
+failure, the ordinary `cache_turbo_keep_stale` fallback lasts up to `2h`
+when the response policy allows it.
 See [qualifying failures](../README.md#which-failures-count-as-the-origin-is-down)
 and [outage handling](../README.md#what-outage-handling-cannot-do).
 
