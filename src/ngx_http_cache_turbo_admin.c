@@ -12,6 +12,7 @@
 #include "ngx_http_cache_turbo_internal.h"
 #include "ngx_http_cache_turbo_stats_schema.h"
 #include "ngx_http_cache_turbo_negotiate.h"
+#include "ngx_http_cache_turbo_crawl.h"
 
 /* R5-1 (perf-microtier-hitpath): default-hide every symbol this TU defines
  * so a module-internal call becomes a direct call instead of a PLT-indirect
@@ -1326,6 +1327,7 @@ ngx_http_cache_turbo_admin_stats_dispatch(ngx_http_request_t *r,
     ngx_http_cache_turbo_admin_stats_test_mid_create(clcf, z);
 #endif
     clcf->l1->stats(z, &snapshot.stats);
+    ngx_http_cache_turbo_crawl_stats(ngx_cycle, &snapshot.crawler);
     snapshot.lock_ttl = clcf->lock_ttl;
     return ngx_http_cache_turbo_admin_stats_reply(r, clcf, &snapshot, format, escaping);
 }

@@ -126,15 +126,16 @@ import test_runtime_base as base
 # CT1222W-ADMIN-REPLIES adds the reply table tests and the first-page UNLINK test: 868 -> 871 and 528 -> 528.
 # The guide purge test: 871 -> 872 and 528 -> 529.
 # The nested "off" and repeat tests: 872 -> 879.
+# WS-METRICS adds test_warm_crawl_metrics: full 879 -> 880, PR 529 -> 530.
 ROSTER = {
-    "count": 879,
-    "sha256": "98d03015d190a5d664d53ff02fb86292a41a3618c6bc714e7b58491c6b8468e1",
+    "count": 880,
+    "sha256": "346336629a2932786b0bd623d3029933c9c035e6dc9a25587950abc10824e6d0",
 }
-# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-529, the prefix before
+# CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-530, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.
 ROSTER_PR = {
-    "count": 529,
-    "sha256": "fe88db398114994c992c4dac985d50533a349cbc14e299564ac79ba7a826307a",
+    "count": 530,
+    "sha256": "a8102ec4460570d9c20964c98f6e5ed1dc07b1bc0cc9cb59b67c7fe2a320fb31",
 }
 ROSTERS = {"full": ROSTER, "pr": ROSTER_PR}
 

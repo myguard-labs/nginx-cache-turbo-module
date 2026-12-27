@@ -237,6 +237,59 @@
       "targets": [
         { "expr": "cache_turbo_bg_inflight{zone=~\"$zone\"}", "legendFormat": "{{instance}} {{zone}}" }
       ]
+    },
+    {
+      "title": "Crawler runs by result",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 62 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [
+        { "expr": "cache_turbo_crawler_runs_total", "legendFormat": "{{job}} {{instance}} {{result}}" }
+      ]
+    },
+    {
+      "title": "Crawler page fetches and fresh hits",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 62 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [
+        { "expr": "cache_turbo_crawler_pages_fetched_total", "legendFormat": "{{job}} {{instance}} fetched" },
+        { "expr": "cache_turbo_crawler_pages_fresh_total", "legendFormat": "{{job}} {{instance}} fresh hits" }
+      ]
+    },
+    {
+      "title": "Crawler fetch failures and dropped items",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 70 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [
+        { "expr": "cache_turbo_crawler_fetch_failures_total", "legendFormat": "{{job}} {{instance}} fetch failures" },
+        { "expr": "cache_turbo_crawler_items_dropped_cap_total", "legendFormat": "{{job}} {{instance}} crawl budget drops" },
+        { "expr": "cache_turbo_crawler_items_dropped_doc_total", "legendFormat": "{{job}} {{instance}} document and URL drops" }
+      ]
+    },
+    {
+      "title": "Last crawl completion",
+      "type": "stat",
+      "gridPos": { "h": 8, "w": 6, "x": 12, "y": 70 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "dateTimeAsIso", "mappings": [ { "type": "value", "options": { "0": { "text": "No completion" } } } ] } },
+      "targets": [
+        { "expr": "cache_turbo_crawler_last_completed_timestamp_seconds * 1000", "legendFormat": "{{job}} {{instance}}", "instant": true, "range": false }
+      ]
+    },
+    {
+      "title": "Last crawl duration",
+      "type": "stat",
+      "gridPos": { "h": 8, "w": 6, "x": 18, "y": 70 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "ms" } },
+      "targets": [
+        { "expr": "cache_turbo_crawler_last_duration_ms and (cache_turbo_crawler_last_completed_timestamp_seconds > 0)", "legendFormat": "{{job}} {{instance}}", "instant": true, "range": false }
+      ]
     }
   ]
 }

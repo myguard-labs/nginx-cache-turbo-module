@@ -6,10 +6,13 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "ci/tools"))
+from stats_crawler_cases import crawler_exposition, crawler_values
 
 
 def run(output: Path) -> None:
@@ -89,7 +92,9 @@ typedef struct { size_t len; u_char *data; } ngx_str_t;
         str(ROOT / "ci/tests/unit/test_stats_schema.c"), "-o", str(binary)]
     inputs = [ROOT / "src/ngx_http_cache_turbo_module.h", ROOT / "src/ngx_http_cache_turbo_shm.c",
               ROOT / "ci/tests/stats-contract.json", ROOT / "ci/tests/unit/test_stats_schema.c",
-              Path(__file__), header, output / "stats_test_types.h"]
+              Path(__file__), header, output / "stats_test_types.h",
+              ROOT / "src/ngx_http_cache_turbo_crawl_stats.h",
+              ROOT / "ci/tools/stats_crawler_cases.py"]
     manifest = {"inputs": {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs},
                 "compile": command}
     print("compile:", shlex.join(command), flush=True)
@@ -119,7 +124,8 @@ typedef struct { size_t len; u_char *data; } ngx_str_t;
         measurements.append({"mode": mode, "label": label, "count": count, "budgets": budgets})
         body, prometheus = result.stdout.split("\n", 1)
         values = json.loads(body)
-        assert list(values) == contract["json_keys"] + contract["vhost_registry"]["json_keys"], "JSON descriptor names/order/count changed"
+        assert list(values) == contract["json_keys"] + contract["vhost_registry"]["json_keys"] + ["crawler"], \
+            "JSON descriptor names/order/count changed"
         expected: str | int
         for i, key in enumerate(contract["json_keys"]):
             if key == "breaker_state":
@@ -150,7 +156,14 @@ typedef struct { size_t len; u_char *data; } ngx_str_t;
                 assert list(slot["backend_errors"][backend].values()) == expected_values[offset:offset + len(reasons)]
                 offset += len(reasons)
             assert slot["key_nodes_created"] == expected_values[16]
-        assert body == json.dumps(values, separators=(",", ":")), "JSON bytes changed"
+        crawler = crawler_values(contract, 2**64 - 1)
+        if mode != "max":
+            crawler["runs"] = {name: i for i, name in enumerate(crawler["runs"], 1)}
+            for i, key in enumerate(list(crawler)[1:], 7):
+                crawler[key] = i
+        assert values["crawler"] == crawler, "crawler snapshot value or field changed"
+        expected_json = values | {"crawler": crawler}
+        assert body == json.dumps(expected_json, separators=(",", ":")), "JSON bytes changed"
         escaped = label.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
         lines: list[str] = []
         for family in contract["prometheus_families"]:
@@ -184,6 +197,7 @@ typedef struct { size_t len; u_char *data; } ngx_str_t;
                     for backend, reasons in slot["backend_errors"].items():
                         for reason, value in reasons.items():
                             lines.append(f'{prefix},backend="{backend}",reason="{reason}"}} {value}\n')
+        lines.extend(crawler_exposition(contract, crawler))
         assert prometheus == "".join(lines), "Prometheus descriptor bytes/value/escaping changed"
     (output / "budgets.json").write_text(json.dumps(measurements, indent=2) + "\n")
     print(f"stats-schema: {len(cases)} cases passed; legacy + registry contract, 0/1/64/1024 slots, max/min, escaping, short/overflow bounds")

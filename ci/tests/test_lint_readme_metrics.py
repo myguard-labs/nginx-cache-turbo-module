@@ -24,12 +24,19 @@ CONTRACT = {
              "type": "counter", "labels": ["zone"]},
         ]
     },
+    "crawler": {
+        "families": [
+            {"name": "cache_turbo_crawler_last_duration_ms", "help": "c",
+             "type": "gauge", "labels": []},
+        ],
+    },
 }
 
 ROWS = {
     "hits": "| `cache_turbo_hits_total` | counter | Hits. |",
     "entries": "| `cache_turbo_entries` | gauge | Entries. |",
     "vhost": "| `cache_turbo_vhost_requests_total` | counter | Vhost. |",
+    "crawler": "| `cache_turbo_crawler_last_duration_ms` | gauge | Crawl. |",
 }
 
 
@@ -56,9 +63,15 @@ def test_in_sync_is_green(tmp_path):
 
 
 def test_removed_row_is_red(tmp_path):
-    r = run(tmp_path, readme([ROWS["hits"], ROWS["vhost"]]))
+    r = run(tmp_path, readme([ROWS["hits"], ROWS["vhost"], ROWS["crawler"]]))
     assert r.returncode == 1
     assert "missing metrics row `cache_turbo_entries`" in r.stdout
+
+
+def test_missing_crawler_row_is_red(tmp_path):
+    r = run(tmp_path, readme([value for key, value in ROWS.items() if key != "crawler"]))
+    assert r.returncode == 1
+    assert "missing metrics row `cache_turbo_crawler_last_duration_ms`" in r.stdout
 
 
 def test_extra_row_is_red(tmp_path):
@@ -70,7 +83,7 @@ def test_extra_row_is_red(tmp_path):
 
 def test_wrong_type_is_red(tmp_path):
     bad = "| `cache_turbo_entries` | counter | Entries. |"
-    r = run(tmp_path, readme([ROWS["hits"], bad, ROWS["vhost"]]))
+    r = run(tmp_path, readme([ROWS["hits"], bad, ROWS["vhost"], ROWS["crawler"]]))
     assert r.returncode == 1
     assert "`cache_turbo_entries` type is 'counter', contract says 'gauge'" in r.stdout
 

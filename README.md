@@ -2934,11 +2934,23 @@ that only exists when a sitemap is configured.
   `cache-turbo-warm` as an ordinary visitor.
 - **Logs.** Each crawl writes a `[notice]` "started" and a `[notice]` "ended:
   result=... sitemaps= fetched= fresh= failed= dropped_cap= dropped_doc=
-  time=" line. A failure to get or parse the sitemap (non-200, too large,
+  time=" line. A failure to get or parse the top sitemap (non-200, too large,
   timeout, DOCTYPE or malformed XML, gzip refusal, unreadable file, no usable
   listener, no TLS support) is logged at `[error]` and ends that crawl as
   `sitemap_failed`. A failed page fetch is logged at `[warn]`, counted in
-  `failed`, and the crawl goes on. The crawler adds no Prometheus metric.
+  `failed`, and the crawl goes on.
+- **Metrics.** The [crawler metrics](#crawler-metrics) count one result and
+  add the crawl's tallies when the crawler logs completion. An allocation
+  failure before a crawl is established or a process loss that bypasses the
+  completion path produces no sample for that crawl. Each scrape gets the
+  totals and both gauges together. The most recently published completion
+  sets both gauges. On a reload that reuses the crawler's shared memory, an
+  old worker's cleanup can publish that completion. Such a reload retains
+  the values across worker turnover, even if a cache zone is resized. A
+  rejected reload leaves the active values available. Stats report zeros
+  before the first completion and when there is no crawler mapping, including
+  after removal of all warm sitemap declarations. Re-enabling the crawler or
+  fully stopping and starting nginx creates a fresh mapping with zero values.
 
 #### Alternative without the crawler: a systemd timer
 
@@ -3474,7 +3486,7 @@ cache_turbo_autotuned_beta{zone="ct"} 1700
 cache_turbo_autotuned_load{zone="ct"} 1000
 ```
 
-Every sample is labelled by `zone`, so one job can scrape many zones. Metrics:
+Cache metrics carry a `zone` label, so one job can scrape many zones.
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
@@ -3558,6 +3570,33 @@ Useful PromQL: **hit ratio**
 rate(cache_turbo_misses_total[5m]))`, **backend regen rate**
 `rate(cache_turbo_refreshes_total[5m])`, plus `cache_turbo_regen_cost_ms` and
 `cache_turbo_autotuned_beta` as plain gauges.
+
+### Crawler metrics
+
+Every stats endpoint exposes the same crawler snapshot for all warm sitemap
+declarations on the nginx instance. Scrape one endpoint per instance for
+these metrics. The `result` label on the runs counter is the only crawler
+label. Crawler metrics have no URL, `zone` or `vhost` labels.
+
+JSON groups these values under `crawler`. The member names omit the
+`cache_turbo_crawler_` prefix and the counter suffix `_total`.
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `cache_turbo_crawler_runs_total` | counter | Completed runs by outcome. The JSON object contains all six outcomes as keys, including those with a count of zero. |
+| `cache_turbo_crawler_pages_fetched_total` | counter | Successful page fetches. |
+| `cache_turbo_crawler_pages_fresh_total` | counter | Successful page fetches served as fresh cache HITs. |
+| `cache_turbo_crawler_fetch_failures_total` | counter | Unsuccessful page fetches and failed child sitemap fetches or parses. A failed top sitemap is recorded as a run outcome. |
+| `cache_turbo_crawler_items_dropped_cap_total` | counter | Page and child sitemap entries skipped because of the crawl budget. |
+| `cache_turbo_crawler_items_dropped_doc_total` | counter | Entries dropped during sitemap extraction or by crawler URL validation, as recorded in `dropped_doc`. |
+| `cache_turbo_crawler_last_completed_timestamp_seconds` | gauge | Completion time in Unix seconds from nginx's wall clock. |
+| `cache_turbo_crawler_last_duration_ms` | gauge | Elapsed milliseconds for the same crawl, matching the completion log and including pacing and I/O. |
+
+`done` means the queues drained without crawl-budget drops, possibly with
+individual failures. `cap` means the queues drained with crawl-budget drops.
+`sitemap_failed` means the top sitemap failed. `nomem` records an allocation
+failure during the crawl, `aborted` records a crawl interrupted by worker
+shutdown, and `superseded` records a crawl displaced by a newer worker.
 
 ### Eviction pressure alert
 

@@ -5,6 +5,8 @@
 #ifndef NGX_HTTP_CACHE_TURBO_STATS_SCHEMA_H
 #define NGX_HTTP_CACHE_TURBO_STATS_SCHEMA_H
 
+#include "ngx_http_cache_turbo_crawl_stats.h"
+
 /* Registry snapshot states: empty -> captured -> sampled -> rendered. Only the
  * admin request owns this pool allocation. Under the zone mutex, capture the
  * published count, drops and immutable slot/label references together. Equal-
@@ -29,6 +31,7 @@ typedef struct {
  * globally atomic snapshot. lock_ttl belongs to the admin location. */
 typedef struct {
     ngx_http_cache_turbo_stats_t  stats;
+    ngx_http_cache_turbo_crawl_stats_t crawler;
     time_t                        lock_ttl;
     ngx_uint_t                    vhost_count;
     ngx_atomic_uint_t             vhost_registry_drops;
@@ -542,6 +545,144 @@ ngx_http_cache_turbo_stats_vhost_sample(ngx_http_cache_turbo_stats_writer_t *w,
 #define CT_STATS_TEXT_PROMETHEUS 1
 #define CT_STATS_TEXT_OPENMETRICS 2
 
+/* The crawler is instance-wide. The only label is the bounded run result. */
+static void
+ngx_http_cache_turbo_stats_crawler_family(
+    ngx_http_cache_turbo_stats_writer_t *w, ngx_str_t name, ngx_str_t help,
+    ngx_flag_t counter, ngx_flag_t openmetrics)
+{
+    if (counter && openmetrics) {
+        ngx_http_cache_turbo_stats_strip_total(w, &name);
+    }
+    CT_STATS_LITERAL(w, "# HELP ");
+    ngx_http_cache_turbo_stats_write(w, name.data, name.len);
+    CT_STATS_LITERAL(w, " ");
+    ngx_http_cache_turbo_stats_write(w, help.data, help.len);
+    CT_STATS_LITERAL(w, "\n# TYPE ");
+    ngx_http_cache_turbo_stats_write(w, name.data, name.len);
+    if (counter) {
+        CT_STATS_LITERAL(w, " counter\n");
+    } else {
+        CT_STATS_LITERAL(w, " gauge\n");
+    }
+}
+
+static void
+ngx_http_cache_turbo_stats_crawler_value(
+    ngx_http_cache_turbo_stats_writer_t *w, uint64_t value,
+    ngx_flag_t measure)
+{
+    if (measure) {
+        ngx_http_cache_turbo_stats_write(w, NULL,
+            sizeof("18446744073709551615") - 1);
+    } else {
+        ngx_http_cache_turbo_stats_number(w, value);
+    }
+}
+
+static void
+ngx_http_cache_turbo_stats_crawler(ngx_http_cache_turbo_stats_writer_t *w,
+    const ngx_http_cache_turbo_crawl_stats_t *stats, ngx_flag_t format,
+    ngx_flag_t measure)
+{
+    static const ngx_str_t runs = ngx_string("cache_turbo_crawler_runs_total");
+    static const ngx_str_t runs_help = ngx_string("Completed crawler runs by result.");
+    static const struct {
+        ngx_str_t  key, name, help;
+        size_t     offset;
+        ngx_flag_t counter;
+    } fields[] = {
+        { ngx_string("pages_fetched"),
+          ngx_string("cache_turbo_crawler_pages_fetched_total"),
+          ngx_string("Successful crawler page fetches."),
+          offsetof(ngx_http_cache_turbo_crawl_stats_t, pages_fetched), 1 },
+        { ngx_string("pages_fresh"),
+          ngx_string("cache_turbo_crawler_pages_fresh_total"),
+          ngx_string("Crawler page fetches served as fresh cache hits."),
+          offsetof(ngx_http_cache_turbo_crawl_stats_t, pages_fresh), 1 },
+        { ngx_string("fetch_failures"),
+          ngx_string("cache_turbo_crawler_fetch_failures_total"),
+          ngx_string("Crawler page or child sitemap failures."),
+          offsetof(ngx_http_cache_turbo_crawl_stats_t, fetch_failures), 1 },
+        { ngx_string("items_dropped_cap"),
+          ngx_string("cache_turbo_crawler_items_dropped_cap_total"),
+          ngx_string("Crawler items skipped by the crawl budget."),
+          offsetof(ngx_http_cache_turbo_crawl_stats_t, items_dropped_cap), 1 },
+        { ngx_string("items_dropped_doc"),
+          ngx_string("cache_turbo_crawler_items_dropped_doc_total"),
+          ngx_string("Crawler items dropped by extraction or URL validation."),
+          offsetof(ngx_http_cache_turbo_crawl_stats_t, items_dropped_doc), 1 },
+        { ngx_string("last_completed_timestamp_seconds"),
+          ngx_string("cache_turbo_crawler_last_completed_timestamp_seconds"),
+          ngx_string("Unix time of the last recorded crawler completion."),
+          offsetof(ngx_http_cache_turbo_crawl_stats_t,
+                   last_completed_timestamp_seconds), 0 },
+        { ngx_string("last_duration_ms"),
+          ngx_string("cache_turbo_crawler_last_duration_ms"),
+          ngx_string("Elapsed milliseconds of the last recorded crawler run."),
+          offsetof(ngx_http_cache_turbo_crawl_stats_t, last_duration_ms), 0 }
+    };
+    ngx_uint_t i;
+    ngx_str_t name;
+    uint64_t value;
+    ngx_flag_t openmetrics = (format == CT_STATS_TEXT_OPENMETRICS);
+
+    if (format) {
+        ngx_http_cache_turbo_stats_crawler_family(w, runs, runs_help, 1,
+                                                  openmetrics);
+    } else {
+        CT_STATS_LITERAL(w, ",\"crawler\":{\"runs\":{");
+    }
+    for (i = 0; i < CT_CRAWL_RESULTS; i++) {
+        name = ngx_http_cache_turbo_crawl_result_name(i);
+        if (format) {
+            ngx_http_cache_turbo_stats_write(w, runs.data, runs.len);
+            CT_STATS_LITERAL(w, "{result=\"");
+        } else {
+            if (i != 0) {
+                CT_STATS_LITERAL(w, ",");
+            }
+            CT_STATS_LITERAL(w, "\"");
+        }
+        ngx_http_cache_turbo_stats_write(w, name.data, name.len);
+        if (format) {
+            CT_STATS_LITERAL(w, "\"} ");
+        } else {
+            CT_STATS_LITERAL(w, "\":");
+        }
+        ngx_http_cache_turbo_stats_crawler_value(w, stats->runs[i], measure);
+        if (format) {
+            CT_STATS_LITERAL(w, "\n");
+        }
+    }
+    if (!format) {
+        CT_STATS_LITERAL(w, "}");
+    }
+    for (i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+        if (format) {
+            ngx_http_cache_turbo_stats_crawler_family(w, fields[i].name,
+                fields[i].help, fields[i].counter, openmetrics);
+            ngx_http_cache_turbo_stats_write(w,
+                fields[i].name.data, fields[i].name.len);
+            CT_STATS_LITERAL(w, " ");
+        } else {
+            CT_STATS_LITERAL(w, ",\"");
+            ngx_http_cache_turbo_stats_write(w,
+                fields[i].key.data, fields[i].key.len);
+            CT_STATS_LITERAL(w, "\":");
+        }
+        ngx_memcpy(&value, (const u_char *) stats + fields[i].offset,
+                   sizeof(value));
+        ngx_http_cache_turbo_stats_crawler_value(w, value, measure);
+        if (format) {
+            CT_STATS_LITERAL(w, "\n");
+        }
+    }
+    if (!format) {
+        CT_STATS_LITERAL(w, "}");
+    }
+}
+
 static void
 ngx_http_cache_turbo_stats_vhosts_prom(ngx_http_cache_turbo_stats_writer_t *w,
     const ngx_http_cache_turbo_stats_snapshot_t *snapshot, ngx_str_t zone,
@@ -734,6 +875,10 @@ ngx_http_cache_turbo_stats_render(
             prometheus == CT_STATS_TEXT_OPENMETRICS);
     } else {
         ngx_http_cache_turbo_stats_vhosts_json(&w, snapshot, measure);
+    }
+    ngx_http_cache_turbo_stats_crawler(&w, &snapshot->crawler, prometheus,
+                                       measure);
+    if (!prometheus) {
         CT_STATS_LITERAL(&w, "}\n");
     }
     *length = w.len;

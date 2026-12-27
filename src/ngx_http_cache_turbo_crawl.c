@@ -71,6 +71,7 @@ typedef struct {
     u_char                    mark[NGX_HTTP_CACHE_TURBO_CRAWL_MARK_LEN];
                                            /* hex; written once, before the
                                             * mapping is live */
+    ngx_http_cache_turbo_crawl_stats_t  stats;
 } ngx_http_cache_turbo_crawl_sh_t;
 
 
@@ -253,11 +254,11 @@ ngx_http_cache_turbo_crawl_units_count(ngx_http_core_main_conf_t *cmcf)
 
 
 static ngx_shm_zone_t *
-ngx_http_cache_turbo_crawl_zone_find(ngx_cycle_t *cycle)
+ngx_http_cache_turbo_crawl_zone_find(const volatile ngx_cycle_t *cycle)
 {
-    ngx_uint_t        i;
-    ngx_list_part_t  *part;
-    ngx_shm_zone_t   *shm_zone;
+    ngx_uint_t                       i;
+    const volatile ngx_list_part_t  *part;
+    ngx_shm_zone_t                  *shm_zone;
 
     part = &cycle->shared_memory.part;
     shm_zone = part->elts;
@@ -278,6 +279,26 @@ ngx_http_cache_turbo_crawl_zone_find(ngx_cycle_t *cycle)
     }
 
     return NULL;
+}
+
+
+void
+ngx_http_cache_turbo_crawl_stats(const volatile ngx_cycle_t *cycle,
+    ngx_http_cache_turbo_crawl_stats_t *stats)
+{
+    ngx_shm_zone_t                     *shm_zone;
+    ngx_http_cache_turbo_crawl_zone_t  *ctx;
+
+    shm_zone = ngx_http_cache_turbo_crawl_zone_find(cycle);
+    if (shm_zone == NULL) {
+        ngx_memzero(stats, sizeof(*stats));
+        return;
+    }
+
+    ctx = shm_zone->data;
+    ngx_shmtx_lock(&ctx->slab->mutex);
+    *stats = ctx->rec->stats;
+    ngx_shmtx_unlock(&ctx->slab->mutex);
 }
 
 
@@ -1925,6 +1946,41 @@ nomem:
 }
 
 
+/* Publish before logging, with no logging, allocation or I/O under the lock.
+ * The worker's mapping stays live through the last crawl cleanup. */
+static void
+ngx_http_cache_turbo_crawl_record(ngx_http_cache_turbo_crawl_zone_t *zone,
+    const ngx_http_cache_turbo_crawl_t *crawl, const char *result,
+    ngx_msec_t duration, time_t completed)
+{
+    ngx_uint_t                          i;
+    ngx_str_t                           name;
+    ngx_http_cache_turbo_crawl_stats_t  *stats;
+
+    for (i = 0; i < CT_CRAWL_RESULTS; i++) {
+        name = ngx_http_cache_turbo_crawl_result_name(i);
+        if (ngx_strcmp(name.data, result) == 0) {
+            break;
+        }
+    }
+    if (i == CT_CRAWL_RESULTS) {
+        return;
+    }
+
+    stats = &zone->rec->stats;
+    ngx_shmtx_lock(&zone->slab->mutex);
+    stats->runs[i]++;
+    stats->pages_fetched += crawl->fetched;
+    stats->pages_fresh += crawl->fresh;
+    stats->fetch_failures += crawl->failed;
+    stats->items_dropped_cap += crawl->dropped_cap;
+    stats->items_dropped_doc += crawl->dropped_doc;
+    stats->last_completed_timestamp_seconds = (uint64_t) completed;
+    stats->last_duration_ms = duration;
+    ngx_shmtx_unlock(&zone->slab->mutex);
+}
+
+
 /* The ONLY place a crawl is freed. Never called while a fetch or a read of
  * it is in flight: a stop then only marks it and the fetch handler or the
  * read completion ends it. */
@@ -1933,6 +1989,7 @@ ngx_http_cache_turbo_crawl_end(ngx_http_cache_turbo_crawl_t *crawl,
     const char *result)
 {
     unsigned                            stop;
+    ngx_msec_t                          duration;
     ngx_http_cache_turbo_crawl_unit_t  *unit;
 
     unit = crawl->unit;
@@ -1945,6 +2002,12 @@ ngx_http_cache_turbo_crawl_end(ngx_http_cache_turbo_crawl_t *crawl,
         ngx_delete_posted_event(&crawl->read);
     }
 
+    duration = ngx_current_msec - crawl->started;
+    if (ngx_http_cache_turbo_crawler != NULL) {
+        ngx_http_cache_turbo_crawl_record(ngx_http_cache_turbo_crawler->zone,
+            crawl, result, duration, ngx_time());
+    }
+
     ngx_log_error(NGX_LOG_NOTICE, ngx_cycle->log, 0,
                   "cache_turbo: warm crawl of \"%V\" for server \"%V\" "
                   "ended: result=%s sitemaps=%ui fetched=%ui fresh=%ui "
@@ -1952,7 +2015,7 @@ ngx_http_cache_turbo_crawl_end(ngx_http_cache_turbo_crawl_t *crawl,
                   &unit->sm->value, &unit->cscf->server_name, result,
                   crawl->sitemaps, crawl->fetched, crawl->fresh,
                   crawl->failed, crawl->dropped_cap, crawl->dropped_doc,
-                  (ngx_msec_t) (ngx_current_msec - crawl->started));
+                  duration);
 
     stop = crawl->stop;
     ngx_destroy_pool(crawl->pool);

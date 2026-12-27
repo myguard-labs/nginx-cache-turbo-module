@@ -21,6 +21,7 @@ from pathlib import Path
 
 os.environ.pop("OPENROUTER_API_KEY", None)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from stats_crawler_cases import crawler_exposition, crawler_values
 from test_runtime_base import Origin, config_check_env, fetch, fetch_dup
 
 CONTRACT = json.loads((Path(__file__).parent / "stats-contract.json").read_text())
@@ -71,7 +72,8 @@ def metric_label(value: str) -> str:
 def frozen_bodies(values: dict, zone: str) -> dict[str, bytes]:
     """Use the independent shipped descriptor fixture, never renderer output."""
     registry = CONTRACT["vhost_registry"]
-    assert list(values) == CONTRACT["json_keys"] + registry["json_keys"], "frozen JSON keys/order"
+    assert list(values) == CONTRACT["json_keys"] + registry["json_keys"] + ["crawler"], \
+        "frozen JSON keys/order"
     for key, kind in CONTRACT["json_types"].items():
         assert type(values[key]) is (str if kind == "string" else int), key
     assert type(values["vhost_registry_drops"]) is int and values["vhost_registry_drops"] >= 0
@@ -131,6 +133,14 @@ def frozen_bodies(values: dict, zone: str) -> dict[str, bytes]:
                 for backend, reasons in slot["backend_errors"].items():
                     for reason, value in reasons.items():
                         sample(f'{name}{{{tags},backend="{backend}",reason="{reason}"}} {value}\n')
+    crawler = values["crawler"]
+    assert list(crawler) == list(crawler_values(CONTRACT)), "frozen crawler keys/order"
+    assert list(crawler["runs"]) == CONTRACT["crawler"]["results"], "frozen run labels/order"
+    scalar_values = [value for key, value in crawler.items() if key != "runs"]
+    assert all(type(value) is int and value >= 0
+               for value in [*scalar_values, *crawler["runs"].values()])
+    lines.extend(crawler_exposition(CONTRACT, crawler))
+    om_lines.extend(crawler_exposition(CONTRACT, crawler, openmetrics=True))
     return {"json": (json.dumps(values, separators=(",", ":")) + "\n").encode(),
             "prometheus": "".join(lines).encode(),
             "openmetrics": ("".join(om_lines) + "# EOF\n").encode()}

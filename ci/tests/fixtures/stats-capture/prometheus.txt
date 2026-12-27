@@ -96,7 +96,7 @@ cache_turbo_bg_inflight{zone="zone"} 0
 cache_turbo_sketch_gen{zone="zone"} 0
 # HELP cache_turbo_sketch_bumps_total Lifetime W-TinyLFU sketch increments (0 on a live zone means the sketch was never allocated).
 # TYPE cache_turbo_sketch_bumps_total counter
-cache_turbo_sketch_bumps_total{zone="zone"} 2
+cache_turbo_sketch_bumps_total{zone="zone"} 4
 # HELP cache_turbo_admission_refused_total New entries refused by W-TinyLFU admission control (cache_turbo_zone ... admission=on).
 # TYPE cache_turbo_admission_refused_total counter
 cache_turbo_admission_refused_total{zone="zone"} 0
@@ -168,3 +168,32 @@ cache_turbo_vhost_backend_errors_total{zone="zone",vhost="example.test",backend=
 # HELP cache_turbo_vhost_key_nodes_created_total New L1 key nodes created by requests bound to the canonical vhost; in every scrape the sum over vhosts is at most cache_turbo_key_nodes_created_total until a counter wraps (32-bit builds only; 64-bit counters do not wrap in practice).
 # TYPE cache_turbo_vhost_key_nodes_created_total counter
 cache_turbo_vhost_key_nodes_created_total{zone="zone",vhost="example.test"} 2
+# HELP cache_turbo_crawler_runs_total Completed crawler runs by result.
+# TYPE cache_turbo_crawler_runs_total counter
+cache_turbo_crawler_runs_total{result="done"} 0
+cache_turbo_crawler_runs_total{result="cap"} 0
+cache_turbo_crawler_runs_total{result="sitemap_failed"} 0
+cache_turbo_crawler_runs_total{result="nomem"} 0
+cache_turbo_crawler_runs_total{result="aborted"} 0
+cache_turbo_crawler_runs_total{result="superseded"} 0
+# HELP cache_turbo_crawler_pages_fetched_total Successful crawler page fetches.
+# TYPE cache_turbo_crawler_pages_fetched_total counter
+cache_turbo_crawler_pages_fetched_total 0
+# HELP cache_turbo_crawler_pages_fresh_total Crawler page fetches served as fresh cache hits.
+# TYPE cache_turbo_crawler_pages_fresh_total counter
+cache_turbo_crawler_pages_fresh_total 0
+# HELP cache_turbo_crawler_fetch_failures_total Crawler page or child sitemap failures.
+# TYPE cache_turbo_crawler_fetch_failures_total counter
+cache_turbo_crawler_fetch_failures_total 0
+# HELP cache_turbo_crawler_items_dropped_cap_total Crawler items skipped by the crawl budget.
+# TYPE cache_turbo_crawler_items_dropped_cap_total counter
+cache_turbo_crawler_items_dropped_cap_total 0
+# HELP cache_turbo_crawler_items_dropped_doc_total Crawler items dropped by extraction or URL validation.
+# TYPE cache_turbo_crawler_items_dropped_doc_total counter
+cache_turbo_crawler_items_dropped_doc_total 0
+# HELP cache_turbo_crawler_last_completed_timestamp_seconds Unix time of the last recorded crawler completion.
+# TYPE cache_turbo_crawler_last_completed_timestamp_seconds gauge
+cache_turbo_crawler_last_completed_timestamp_seconds 0
+# HELP cache_turbo_crawler_last_duration_ms Elapsed milliseconds of the last recorded crawler run.
+# TYPE cache_turbo_crawler_last_duration_ms gauge
+cache_turbo_crawler_last_duration_ms 0

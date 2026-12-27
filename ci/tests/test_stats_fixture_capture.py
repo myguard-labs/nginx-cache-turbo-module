@@ -19,6 +19,9 @@ from pathlib import Path
 import pytest
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "tools"))
+from stats_crawler_cases import crawler_samples, crawler_values
+
 FIXTURES = HERE / "fixtures" / "stats-capture"
 CONTRACT = json.loads((HERE / "stats-contract.json").read_text())
 # Prometheus family name suffix -> JSON key where the two differ.
@@ -29,7 +32,9 @@ VHOST_FAMILIES = {f["name"] for f in CONTRACT["vhost_registry"]["families"]
 SCALAR_FAMILIES = CONTRACT["prometheus_families"] + [
     f for f in CONTRACT["vhost_registry"]["families"] if f["labels"] == ["zone"]]
 BREAKER = {"closed": 0, "open": 1, "half-open": 2}
-SAMPLE = re.compile(r'^(?P<name>cache_turbo_\w+)\{(?P<labels>[^}]*)\} (?P<value>\d+)$')
+CRAWLER_FAMILIES = CONTRACT["crawler"]["families"]
+CRAWLER_NAMES = {family["name"] for family in CRAWLER_FAMILIES}
+SAMPLE = re.compile(r'^(?P<name>cache_turbo_\w+)(?:\{(?P<labels>[^}]*)\})? (?P<value>\d+)$')
 NAMES = ("prometheus.txt", "openmetrics.txt", "stats.json", "capture.json")
 
 
@@ -46,7 +51,7 @@ def samples(text: str) -> dict:
         if not match and line.startswith("cache_turbo_"):
             raise ValueError(f"unparsed sample line {line!r}")
         if match:
-            key = (match["name"], match["labels"])
+            key = (match["name"], match["labels"] or "")
             if key in found:
                 raise ValueError(f"duplicate sample {key[0]}{{{key[1]}}}")
             found[key] = int(match["value"])
@@ -70,6 +75,8 @@ def json_problems(values: dict) -> list[str]:
     for key in CONTRACT["json_keys"] + registry["json_keys"]:
         if key not in values:
             problems.append(f"stats.json: missing contract key {key}")
+    if values.get("crawler") != crawler_values(CONTRACT):
+        problems.append("stats.json: crawler fields/results must be present and zero without a crawler")
     for family in CONTRACT["prometheus_families"]:
         if json_key(family["name"]) not in values:
             problems.append(f"stats.json: family {family['name']} has no key {json_key(family['name'])}")
@@ -112,6 +119,7 @@ def structure_problems(fixture: str, text: str) -> list[str]:
     found = samples(text)
     families = [(f["name"], f["type"]) for f in CONTRACT["prometheus_families"]]
     families += [(f["name"], f["type"]) for f in CONTRACT["vhost_registry"]["families"]]
+    families += [(f["name"], f["type"]) for f in CRAWLER_FAMILIES]
     lines = text.splitlines()
     for name, kind in families:
         if not any(key[0] == name for key in found):
@@ -122,7 +130,7 @@ def structure_problems(fixture: str, text: str) -> list[str]:
         elif f"# TYPE {family} {kind}" not in lines:
             problems.append(f"{fixture}: {name} not declared as {kind}")
     for key in found:
-        if 'zone="' not in key[1]:
+        if key[0] not in CRAWLER_NAMES and 'zone="' not in key[1]:
             problems.append(f"{fixture}: sample without zone label: {key[0]}")
     if not any('vhost="' in k[1] for k in found):
         problems.append(f"{fixture}: no vhost-labelled samples")
@@ -161,6 +169,13 @@ def agreement_problems(fixture: str, found: dict, values: dict) -> list[str]:
         if expected.get(key) != actual.get(key):
             problems.append(f"{fixture}: {key[0]}{{{key[1]}}} text {actual.get(key)} "
                             f"!= json {expected.get(key)}")
+    crawler = values.get("crawler")
+    if crawler == crawler_values(CONTRACT):
+        for family in CRAWLER_FAMILIES:
+            want = crawler_samples(family, crawler)
+            actual = {key: value for key, value in found.items() if key[0] == family["name"]}
+            if want != actual:
+                problems.append(f"{fixture}: {family['name']} {actual} != json {want}")
     return problems
 
 

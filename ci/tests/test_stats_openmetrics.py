@@ -42,7 +42,7 @@ HELP_ESCAPED_STRING = re.compile(r'(?:[^\n"\\]|\\[n"\\])*')
 def test_openmetrics_help_is_escaped_string(exposition_binary):
     helps = [line.split(" ", 3)[3] for line in body(exposition_binary, "openmetrics").splitlines()
              if line.startswith("# HELP ")]
-    assert len(helps) == 52
+    assert len(helps) == 60
     bad = [h for h in helps if not HELP_ESCAPED_STRING.fullmatch(h)]
     assert not bad, f"OpenMetrics HELP is not an escaped-string: {bad}"
     # Prometheus 0.0.4 HELP escapes only backslash and LF: '"' stays raw.
@@ -61,7 +61,7 @@ def strict_parser():
 def test_openmetrics_strict_parser(exposition_binary):
     parser = strict_parser()
     families = list(parser.text_string_to_metric_families(body(exposition_binary, "openmetrics")))
-    assert len(families) == 52
+    assert len(families) == 60
     by_name = {family.name: family for family in families}
     for name, sample_name in (
         ("cache_turbo_hits", "cache_turbo_hits_total"),
@@ -69,9 +69,19 @@ def test_openmetrics_strict_parser(exposition_binary):
         ("cache_turbo_vhost_requests", "cache_turbo_vhost_requests_total"),
         ("cache_turbo_vhost_backend_errors", "cache_turbo_vhost_backend_errors_total"),
         ("cache_turbo_vhost_key_nodes_created", "cache_turbo_vhost_key_nodes_created_total"),
+        ("cache_turbo_crawler_runs", "cache_turbo_crawler_runs_total"),
+        ("cache_turbo_crawler_fetch_failures", "cache_turbo_crawler_fetch_failures_total"),
     ):
         assert by_name[name].type == "counter"
         assert {sample.name for sample in by_name[name].samples} == {sample_name}
+    runs = by_name["cache_turbo_crawler_runs"].samples
+    assert {frozenset(sample.labels.items()) for sample in runs} == {
+        frozenset({"result": result}.items())
+        for result in ("done", "cap", "sitemap_failed", "nomem", "aborted", "superseded")
+    }
+    duration = by_name["cache_turbo_crawler_last_duration_ms"]
+    assert duration.type == "gauge"
+    assert [sample.labels for sample in duration.samples] == [{}]
     # The historical metadata must fail this independent parser, proving it
     # discriminates the advertised OpenMetrics counter-family contract.
     with pytest.raises(ValueError, match="Clashing name"):

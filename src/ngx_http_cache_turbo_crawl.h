@@ -46,6 +46,8 @@
 #ifndef NGX_HTTP_CACHE_TURBO_CRAWL_H
 #define NGX_HTTP_CACHE_TURBO_CRAWL_H
 
+#include "ngx_http_cache_turbo_crawl_stats.h"
+
 /* One element of ngx_http_cache_turbo_srv_conf_t.warm_units. */
 typedef struct {
     ngx_http_core_srv_conf_t             *cscf;
@@ -58,6 +60,10 @@ typedef struct {
 } ngx_http_cache_turbo_crawl_decl_t;
 
 ngx_int_t ngx_http_cache_turbo_crawl_conf_init(ngx_conf_t *cf);
+
+/* Sample the current cycle's mapping without taking the crawler lease. */
+void ngx_http_cache_turbo_crawl_stats(const volatile ngx_cycle_t *cycle,
+    ngx_http_cache_turbo_crawl_stats_t *stats);
 
 /* POST_READ phase: takes the crawler's mark off a request. */
 ngx_int_t ngx_http_cache_turbo_crawl_mark_handler(ngx_http_request_t *r);
