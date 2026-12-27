@@ -84,9 +84,9 @@ static const char  *ct_ctx = "fuzz";
 static void
 ct_fail(const char *what)
 {
-    fflush(stdout);
-    fprintf(stderr, "✗ [%s] %s\n", ct_ctx, what);
-    fflush(stderr);
+    (void) fflush(stdout);
+    (void) fprintf(stderr, "✗ [%s] %s\n", ct_ctx, what);
+    (void) fflush(stderr);
     abort();
 }
 
@@ -238,6 +238,10 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 "BLOBF_HDRS_VETTED — restore would SKIP header_admissible() "
                 "on attacker-controlled bytes (response splitting, smuggling, "
                 "Set-Cookie)");
+    }
+
+    if (hdr.flags & NGX_HTTP_CACHE_TURBO_BLOBF_COMPRESSIBLE) {
+        ct_fail("external blob retained local compression eligibility");
     }
 
     /* AUD30-ENCODED-ORIGIN-CONTENT-ENCODING-LOSS: restore reconstructs
@@ -510,8 +514,12 @@ ct_run(const char *name)
     if (ct_corpus_dir != NULL) {
         char   path[512];
         FILE  *f;
+        int    len;
 
-        snprintf(path, sizeof(path), "%s/%02d_seed", ct_corpus_dir, ct_seq);
+        len = snprintf(path, sizeof(path), "%s/%02d_seed", ct_corpus_dir, ct_seq);
+        if (len < 0 || (size_t) len >= sizeof(path)) {
+            ct_fail("cannot format the corpus file path");
+        }
         f = fopen(path, "wb");
         if (f == NULL) {
             ct_fail("cannot open the corpus file for writing");
@@ -519,7 +527,9 @@ ct_run(const char *name)
         if (fwrite(ct_blob, 1, ct_blob_len, f) != ct_blob_len) {
             ct_fail("short write to the corpus file");
         }
-        fclose(f);
+        if (fclose(f) != 0) {
+            ct_fail("cannot close the corpus file after writing");
+        }
         printf("  · wrote %s (%zu bytes)\n", path, ct_blob_len);
         return;                            /* seed writing only, no assertions */
     }
@@ -531,7 +541,9 @@ ct_run(const char *name)
      * remaining guards also regressed. Forking means one mutation run prints the
      * FULL picture: exactly which guards fired and which did not.
      */
-    fflush(NULL);
+    if (fflush(NULL) != 0) {
+        ct_fail("cannot flush fixture output before fork");
+    }
     pid = fork();
     if (pid < 0) {
         ct_fail("fork() failed — cannot isolate the fixture");
@@ -552,7 +564,9 @@ ct_run(const char *name)
         printf("  ✗ %s\n", name);
         ct_failures++;
     }
-    fflush(stdout);
+    if (fflush(stdout) != 0) {
+        ct_fail("cannot flush fixture result");
+    }
 }
 
 int
@@ -678,6 +692,8 @@ main(int argc, char **argv)
     ct_build_real();
     ct_stamp_flags(NGX_HTTP_CACHE_TURBO_BLOBF_HDRS_VETTED);
     ct_run("forged HDRS_VETTED on a clean blob is stripped at ingress");
+    ct_stamp_flags(NGX_HTTP_CACHE_TURBO_BLOBF_COMPRESSIBLE);
+    ct_run("local compression eligibility is stripped on import");
 
     /* 5. status = 0xFFFFFFFF -> written straight to headers_out.status. */
     ct_build(0xFFFFFFFFu, 60, 600, 0, kv_crlf + 0, 1, "body");

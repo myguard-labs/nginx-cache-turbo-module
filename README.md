@@ -542,6 +542,8 @@ defaults to `60s`. Auto-Vary, cold-miss locking, and background update default
 to `on`. Auto-Vary honors the origin's response
 `Vary`. Leave these defaults inherited unless you have an intentional local
 policy. A directive set in a nested location overrides the inherited value.
+A server using AutoCompress can also share the cache's compression decision.
+See the [combined WordPress, WooCommerce and API setup](docs/autocompress.md).
 A cache preset supplies defaults for its own knobs, and explicit directives
 still take precedence. To choose a shorter fresh TTL, add this optional line to
 the location:

@@ -3743,12 +3743,13 @@ ngx_http_cache_turbo_shm_claim_place(ngx_http_cache_turbo_zone_t *z,
     }
 
     if (refused || elsewhere) {
-        /* VETTED and POLICY_KNOWN do not say who may have the page, and one
+        /* These metadata flags do not say who may have the page, and one
          * that came out of L2 has lost VETTED. */
         if (!refused && found != NULL
             && ((ngx_http_cache_turbo_get_u16(ctn->data + 6) ^ found->flags)
                 & ~(NGX_HTTP_CACHE_TURBO_BLOBF_HDRS_VETTED
-                    | NGX_HTTP_CACHE_TURBO_BLOBF_POLICY_KNOWN)) == 0
+                    | NGX_HTTP_CACHE_TURBO_BLOBF_POLICY_KNOWN
+                    | NGX_HTTP_CACHE_TURBO_BLOBF_COMPRESSIBLE)) == 0
             && !ngx_http_cache_turbo_blob_elsewhere(ctn->data, ctn->len,
                                                     found->place, found->flags)
             && ngx_http_cache_turbo_get_u32(ctn->data + 8) == found->status)

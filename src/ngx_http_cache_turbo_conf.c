@@ -793,6 +793,8 @@ static void
 ngx_http_cache_turbo_merge_basic(ngx_http_cache_turbo_loc_conf_t *conf,
     ngx_http_cache_turbo_loc_conf_t *prev)
 {
+    conf->explicit_off = conf->enable == NGX_CONF_UNSET
+                         ? prev->explicit_off : !conf->enable;
     ngx_conf_merge_value(conf->enable, prev->enable, 0);
     ngx_conf_merge_size_value(conf->max_size, prev->max_size, 1024 * 1024);
     ngx_conf_merge_value(conf->suppress_native, prev->suppress_native, 0);

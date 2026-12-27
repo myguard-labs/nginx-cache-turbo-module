@@ -2006,6 +2006,7 @@ typedef struct {
     unsigned    auth_shareable:1;
     unsigned    require_hdr_ok:1;
     unsigned    cacheable:1;
+    unsigned    compression_eligible:1;
     ngx_uint_t  cacheable_reason;
 } ngx_http_cache_turbo_response_policy_t;
 
@@ -2081,6 +2082,7 @@ typedef struct {
 /* location-level configuration */
 typedef struct {
     ngx_flag_t               enable;
+    ngx_flag_t               explicit_off;
     ngx_shm_zone_t          *shm_zone;
     ngx_http_cache_turbo_vhost_binding_t *vhost_binding; /* pending, not inherited */
     /* CT-STATS-REACHABILITY-LOG: cache_turbo_backend_log_interval, the
@@ -3019,6 +3021,8 @@ typedef struct {
                                                * as absent                   */
     unsigned                 auth_shareable:1;
     unsigned                 captured:1;  /* response captured for store    */
+    unsigned                 compression_eligible:1;
+    unsigned                 keyed_cookie:1;
     unsigned                 served:1;    /* we served from cache           */
     unsigned                 warm:1;      /* warm subrequest: force a miss,  */
                                           /* capture + store though !r->main */
@@ -3209,6 +3213,8 @@ typedef struct {
      * lifetime and absolute Expires timing retains its original semantics. */
     ngx_list_t               capture_headers;
     ngx_str_t                capture_content_type;
+    ngx_str_t                conditional_content_type;
+    off_t                    conditional_content_length;
     ngx_uint_t               capture_status;
     ngx_str_t                cache_key;
     u_char                   key_hash[32];
