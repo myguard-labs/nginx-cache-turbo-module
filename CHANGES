@@ -337,8 +337,8 @@ Changes with the nginx-cache-turbo-module (unreleased)
 
     *) Change: the cookie value rules of the presets now look at every cookie
        with a matching name, so a guest value sent first can no longer hide a
-       logged-in value sent after it. The cache key still takes the first
-       value.
+       logged-in value sent after it. The cache key includes every occurrence
+       of each cookie used for keying.
 
     *) Bugfix: when Redis refused the SREM that drops purged members from
        a tag set (for example an ACL user without +srem), a purge by tag

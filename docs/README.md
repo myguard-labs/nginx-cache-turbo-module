@@ -658,10 +658,18 @@ fast. Each guide has a worked example.
 
 ## Universal safety floors
 
-These hold regardless of preset, and are not configurable away:
+These defaults apply regardless of the preset:
 
-- A response carrying **`Set-Cookie`** is never stored.
-- A request carrying **`Authorization`** is never cached.
+- A response carrying **`Set-Cookie`** skips storage. With
+  [`cache_turbo_ignore_set_cookie`](../README.md#directive-synopsis), an otherwise
+  cacheable response that sets only the named cookies may be stored with the
+  `Set-Cookie` headers stripped. This option requires a location without an
+  active backend preset or cookie-value keying.
+- A request carrying **`Authorization`** skips lookup by default and always
+  skips storage. With
+  [`cache_turbo_serve_authorized`](../README.md#cache_turbo_serve_authorized--let-credentialed-requests-read-public-entries),
+  it can read a shared entry stored without credentials when the response
+  explicitly permits shared reuse.
 
 A preset *widens* the net for application-specific surfaces those floors miss (an
 admin URL with no cookie yet, a search query, a cart page). It does not replace

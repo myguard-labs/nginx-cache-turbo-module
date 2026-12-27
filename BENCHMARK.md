@@ -386,7 +386,7 @@ primed then measured on the following HIT:
 | --- | --- | --- | --- |
 | **≤32 KB** | ~590 bytes | varies by header set | header rebuild + one buf |
 | **32–65 KB** | ~686 bytes | varies by header set | ~96 B per 32 KB |
-| **70 KB** | ~810 bytes | varies by header set | third block allocated |
+| **70 KB** | ~810 bytes | varies by header set | third pool block observed |
 
 **What this does NOT measure:**
 
@@ -395,9 +395,8 @@ primed then measured on the following HIT:
   validation, connection bookkeeping, etc.).
 - Actual pool allocation depends on the slab allocator's rounding — the figures
   above are the module's own footprint, not the malloc'd block size.
-- Header set size affects total consumption but not the *module's* additive
-  cost (690 bytes is module-only; a larger header set grows the core part, not
-  the cache-turbo part).
+- The table reports the module's additive cost for this measured header set.
+  Total request-pool consumption also includes nginx's own allocations.
 
 ### Context
 
@@ -421,10 +420,10 @@ server {
 }
 ```
 
-Separately, the module forces **additional blocks only for bodies exceeding
-65,536 bytes**, during the module's own multi-buffer chain construction
-(`NGX_HTTP_CACHE_TURBO_SERVE_CHUNK = 32 KB`). Those consume ~96 bytes per
-extra 32 KB chunk and are unaffected by the 8 KB tuning above.
+The module builds the output chain in 32 KB chunks
+(`NGX_HTTP_CACHE_TURBO_SERVE_CHUNK`). Each extra chunk used about 96 bytes of
+request-pool space in this measurement. Whether nginx allocates another
+pool block depends on the remaining space in the pool.
 
 **Cost-benefit:** The tuning applies to all requests — cached or not — making
 it measurable in high-throughput scenarios. The tradeoff is a baseline 4 KB →
