@@ -2894,6 +2894,7 @@ def _conf_05(origin_port) -> str:
             cache_turbo_breaker_open       30s;
             cache_turbo_lock_timeout        2s;
             cache_turbo_bypass_stale_uri  /bstale/api;
+            add_header X-CT-Compression $cache_turbo_compression always;
             proxy_pass http://127.0.0.1:{origin_port}/;
         }}
 

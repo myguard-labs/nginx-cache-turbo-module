@@ -5822,7 +5822,7 @@ ngx_http_cache_turbo_compression_variable(ngx_http_request_t *r,
     v->len = 1;
     v->data = (u_char *) (clcf->enable && !clcf->ignore_cc && ctx != NULL
                          && ctx->compression_eligible && !ctx->keyed_cookie
-                         && !ctx->req_no_store && !ctx->auto_skip
+                         && !ctx->req_no_store && !ctx->auto_skip && !ctx->brk_only
                          && ctx->status != NGX_HTTP_CACHE_TURBO_ST_BYPASS
                          && r->main->headers_in.authorization == NULL
                          ? "1" : "0");
