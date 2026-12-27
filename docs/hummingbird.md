@@ -182,12 +182,16 @@ path — no special-casing needed either way.
 
 ## Purging on publish
 
-Hummingbird fires `wphb_clear_page_cache` (and `wphb_clear_cache_url` for a
-single URL) when it purges its *own* page cache on publish/update. With
-Hummingbird's Page Caching module turned off per the short version above,
-those hooks fire on an empty cache and are harmless no-ops — but they're
-also the natural place to additionally purge cache-turbo, so the two systems
-stay in lockstep if Page Caching is ever re-enabled by accident:
+Use the stock WordPress publish hooks below when Hummingbird's Page Caching
+module is off. If you also use Hummingbird's page cache, its documented
+`wphb_clear_page_cache` action API accepts an optional page ID. Calling it
+without an ID clears Hummingbird's whole page cache. The full-zone hook in
+this example runs whenever a caller invokes that API, even with a page ID.
+
+Hummingbird 4.0.3 fires `wphb_clear_cache_url` with a root-relative path for
+page purges and without an argument on a whole-cache clear. The per-URL hook
+combines that path with the current site's origin and ignores whole-cache
+notifications.
 
 ```php
 // Send a request for one of the site's own URLs to the nginx on this host.
@@ -228,18 +232,35 @@ function cache_turbo_request( $method, $url ) {
     }
 }
 
-function cache_turbo_purge_all() {
+function cache_turbo_site_origin() {
     $p = wp_parse_url( home_url() );
-    cache_turbo_request( 'POST', $p['scheme'] . '://' . $p['host']
-        . ( isset( $p['port'] ) ? ':' . $p['port'] : '' ) . '/_cache?all=1' );
+    return $p['scheme'] . '://' . $p['host']
+        . ( isset( $p['port'] ) ? ':' . $p['port'] : '' );
+}
+
+function cache_turbo_purge_all() {
+    cache_turbo_request( 'POST', cache_turbo_site_origin() . '/_cache?all=1' );
 }
 
 add_action( 'wphb_clear_page_cache', 'cache_turbo_purge_all', 10, 0 );
 
-add_action( 'wphb_clear_cache_url', function ( $url ) {
-    cache_turbo_request( 'PURGE', $url );
+add_action( 'wphb_clear_cache_url', function ( $path = '' ) {
+    if ( ! is_string( $path ) || 0 !== strpos( $path, '/' ) || 0 === strpos( $path, '//' ) ) {
+        return;
+    }
+    cache_turbo_request( 'PURGE', cache_turbo_site_origin() . $path );
 } );
 ```
+
+`POST /_cache?all=1` clears the entire zone named by `cache_turbo_admin ct`.
+If multiple sites share that zone, the full-zone hook purges all those sites'
+cache-turbo entries. For per-URL invalidation, remove the
+`wphb_clear_page_cache` hook above. Leaving it registered still calls
+`cache_turbo_purge_all` whenever the API runs. Send `PURGE` for every affected
+URL. For site-wide invalidation, assign each site a separate zone. Within the
+same Redis database, those zones need non-overlapping `prefix=` values because
+a full purge matches every key under `prefix*`. Separate Redis databases have
+separate keyspaces.
 
 The hook needs PHP's curl extension. It sends `PURGE` to the page's own URL, so the vhost above has to accept
 it (`cache_turbo_purge on`, limited to `127.0.0.1`, and the `PURGE` rewrite).
@@ -247,10 +268,10 @@ it (`cache_turbo_purge on`, limited to `127.0.0.1`, and the `PURGE` rewrite).
 without cookies gets it. Do not use `POST /_cache?key=` with an encoded key:
 `key=` is not URL-decoded and ends at the first `&`.
 
-Or hook the stock `save_post` / `transition_post_status` events directly, as
-in [`wordpress.md`](wordpress.md#purging-on-publish) — either path reaches
-the cache. Remember a new post also changes the front page,
-category archive, and feed; purge those URLs too or accept the TTL.
+To purge on publish independently of Hummingbird, hook the stock `save_post` /
+`transition_post_status` events as shown in the WordPress guide. A new post
+can also change the front page, category archive, and feed. Purge those URLs
+too or let their TTLs expire. [WordPress publish hooks](wordpress.md#purging-on-publish)
 
 ## Origin failure: stale-if-error
 

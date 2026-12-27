@@ -56,16 +56,18 @@ cookie" — is broken on both of the big two, for two different reasons:
   library stub, which still uses `Str::snake(...) . '_session'` on 13.x;
   that mismatch is why version tables disagree. In the skeleton, Laravel 11 shipped
   `Str::slug(env('APP_NAME', 'laravel'), '_') . '_session'` — underscores — so an
-  `APP_NAME=Acme Shop` install emitted `acme_shop_session`. Laravel 12 and 13 use
-  the new default (dropping the `'_'` separator so `Str::slug` falls back to its
-  hyphen, and suffixing `-session` →
-  `Str::slug(env('APP_NAME','laravel')) . '-session'`), so a
-  current install emits the **hyphenated** `acme-shop-session`. (12.21.0 briefly
-  swapped `Str::slug` for `Str::snake`, which broke `APP_NAME`s containing a period —
-  [laravel/framework#56449](https://github.com/laravel/framework/issues/56449) — and was
-  reverted; it never changed the underscore/hyphen boundary.) In 11.x,
-  `laravel_session` was the fallback when `APP_NAME` was unset; current skeletons
-  produce `laravel-session` instead. A shipped literal for either spelling would
+  `APP_NAME=Acme Shop` install emitted `acme_shop_session`. The Laravel 12
+  skeleton tags `v12.1.0` and `v12.2.0` used `Str::snake(...) . '_session'`;
+  `v12.3.0` and `v12.10.0` used `Str::slug(env('APP_NAME', 'laravel')) . '-session'`.
+  The separate framework tag `v12.21.0` used
+  `Str::slug((string) env('APP_NAME', 'laravel'), '_').'_session'`. The official
+  13.x upgrade guide describes the framework fallback through 12.x as
+  underscore-separated. Laravel 13's skeleton uses the hyphenated form. So the
+  default depends on which skeleton version an existing app shipped, and on whether
+  it uses the skeleton config or framework fallback. In 11.x, `laravel_session`
+  was the fallback when `APP_NAME` was unset;
+  the Laravel 13 skeleton produces `laravel-session` instead. A shipped literal
+  for either spelling would
   match **almost no production Laravel site** — and
   the modern hyphenated name additionally cannot be read with `$cookie_` at all (see
   the [hyphen gotcha](#gotchas)). Same failure class as [Joomla](joomla.md) and
