@@ -80,9 +80,9 @@ to it.
   load on the origin, uncollapsed, on the most expensive query WordPress runs (a
   full-text `LIKE` scan of `wp_posts`).
 
-Use **`cache_turbo_min_uses N`** for the cardinality half. It stores an entry
-only after N misses, so once-seen junk terms never mint one while terms real
-visitors repeat still cache — bounded keyspace, no origin flood.
+Use **`cache_turbo_min_uses N`** to reduce response-body storage for one-hit
+search terms. Repeated terms can become eligible for storage. Each tracked term
+can still occupy a counter node in the shared zone.
 
 ## Cookies: bypass vs key
 
@@ -243,14 +243,35 @@ a shared cache.
 
 ## Origin failure: stale-if-error
 
-By default this module can serve a stale cached copy when the origin returns 5xx; nginx turns a refused connection into a 502 and a hung one into a 504, so a dead origin is covered. If the response supplies no `stale-if-error`, `cache_turbo_keep_stale` provides the fallback window — it defaults to `24h`, and `cache_turbo_keep_stale off` removes that fallback. An honored response `stale-if-error` takes precedence, while an honored `must-revalidate` forbids stale serving. `cache_turbo_use_stale` selects which statuses count as "down" (default: every 5xx); listing any tokens replaces the default rather than extending it. Nothing was ever cached for a URL ⇒ nothing to serve; `error_page 502 503 504 /maintenance.html` is the final fallback.
+By default this module can serve a stale cached copy when the origin returns
+5xx; nginx turns a refused connection into a 502 and a hung one into a 504, so
+a dead origin is covered. If the response supplies no `stale-if-error`,
+`cache_turbo_keep_stale` provides the fallback window — it defaults to `24h`,
+and `cache_turbo_keep_stale off` removes that fallback. An honored response
+`stale-if-error` takes precedence. An honored `must-revalidate` disables
+ordinary stale serving, including stale-if-error. `cache_turbo_use_stale`
+selects which statuses count as "down" (default: every 5xx); listing any
+tokens replaces the default rather than extending it. When no cache
+fallback handles the request, `error_page` can handle nginx-generated gateway
+errors. See [nginx error handling](../README.md#what-outage-handling-cannot-do)
+for the interception settings needed for eligible upstream response statuses.
+
+The open circuit breaker has a separate fallback. A cacheable request that
+reaches the open breaker can receive a retained copy selected for that request
+at any age, including outside the ordinary stale windows. If no such copy is
+available, the module sends its own `503` with `Retry-After` by default,
+bypassing the origin and `error_page`.
 
 ```nginx
 cache_turbo_keep_stale    2h;
 cache_turbo_valid         60s;
 ```
 
-The copy stays fresh for `60s`; if the origin starts failing after that, the expired copy keeps being served for up to `2h` (`cache_turbo_keep_stale`). Past that window, or with nothing cached at all, `error_page` is the fallback. See the README sections on [which failures count as "the origin is down"](../README.md#which-failures-count-as-the-origin-is-down) and [what outage handling cannot do](../README.md#what-outage-handling-cannot-do).
+The copy stays fresh for `60s`. For a qualifying origin failure, the
+ordinary `cache_turbo_keep_stale` fallback lasts up to `2h` when the response
+policy allows it.
+See [qualifying failures](../README.md#which-failures-count-as-the-origin-is-down)
+and [outage handling](../README.md#what-outage-handling-cannot-do).
 
 ## Gotchas
 
@@ -272,9 +293,9 @@ The copy stays fresh for `60s`; if the origin starts failing after that, the exp
   That's a floor, not a bug — but it can silently tank your hit rate. Check the
   `bypasses` counter if the ratio looks wrong.
 - **`?s=` search is CACHED by design.** It is anonymous-identical, and a
-  logged-in editor is covered by the cookie tier. If unbounded search-key
-  cardinality worries you, that is what `cache_turbo_min_uses N` is for — do not
-  reach for a bypass, which removes miss-collapsing and floods the origin.
+  logged-in editor is covered by the cookie tier. `cache_turbo_min_uses N` can
+  reduce how many one-hit searches store bodies. Bypassing search also removes
+  miss-collapsing.
 - **WooCommerce?** Add its preset:
   `cache_turbo_backend wordpress woocommerce;`. Naming only `woocommerce` is
   also safe because it implies `wordpress`; see

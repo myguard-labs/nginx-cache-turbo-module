@@ -2,15 +2,14 @@
 
 _Last researched: 2026-09-01_
 
-Full-page caching a XenForo (XF2) board: what to cache, what to bypass, what to
-put in the key, and a copy-paste vhost with the Redis L2 tier wired up.
+Full-page caching for an existing XenForo (XF2) vhost. This guide covers
+public-route classification, bypass rules, cache keys and a Redis L2 fragment.
 
 - [The short version](#the-short-version)
 - [Why not just key on the session cookie?](#why-not-just-key-on-the-session-cookie)
 - [Cookies: bypass vs key](#cookies-bypass-vs-key)
-- [Vhost: page cache only](#vhost-page-cache-only)
-- [Vhost: page cache + Redis L2 (shared across a fleet)](#vhost-page-cache--redis-l2-shared-across-a-fleet)
-- [Vhost: full hit rate with the LiteSpeed plugin (lscache-xf2)](#vhost-full-hit-rate-with-the-litespeed-plugin-lscache-xf2)
+- [Public routes on a PHP-FPM vhost](#public-routes-on-a-php-fpm-vhost)
+- [Shared Redis L2](#shared-redis-l2)
 - [Board in a subdirectory](#board-in-a-subdirectory)
 - [XenForo's own object cache (Redis) — a different thing](#xenforos-own-object-cache-redis--a-different-thing)
 - [Purging on new posts](#purging-on-new-posts)
@@ -25,10 +24,12 @@ cache_turbo         ct;
 cache_turbo_backend xenforo;
 ```
 
-`cache_turbo_backend xenforo` auto-skips the dynamic surfaces — the auth flows,
-the admin CP, the installer, the REST API (`/api/`), `/account`, DMs, `/misc` —
-and bypasses any request carrying `xf_session`, `xf_user`, `xf_session_admin` or
-`xf_lscxf_logged_in`, or the per-session CSRF token as the `_xfToken` query arg.
+`cache_turbo_backend xenforo` checks the current normalized URI for dynamic
+surfaces, including authentication, the admin CP, the installer, the REST API
+(`/api/`), `/account`, DMs and `/misc`. Apply this fragment only with the routing
+checks in [Public routes on a PHP-FPM vhost](#public-routes-on-a-php-fpm-vhost).
+The preset also checks for `xf_session`, `xf_user`, `xf_session_admin` and
+`xf_lscxf_logged_in` cookies and the `_xfToken` query argument.
 
 It also **value-keys the presentation cookies for you** — `xf_style_id`,
 `xf_style_variation` (XF 2.3 light/dark) and `xf_language_id` are folded into the
@@ -80,7 +81,8 @@ only cookie-only option that is not a leak.
 
 > **Do not "optimise" `xf_session` back out of the cookie list.** That is the leak,
 > and it is exactly how this preset shipped before. If your hit rate is
-> disappointing, the fix is the plugin below — not deleting the rule.
+> disappointing, keep the stock bypass and evaluate a separate login policy
+> only after verifying the plugin and route checks below.
 
 ## The fast path: a real login-only cookie
 
@@ -92,25 +94,11 @@ logout. The plugin's own source carries the comment:
 > unchecked."*
 
 A vendor writing PHP to create this cookie **is the proof** that stock XF has none.
-The preset already matches it (harmlessly absent if you don't run the plugin). With
-it installed you have a precise login signal, and you can then narrow the preset by
-dropping the broad `xf_session` rule:
-
-```nginx
-# ONLY do this if you actually run lscache-xf2 (or an add-on that sets an
-# equivalent login-only cookie). Without one, dropping xf_session re-opens the
-# leak described above.
-cache_turbo_backend  none;
-cache_turbo_bypass   $cookie_xf_lscxf_logged_in $cookie_xf_user
-                     $cookie_xf_session_admin;
-# bypass alone still STORES — the no_store is what keeps the member's page out:
-cache_turbo_no_store $cookie_xf_lscxf_logged_in $cookie_xf_user
-                     $cookie_xf_session_admin;
-```
-
-The same applies to any add-on of your own that sets a login-only cookie: XF gives
-you no way to tell a member from a guest by cookie name, so if you want both safety
-and a good hit rate, **something has to mint that cookie.**
+The preset already matches that cookie. Keep the `xenforo` preset to retain
+the stock `xf_session` bypass. A custom
+policy using the plugin cookie requires verification that it is set for every
+login and cleared on logout, and separate coverage of all private routes and
+query arguments. Keep page caching disabled wherever that coverage is uncertain.
 
 ## Why not just key on the session cookie?
 
@@ -194,94 +182,32 @@ on purpose because it doubles the entry count on every embed-bearing page:
 cache_turbo_key_cookie xf_consent;   # value-keyed, same as the preset's own
 ```
 
-## Vhost: page cache only
+## Public routes on a PHP-FPM vhost
 
-Board at the domain root, PHP-FPM behind it.
+On a typical PHP-FPM vhost, `try_files` sends clean XenForo routes to a PHP
+front controller. Cache Turbo evaluates the current normalized URI. If the
+request already reached `/index.php`, the preset sees the front controller
+path and its URI tier cannot classify the original route.
 
-```nginx
-load_module modules/ngx_http_cache_turbo_module.so;
+Keep `cache_turbo off;` in the generic PHP handler. Before enabling the page
+cache, classify the normalized route while it is still visible and allow both
+cache lookup and storage only for verified public routes. If routing passes
+through an internal redirect, preserve that classification through the redirect.
+Send unclassified routes and direct front-controller requests through the
+uncached handler. Keep the preset's cookie and query checks on public routes.
 
-http {
-    cache_turbo_zone name=ct 256m;
+Keep different public pages on distinct cache keys after the redirect. Base
+route identity on the original request, with any required query and presentation
+variants. Verify two public pages cache separately. Check that direct
+front-controller requests, unclassified routes and private routes stay
+uncached. Repeat those checks for every mount and after changes to routing or
+add-ons.
 
-    # try_files rewrites clean XF routes to /index.php before cache-turbo runs.
-    # Preserve the preset's private-route tier using the original request URI.
-    map $request_uri $xf_private_route {
-        default 0;
-        ~^/(?:admin\.php|install|api|login|logout)(?:[/?]|$) 1;
-        ~^/(?:lost-password|register|account|misc)(?:[/?]|$) 1;
-        ~^/(?:conversations|direct-messages)(?:[/?]|$) 1;
-    }
+## Shared Redis L2
 
-    server {
-        listen 443 ssl http2;
-        server_name forum.example.com;
-        root /var/www/xenforo;
-        index index.php;
-
-        # XF's front controller: everything that isn't a real file is a route.
-        location / {
-            try_files $uri $uri/ /index.php?$uri&$args;
-        }
-
-        # Never let the internals be served or cached.
-        location ~ ^/(internal_data|library|src)/ { internal; }
-
-        location ~ \.php$ {
-            cache_turbo               ct;
-            cache_turbo_backend       xenforo;
-
-            # The preset value-keys xf_style_id / xf_style_variation /
-            # xf_language_id for you, so the base key only needs the original
-            # request URL — the theme/language variants still get their own
-            # entries. (Older docs
-            # spelled $cookie_xf_style_variation into the key by hand; you can
-            # drop that now.)
-            cache_turbo_key           $host$request_uri;
-            cache_turbo_bypass        $xf_private_route;
-            cache_turbo_no_store      $xf_private_route;
-
-            cache_turbo_valid         60s;        # guests see a page at most 60s old
-            cache_turbo_valid         404 410 1m; # negative caching
-            cache_turbo_preset        balanced;   # SWR window: stale served while one refresh runs
-
-            # XF sends `Cache-Control: private` on a lot of guest-visible pages.
-            # The preset already defaults this to `honor`; pin it to `respect` so
-            # cache_turbo_valid drives the TTL and CC only gates storage.
-            cache_turbo_cache_control respect;
-
-            # Belt and braces on top of the preset: never store a response that
-            # sets a cookie, and never store for a request with a member cookie.
-            cache_turbo_no_store      $cookie_xf_user;
-
-            include                   fastcgi_params;
-            fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
-            fastcgi_pass  unix:/run/php/php-fpm.sock;
-        }
-
-        # Static assets: let nginx serve them, no point caching in shm.
-        location ~* \.(css|js|png|jpe?g|gif|webp|svg|woff2?)$ {
-            cache_turbo off;
-            expires 30d;
-            access_log off;
-        }
-
-        # Admin endpoint — purge + stats. NEVER public.
-        location = /_cache {
-            cache_turbo_admin on;
-            allow 127.0.0.1;
-            allow 10.0.0.0/8;
-            deny  all;
-        }
-    }
-}
-```
-
-## Vhost: page cache + Redis L2 (shared across a fleet)
-
-Same as above, plus a shared L2 so several front-ends share one cache and a cold
-box isn't cold. L1 (shm, per box) is checked first; only an L1 miss touches
-Redis. Add to the `http` block:
+Apply this fragment to the `http` block of an existing XenForo deployment
+with a verified public-route policy. Each front end checks its local L1 cache
+first. An L1 miss can use the shared Redis tier.
 
 ```nginx
 http {
@@ -298,200 +224,26 @@ http {
 }
 ```
 
-Nothing in the `location` block changes — the L2 is transparent. Use a distinct
-`prefix=` per site if the Redis instance is shared, so two boards don't collide.
+Keep the existing route and cache eligibility rules when adding L2. Use a
+separate `prefix=` per site when boards share a Redis instance.
 
 > **Give the page cache its own Redis DB (or instance).** Do not point
 > `cache_turbo_redis` at the same DB XenForo uses for its own object cache (see
 > below) — a `?all=1` purge here would blow away XF's internal cache too. Use a
 > different DB number (`/0` vs `/1`), or a different `prefix=`, or both.
 
-## Vhost: full hit rate with the LiteSpeed plugin (`lscache-xf2`)
-
-If you run **LiteSpeed's XF2 plugin**, `xf_lscxf_logged_in` is set on **every**
-login (not just remember-me) and cleared on logout — a real login-only signal.
-That lets you **drop the broad `xf_session` bypass**, so a guest who merely
-touched a form (logged out, tripped 2FA, hit a captcha) still caches. Big
-hit-rate win over the stock-XF preset, and still leak-free — *as long as the
-plugin is actually running*.
-
-The `xenforo` preset can't do this: it always bypasses `xf_session` (the
-stock-XF safe floor, and there is no stock login cookie to replace it with). So
-set `cache_turbo_backend none` and hand-build the rules, **omitting**
-`xf_session`:
-
-```nginx
-load_module modules/ngx_http_cache_turbo_module.so;
-
-http {
-    cache_turbo_zone     name=ct 256m;
-
-    map $request_uri $xf_private_route {
-        default 0;
-        ~^/(?:admin\.php|install|api|login|logout)(?:[/?]|$) 1;
-        ~^/(?:lost-password|register|account|misc)(?:[/?]|$) 1;
-        ~^/(?:conversations|direct-messages)(?:[/?]|$) 1;
-    }
-
-    server_tokens        off;
-    fastcgi_buffers      16 16k;
-    fastcgi_buffer_size  32k;
-    fastcgi_read_timeout 60s;
-
-    server {
-        listen 443 ssl http2;
-        server_name forum.example.com;
-        root /var/www/xenforo;
-        index index.php;
-
-        add_header X-CT-Status $cache_turbo_status always;
-
-        location / {
-            try_files $uri $uri/ /index.php?$uri&$args;
-        }
-        location ~ ^/(internal_data|library|src)/ { internal; }
-
-        location ~ \.php$ {
-            cache_turbo               ct;
-
-            # NOT `cache_turbo_backend xenforo` — that bypasses xf_session. With
-            # lscache-xf2 we have a real login cookie, so we build the rules by
-            # hand and OMIT xf_session for the hit rate.
-            cache_turbo_backend       none;
-            cache_turbo_cache_control honor;   # preset would imply this; keep it
-            cache_turbo_key           $host$request_uri;
-            cache_turbo_bypass        $xf_private_route;
-            cache_turbo_no_store      $xf_private_route;
-
-            cache_turbo_preset        balanced;
-            cache_turbo_valid         60s;
-            cache_turbo_valid         301 302 308 1h;
-            cache_turbo_valid         404 410 1m;
-
-            # bypass on the TRUE login signals only (no xf_session):
-            #   xf_lscxf_logged_in — set on every login by lscache-xf2
-            #   xf_user            — remember-me
-            #   xf_session_admin   — admin CP session (independent lifetime)
-            #   _xfToken           — per-session CSRF token on GET links
-            cache_turbo_bypass        $cookie_xf_lscxf_logged_in
-                                      $cookie_xf_user
-                                      $cookie_xf_session_admin
-                                      $arg__xfToken
-                                      $http_authorization;
-
-            # NOTE: $arg__xfToken is nginx's own lookup, and it is weaker than
-            # the preset's. It splits on '&' only, takes the first occurrence,
-            # and does no decoding, so "?%2ExfToken=…" (PHP folds '.' and ' '
-            # in a $_GET key to '_') and "?_xfToken=&_xfToken=…" — where the
-            # empty first value leaves the bypass variable empty while PHP
-            # routes on the LAST one — both slip past it.
-            # `cache_turbo_backend xenforo;` handles all of those; prefer it
-            # over hand-written $arg_ rules wherever you can.
-
-            # $xf_private_route above covers the preset's clean-path list using
-            # the original URL; a bypass_uri here would see /index.php.
-
-            # value-key the presentation variants (the preset does this itself):
-            cache_turbo_key_cookie    xf_style_id xf_style_variation
-                                      xf_language_id;
-
-            # never STORE a response that still carries a login cookie:
-            cache_turbo_no_store      $cookie_xf_lscxf_logged_in
-                                      $cookie_xf_user
-                                      $cookie_xf_session_admin
-                                      $http_authorization;
-
-            cache_turbo_lock          on;
-            cache_turbo_lock_timeout  5s;
-            cache_turbo_lock_ttl      5s;
-            cache_turbo_background_update on;
-            cache_turbo_max_size      2m;
-
-            include                   fastcgi_params;
-            fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
-            fastcgi_param HTTPS on;
-            fastcgi_pass  unix:/run/php/php-fpm.sock;
-        }
-
-        location ~* \.(css|js|png|jpe?g|gif|webp|svg|woff2?)$ {
-            cache_turbo off;
-            expires 30d;
-            access_log off;
-        }
-
-        location = /_cache {
-            cache_turbo_admin ct;
-            cache_turbo_purge on;
-            allow 127.0.0.1;
-            deny  all;
-        }
-    }
-}
-```
-
-> **This is safe ONLY while lscache-xf2 runs.** Disable or remove the plugin and
-> an ordinary (non-remember-me) login carries only `xf_session` — which this
-> config no longer bypasses — so an authenticated page gets cached and served to
-> strangers. If you can't guarantee the plugin stays enabled, use
-> `cache_turbo_backend xenforo;` (it keeps the `xf_session` floor at a lower hit
-> rate). Add the Redis L2 block from the previous section if you run a fleet.
-
 ## Board in a subdirectory
 
-If the board lives at `/forums/` rather than the root, every URI prefix in the
-preset shifts. The preset's prefixes are matched against the **full** `r->uri`,
-anchored at byte 0: a board at `/forums/` serves `/forums/login`, which does
-*not* start with `/login`, so the preset's `/login` prefix never matches it.
+Set `cache_turbo_backend_prefix /forums/;` alongside the `xenforo` preset for a
+board mounted at `/forums/`. The prefix rebases the current normalized URI for
+the preset's route comparison. While that URI is `/forums/login`, the preset
+compares `/login`. A `location /forums/` block alone leaves the mount prefix in
+place.
 
-**Scoping the `location` does not fix this.** A `location` decides which
-requests reach the module; it does not rewrite `r->uri`, so the preset still
-sees `/forums/login` and still fails to match. Tell the module where the board
-is mounted instead:
-
-```nginx
-location /forums/ {
-    try_files $uri $uri/ /forums/index.php?$uri&$args;
-}
-
-location ~ ^/forums/.*\.php$ {
-    cache_turbo                ct;
-    cache_turbo_backend        xenforo;
-    cache_turbo_backend_prefix /forums/;   # rebase before the preset URI tier
-    ...
-}
-```
-
-With the mount declared, `/forums/login` is rebased to `/login` for the URI
-comparison and every preset prefix matches again. Without it the board gets
-**zero** URI-rule coverage — the admin CP included. So on a subdirectory install
-the directive is required for *automatic* preset URI rebasing; the only supported
-way to skip it is to replace that coverage by hand, as below.
-
-If you would rather not declare the mount, the alternative is to spell the
-mounted paths out yourself:
-
-```nginx
-location ~ ^/forums/ {
-    cache_turbo         ct;
-    cache_turbo_backend xenforo;                # still catches the xf_user cookie
-    cache_turbo_bypass   $subdir_dynamic;       # ...and the shifted URIs
-    cache_turbo_no_store $subdir_dynamic;       # bypass alone still STORES
-}
-```
-
-with, in `http`:
-
-```nginx
-map $uri $subdir_dynamic {
-    default                                  "";
-    "~^/forums/(admin\.php|install/|api/|login|logout|lost-password|register|account|conversations|direct-messages|misc)"  "1";
-}
-```
-
-The cookie half of the preset (`xf_user`, `xf_session_admin`) is path-independent
-and keeps working regardless — so even if you skip the map, a logged-in member is
-never served or stored from cache. The map only covers the *anonymous* hits on
-those URIs.
+After an internal redirect to `/forums/index.php`, rebasing produces
+`/index.php`. Apply the [route policy](#public-routes-on-a-php-fpm-vhost)
+before the redirect. Keep lookup and storage off when the original normalized
+route was unclassified.
 
 ## XenForo's own object cache (Redis) — a different thing
 
@@ -525,18 +277,13 @@ thing that matters on our side is the **database/prefix separation** noted above
 
 ## Purging on new posts
 
-A 60s TTL means a new post shows up to guests within a minute, which is usually
-fine for a forum. If you want it immediate, purge the thread's key when a post
-lands — the admin endpoint takes a key or a tag:
+For immediate invalidation after a new post, use a configured, access-controlled
+[admin endpoint](../README.md#admin-endpoint-verbs). Purge the affected thread
+by its cache key or tag according to your cache-key and tagging policy. Use
+the endpoint's configured path and scheme.
 
-```bash
-curl -X POST 'http://127.0.0.1/_cache?key=forum.example.com/threads/some-thread.1234/'
-curl -X POST 'http://127.0.0.1/_cache?all=1'    # nuke the zone (e.g. after a style change)
-```
-
-Wire it from an XF add-on listening on `post_save` if you need it automatic.
-Purging after a **style/template change** is the other common one — a rebuilt
-style changes every rendered page.
+An XF add-on can trigger that purge on `post_save`. Review the affected keys
+when a style or template changes, since the change can affect many pages.
 
 ## Checking it works
 
@@ -546,56 +293,56 @@ style changes every rendered page.
 add_header X-Cache-Turbo $cache_turbo_status always;
 ```
 
-The three that matter for XenForo:
+Use a clean guest session and choose two public threads that can be cached.
+Allow enough requests for the effective `cache_turbo_min_uses` threshold and
+check for a hit once each thread has a stored response. Verify that each hit
+returns the correct page as well as the expected `X-Cache-Turbo` status.
 
-```bash
-# guest thread page: MISS then HIT
-curl -s -o /dev/null -D- https://forum.example.com/threads/hello.1/ \
-    | grep -i x-cache-turbo
-curl -s -o /dev/null -D- https://forum.example.com/threads/hello.1/ \
-    | grep -i x-cache-turbo   # HIT
+Use a normal test account to check logged-in traffic. In a separate clean
+session, check the standard login, account and API routes and the direct
+front-controller path. Verify these requests reach the application without a
+shared-cache hit or a new cache entry. A location with the cache disabled may
+omit `X-Cache-Turbo`.
 
-# logged-in member: must always be BYPASS
-curl -s -o /dev/null -D- -H 'Cookie: xf_user=1234%2Cabcdef' \
-     https://forum.example.com/threads/hello.1/ \
-    | grep -i x-cache-turbo       # BYPASS
+Check that a normal XenForo request with `_xfToken` stays uncached. For a public
+thread, check that two configured style or language variants fill distinct
+cache entries. Repeat these checks on any subdirectory mount.
 
-# auth surface: must always be BYPASS
-curl -s -o /dev/null -D- https://forum.example.com/login \
-    | grep -i x-cache-turbo              # BYPASS
-
-# REST API: must always be BYPASS (auth is the XF-Api-Key header, no cookie)
-curl -s -o /dev/null -D- -H 'XF-Api-Key: xxxx' \
-     https://forum.example.com/api/me/ \
-    | grep -i x-cache-turbo       # BYPASS
-
-# a GET carrying the CSRF token as _xfToken: must always be BYPASS
-curl -s -o /dev/null -D- 'https://forum.example.com/whatever?_xfToken=1650000000,abc' \
-     | grep -i x-cache-turbo                                                  # BYPASS
-
-# theme variant: caches, but its OWN entry (keyed on the value)
-curl -s -o /dev/null -D- -H 'Cookie: xf_style_variation=alternate' \
-     https://forum.example.com/threads/hello.1/ | grep -i x-cache-turbo       # MISS then HIT
-```
-
-If a member request ever returns `HIT`, stop and fix it before going live —
-that's a logged-in page being served from a shared cache. (It shouldn't: the
-preset bypasses `xf_user`, and the `Set-Cookie` safety floor blocks storage
-independently.)
-
-`GET /_cache` gives you the counters; `bypasses` should track your logged-in
-traffic, and the hit ratio should be dominated by guest thread/forum views.
+If you configured an [admin endpoint](../README.md#admin-endpoint-verbs),
+request its configured path for cache counters. Requests sent through a
+cache-disabled handler may be absent from the module's bypass counters.
 
 ## Origin failure: stale-if-error
 
-By default this module can serve a stale cached copy when the origin returns 5xx; nginx turns a refused connection into a 502 and a hung one into a 504, so a dead origin is covered. If the response supplies no `stale-if-error`, `cache_turbo_keep_stale` provides the fallback window — it defaults to `24h`, and `cache_turbo_keep_stale off` removes that fallback. An honored response `stale-if-error` takes precedence, while an honored `must-revalidate` forbids stale serving. `cache_turbo_use_stale` selects which statuses count as "down" (default: every 5xx); listing any tokens replaces the default rather than extending it. Nothing was ever cached for a URL ⇒ nothing to serve; `error_page 502 503 504 /maintenance.html` is the final fallback.
+By default this module can serve a stale cached copy when the origin returns
+5xx; nginx turns a refused connection into a 502 and a hung one into a 504, so
+a dead origin is covered. If the response supplies no `stale-if-error`,
+`cache_turbo_keep_stale` provides the fallback window — it defaults to `24h`,
+and `cache_turbo_keep_stale off` removes that fallback. An honored response
+`stale-if-error` takes precedence. An honored `must-revalidate` disables
+ordinary stale serving, including stale-if-error. `cache_turbo_use_stale`
+selects which statuses count as "down" (default: every 5xx); listing any
+tokens replaces the default rather than extending it. When no cache
+fallback handles the request, `error_page` can handle nginx-generated gateway
+errors. See [nginx error handling](../README.md#what-outage-handling-cannot-do)
+for the interception settings needed for eligible upstream response statuses.
+
+The open circuit breaker has a separate fallback. A cacheable request that
+reaches the open breaker can receive a retained copy selected for that request
+at any age, including outside the ordinary stale windows. If no such copy is
+available, the module sends its own `503` with `Retry-After` by default,
+bypassing the origin and `error_page`.
 
 ```nginx
 cache_turbo_keep_stale    2h;
 cache_turbo_valid         60s;
 ```
 
-The copy stays fresh for `60s`; if the origin starts failing after that, the expired copy keeps being served for up to `2h` (`cache_turbo_keep_stale`). Past that window, or with nothing cached at all, `error_page` is the fallback. See the README sections on [which failures count as "the origin is down"](../README.md#which-failures-count-as-the-origin-is-down) and [what outage handling cannot do](../README.md#what-outage-handling-cannot-do).
+The copy stays fresh for `60s`. For a qualifying origin failure, the
+ordinary `cache_turbo_keep_stale` fallback lasts up to `2h` when the response
+policy allows it.
+See [qualifying failures](../README.md#which-failures-count-as-the-origin-is-down)
+and [outage handling](../README.md#what-outage-handling-cannot-do).
 
 ## Gotchas
 
@@ -626,9 +373,7 @@ The copy stays fresh for `60s`; if the origin starts failing after that, the exp
 - **DigitalPoint Cloudflare app** users: it sets `<prefix>logged_in` (i.e.
   `xf_logged_in`) as its login signal instead of LiteSpeed's `xf_lscxf_logged_in`.
   If you run it, add `cache_turbo_bypass $cookie_xf_logged_in;` plus
-  `cache_turbo_no_store $cookie_xf_logged_in;` (the bypass alone still stores)
-  and you can then
-  drop `xf_session` the same way the LiteSpeed section describes.
+  `cache_turbo_no_store $cookie_xf_logged_in;` alongside the stock preset.
 - **`/direct-messages` vs `/conversations`.** XF 2.3 renamed the DM route to
   `/direct-messages` and permanently redirects the old `/conversations` path. The
   preset bypasses **both** — the redirect is a cacheable object you don't want

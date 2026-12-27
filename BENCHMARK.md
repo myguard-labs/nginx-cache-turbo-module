@@ -73,6 +73,7 @@ $ SIZES="tiny medium large" \
 | `REDIS`   | DSN → adds the L2-Redis run (D) | unset (D skipped) |
 | `MODULE`  | path to the `.so` for a dynamic build (adds `load_module`) | unset (assume static) |
 | `THREADS` | wrk worker threads | `min(conc, nproc)` |
+| `KEYS`    | distinct hot keys per size; `>1` rotates requests over them | `1` |
 
 > ⚠️ **Build matters more than anything.** A debug/ASAN binary is 10–50× slower
 > and tells you nothing about real throughput. Use the `nginx` mode above. The
@@ -120,7 +121,10 @@ For each `(size, run)` cell the harness:
   a **pure-hit** measurement — no eviction, no revalidation. That isolates raw
   serve cost. (Eviction/SWR/single-flight under churn are what `soak.sh`
   stresses, deliberately not measured here.)
-- **Keying:** one hot key per size → maximal cache locality, best case.
+- **Keying:** one hot key per size by default → maximal cache locality, best
+  case. With `KEYS>1`, warm-up and measurement rotate through the same key
+  range. The warm-up checks every key for up to 50 keys and samples 50 for
+  larger ranges. Use the measured hit ratio to verify the run.
 - `access_log off`, `worker_processes auto`.
 - `cache_turbo_max_size 16m` on C/D (the default `1m` would refuse the 4 MB
   body; `proxy_cache` has no default size cap).
