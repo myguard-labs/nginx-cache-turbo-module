@@ -24,12 +24,14 @@ import time
 # tracks c->number, letting a per-test snapshot bracket a shutdown *NNNN into
 # the owning test. This is pure instrumentation: it never relaxes the guard.
 _NGX_CLIENT_CONNS = 0
+_NGX_CLIENT_CONNS_LOCK = threading.Lock()
 
 
 def _bump_conn() -> None:
     """Count one client-side connection opened to the nginx port."""
     global _NGX_CLIENT_CONNS
-    _NGX_CLIENT_CONNS += 1
+    with _NGX_CLIENT_CONNS_LOCK:
+        _NGX_CLIENT_CONNS += 1
 
 
 def wait_port(port: int, timeout: float = 15.0) -> None:
