@@ -102,6 +102,7 @@ gives the full names.
 | `ngx_http_cache_turbo_l2_backoff.h` | Pause after a failed L2 connection, per worker | |
 | `ngx_http_cache_turbo_fetch.c`, `ngx_http_cache_turbo_fetch.h` | Small HTTP client to nginx's own listener, for warming | |
 | `ngx_http_cache_turbo_crawl.c`, `ngx_http_cache_turbo_crawl.h` | Sitemap crawler | Has a small zone of its own |
+| `ngx_http_cache_turbo_crawl_stats.h` | Crawler completion snapshot and result names | Shared by the crawler and admin exporter |
 | `ngx_http_cache_turbo_sitemap.c`, `ngx_http_cache_turbo_sitemap.h` | Finds the addresses in a sitemap | Reads untrusted bytes; has a fuzz target |
 | `ngx_http_cache_turbo_sitemap_gz.c` | Bounded gunzip of a sitemap | Empty when nginx has no usable zlib |
 | `ngx_http_cache_turbo_probe.c` | Test probe | Empty without `NGX_TEST_HARNESS` |

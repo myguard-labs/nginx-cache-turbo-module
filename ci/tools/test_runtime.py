@@ -578,6 +578,7 @@ def run_all(ng: Nginx, origin: Origin,
     test_warm_crawl_pipeline(ng)
     test_warm_crawl_lifecycle(ng)
     test_warm_crawl_shared_rate(ng)
+    test_warm_crawl_metrics(ng)
     test_warm_crawl_min_uses(ng)
     test_warm_crawl_mark_private(ng)
     if ng.fault_injection:  # WS-FETCH: the trigger is a TEST_FAULTS directive

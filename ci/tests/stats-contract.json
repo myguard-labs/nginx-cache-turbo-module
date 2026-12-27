@@ -422,5 +422,75 @@
         ]
       }
     ]
+  },
+  "crawler": {
+    "results": [
+      "done",
+      "cap",
+      "sitemap_failed",
+      "nomem",
+      "aborted",
+      "superseded"
+    ],
+    "families": [
+      {
+        "key": "runs",
+        "name": "cache_turbo_crawler_runs_total",
+        "help": "Completed crawler runs by result.",
+        "type": "counter",
+        "labels": [
+          "result"
+        ]
+      },
+      {
+        "key": "pages_fetched",
+        "name": "cache_turbo_crawler_pages_fetched_total",
+        "help": "Successful crawler page fetches.",
+        "type": "counter",
+        "labels": []
+      },
+      {
+        "key": "pages_fresh",
+        "name": "cache_turbo_crawler_pages_fresh_total",
+        "help": "Crawler page fetches served as fresh cache hits.",
+        "type": "counter",
+        "labels": []
+      },
+      {
+        "key": "fetch_failures",
+        "name": "cache_turbo_crawler_fetch_failures_total",
+        "help": "Crawler page or child sitemap failures.",
+        "type": "counter",
+        "labels": []
+      },
+      {
+        "key": "items_dropped_cap",
+        "name": "cache_turbo_crawler_items_dropped_cap_total",
+        "help": "Crawler items skipped by the crawl budget.",
+        "type": "counter",
+        "labels": []
+      },
+      {
+        "key": "items_dropped_doc",
+        "name": "cache_turbo_crawler_items_dropped_doc_total",
+        "help": "Crawler items dropped by extraction or URL validation.",
+        "type": "counter",
+        "labels": []
+      },
+      {
+        "key": "last_completed_timestamp_seconds",
+        "name": "cache_turbo_crawler_last_completed_timestamp_seconds",
+        "help": "Unix time of the last recorded crawler completion.",
+        "type": "gauge",
+        "labels": []
+      },
+      {
+        "key": "last_duration_ms",
+        "name": "cache_turbo_crawler_last_duration_ms",
+        "help": "Elapsed milliseconds of the last recorded crawler run.",
+        "type": "gauge",
+        "labels": []
+      }
+    ]
   }
 }

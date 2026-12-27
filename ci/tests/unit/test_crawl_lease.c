@@ -85,12 +85,19 @@ ngx_strncasecmp(u_char *s1, u_char *s2, size_t n)
 
 
 
+static ngx_uint_t  abort_sitemap_parse;
+
+
 ngx_int_t
 ngx_http_cache_turbo_sitemap_parse_hosts(const u_char *buf, size_t len,
     const ngx_str_t *hosts, ngx_uint_t nhosts,
     ngx_http_cache_turbo_sitemap_loc_pt handler, void *ctx,
     ngx_http_cache_turbo_sitemap_res_t *res)
 {
+    if (abort_sitemap_parse) {
+        return NGX_HTTP_CACHE_TURBO_SITEMAP_ABORTED;
+    }
+
     TEST_UNREACHED("sitemap_parse_hosts");
 }
 
@@ -179,6 +186,7 @@ complete_fetch(ngx_uint_t outcome)
 
     ngx_memzero(&result, sizeof(ngx_http_cache_turbo_fetch_result_t));
     result.outcome = outcome;
+    ngx_str_set(&result.body, "<urlset/>");
     handler(&result, fetch_data);
     run_posted();
 }
@@ -217,6 +225,7 @@ setup(const char *name, time_t interval)
     fetch_calls = 0;
     fetch_handler = NULL;
     fetch_data = NULL;
+    abort_sitemap_parse = 0;
 
     crawl_test_link_zone();
     test_lcf.warm_interval = interval;
@@ -270,6 +279,25 @@ teardown(void)
         ngx_del_timer(&test_crawler.beat);
     }
     ngx_http_cache_turbo_crawler = NULL;
+}
+
+
+static void
+check_crawl_runs(const char *result)
+{
+    ngx_uint_t  i;
+    ngx_str_t   name;
+    uint64_t    expected, total;
+
+    total = 0;
+    for (i = 0; i < CT_CRAWL_RESULTS; i++) {
+        name = ngx_http_cache_turbo_crawl_result_name(i);
+        expected = result != NULL && ngx_strcmp(name.data, result) == 0;
+        CHECK(test_rec.stats.runs[i] == expected, (const char *) name.data);
+        total += test_rec.stats.runs[i];
+    }
+
+    CHECK(total == (uint64_t) (result != NULL), "crawl run total");
 }
 
 
@@ -415,11 +443,49 @@ test_superseded_generation(void)
     test_rec.generation = TEST_GEN + 1;
     beat();
     CHECK(test_crawler.owner == 0, "superseded not noticed");
+    check_crawl_runs(NULL);
 
     complete_fetch(NGX_HTTP_CACHE_TURBO_FETCH_OK);
 
     CHECK(test_unit.crawl == NULL, "stopped crawl did not end");
     CHECK(!test_unit.timer.timer_set, "a superseded worker re-armed");
+    check_crawl_runs("superseded");
+    teardown();
+}
+
+
+static void
+test_exiting_fetch(void)
+{
+    setup("exiting_fetch", 60);
+
+    ngx_quit = 1;
+    beat();
+    CHECK(test_unit.crawl != NULL && test_unit.crawl->stop,
+          "exit did not stop the crawl in flight");
+    check_crawl_runs(NULL);
+
+    complete_fetch(NGX_HTTP_CACHE_TURBO_FETCH_ABORTED);
+
+    CHECK(test_unit.crawl == NULL, "stopped crawl did not end");
+    CHECK(!test_unit.timer.timer_set, "an exiting worker re-armed");
+    check_crawl_runs("aborted");
+    teardown();
+}
+
+
+static void
+test_sitemap_parse_nomem(void)
+{
+    setup("sitemap_parse_nomem", 60);
+
+    abort_sitemap_parse = 1;
+    check_crawl_runs(NULL);
+
+    complete_fetch(NGX_HTTP_CACHE_TURBO_FETCH_OK);
+
+    CHECK(test_unit.crawl == NULL, "crawl did not end after allocation failure");
+    check_crawl_runs("nomem");
     teardown();
 }
 
@@ -524,6 +590,8 @@ main(void)
     test_lost_not_regained();
     test_lost_again_after_regain();
     test_superseded_generation();
+    test_exiting_fetch();
+    test_sitemap_parse_nomem();
     test_regained_but_exiting();
     test_stale_owner_flag();
     test_stale_record_generation();

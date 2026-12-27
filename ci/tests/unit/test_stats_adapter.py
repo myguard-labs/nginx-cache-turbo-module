@@ -20,7 +20,7 @@ def run(output: Path) -> None:
     names = ["src/ngx_http_cache_turbo_admin.c", "src/ngx_http_cache_turbo_module.h",
              "src/ngx_http_cache_turbo_shm.c", "src/ngx_http_cache_turbo_stats_schema.h",
              "src/ngx_http_cache_turbo_negotiate.h", "ci/tests/unit/test_stats_adapter.c",
-             "ci/tests/unit/test_stats_adapter.py"]
+             "ci/tests/unit/test_stats_adapter.py", "src/ngx_http_cache_turbo_crawl_stats.h"]
     inputs = [ROOT / name for name in names]
     if os.environ.get("STATS_ADAPTER_ADMIN_SOURCE"):
         inputs[0] = Path(os.environ["STATS_ADAPTER_ADMIN_SOURCE"]).resolve()

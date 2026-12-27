@@ -9,6 +9,7 @@ from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tools"))
 from areas import admin
+from stats_crawler_cases import crawler_exposition, crawler_values
 
 
 class StopBeforeServer(Exception):
@@ -84,7 +85,7 @@ class StatsFramingTests(unittest.TestCase):
             sample = f'{name}{{zone="{escaped}"}} 0\n' if family["labels"] == ["zone"] else ""
             blocks.append(f"# HELP {name} {family['help']}\n"
                           f"# TYPE {name} {family['type']}\n" + sample)
-        return blocks
+        return blocks + crawler_exposition(contract, crawler_values(contract))
 
     def test_current_families_and_escaped_labels(self):
         for zone in ("normal", "a-b.c_1", 'a"b', "a\\b", "a\nb"):

@@ -55,6 +55,18 @@ main(int argc, char **argv)
     /* Independent fixture assignment uses the real extracted struct members,
      * not descriptor offsets, so an incorrect offset cannot verify itself. */
     seed_stats(&snapshot.stats, strcmp(argv[1], "max") == 0);
+    for (i = 0; i < CT_CRAWL_RESULTS; i++) {
+        snapshot.crawler.runs[i] = strcmp(argv[1], "max") == 0
+                                   ? UINT64_MAX : i + 1;
+    }
+    snapshot.crawler.pages_fetched = strcmp(argv[1], "max") == 0 ? UINT64_MAX : 7;
+    snapshot.crawler.pages_fresh = strcmp(argv[1], "max") == 0 ? UINT64_MAX : 8;
+    snapshot.crawler.fetch_failures = strcmp(argv[1], "max") == 0 ? UINT64_MAX : 9;
+    snapshot.crawler.items_dropped_cap = strcmp(argv[1], "max") == 0 ? UINT64_MAX : 10;
+    snapshot.crawler.items_dropped_doc = strcmp(argv[1], "max") == 0 ? UINT64_MAX : 11;
+    snapshot.crawler.last_completed_timestamp_seconds = strcmp(argv[1], "max") == 0
+                                                        ? UINT64_MAX : 12;
+    snapshot.crawler.last_duration_ms = strcmp(argv[1], "max") == 0 ? UINT64_MAX : 13;
     snapshot.lock_ttl = strcmp(argv[1], "min") == 0
                         ? (time_t) INT64_MIN : (time_t) INT64_MAX;
     if (strncmp(argv[1], "state", 5) == 0) {

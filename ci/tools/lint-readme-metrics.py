@@ -10,7 +10,8 @@ documentation asserting a fact about the source with no mechanical link to it.
 ci/tests/stats-contract.json is the authority (its `prometheus_families` list is
 cross-checked against src/ngx_http_cache_turbo_stats_schema.h by
 ci/tests/unit/test_stats_schema.py). The set exported on the Prometheus endpoint
-is the union of `prometheus_families` and `vhost_registry.families`.
+is the union of `prometheus_families`, `vhost_registry.families`, and
+`crawler.families`.
 
 Three checks:
 
@@ -41,7 +42,8 @@ FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 def contract_families(root):
     data = json.loads((root / "ci/tests/stats-contract.json").read_text())
     fams = {}
-    for fam in data["prometheus_families"] + data["vhost_registry"]["families"]:
+    for fam in (data["prometheus_families"] + data["vhost_registry"]["families"]
+                + data["crawler"]["families"]):
         fams[fam["name"]] = fam["type"]
     return fams
 

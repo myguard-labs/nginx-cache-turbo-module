@@ -469,6 +469,19 @@ its allocation/error paths. Zero counters do not establish request/backend
 attribution; native Host/SNI, reload and concurrent-worker export acceptance
 remain separate feature gates.
 
+## Crawler export
+
+The `crawler` object follows the zone and vhost fields. These instance-wide
+values have no zone or vhost labels. The runs family labels each sample with
+one of the six fixed results. See the [crawler metrics table](../README.md#crawler-metrics)
+for the names, units and reset rules.
+
+`crawl:crawl_record` updates the result, counters and both gauges under the
+crawler slab mutex just before the completion notice. The admin handler
+copies the snapshot once under that same mutex without holding a cache-zone
+lock. Rendering uses the copy in all three formats and does not change any
+crawler state.
+
 ## Backend reachability log
 
 The `backend_errors` counters say how often a backend failed; the reachability

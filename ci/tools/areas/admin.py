@@ -32,6 +32,7 @@ from abort_fixture import (
     _hpack_literal,
     http2_style,
 )
+from stats_crawler_cases import crawler_exposition, crawler_values
 from test_runtime_base import *
 from test_runtime_base import (
     _admin_lock_waits,
@@ -4761,12 +4762,13 @@ class _WfOrigin:
     """WS-FETCH: recording origin for the warm fetch client tests. Routes by
     path; a path with a hold event parks its handler until the test sets it."""
 
-    def __init__(self, port: int) -> None:
+    def __init__(self, port: int, *, held_bodies: dict[str, bytes] | None = None) -> None:
         import http.server
 
+        bodies = held_bodies or {}
         self.records: list[tuple[str, dict]] = []
         self.holds = {name: threading.Event() for name in
-                      ("cl-over", "timeout", "abort")}
+                      ("cl-over", "timeout", "abort", *bodies)}
         self.lock = threading.Lock()
         owner = self
 
@@ -4796,7 +4798,12 @@ class _WfOrigin:
 
             def _route(self):
                 path = self.path
-                if path in ("/ok", "/page-ok", "/wild", "/anon-fetch",
+                if path in bodies:
+                    if owner.holds[path].wait(55):
+                        self._send(200, bodies[path])
+                    else:
+                        self._send(503, b"test did not release sitemap")
+                elif path in ("/ok", "/page-ok", "/wild", "/anon-fetch",
                             "/client", "/probe", "/page-tls", "/ip", "/gate",
                             "/rej"):
                     self._send(200, _wf_body(4000))
@@ -6296,6 +6303,133 @@ def test_warm_crawl_shared_rate(ng: Nginx) -> None:
     _wc_run(ng, "", files, t2, http_extra=extra)
 
 
+def _wc_completion_stamp_matches(stamp: str, timestamp: int) -> bool:
+    """Compare the exported epoch to nginx's offset-free log time within one second."""
+    from datetime import datetime
+
+    return any(datetime.fromtimestamp(timestamp + offset).strftime("%Y/%m/%d %H:%M:%S") == stamp
+               for offset in (-1, 0, 1))
+
+
+def test_warm_crawl_metrics(ng: Nginx) -> None:
+    """Completions accumulate across reloads and agree in every stats format."""
+    import tempfile
+
+    contract = json.loads((pathlib.Path(__file__).resolve().parents[2] / "tests" /
+                           "stats-contract.json").read_text())
+    front = ng.port + PORT_OFFSETS["warm_crawl_front"]
+    origin = ng.port + PORT_OFFSETS["warm_crawl_origin"]
+    hold = ng.port + PORT_OFFSETS["warm_crawl_hold"]
+    unit = (f"cache_turbo_warm_sitemap http://warm.test:{front}/complete.xml; "
+            "cache_turbo_warm_rate 2; cache_turbo_warm_max 10;")
+
+    def body(node, sitemaps):
+        zero = crawler_values(contract)
+        expected = crawler_values(contract)
+        config = node.root / "nginx.conf"
+        host = {"Host": "warm.test"}
+        end_lines = re.compile(
+            r"^(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d) .*warm crawl of .* "
+            r"ended: result=(\w+).* time=(\d+)ms$", re.MULTILINE)
+
+        def scrape():
+            status, text, _ = fetch(front, "/_stats", host)
+            assert status == 200
+            return json.loads(text)["crawler"]
+
+        def reload(conf):
+            config.write_text(conf)
+            os.kill(node.master, signal.SIGHUP)
+
+        def expect_run(number, result, fetched=0, fresh=0, failed=0, cap=0, doc=0):
+            assert node.wait(lambda: len(node.ends()) >= number, 15), node.ends()
+            ends = end_lines.findall(node.log())
+            assert len(ends) == number and ends[-1][1] == result, ends
+            stamp, _, milliseconds = ends[-1]
+            expected["runs"][result] += 1
+            expected["pages_fetched"] += fetched
+            expected["pages_fresh"] += fresh
+            expected["fetch_failures"] += failed
+            expected["items_dropped_cap"] += cap
+            expected["items_dropped_doc"] += doc
+            actual = scrape()
+            timestamp = actual["last_completed_timestamp_seconds"]
+            assert _wc_completion_stamp_matches(stamp, timestamp), (timestamp, stamp)
+            expected["last_completed_timestamp_seconds"] = timestamp
+            expected["last_duration_ms"] = int(milliseconds)
+            assert actual == expected, (actual, expected)
+
+        assert node.wait(lambda: sitemaps.seen("/complete.xml"), 10), "no startup sitemap fetch"
+        assert fetch(front, "/p/prewarm", host)[0] == 200
+        assert scrape() == zero
+        sitemaps.holds["/complete.xml"].set()
+        expect_run(1, "done", fetched=2, fresh=1, failed=1, doc=1)
+        first_timestamp = expected["last_completed_timestamp_seconds"]
+        first_duration = expected["last_duration_ms"]
+        capped = node.conf_text.replace("/complete.xml;", "/capped.xml;").replace(
+            "cache_turbo_warm_rate 2;", "cache_turbo_warm_rate 20;").replace(
+            "cache_turbo_warm_max 10;", "cache_turbo_warm_max 1;")
+        assert node.wait(lambda: int(time.time()) > first_timestamp, 5), \
+            "wall clock did not advance beyond the first completion"
+        reload(capped)
+        assert node.wait(lambda: sitemaps.seen("/capped.xml"), 10), "no capped sitemap fetch"
+        # A monotonic wait inside the second crawl gives it a strictly longer
+        # duration than the first, with room for millisecond clock granularity.
+        delay = (first_duration + 25) / 1000
+        assert delay < 40, "first crawl too slow for the held sitemap fixture"
+        time.sleep(delay)
+        sitemaps.holds["/capped.xml"].set()
+        expect_run(2, "cap", fetched=1, fresh=1, cap=2)
+        assert expected["last_completed_timestamp_seconds"] != first_timestamp
+        assert expected["last_duration_ms"] > first_duration
+
+        reload(capped.replace("/capped.xml;", "/missing.xml;"))
+        expect_run(3, "sitemap_failed")
+        assert fetch(front, "/p/other", host)[0] == 200
+        assert scrape() == expected, "ordinary requests must not update crawler totals"
+        for path, headers, openmetrics in (
+                ("/_stats?format=prometheus", host, False),
+                ("/_stats", host | {"Accept": "application/openmetrics-text"}, True)):
+            status, text, _ = fetch(front, path, headers)
+            wire = "".join(crawler_exposition(contract, expected, openmetrics=openmetrics))
+            assert status == 200 and text.endswith(wire + ("# EOF\n" if openmetrics else ""))
+
+        reload(node.conf_text + "\nno_such_crawler_test_directive;\n")
+        assert node.wait(lambda: 'unknown directive "no_such_crawler_test_directive"' in node.log(), 10)
+        assert scrape() == expected, "rejected reload changed the snapshot"
+        reload(node.conf_text.replace(unit, ""))
+        assert node.wait(lambda: scrape() == zero, 10), "removed crawler mapping did not report zero"
+        expected.update(crawler_values(contract))
+        reload(node.conf_text)
+        expect_run(4, "done", fetched=2, fresh=2, failed=1, doc=1)
+
+    with tempfile.TemporaryDirectory(prefix="wsc-") as directory:
+        root = pathlib.Path(directory)
+        root.chmod(0o755)
+        node = _WcNode(
+            ng, root, unit, http_extra="    cache_turbo_zone name=wz 4m;\n",
+            origin_extra='        location = /p/fail { return 503 "failed"; }\n',
+            front_extra=("        location /_stats { cache_turbo_admin wz; }\n"
+                         "        location /p/ { cache_turbo wz; cache_turbo_key $uri; "
+                         "cache_turbo_valid 60s; "
+                         f"proxy_pass http://127.0.0.1:{origin}; }}\n"
+                         "        location ~ ^/(complete|capped)\\.xml$ "
+                         f"{{ proxy_pass http://127.0.0.1:{hold}; }}\n"))
+        complete = node.urlset(["/p/prewarm", "/p/new", "/p/fail", "/foreign"])
+        sitemaps = _WfOrigin(hold, held_bodies={
+            "/complete.xml": complete.replace(f"{node.host}/foreign", "http://other.test/foreign").encode(),
+            "/capped.xml": node.urlset(["/p/prewarm", "/p/cap-b", "/p/cap-c"]).encode(),
+        })
+        failed = True
+        try:
+            node.start()
+            body(node, sitemaps)
+            failed = False
+        finally:
+            sitemaps.stop()
+            node.close(failed)
+
+
 def test_warm_crawl_min_uses(ng: Nginx) -> None:
     """CT-CRAWL-RATE-MINUSES: a crawled page is stored at its first fetch,
     also with cache_turbo_min_uses above 1. A sitemap of 10 pages costs the
@@ -7006,7 +7140,7 @@ def test_admin_wire_contract(ng: Nginx) -> None:
     registry = contract["vhost_registry"]
     # The registry export is appended after the legacy scalars
     # (docs/admin-stats-contract.md "Registry export").
-    assert list(values) == contract["json_keys"] + registry["json_keys"], \
+    assert list(values) == contract["json_keys"] + registry["json_keys"] + ["crawler"], \
         "JSON field order or names changed"
     assert type(values["vhost_registry_drops"]) is int
     assert type(values["vhosts"]) is list
@@ -7057,6 +7191,8 @@ def test_admin_wire_contract(ng: Nginx) -> None:
                 lines.extend(
                     f'{name}{{{tags},backend="{backend}",reason="{reason}"}} {value}\n'
                     for reason, value in reasons.items())
+    assert values["crawler"] == crawler_values(contract), "no configured crawler must be zero"
+    lines.extend(crawler_exposition(contract, values["crawler"]))
     expected = "".join(lines)
     status, actual, headers = fetch(ng.port, "/_cache?format=prometheus")
     assert status == 200 and headers["content-type"] == "text/plain; version=0.0.4; charset=utf-8"
@@ -7124,7 +7260,9 @@ def _assert_admin_stats_framing(body: str, zone: str) -> None:
     families = contract["prometheus_families"] + contract["vhost_registry"]["families"]
     zone_only = [family.get("labels", ["zone"]) == ["zone"] for family in families]
     lines = body.splitlines(keepends=True)
-    assert len(lines) == 2 * len(families) + sum(zone_only), "label broke exposition framing"
+    zone_lines = 2 * len(families) + sum(zone_only)
+    crawler = "".join(crawler_exposition(contract, crawler_values(contract)))
+    assert "".join(lines[zone_lines:]) == crawler, "crawler exposition framing changed"
     escaped = zone.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
     cursor = 0
     for family, sampled in zip(families, zone_only, strict=True):

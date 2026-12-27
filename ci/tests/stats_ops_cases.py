@@ -35,6 +35,8 @@ GAUGES = {
     "entries": 5,
     "bg_inflight": 8,
     "breaker_state": 1,
+    "crawler_last_completed_timestamp_seconds": 1_700_000_000,
+    "crawler_last_duration_ms": 432,
 }
 BACKEND_STEPS = {
     ("origin", "transport"): 6,
@@ -118,6 +120,10 @@ def fixture_inputs(boundary=False):
                                HEALTHY_STEPS[name])
         if name in {"hits_total", "misses_total", "l2_hits_total", "l2_misses_total"}:
             yield input_series(series.replace('zone="zone"', 'zone="quiet"'), start)
+        if name in {"crawler_last_completed_timestamp_seconds", "crawler_last_duration_ms"}:
+            yield input_series(series + '{instance="idle"}', 0)
+            completed = start if name == "crawler_last_completed_timestamp_seconds" else 0
+            yield input_series(series + '{instance="zero-ms"}', completed)
         yield input_series(series, start, step)
 
 
@@ -144,19 +150,43 @@ def fixture_families():
     contract = json.loads((ROOT / "ci/tests/stats-contract.json").read_text())
     families = {f["name"]: {"zone"} for f in contract["prometheus_families"]}
     families.update({f["name"]: set(f["labels"]) for f in contract["vhost_registry"]["families"]})
+    families.update({f["name"]: set(f["labels"]) for f in contract["crawler"]["families"]})
     fixture_names = {series["series"].split("{")[0] for series in fixture_inputs()}
     return {name: tags for name, tags in families.items() if name in fixture_names}
 
 
+PROMQL_STRING = r""""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`[^`]*`"""
+METRIC_NAME = r"(?<![\w:])cache_turbo_\w+(?![\w:])"
+PROMQL_LABEL_LIST = r"\b(?:by|without|on|ignoring|group_left|group_right)\s*\([\w\s,]*\)"
+
+
+def without_promql_comments(expr):
+    """Keep comment markers inside quoted PromQL strings."""
+    tokens = rf"({PROMQL_STRING})|#[^\n]*"
+    return re.sub(tokens, lambda match: match[1] or "", expr)
+
+
 def selector_families(expr, families):
-    selectors = re.findall(r'(cache_turbo_\w+)\{([^}]*)\}', expr)
-    if len(selectors) != len(re.findall(r"cache_turbo_\w+", expr)) or not selectors:
+    # Strings and modifier labels cannot select a metric. Keep matcher offsets.
+    unquoted = re.sub(PROMQL_STRING, lambda match: " " * len(match[0]), expr)
+    vectors = re.sub(PROMQL_LABEL_LIST, lambda match: " " * len(match[0]), unquoted)
+    selectors = list(re.finditer(rf"({METRIC_NAME})(?:\s*\{{([^}}]*)\}})?", vectors))
+    if len(selectors) != len(re.findall(METRIC_NAME, vectors)) or not selectors:
         raise ValueError(f"missing series selector: {expr}")
-    for name, matchers in selectors:
-        keys = set(re.findall(r'\b(\w+)\s*(?:!?=~?|!~)\s*"', matchers))
+    if vectors.count("{") != sum(selector[2] is not None for selector in selectors):
+        raise ValueError(f"matcher block without named cache_turbo selector: {expr}")
+    for selector in selectors:
+        name = selector[1]
+        matchers = expr[selector.start(2):selector.end(2)] if selector[2] is not None else ""
+        labels = list(re.finditer(r"(?:^|,)\s*(\w+)\s*(!=|!~|=~|=)", selector[2] or ""))
+        keys = {label[1] for label in labels}
         if name not in families or keys - families[name]:
             raise ValueError(f"undeclared dashboard family or label: {name} {{{matchers}}}")
-        if 'zone=~"$zone"' not in matchers:
+        if "zone" in families[name] and not any(
+            label.groups() == ("zone", "=~")
+            and re.match(r'\s*"\$zone"\s*(?:,|$)', matchers[label.end():])
+            for label in labels
+        ):
             raise ValueError(f"missing dashboard zone filter: {expr}")
         yield name
 
@@ -181,13 +211,22 @@ def dashboard_values():
         ]],
         "Breaker state": [[("cache_turbo_breaker_state" + ZONE, 1)]],
         "Background refreshes in flight": [[("cache_turbo_bg_inflight" + ZONE, 8)]],
+        "Last crawl completion": [[
+            ("{}", 1_700_000_000_000), ('{instance="idle"}', 0),
+            ('{instance="zero-ms"}', 1_700_000_000_000),
+        ]],
+        "Last crawl duration": [[
+            ("cache_turbo_crawler_last_duration_ms", 432),
+            ('cache_turbo_crawler_last_duration_ms{instance="zero-ms"}', 0),
+        ]],
     }
 
 
 def target_cases(expr, title, samples):
     selected = expr.replace("$zone", "zone")
     yield query_case(f"count({selected}) > bool 0", [("{}", 1)])
-    yield query_case(expr.replace("$zone", "absent"), [])
+    if "$zone" in expr:
+        yield query_case(expr.replace("$zone", "absent"), [])
     if title in {"L1 hit ratio", "L2 hit ratio"}:
         quiet = expr.replace("$zone", "quiet")
         # The series exists, but its zero denominator yields NaN.
@@ -208,7 +247,7 @@ def dashboard_cases(dashboard):
     for panel in dashboard["panels"]:
         values = expected.get(panel["title"])
         for index, target in enumerate(panel["targets"]):
-            expr = target["expr"]
+            expr = without_promql_comments(target["expr"])
             seen.update(selector_families(expr, families))
             queries.extend(target_cases(expr, panel["title"], values[index] if values else None))
     required = {
@@ -216,6 +255,10 @@ def dashboard_cases(dashboard):
         "zone_reserved_bytes", "zone_size_bytes", "entries", "zone_alloc_failures_total",
         "evictions_total", "refresh_failures_total", "breaker_state", "bg_inflight",
         "varidx_drops_total", "tag_index_drops_total", "tag_cap_drops_total",
+        "crawler_runs_total", "crawler_pages_fetched_total", "crawler_pages_fresh_total",
+        "crawler_fetch_failures_total", "crawler_items_dropped_cap_total",
+        "crawler_items_dropped_doc_total", "crawler_last_completed_timestamp_seconds",
+        "crawler_last_duration_ms",
     }
     if missing := {"cache_turbo_" + name for name in required} - seen:
         raise ValueError(f"missing dashboard coverage: {sorted(missing)}")

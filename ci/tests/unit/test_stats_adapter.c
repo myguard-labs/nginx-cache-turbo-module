@@ -155,6 +155,15 @@ static void snapshot(ngx_http_cache_turbo_zone_t *z, ngx_http_cache_turbo_stats_
     CHECK("zone-sample-after-vhost-sample", z->sh == NULL || (locks == 1 && unlocks == 1));
     memset(stats, 0, sizeof(*stats)); snapshots++;
 }
+typedef struct { int unused; } ngx_cycle_t;
+static ngx_cycle_t *ngx_cycle;
+static void ngx_http_cache_turbo_crawl_stats(ngx_cycle_t *cycle,
+    ngx_http_cache_turbo_crawl_stats_t *stats)
+{
+    (void) cycle;
+    CHECK("crawler-sample-after-zone-sample", snapshots == 1 && lock_depth == 0);
+    memset(stats, 0, sizeof(*stats));
+}
 #include "stats_adapter_impl.h"
 
 static ngx_str_t str(const char *s)
