@@ -173,7 +173,10 @@ if [ "$SELF_CONTAINED" -eq 0 ]; then
         echo "      This gate parses ${HDR} with clang against nginx's real include" >&2
         echo "      set, so it needs a tree where ./configure has run. It does NOT" >&2
         echo "      need one that has been compiled." >&2
-        echo "      Point NGX_SRC_TREE at one, or run: bash ci/tools/ci-build.sh nginx <version>" >&2
+        [ -z "${NGX_SRC_TREE:-}" ] || echo "      Rejected NGX_SRC_TREE: $NGX_SRC_TREE" >&2
+        # shellcheck disable=SC2016 # print the command for the caller to run
+        echo '      Run: BUILD_ROOT="$PWD/.carve-tree" bash ci/tools/ci-build.sh nginx "" configure' >&2
+        echo '      Set NGX_SRC_TREE to the tree= path printed by that command.' >&2
         echo "      Refusing to report ok: a parser that cannot parse is not a clean gate." >&2
         exit 2
     }

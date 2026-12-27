@@ -341,6 +341,437 @@ while IFS=$'\t' read -r f _ width base job line; do
     fi
 done <<<"$band_rows"
 
+# Check every direct runtime invocation, including shell continuations. A sweep
+# or a separate invocation must not stand in for its own port argument.
+if ! python3 - "${files[@]}" <<'PYPORT'
+import argparse
+import re
+import sys
+from pathlib import Path
+import yaml
+
+# Shell words retain whether the band variable expands. Redirect operands are
+# removed before invocation checks; quoted operators never split commands.
+BAND = "\x01"
+VARIABLE = re.compile(r"\$(?:\{TEST_BASE_PORT(?::?\?)?\}|TEST_BASE_PORT(?![a-zA-Z0-9_]))")
+PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?$")
+POSITION = re.compile(r"\$(?:([0-9])|\{([0-9]+)\})")
+
+
+def variable_end(source, start):
+    """Match a band expansion after active backslash-newline removal."""
+    chars, ends, i = [], [], start
+    while i < len(source) and len(chars) < 64:
+        if source.startswith('\\\n', i):
+            i += 2
+            continue
+        if source[i] == '\\':
+            break
+        chars.append(source[i])
+        i += 1
+        ends.append(i)
+    match = VARIABLE.match(''.join(chars))
+    return ends[match.end() - 1] if match else None
+
+
+def skip_heredocs(source, i, pending):
+    """Consume queued here-document bodies after their command newline."""
+    for delimiter, strip_tabs, delimiter_quoted in pending:
+        while i <= len(source):
+            end = source.find('\n', i)
+            if end < 0:
+                end = len(source)
+            body_line = source[i:end]
+            i = end + 1
+            while (not delimiter_quoted and end < len(source)
+                   and (len(body_line) - len(body_line.rstrip('\\'))) % 2):
+                end = source.find('\n', i)
+                if end < 0:
+                    end = len(source)
+                body_line = body_line[:-1] + source[i:end]
+                i = end + 1
+            if strip_tabs:
+                body_line = body_line.lstrip('\t')
+            if body_line == delimiter:
+                break
+        else:
+            raise ValueError('unterminated shell here-document')
+    return i
+
+
+def left_redirect(source, start):
+    """Read the operator after Bash removes active line continuations."""
+    i = start + 1
+    while source.startswith('\\\n', i):
+        i += 2
+    if source[i:i + 1] != '<':
+        return '<', start + 1
+    second = i
+    i += 1
+    while source.startswith('\\\n', i):
+        i += 2
+    if source[i:i + 1] in ('<', '-'):
+        return '<<' + source[i], i + 1
+    return '<<', second + 1
+
+
+def substitution_heredoc(source, i, strip_tabs):
+    """Read a supported here-document delimiter inside a $() command."""
+    while i < len(source) and source[i] in ' \t':
+        i += 1
+    word, quote, quoted, active = [], None, False, False
+    while i < len(source):
+        c = source[i]
+        if quote != "'" and c == '\\' and i + 1 < len(source):
+            following = source[i + 1]
+            if following == '\n':
+                i += 2
+                continue
+            if quote != '"' or following in '$`"\\':
+                word.append(following)
+                quoted = active = True
+                i += 2
+                continue
+        if c in "'\"":
+            if quote == c:
+                quote = None
+            elif quote is None:
+                quote = c
+                quoted = True
+            else:
+                word.append(c)
+            active = True
+        elif quote is None and (c.isspace() or c in ';|&<>()'):
+            break
+        else:
+            word.append(c)
+            active = True
+        i += 1
+    if not active or quote is not None:
+        raise ValueError('invalid shell here-document delimiter')
+    return i, (''.join(word), strip_tabs, quoted)
+
+
+def substitution_end(source, opening, arithmetic=False):
+    """Find the closing parenthesis for a substitution or arithmetic command."""
+    depth, quote, i, boundary = 1, None, opening + 1, True
+    pending = []
+    while i < len(source):
+        c = source[i]
+        if quote != "'" and c == "\\" and i + 1 < len(source):
+            if source[i + 1] != '\n':
+                boundary = False
+            i += 2
+            continue
+        if quote == "'":
+            if c == "'":
+                quote = None
+        elif quote == '"':
+            if c == '"':
+                quote = None
+            elif source.startswith('$(', i):
+                i = substitution_end(source, i + 1, source.startswith('$((', i)) + 1
+                continue
+        elif source.startswith('$(', i):
+            i = substitution_end(source, i + 1, source.startswith('$((', i)) + 1
+            boundary = False
+            continue
+        elif not arithmetic and boundary and source.startswith('((', i):
+            i = substitution_end(source, i, arithmetic=True) + 1
+            boundary = False
+            continue
+        elif c == '\n' and pending:
+            i = skip_heredocs(source, i + 1, pending)
+            pending.clear()
+            boundary = True
+            continue
+        elif not arithmetic and c == '<':
+            operator, i = left_redirect(source, i)
+            boundary = operator in ('<', '<<<')
+            if not boundary:
+                i, here = substitution_heredoc(source, i, operator == '<<-')
+                pending.append(here)
+            continue
+        elif c == '#' and boundary:
+            end = source.find('\n', i)
+            if end < 0:
+                break
+            i = end
+            continue
+        elif c in "'\"":
+            quote = c
+            boundary = False
+        elif c == '(':
+            depth += 1
+            boundary = True
+        elif c == ')':
+            depth -= 1
+            if depth == 0:
+                return i
+            boundary = True
+        else:
+            boundary = c.isspace() or c in ';|&<>'
+        i += 1
+    raise ValueError('unterminated shell command substitution')
+
+
+def arithmetic_commands(source, positionals):
+    """Inspect command substitutions without treating arithmetic << as redirection."""
+    quote, i = None, 0
+    while i < len(source):
+        c = source[i]
+        if quote != "'" and c == "\\" and i + 1 < len(source):
+            i += 2
+            continue
+        if quote != "'" and source.startswith('$(', i):
+            arithmetic = source.startswith('$((', i)
+            end = substitution_end(source, i + 1, arithmetic)
+            if arithmetic:
+                yield from arithmetic_commands(source[i + 3:end - 1], positionals)
+            else:
+                yield from commands(source[i + 2:end], positionals)
+            i = end + 1
+            continue
+        if c in "'\"":
+            if quote == c:
+                quote = None
+            elif quote is None:
+                quote = c
+        i += 1
+
+
+def commands(source, positionals=()):
+    words, word, quote = [], [], None
+    active = quoted = False
+    redirect = None
+    pending = []
+    i = 0
+
+    def flush():
+        nonlocal word, active, quoted, redirect
+        if active:
+            if redirect is not None:
+                if redirect[0] == 'heredoc':
+                    pending.append((''.join(word), redirect[1], quoted))
+                redirect = None
+            else:
+                words.append(''.join(word))
+        word, active, quoted = [], False, False
+
+    while i < len(source):
+        c = source[i]
+        if quote != "'" and c == "\\" and i + 1 < len(source):
+            following = source[i + 1]
+            if following == '\n':
+                i += 2
+                continue
+            if quote != '"' or following in '$`"\\':
+                word.append(following)
+                active = True
+                quoted = True
+                i += 2
+                continue
+        if (quote != "'" and source.startswith('$(', i)
+                and not (redirect and redirect[0] == 'heredoc')):
+            arithmetic = source.startswith('$((', i)
+            end = substitution_end(source, i + 1, arithmetic)
+            if arithmetic:
+                yield from arithmetic_commands(source[i + 3:end - 1], positionals)
+            else:
+                yield from commands(source[i + 2:end], positionals)
+            word.append('\x02')
+            active = True
+            i = end + 1
+            continue
+        if quote != "'" and c == '$' and not (redirect and redirect[0] == 'heredoc'):
+            positional = POSITION.match(source, i)
+            if positional:
+                index = int(positional.group(1) or positional.group(2))
+                word.append(positionals[index] if index < len(positionals) else '\x03')
+                active = True
+                i = positional.end()
+                continue
+            end = variable_end(source, i)
+            if end is not None:
+                word.append(BAND)
+                active = True
+                i = end
+                continue
+        if (quote is None and c == '{' and not active and not words
+                and source[i + 1:i + 2].isspace()):
+            i += 1
+            continue
+        if (quote is None and not active and redirect is None and source.startswith('((', i)
+                and all(part in ('if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', 'time')
+                        for part in words)):
+            end = substitution_end(source, i, arithmetic=True)
+            yield from arithmetic_commands(source[i + 2:end - 1], positionals)
+            words = []
+            i = end + 1
+            continue
+        if c in "'\"":
+            if quote == c:
+                quote = None
+            elif quote is None:
+                quote = c
+                quoted = True
+            else:
+                word.append(c)
+            active = True
+        elif quote is None and (c in '<>' or (c == '&' and source[i + 1:i + 2] == '>')):
+            # An unquoted digit word directly adjacent to a redirect is its
+            # file descriptor, not argv. A separated digit remains an arg.
+            if active and not quoted and ''.join(word).isdigit():
+                word, active, quoted = [], False, False
+            else:
+                flush()
+            if c == '<':
+                operator, end = left_redirect(source, i)
+                if operator in ('<<', '<<-'):
+                    redirect = ('heredoc', operator == '<<-')
+                    i = end
+                    continue
+                if operator == '<<<':
+                    redirect = ('file', False)
+                    i = end
+                    continue
+            if c == '&':
+                i += 1
+            i += 1
+            while i < len(source):
+                # Active continuations disappear before redirect parsing.
+                if source.startswith('\\\n', i):
+                    i += 2
+                    continue
+                if source[i] not in '<>&|':
+                    break
+                # & and | are redirection modifiers only immediately after
+                # < or >; following command separators remain separate.
+                if source[i] in '&|':
+                    i += 1
+                    break
+                i += 1
+            redirect = ('file', False)
+            continue
+        elif quote is None and (c.isspace() or c in ';|&()'):
+            flush()
+            if c in ';|&()\n':
+                if words:
+                    yield words
+                words = []
+                redirect = None
+                if c == '\n' and pending:
+                    i = skip_heredocs(source, i + 1, pending)
+                    pending.clear()
+                    continue
+        elif quote is None and c == '#' and not active:
+            end = source.find('\n', i)
+            if end < 0:
+                break
+            i = end
+            continue
+        else:
+            word.append(c)
+            active = True
+        i += 1
+    flush()
+    if words:
+        yield words
+
+
+def passes_port(words):
+    # argparse's default store action uses the last occurrence.
+    port = None
+    for i, word in enumerate(words):
+        if word == '--':
+            break
+        if word == '--port':
+            port = words[i + 1] if i + 1 < len(words) else None
+        elif word.startswith('--port='):
+            port = word[len('--port='):]
+    return port == BAND
+
+
+class ObserverParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError(message)
+
+
+def runtime_calls(words):
+    # Supported forms: a direct executable, Python's script operand (including
+    # common interpreter flags), bash/sh -c, and the repository's observer and
+    # hang-guard wrappers. Never inspect arbitrary arguments of echo/other tools
+    # as commands. The observer uses binary/log then REMAINDER; the guard
+    # requires its own -- after the deadline and artifact directory.
+    while words and (words[0] in ('if', 'then', 'elif', 'else', 'do', 'exec', 'command', 'env')
+                     or re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', words[0])):
+        words = words[1:]
+    if not words:
+        return
+    executable = words[0].rsplit('/', 1)[-1]
+    if executable == 'test_runtime.py':
+        yield words[1:]
+    elif PYTHON.fullmatch(executable):
+        i = 1
+        while i < len(words) and words[i] in ('-u', '-B', '-E', '-I', '-s', '-S'):
+            i += 1
+        if i < len(words) and words[i] == '--':
+            i += 1
+        elif i < len(words) and words[i] == '-m':
+            return
+        if i >= len(words):
+            return
+        script = words[i].rsplit('/', 1)[-1]
+        if script == 'test_runtime.py':
+            yield words[i + 1:]
+        elif script == 'ci_asan_observation.py':
+            # Mirror the observer's positional binary/log and REMAINDER. Its
+            # command may contain a separate hang-guard -- of its own.
+            parser = ObserverParser(add_help=False)
+            parser.add_argument('stage', choices=('run', 'gate'))
+            parser.add_argument('mode', choices=('single', 'multi', 'debug'))
+            parser.add_argument('--roster')
+            parser.add_argument('--shards')
+            parser.add_argument('--module')
+            parser.add_argument('binary')
+            parser.add_argument('log')
+            parser.add_argument('command', nargs=argparse.REMAINDER)
+            try:
+                observer = parser.parse_args(words[i + 1:])
+            except ValueError:
+                return
+            if observer.stage == 'run':
+                yield from runtime_calls(observer.command)
+    elif executable in ('bash', 'sh') and len(words) > 2:
+        if words[1] == '-c':
+            # Bash assigns the first following argument to $0, not $1.
+            positionals = words[3:] or [executable]
+            for inner in commands(words[2], positionals):
+                yield from runtime_calls(inner)
+        elif (words[1].rsplit('/', 1)[-1] == 'ci-hang-guard.sh'
+              and len(words) > 5 and words[4] == '--'):
+            yield from runtime_calls(words[5:])
+
+
+failed = False
+for name in sys.argv[1:]:
+    root = yaml.safe_load(Path(name).read_text()) or {}
+    for job, spec in (root.get("jobs") or {}).items():
+        for step in (spec or {}).get("steps", []):
+            run = step.get("run", "") if isinstance(step, dict) else ""
+            if not isinstance(run, str):
+                continue
+            for words in commands(run):
+                for arguments in runtime_calls(words):
+                    if not passes_port(arguments):
+                        print(f"lint-ci-ports: {name}: job '{job}' runs test_runtime.py without --port from TEST_BASE_PORT", file=sys.stderr)
+                        failed = True
+sys.exit(failed)
+PYPORT
+then
+    status=1
+fi
+
 # --- Check 3: a job that binds ports must declare a band AND pass it. ---
 #
 # AUD-CIPORT3 durable fix: the job set this check gates is the UNION of every
