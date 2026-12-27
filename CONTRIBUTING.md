@@ -100,8 +100,9 @@ the budget (equal is within budget) `precommit-tests.sh` prints one stderr
 no row prints a note, a missing or malformed budget file a `WARN`. Neither a
 budget nor its report changes the exit code or skips a test. An over-budget area
 is never fixed by narrowing a mapping or dropping a test; re-measure instead:
-build once with `ci/tools/ci-build.sh nginx 1.31.3 nginx` in a quiet container
-(`eilandert/goldenimage:ci`, uid 1000, no CI run in progress), run
+load the pins with `source .github/versions.env` and build once with
+`ci/tools/ci-build.sh nginx "$NGINX_VERSION" nginx` in a quiet container
+(`eilandert/goldenimage:ci`, uid 1000, no CI run in progress), then run
 `ci/tools/precommit-tests.sh --files <file mapped to the area>` twice (a run
 under 2 seconds is not a measurement; a stale build now fails the hook), take
 the larger `area <name> wall` line and update the row.
@@ -113,8 +114,8 @@ a build `@area l2` and `@area hostile_http2` print one `*** SKIP *** (NOT RUN)
 http2-only <test>` line per dropped test and exit 0; under
 `PRECOMMIT_TESTS=require` the group fails. The set is a name rule in
 `h2_only_names` (`run_all` has no such gate). Measure those two areas on an
-HTTP/2 build, for example `ci/tools/ci-build.sh nginx 1.31.3 debug`. An empty
-`measured_s` or `date` field in a budget row is shown as `?` in the WARN line.
+HTTP/2 build, for example `ci/tools/ci-build.sh nginx "$NGINX_VERSION" debug`.
+An empty `measured_s` or `date` field appears as `?` in the WARN line.
 
 In `--staged` mode (the hook) the selected tests run against the working tree,
 so when any test is selected and a tracked path differs between the index and
@@ -154,18 +155,19 @@ The gates it calls, and the classes of bug they exist to catch:
 - **Lint** (`static.yml`, Static job) — the same `ci/linter/run-all.sh` your commit hook
   runs, so a clone that never enabled the hook still cannot land a regression.
   The fastest feedback in the suite.
-- **Build & Test** — builds the module against current nginx (and, where
-  applicable, Angie), runs the extracted-production unit suite natively and
-  as a 32-bit binary, and runs the runtime tests under **ASan/UBSan**.
+- **Build & Test** (`build-test.yml`) builds the module, runs native unit tests,
+  and runs the runtime driver and preset suite. **Static** (`static.yml`) runs
+  the selected 32-bit unit checks. **A/UBSan** (`asan.yml`) runs the sanitized
+  nginx runtime checks.
   AddressSanitizer and UndefinedBehaviorSanitizer are compiler
   instrumentation that make memory bugs (use-after-free, buffer overflows,
   signed overflow) crash loudly at the exact line instead of corrupting
   memory silently. If ASan complains, the bug is real — fix it, don't
   suppress it.
 - **Security scanners** (`static.yml`, Static job) — flawfinder, clang-tidy
-  (tracked `cert-*`/`clang-analyzer-security.*` policy), advisory GCC
-  `-fanalyzer`, and semgrep over the module sources. Static analysis reads the
-  code without running it and flags dangerous patterns.
+  (tracked `cert-*`/`clang-analyzer-security.*` policy), the selected GCC
+  `-fanalyzer` diagnostics gate, and semgrep over the module sources.
+  CI Deep runs a separate advisory GCC analyzer job.
 - **Fuzzing** (`static.yml` and `ci-deep.yml`) — affected PRs build the
   sanitizer-backed targets and check absent and empty Cookie headers. Scheduled
   and manual CI Deep runs own recorded replay and timed exploration.
@@ -200,7 +202,7 @@ believe the gate is wrong, say so in the PR — with evidence, not vibes.
 | libFuzzer | affected PRs build registered targets and run sanitizer smoke | scheduled or manually dispatched CI Deep runs recorded replay and timed exploration |
 | Memcheck | on-demand short soak and monthly 600-second deep soak | slower than sanitizers, so not duplicated on every PR |
 | clang-tidy | every `src/*.c` through the real captured compile database; checks are pinned in `.clang-tidy` | module translation units only, not upstream nginx |
-| GCC `-fanalyzer` | every `src/*.c` through the same captured compile database; diagnostics are retained as an advisory artifact | advisory because nginx pool idioms still produce compiler-version-dependent noise |
+| GCC `-fanalyzer` | every `src/*.c` through the captured compile database; Static gates selected diagnostics against a tracked baseline | the separate CI Deep analyzer job is advisory |
 | CodeQL | monthly/manual semantic scan of every module translation unit | not duplicated on the PR lane |
 | TSan / Helgrind / DRD | not applicable to the principal shared-memory race model: nginx workers are separate processes using `ngx_shmtx`, while these tools model pthread-style in-process synchronization | concurrency invariants use focused multiprocess stress, mutation controls, and lock-seam checks instead |
 
@@ -214,8 +216,9 @@ translation units is a CI failure.
 The lost-coverage check compares each unchanged site's coverage in a base
 profile with the candidate's (`ci/coverage/gate/sitemap.py`, then
 `baseline.py`). The base profile must come from the same compiler, testkit,
-flags and test selection as the candidate, so CI Deep builds it in the same
-job: `ci/coverage/gate/baseprofile.py prepare` checks out the base commit in a
+flags and test selection as the candidate. A caller can use the coverage
+helpers locally. CI Deep integration is still pending.
+`ci/coverage/gate/baseprofile.py prepare` checks out the base commit in a
 fresh worktree outside the candidate checkout, the coverage capture runs there
 with the same toolchain and testkit checkout, and
 `baseprofile.py check BASE_PLAN CANDIDATE_PLAN` exits non-zero unless both
@@ -279,7 +282,7 @@ it. Not a follow-up PR. Not "later". Same PR.
   the ugly inputs (empty, oversized, malformed, truncated).
 - Bug fix → a regression test that **fails before the fix and passes
   after**. That's the proof the test actually tests something.
-- New input parser → a libFuzzer target in `fuzz/`.
+- New input parser → a libFuzzer target in `ci/fuzz/`.
 
 Where tests live varies slightly per module (unit suites, `t/*.t`
 Test::Nginx files, runtime suites under `tools/`) — look at the existing

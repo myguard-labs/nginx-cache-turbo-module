@@ -23,16 +23,16 @@ A built-in page cache for nginx. Think of it as a tiny Varnish that lives
 
 ## CI
 
-One `pull_request:` entry point. `ci.yml` orchestrates the three PR member
-workflows, so a change gets exactly one run of each. CodeQL is scheduled or
-manual, Valgrind is manual, and the long deep and testkit-valgrind workflows
-keep their own
-scheduled/manual entry points. Lane measurements and the command to re-derive
-them live in `ci.yml`'s header comment.
+One `pull_request:` entry point. `ci.yml` calls five member workflows. Static
+runs on each PR unless cancelled. Change selection controls Build&Test,
+A/UBSan, CodeQL lifetime, and Stats scrapers. CodeQL is scheduled or manual,
+Valgrind is manual, and CI Deep and Testkit Valgrind keep their own entry
+points. Lane measurements and how to reproduce them are in the header comment
+of `ci.yml`.
 
 | Workflow | What it gates |
 | --- | --- |
-| [Static](.github/workflows/static.yml) | one job, sequential sections: the `ci/linter/` gate (nginx conventions, ast-grep, shell, Python, Perl, YAML/actionlint/zizmor, spelling, workflow-policy checks, this module's own R7 shm-lock and suite-integrity checkers), script/source validation, the scanners (flawfinder >=4, tracked-policy clang-tidy, advisory GCC `-fanalyzer`, semgrep >=WARNING, gitleaks), fuzz target builds and ASan/UBSan Cookie smoke, and the [nginx-module-testkit](https://github.com/myguard-labs/nginx-module-testkit) prober leg: per-request allocation neutrality read out of the cycle pool, asserted in both directions (a staged tree must assert, an unstaged one must SKIP cleanly) |
+| [Static](.github/workflows/static.yml) | one job, sequential sections: the `ci/linter/` gate (nginx conventions, ast-grep, shell, Python, Perl, YAML/actionlint/zizmor, spelling, workflow-policy checks, this module's own R7 shm-lock and suite-integrity checkers), script/source validation, the scanners (flawfinder >=4, tracked-policy clang-tidy, the selected GCC `-fanalyzer` diagnostics gate, semgrep >=WARNING, gitleaks), fuzz target builds and ASan/UBSan Cookie smoke, and the [nginx-module-testkit](https://github.com/myguard-labs/nginx-module-testkit) prober leg: per-request allocation neutrality read out of the cycle pool, asserted in both directions (a staged tree must assert, an unstaged one must SKIP cleanly) |
 | [Build&Test](.github/workflows/build-test.yml) | one job: build variants, unit ASan/TSan, strict compile, the runtime driver, then the Test::Nginx preset suite |
 | [CodeQL](.github/workflows/codeql.yml) | CodeQL over the module TU; keeps its own monthly `schedule:` |
 | [CodeQL lifetime](.github/workflows/codeql-lifetime.yml) | Per-PR request-lifetime query gate |
@@ -177,9 +177,9 @@ git config core.hooksPath .githooks   # NOT `pre-commit install`
 ci/linter/run-all.sh                  # whole tree; the hook does --staged
 ```
 
-Sixteen checkers behind `run-all.sh`, exit `0` clean / `1` findings / `2` a tool
-is missing — never a silent skip. What each one covers, which are advisory
-rather than blocking and why, and how to prove one still bites, is in
+The 23 checkers behind `run-all.sh` use exit `0` for clean, `1` for findings,
+and `2` for a missing tool. Coverage, advisory checks, and negative controls
+are documented in
 [ci/linter/README.md](ci/linter/README.md). `ci/linter/selftest.sh` holds the
 negative controls for the gate itself, because a checker that has quietly become
 a no-op prints exactly the same clean line as one that passes.
@@ -254,12 +254,12 @@ The clever part is what happens when a copy gets **old**:
 That "serve old now, quietly refresh one copy" trick is called
 **stale-while-revalidate (SWR)**. It's the whole point.
 
-And when that background refresh **fails** — the origin returns a 5xx or times
-out — cache-turbo keeps the good copy and serves it instead of surfacing the
-error (**stale-if-error**), automatically, no config. An origin
-`Cache-Control: stale-if-error=N` extends that grace past the normal stale
-window (served as `X-Cache: STALE-IF-ERROR`). The one thing it can't do is
-shield a page it never cached, so warm critical URLs ahead of an outage.
+A failed background refresh leaves the previous copy available for the rest
+of its stale window. After that window, **stale-if-error** can rescue an origin
+error when the entry is retained and the error matches the configured trigger.
+An honored `Cache-Control: stale-if-error=N` supplies the fallback window
+(see [failure triggers](#which-failures-count-as-the-origin-is-down)).
+Warm critical URLs ahead of an outage so there is a copy to fall back to.
 
 **The stale-if-error rescue is pre-flush only, and only for a response that
 opens with an origin *error* status.** It replaces that error response before
@@ -1992,10 +1992,9 @@ location ~ \.php$ {
   logged-in
   GET is never collapsed onto the anonymous slot (example A).
 - **Background refresh stays on.** With `cache_turbo_background_update on` (the
-  default) the once-per-second refresh is non-blocking — clients always get an
-  instant answer and a 5xx during refresh leaves the last good copy in place
-  (stale-if-error). Turn it off only if you need every served body strictly ≤1s
-  old at the cost of one client per second waiting on the backend.
+  default), clients can get a stale copy while a refresh runs in the background.
+  With it off, the request chosen to refresh waits for the origin. Concurrent
+  readers can still get the stale copy while it remains eligible.
 
 ## PHP-FPM behind cache-turbo (hardened template)
 
@@ -2190,10 +2189,9 @@ perfectly valid HTTP responses as far as the cache is concerned.
 ```
 
 Tokens: `off`, `error`, `timeout`, `http_403`, `http_404`, `http_429`,
-`http_500`,
-`http_502`, `http_503`, `http_504`. The default is every 5xx, so leaving the
-directive out keeps today's behaviour exactly. `off` disables serve-on-error
-entirely and may only appear on its own.
+`http_500`, `http_502`, `http_503`, `http_504`. The default is every 5xx.
+Use `off` on its own to disable ordinary stale-on-error. The open circuit
+breaker has its own fallback.
 
 ⚠ **Naming tokens replaces the default — it does not extend it.** Writing
 `cache_turbo_use_stale http_500 http_502 http_503 http_504` looks like a
@@ -2207,15 +2205,11 @@ plus one more status, you still have to list the 5xx you care about explicitly,
 or
 leave the directive out and accept every 5xx.
 
-⚠ **`error` and `timeout` are vocabulary compatibility with
-`proxy_cache_use_stale`, not behavioural parity.** In nginx those are
-communication-failure classes: `error` means the connection failed, as distinct
-from an upstream that genuinely answered 502. This module decides at the
-response
-header filter, where the only thing it can see is the final status — by then a
-refused connection and a real 502 are the same number. So `error` behaves as
-`http_502` and `timeout` behaves as `http_504`. Write whichever reads better;
-they select the same responses.
+⚠ **`error` and `timeout` match upstream transport failures.** If the final
+upstream attempt fails without a usable response header, `error` matches a 502
+generated by nginx and `timeout` matches a generated 504. The explicit tokens
+`http_502` and `http_504` match the status whether nginx generated it or the
+origin sent it.
 
 ### Circuit breaker + stale-on-error for origin protection
 
@@ -2240,18 +2234,16 @@ location / {
 }
 ```
 
-The breaker trips OPEN after three 5xx responses within 30 seconds. While it is
-OPEN it does not contact the origin at all — that is the point — and requests
-are answered from the cached copy, fresh if it is under 5 minutes old and stale
-if it is older. Once the 2-minute OPEN window elapses, exactly one request is
-promoted to probe the origin: if that probe succeeds the breaker closes and
-normal traffic resumes, and if it fails the breaker stays OPEN for another
-window.
+The breaker trips OPEN after three 5xx responses within 30 seconds. Cache hits
+can still be served, and a stale hit can still trigger a background refresh.
+For a request that reaches the open breaker, the module serves a retained
+fallback copy at any age, including after `cache_turbo_keep_stale` expires.
+Without an available fallback it sends `503`, by default with a `Retry-After`
+hint that tracks `cache_turbo_breaker_open`. Requests that bypass the cache
+can still reach the origin.
 
-A cacheable request that reaches the open breaker can use its retained fallback
-copy at any age, including after `cache_turbo_keep_stale` expires. With no
-fallback available, the module sends `503` and by default includes a
-`Retry-After` hint that tracks `cache_turbo_breaker_open`.
+After the 2-minute OPEN window, the breaker lets one eligible request probe
+the origin. A successful probe closes the breaker. A failed probe reopens it.
 
 ### Circuit breaker isolation: per-zone, not per-upstream
 
@@ -2283,15 +2275,12 @@ http {
 ```
 
 If `service-a.example.com` is down and trips the breaker (5 consecutive 5xx
-within 10 seconds, by default), then **`service-b.example.com` also gets
-rejected with a `503` while the breaker is open**, even though `service-b` is
-healthy. The breaker does not discriminate per-upstream — it only knows "the
-zone is down, do not call any origin".
+within 10 seconds, by default), requests to healthy `service-b.example.com`
+that reach the same open breaker also receive a cached fallback or a `503`.
+The shared zone is the failure boundary.
 
-This is a deliberate design choice documented in the source
-(ngx_http_cache_turbo_module.h:266): the zone is already the accounting unit for
-stats and autotune, and a per-upstream breaker would need new keying logic with
-no proven operational gain.
+See [the module header](src/ngx_http_cache_turbo_module.h) for the design.
+The zone is also the accounting unit for stats and autotune.
 
 **Remedy:** Give independently failing or latency-sensitive upstreams their own
 zone:
@@ -2569,10 +2558,9 @@ server {
 }
 ```
 
-For large bodies, separately: the module forces additional blocks only for
-bodies exceeding 65,536 bytes (a third 32 KB output chunk). Those cost ~96
-bytes per extra 32 KB chunk and are unaffected by the 8 KB tuning above — size
-the pool for your typical response, then budget additional chunks for outliers.
+Larger bodies use more request-pool space for output buffers and chain links.
+In this measurement each extra 32 KB output chunk cost about 96 bytes. Whether
+a request needs another pool block depends on the space already in use.
 
 This tuning applies to all requests — cached or not — making it meaningful at
 scale. The tradeoff is baseline request-memory growth (nginx itself grows 4 KB
@@ -2634,8 +2622,8 @@ Measure with `cache_turbo_evictions_total` and your hit rate before and after;
 do not enable it on faith.
 
 Turning it on changes only eviction ORDER. It never changes what is served,
-what is cacheable, or any freshness decision, and `off` (or omitting the
-directive) is byte-for-byte the pre-existing flat LRU.
+what is cacheable, or any freshness decision, and `off` is byte-for-byte the
+pre-existing flat LRU. Leaving the directive out means `on`.
 
 **Turning it back off on a live zone.** A cache zone survives an `nginx -s
 reload`, so an `on` -> `off` change inherits entries that were already promoted.
@@ -3052,7 +3040,7 @@ http {
             cache_turbo_beta              1000;      # refresh eagerness ×1000
             cache_turbo_lock_ttl          5s;        # single-flight refresh window
             cache_turbo_cache_control     respect;   # respect | honor (take TTL from response CC/Expires) | ignore (discard response CC)
-            cache_turbo_background_update on;        # SWR + stale-if-error (off = inline regen)
+            cache_turbo_background_update on;        # stale-while-revalidate (off = inline regen)
             cache_turbo_background_update_max 0;      # unlimited concurrent background refreshes
             cache_turbo_keep_stale        24h;       # off | <time> | forever — serve stale when origin is down
             cache_turbo_l2_negative_ttl   0;         # disabled
@@ -3139,11 +3127,11 @@ http {
 | Pair | Relationship | What happens |
 | --- | --- | --- |
 | `cache_turbo_redis DSN` ↔ `cache_turbo_memcached` | **hard error** | One L2 per block. Setting both endpoints in the same block fails the config at start ("the two are mutually exclusive"). |
-| `cache_turbo_tag` → `cache_turbo_redis` | **required for purge-by-tag only** | The local **purge-by-tag index** needs Redis sorted-sets; with memcached or no L2 it is unavailable and cache-turbo warns at config time (memcached has no tag/`?all`/cross-node lock). The tag is **not** wasted without Redis if `cache_turbo_surrogate_key on` is set — the tags are then emitted downstream as a `Surrogate-Key` header for a fronting CDN (no Redis needed, no warning). |
+| `cache_turbo_tag` → `cache_turbo_redis` | **required for purge-by-tag only** | The local **purge-by-tag index** needs Redis sets; with memcached or no L2 it is unavailable and cache-turbo warns at config time (memcached has no tag/`?all`/cross-node lock). The tag is **not** wasted without Redis if `cache_turbo_surrogate_key on` is set — the tags are then emitted downstream as a `Surrogate-Key` header for a fronting CDN (no Redis needed, no warning). |
 | `cache_turbo_auto_vary` ↔ `cache_turbo_normalize_vary` | **don't double-cover an axis** | Not an error, but keying the same axis (e.g. `encoding`) via both multiplies the slot count for no benefit. Pick one per axis. |
 | `cache_turbo_preset` ↔ `cache_turbo_valid`/`_beta`/`_lock_ttl` | **explicit wins** | The preset sets a band of defaults; any explicit knob overrides just that knob (the rest stay at the preset). Not exclusive. |
 | `cache_turbo_backend` → `cache_turbo_cache_control` | **implies** | Enabling any CMS auto-classify preset defaults `cache_turbo_cache_control` to `honor` unless you set it explicitly. `none` does not — asking for no classification should not quietly change how Cache-Control is treated. |
-| `cache_turbo_background_update off` → stale-if-error / SWR | **disables** | Inline regeneration replaces serve-stale-while-revalidate; a stale entry is no longer served during refresh, and stale-if-error no longer applies. |
+| `cache_turbo_background_update off` → stale-while-revalidate | **changes** | The request chosen to refresh a stale entry waits for the origin and gets its answer, an error included; other requests still get the stale copy. Stale-if-error follows its own trigger and retention window. |
 
 ## Directive synopsis
 
@@ -3181,10 +3169,10 @@ http {
 | `cache_turbo_require_header NAME` | `server`, `location` | — | **Inverts the store default** on this location: nothing is stored unless the *response* carries `NAME` with an affirmative value (`yes`/`1`/`on`, case-insensitive, matched whole). Header absent, `no`, empty, or sent twice with conflicting values ⇒ no store — it **fails closed**. For origins HTTP cannot judge: a GraphQL endpoint answers queries and mutations on one URI+method and returns errors as `200` ([details](#letting-the-origin-decide-cache_turbo_require_header)). Takes a header **name**, not a `$variable` (the value is read from the response; a variable would evaluate against the request), validated at config time. Stripped before storing, so a hit never replays it. Unset ⇒ inert. `off` clears the inherited setting. Use `Off` as the directive argument to require a response header named `off`, because HTTP header matching is case-insensitive. |
 | `cache_turbo_purge on` | `server`, `location` | `off` | Allow a `PURGE <uri>` request to drop that URI's entry from L1 (+L2). Gate the location with `allow`/`deny`. E.g. `curl -X PURGE http://host/blog/post-42`. When L2 is configured, the PURGE waits for L2 to answer the delete. Each step of that delete (connect, login, send, reply) has its own timer of the L2 `timeout`, so the wait can be longer than one `timeout`; a client that leaves does not end that wait, which ends with the answer or the last timer. It answers `503` with `{"error":"l2 delete not sent","complete":false}` when the delete could not be sent (connect-backoff window, allocation failure) and `{"error":"l2 delete failed","complete":false}` when it was refused, lost or timed out (the first refused connect is this one). L1 is purged either way, but the L2 copy may still refill it, so retry once L2 is reachable. With `cache_turbo_auto_vary` and a Redis variant scan in progress, a failed delete of the base entry answers `500` with `{"purged":N,"l2":"incomplete","error":"purge incomplete","complete":false}` instead. With `cache_turbo_auto_vary`, PURGE reports an incomplete invalidation with HTTP `500` if the Redis variant scan cannot start after the base delete is sent. Memcached reports the same error if the purger lacks a usable local generation marker or cannot submit the next marker to Memcached. It includes `"l2":"incomplete"` when nginx can allocate the response buffers. Variants may remain cached. Retry a failed Redis scan or send a Memcached PURGE through a node that holds the generation marker. With auto-Vary and no L2 or Memcached, a varied response still being fetched when its node handles the PURGE is sent to its client but not stored. `PURGE` does not reach the local (L1) cache of other servers, so send it to each one. It builds its key from its own request, so with key cookies (`cache_turbo_key_cookie`, or a preset) it clears only the entry for the cookie values it carries. A `PURGE` from another website is refused, see [Admin endpoint verbs](#admin-endpoint-verbs). |
 | `cache_turbo_cache_control respect\|honor\|ignore` | `server`, `location` | `respect` | How the response `Cache-Control` is treated. **respect** (default): it gates storage and reshapes the stale window as written; the fresh TTL comes from `cache_turbo_valid`. **honor**: also take the fresh TTL from the response's own freshness headers, in RFC 9213 precedence order — `Surrogate-Control: max-age` (Fastly/Akamai) > `CDN-Cache-Control: s-maxage`/`max-age` (Cloudflare) > `Cache-Control: s-maxage`/`max-age` > `Expires` — falling back to `cache_turbo_valid` when none is present. The two **targeted** headers let an origin hand this shared cache a different TTL than the browser's `Cache-Control`; a targeted `no-store`/`private`/`max-age=0` also vetoes storage, and both targeted headers are stripped before store so they never replay downstream (see [Behind a CDN / multi-tier caching](#behind-a-cdn--multi-tier-caching)). **ignore**: discard the response `Cache-Control` **entirely** (mirror of nginx's `proxy_ignore_headers Cache-Control`) — `no-store`/`no-cache`/`private`/`max-age=0`/`s-maxage=0` no longer forbid storage, `must-revalidate`/`proxy-revalidate`/`stale-while-revalidate=N`/`stale-if-error=N` no longer reshape the window (it stays `cache_turbo_valid` × `cache_turbo_stale_mult`), and the TTL comes from `cache_turbo_valid`; use it for an origin that blankets shareable pages with `max-age=0, must-revalidate`. The `Set-Cookie` and request-`Authorization` safety floors are **not** affected by any mode — a per-user response is still never cached. A CMS preset (`cache_turbo_backend`) defaults this to `honor`. |
-| `cache_turbo_background_update on` / `off` | `server`, `location` | `on` | The stale-while-revalidate behaviour. **On** (default): a stale page is served *immediately* while one request quietly refreshes it in the background — **nobody waits on the backend**, and if that refresh hits a 5xx/timeout the old copy is left untouched and keeps being served (**stale-if-error**). **Off**: the chosen refresher regenerates inline (it waits for the backend and serves the fresh body), the pre-SWR behaviour. |
+| `cache_turbo_background_update on` / `off` | `server`, `location` | `on` | The stale-while-revalidate behaviour. **On** (default): a stale page is served *immediately* while one request quietly refreshes it in the background — Clients can receive the stale copy without waiting for that fetch. A 5xx or timeout from the refresh leaves the previous copy available for the rest of its stale window. **Off**: the chosen refresher regenerates inline (it waits for the backend and gets its answer, also an error; the stored copy is kept), while other requests still get the stale copy. The separate stale-if-error fallback follows its own trigger and retention window. |
 | `cache_turbo_background_update_max N` | `server`, `location` | `0` (unlimited) | Cap concurrent background refresh subrequests per shared zone; `0` leaves the cap unlimited. |
 | `cache_turbo_keep_stale off` \| `<time>` \| `forever` | `server`, `location` | `24h` | Origin-independent last-resort retention. When a cached entry has fully expired and the origin is DOWN, serve the stale copy if the `cache_turbo_keep_stale` window covers the request. Default `24h`: outage resilience out of the box. `off`: no grace window, errors surface normally. `<time>` (e.g. `6h`): serve stale for up to that long, clamped to the module's internal TTL ceiling. `forever`: never give up the stale copy. Argument forms: a bare `0` is also `off` (unlike `cache_turbo_valid 0`, which means cache forever — note this! A bare `0` here is deliberately the OPPOSITE.) **Precedence (decision D-1):** a honored response `stale-if-error` (RFC 5861) **wins outright** over `cache_turbo_keep_stale` — it is not a `max()` of the two. `cache_turbo_cache_control ignore` does **not** disable `cache_turbo_keep_stale`; it makes the *upstream* `Cache-Control` inert, but `keep_stale` is *operator* configuration. An honored `must-revalidate` suppresses ordinary stale serving, including stale-if-error. The open circuit breaker can still use its separate retained fallback. |
-| `cache_turbo_use_stale off` \| `error` \| `timeout` \| `http_403` \| `http_404` \| `http_429` \| `http_500` \| `http_502` \| `http_503` \| `http_504` ... | `server`, `location` | every 5xx | Which upstream statuses count as "the origin is down" and so may be answered from a stale cached copy. Multiple tokens may be listed in one directive. The default is every 5xx (including ones no token names, e.g. 501, 505, 507, 508, 510, 511), so omitting the directive keeps the pre-existing behaviour byte-for-byte. ⚠ **Naming any token REPLACES that default rather than extending it** — `cache_turbo_use_stale http_500 http_502 http_503 http_504` reads like the default written out, but it is strictly narrower, because the unnamed 5xx statuses are covered by an internal `ANY_5XX` bit that no token can set. `off` disables serve-on-error entirely and is only accepted on its own — listing it alongside any other token is a config error. This selects the TRIGGER; the retention WINDOW still comes from a response `stale-if-error` or from `cache_turbo_keep_stale`, so a status named here is only served stale while such a window is open. ⚠ **`error` and `timeout` are not nginx-equivalent here.** In `proxy_cache_use_stale` they are communication-failure classes (`error` = the connection failed, as opposed to an upstream that really answered 502). This module triggers in the response header filter, which sees only the final status, so a refused connection and a genuine 502 are indistinguishable at that point: `error` behaves as `http_502` and `timeout` as `http_504`. The tokens exist so the configuration vocabulary matches nginx's, and they carry their own bits so a future trigger site with access to upstream state can honour the distinction without a config break. |
+| `cache_turbo_use_stale off` \| `error` \| `timeout` \| `http_403` \| `http_404` \| `http_429` \| `http_500` \| `http_502` \| `http_503` \| `http_504` ... | `server`, `location` | every 5xx | Which upstream statuses count as "the origin is down" and so may be answered from a stale cached copy. Multiple tokens may be listed in one directive. The default is every 5xx (including ones no token names, e.g. 501, 505, 507, 508, 510, 511), so omitting the directive keeps the pre-existing behaviour byte-for-byte. ⚠ **Naming any token REPLACES that default rather than extending it** — `cache_turbo_use_stale http_500 http_502 http_503 http_504` reads like the default written out, but it is strictly narrower, because the unnamed 5xx statuses are covered by an internal `ANY_5XX` bit that no token can set. `off` disables ordinary stale-on-error and is only accepted on its own — listing it alongside any other token is a config error. This selects the TRIGGER; the retention WINDOW still comes from a response `stale-if-error` or from `cache_turbo_keep_stale`, so a status named here is only served stale while such a window is open. ⚠ If the final upstream attempt fails without a usable response header, `error` matches a 502 generated by nginx and `timeout` matches a generated 504. `http_502` and `http_504` match the status whether nginx generated it or the origin sent it. |
 | `cache_turbo_breaker on` \| `off` | `server`, `location` | `on` | Turn the circuit breaker on for this location, independently of `cache_turbo` itself. The breaker consults `cache_turbo_breaker_threshold`/`cache_turbo_breaker_window` before it can ever trip, and `cache_turbo_breaker_open` for how long an OPEN trip lasts before probing the origin again. Shipped `on` by default for outage resilience. **Three independent ways to express "off"**: this flag, `cache_turbo_breaker_threshold 0`, or `cache_turbo_breaker_window 0` — any one alone disables the breaker. There is no `cache_turbo_breaker_probe` directive: the probe lease is a fixed internal constant, not operator-tunable. ⚠ **Breaker state is PER ZONE**: all locations sharing `cache_turbo_zone` share one breaker. See [Circuit breaker isolation: per-zone, not per-upstream](#circuit-breaker-isolation-per-zone-not-per-upstream) for blast radius and remedy. |
 | `cache_turbo_breaker_threshold N` | `server`, `location` | `5` | Consecutive origin failures (5xx, within the rolling `cache_turbo_breaker_window`) needed to trip the breaker OPEN. `0` disables the breaker — see `cache_turbo_breaker` above for the other two off-switches. |
 | `cache_turbo_breaker_count_retries on\|off` | `server`, `location` | `off` | When enabled, count failed upstream peer attempts that precede the final response toward the per-zone breaker; off preserves final-attempt-only behavior. |
