@@ -2003,8 +2003,10 @@ ngx_http_cache_turbo_crawl_end(ngx_http_cache_turbo_crawl_t *crawl,
     }
 
     duration = ngx_current_msec - crawl->started;
-    ngx_http_cache_turbo_crawl_record(ngx_http_cache_turbo_crawler->zone,
-        crawl, result, duration, ngx_time());
+    if (ngx_http_cache_turbo_crawler != NULL) {
+        ngx_http_cache_turbo_crawl_record(ngx_http_cache_turbo_crawler->zone,
+            crawl, result, duration, ngx_time());
+    }
 
     ngx_log_error(NGX_LOG_NOTICE, ngx_cycle->log, 0,
                   "cache_turbo: warm crawl of \"%V\" for server \"%V\" "
