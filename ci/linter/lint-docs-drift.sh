@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: BSD-2-Clause
 #
 # ci/linter/lint-docs-drift.sh -- README.md and .github/workflows/ describe the
-# same pipeline.
+# same pipeline, and docs/technical-readme.md names every workflow and source
+# file and no file that is gone.
 #
 # The rule and the reasoning live in ci/linter/workflow_policy.py (subcommand
 # `docs`); this wrapper exists so run-all.sh picks the check up by glob and
@@ -21,16 +22,13 @@
 # Those are the brittle claims that make a drift check annoying enough to delete,
 # and the ones a lane-timing comment already owns.
 #
-# Usage: ci/linter/lint-docs-drift.sh [files...]   Env: LINT_MODE=staged|all
+# Usage: ci/linter/lint-docs-drift.sh
 # Extend: add a structural fact to check_docs(); resist adding a count.
 
+ROOT="$(git rev-parse --show-toplevel)" || exit 2
 # shellcheck source=ci/linter/lib.sh
-. "$(git rev-parse --show-toplevel)/ci/linter/lib.sh"
-
-lint_files_into FILES '^(\.github/workflows/.*\.ya?ml|README\.md)$' "$@"
-[ "${#FILES[@]}" -gt 0 ] || { echo "lint-docs-drift: no workflow or README changes"; exit 0; }
+. "$ROOT/ci/linter/lib.sh"
 
 need python3 "apt-get install python3"
-# Whole-tree by nature: the check compares two SETS, so a narrowed file list
-# would let a workflow deletion pass whenever README.md was the only file staged.
-exec python3 "$(git rev-parse --show-toplevel)/ci/linter/workflow_policy.py" docs
+# The file list can omit deletions, including a removed link target.
+exec python3 "$ROOT/ci/linter/workflow_policy.py" docs

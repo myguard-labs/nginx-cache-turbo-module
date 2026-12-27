@@ -156,7 +156,122 @@ policy_ 0 clean docs
 # A `.yaml` workflow was invisible to every check: unchecked runner, unchecked
 # ports, undocumented gate.
 policy_ 1 bypass-yaml-extension runners
-policy_ 1 bypass-yaml-extension docs
+policy_msg_ bypass-yaml-extension docs 'probe\.yaml .*README\.md'
+
+# docs/technical-readme.md: a workflow or a source file it does not name, and a
+# file it names that is gone. `clean docs` above is the green control.
+policy_msg_ techdoc-no-workflow docs 'valgrind\.yml is not named'
+policy_msg_ techdoc-no-source docs 'ngx_http_cache_turbo_two\.h is not named'
+policy_msg_ techdoc-dead-path docs 'names ci/gone\.sh, which does not exist'
+policy_msg_ techdoc-dead-path docs 'links to missing contract\.md, which does not exist'
+policy_msg_ techdoc-dead-path docs 'links to referenced contract\.md, which does not exist'
+policy_msg_ techdoc-dead-path docs 'names retired\.yml, which is not in \.github/workflows/'
+finding_case_ "docs drift runs with a deleted linked path as the only argument" \
+    'links to \.\./ci/gone\.sh, which does not exist' \
+    env LINT_MODE=all WORKFLOW_POLICY_ROOT=ci/linter/fixtures/policy/techdoc-dead-path \
+    ci/linter/lint-docs-drift.sh ci/gone.sh
+policy_msg_ techdoc-dead-source docs 'names ngx_http_cache_turbo_gone\.c, which is not'
+policy_msg_ techdoc-missing docs 'technical-readme\.md is missing'
+
+staged_docs_control() (
+    set -e
+    docs_fixture="$(mktemp -d)"
+    trap 'rm -rf "$docs_fixture"' EXIT
+    cp -R ci/linter/fixtures/policy/clean/. "$docs_fixture/"
+    mkdir -p "$docs_fixture/docs/ci"
+    printf '# Rollout\n' > "$docs_fixture/docs/ci/rollout+, guide.md"
+    ln -s 'rollout+, guide.md' "$docs_fixture/docs/ci/rollout.md"
+    ln -s "$docs_fixture/docs/ci/rollout+, guide.md" "$docs_fixture/docs/ci/absolute.md"
+    mv "$docs_fixture/docs/technical-readme.md" "$docs_fixture/docs/guide.md"
+    ln -s guide.md "$docs_fixture/docs/technical-readme.md"
+    sed -i '1iThis is the literal token `<!--`.\n' "$docs_fixture/docs/guide.md"
+    sed -i '1i<!--\n```markdown\nThis fence is inside a comment.\n-->\n' "$docs_fixture/docs/guide.md"
+    printf '\n[ci/rollout.md](ci/rollout.md#rollout) is in `docs/ci/rollout+, guide.md`.\n' >> "$docs_fixture/docs/guide.md"
+    printf '\n[Rollout target](<ci/rollout+, guide.md>)\n' >> "$docs_fixture/docs/guide.md"
+    printf '\n[Absolute symlink within this checkout](ci/absolute.md)\n' >> "$docs_fixture/docs/guide.md"
+    printf '\n| Example | Type |\n| --- | --- |\n| example.yml | Config |\n' >> "$docs_fixture/docs/guide.md"
+    printf '\n```markdown\n[Literal `docs/example.md`](missing-example.md)\n```\n' >> "$docs_fixture/docs/guide.md"
+    printf 'Unrelated fixture.\n' > "$docs_fixture/$(printf 'unrelated-\377')"
+    ln -s "$ROOT/ci/linter/fixtures/policy/clean/src/ngx_http_cache_turbo_one.h" "$docs_fixture/src/external.h"
+    sed -i 's/$/\r/' "$docs_fixture/docs/guide.md"
+    git -C "$docs_fixture" init -q
+    git -C "$docs_fixture" config core.autocrlf false
+    git -C "$docs_fixture" add .
+    WORKFLOW_POLICY_ROOT="$docs_fixture" LINT_MODE=all ci/linter/lint-docs-drift.sh || exit 3
+    cp "$docs_fixture/.git/index" "$docs_fixture/index.before"
+    WORKFLOW_POLICY_ROOT="$docs_fixture" LINT_MODE=staged ci/linter/lint-docs-drift.sh || exit 3
+    cmp -s "$docs_fixture/index.before" "$docs_fixture/.git/index" || exit 3
+    if [ "$1" = workflow ] || [ "$1" = workflow-file ]; then
+        git -C "$docs_fixture" rm --cached -q .github/workflows/ci.yml
+        sed -i '/^Workflow:/d' "$docs_fixture/README.md"
+        sed -i 's/^\[ci.yml\](\.\.\/\.github\/workflows\/ci.yml), //' "$docs_fixture/docs/guide.md"
+        git -C "$docs_fixture" add README.md docs/guide.md
+        if [ "$1" = workflow-file ]; then
+            mv "$docs_fixture/.github/workflows" "$docs_fixture/previous-workflows"
+            printf 'This is a file.\n' > "$docs_fixture/.github/workflows"
+            git -C "$docs_fixture" add .github/workflows
+        fi
+    elif [ "$1" = link ]; then
+        git -C "$docs_fixture" rm --cached -q 'docs/ci/rollout+, guide.md'
+    elif [ "$1" = document ]; then
+        cp "$docs_fixture/docs/guide.md" "$docs_fixture/guide.before"
+        printf '\n[Broken staged link](missing-staged.md)\n' >> "$docs_fixture/docs/guide.md"
+        git -C "$docs_fixture" add docs/guide.md
+        mv "$docs_fixture/guide.before" "$docs_fixture/docs/guide.md"
+    elif [ "$1" = directory ]; then
+        printf '\n[Must be a directory](ci/rollout.md/) and [also a directory](ci/rollout.md/.)\n' >> "$docs_fixture/docs/guide.md"
+        git -C "$docs_fixture" add docs/guide.md
+    elif [ "$1" = punctuation ]; then
+        printf '\n[Hyphen](-rollout.md) and [plus][plus].\n\n[plus]: <+rollout.md>\n' >> "$docs_fixture/docs/guide.md"
+        git -C "$docs_fixture" add docs/guide.md
+    elif [ "$1" = intermediate ]; then
+        ln -sfn 'missing/../rollout+, guide.md' "$docs_fixture/docs/ci/rollout.md"
+        git -C "$docs_fixture" add docs/ci/rollout.md
+    elif [ "$1" = absolute-file ]; then
+        ln -sfn "$docs_fixture/docs/ci/rollout+, guide.md/." "$docs_fixture/docs/ci/absolute.md"
+        git -C "$docs_fixture" add docs/ci/absolute.md
+    elif [ "$1" = dangling-source ]; then
+        mv "$docs_fixture/src/ngx_http_cache_turbo_one.h" "$docs_fixture/src/target"
+        ln -s target "$docs_fixture/src/ngx_http_cache_turbo_one.h"
+        git -C "$docs_fixture" add src/ngx_http_cache_turbo_one.h
+        WORKFLOW_POLICY_ROOT="$docs_fixture" LINT_MODE=all ci/linter/lint-docs-drift.sh || exit 3
+    else
+        mkdir -p "$docs_fixture/src/nested"
+        cp "$docs_fixture/src/ngx_http_cache_turbo_one.h" "$docs_fixture/src/nested/"
+        if [ "$1" = root-source ]; then
+            sed -i 's|ngx_http_cache_turbo_one\.h|nested/ngx_http_cache_turbo_one.h|g' "$docs_fixture/docs/guide.md"
+            git -C "$docs_fixture" add docs/guide.md
+        fi
+        git -C "$docs_fixture" add src/nested
+    fi
+    WORKFLOW_POLICY_ROOT="$docs_fixture" LINT_MODE=staged ci/linter/lint-docs-drift.sh
+)
+finding_case_ "docs drift rejects a staged deletion masked by the working tree" \
+    'links to ci/rollout\+, guide\.md, which does not exist' staged_docs_control link
+finding_case_ "docs drift uses the staged guide even when the working copy repairs its link" \
+    'links to missing-staged\.md, which does not exist' staged_docs_control document
+finding_case_ "docs drift keeps the directory requirement on a link" \
+    'links to ci/rollout\.md/, which does not exist' staged_docs_control directory
+finding_case_ "docs drift keeps the directory requirement after a dot component" \
+    'links to ci/rollout\.md/\., which does not exist' staged_docs_control directory
+finding_case_ "docs drift checks a relative link starting with a hyphen" \
+    'links to -rollout\.md, which does not exist' staged_docs_control punctuation
+finding_case_ "docs drift checks a relative reference starting with a plus sign" \
+    'links to \+rollout\.md, which does not exist' staged_docs_control punctuation
+finding_case_ "docs drift rejects a symlink with a missing intermediate directory" \
+    'links to ci/rollout\.md, which does not exist' staged_docs_control intermediate
+finding_case_ "docs drift keeps the directory requirement in an absolute symlink" \
+    'links to ci/absolute\.md, which does not exist' staged_docs_control absolute-file
+finding_case_ "docs drift rejects a source symlink without an indexed target" \
+    'ngx_http_cache_turbo_one\.h, which is not in src/' staged_docs_control dangling-source
+case_ 2 "docs drift rejects a staged tree without a workflows directory" \
+    staged_docs_control workflow
+case_ 2 "docs drift rejects a file at the staged workflows directory path" \
+    staged_docs_control workflow-file
+finding_case_ "docs drift requires a nested source with an already documented basename" \
+    'src/nested/ngx_http_cache_turbo_one\.h is not named' staged_docs_control nested
+finding_case_ "docs drift requires the root source when only its nested namesake is documented" \
+    '^[ ]+ngx_http_cache_turbo_one\.h is not named' staged_docs_control root-source
 
 # `on: [pull_request]` / `on: pull_request` are the same trigger as the mapping
 # form; both used to skip the runner-trust check, as did an inline
@@ -598,7 +713,6 @@ lint_file_wrappers=(
     ci/linter/lint-ci-ports.sh
     ci/linter/lint-ci-runners.sh
     ci/linter/lint-ci-secrets.sh
-    ci/linter/lint-docs-drift.sh
     ci/linter/lint-nginx.sh
     ci/linter/lint-park-contract.sh
     ci/linter/lint-perl.sh

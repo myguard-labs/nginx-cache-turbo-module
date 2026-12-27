@@ -5,7 +5,7 @@
 
     ci/linter/workflow_policy.py runners     runner trust boundary + pool labels
     ci/linter/workflow_policy.py ports       per-job test port bands
-    ci/linter/workflow_policy.py docs        README <-> workflows drift
+    ci/linter/workflow_policy.py docs        README and technical readme <-> tree drift
     ci/linter/workflow_policy.py cadence     one PR entry point per member
     ci/linter/workflow_policy.py secrets     typed per-member secrets, no inherit
     ci/linter/workflow_policy.py home        no runner-home cache/tool paths
@@ -31,7 +31,12 @@ from __future__ import annotations
 import os
 import pathlib
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
+from collections import deque
+from collections.abc import Callable
 
 try:
     import yaml
@@ -613,6 +618,163 @@ def check_ports() -> int:
 # docs
 
 
+TECHNICAL_README = "docs/technical-readme.md"
+# A path under one of these four directories. The lookbehind skips URLs and
+# longer paths; a leading ./ or ../ (a markdown link from docs/) is allowed.
+REPO_PATH_PREFIX = r"(?:\.{1,2}/)*((?:\.github/workflows|src|ci|docs)/"
+NAMED_PATH = re.compile(rf"(?<![\w./+-]){REPO_PATH_PREFIX}[\w.*/{{}}<>+-]+)")
+CODE_SPAN_PATH = re.compile(rf"`{REPO_PATH_PREFIX}[^`\n]+)`")
+INLINE_CODE = re.compile(r"`+[^\n`]+`+")
+# Match the earliest enclosure so delimiters in a comment cannot open a
+# fence, and comment markers in code stay literal.
+MARKDOWN_ENCLOSURE = re.compile(
+    r"^ {0,3}(?:(?P<ticks>`{3,})(?!`)[^`\n]*|(?P<tildes>~{3,})(?!~)[^\n]*)\n"
+    r"[\s\S]*?(?:^ {0,3}(?(ticks)(?P=ticks)`*|(?P=tildes)~*)[ \t]*$|\Z)"
+    rf"|(?P<code>{INLINE_CODE.pattern})|<!--[\s\S]*?(?:-->|\Z)",
+    re.MULTILINE,
+)
+# Source files are also named without their directory.
+NAMED_SOURCE = re.compile(r"(?<![\w./-])ngx_http_cache_turbo_\w+\.[ch](?!\w)")
+BARE_WORKFLOW_ROW = re.compile(r"^\|[ \t]*`?([\w.+-]+\.ya?ml)`?(?=[ \t|])", re.MULTILINE)
+WORKFLOW_TABLE = re.compile(
+    r"^\|[ \t]*Workflow(?: and job)?[ \t]*\|[^\n]*\n((?:\|[^\n]*(?:\n|\Z))*)",
+    re.MULTILINE,
+)
+# Match simple relative destinations and discard fragments and titles.
+LOCAL_DOC_DESTINATION = r"(<[\w.+-][\w./ ,+\-]*(?:#[^<>\n]*)?>|[\w.+-][\w./,+-]*(?:#[^\s)]*)?)"
+LOCAL_DOC_TITLE = r"""(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\)))?[ \t]*"""
+LOCAL_DOC_LINK = re.compile(
+    rf"\[[^\]\n]*\]\({LOCAL_DOC_DESTINATION}{LOCAL_DOC_TITLE}\)"
+)
+LOCAL_DOC_REFERENCE = re.compile(
+    rf"^[ \t]{{0,3}}\[[^\]\n]+\]:[ \t]+{LOCAL_DOC_DESTINATION}{LOCAL_DOC_TITLE}$",
+    re.MULTILINE,
+)
+
+
+def visible_markdown(text: str) -> str:
+    return MARKDOWN_ENCLOSURE.sub(lambda match: match["code"] or "\n", text)
+
+
+def requires_directory(target: str) -> bool:
+    return target.rsplit("/", 1)[-1] in {"", ".", ".."}
+
+
+def staged_docs_git(
+    *args: str, env: dict[str, str] | None = None, filesystem: bool = False
+) -> str:
+    try:
+        data = subprocess.check_output(["git", "-C", str(ROOT), *args], env=env)
+        return os.fsdecode(data) if filesystem else data.decode("utf-8")
+    except (OSError, UnicodeError, subprocess.CalledProcessError) as exc:
+        raise PolicyError(f"cannot read docs from the Git index: {exc}") from exc
+
+
+def staged_docs_tree() -> str:
+    source = staged_docs_git(
+        "rev-parse", "--path-format=absolute", "--git-path", "index", filesystem=True
+    ).rstrip("\n")
+    try:
+        with tempfile.TemporaryDirectory(prefix="cache-turbo-docs-index-") as directory:
+            index = pathlib.Path(directory) / "index"
+            shutil.copyfile(source, index)
+            # Freeze one view for both file inventories and document content.
+            env = {**os.environ, "GIT_INDEX_FILE": str(index)}
+            return staged_docs_git("write-tree", env=env).strip()
+    except OSError as exc:
+        raise PolicyError(f"cannot snapshot the Git index for docs: {exc}") from exc
+
+
+def resolve_staged_path(
+    path: pathlib.PurePosixPath,
+    indexed_paths: set[pathlib.PurePosixPath],
+    indexed_dirs: set[pathlib.PurePosixPath],
+    symlinks: dict[pathlib.PurePosixPath, str],
+) -> pathlib.PurePosixPath | None:
+    root = pathlib.PurePosixPath(".")
+    resolved = root
+    pending = deque(path.parts)
+    followed = 0
+    while pending:
+        part = pending.popleft()
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            if resolved == root:
+                return None
+            resolved = resolved.parent
+            continue
+        candidate = resolved / part
+        target = symlinks.get(candidate)
+        if target is not None:
+            if not target or followed == 40:
+                return None
+            if target.startswith("/"):
+                directory_target = requires_directory(target)
+                try:
+                    target = pathlib.PurePosixPath(target).relative_to(ROOT.resolve()).as_posix()
+                except ValueError:
+                    return None
+                if directory_target:
+                    target += "/."
+                resolved = root
+            pending.extendleft(reversed(target.split("/")))
+            followed += 1
+            continue
+        if candidate not in indexed_paths or (pending and candidate not in indexed_dirs):
+            return None
+        resolved = candidate
+    return resolved
+
+
+def technical_readme_findings(
+    text: str | None,
+    workflow_names: set[str],
+    sources: set[str],
+    path_exists: Callable[[pathlib.PurePosixPath, bool], bool],
+) -> list[str]:
+    """The technical readme names every workflow and source file, none gone."""
+    if text is None:
+        return [f"{TECHNICAL_README} is missing"]
+    errors: list[str] = []
+    markdown = visible_markdown(text.replace("\r\n", "\n"))
+
+    for name in sorted(workflow_names | sources):
+        # Whole names only: valgrind.yml is also the end of testkit-valgrind.yml.
+        prefix = ""
+        if name in workflow_names:
+            prefix = r"(?:\.github/workflows/)?"
+        elif "/" not in name:
+            prefix = r"(?:src/)?"
+        reference = rf"(?<![\w./+-])(?:\.[.]?/)*{prefix}{re.escape(name)}(?![\w/+-]|\.\w)"
+        if not re.search(reference, markdown):
+            errors.append(f"{name} is not named in {TECHNICAL_README}")
+
+    prose = LOCAL_DOC_REFERENCE.sub("", LOCAL_DOC_LINK.sub("", markdown))
+    code_paths = set(CODE_SPAN_PATH.findall(prose))
+    prose_paths = {m.rstrip(".") for m in NAMED_PATH.findall(CODE_SPAN_PATH.sub("", prose))}
+    for ref in sorted(code_paths | prose_paths):
+        # A glob or a placeholder is not the name of one file.
+        if not set(ref) & set("*{}<>") and not path_exists(pathlib.PurePosixPath(ref), requires_directory(ref)):
+            errors.append(f"{TECHNICAL_README} names {ref}, which does not exist")
+    root_sources = {name for name in sources if "/" not in name}
+    for name in sorted(set(NAMED_SOURCE.findall(prose)) - root_sources):
+        errors.append(f"{TECHNICAL_README} names {name}, which is not in src/")
+    workflow_rows = {
+        name for table in WORKFLOW_TABLE.findall(markdown) for name in BARE_WORKFLOW_ROW.findall(table)
+    }
+    for name in sorted(workflow_rows - workflow_names):
+        errors.append(f"{TECHNICAL_README} names {name}, which is not in .github/workflows/")
+    doc_dir = pathlib.PurePosixPath(TECHNICAL_README).parent
+    link_text = INLINE_CODE.sub("", markdown)
+    local_targets = set(LOCAL_DOC_LINK.findall(link_text)) | set(LOCAL_DOC_REFERENCE.findall(link_text))
+    for destination in sorted(local_targets):
+        target = destination.strip("<>").partition("#")[0]
+        if not path_exists(doc_dir / target, requires_directory(target)):
+            errors.append(f"{TECHNICAL_README} links to {target}, which does not exist")
+    return errors
+
+
 def check_docs() -> int:
     """Every workflow is documented, and every documented workflow exists.
 
@@ -624,13 +786,80 @@ def check_docs() -> int:
     durations, which are the brittle claims that get a drift check deleted.
     """
     errors: list[str] = []
-    readme = ROOT / "README.md"
-    if not readme.is_file():
+    path_exists: Callable[[pathlib.PurePosixPath, bool], bool]
+    if os.environ.get("LINT_MODE") == "staged":
+        tree = staged_docs_tree()
+        file_list = staged_docs_git("ls-tree", "-r", "-z", tree, filesystem=True)
+        entries = {
+            pathlib.PurePosixPath(name): meta.split()[0]
+            for entry in file_list.split("\0") if entry
+            for meta, name in [entry.split("\t", 1)]
+        }
+        paths = set(entries)
+        indexed_dirs = {parent for path in paths for parent in path.parents}
+        if pathlib.PurePosixPath(".github/workflows") not in indexed_dirs:
+            raise PolicyError("no staged .github/workflows directory")
+        indexed_paths = paths | indexed_dirs
+        symlinks = {
+            path: staged_docs_git("show", f"{tree}:{path}", filesystem=True)
+            for path, mode in entries.items() if mode == "120000"
+        }
+
+        def resolve(path: pathlib.PurePosixPath) -> pathlib.PurePosixPath | None:
+            return resolve_staged_path(path, indexed_paths, indexed_dirs, symlinks)
+
+        def index_path_exists(path: pathlib.PurePosixPath, directory: bool) -> bool:
+            target = resolve(path)
+            return target is not None and (not directory or target in indexed_dirs)
+
+        def index_is_file(path: pathlib.PurePosixPath) -> bool:
+            target = resolve(path)
+            return target is not None and entries.get(target) in {"100644", "100755"}
+
+        def read_staged_doc(name: str) -> str | None:
+            path = resolve(pathlib.PurePosixPath(name))
+            if path is not None and entries.get(path) in {"100644", "100755"}:
+                return staged_docs_git("show", f"{tree}:{path}")
+            return None
+
+        names = {
+            p.name for p in paths
+            if p.parent == pathlib.PurePosixPath(".github/workflows")
+            and p.suffix in {".yml", ".yaml"} and index_is_file(p)
+        }
+        sources = {
+            p.name if len(p.parts) == 2 else p.as_posix()
+            for p in paths if p.parts[0] == "src" and p.suffix in {".c", ".h"} and index_is_file(p)
+        }
+        path_exists = index_path_exists
+        text = read_staged_doc("README.md")
+        guide = read_staged_doc(TECHNICAL_README)
+    else:
+        def working_path_exists(path: pathlib.PurePosixPath, directory: bool) -> bool:
+            candidate = ROOT / path
+            exists = candidate.is_dir() if directory else candidate.exists()
+            return exists and candidate.resolve().is_relative_to(ROOT.resolve())
+
+        def working_is_file(path: pathlib.PurePosixPath) -> bool:
+            return (ROOT / path).is_file() and working_path_exists(path, False)
+
+        def read_working_doc(name: str) -> str | None:
+            if working_is_file(pathlib.PurePosixPath(name)):
+                return (ROOT / name).read_text(encoding="utf-8")
+            return None
+
+        names = {p.name for p in workflows() if working_is_file(p.relative_to(ROOT))}
+        sources = {
+            p.name if p.parent == ROOT / "src" else p.relative_to(ROOT).as_posix()
+            for p in (ROOT / "src").rglob("*.[ch]") if working_is_file(p.relative_to(ROOT))
+        }
+        path_exists = working_path_exists
+        text = read_working_doc("README.md")
+        guide = read_working_doc(TECHNICAL_README)
+    if text is None:
         print("lint-docs-drift: no README.md", file=sys.stderr)
         return 2
-    text = readme.read_text(encoding="utf-8")
 
-    names = {p.name for p in workflows()}
     for name in sorted(names):
         if name not in text:
             errors.append(
@@ -646,10 +875,11 @@ def check_docs() -> int:
                 f"README.md references .github/workflows/{ref}, which does not "
                 "exist -- a dead link or a stale badge"
             )
+    errors += technical_readme_findings(guide, names, sources, path_exists)
     return report(
         "lint-docs-drift",
         errors,
-        f"{len(names)} workflow(s), all documented in README.md",
+        f"{len(names)} workflow(s), all documented in README.md and {TECHNICAL_README}",
     )
 
 
@@ -908,7 +1138,8 @@ def main(argv: list[str]) -> int:
     if len(argv) != 2 or argv[1] not in COMMANDS:
         print(f"usage: {argv[0]} {{{'|'.join(COMMANDS)}}}", file=sys.stderr)
         return 2
-    if not WORKFLOWS.is_dir():
+    staged_docs = argv[1] == "docs" and os.environ.get("LINT_MODE") == "staged"
+    if not staged_docs and not WORKFLOWS.is_dir():
         print(f"no {WORKFLOWS} -- wrong tree?", file=sys.stderr)
         return 2
     try:

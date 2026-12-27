@@ -15,6 +15,8 @@ A built-in page cache for nginx. Think of it as a tiny Varnish that lives
 
 > **Writeup:** [nginx-cache-turbo — a built-in page
 > cache](https://deb.myguard.nl/articles/nginx-cache-turbo/).
+> The [technical guide](docs/technical-readme.md) covers the cache internals,
+> design choices and CI.
 > Ships in the **deb.myguard.nl nginx/angie stack** as
 > `libnginx-mod-http-cache-turbo` (nginx) / `angie-module-http-cache-turbo`
 > (Angie) — see [Building & the stack](#building--the-stack).

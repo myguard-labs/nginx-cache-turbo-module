@@ -20,7 +20,7 @@ finding shellcheck could have named in two seconds. Every script is standalone;
 | `lint-ci-cadence.sh` | `.github/workflows/` | a `workflow_call` member carries no `push:`/`pull_request:` of its own, so it runs once per change rather than twice on two uncancellable concurrency keys (`schedule:` allowed) |
 | `lint-ci-secrets.sh` | `.github/workflows/` | a `workflow_call` member declares the secrets it needs with `required: true`; callers wire them by name and never use `secrets: inherit` |
 | `lint-sync-stamp.sh` | `.github/workflows/`, `.github/scripts/`, `.github/actions/` | every skeleton-shared file carries a current `# sync-sha:` stamp, so an adopter can diff two repos' `--list` output and see exactly what drifted |
-| `lint-docs-drift.sh` | `.github/workflows/`, `README.md` | every workflow documented, every documented workflow exists |
+| `lint-docs-drift.sh` | whole tree | workflow and source inventories match the docs, and the technical readme's repository paths and simple relative link destinations resolve |
 | `lint-shm-lock.sh` | `src/*.[ch]` | **this module's own** (no skeleton counterpart): the shm-mutex hold invariant, issue R7 — the zone mutex is never held across anything that yields to the event loop, parks the request or registers a timer |
 | `lint-stripe-seam.sh` | `src/*.[ch]` | **this module's own** (no skeleton counterpart): the stripe seam, P4-2-s3b — no site reaches a zone's slab pool except through `ngx_http_cache_turbo_zone_sh()` / `_zone_pool()` / `_zone_mutex()` or the key-directed `stripe_of()`. A stray bare `z->shpool` is invisible at today's N == 1 and becomes a cross-pool free once N > 1 |
 | `lint-atomic-ordering.sh` | `src/**/*.[ch]` (recursive) | **this module's own** (no skeleton counterpart): tripwire for `CI-ARM64-NO-LIVE-LANE` — `src/` must not gain `ngx_memory_barrier` or a raw `__atomic_*` call with an explicit weak ordering, which would void the accepted no-arm64-lane risk |
@@ -50,6 +50,11 @@ the workflows that actually exist, in both directions.
 | `workflow_policy.py` | — | the repo-policy checks the `ci-*`/`docs-drift` wrappers call (`runners`, `ports`, `docs`, `cadence`, `secrets`) |
 | `selftest.sh` | — | negative controls for the gate itself; run before the linters in `static.yml`. Includes the two set-equality controls: every checker named in `static.yml`'s `LINT_ONLY`, and the ast-grep promoted set identical in `lint-astgrep.sh` and `.pre-commit-config.yaml` |
 | `fixtures/policy/` | — | trees the policy checks must go RED on — the known bypasses, the runner-label and step-ordering cases, and the four ways a `secrets:` declaration goes wrong; `clean/` and the `-ok` trees must stay GREEN |
+
+The technical readme's inventory uses top-level prose and tables. The check
+skips standalone fenced examples and HTML comments. Keep filenames in the
+visible inventory and use simple relative file destinations. The check resolves
+link destinations from the guide's directory.
 
 Rule config lives at the repo root so editors and these scripts agree:
 `.yamllint` (workflow-shaped YAML), `.perlcriticrc` (Test::Nginx-shaped Perl).

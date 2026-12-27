@@ -330,6 +330,8 @@ logs of the ASan jobs).
   PRs grow moss while we find an afternoon to do them justice.
 - **Update the README in the same PR** when behaviour, directives, or
   defaults change. The README must never lag the default branch.
+- **Update [the technical readme](docs/technical-readme.md) in the same PR**
+  when behaviour, architecture, defaults or CI change.
 - The default branch is protected by convention: changes land via PR with
   green CI, not direct push.
 
