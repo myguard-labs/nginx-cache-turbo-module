@@ -759,8 +759,8 @@ injection define, which this script sets.
 | old stable nginx | CI Deep: compile only |
 | Angie | CI Deep only |
 
-No pull request job compiles with Angie, so a change that breaks the Angie
-build shows up in the monthly run at the earliest.
+No pull request job compiles with Angie. CI Deep's `D-compat` job checks the
+Angie build on the monthly schedule and when CI Deep is run manually.
 
 The old stable step exists because nginx releases between the two ages have the
 header lists of the newer core but not all of its fields and function

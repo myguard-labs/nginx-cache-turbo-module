@@ -173,6 +173,8 @@ finding_case_ "docs drift runs with a deleted linked path as the only argument" 
 policy_msg_ techdoc-dead-source docs 'names ngx_http_cache_turbo_gone\.c, which is not'
 policy_msg_ techdoc-missing docs 'technical-readme\.md is missing'
 
+# The cases below call this helper through finding_case_.
+# shellcheck disable=SC2329
 staged_docs_control() (
     set -e
     docs_fixture="$(mktemp -d)"
@@ -184,13 +186,27 @@ staged_docs_control() (
     ln -s "$docs_fixture/docs/ci/rollout+, guide.md" "$docs_fixture/docs/ci/absolute.md"
     mv "$docs_fixture/docs/technical-readme.md" "$docs_fixture/docs/guide.md"
     ln -s guide.md "$docs_fixture/docs/technical-readme.md"
+    # shellcheck disable=SC2016 # Write a literal Markdown code span.
     sed -i '1iThis is the literal token `<!--`.\n' "$docs_fixture/docs/guide.md"
     sed -i '1i<!--\n```markdown\nThis fence is inside a comment.\n-->\n' "$docs_fixture/docs/guide.md"
-    printf '\n[ci/rollout.md](ci/rollout.md#rollout) is in `docs/ci/rollout+, guide.md`.\n' >> "$docs_fixture/docs/guide.md"
-    printf '\n[Rollout target](<ci/rollout+, guide.md>)\n' >> "$docs_fixture/docs/guide.md"
-    printf '\n[Absolute symlink within this checkout](ci/absolute.md)\n' >> "$docs_fixture/docs/guide.md"
-    printf '\n| Example | Type |\n| --- | --- |\n| example.yml | Config |\n' >> "$docs_fixture/docs/guide.md"
-    printf '\n```markdown\n[Literal `docs/example.md`](missing-example.md)\n```\n' >> "$docs_fixture/docs/guide.md"
+    cat >> "$docs_fixture/docs/guide.md" <<'MARKDOWN'
+
+[ci/rollout.md](ci/rollout.md#rollout) is in `docs/ci/rollout+, guide.md`.
+
+[Rollout target](<ci/rollout+, guide.md>)
+
+[Absolute symlink within this checkout](ci/absolute.md)
+
+| Example | Type |
+| --- | --- |
+| example.yml | Config |
+
+```markdown
+[Literal `docs/example.md`](missing-example.md)
+```
+
+`[Literal](missing-single.md)` and ``[Literal `token`](missing-double.md)``
+MARKDOWN
     printf 'Unrelated fixture.\n' > "$docs_fixture/$(printf 'unrelated-\377')"
     ln -s "$ROOT/ci/linter/fixtures/policy/clean/src/ngx_http_cache_turbo_one.h" "$docs_fixture/src/external.h"
     sed -i 's/$/\r/' "$docs_fixture/docs/guide.md"
@@ -218,6 +234,12 @@ staged_docs_control() (
         printf '\n[Broken staged link](missing-staged.md)\n' >> "$docs_fixture/docs/guide.md"
         git -C "$docs_fixture" add docs/guide.md
         mv "$docs_fixture/guide.before" "$docs_fixture/docs/guide.md"
+    elif [ "$1" = unmatched-code ]; then
+        cat >> "$docs_fixture/docs/guide.md" <<'MARKDOWN'
+
+``[Broken link](missing-inline.md)`
+MARKDOWN
+        git -C "$docs_fixture" add docs/guide.md
     elif [ "$1" = directory ]; then
         printf '\n[Must be a directory](ci/rollout.md/) and [also a directory](ci/rollout.md/.)\n' >> "$docs_fixture/docs/guide.md"
         git -C "$docs_fixture" add docs/guide.md
@@ -250,6 +272,8 @@ finding_case_ "docs drift rejects a staged deletion masked by the working tree" 
     'links to ci/rollout\+, guide\.md, which does not exist' staged_docs_control link
 finding_case_ "docs drift uses the staged guide even when the working copy repairs its link" \
     'links to missing-staged\.md, which does not exist' staged_docs_control document
+finding_case_ "docs drift checks a link between unmatched backtick runs" \
+    'links to missing-inline\.md, which does not exist' staged_docs_control unmatched-code
 finding_case_ "docs drift keeps the directory requirement on a link" \
     'links to ci/rollout\.md/, which does not exist' staged_docs_control directory
 finding_case_ "docs drift keeps the directory requirement after a dot component" \

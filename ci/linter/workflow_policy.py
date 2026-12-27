@@ -624,7 +624,7 @@ TECHNICAL_README = "docs/technical-readme.md"
 REPO_PATH_PREFIX = r"(?:\.{1,2}/)*((?:\.github/workflows|src|ci|docs)/"
 NAMED_PATH = re.compile(rf"(?<![\w./+-]){REPO_PATH_PREFIX}[\w.*/{{}}<>+-]+)")
 CODE_SPAN_PATH = re.compile(rf"`{REPO_PATH_PREFIX}[^`\n]+)`")
-INLINE_CODE = re.compile(r"`+[^\n`]+`+")
+INLINE_CODE = re.compile(r"(?<!`)(?P<inline_ticks>`+)(?!`)[^\n]*?(?<!`)(?P=inline_ticks)(?!`)")
 # Match the earliest enclosure so delimiters in a comment cannot open a
 # fence, and comment markers in code stay literal.
 MARKDOWN_ENCLOSURE = re.compile(
