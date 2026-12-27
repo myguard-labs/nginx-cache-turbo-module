@@ -353,9 +353,77 @@ import yaml
 # Shell words retain whether the band variable expands. Redirect operands are
 # removed before invocation checks; quoted operators never split commands.
 BAND = "\x01"
+UNQUOTED_BAND = "\x04"
+# Reserve NUL, which cannot occur in a Bash argument, for literal input
+# bytes that otherwise collide with an inferred port-band expansion.
+LITERAL_MARKERS = str.maketrans({BAND: "\0a", UNQUOTED_BAND: "\0d"})
 VARIABLE = re.compile(r"\$(?:\{TEST_BASE_PORT(?::?\?)?\}|TEST_BASE_PORT(?![a-zA-Z0-9_]))")
 PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?$")
 POSITION = re.compile(r"\$(?:([0-9])|\{([0-9]+)\})")
+PORT_OPTION = re.compile(r'--p(?:o(?:r(?:t)?)?)?')
+ANSI_QUOTE = re.compile(r"\$'((?:\\[\s\S]|[^'\\])*)'")
+ANSI_ESCAPE = re.compile(r"\\(?:[0-7]{1,3}|x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|"
+                        r"U[0-9a-fA-F]{1,8}|c.|[abeEfnrtv\\'\"?])")
+ANSI_CHARS = dict(zip("abeEfnrtv\\'\"?", "\a\b\x1b\x1b\f\n\r\t\v\\'\"?"))
+BACKTICKS = re.compile(r'`((?:\\[\s\S]|[^`\\])*)`')
+COMMAND_PREFIXES = ('if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', 'time')
+BLOCK_END = {'if': 'fi', 'while': 'done', 'until': 'done', 'for': 'done',
+             'select': 'done', 'case': 'esac'}
+LOOP_HEADS = ('while', 'until', 'for', 'select')
+SET_FLAGS = 'abefhkmnptuvxBCEHPT'
+DYNAMIC_WORD = re.compile(r'[$`*?\[{}~\x02-\x04]')
+COMMAND_EXPANSION = re.compile(r'[$`\x01-\x04]')
+FUNCTION_GAP = r'(?:[ \t\n]|#[^\n]*\n)*'
+FUNCTION_NAME = r'(?!#)[^\s();|&<>{}\'"\\$`]+'
+SHELL_WORD_END = re.compile(r'[\s();|&<>]')
+FUNCTION_GROUP = re.compile(
+    rf'(?:({FUNCTION_NAME})[ \t]*\([ \t]*\){FUNCTION_GAP}'
+    rf'|function[ \t]+({FUNCTION_NAME})[ \t]*(?:\([ \t]*\))?{FUNCTION_GAP})'
+    rf'(\{{(?={SHELL_WORD_END.pattern})|\(|(?:if|while|until|for|select|case)(?={SHELL_WORD_END.pattern}))')
+DYNAMIC_SHELL = ('eval', 'source', '.', 'trap')
+
+
+def ansi_escape(match):
+    value = match[0][1:]
+    if value[0] == 'x':
+        return bytes((int(value[1:], 16),))
+    if value[0] in 'uU':
+        code = int(value[1:], 16)
+        text = chr(code) if code <= 0x10ffff else match[0]
+        return text.encode('utf-8', errors='surrogatepass')
+    if value[0] in '01234567':
+        return bytes((int(value, 8) % 256,))
+    if value[0] == 'c':
+        if value[1] == '?':
+            return b'\x7f'
+        if value[1].isascii():
+            return bytes((ord(value[1].upper()) & 31,))
+        return match[0].encode()
+    return ANSI_CHARS[value].encode()
+
+
+def ansi_token(source, i):
+    match = ANSI_QUOTE.match(source, i)
+    if not match:
+        raise ValueError('unterminated ANSI-C shell quote')
+    return match
+
+
+def ansi_text(match, *, delimiter=False):
+    source = match[1].replace('\0a', BAND).replace('\0d', UNQUOTED_BAND)
+    decoded, start = bytearray(), 0
+    for escape in ANSI_ESCAPE.finditer(source):
+        decoded.extend(source[start:escape.start()].encode('utf-8', errors='surrogateescape'))
+        decoded.extend(ansi_escape(escape))
+        start = escape.end()
+    decoded.extend(source[start:].encode('utf-8', errors='surrogateescape'))
+    # Bash strings end at a decoded NUL. Keep a literal control-A distinct
+    # from the internal marker for an expanded band variable.
+    text = decoded.split(b'\0', 1)[0].decode('utf-8', errors='surrogateescape')
+    if delimiter:
+        # Bash doubles its internal escape byte during ANSI-C quote expansion.
+        text = text.replace('\x01', '\x01\x01')
+    return text.translate(LITERAL_MARKERS)
 
 
 def variable_end(source, start):
@@ -374,9 +442,11 @@ def variable_end(source, start):
     return ends[match.end() - 1] if match else None
 
 
-def skip_heredocs(source, i, pending):
+def read_heredocs(source, i, pending):
     """Consume queued here-document bodies after their command newline."""
+    bodies = []
     for delimiter, strip_tabs, delimiter_quoted in pending:
+        body = []
         while i <= len(source):
             end = source.find('\n', i)
             if end < 0:
@@ -394,9 +464,12 @@ def skip_heredocs(source, i, pending):
                 body_line = body_line.lstrip('\t')
             if body_line == delimiter:
                 break
+            if not delimiter_quoted:
+                body.append(body_line)
         else:
             raise ValueError('unterminated shell here-document')
-    return i
+        bodies.append('\n'.join(body))
+    return i, bodies
 
 
 def left_redirect(source, start):
@@ -422,6 +495,12 @@ def substitution_heredoc(source, i, strip_tabs):
     word, quote, quoted, active = [], None, False, False
     while i < len(source):
         c = source[i]
+        if quote is None and source.startswith("$'", i):
+            token = ansi_token(source, i)
+            word.append(ansi_text(token, delimiter=True))
+            quoted = active = True
+            i = token.end()
+            continue
         if quote != "'" and c == '\\' and i + 1 < len(source):
             following = source[i + 1]
             if following == '\n':
@@ -458,6 +537,10 @@ def substitution_end(source, opening, arithmetic=False):
     pending = []
     while i < len(source):
         c = source[i]
+        if quote is None and source.startswith("$'", i):
+            i = ansi_token(source, i).end()
+            boundary = False
+            continue
         if quote != "'" and c == "\\" and i + 1 < len(source):
             if source[i + 1] != '\n':
                 boundary = False
@@ -481,7 +564,7 @@ def substitution_end(source, opening, arithmetic=False):
             boundary = False
             continue
         elif c == '\n' and pending:
-            i = skip_heredocs(source, i + 1, pending)
+            i, _ = read_heredocs(source, i + 1, pending)
             pending.clear()
             boundary = True
             continue
@@ -515,24 +598,39 @@ def substitution_end(source, opening, arithmetic=False):
     raise ValueError('unterminated shell command substitution')
 
 
-def arithmetic_commands(source, positionals):
-    """Inspect command substitutions without treating arithmetic << as redirection."""
+def expansion_commands(source, positionals, *, heredoc=False, shell_options=False):
+    """Inspect substitutions in arithmetic or an expanding heredoc body."""
     quote, i = None, 0
     while i < len(source):
         c = source[i]
-        if quote != "'" and c == "\\" and i + 1 < len(source):
+        if not heredoc and quote is None and source.startswith("$'", i):
+            i = ansi_token(source, i).end()
+            continue
+        if (quote != "'" and c == "\\" and i + 1 < len(source)
+                and (not heredoc or source[i + 1] in '$`\\')):
             i += 2
             continue
         if quote != "'" and source.startswith('$(', i):
             arithmetic = source.startswith('$((', i)
             end = substitution_end(source, i + 1, arithmetic)
             if arithmetic:
-                yield from arithmetic_commands(source[i + 3:end - 1], positionals)
+                yield from expansion_commands(source[i + 3:end - 1], positionals,
+                                              shell_options=shell_options)
             else:
-                yield from commands(source[i + 2:end], positionals)
+                yield from commands(source[i + 2:end], positionals,
+                                    shell_options=shell_options, in_substitution=True)
             i = end + 1
             continue
-        if c in "'\"":
+        if quote != "'" and c == '`':
+            match = BACKTICKS.match(source, i)
+            if not match:
+                raise ValueError('unterminated shell backtick substitution')
+            command = re.sub(r'\\([$`\\])', r'\1', match[1])
+            yield from commands(command, positionals, shell_options=shell_options,
+                                in_substitution=True)
+            i = match.end()
+            continue
+        if not heredoc and c in "'\"":
             if quote == c:
                 quote = None
             elif quote is None:
@@ -540,12 +638,86 @@ def arithmetic_commands(source, positionals):
         i += 1
 
 
-def commands(source, positionals=()):
+def updated_positionals(words, positionals, linear):
+    """Follow straight-line updates and forget uncertain positional values."""
+    if words and words[0] in DYNAMIC_SHELL:
+        return positionals[:1]
+    if not words or words[0] not in ('set', 'shift'):
+        return positionals
+    if words[0] == 'set':
+        if len(words) == 1:
+            return positionals
+        if len(words) == 2 and re.fullmatch(rf'[-+][{SET_FLAGS}]+', words[1]):
+            return positionals
+        if (len(words) in (2, 3) and re.fullmatch(rf'[-+][{SET_FLAGS}]*o', words[1])
+                and (len(words) == 2 or re.fullmatch(r'[A-Za-z0-9_-]+', words[2]))):
+            return positionals
+    zero = positionals[:1]
+    if not linear:
+        return zero
+    if words[0] == 'set':
+        # An unresolved expansion can change the number of arguments.
+        if words[1:2] == ['--'] and not any(DYNAMIC_WORD.search(word) for word in words[2:]):
+            return (*zero, *words[2:])
+        return zero
+    count = words[1:]
+    if not count:
+        return (*zero, *positionals[2:])
+    if len(count) == 1 and re.fullmatch(r'[0-9]{1,9}', count[0]):
+        first = 1 + int(count[0])
+        return (*zero, *positionals[first:]) if first <= len(positionals) else positionals
+    return zero
+
+
+def commands(source, positionals=('\x03',), *, shell_options=False, in_substitution=False):
+    # Discover outer-shell mutations before checking invocations in loop
+    # bodies. Substitutions have their own argument scope and their own pass.
+    effects = {'loops': set(), 'shell_options': shell_options, 'functions': set(),
+               'builtin_changes': False, 'in_substitution': in_substitution}
+    for _ in scan_commands(source, positionals, effects, probe=True):
+        pass
+    if effects['shell_options'] and not shell_options:
+        # A shell option discovered later can affect a preceding pipeline
+        # on the next loop iteration.
+        for _ in scan_commands(source, positionals, effects, probe=True):
+            pass
+    yield from scan_commands(source, positionals, effects, probe=False)
+
+
+def scan_commands(source, positionals, effects, *, probe):
     words, word, quote = [], [], None
+    quoted_words = []
     active = quoted = False
     redirect = None
     pending = []
-    i = 0
+    heredoc_positionals = []
+    blocks = []
+    list_positionals = {}
+    defined_functions = set()
+    # Substitutions can inherit functions or disabled builtins. Do not use
+    # a positional update there as proof of the port.
+    builtin_changes = effects['in_substitution']
+    linked = ''
+    redirected = False
+    i = command_offset = 0
+
+    def visible_positionals():
+        args = positionals
+        if (redirect and len(words) == 1 and not quoted_words[0]
+                and blocks and blocks[-1][0] == words[0]):
+            _, kind, saved = blocks[-1]
+            if words[0] == '}':
+                args = saved[:1] if kind == 'function' else saved
+            elif kind != 'loop' or saved in effects['loops']:
+                # Keyword compound redirects expand before their body runs.
+                # An argument learned inside the body cannot prove the port.
+                args = args[:1]
+        head = command_start(words, preserve_blocks=True)
+        mutable_header = head and head[0] in LOOP_HEADS and command_offset in effects['loops']
+        if mutable_header:
+            # A later iteration can enter the loop header with different arguments.
+            return args[:1]
+        return args
 
     def flush():
         nonlocal word, active, quoted, redirect
@@ -553,13 +725,68 @@ def commands(source, positionals=()):
             if redirect is not None:
                 if redirect[0] == 'heredoc':
                     pending.append((''.join(word), redirect[1], quoted))
+                    heredoc_positionals.append(visible_positionals())
                 redirect = None
             else:
                 words.append(''.join(word))
+                quoted_words.append(quoted)
         word, active, quoted = [], False, False
 
+    def close_block(end, subprocess_group=False, redirected_group=False):
+        nonlocal positionals
+        if blocks and blocks[-1][0] == end:
+            list_positionals.pop(len(blocks), None)
+            _, kind, saved = blocks.pop()
+            if kind in ('scope', 'function') or (kind == 'brace' and subprocess_group):
+                positionals = saved
+            elif (kind == 'conditional-brace' or (kind == 'brace' and redirected_group)) and positionals != saved:
+                positionals = saved[:1]
+            elif kind == 'loop' and saved in effects['loops']:
+                positionals = positionals[:1]
+            if kind in ('conditional', 'loop') and blocks and blocks[-1][0] == '':
+                list_positionals.pop(len(blocks), None)
+                _, _, positionals = blocks.pop()
+
+    def open_block(head):
+        nonlocal positionals
+        if head in LOOP_HEADS:
+            blocks.append((BLOCK_END[head], 'loop', command_offset))
+            if command_offset in effects['loops']:
+                positionals = positionals[:1]
+        elif head in BLOCK_END:
+            blocks.append((BLOCK_END[head], 'conditional', None))
+
     while i < len(source):
+        list_positionals.setdefault(len(blocks), positionals)
         c = source[i]
+        if (quote is None and not active and redirect is None
+                and not any(quoted_words) and all(part in COMMAND_PREFIXES for part in words)):
+            function = FUNCTION_GROUP.match(source, i)
+            if function:
+                head = command_start(words, preserve_blocks=True)
+                if head:
+                    open_block(head[0])
+                words = []
+                quoted_words = []
+                name = function[1] or function[2]
+                defined_functions.add(name)
+                if probe:
+                    effects['functions'].add(name)
+                body = function[3]
+                closer = {'{': '}', '(': ')'}.get(body, '')
+                blocks.append((closer, 'function', positionals))
+                positionals = positionals[:1]
+                linked = ''
+                # Keyword bodies use the normal compound-command parser.
+                i = function.end() if closer else function.start(3)
+                command_offset = i
+                continue
+        if quote is None and source.startswith("$'", i):
+            token = ansi_token(source, i)
+            word.append(ansi_text(token, delimiter=bool(redirect and redirect[0] == 'heredoc')))
+            active = quoted = True
+            i = token.end()
+            continue
         if quote != "'" and c == "\\" and i + 1 < len(source):
             following = source[i + 1]
             if following == '\n':
@@ -575,10 +802,14 @@ def commands(source, positionals=()):
                 and not (redirect and redirect[0] == 'heredoc')):
             arithmetic = source.startswith('$((', i)
             end = substitution_end(source, i + 1, arithmetic)
-            if arithmetic:
-                yield from arithmetic_commands(source[i + 3:end - 1], positionals)
-            else:
-                yield from commands(source[i + 2:end], positionals)
+            if not probe:
+                if arithmetic:
+                    yield from expansion_commands(source[i + 3:end - 1], visible_positionals(),
+                                                  shell_options=effects['shell_options'])
+                else:
+                    yield from commands(source[i + 2:end], visible_positionals(),
+                                        shell_options=effects['shell_options'],
+                                        in_substitution=True)
             word.append('\x02')
             active = True
             i = end + 1
@@ -587,26 +818,54 @@ def commands(source, positionals=()):
             positional = POSITION.match(source, i)
             if positional:
                 index = int(positional.group(1) or positional.group(2))
-                word.append(positionals[index] if index < len(positionals) else '\x03')
+                args = visible_positionals()
+                # With no proven IFS or globbing state, an unquoted
+                # expansion does not establish a single unchanged field.
+                value = args[index] if quote and index < len(args) else '\x03'
+                word.append(value)
                 active = True
                 i = positional.end()
                 continue
             end = variable_end(source, i)
             if end is not None:
-                word.append(BAND)
+                word.append(BAND if quote else UNQUOTED_BAND)
                 active = True
                 i = end
                 continue
-        if (quote is None and c == '{' and not active and not words
-                and source[i + 1:i + 2].isspace()):
+        if (quote is None and c == '{' and not active and redirect is None
+                and SHELL_WORD_END.match(source, i + 1)):
+            prefix = command_start(words)
+            coprocess = (prefix[:1] == ['coproc'] and not any(quoted_words)
+                         and (len(prefix) == 1 or (len(prefix) == 2 and prefix[1].isidentifier())))
+            if prefix and not coprocess:
+                word.append(c)
+                active = True
+                i += 1
+                continue
+            head = command_start(words, preserve_blocks=True)
+            if head:
+                open_block(head[0])
+            words = []
+            quoted_words = []
+            if coprocess or (linked in ('|', '|&') and not effects['shell_options']):
+                # Coprocesses and default pipeline groups have their own arguments.
+                kind = 'scope'
+            elif linked or (blocks and blocks[-1][1] in ('conditional', 'loop')):
+                kind = 'conditional-brace'
+            else:
+                kind = 'brace'
+            linked = ''
+            blocks.append(('}', kind, positionals))
             i += 1
+            command_offset = i
             continue
         if (quote is None and not active and redirect is None and source.startswith('((', i)
-                and all(part in ('if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', 'time')
-                        for part in words)):
+                and all(part in COMMAND_PREFIXES for part in words)):
             end = substitution_end(source, i, arithmetic=True)
-            yield from arithmetic_commands(source[i + 2:end - 1], positionals)
-            words = []
+            if not probe:
+                yield from expansion_commands(source[i + 2:end - 1], visible_positionals(),
+                                              shell_options=effects['shell_options'])
+            # Keep control keywords for the command-boundary tracking below.
             i = end + 1
             continue
         if c in "'\"":
@@ -619,6 +878,7 @@ def commands(source, positionals=()):
                 word.append(c)
             active = True
         elif quote is None and (c in '<>' or (c == '&' and source[i + 1:i + 2] == '>')):
+            redirected = True
             # An unquoted digit word directly adjacent to a redirect is its
             # file descriptor, not argv. A separated digit remains an arg.
             if active and not quoted and ''.join(word).isdigit():
@@ -656,14 +916,85 @@ def commands(source, positionals=()):
         elif quote is None and (c.isspace() or c in ';|&()'):
             flush()
             if c in ';|&()\n':
+                pair = source[i:i + 2]
+                separator = pair if pair in ('||', '&&', '|&') else c
                 if words:
-                    yield words
+                    block_start = command_start(words, preserve_blocks=True)
+                    first = len(words) - len(block_start)
+                    head = block_start[0] if block_start and not quoted_words[first] else ''
+                    if head in BLOCK_END:
+                        open_block(head)
+                    else:
+                        subprocess_group = separator in ('|', '|&', '&')
+                        close_block(head, subprocess_group, redirected)
+                    command = command_start(words)
+                    computed = bool(command and COMMAND_EXPANSION.search(command[0]))
+                    dynamic_shell = computed or bool(command and command[0] in DYNAMIC_SHELL)
+                    conditional = head in LOOP_HEADS or (blocks and blocks[-1][1] == 'conditional')
+                    forked = (separator in ('|', '|&', '&')
+                              or (linked in ('|', '|&') and not effects['shell_options']))
+                    if dynamic_shell or (len(command) > 1 and command[0] in ('alias', 'enable')):
+                        # These commands can change which positional builtins work.
+                        builtin_changes = True
+                        if probe:
+                            effects['builtin_changes'] = True
+                    if probe and command:
+                        if dynamic_shell or command[0] == 'shopt':
+                            effects['shell_options'] = True
+                        if not forked and (dynamic_shell or command[0] in ('set', 'shift')):
+                            for _, kind, offset in reversed(blocks):
+                                if kind in ('scope', 'function'):
+                                    break
+                                if kind == 'loop':
+                                    effects['loops'].add(offset)
+                    if computed and not forked:
+                        # A computed name may select a builtin such as shift.
+                        positionals = positionals[:1]
+                    elif not forked:
+                        start = 1 if words[0] == 'do' and not quoted_words[0] else 0
+                        direct_words = words[start:]
+                        direct = builtin_operand(direct_words)
+                        repeated = head in LOOP_HEADS or any(
+                            kind in ('loop', 'function') for _, kind, _ in blocks
+                        )
+                        functions = effects['functions'] if repeated else defined_functions
+                        shadowed = bool(direct_words and direct_words[0] in functions)
+                        unavailable = builtin_changes or (repeated and effects['builtin_changes'])
+                        reliable = not (conditional or linked or redirected or shadowed
+                                        or unavailable or command != direct)
+                        positionals = updated_positionals(command, positionals, reliable)
+                    if not probe:
+                        yield words
+                depth = len(blocks)
+                if separator == '&' and depth in list_positionals:
+                    # Bash forks the whole AND-OR list, including earlier
+                    # commands that ran before reaching this separator.
+                    positionals = list_positionals.pop(depth)
+                elif separator == ';' or (separator == '\n' and (words or not linked)):
+                    list_positionals.pop(depth, None)
+                if words or c in ';|&':
+                    linked = separator if separator in ('||', '&&', '|', '|&') else ''
+                if c == '(':
+                    blocks.append((')', 'scope', positionals))
+                    linked = ''
+                elif c == ')':
+                    close_block(')')
                 words = []
+                quoted_words = []
                 redirect = None
+                redirected = False
                 if c == '\n' and pending:
-                    i = skip_heredocs(source, i + 1, pending)
+                    i, bodies = read_heredocs(source, i + 1, pending)
+                    if not probe:
+                        for body, saved in zip(bodies, heredoc_positionals):
+                            yield from expansion_commands(body, saved, heredoc=True,
+                                                          shell_options=effects['shell_options'])
                     pending.clear()
+                    heredoc_positionals.clear()
+                    command_offset = i
                     continue
+                i += len(separator) - 1
+                command_offset = i + 1
         elif quote is None and c == '#' and not active:
             end = source.find('\n', i)
             if end < 0:
@@ -675,26 +1006,58 @@ def commands(source, positionals=()):
             active = True
         i += 1
     flush()
-    if words:
+    if words and not probe:
         yield words
 
 
 def passes_port(words):
-    # argparse's default store action uses the last occurrence.
+    # argparse accepts unique prefixes of --port (the only --p option).
+    # Its default store action uses the last occurrence.
     port = None
     for i, word in enumerate(words):
         if word == '--':
             break
-        if word == '--port':
-            port = words[i + 1] if i + 1 < len(words) else None
-        elif word.startswith('--port='):
-            port = word[len('--port='):]
-    return port == BAND
+        option, joined, value = word.partition('=')
+        if PORT_OPTION.fullmatch(option):
+            port = value if joined else words[i + 1] if i + 1 < len(words) else None
+    return port in (BAND, UNQUOTED_BAND)
 
 
 class ObserverParser(argparse.ArgumentParser):
     def error(self, message):
         raise ValueError(message)
+
+
+def builtin_operand(words):
+    if not words or words[0] not in ('builtin', 'command'):
+        return words
+    start = 1
+    if words[0] == 'command':
+        while start < len(words) and re.fullmatch(r'-p+', words[start]):
+            start += 1
+    if words[start:start + 1] == ['--']:
+        start += 1
+    return words[start:]
+
+
+def command_start(words, *, preserve_blocks=False, runtime=False):
+    while words:
+        prefix = words[0]
+        if preserve_blocks and prefix in BLOCK_END:
+            break
+        if prefix == 'time' and words[1:2] == ['-p']:
+            words = words[2:]
+        elif prefix in ('builtin', 'command'):
+            words = builtin_operand(words)
+            if (runtime and prefix == 'builtin' and words
+                    and words[0] not in ('builtin', 'command', 'exec')):
+                return []
+        elif (prefix in (*COMMAND_PREFIXES, 'exec', 'env')
+              or re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', prefix)):
+            words = words[1:]
+        else:
+            break
+    return words
 
 
 def runtime_calls(words):
@@ -703,9 +1066,7 @@ def runtime_calls(words):
     # hang-guard wrappers. Never inspect arbitrary arguments of echo/other tools
     # as commands. The observer uses binary/log then REMAINDER; the guard
     # requires its own -- after the deadline and artifact directory.
-    while words and (words[0] in ('if', 'then', 'elif', 'else', 'do', 'exec', 'command', 'env')
-                     or re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', words[0])):
-        words = words[1:]
+    words = command_start(words, runtime=True)
     if not words:
         return
     executable = words[0].rsplit('/', 1)[-1]
@@ -746,6 +1107,11 @@ def runtime_calls(words):
         if words[1] == '-c':
             # Bash assigns the first following argument to $0, not $1.
             positionals = words[3:] or [executable]
+            for index, value in enumerate(positionals):
+                if DYNAMIC_WORD.search(value):
+                    # Expansion or splitting leaves the argument count unknown.
+                    positionals = positionals[:1] if index else ['\x03']
+                    break
             for inner in commands(words[2], positionals):
                 yield from runtime_calls(inner)
         elif (words[1].rsplit('/', 1)[-1] == 'ci-hang-guard.sh'
@@ -761,7 +1127,11 @@ for name in sys.argv[1:]:
             run = step.get("run", "") if isinstance(step, dict) else ""
             if not isinstance(run, str):
                 continue
-            for words in commands(run):
+            if "\0" in run:
+                print(f"lint-ci-ports: {name}: job '{job}' contains a literal NUL in shell source", file=sys.stderr)
+                failed = True
+                continue
+            for words in commands(run.translate(LITERAL_MARKERS)):
                 for arguments in runtime_calls(words):
                     if not passes_port(arguments):
                         print(f"lint-ci-ports: {name}: job '{job}' runs test_runtime.py without --port from TEST_BASE_PORT", file=sys.stderr)
