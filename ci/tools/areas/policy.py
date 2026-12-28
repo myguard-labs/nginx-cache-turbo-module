@@ -1120,21 +1120,12 @@ def test_age_header(ng: Nginx) -> None:
 
 
 def test_must_revalidate_split_header(ng: Nginx) -> None:
-    """AUD-CC-FIRST-LINE: same must-revalidate collapse as test_must_revalidate,
-    but the origin (/ccsplit/, splitmrev marker) emits max-age and
-    must-revalidate on TWO separate Cache-Control field-lines. HTTP allows a
-    field to repeat across field-lines (RFC 9110 SS5.3), equivalent to one
-    comma-joined line -- a reader that only inspects the first Cache-Control
-    line would miss the must-revalidate token on the second and wrongly
-    stale-serve past freshness.
-
-    TEST-MICROTTL-ORACLE (2026-08-23): unlike the /cc7/ honor-mode TTL tests,
-    a must-revalidate entry never shows an intermediate STALE state, so
-    "accept HIT or STALE" cannot make the immediate re-read race-tolerant here
-    -- past the deadline it collapses straight to a revalidate that looks
-    identical to "never stored". origin.py widened this marker's max-age from
-    1s to 4s so the live round trip has real margin; see test_must_revalidate
-    for the full rationale."""
+    """The second Cache-Control field carries both shared-cache freshness and
+    must-revalidate. The first field's max-age=60 must not mask s-maxage=4;
+    after four seconds the latter makes the response stale, and
+    must-revalidate requires an origin re-fetch rather than stale serving.
+    Four seconds also gives the immediate fresh HIT a live round-trip margin.
+    """
     _, _, h0 = fetch(ng.port, "/ccsplit/splitmrev")
     assert "x-cache" not in h0, "first should miss"
     _, _, h1 = fetch(ng.port, "/ccsplit/splitmrev")

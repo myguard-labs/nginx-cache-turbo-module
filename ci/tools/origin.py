@@ -1406,13 +1406,12 @@ class Origin:
                     # AUD-CC-FIRST-LINE: HTTP allows a header field to be split
                     # across multiple field-lines (RFC 9110 SS5.3), equivalent to
                     # one line with the values comma-joined in order. Emit TWO
-                    # separate Cache-Control lines -- max-age on the first,
-                    # must-revalidate on the SECOND -- so a reader that only
-                    # inspects the first occurrence would miss must-revalidate
-                    # entirely and stale-serve past freshness. TEST-MICROTTL-ORACLE:
-                    # max-age widened 1 -> 4 for the same reason as "mustrev" above.
-                    self.send_header("Cache-Control", "max-age=4")
-                    self.send_header("Cache-Control", "must-revalidate")
+                    # separate Cache-Control lines: max-age on the first and
+                    # s-maxage plus must-revalidate on the second. The shared
+                    # cache must honor both later directives. Four seconds gives
+                    # the immediate fresh HIT a margin for the live round trip.
+                    self.send_header("Cache-Control", "max-age=60")
+                    self.send_header("Cache-Control", "s-maxage=4, must-revalidate")
                 if "expabs" in self.path:
                     # Expires-only freshness (upstream_ttl ladder step 4): NO
                     # Cache-Control/CDN-CC/Surrogate-Control, so the fresh TTL is
