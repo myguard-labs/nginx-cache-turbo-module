@@ -265,8 +265,8 @@ Warm critical URLs ahead of an outage so there is a copy to fall back to.
 opens with an origin *error* status.** It replaces that error response before
 any byte of it reaches the client — for that path, no config is needed.
 
-A mid-body death is a *different* failure shape: the origin answers with a
-normal 200 and then dies partway through the body (headers already sent, body
+A mid-body death is a *different* failure shape: the origin has started a
+response and then dies partway through the body (headers already sent, body
 cut short). In production this module has **no reliable in-process signal**
 that this happened — a closed upstream connection, an unmet
 `Content-Length`, or a late-set connection error can each also mean "this is
@@ -283,8 +283,8 @@ declines rather than risk a client hang or a desynced connection when they
 don't match. And like the error-status rescue, it is pre-flush only: once a
 byte of the truncated body has gone out, the client already holds an
 unrecoverable partial response and there is no way to un-send it. In that
-pre-flush window the client-visible status stays whatever the origin sent
-(200) — headers were already serialized before the body filter can act, so
+pre-flush window the client-visible status stays whatever the origin sent —
+headers were already serialized before the body filter can act, so
 only the body would ever be replaced. This window closes on the first flushed
 buffer, which for a small/buffered response is typically the whole body at
 once.
