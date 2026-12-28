@@ -20,7 +20,7 @@ import pathlib
 import threading
 import time
 import zlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 from test_runtime_base import *
 from test_runtime_base import PORT_OFFSETS, MemcachedServer, Nginx, RedisServer
@@ -48,6 +48,7 @@ class _PlBackend:
         self.unchanged: collections.Counter[str] = collections.Counter()
         self.delay = 0.05
         self.lock = threading.Lock()
+        self.observer: Callable[[str, str, int], None] | None = None
         backend = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -58,16 +59,21 @@ class _PlBackend:
                 site = (self.headers.get("Host") or "").split(":")[0]
                 with backend.lock:
                     backend.hits.append((site, self.path))
-                    body = f"{tag}{len(backend.hits)}".encode("ascii")
+                    sequence = len(backend.hits)
+                    body = f"{tag}{sequence}".encode("ascii")
                     backend.now[site] += 1
                     backend.peak[site] = max(backend.peak[site],
                                              backend.now[site])
+                    if backend.observer is not None:
+                        backend.observer(site, "start", sequence)
                 time.sleep(backend.delay)
                 tagged = site in backend.etag
                 same = tagged and self.headers.get("If-None-Match") == '"t"'
                 with backend.lock:
                     backend.now[site] -= 1
                     backend.unchanged[site] += same
+                    if backend.observer is not None:
+                        backend.observer(site, "end", sequence)
                 self.send_response(304 if same
                                    else backend.status.get(site, 200))
                 if tagged:
@@ -89,6 +95,12 @@ class _PlBackend:
         self.thread = threading.Thread(target=self.server.serve_forever,
                                        daemon=True)
         self.thread.start()
+
+    def trace(self, site: str, event: str) -> None:
+        if self.observer is not None:
+            with self.lock:
+                if self.observer is not None:
+                    self.observer(site, event, 0)
 
     def count(self, site: str) -> int:
         return sum(1 for host, _ in list(self.hits) if host == site)
@@ -139,7 +151,9 @@ class _PlNode:
         to wait for before the count."""
         barrier = threading.Barrier(_PL_CROWD)
         before = self.a.count(site), self.b.count(site)
+        self.a.trace(site, "before-reset")
         self.a.peak[site] = self.b.peak[site] = 0
+        self.a.trace(site, "after-reset")
 
         def one(_: int):
             barrier.wait()
@@ -147,11 +161,13 @@ class _PlNode:
 
         with concurrent.futures.ThreadPoolExecutor(_PL_CROWD) as pool:
             answers = list(pool.map(one, range(_PL_CROWD)))
+        self.a.trace(site, "clients-joined")
         deadline = time.monotonic() + 10
         while (self.a.count(site) + self.b.count(site) - sum(before) < want
                and time.monotonic() < deadline):
             time.sleep(0.02)
         time.sleep(0.3)         # for a fetch too many, and to store the page
+        self.a.trace(site, "crowd-return")
         return (self.a.count(site) - before[0], self.b.count(site) - before[1],
                 answers)
 

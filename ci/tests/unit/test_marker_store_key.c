@@ -108,6 +108,19 @@ main(void)
     CHECK(memcmp(ngx_test_shm_blob, ngx_test_l2_blob,
                  sizeof(ngx_test_shm_blob)) == 0,
           "successful L1/L2 marker blobs must remain byte-identical");
+    {
+        ngx_http_cache_turbo_blob_hdr_t  marker_header;
+
+        memcpy(&marker_header, ngx_test_shm_blob, sizeof(marker_header));
+        CHECK(marker_header.status == NGX_HTTP_OK,
+              "successful marker header status must remain 200");
+        CHECK(marker_header.body_len == 2,
+              "successful marker header body length must remain two bytes");
+        CHECK(marker_header.fresh_ttl == 37,
+              "successful marker header fresh TTL must remain 37");
+        CHECK(marker_header.stale_ttl == 91,
+              "successful marker header stale TTL must remain 91");
+    }
     CHECK(ngx_test_shm_blob[NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE] == 0x35
           && ngx_test_shm_blob[NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE + 1] == 0x4a,
           "successful marker body bytes must remain [bits][generation]");
