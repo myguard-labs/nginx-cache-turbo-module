@@ -907,7 +907,10 @@ secondary *variant* key; later requests read the marker and resolve straight to
 their variant. The base slot stays empty for varied URLs, so a node that hasn't
 learned the `Vary` yet simply misses to origin — it never serves the wrong
 variant. With Redis or memcached configured, a cold/evicted L1 marker can
-fetch the shared L2 marker to recover an already-known variant. A warm L1
+fetch the shared L2 marker to recover an already-known variant and repair its
+local marker. Publishing a marker with a newly cached variant uses `gets` and
+`cas` or `add` on memcached so an older generation cannot overwrite a newer
+one. Leave CAS enabled on the memcached server for marker refreshes. A warm L1
 marker normally resolves directly. With `cache_turbo_vary_marker_revalidate`
 enabled, an eligible marker at least that many seconds old triggers an L2
 marker `GET` before the L1 serve. Requests answered from a fresh L1 object share

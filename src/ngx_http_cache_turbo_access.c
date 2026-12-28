@@ -2603,9 +2603,8 @@ ngx_http_cache_turbo_access_l2_marker_get(ngx_http_request_t *r,
 
 
 /* Commit a marker resolution obtained from L2.  Deriving the variant key is
- * request correctness and remains fail-closed.  Replicating the marker back
- * into L1/L2 is only a best-effort self-heal after that key is resolved: a
- * digest failure there must not discard an otherwise serveable L2 hit. */
+ * required. Repairing L1 is best-effort after that key is resolved. Writing
+ * the fetched marker back to L2 could undo a purge since the read. */
 static ngx_int_t
 ngx_http_cache_turbo_access_l2_marker_resolve(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
@@ -2631,7 +2630,7 @@ ngx_http_cache_turbo_access_l2_marker_resolve(ngx_http_request_t *r,
     ctx->vary_marker_l2_bits = bits;
     ctx->vary_marker_l2_gen = gen;
 
-    rc = ngx_http_cache_turbo_marker_store(r, clcf, z, &ctx->cache_key, bits,
+    rc = ngx_http_cache_turbo_marker_store(NULL, clcf, z, &ctx->cache_key, bits,
              gen, rem_fresh > 0 ? rem_fresh : 1, rem_stale);
 
     if (rc == NGX_ABORT) {
@@ -2834,7 +2833,7 @@ ngx_http_cache_turbo_access_l2_marker_consume(ngx_http_request_t *r,
             rem_stale = (time_t) bh.stale_ttl - age;
 
             if (rem_stale > 0) {
-                /* Self-heal L1 (+ refresh L2): the next request on THIS node
+                /* Self-heal L1: the next request on THIS node
                  * resolves from the (node-local, by-design) L1 marker without
                  * paying this L2 GET again. rem_fresh may be <=0 (the marker
                  * itself is past its fresh TTL but still within its stale

@@ -1,5 +1,8 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Bugfix: reading a shared auto-Vary marker now repairs only the local
+       cache. A variant store preserves a newer purge generation in memcached.
+
     *) Feature: a nested block can switch off cache_turbo_require_header,
        cache_turbo_key_cookie, cache_turbo_normalize_strip, cache_turbo_vary_ignore
        and cache_turbo_redis with "off" as the only value. Before, "off" was read as

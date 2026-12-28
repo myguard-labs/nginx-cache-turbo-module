@@ -8,6 +8,7 @@ ADMIN_SRC="$SRC_DIR/ngx_http_cache_turbo_admin.c"
 MC_SRC="$SRC_DIR/ngx_http_cache_turbo_memcached.c"
 REDIS_SRC="$SRC_DIR/ngx_http_cache_turbo_redis.c"
 PURGE_SRC="$SRC_DIR/ngx_http_cache_turbo_purge.c"
+SHM_SRC="$SRC_DIR/ngx_http_cache_turbo_shm.c"
 HDR_SRC="$SRC_DIR/ngx_http_cache_turbo_module.h"
 HDR_INT="$SRC_DIR/ngx_http_cache_turbo_internal.h"
 OUT="$DIR/generated_error_helpers.inc"
@@ -215,6 +216,18 @@ extract_l2env_defines() {
 	printf '\n'
 	extract_function "$MC_SRC" 'static ngx_int_t' ngx_http_cache_turbo_memcached_set
 	printf '\n#undef NGX_HTTP_CACHE_TURBO_TEST_FAULTS\n#pragma GCC diagnostic pop\n'
+	extract_function "$SHM_SRC" 'ngx_uint_t' ngx_http_cache_turbo_marker_gen_newer
+	printf '\n'
+	extract_function "$MC_SRC" 'static ngx_uint_t' ngx_http_cache_turbo_mc_marker_newer
+	printf '\n'
+	extract_function "$MC_SRC" 'static ngx_int_t' ngx_http_cache_turbo_mc_cas_token
+	printf '\n'
+	extract_function "$MC_SRC" 'static void' ngx_http_cache_turbo_mc_store_marker
+	printf '\n#undef ngx_log_error\n#define ngx_log_error ngx_test_marker_log_error\n'
+	extract_function "$MC_SRC" 'static void' ngx_http_cache_turbo_mc_read_marker
+	printf '\n#undef ngx_log_error\n#define ngx_log_error ngx_test_log_error\n'
+	extract_function "$MC_SRC" 'ngx_int_t' ngx_http_cache_turbo_memcached_set_marker
+	printf '\n'
 	printf '#line 1 "%s"\n' "$DIR/test_error_helpers.c"
 } >"$OUT"
 
@@ -242,6 +255,12 @@ for symbol in \
 	ngx_http_cache_turbo_mc_get_finish \
 	ngx_http_cache_turbo_mc_op_fail \
 	ngx_http_cache_turbo_mc_l2_account \
+	ngx_http_cache_turbo_marker_gen_newer \
+	ngx_http_cache_turbo_mc_marker_newer \
+	ngx_http_cache_turbo_mc_cas_token \
+	ngx_http_cache_turbo_mc_store_marker \
+	ngx_http_cache_turbo_mc_read_marker \
+	ngx_http_cache_turbo_memcached_set_marker \
 	ngx_http_cache_turbo_redis_backoff_fail \
 	ngx_http_cache_turbo_redis_read_drain \
 	ngx_http_cache_turbo_redis_fill \

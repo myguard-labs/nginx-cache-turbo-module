@@ -46,6 +46,11 @@ typedef struct {
         u_char *blob, size_t blob_len, time_t ttl, time_t retain_ttl);
 } ngx_cache_turbo_backend_t;
 
+extern ngx_cache_turbo_backend_t ngx_http_cache_turbo_memcached_backend;
+ngx_int_t ngx_http_cache_turbo_memcached_set_marker(
+    ngx_http_cache_turbo_loc_conf_t *clcf, u_char *key, u_char *blob,
+    time_t retain_ttl);
+
 /* HG-FOR-HOST-ANOMALY: opaque vhost slot; the test only compares pointers. */
 typedef struct { int unused; } ngx_http_cache_turbo_vhost_slot_t;
 

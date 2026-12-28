@@ -6,6 +6,7 @@
 
 static int         failures;
 static ngx_int_t   l2_result;
+static ngx_uint_t  guarded_l2_calls;
 ngx_int_t          ngx_test_shm_result;
 ngx_uint_t         ngx_test_shm_calls;
 ngx_uint_t         ngx_test_shm_guard;
@@ -48,6 +49,19 @@ test_l2_set(ngx_http_request_t *r, ngx_http_cache_turbo_loc_conf_t *clcf,
     return l2_result;
 }
 
+ngx_cache_turbo_backend_t ngx_http_cache_turbo_memcached_backend = {
+    test_l2_set
+};
+
+ngx_int_t
+ngx_http_cache_turbo_memcached_set_marker(ngx_http_cache_turbo_loc_conf_t *clcf,
+    u_char *key, u_char *blob, time_t retain_ttl)
+{
+    guarded_l2_calls++;
+    return test_l2_set(NULL, clcf, key, blob, sizeof(ngx_test_l2_blob), 37,
+                       retain_ttl);
+}
+
 static void
 reset_case(void)
 {
@@ -56,6 +70,7 @@ reset_case(void)
     ngx_test_shm_calls = 0;
     ngx_test_shm_guard = 99;
     ngx_test_l2_calls = 0;
+    guarded_l2_calls = 0;
     memset(ngx_test_shm_key, 0, sizeof(ngx_test_shm_key));
     memset(ngx_test_l2_key, 0, sizeof(ngx_test_l2_key));
     memset(ngx_test_shm_blob, 0, sizeof(ngx_test_shm_blob));
@@ -206,6 +221,31 @@ main(void)
                                                 37, 91, 0);
     CHECK(rc == NGX_OK && ngx_test_shm_calls == 1 && ngx_test_l2_calls == 0,
           "a marker write without an L2 backend must stay in L1");
+
+    clcf.backend = &ngx_http_cache_turbo_memcached_backend;
+    reset_case();
+    rc = ngx_http_cache_turbo_marker_store(&request, &clcf, &zone, &base,
+                                            0x35, 0x4a, 37, 91);
+    CHECK(rc == NGX_OK && ngx_test_l2_calls == 1 && guarded_l2_calls == 1,
+          "an ordinary Memcached marker write must use the generation guard");
+    CHECK(memcmp(ngx_test_shm_blob, ngx_test_l2_blob,
+                 sizeof(ngx_test_shm_blob)) == 0,
+          "the Memcached marker must keep the same wire format");
+
+    reset_case();
+    l2_result = NGX_ERROR;
+    rc = ngx_http_cache_turbo_marker_store(&request, &clcf, &zone, &base,
+                                            0x35, 0x4a, 37, 91);
+    CHECK(rc == NGX_OK && ngx_test_l2_calls == 1 && guarded_l2_calls == 1,
+          "ordinary Memcached write-through remains best-effort");
+
+    reset_case();
+    l2_result = NGX_ERROR;
+    rc = ngx_http_cache_turbo_marker_store_key(&request, &clcf, &zone,
+                                                marker_key, 0x35, 0x4a,
+                                                37, 91, 0);
+    CHECK(rc == NGX_DECLINED && ngx_test_l2_calls == 1 && guarded_l2_calls == 0,
+          "Memcached PURGE must keep SET and report launch failure");
 
     (void) fprintf(stderr, "marker store ordering: %d failures\n", failures);
     return failures ? 1 : 0;

@@ -73,6 +73,7 @@ extern ngx_uint_t  ngx_test_warning_calls;
 extern ngx_uint_t  ngx_test_debug_calls;
 extern ngx_uint_t  ngx_test_warning_level;
 extern ngx_int_t   ngx_test_store_bits;
+extern ngx_uint_t  ngx_test_store_local_only;
 extern ngx_uint_t  ngx_test_store_gen;
 extern time_t      ngx_test_store_ttl;
 extern time_t      ngx_test_store_retain_ttl;
@@ -128,11 +129,11 @@ ngx_http_cache_turbo_marker_store(ngx_http_request_t *r,
     ngx_str_t *base, ngx_int_t bits, ngx_uint_t gen, time_t ttl,
     time_t retain_ttl)
 {
-    (void) r;
     (void) clcf;
     (void) z;
     (void) base;
     ngx_test_marker_store_calls++;
+    ngx_test_store_local_only = (r == NULL);
     ngx_test_store_bits = bits;
     ngx_test_store_gen = gen;
     ngx_test_store_ttl = ttl;

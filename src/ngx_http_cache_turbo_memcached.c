@@ -17,7 +17,7 @@
  *   - no AUTH/SELECT preamble, no TLS. An optional per-worker keepalive pool
  *     (keepalive=/keepalive_timeout=, off by default) reuses idle connections
  *     keyed by peer address, re-pooling only a boundary-clean reply; with
- *     keepalive=0 each op opens a connection, runs one command, and closes. L2
+ *     keepalive=0 each op opens and closes its own connection. L2
  *     is advisory, so a failed op just degrades to an L2 miss / lost
  *     write-through — never a request error.
  *   - SET (write-through, fire-and-forget): op->request == NULL.
@@ -30,6 +30,7 @@
  *   set <key> 0 <exptime> <bytes>\r\n<data>\r\n   ->  STORED\r\n
  *   get <key>\r\n   ->  VALUE <key> <flags> <bytes>\r\n<data>\r\nEND\r\n | END\r\n
  *   delete <key>\r\n   ->  DELETED\r\n | NOT_FOUND\r\n
+ *   gets <key> and cas/add <key> for conditional vary-marker writes.
  *
  * The L2 key is the same prefix+hex as Redis (ngx_http_cache_turbo_redis_key):
  * printable, no spaces/control chars, <=250 bytes — valid as a memcached key.
@@ -118,16 +119,22 @@ typedef struct {
     unsigned                          reason:3;
     unsigned                          incomplete_reply:1; /* log-only transport */
     unsigned                          accounted:1;
-    /* CT-STATS-OUTCOMES-L2: set at SET issue (memcached_set) only; see the
-     * redis op's twin field. */
+    /* CT-STATS-OUTCOMES-L2: set when a store is issued. */
     unsigned                          is_store:1;
+    unsigned                          is_add:1; /* conditional marker store */
+    unsigned                          is_cas:1; /* conditional marker store */
     ngx_http_cache_turbo_vhost_slot_t *vhost;
+
+    /* Guarded marker publication owns this payload across both commands. */
+    ngx_str_t                         marker;
+    time_t                            exptime;
 } ngx_http_cache_turbo_mc_op_t;
 
 
 static void ngx_http_cache_turbo_mc_write(ngx_event_t *wev);
 static void ngx_http_cache_turbo_mc_read_drain(ngx_event_t *rev);
 static void ngx_http_cache_turbo_mc_read_get(ngx_event_t *rev);
+static void ngx_http_cache_turbo_mc_read_marker(ngx_event_t *rev);
 static void ngx_http_cache_turbo_mc_op_done(ngx_http_cache_turbo_mc_op_t *op);
 static void ngx_http_cache_turbo_mc_l2_account(
     ngx_http_cache_turbo_mc_op_t *op);
@@ -704,6 +711,84 @@ ngx_http_cache_turbo_memcached_set(ngx_http_request_t *r,
 }
 
 
+/*
+ * Write the vary marker of a stored variant without lowering the purge
+ * generation in L2: a plain SET would put this node's generation over that of
+ * a PURGE it has not seen. `gets` reads the resident marker and its cas token,
+ * mc_read_marker() compares, and the marker then goes out as `cas`, or as `add`
+ * when there is none. A failed `gets`, a resident of a newer generation and a
+ * lost race all write nothing. Fire-and-forget with the launch contract of
+ * set(). blob is a marker blob: header plus [bits][generation].
+ */
+ngx_int_t
+ngx_http_cache_turbo_memcached_set_marker(
+    ngx_http_cache_turbo_loc_conf_t *clcf, u_char *key_hash, u_char *blob,
+    time_t retain_ttl)
+{
+    ngx_pool_t                    *pool;
+    ngx_buf_t                     *b;
+    ngx_http_cache_turbo_mc_op_t  *op;
+    u_char                        *p;
+    size_t                         blob_len = NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE
+                                              + 2;
+
+    if (!clcf->redis_enable || retain_ttl <= 0) {
+        return NGX_DECLINED;
+    }
+
+    op = ngx_http_cache_turbo_mc_op_create(clcf);
+    if (op == NULL) {
+        return NGX_ERROR;
+    }
+    pool = op->pool;
+
+    /* is_store stays 0 until the store itself is sent: a failed `gets` counts
+     * as a failed memcached command, not as a failed store. */
+    if (ngx_http_cache_turbo_mc_check_backoff(op, &clcf->redis_addr) != NGX_OK) {
+        ngx_destroy_pool(pool);
+        return NGX_ERROR;
+    }
+
+    ngx_memcpy(op->key_hash, key_hash, sizeof(op->key_hash));
+    /* An exptime above 30 days is an absolute time: see memcached_set(). */
+    op->exptime = retain_ttl > 60 * 60 * 24 * 30 ? ngx_time() + retain_ttl
+                                                 : retain_ttl;
+
+    op->rcap = 1024;                      /* a marker reply is far smaller */
+    op->rbuf = ngx_pnalloc(pool, op->rcap);
+    op->key.data = ngx_pnalloc(pool, clcf->redis_prefix.len + 64);
+    op->marker.len = NGX_HTTP_CACHE_TURBO_L2ENV_LEN + blob_len + 2;
+    op->marker.data = ngx_pnalloc(pool, op->marker.len);
+    if (op->rbuf == NULL || op->key.data == NULL || op->marker.data == NULL) {
+        ngx_destroy_pool(pool);
+        return NGX_ERROR;
+    }
+
+    op->key.len = ngx_http_cache_turbo_redis_key(&clcf->redis_prefix, key_hash,
+                                                 op->key.data);
+    p = ngx_http_cache_turbo_l2env_write(op->marker.data, key_hash);
+    p = ngx_cpymem(p, blob, blob_len);
+    *p++ = CR; *p = LF;
+
+    b = ngx_create_temp_buf(pool, sizeof("gets ") - 1 + op->key.len + 2);
+    if (b == NULL) {
+        ngx_destroy_pool(pool);
+        return NGX_ERROR;
+    }
+    b->last = ngx_sprintf(b->last, "gets %V\r\n", &op->key);
+    op->send = b;
+
+    if (ngx_http_cache_turbo_mc_connect_impl(op, &clcf->redis_addr,
+            ngx_http_cache_turbo_mc_read_marker, 1) != NGX_OK)
+    {
+        ngx_destroy_pool(pool);
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+
 /* Fire-and-forget a "delete <key>\r\n" for an already-built raw key. The key
  * bytes are copied into the op pool, so they need only be valid for this call. */
 static ngx_int_t
@@ -1162,23 +1247,20 @@ ngx_http_cache_turbo_mc_read_drain(ngx_event_t *rev)
         /* Poolable only when the reply is a recognized single-line ack AND the
          * server sent nothing past its CRLF (extra bytes => stream desync on the
          * next reuse). Any error/unknown reply keeps clean=0 -> conn closed. */
-        /* R4-3: dispatch on recv[0] before comparing. The three ack strings
-         * have distinct first bytes (S/D/N), so at most one ngx_strncmp runs
-         * instead of up to three. recv[0] is in bounds: the `lf == op->recv`
-         * guard above proves at least one byte precedes the LF.
-         * ⚠ The if/else shape is deliberate -- `ack` is the branch OUTCOME, not
-         * op->clean. Keying the log arm off op->clean would make this gate
-         * depend on the field being 0 on entry, and op->clean is also set on
-         * another path (:1210). This stays a pure function of THIS reply. */
+        /* R4-3: choose the status comparison by first byte and length. */
         ack = 0;
         word = 0;
 
         /* The ack must be the exact whole line ("STORED\r\n"), never a
          * prefix of a longer word: "STOREDX\r\n" reaches the classifier.
          * `word` marks an exact status word; `ack` additionally requires
-         * that the word answers THIS op: STORED acknowledges a SET only,
-         * DELETED and NOT_FOUND a DELETE only. The drain serves only SETs
-         * and DELETEs, so op->is_store names the op. */
+         * that the word answers THIS op: STORED acknowledges a store only,
+         * DELETED a DELETE only, NOT_FOUND a DELETE or a cas. The drain has
+         * exactly three senders (mc_set, mc_delete and mc_store_marker), so
+         * op->is_store with is_add and is_cas names the op. EXISTS and
+         * NOT_FOUND for a cas and NOT_STORED for an add mean that another
+         * writer was first: nothing was written, which is the answer the
+         * marker write asked for. */
         if (line == op->recv_len) {
             switch (op->recv[0]) {
             case 'S':
@@ -1192,10 +1274,20 @@ ngx_http_cache_turbo_mc_read_drain(ngx_event_t *rev)
                 ack = (word && !op->is_store);
                 break;
             case 'N':
+                if (line == sizeof("NOT_STORED\r\n") - 1) {
+                    word = (ngx_strncmp(op->recv, "NOT_STORED\r\n", line)
+                            == 0);
+                    ack = (word && op->is_add);
+                    break;
+                }
                 word = (line == sizeof("NOT_FOUND\r\n") - 1
                         && ngx_strncmp(op->recv, "NOT_FOUND\r\n", line) == 0);
-                ack = (word && !op->is_store);
+                ack = (word && (!op->is_store || op->is_cas));
                 break;
+            default:
+                word = (line == sizeof("EXISTS\r\n") - 1
+                        && ngx_strncmp(op->recv, "EXISTS\r\n", line) == 0);
+                ack = (word && op->is_cas);
             }
         }
 
@@ -1521,6 +1613,181 @@ ngx_http_cache_turbo_mc_read_get(ngx_event_t *rev)
         }
         return;
     }
+}
+
+
+/* Does the value of a `gets` reply hold a vary marker of a newer purge
+ * generation than the one to be written? Anything that is no marker of this
+ * key is not newer: the marker replaces it. */
+static ngx_uint_t
+ngx_http_cache_turbo_mc_marker_newer(ngx_http_cache_turbo_mc_op_t *op,
+    u_char *blob, size_t blob_len)
+{
+    ngx_http_cache_turbo_blob_hdr_t  bh;
+
+    if (ngx_http_cache_turbo_l2env_strip(op->key_hash, &blob, &blob_len)
+            != NGX_OK
+        || blob_len != NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE + 2
+        || ngx_http_cache_turbo_blob_validate(blob, blob_len, &bh, NULL, NULL,
+                                              NULL, NULL, NULL, 0) != NGX_OK
+        || bh.headers_len != 0 || bh.body_len != 2)
+    {
+        return 0;
+    }
+
+    /* The generation is the last byte before the CRLF of op->marker. */
+    return ngx_http_cache_turbo_marker_gen_newer(
+               blob[NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE + 1],
+               op->marker.data[op->marker.len - 3]);
+}
+
+
+/* The <cas> field of a VALUE line that mc_parse() accepted; `data` is the value
+ * behind it. NGX_ERROR: no such field, or not a decimal of 1 to 20 digits. */
+static ngx_int_t
+ngx_http_cache_turbo_mc_cas_token(ngx_http_cache_turbo_mc_op_t *op,
+    u_char *data, ngx_str_t *token)
+{
+    u_char      *p, *q, *end;
+    ngx_uint_t   i;
+
+    /* "VALUE <key> " is op->key by mc_parse(); skip <flags> and <bytes>. */
+    p = op->rbuf + sizeof("VALUE ") - 1 + op->key.len + 1;
+    end = data - 2;
+
+    for (i = 0; i < 2; i++) {
+        p = ngx_strlchr(p, end, ' ');
+        if (p == NULL) {
+            return NGX_ERROR;
+        }
+        p++;
+    }
+
+    if (p == end || end - p > 20) {
+        return NGX_ERROR;
+    }
+
+    for (q = p; q < end; q++) {
+        if (*q < '0' || *q > '9') {
+            return NGX_ERROR;
+        }
+    }
+
+    token->data = p;
+    token->len = (size_t) (end - p);
+    return NGX_OK;
+}
+
+
+/* Second half of a marker write: send the `cas` (or, with no token, the `add`)
+ * on the connection whose `gets` reply was read completely. */
+static void
+ngx_http_cache_turbo_mc_store_marker(ngx_http_cache_turbo_mc_op_t *op,
+    ngx_str_t *token)
+{
+    ngx_buf_t         *b;
+    ngx_connection_t  *c = op->peer.connection;
+
+    b = ngx_create_temp_buf(op->pool, sizeof("cas  0   \r\n") - 1 + op->key.len
+                                      + NGX_TIME_T_LEN + NGX_SIZE_T_LEN
+                                      + token->len + op->marker.len);
+    if (b == NULL) {
+        ngx_http_cache_turbo_mc_op_fail(op);
+        return;
+    }
+
+    if (token->len != 0) {
+        op->is_cas = 1;
+        b->last = ngx_sprintf(b->last, "cas %V 0 %T %uz %V\r\n", &op->key,
+                              op->exptime, op->marker.len - 2, token);
+    } else {
+        op->is_add = 1;
+        b->last = ngx_sprintf(b->last, "add %V 0 %T %uz\r\n", &op->key,
+                              op->exptime, op->marker.len - 2);
+    }
+    b->last = ngx_cpymem(b->last, op->marker.data, op->marker.len);
+
+    op->is_store = 1;
+    op->send = b;
+    op->read_handler = ngx_http_cache_turbo_mc_read_drain;
+    c->read->handler = ngx_http_cache_turbo_mc_read_drain;
+
+    /* The new command gets its own write deadline and then read deadline. */
+    if (c->read->timer_set) {
+        ngx_del_timer(c->read);
+    }
+    if (op->timeout) {
+        ngx_add_timer(c->write, op->timeout);
+    }
+
+    ngx_http_cache_turbo_mc_write(c->write);
+}
+
+
+/* `gets` reply of a marker write: compare, then store or stop. A reply that is
+ * not complete and well-formed ends the op with clean == 0, so its connection
+ * is closed and nothing is written. */
+static void
+ngx_http_cache_turbo_mc_read_marker(ngx_event_t *rev)
+{
+    u_char                        *blob;
+    size_t                         blob_len, consumed;
+    ngx_int_t                      rc;
+    ngx_str_t                      token;
+    ngx_connection_t              *c;
+    ngx_http_cache_turbo_mc_op_t  *op;
+
+    c = rev->data;
+    op = c->data;
+
+    if (rev->timedout) {
+        ngx_log_error(NGX_LOG_INFO, c->log, NGX_ETIMEDOUT,
+                      "cache_turbo: memcached marker read timed out");
+        ngx_http_cache_turbo_l2_reason(op,
+            NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT);
+        ngx_http_cache_turbo_mc_op_fail(op);
+        return;
+    }
+
+    do {
+        rc = ngx_http_cache_turbo_mc_fill(op, rev);
+        if (rc == NGX_AGAIN) {
+            return;
+        }
+        if (rc == NGX_ERROR) {
+            ngx_http_cache_turbo_mc_op_fail(op);
+            return;
+        }
+
+        rc = ngx_http_cache_turbo_mc_parse(op, &blob, &blob_len, &consumed);
+    } while (rc == NGX_AGAIN);
+
+    ngx_str_null(&token);
+
+    if (rc == NGX_OK) {
+        rc = ngx_http_cache_turbo_mc_cas_token(op, blob, &token);
+        if (rc == NGX_OK
+            && ngx_http_cache_turbo_mc_marker_newer(op, blob, blob_len))
+        {
+            ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, 0,
+                           "cache_turbo: memcached has a newer vary marker, "
+                           "not stored");
+            /* mc_parse() refuses bytes behind the reply: a reply boundary. */
+            op->clean = 1;
+            ngx_http_cache_turbo_mc_op_done(op);
+            return;
+        }
+    }
+
+    if (rc == NGX_ERROR) {
+        ngx_http_cache_turbo_l2_reason(op,
+            ngx_http_cache_turbo_mc_error_reason(op->rbuf, op->rlen));
+        ngx_http_cache_turbo_mc_op_fail(op);
+        return;
+    }
+
+    /* NGX_OK: replace that value. NGX_DECLINED: the key is absent, no token. */
+    ngx_http_cache_turbo_mc_store_marker(op, &token);
 }
 
 
