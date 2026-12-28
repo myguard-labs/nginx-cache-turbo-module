@@ -202,6 +202,39 @@ main(void)
     check_response(&request, NGX_HTTP_OK, "{\"purged\":7}\n",
                    "complete two-tier purge must send HTTP 200");
 
+    /* A walk that consumed no page never started, so L2 is unavailable. */
+    reset_request(&request, &pool);
+    l1_result = NGX_OK;
+    l1_purged = 3;
+    l2_result = NGX_DONE;
+    rc = ngx_http_cache_turbo_admin_purge_dispatch(&request, &clcf, &zone);
+    CHECK(rc == NGX_DONE && request.send_calls == 0,
+          "zero-page fixture must park without a synchronous response");
+    walk = (ngx_http_cache_turbo_redis_walk_t) {
+        .status = NGX_ABORT, .pages = 0, .blocks = 0, .deadline = 0
+    };
+    rc = invoke_saved_callback(&request, &walk);
+    CHECK(rc == NGX_OK, "zero-page callback must send its response");
+    check_response(&request, NGX_HTTP_SERVICE_UNAVAILABLE,
+                   "{\"purged\":3,\"l2\":\"unavailable\","
+                   "\"reason\":\"page-cap\","
+                   "\"error\":\"l2 unavailable\",\"complete\":false}\n",
+                   "a walk that consumed no page must report unavailable");
+
+    /* Failure to allocate callback state returns 500 without owning the
+     * response and without asking the L2 backend to start a walk. */
+    reset_request(&request, &pool);
+    pool.used = sizeof(pool.storage);
+    l1_result = NGX_OK;
+    l1_purged = 5;
+    l2_result = NGX_DONE;
+    rc = ngx_http_cache_turbo_admin_purge_dispatch(&request, &clcf, &zone);
+    CHECK(rc == NGX_HTTP_INTERNAL_SERVER_ERROR,
+          "allpurge allocation failure must return HTTP 500");
+    CHECK(request.send_calls == 0,
+          "allocation failure must leave the response to the caller");
+    CHECK(l2_calls == 0, "allocation failure must not launch the L2 walk");
+
     /* No-L2 behavior is preserved: L1 residue reports the same synchronous
      * 500, while a complete L1 purge reaches the common synchronous 200. */
     clcf.backend = NULL;

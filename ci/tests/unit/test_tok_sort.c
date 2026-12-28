@@ -517,6 +517,13 @@ main(void)
         }
     }
 
+    checks++;
+    if (outstanding_allocs != 0) {
+        failures++;
+        (void) fprintf(stderr,
+                       "✗ token sort leaked comparison storage\n");
+    }
+
     printf("test_tok_sort: %d checks, %d failures\n", checks, failures);
 
     if (failures) {
