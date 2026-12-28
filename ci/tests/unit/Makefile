@@ -299,7 +299,7 @@ endif
 
 clean:
 	@rm -f $(HERE)/test_shm_state $(HERE)/test_shm_state.san $(HERE)/*.o $(GEN) $(SHM_SKIP_STAMP)
-	@rm -f $(HERE)/test_shm_state.tsan
+	@rm -f $(HERE)/test_shm_state.tsan $(HERE)/test_shm_state.san.gcno $(HERE)/test_shm_state.san.gcda
 	@rm -f $(HERE)/test_frame_scan $(HERE)/test_frame_scan.san $(HERE)/test_fetch_burst.san $(HERE)/test_fetch_head.san
 	@rm -f $(HERE)/test_mc_parse $(HERE)/test_mc_parse.san $(HERE)/test_crawl_lease.san $(HERE)/test_crawl_pace.san $(HERE)/test_crawl_read.san $(HERE)/test_crawl_read_nothr.san
 	@rm -f $(HERE)/test_sitemap.san $(HERE)/test_sitemap_gz.san $(SITEMAP_GEN) $(SITEMAP_GZ_GEN)

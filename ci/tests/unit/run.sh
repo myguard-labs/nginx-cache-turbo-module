@@ -403,9 +403,8 @@ NGINX_OBJS="${NGINX_OBJS:-$NGX_SRC/objs}"
 if [ -f "$NGINX_OBJS/ngx_auto_config.h" ]; then
     echo "--- shm node state machine (ASan/UBSan) ---"
     if [ "${COVERAGE:-0}" = 1 ]; then
-        # The ordinary and instrumented builds intentionally share target
-        # names. Force fresh objects so a prior non-coverage run cannot make
-        # this coverage pass silently reuse uninstrumented shm objects.
+        # Clear old build products and stale SHM coverage files before
+        # the instrumented build. Earlier unit profiles survive clean.
         make -C "$DIR" --no-print-directory clean
     fi
     make -C "$DIR" --no-print-directory check \
