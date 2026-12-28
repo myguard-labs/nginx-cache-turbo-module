@@ -37,7 +37,6 @@ ngx_uint_t                 ngx_process;
 ngx_uint_t                 ngx_exiting;
 sig_atomic_t               ngx_quit;
 sig_atomic_t               ngx_terminate;
-ngx_queue_t                ngx_posted_events;
 ngx_rbtree_t               ngx_event_timer_rbtree;
 static ngx_rbtree_node_t   test_timer_sentinel;
 ngx_module_t               ngx_http_module;
@@ -126,14 +125,16 @@ static ngx_http_cache_turbo_warm_sitemap_t test_sm;
 static ngx_inline void
 run_posted(void)
 {
-    ngx_queue_t  *q;
-    ngx_event_t  *ev;
+    ngx_event_process_posted(&test_cycle, &ngx_posted_events);
+}
 
-    while (!ngx_queue_empty(&ngx_posted_events)) {
-        q = ngx_queue_head(&ngx_posted_events);
-        ev = ngx_queue_data(q, ngx_event_t, queue);
-        ngx_delete_posted_event(ev);
-        ev->handler(ev);
+
+static ngx_inline void
+run_posted_next(void)
+{
+    while (!ngx_queue_empty(&ngx_posted_next_events)) {
+        ngx_event_move_posted_next(&test_cycle);
+        run_posted();
     }
 }
 

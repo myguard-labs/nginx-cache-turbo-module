@@ -138,6 +138,8 @@ UNIT_NGX_INCS = $(shell sed -n '/^ALL_INCS/,/^$$/p' $(NGINX_OBJS)/Makefile \
                     | tr -d '\\' | sed 's/^ALL_INCS *=//')
 UNIT_NGX_CORE = $(addprefix $(NGINX_SRC)/,core/ngx_rbtree.c \
                     core/ngx_palloc.c core/ngx_array.c os/unix/ngx_alloc.c)
+UNIT_CRAWL_CORE = $(UNIT_NGX_CORE) $(NGINX_SRC)/event/ngx_event_posted.c \
+                  $(REPO)/src/ngx_http_cache_turbo_sitemap.c
 UNIT_NGX_CC   = cd $(UNIT_NGX_ROOT) && $(CC) -O1 -g -Wall -Wextra -Werror \
                     -Wno-unused-parameter $(SAN) $(UNIT_NGX_INCS)
 
@@ -148,15 +150,20 @@ unit-ngx-tree:
 
 check-crawl-lease: unit-ngx-tree
 	@$(UNIT_NGX_CC) -o $(HERE)/test_crawl_lease.san \
-	    $(HERE)/test_crawl_lease.c $(UNIT_NGX_CORE)
+	    $(HERE)/test_crawl_lease.c $(UNIT_CRAWL_CORE)
 	@ASAN_OPTIONS=detect_leaks=1 $(HERE)/test_crawl_lease.san
 
 # CT-CRAWL-RATE-MINUSES: the request rate all crawls share, on a simulated
 # clock, and the mark of its page requests; ngx_string.c reads the page URLs.
+# Use the same gzip feature guard as the test and the linked inflate helper.
 check-crawl-pace: unit-ngx-tree
-	@$(UNIT_NGX_CC) -o $(HERE)/test_crawl_pace.san \
-	    $(HERE)/test_crawl_pace.c $(UNIT_NGX_CORE) \
-	    $(NGINX_SRC)/core/ngx_string.c $(NGINX_SRC)/core/ngx_list.c
+	@libz=$$(printf '%s\n' '#if (NGX_HTTP_CACHE_TURBO_GUNZIP)' '-lz' '#endif' \
+	    | ($(UNIT_NGX_CC) -E -P -x c -imacros ngx_config.h \
+	        -imacros $(REPO)/src/ngx_http_cache_turbo_sitemap.h -)) && \
+	    $(UNIT_NGX_CC) -o $(HERE)/test_crawl_pace.san \
+	    $(HERE)/test_crawl_pace.c $(UNIT_CRAWL_CORE) \
+	    $(REPO)/src/ngx_http_cache_turbo_sitemap_gz.c \
+	    $(NGINX_SRC)/core/ngx_string.c $(NGINX_SRC)/core/ngx_list.c $$libz
 	@ASAN_OPTIONS=detect_leaks=1 $(HERE)/test_crawl_pace.san
 
 # WS-PATH-READ-OFF-LOOP: the path-form read through the aio thread pool;
@@ -166,12 +173,12 @@ check-crawl-read: check-crawl-read-thr check-crawl-read-nothr
 
 check-crawl-read-thr: unit-ngx-tree
 	@$(UNIT_NGX_CC) -o $(HERE)/test_crawl_read.san $(HERE)/test_crawl_read.c \
-	    $(UNIT_NGX_CORE) $(NGINX_SRC)/core/ngx_string.c
+	    $(UNIT_CRAWL_CORE) $(NGINX_SRC)/core/ngx_string.c
 	@ASAN_OPTIONS=detect_leaks=1 $(HERE)/test_crawl_read.san
 
 check-crawl-read-nothr: unit-ngx-tree
 	@$(UNIT_NGX_CC) -DNGX_THREADS=0 -o $(HERE)/test_crawl_read_nothr.san \
-	    $(HERE)/test_crawl_read.c $(UNIT_NGX_CORE) \
+	    $(HERE)/test_crawl_read.c $(UNIT_CRAWL_CORE) \
 	    $(NGINX_SRC)/core/ngx_string.c
 	@ASAN_OPTIONS=detect_leaks=1 $(HERE)/test_crawl_read_nothr.san
 

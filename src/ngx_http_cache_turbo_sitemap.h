@@ -120,6 +120,7 @@
 #define NGX_HTTP_CACHE_TURBO_SITEMAP_GZ_TOO_LARGE 6
 #define NGX_HTTP_CACHE_TURBO_SITEMAP_GZ_BAD       7
 #define NGX_HTTP_CACHE_TURBO_SITEMAP_GZ_NO_ZLIB   8
+#define NGX_HTTP_CACHE_TURBO_SITEMAP_MORE         9  /* scan step pending */
 
 /*
  * NGX_HTTP_CACHE_TURBO_GUNZIP (for #if only): gzip sitemap support is
@@ -154,6 +155,48 @@ typedef struct {
     ngx_uint_t  drop_cap;      /* over SITEMAP_MAX_ENTRIES */
 } ngx_http_cache_turbo_sitemap_res_t;
 
+/* Call start once. Call step only when start or the preceding step
+ * returned MORE. The input and handler arguments must live until start or
+ * step returns a terminal result. Each step scans up to budget (> 0) bytes
+ * and may finish the XML construct at that boundary. No handler runs until
+ * the whole document has been validated. */
+typedef struct {
+    const u_char                           *buf;
+    const u_char                           *p;
+    const u_char                           *last;
+    const ngx_str_t                        *hosts;
+    ngx_uint_t                              nhosts;
+    ngx_http_cache_turbo_sitemap_loc_pt     handler;
+    void                                   *data;
+    ngx_http_cache_turbo_sitemap_res_t     *res;
+    ngx_uint_t                              phase;
+
+    /* Open elements. Preserve names for the three levels we match. */
+    ngx_uint_t                              depth;
+    ngx_uint_t                              after;
+    ngx_uint_t                              in_entry;
+    const char                             *entry;
+    size_t                                  entry_len;
+    const u_char                           *name[3];
+    size_t                                  name_len[3];
+
+    /* Decode state of the current <loc>. */
+    size_t                                  n;
+    size_t                                  end;
+    ngx_uint_t                              ws;
+    ngx_uint_t                              bad_entity;
+    ngx_uint_t                              bad_bytes;
+    u_char                                  url[
+                                       NGX_HTTP_CACHE_TURBO_SITEMAP_MAX_URL];
+} ngx_http_cache_turbo_sitemap_ctx_t;
+
+ngx_int_t ngx_http_cache_turbo_sitemap_start(
+    ngx_http_cache_turbo_sitemap_ctx_t *sc, const u_char *buf, size_t len,
+    const ngx_str_t *hosts, ngx_uint_t nhosts,
+    ngx_http_cache_turbo_sitemap_loc_pt handler, void *ctx,
+    ngx_http_cache_turbo_sitemap_res_t *res);
+ngx_int_t ngx_http_cache_turbo_sitemap_step(
+    ngx_http_cache_turbo_sitemap_ctx_t *sc, size_t budget);
 ngx_int_t ngx_http_cache_turbo_sitemap_parse(const u_char *buf, size_t len,
     const ngx_str_t *host, ngx_http_cache_turbo_sitemap_loc_pt handler,
     void *ctx, ngx_http_cache_turbo_sitemap_res_t *res);

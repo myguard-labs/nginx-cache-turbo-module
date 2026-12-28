@@ -23,7 +23,9 @@
  *   make -C ci/tests/unit check-crawl-lease   (needs a configured nginx tree)
  */
 
+#define ngx_http_cache_turbo_sitemap_parse_hosts  test_sitemap_parse_hosts
 #include "../../../src/ngx_http_cache_turbo_crawl.c"
+#undef ngx_http_cache_turbo_sitemap_parse_hosts
 #include "crawl_test_stubs.h"
 
 #include <stdio.h>
@@ -89,7 +91,7 @@ static ngx_uint_t  abort_sitemap_parse;
 
 
 ngx_int_t
-ngx_http_cache_turbo_sitemap_parse_hosts(const u_char *buf, size_t len,
+test_sitemap_parse_hosts(const u_char *buf, size_t len,
     const ngx_str_t *hosts, ngx_uint_t nhosts,
     ngx_http_cache_turbo_sitemap_loc_pt handler, void *ctx,
     ngx_http_cache_turbo_sitemap_res_t *res)
@@ -213,6 +215,7 @@ setup(const char *name, time_t interval)
     ngx_rbtree_init(&ngx_event_timer_rbtree, &test_timer_sentinel,
                     ngx_rbtree_insert_timer_value);
     ngx_queue_init(&ngx_posted_events);
+    ngx_queue_init(&ngx_posted_next_events);
 
     test_time.sec = 1000000;
     ngx_current_msec = 5000;

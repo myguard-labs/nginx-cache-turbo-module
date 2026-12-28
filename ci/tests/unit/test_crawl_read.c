@@ -61,7 +61,31 @@ void test_free(void *p);
 #define malloc       test_malloc
 #define free         test_free
 
+#include "../../../src/ngx_http_cache_turbo_sitemap.h"
+
+static ngx_int_t test_sitemap_start(ngx_http_cache_turbo_sitemap_ctx_t *sc,
+    const u_char *buf, size_t len, const ngx_str_t *hosts, ngx_uint_t nhosts,
+    ngx_http_cache_turbo_sitemap_loc_pt handler, void *ctx,
+    ngx_http_cache_turbo_sitemap_res_t *res);
+static ngx_int_t test_sitemap_parse_hosts(const u_char *buf, size_t len,
+    const ngx_str_t *hosts, ngx_uint_t nhosts,
+    ngx_http_cache_turbo_sitemap_loc_pt handler, void *ctx,
+    ngx_http_cache_turbo_sitemap_res_t *res);
+
+#if (NGX_THREADS)
+static ngx_uint_t fail_parse_alloc;
+static void *test_crawl_pcalloc(ngx_pool_t *pool, size_t size);
+#define ngx_pcalloc  test_crawl_pcalloc
+#endif
+
+#define ngx_http_cache_turbo_sitemap_start  test_sitemap_start
+#define ngx_http_cache_turbo_sitemap_parse_hosts  test_sitemap_parse_hosts
 #include "../../../src/ngx_http_cache_turbo_crawl.c"
+#undef ngx_http_cache_turbo_sitemap_start
+#undef ngx_http_cache_turbo_sitemap_parse_hosts
+#if (NGX_THREADS)
+#undef ngx_pcalloc
+#endif
 
 #undef malloc
 #undef free
@@ -83,6 +107,22 @@ void test_free(void *p);
 #define TEST_NLOGS     32
 
 #define TEST_MAX       NGX_HTTP_CACHE_TURBO_SITEMAP_MAX_INPUT
+
+
+#if (NGX_THREADS)
+static void *
+test_crawl_pcalloc(ngx_pool_t *pool, size_t size)
+{
+    if (fail_parse_alloc
+        && size == sizeof(ngx_http_cache_turbo_crawl_parse_t))
+    {
+        fail_parse_alloc = 0;
+        return NULL;
+    }
+
+    return ngx_pcalloc(pool, size);
+}
+#endif
 
 
 
@@ -238,8 +278,8 @@ pool_large_has(ngx_pool_t *pool, void *buf)
 }
 
 
-ngx_int_t
-ngx_http_cache_turbo_sitemap_parse_hosts(const u_char *buf, size_t len,
+static ngx_int_t
+test_sitemap_parse_hosts(const u_char *buf, size_t len,
     const ngx_str_t *hosts, ngx_uint_t nhosts,
     ngx_http_cache_turbo_sitemap_loc_pt handler, void *ctx,
     ngx_http_cache_turbo_sitemap_res_t *res)
@@ -258,10 +298,23 @@ ngx_http_cache_turbo_sitemap_parse_hosts(const u_char *buf, size_t len,
     CHECK(nhosts == 1 && hosts[0].len == test_host.len,
           "parse: not the unit's allowed hosts");
 
+    ngx_memzero(res, sizeof(*res));
     res->kind = NGX_HTTP_CACHE_TURBO_SITEMAP_URLSET;
     res->kept = 0;
 
     return NGX_HTTP_CACHE_TURBO_SITEMAP_OK;
+}
+
+
+static ngx_int_t
+test_sitemap_start(ngx_http_cache_turbo_sitemap_ctx_t *sc, const u_char *buf,
+    size_t len, const ngx_str_t *hosts, ngx_uint_t nhosts,
+    ngx_http_cache_turbo_sitemap_loc_pt handler, void *ctx,
+    ngx_http_cache_turbo_sitemap_res_t *res)
+{
+    (void) test_sitemap_parse_hosts(buf, len, hosts, nhosts, handler, ctx, res);
+    return ngx_http_cache_turbo_sitemap_start(sc, buf, len, hosts, nhosts,
+                                              handler, ctx, res);
 }
 
 
@@ -722,8 +775,11 @@ fixture_pattern(const char *name)
         }
 
         for (i = 0; i < TEST_MAX; i++) {
-            max_pattern[i] = (u_char) (i % 251 + 1);
+            max_pattern[i] = (i % 2 == 0) ? ' ' : '\n';
         }
+        ngx_memcpy(max_pattern, "<urlset>", sizeof("<urlset>") - 1);
+        ngx_memcpy(max_pattern + TEST_MAX - (sizeof("</urlset>") - 1),
+                   "</urlset>", sizeof("</urlset>") - 1);
     }
 
     (void) snprintf(path, sizeof(path), "%s/%s", test_dir, name);
@@ -846,6 +902,7 @@ counters_reset(void)
 #if (NGX_THREADS)
     posted_task = NULL;
     task_allocs = task_posts = task_alloc_fail = 0;
+    fail_parse_alloc = 0;
     post_rc = NGX_OK;
 #endif
 }
@@ -862,6 +919,7 @@ setup_path(const char *name, ngx_uint_t threaded, test_fixture_e fx)
     ngx_rbtree_init(&ngx_event_timer_rbtree, &test_timer_sentinel,
                     ngx_rbtree_insert_timer_value);
     ngx_queue_init(&ngx_posted_events);
+    ngx_queue_init(&ngx_posted_next_events);
 
     test_time.sec = 1000000;
     ngx_current_msec = 5000;
@@ -1068,6 +1126,12 @@ test_boundary(const char *name, ngx_uint_t threaded, test_fixture_e fx)
         run_task();
         check_thread_alloc();
         complete_task();
+    }
+#endif
+
+    run_posted_next();
+#if (TEST_THREADED)
+    if (threaded) {
         check_thread_parsed();
     }
 #endif
@@ -1083,6 +1147,59 @@ test_boundary(const char *name, ngx_uint_t threaded, test_fixture_e fx)
 
 
 /* ---- error: refusals, thread and inline -------------------------------- */
+
+#if (TEST_THREADED)
+static void
+test_stop_during_parse(ngx_uint_t exiting)
+{
+    setup_path(exiting ? "exit_during_parse" : "stop_during_parse", 1, FX_MAX);
+    (void) start_crawl();
+    run_task();
+    complete_task();
+
+    CHECK(parse_calls == 1 && parse_equal && parse_buf == alloc_ptr,
+          "large parse did not start with the thread's buffer");
+    CHECK(buf_frees == 0 && !ngx_queue_empty(&ngx_posted_next_events),
+          "large parse did not retain the thread's buffer across turns");
+
+    if (exiting) {
+        ngx_exiting = 1;
+        run_posted_next();
+        CHECK(ended_with("aborted"), "parse ran to completion during exit");
+        CHECK(!test_unit.timer.timer_set, "exiting parse rearmed a timer");
+
+    } else {
+        ngx_http_cache_turbo_crawl_unit_stop(&test_unit, "superseded");
+        CHECK(ended_with("superseded"), "stopped parse did not end the crawl");
+    }
+
+    CHECK(ngx_queue_empty(&ngx_posted_next_events),
+          "stopped parse left a posted continuation");
+    CHECK(buf_frees == 1, "stopped parse did not free the thread's buffer");
+    teardown();
+}
+
+
+static void
+test_parse_context_alloc_fails(void)
+{
+    setup_path("parse_context_alloc_fails", 1, FX_MAX);
+    (void) start_crawl();
+    run_task();
+    check_thread_alloc();
+
+    fail_parse_alloc = 1;
+    complete_task();
+
+    CHECK(!fail_parse_alloc, "parse allocation fault was not reached");
+    CHECK(ended_with("nomem"), "failed parse allocation did not end nomem");
+    CHECK(parse_calls == 0 && ngx_queue_empty(&ngx_posted_next_events),
+          "failed parse allocation started a scan");
+    CHECK(buf_frees == 1, "failed parse allocation leaked the thread buffer");
+    teardown();
+}
+#endif
+
 
 typedef struct {
     const char      *name;
@@ -1489,6 +1606,9 @@ main(void)
 #if (TEST_THREADED)
     test_boundary("boundary_empty_thread", 1, FX_EMPTY);
     test_boundary("boundary_max_thread", 1, FX_MAX);
+    test_stop_during_parse(0);
+    test_stop_during_parse(1);
+    test_parse_context_alloc_fails();
 
     for (i = 0; i < sizeof(refusals) / sizeof(refusals[0]); i++) {
         test_refusal(&refusals[i], 1);
