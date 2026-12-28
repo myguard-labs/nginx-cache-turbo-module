@@ -33,33 +33,14 @@
      || (c) == '/' || (c) == '<' || (c) == '"' || (c) == '\'')
 
 
-typedef struct {
-    const ngx_str_t                       *hosts;
-    ngx_uint_t                             nhosts;
-    ngx_http_cache_turbo_sitemap_loc_pt    handler;
-    void                                  *data;
-    ngx_http_cache_turbo_sitemap_res_t    *res;
-    ngx_uint_t                             emit;
-
-    /* decode state of the current <loc> */
-    size_t                                 n;      /* bytes after the
-                                                      leading whitespace */
-    size_t                                 end;    /* n at the last
-                                                      non-whitespace byte */
-    ngx_uint_t                             ws;     /* whitespace after
-                                                      content */
-    ngx_uint_t                             bad_entity;
-    ngx_uint_t                             bad_bytes;
-
-    /* LAST member: an overrun runs into the stack redzone under ASan */
-    u_char                                 url[
-                                       NGX_HTTP_CACHE_TURBO_SITEMAP_MAX_URL];
-} ngx_http_cache_turbo_sitemap_ctx_t;
-
+enum {
+    NGX_HTTP_CACHE_TURBO_SM_DTD,
+    NGX_HTTP_CACHE_TURBO_SM_VALIDATE,
+    NGX_HTTP_CACHE_TURBO_SM_EMIT
+};
 
 static ngx_int_t ngx_http_cache_turbo_sitemap_scan(
-    ngx_http_cache_turbo_sitemap_ctx_t *ctx, const u_char *p,
-    const u_char *last);
+    ngx_http_cache_turbo_sitemap_ctx_t *ctx, const u_char *stop);
 static const u_char *ngx_http_cache_turbo_sitemap_loc(
     ngx_http_cache_turbo_sitemap_ctx_t *ctx, const u_char *p,
     const u_char *last);
@@ -74,7 +55,7 @@ static ngx_uint_t ngx_http_cache_turbo_sitemap_host_ok(const u_char *url,
 static ngx_uint_t ngx_http_cache_turbo_sitemap_host_in(const u_char *h,
     size_t len, const ngx_str_t *hosts, ngx_uint_t nhosts);
 static ngx_uint_t ngx_http_cache_turbo_sitemap_dtd(const u_char *p,
-    const u_char *last);
+    const u_char *stop, const u_char *last);
 static const u_char *ngx_http_cache_turbo_sitemap_find(const u_char *p,
     const u_char *last, const char *s, size_t n);
 static ngx_uint_t ngx_http_cache_turbo_sitemap_starts(const u_char *p,
@@ -103,9 +84,24 @@ ngx_http_cache_turbo_sitemap_parse_hosts(const u_char *buf, size_t len,
     ngx_http_cache_turbo_sitemap_res_t *res)
 {
     ngx_int_t                           rc;
-    const u_char                       *last;
     ngx_http_cache_turbo_sitemap_ctx_t  sc;
 
+    rc = ngx_http_cache_turbo_sitemap_start(&sc, buf, len, hosts, nhosts,
+                                            handler, ctx, res);
+    while (rc == NGX_HTTP_CACHE_TURBO_SITEMAP_MORE) {
+        rc = ngx_http_cache_turbo_sitemap_step(&sc, len);
+    }
+
+    return rc;
+}
+
+
+ngx_int_t
+ngx_http_cache_turbo_sitemap_start(ngx_http_cache_turbo_sitemap_ctx_t *sc,
+    const u_char *buf, size_t len, const ngx_str_t *hosts, ngx_uint_t nhosts,
+    ngx_http_cache_turbo_sitemap_loc_pt handler, void *ctx,
+    ngx_http_cache_turbo_sitemap_res_t *res)
+{
     res->kind = NGX_HTTP_CACHE_TURBO_SITEMAP_UNKNOWN;
     res->kept = 0;
     res->drop_host = 0;
@@ -123,68 +119,96 @@ ngx_http_cache_turbo_sitemap_parse_hosts(const u_char *buf, size_t len,
         return NGX_HTTP_CACHE_TURBO_SITEMAP_MALFORMED;
     }
 
-    last = buf + len;
+    sc->buf = buf;
+    sc->p = buf;
+    sc->last = buf + len;
+    sc->hosts = hosts;
+    sc->nhosts = nhosts;
+    sc->handler = handler;
+    sc->data = ctx;
+    sc->res = res;
+    sc->phase = NGX_HTTP_CACHE_TURBO_SM_DTD;
 
-    if (ngx_http_cache_turbo_sitemap_dtd(buf, last)) {
-        return NGX_HTTP_CACHE_TURBO_SITEMAP_DTD;
+    return NGX_HTTP_CACHE_TURBO_SITEMAP_MORE;
+}
+
+
+ngx_int_t
+ngx_http_cache_turbo_sitemap_step(ngx_http_cache_turbo_sitemap_ctx_t *sc,
+    size_t budget)
+{
+    ngx_int_t      rc;
+    const u_char  *stop;
+
+    stop = sc->last;
+    if ((size_t) (stop - sc->p) > budget) {
+        stop = sc->p + budget;
     }
 
-    sc.hosts = hosts;
-    sc.nhosts = nhosts;
-    sc.handler = handler;
-    sc.data = ctx;
-    sc.res = res;
-    sc.emit = 0;
+    if (sc->phase == NGX_HTTP_CACHE_TURBO_SM_DTD) {
+        if (ngx_http_cache_turbo_sitemap_dtd(sc->p, stop, sc->last)) {
+            return NGX_HTTP_CACHE_TURBO_SITEMAP_DTD;
+        }
 
-    rc = ngx_http_cache_turbo_sitemap_scan(&sc, buf, last);
-    if (rc != NGX_HTTP_CACHE_TURBO_SITEMAP_OK) {
-        return rc;
+        if (stop < sc->last) {
+            sc->p = stop;
+            return NGX_HTTP_CACHE_TURBO_SITEMAP_MORE;
+        }
+
+    } else {
+        rc = ngx_http_cache_turbo_sitemap_scan(sc, stop);
+        if (rc != NGX_HTTP_CACHE_TURBO_SITEMAP_OK
+            || sc->phase == NGX_HTTP_CACHE_TURBO_SM_EMIT)
+        {
+            return rc;
+        }
     }
 
-    sc.emit = 1;
+    /* Start the next pass at the first byte after the optional BOM. */
+    sc->phase++;
+    sc->p = sc->buf;
+    if (ngx_http_cache_turbo_sitemap_starts(sc->p, sc->last,
+                                           "\xEF\xBB\xBF", 3, 0))
+    {
+        sc->p += 3;
+    }
+    sc->depth = 0;
+    sc->after = 0;
+    sc->in_entry = 0;
 
-    return ngx_http_cache_turbo_sitemap_scan(&sc, buf, last);
+    return NGX_HTTP_CACHE_TURBO_SITEMAP_MORE;
 }
 
 
 /*
- * One pass over the document. `d` counts the open elements (the root is
- * depth 1); the names of the root, entry and entry-child levels are kept so
- * their closing tags can be matched, deeper levels are only counted.
+ * Resume a pass over the document. The names of the root, entry and
+ * entry-child levels are kept for matching their closing tags. Deeper
+ * levels are only counted.
  */
 static ngx_int_t
 ngx_http_cache_turbo_sitemap_scan(ngx_http_cache_turbo_sitemap_ctx_t *ctx,
-    const u_char *p, const u_char *last)
+    const u_char *stop)
 {
-    size_t         nl, nlen[3], elen;
+    size_t         nl;
     ngx_int_t      rc;
-    ngx_uint_t     d, after, in_entry, self;
-    const char    *entry;
-    const u_char  *e, *nm, *name[3];
+    ngx_uint_t     i, self;
+    const u_char  *e, *nm, *p, *last;
 
-    d = 0;
-    after = 0;
-    in_entry = 0;
-    entry = NULL;
-    elen = 0;
+    p = ctx->p;
+    last = ctx->last;
 
-    if (ngx_http_cache_turbo_sitemap_starts(p, last, "\xEF\xBB\xBF", 3, 0)) {
-        p += 3;
-    }
-
-    for ( ;; ) {
+    while (p < stop) {
 
         /* character data: only whitespace outside the root */
-        while (p < last && *p != '<') {
-            if (d == 0 && !NGX_HTTP_CACHE_TURBO_SM_WS(*p)) {
+        while (p < stop && *p != '<') {
+            if (ctx->depth == 0 && !NGX_HTTP_CACHE_TURBO_SM_WS(*p)) {
                 return NGX_HTTP_CACHE_TURBO_SITEMAP_MALFORMED;
             }
             p++;
         }
 
-        if (p == last) {
-            return (d == 0 && after) ? NGX_HTTP_CACHE_TURBO_SITEMAP_OK
-                                     : NGX_HTTP_CACHE_TURBO_SITEMAP_MALFORMED;
+        if (p == stop) {
+            break;
         }
 
         if (ngx_http_cache_turbo_sitemap_starts(p, last, "<!--", 4, 0)) {
@@ -197,7 +221,7 @@ ngx_http_cache_turbo_sitemap_scan(ngx_http_cache_turbo_sitemap_ctx_t *ctx,
         }
 
         if (ngx_http_cache_turbo_sitemap_starts(p, last, "<![CDATA[", 9, 0)) {
-            if (d == 0) {
+            if (ctx->depth == 0) {
                 return NGX_HTTP_CACHE_TURBO_SITEMAP_MALFORMED;
             }
             e = ngx_http_cache_turbo_sitemap_find(p + 9, last, "]]>", 3);
@@ -222,7 +246,7 @@ ngx_http_cache_turbo_sitemap_scan(ngx_http_cache_turbo_sitemap_ctx_t *ctx,
         }
 
         if (ngx_http_cache_turbo_sitemap_starts(p, last, "</", 2, 0)) {
-            if (d == 0) {
+            if (ctx->depth == 0) {
                 return NGX_HTTP_CACHE_TURBO_SITEMAP_MALFORMED;
             }
 
@@ -232,13 +256,14 @@ ngx_http_cache_turbo_sitemap_scan(ngx_http_cache_turbo_sitemap_ctx_t *ctx,
                 return NGX_HTTP_CACHE_TURBO_SITEMAP_MALFORMED;
             }
 
-            if (d <= 3
-                && (nl != nlen[d - 1]
+            if (ctx->depth <= 3) {
+                i = ctx->depth - 1;
+                if (nl != ctx->name_len[i]
                     || !ngx_http_cache_turbo_sitemap_starts(p, last,
-                                                (const char *) name[d - 1],
-                                                nl, 0)))
-            {
-                return NGX_HTTP_CACHE_TURBO_SITEMAP_MALFORMED;
+                                         (const char *) ctx->name[i], nl, 0))
+                {
+                    return NGX_HTTP_CACHE_TURBO_SITEMAP_MALFORMED;
+                }
             }
 
             for (p += nl; p < last && NGX_HTTP_CACHE_TURBO_SM_WS(*p); p++) {
@@ -251,8 +276,8 @@ ngx_http_cache_turbo_sitemap_scan(ngx_http_cache_turbo_sitemap_ctx_t *ctx,
 
             p++;
 
-            if (--d == 0) {
-                after = 1;
+            if (--ctx->depth == 0) {
+                ctx->after = 1;
             }
 
             continue;
@@ -260,7 +285,7 @@ ngx_http_cache_turbo_sitemap_scan(ngx_http_cache_turbo_sitemap_ctx_t *ctx,
 
         /* start tag */
 
-        if (after) {
+        if (ctx->after) {
             /* a second element outside the root */
             return NGX_HTTP_CACHE_TURBO_SITEMAP_MALFORMED;
         }
@@ -280,39 +305,39 @@ ngx_http_cache_turbo_sitemap_scan(ngx_http_cache_turbo_sitemap_ctx_t *ctx,
         self = (e[-1] == '/');
         p = e + 1;
 
-        if (d == 0) {
+        if (ctx->depth == 0) {
             if (nl == 6
                 && ngx_http_cache_turbo_sitemap_starts(nm, last, "urlset", 6,
                                                        0))
             {
                 ctx->res->kind = NGX_HTTP_CACHE_TURBO_SITEMAP_URLSET;
-                entry = "url";
-                elen = 3;
+                ctx->entry = "url";
+                ctx->entry_len = 3;
 
             } else if (nl == 12
                        && ngx_http_cache_turbo_sitemap_starts(nm, last,
                                                        "sitemapindex", 12, 0))
             {
                 ctx->res->kind = NGX_HTTP_CACHE_TURBO_SITEMAP_INDEX;
-                entry = "sitemap";
-                elen = 7;
+                ctx->entry = "sitemap";
+                ctx->entry_len = 7;
 
             } else {
                 return NGX_HTTP_CACHE_TURBO_SITEMAP_ROOT;
             }
 
             if (self) {
-                after = 1;
+                ctx->after = 1;
                 continue;
             }
 
-            name[0] = nm;
-            nlen[0] = nl;
-            d = 1;
+            ctx->name[0] = nm;
+            ctx->name_len[0] = nl;
+            ctx->depth = 1;
             continue;
         }
 
-        if (d == 2 && in_entry && nl == 3
+        if (ctx->depth == 2 && ctx->in_entry && nl == 3
             && ngx_http_cache_turbo_sitemap_starts(nm, last, "loc", 3, 0))
         {
             ctx->n = 0;
@@ -345,19 +370,29 @@ ngx_http_cache_turbo_sitemap_scan(ngx_http_cache_turbo_sitemap_ctx_t *ctx,
             continue;
         }
 
-        if (d == 1) {
-            in_entry = (nl == elen
-                        && ngx_http_cache_turbo_sitemap_starts(nm, last, entry,
-                                                               elen, 0));
+        if (ctx->depth == 1) {
+            ctx->in_entry =
+                (nl == ctx->entry_len
+                 && ngx_http_cache_turbo_sitemap_starts(nm, last, ctx->entry,
+                                                        ctx->entry_len, 0));
         }
 
-        if (d < 3) {
-            name[d] = nm;
-            nlen[d] = nl;
+        if (ctx->depth < 3) {
+            ctx->name[ctx->depth] = nm;
+            ctx->name_len[ctx->depth] = nl;
         }
 
-        d++;
+        ctx->depth++;
     }
+
+    if (p == last) {
+        return (ctx->depth == 0 && ctx->after)
+               ? NGX_HTTP_CACHE_TURBO_SITEMAP_OK
+               : NGX_HTTP_CACHE_TURBO_SITEMAP_MALFORMED;
+    }
+
+    ctx->p = p;
+    return NGX_HTTP_CACHE_TURBO_SITEMAP_MORE;
 }
 
 
@@ -456,7 +491,7 @@ ngx_http_cache_turbo_sitemap_finish(ngx_http_cache_turbo_sitemap_ctx_t *ctx)
     ngx_int_t                            rc;
     ngx_http_cache_turbo_sitemap_res_t  *res;
 
-    if (!ctx->emit) {
+    if (ctx->phase != NGX_HTTP_CACHE_TURBO_SM_EMIT) {
         return NGX_OK;
     }
 
@@ -746,9 +781,10 @@ ngx_http_cache_turbo_sitemap_host_in(const u_char *h, size_t len,
 
 /* "<!DOCTYPE" or "<!ENTITY", ASCII case-insensitive, anywhere. */
 static ngx_uint_t
-ngx_http_cache_turbo_sitemap_dtd(const u_char *p, const u_char *last)
+ngx_http_cache_turbo_sitemap_dtd(const u_char *p, const u_char *stop,
+    const u_char *last)
 {
-    for ( /* void */ ; p < last; p++) {
+    for ( /* void */ ; p < stop; p++) {
         if (*p == '<'
             && (ngx_http_cache_turbo_sitemap_starts(p, last, "<!doctype", 9, 1)
                 || ngx_http_cache_turbo_sitemap_starts(p, last, "<!entity", 8,

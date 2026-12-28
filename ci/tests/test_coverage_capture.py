@@ -5791,6 +5791,119 @@ def inactive_campaign(configured_campaign, monkeypatch):
     return c
 
 
+@pytest.fixture
+def presets_campaign(inactive_campaign):
+    c = inactive_campaign
+    plan = c["plan"]
+    profile = plan["profiles"][0]
+    source = c["root"] / "src/ngx_http_cache_turbo_presets.c"
+    source.write_text("const int presets[] = {1, 2};\n")
+    digest = capture._hash(source)
+    c["candidate"]["files"][str(source)] = digest
+    plan["inputs"].append({"path": str(source), "sha256": digest, "roles": ["tracked"]})
+    entry = copy.deepcopy(c["inactive_entries"][0])
+    output = c["configure_build"] / "presets.o"
+    entry.update(
+        source=str(source),
+        output=str(output),
+        notes=str(output.with_suffix(".gcno")),
+        counters=str(output.with_suffix(".gcda")),
+    )
+    entry["arguments"] = [
+        plan["tools"]["compiler"]["path"],
+        "--coverage",
+        "-c",
+        str(source),
+        "-o",
+        str(output),
+    ]
+    dependencies = entry["inactive_identity"]["dependencies"]
+    dependencies.pop(c["inactive_entries"][0]["source"])
+    dependencies[str(source)] = digest
+    profile["compiles"].append(entry)
+    profile["links"][0]["inputs"].append(str(output))
+    profile["links"][0]["arguments"].insert(-2, str(output))
+    c["inactive_entries"].append(entry)
+    c["presets"] = entry
+    return c
+
+
+def test_inactive_presets_complete_lifecycle(presets_campaign):
+    c = presets_campaign
+    c["begin"]()
+    c["configure"]()
+    c["complete"]()
+    capture.finish(c["run"])
+    entry = c["presets"]
+    profile = capture._json(c["run"] / "records/runtime.json")
+    retained = {i["path"] for i in profile["artifacts"]}
+    assert {entry["output"], entry["notes"]} <= retained
+    assert entry["counters"] not in retained
+    assert entry["source"] not in profile["records"]
+    assert Path(c["live_probe"]["counters"]).is_file()
+
+
+@pytest.mark.parametrize("change", ["source", "dependency", "preprocessing", "counter"])
+def test_inactive_presets_checkpoint_rejects_stale_evidence(
+    presets_campaign, tmp_path, change
+):
+    c = presets_campaign
+    c["prepare"]()
+    entry = c["presets"]
+    receipt = (
+        c["run"] / "records" / ("compile-" + capture._key(["runtime", entry]) + ".json")
+    )
+    proof = capture._json(receipt)["inactive"]
+    paths = {
+        "source": Path(entry["source"]),
+        "dependency": c["configure_build"] / "objs/ngx_auto_config.h",
+        "preprocessing": Path(proof["preprocessed"]["stdout"]),
+        "counter": Path(entry["counters"]),
+    }
+    path = paths[change]
+    before = path.read_bytes() if path.exists() else None
+    info = path.stat() if path.exists() else None
+    path.write_bytes(b"unexpected bytes")
+    if info:
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+    old_logs = set((c["run"] / "logs").iterdir())
+    with pytest.raises((ValueError, OSError)):
+        capture.checkpoint(c["run"], "runtime")
+    rejected = tmp_path / "rejected-presets-logs"
+    rejected.mkdir()
+    for log in set((c["run"] / "logs").iterdir()) - old_logs:
+        log.rename(rejected / log.name)
+    if before is None:
+        path.unlink()
+    else:
+        path.write_bytes(before)
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+    capture.checkpoint(c["run"], "runtime")
+    assert (c["run"] / "records/runtime.json").is_file()
+
+
+def test_inactive_presets_cannot_hide_report_source(presets_campaign):
+    c = presets_campaign
+    c["presets"]["report_sources"] = [c["presets"]["source"]]
+    with pytest.raises(ValueError, match="unsupported inactive"):
+        c["begin"]()
+
+
+def test_inactive_presets_requires_tracked_source(presets_campaign):
+    c = presets_campaign
+    item = next(i for i in c["plan"]["inputs"] if i["path"] == c["presets"]["source"])
+    item["roles"] = ["untracked"]
+    with pytest.raises(ValueError, match="independently inventoried source"):
+        c["begin"]()
+
+
+def test_inactive_presets_requires_independent_source_pin(presets_campaign):
+    c = presets_campaign
+    c["presets"]["inactive_identity"]["dependencies"][c["presets"]["source"]] = "0" * 64
+    with pytest.raises(ValueError, match="independently inventoried source"):
+        c["begin"]()
+
+
 def test_inactive_complete_lifecycle_keeps_census_and_live_production(
     inactive_campaign,
 ):

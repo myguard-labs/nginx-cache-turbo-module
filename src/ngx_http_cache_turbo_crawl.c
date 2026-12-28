@@ -54,6 +54,9 @@
 #define NGX_HTTP_CACHE_TURBO_CRAWL_MARK_LEN                                    \
     (2 * NGX_HTTP_CACHE_TURBO_CRAWL_MARK_BYTES)
 
+/* Ordinary sitemaps above one scan batch yield between batches. */
+#define NGX_HTTP_CACHE_TURBO_CRAWL_PARSE_BATCH  (128 * 1024)
+
 
 /* The shared lease record, slab-allocated once per fresh mapping. */
 typedef struct {
@@ -85,6 +88,8 @@ typedef struct {
 
 
 typedef struct ngx_http_cache_turbo_crawl_s  ngx_http_cache_turbo_crawl_t;
+typedef struct ngx_http_cache_turbo_crawl_parse_s
+    ngx_http_cache_turbo_crawl_parse_t;
 
 typedef struct {
     ngx_http_core_srv_conf_t             *cscf;
@@ -131,6 +136,7 @@ struct ngx_http_cache_turbo_crawl_s {
     ngx_http_cache_turbo_crawl_unit_t    *unit;
     ngx_event_t                           read;   /* posted: the first step
                                                    * of a path form */
+    ngx_http_cache_turbo_crawl_parse_t   *parse;  /* reused for large docs */
     ngx_queue_t                           turn;   /* in crawler->turns while
                                                    * waiting is set */
     ngx_msec_t                            started;
@@ -188,6 +194,15 @@ typedef struct {
 } ngx_http_cache_turbo_crawl_read_t;
 
 
+struct ngx_http_cache_turbo_crawl_parse_s {
+    ngx_event_t                          event;
+    ngx_http_cache_turbo_sitemap_ctx_t   scan;
+    ngx_http_cache_turbo_sitemap_res_t   res;
+    u_char                              *buf;   /* owned by crawl pool */
+    ngx_http_cache_turbo_crawl_read_t    *read;  /* file buffer stays here */
+};
+
+
 typedef struct {
     ngx_http_cache_turbo_crawl_zone_t    *zone;
     ngx_event_t                           beat;
@@ -207,6 +222,8 @@ static void ngx_http_cache_turbo_crawl_end(ngx_http_cache_turbo_crawl_t *crawl,
     const char *result);
 static void ngx_http_cache_turbo_crawl_stop_all(
     ngx_http_cache_turbo_crawler_t *crawler, const char *result);
+static void ngx_http_cache_turbo_crawl_parsed(
+    ngx_http_cache_turbo_crawl_t *crawl, ngx_int_t rc);
 
 
 /* The private zone tag: its address, never a value. */
@@ -1008,44 +1025,32 @@ ngx_http_cache_turbo_crawl_gunzip(ngx_http_cache_turbo_crawl_t *crawl,
 }
 
 
-/* The single parse entry point. Runs inside the fetch handler: the
- * collected body dies when that handler returns. name is the document, for
- * logs. A body that starts with the gzip magic is inflated first, whatever
- * its name (WS-GZIP); the inflated copy is freed once the kept URLs have
- * been copied into the crawl pool. */
-static ngx_int_t
-ngx_http_cache_turbo_crawl_parse(ngx_http_cache_turbo_crawl_t *crawl,
-    ngx_str_t *name, u_char *buf, size_t len)
+static void
+ngx_http_cache_turbo_crawl_parse_read_free(
+    ngx_http_cache_turbo_crawl_read_t *rd)
 {
-    u_char                              *gz;
-    ngx_int_t                            rc;
-    ngx_http_cache_turbo_crawl_unit_t   *unit;
-    ngx_http_cache_turbo_sitemap_res_t   res;
+    if (rd == NULL) {
+        return;
+    }
+
+    if (rd->pool != NULL) {
+        (void) ngx_pfree(rd->pool, rd->buf);
+
+    } else {
+        ngx_free(rd->buf);
+    }
+
+    rd->buf = NULL;
+}
+
+
+static ngx_int_t
+ngx_http_cache_turbo_crawl_parse_result(ngx_http_cache_turbo_crawl_t *crawl,
+    ngx_int_t rc, const ngx_http_cache_turbo_sitemap_res_t *res)
+{
+    ngx_http_cache_turbo_crawl_unit_t  *unit;
 
     unit = crawl->unit;
-    ngx_memzero(&res, sizeof(ngx_http_cache_turbo_sitemap_res_t));
-
-    gz = NULL;
-
-    if (ngx_http_cache_turbo_sitemap_is_gzip(buf, len)) {
-        rc = ngx_http_cache_turbo_crawl_gunzip(crawl, name, &buf, &len);
-        if (rc != NGX_HTTP_CACHE_TURBO_SITEMAP_OK) {
-            return rc;  /* already logged */
-        }
-        gz = buf;
-    }
-
-    crawl->res = &res;
-    rc = ngx_http_cache_turbo_sitemap_parse_hosts(buf, len, unit->hosts,
-                                                  unit->nhosts,
-                                                  ngx_http_cache_turbo_crawl_loc,
-                                                  crawl, &res);
-    crawl->res = NULL;
-
-    if (gz != NULL) {
-        /* the kept URLs are already copied into the crawl pool */
-        (void) ngx_pfree(crawl->pool, gz);
-    }
 
     if (rc == NGX_HTTP_CACHE_TURBO_SITEMAP_ABORTED) {
         ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
@@ -1058,22 +1063,147 @@ ngx_http_cache_turbo_crawl_parse(ngx_http_cache_turbo_crawl_t *crawl,
     if (rc != NGX_HTTP_CACHE_TURBO_SITEMAP_OK) {
         ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
                       "cache_turbo: warm sitemap \"%V\" of server \"%V\" "
-                      "refused: %s", name, &unit->cscf->server_name,
+                      "refused: %s", &crawl->doc, &unit->cscf->server_name,
                       ngx_http_cache_turbo_crawl_refusal(rc));
         return rc;
     }
 
-    crawl->dropped_doc += res.drop_host + res.drop_entity + res.drop_bytes
-                          + res.drop_long + res.drop_cap;
+    crawl->dropped_doc += res->drop_host + res->drop_entity + res->drop_bytes
+                          + res->drop_long + res->drop_cap;
 
-    if (crawl->in_child && res.kind == NGX_HTTP_CACHE_TURBO_SITEMAP_INDEX) {
+    if (crawl->in_child && res->kind == NGX_HTTP_CACHE_TURBO_SITEMAP_INDEX) {
         ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
                       "cache_turbo: warm sitemap \"%V\" of server \"%V\": "
                       "nested sitemap index not followed (%ui <loc>s "
-                      "ignored)", name, &unit->cscf->server_name, res.kept);
+                      "ignored)", &crawl->doc, &unit->cscf->server_name,
+                      res->kept);
     }
 
     return NGX_OK;
+}
+
+
+static void
+ngx_http_cache_turbo_crawl_parse_event(ngx_event_t *ev)
+{
+    ngx_http_cache_turbo_crawl_t  *crawl = ev->data;
+
+    ngx_int_t                           rc;
+    ngx_http_cache_turbo_crawl_parse_t  *parse;
+
+    if (ngx_http_cache_turbo_crawl_exiting()) {
+        ngx_http_cache_turbo_crawl_end(crawl, "aborted");
+        return;
+    }
+
+    parse = crawl->parse;
+    rc = ngx_http_cache_turbo_sitemap_step(
+             &parse->scan, NGX_HTTP_CACHE_TURBO_CRAWL_PARSE_BATCH);
+
+    if (rc == NGX_HTTP_CACHE_TURBO_SITEMAP_MORE) {
+        /* Let I/O and timers run before the next batch. */
+        ngx_post_event(ev, &ngx_posted_next_events);
+        return;
+    }
+
+    crawl->res = NULL;
+    ngx_http_cache_turbo_crawl_parse_read_free(parse->read);
+    if (parse->buf != NULL) {
+        (void) ngx_pfree(crawl->pool, parse->buf);
+    }
+    parse->read = NULL;
+    parse->buf = NULL;
+
+    rc = ngx_http_cache_turbo_crawl_parse_result(crawl, rc, &parse->res);
+    ngx_http_cache_turbo_crawl_parsed(crawl, rc);
+}
+
+
+/* Small bodies stay synchronous. For a large one keep the read or inflated
+ * buffer, or copy a fetched body before the fetch handler returns. */
+static void
+ngx_http_cache_turbo_crawl_parse(ngx_http_cache_turbo_crawl_t *crawl,
+    u_char *buf, size_t len, ngx_http_cache_turbo_crawl_read_t *rd)
+{
+    u_char                              *owned;
+    ngx_int_t                            rc;
+    ngx_http_cache_turbo_crawl_unit_t   *unit;
+    ngx_http_cache_turbo_crawl_parse_t  *parse;
+    ngx_http_cache_turbo_sitemap_res_t   res;
+
+    unit = crawl->unit;
+    owned = NULL;
+
+    if (ngx_http_cache_turbo_sitemap_is_gzip(buf, len)) {
+        rc = ngx_http_cache_turbo_crawl_gunzip(crawl, &crawl->doc, &buf, &len);
+        ngx_http_cache_turbo_crawl_parse_read_free(rd);
+        if (rc != NGX_HTTP_CACHE_TURBO_SITEMAP_OK) {
+            ngx_http_cache_turbo_crawl_parsed(crawl, rc);
+            return;
+        }
+        rd = NULL;
+        owned = buf;
+    }
+
+    if (len <= NGX_HTTP_CACHE_TURBO_CRAWL_PARSE_BATCH
+        || len > NGX_HTTP_CACHE_TURBO_SITEMAP_MAX_INPUT)
+    {
+        crawl->res = &res;
+        rc = ngx_http_cache_turbo_sitemap_parse_hosts(buf, len, unit->hosts,
+                                             unit->nhosts,
+                                             ngx_http_cache_turbo_crawl_loc,
+                                             crawl, &res);
+        crawl->res = NULL;
+        ngx_http_cache_turbo_crawl_parse_read_free(rd);
+        if (owned != NULL) {
+            (void) ngx_pfree(crawl->pool, owned);
+        }
+
+        rc = ngx_http_cache_turbo_crawl_parse_result(crawl, rc, &res);
+        ngx_http_cache_turbo_crawl_parsed(crawl, rc);
+        return;
+    }
+
+    if (crawl->parse == NULL) {
+        parse = ngx_pcalloc(crawl->pool,
+                            sizeof(ngx_http_cache_turbo_crawl_parse_t));
+        if (parse == NULL) {
+            goto nomem;
+        }
+
+        parse->event.handler = ngx_http_cache_turbo_crawl_parse_event;
+        parse->event.data = crawl;
+        parse->event.log = ngx_cycle->log;
+        crawl->parse = parse;
+    }
+
+    if (rd == NULL && owned == NULL) {
+        owned = ngx_pnalloc(crawl->pool, len);
+        if (owned == NULL) {
+            goto nomem;
+        }
+
+        ngx_memcpy(owned, buf, len);
+        buf = owned;
+    }
+
+    parse = crawl->parse;
+    parse->read = rd;
+    parse->buf = owned;
+    crawl->res = &parse->res;
+    (void) ngx_http_cache_turbo_sitemap_start(&parse->scan, buf, len,
+                              unit->hosts, unit->nhosts,
+                              ngx_http_cache_turbo_crawl_loc, crawl,
+                              &parse->res);
+
+    ngx_http_cache_turbo_crawl_parse_event(&parse->event);
+    return;
+
+nomem:
+
+    rc = ngx_http_cache_turbo_crawl_parse_result(
+             crawl, NGX_HTTP_CACHE_TURBO_SITEMAP_ABORTED, NULL);
+    ngx_http_cache_turbo_crawl_parsed(crawl, rc);
 }
 
 
@@ -1188,8 +1318,6 @@ ngx_http_cache_turbo_crawl_sitemap_done(
 {
     ngx_http_cache_turbo_crawl_t  *crawl = data;
 
-    ngx_int_t  rc;
-
     crawl->fetching = 0;
 
     if (crawl->stop) {
@@ -1216,10 +1344,8 @@ ngx_http_cache_turbo_crawl_sitemap_done(
 
     crawl->sitemaps++;
 
-    rc = ngx_http_cache_turbo_crawl_parse(crawl, &crawl->doc,
-                                          result->body.data,
-                                          result->body.len);
-    ngx_http_cache_turbo_crawl_parsed(crawl, rc);
+    ngx_http_cache_turbo_crawl_parse(crawl, result->body.data,
+                                     result->body.len, NULL);
 }
 
 
@@ -1462,7 +1588,6 @@ ngx_http_cache_turbo_crawl_read_nomem(ngx_http_cache_turbo_crawl_t *crawl)
 static void
 ngx_http_cache_turbo_crawl_read_done(ngx_http_cache_turbo_crawl_read_t *rd)
 {
-    ngx_int_t                           rc;
     ngx_http_cache_turbo_crawl_t       *crawl;
     ngx_http_cache_turbo_crawl_unit_t  *unit;
 
@@ -1497,20 +1622,7 @@ ngx_http_cache_turbo_crawl_read_done(ngx_http_cache_turbo_crawl_read_t *rd)
 
     crawl->sitemaps++;
 
-    rc = ngx_http_cache_turbo_crawl_parse(crawl, &unit->sm->value, rd->buf,
-                                          rd->len);
-
-    /* up to SITEMAP_MAX_INPUT: give it back before the pages are fetched */
-    if (rd->pool != NULL) {
-        (void) ngx_pfree(rd->pool, rd->buf);
-
-    } else {
-        ngx_free(rd->buf);  /* the thread's malloc; the cleanup sees NULL */
-    }
-
-    rd->buf = NULL;
-
-    ngx_http_cache_turbo_crawl_parsed(crawl, rc);
+    ngx_http_cache_turbo_crawl_parse(crawl, rd->buf, rd->len, rd);
 }
 
 
@@ -2000,6 +2112,9 @@ ngx_http_cache_turbo_crawl_end(ngx_http_cache_turbo_crawl_t *crawl,
     }
     if (crawl->read.posted) {
         ngx_delete_posted_event(&crawl->read);
+    }
+    if (crawl->parse != NULL && crawl->parse->event.posted) {
+        ngx_delete_posted_event(&crawl->parse->event);
     }
 
     duration = ngx_current_msec - crawl->started;

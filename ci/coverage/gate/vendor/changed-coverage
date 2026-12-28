@@ -13,6 +13,7 @@ Exit: 0 pass or not_applicable, 1 gaps, 2 unavailable (not a pass).
 """
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -20,6 +21,7 @@ import re
 import stat
 import subprocess
 import sys
+from pathlib import Path
 
 import tomllib
 
@@ -27,6 +29,8 @@ GATE = os.path.join("ci", "coverage", "gate", "gate.py")
 EXCLUSIONS = os.path.join("ci", "coverage", "exclusions.toml")
 API = ("classify", "evaluate", "load_exclusions", "parse_profile", "_has_code")
 NO_BRANCH_DATA = "branch mode report carries no branch data"
+HEADER_EVIDENCE = "CHANGED_COVERAGE_HEADER_EVIDENCE"
+HEADER_EVIDENCE_SHA256 = "CHANGED_COVERAGE_HEADER_EVIDENCE_SHA256"
 
 
 class Unavailable(Exception):
@@ -188,6 +192,75 @@ def split_problems(problems, changed):
     return gaps, outside
 
 
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def source_identity(root, base):
+    """Bind the actual working bytes and staged entries, without Git's stat cache."""
+    if git(root, "ls-files", "-z", "-o", "--exclude-standard"):
+        raise Unavailable("declaration evidence cannot identify untracked source")
+    head = git(root, "rev-parse", "HEAD").strip()
+    fork = git(root, "merge-base", base, head).strip()
+    staged = git(root, "ls-files", "--stage", "-z")
+    files = {}
+    for entry in staged.split("\0")[:-1]:
+        metadata, name = entry.split("\t", 1)
+        path = Path(root, name)
+        if metadata.split()[-1] != "0" or path.resolve() != path:
+            raise ValueError("unmerged or aliased tracked source")
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            files[name] = None
+            continue
+        if not stat.S_ISREG(mode):
+            raise ValueError("nonregular tracked source")
+        files[name] = (stat.S_IMODE(mode) & 0o111 != 0, sha256(path.read_bytes()))
+    return {"head": head, "merge_base": fork,
+            "index_entries_sha256": sha256(staged.encode("utf-8", "surrogateescape")),
+            "tracked_files_sha256": sha256(json.dumps(files, sort_keys=True).encode())}
+
+
+def unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate key")
+    return result
+
+
+def declaration_headers(root, base, profile_data):
+    """Load independently authenticated compiler classification, when supplied."""
+    path = os.environ.get(HEADER_EVIDENCE)
+    expected = os.environ.get(HEADER_EVIDENCE_SHA256)
+    if path is None and expected is None:
+        return {}
+    if not path or not re.fullmatch(r"[a-f0-9]{64}", expected or ""):
+        raise Unavailable("declaration evidence requires a file and trusted SHA-256")
+    try:
+        raw = Path(path).read_bytes()
+        if sha256(raw) != expected:
+            raise ValueError("SHA-256 mismatch")
+        evidence = json.loads(raw, object_pairs_hook=unique_object)
+        if (not isinstance(evidence, dict)
+                or set(evidence) != {"schema", "profile_sha256", "source", "declaration_headers"}
+                or evidence["schema"] != "changed-coverage-c-declarations-v1"):
+            raise ValueError("unsupported schema")
+        if evidence["profile_sha256"] != sha256(profile_data):
+            raise ValueError("profile identity mismatch")
+        if evidence["source"] != source_identity(root, base):
+            raise ValueError("source identity mismatch")
+        headers = evidence["declaration_headers"]
+        if not isinstance(headers, dict) or any(
+                not name.endswith(".h") or not isinstance(digest, str)
+                or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                for name, digest in headers.items()):
+            raise ValueError("invalid header identity")
+        return headers
+    except (OSError, ValueError) as err:
+        raise Unavailable(f"declaration evidence: {err}") from err
+
+
 def check(root, base, profile, mode):
     root = os.path.realpath(root)
     gate = load_gate(root)
@@ -202,8 +275,8 @@ def check(root, base, profile, mode):
         return {"status": "not_applicable", "files": [], "gaps": [], "outside_diff": []}
     try:
         stamp = os.path.getmtime(profile)
-        with open(profile, encoding="utf-8") as fh:
-            records = gate.parse_profile(json.load(fh))
+        profile_data = Path(profile).read_bytes()
+        records = gate.parse_profile(json.loads(profile_data.decode("utf-8")))
         excluded, problems = {}, []
         table = os.path.join(root, EXCLUSIONS)
         if os.path.isfile(table):
@@ -215,13 +288,18 @@ def check(root, base, profile, mode):
     if stale:
         raise Unavailable(f"stale profile: older than {', '.join(stale)}")
 
+    declarations = declaration_headers(root, base, profile_data)
     by_rel = {}
     for path, record in records.items():
         if gate.classify(path, root) == "owned":
             by_rel[os.path.relpath(os.path.realpath(path), root)] = (path, record)
     for rel in owned:
+        if rel in by_rel:
+            continue
+        if rel in declarations and sha256(Path(root, rel).read_bytes()) == declarations[rel]:
+            continue
         with open(os.path.join(root, rel), encoding="utf-8") as fh:
-            if rel not in by_rel and gate._has_code(fh.read()):
+            if gate._has_code(fh.read()):
                 problems.append(f"{rel}: executable file is absent from the report")
     subset = {by_rel[r][0]: by_rel[r][1] for r in owned if r in by_rel}
     if subset:
