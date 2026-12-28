@@ -56,6 +56,7 @@ def test_bypass_stale_serves_fallback_when_breaker_open(
     # still bypasses the lookup. It reached the origin, so it is a BYPASS.
     assert h0.get("x-cache") != "HIT", \
         f"priming request was served from cache (X-Cache={h0.get('x-cache')!r})"
+    assert h0.get("x-ct-compression") == "0", h0
 
     origin.fail = True
     try:
@@ -75,6 +76,7 @@ def test_bypass_stale_serves_fallback_when_breaker_open(
         assert h_open.get("x-cache") == "STALE-BREAKER", \
             (f"fallback served with X-Cache={h_open.get('x-cache')!r}, "
              f"expected STALE-BREAKER -- it came from some other serve path")
+        assert h_open.get("x-ct-compression") == "0", h_open
     finally:
         origin.fail = False
         drain_origin(origin)

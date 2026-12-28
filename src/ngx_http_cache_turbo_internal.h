@@ -1066,8 +1066,7 @@ typedef struct {
  *
  * Bit choice: 0x0040 -- the next free bit after BLOBF_HDRS_VETTED (0x0020);
  * 0x0001, 0x0002, 0x000C, 0x0010 and 0x0020 are taken. 0x0080 is
- * BLOBF_POLICY_KNOWN, 0x0100 and 0x0200 describe `place`. Next free is
- * 0x0400.
+ * BLOBF_POLICY_KNOWN, 0x0100 and 0x0200 describe `place`.
  *
  * Fail-safe direction: a blob whose bit is 0 (every blob written before this
  * feature, and every blob written with the directive off) gets exactly
@@ -1088,6 +1087,10 @@ typedef struct {
 /* With REDIRECTED: a backend had already answered this request before the
  * redirect (error_page with proxy_intercept_errors). Not compared. */
 #define NGX_HTTP_CACHE_TURBO_BLOBF_AFTER_BACKEND  0x0200
+
+/* The origin response passed the compression policy before its headers
+ * were reduced for storage. Old entries have no positive eligibility. */
+#define NGX_HTTP_CACHE_TURBO_BLOBF_COMPRESSIBLE  0x0400
 
 /* The bit that keeps a page with these flags from this request, or 0.
  * `breaker`: the page would be the breaker's fallback. serve() enforces this;

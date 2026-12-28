@@ -603,12 +603,14 @@ typedef struct {
 typedef struct {
     ngx_uint_t cacheable;
     ngx_uint_t auth_shareable;
+    ngx_uint_t compression_eligible;
     time_t upstream_ttl, swr, sie;
     ngx_uint_t must_revalidate, require_hdr_ok, targeted_ttl;
 } ngx_http_cache_turbo_response_policy_t;
 
 static ngx_http_cache_turbo_response_policy_t renew_policy = {
-    .cacheable = 1, .require_hdr_ok = 1, .upstream_ttl = -1, .swr = -1, .sie = -1,
+    .cacheable = 1, .require_hdr_ok = 1, .compression_eligible = 1,
+    .upstream_ttl = -1, .swr = -1, .sie = -1,
 };
 static ngx_table_elt_t renew_policy_fields[32];
 
@@ -2529,7 +2531,8 @@ test_claim_place(void)
               == NGX_HTTP_CACHE_TURBO_CLAIM_THERE && owner_b == 0,
           "a late request must go to the renewed page");
     found.flags = red | NGX_HTTP_CACHE_TURBO_BLOBF_HDRS_VETTED
-                  | NGX_HTTP_CACHE_TURBO_BLOBF_POLICY_KNOWN;
+                  | NGX_HTTP_CACHE_TURBO_BLOBF_POLICY_KNOWN
+                  | NGX_HTTP_CACHE_TURBO_BLOBF_COMPRESSIBLE;
     CHECK(ngx_http_cache_turbo_shm_claim_place(&g_zone, NULL, KEY(0), 5,
               there, red, &plain, &found, &owner_b)
               == NGX_HTTP_CACHE_TURBO_CLAIM_THERE,

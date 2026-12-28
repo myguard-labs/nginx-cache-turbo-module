@@ -1052,6 +1052,8 @@ ngx_http_cache_turbo_header_filter_do_capture(ngx_http_request_t *r,
     }
 
     ctx->captured = 1;
+    ctx->compression_eligible = policy->compression_eligible
+                                && !ctx->keyed_cookie && !encoded_ok;
 
     /* cache_turbo_surrogate_key: this response is a MISS being stored, so
      * emit the tag list downstream as a Surrogate-Key header for a fronting
@@ -1552,6 +1554,10 @@ ngx_http_cache_turbo_304_headers(ngx_http_request_t *r,
     /* A renewal can keep or revoke the resident authorization grant. */
     if (!policy->auth_shareable) {
         bh->flags &= ~(uint32_t) NGX_HTTP_CACHE_TURBO_BLOBF_AUTH_SHAREABLE;
+    }
+
+    if (!policy->compression_eligible) {
+        bh->flags &= ~(uint32_t) NGX_HTTP_CACHE_TURBO_BLOBF_COMPRESSIBLE;
     }
 
     if (policy->targeted_ttl || clcf->ignore_cc) {
@@ -3134,6 +3140,9 @@ ngx_http_cache_turbo_body_filter_blob_write(ngx_http_request_t *r,
     bhw.place = ctx->place;
     if (ctx->auth_shareable) {
         bhw.flags |= NGX_HTTP_CACHE_TURBO_BLOBF_AUTH_SHAREABLE;
+    }
+    if (ctx->compression_eligible) {
+        bhw.flags |= NGX_HTTP_CACHE_TURBO_BLOBF_COMPRESSIBLE;
     }
 
     /* P5-6: stamp head-derived on a blob written by a HEAD-triggered warm

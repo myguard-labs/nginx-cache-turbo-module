@@ -515,8 +515,9 @@ ngx_http_cache_turbo_blob_hdr_write(u_char *dst,
  *
  * The other flag bits are preserved untouched: BLOBF_BREAKER_ONLY and
  * BLOBF_ORIGIN_ENCODED are enforced at the serve chokepoint and are
- * RESTRICTIONS -- clearing them would fail OPEN. Only the vetted bit is a
- * permission, so only the vetted bit is dropped.
+ * RESTRICTIONS -- clearing them would fail OPEN. Discard local header vetting
+ * and compression eligibility on import. The cache peer does not prove what
+ * headers the origin sent before capture.
  */
 void
 ngx_http_cache_turbo_blob_clear_vetted(u_char *blob, size_t len)
@@ -528,7 +529,8 @@ ngx_http_cache_turbo_blob_clear_vetted(u_char *blob, size_t len)
     }
 
     flags = (uint16_t) ngx_http_cache_turbo_get_u16(blob + 6);
-    flags = (uint16_t) (flags & ~NGX_HTTP_CACHE_TURBO_BLOBF_HDRS_VETTED);
+    flags = (uint16_t) (flags & ~(NGX_HTTP_CACHE_TURBO_BLOBF_HDRS_VETTED
+                                  | NGX_HTTP_CACHE_TURBO_BLOBF_COMPRESSIBLE));
     ngx_http_cache_turbo_put_u16(blob + 6, flags);
 }
 

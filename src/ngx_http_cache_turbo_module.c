@@ -1364,6 +1364,7 @@ ngx_http_cache_turbo_build_key(ngx_http_request_t *r,
     if (ngx_http_cache_turbo_key_fold_all(r, ctx, &slots) != NGX_OK) {
         return NGX_ERROR;
     }
+    ctx->keyed_cookie = slots.nelts != 0;
     }
 
     /*
@@ -2971,6 +2972,14 @@ ngx_http_cache_turbo_restore_response_finalize(ngx_http_request_t *r,
         ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                        "cache_turbo: conditional HIT -> 304");
 
+        ngx_http_cache_turbo_ctx_t *ctx =
+            ngx_http_get_module_ctx(r, ngx_http_cache_turbo_module);
+        if (ctx != NULL && (bh->flags & NGX_HTTP_CACHE_TURBO_BLOBF_COMPRESSIBLE)) {
+            ctx->conditional_content_type = r->headers_out.content_type;
+            ctx->conditional_content_type.len = r->headers_out.content_type_len;
+            ctx->conditional_content_length = r->headers_out.content_length_n;
+        }
+
         r->headers_out.status = NGX_HTTP_NOT_MODIFIED;
         r->headers_out.status_line.len = 0;
         r->headers_out.content_length_n = -1;
@@ -3112,6 +3121,8 @@ ngx_http_cache_turbo_restore_response_finalize(ngx_http_request_t *r,
          * compatibility wants. */
         sctx = ngx_http_get_module_ctx(r, ngx_http_cache_turbo_module);
         if (sctx != NULL) {
+            sctx->compression_eligible =
+                (bh->flags & NGX_HTTP_CACHE_TURBO_BLOBF_COMPRESSIBLE) != 0;
             sctx->status = (xcache == NGX_HTTP_CACHE_TURBO_SR_FRESH)
                 ? NGX_HTTP_CACHE_TURBO_ST_HIT
                 : NGX_HTTP_CACHE_TURBO_ST_STALE;
@@ -3775,6 +3786,7 @@ ngx_http_cache_turbo_response_policy_init(ngx_http_request_t *r,
     out->auth_shareable = 0;
     out->require_hdr_ok = (clcf->require_header.len == 0) ? 1 : 0;
     out->cacheable = 1;
+    out->compression_eligible = !clcf->ignore_cc;
     out->cacheable_reason = NGX_HTTP_CACHE_TURBO_REFUSE_NONE;
 
     ctx->sc_max = -1;
@@ -4052,6 +4064,7 @@ ngx_http_cache_turbo_response_policy(ngx_http_request_t *r,
         if (ngx_http_cache_turbo_response_header_is(&h[i], "Set-Cookie",
                                                     sizeof("Set-Cookie") - 1))
         {
+            out->compression_eligible = 0;
             if (out->cacheable
                 && !(ngx_http_cache_turbo_set_cookie_relax_allowed(clcf)
                      && ngx_http_cache_turbo_set_cookie_ignorable(clcf, &h[i])))
@@ -5751,6 +5764,71 @@ static ngx_str_t  ngx_http_cache_turbo_active_name =
 static ngx_str_t  ngx_http_cache_turbo_status_name =
     ngx_string("cache_turbo_status");
 
+static ngx_str_t  ngx_http_cache_turbo_compression_name =
+    ngx_string("cache_turbo_compression");
+
+static ngx_str_t  ngx_http_cache_turbo_compression_page_name =
+    ngx_string("cache_turbo_compression_page");
+
+/* Original length and media type of a locally generated cache-hit 304. */
+static ngx_int_t
+ngx_http_cache_turbo_compression_page_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    ngx_http_cache_turbo_ctx_t  *ctx;
+    u_char                     *p, *end;
+
+    *v = ngx_http_variable_null_value;
+    v->no_cacheable = 1;
+    ctx = ngx_http_get_module_ctx(r, ngx_http_cache_turbo_module);
+    if (r->headers_out.status != NGX_HTTP_NOT_MODIFIED || ctx == NULL
+        || ctx->conditional_content_type.len == 0
+        || ctx->conditional_content_length < 0)
+    {
+        return NGX_OK;
+    }
+
+    p = ngx_pnalloc(r->pool, NGX_OFF_T_LEN + 1 + ctx->conditional_content_type.len);
+    if (p == NULL) {
+        return NGX_ERROR;
+    }
+
+    end = ngx_sprintf(p, "%O %V", ctx->conditional_content_length,
+                      &ctx->conditional_content_type);
+    v->data = p;
+    v->len = end - p;
+    return NGX_OK;
+}
+
+/* Empty when this location has no Cache Turbo policy. "1" grants permission
+ * to negotiate, "0" vetoes it. The MISS decision is ready only after the
+ * capture header filter, so earlier reads must never be cached. */
+static ngx_int_t
+ngx_http_cache_turbo_compression_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    ngx_http_cache_turbo_loc_conf_t  *clcf;
+    ngx_http_cache_turbo_ctx_t       *ctx;
+
+    clcf = ngx_http_get_module_loc_conf(r, ngx_http_cache_turbo_module);
+    ctx = ngx_http_get_module_ctx(r, ngx_http_cache_turbo_module);
+
+    *v = ngx_http_variable_null_value;
+    v->no_cacheable = 1;
+    if (!clcf->enable && !clcf->explicit_off) {
+        return NGX_OK;
+    }
+
+    v->len = 1;
+    v->data = (u_char *) (clcf->enable && !clcf->ignore_cc && ctx != NULL
+                         && ctx->compression_eligible && !ctx->keyed_cookie
+                         && !ctx->req_no_store && !ctx->auto_skip && !ctx->brk_only
+                         && ctx->status != NGX_HTTP_CACHE_TURBO_ST_BYPASS
+                         && r->main->headers_in.authorization == NULL
+                         ? "1" : "0");
+    return NGX_OK;
+}
+
 
 /*
  * $cache_turbo_serve_reason (S7.2) -- the UNFOLDED per-request serve outcome,
@@ -6018,6 +6096,22 @@ ngx_http_cache_turbo_add_variables(ngx_conf_t *cf)
     }
 
     var->get_handler = ngx_http_cache_turbo_active_variable;
+
+    var = ngx_http_add_variable(cf, &ngx_http_cache_turbo_compression_name,
+                                NGX_HTTP_VAR_NOCACHEABLE);
+    if (var == NULL) {
+        return NGX_ERROR;
+    }
+
+    var->get_handler = ngx_http_cache_turbo_compression_variable;
+
+    var = ngx_http_add_variable(cf, &ngx_http_cache_turbo_compression_page_name,
+                                NGX_HTTP_VAR_NOCACHEABLE);
+    if (var == NULL) {
+        return NGX_ERROR;
+    }
+
+    var->get_handler = ngx_http_cache_turbo_compression_page_variable;
 
     var = ngx_http_add_variable(cf, &ngx_http_cache_turbo_status_name, 0);
     if (var == NULL) {
