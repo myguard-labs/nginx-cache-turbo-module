@@ -258,10 +258,10 @@ Cookie: wordpress_logged_in_abc123=alice|1|deadbeef
 
 
 
-=== TEST 13: the cookie NAME is matched by SUFFIX -- member under any prefix
-# ngx_http_cache_turbo_name_has_suffix matches the SUFFIX, so a request-scoped
-# or namespaced cookie name (a multisite/proxy prefix) still bypasses. This is
-# a deliberate needless-bypass-on-the-safe-side, not a bug.
+=== TEST 13: wordpress_logged_in_ substring in Cookie header value bypasses under any prefix
+# The wordpress_logged_in_ substring is matched anywhere in the Cookie header
+# value, including names with a request-scoped or namespaced prefix. Those
+# cookies still bypass; this test pins the preset behavior.
 --- http_config eval: $::HttpConfig
 --- config eval: $::Config
 --- request eval
