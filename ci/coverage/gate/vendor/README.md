@@ -1,8 +1,8 @@
 # Vendored changed-coverage consumer
 
 `changed-coverage` is a byte-identical copy of the superrepo tool
-`tools/changed-coverage` at superrepo commit `50a1ef823`
-(sha256 `f4f6b61ffac548f91cea92cbe96b623d5ddc1f86a19fa5bead97264011e546be`).
+`tools/changed-coverage` at superrepo commit `99a1e26925c19515295441aceb5a0197828e817a`
+(sha256 `f51418ecd2c65f037acb0f0cade0efacd669668c14c594facf12f4cf89758f1d`).
 
 The file carries no header so that it stays byte-identical. Do not edit it
 here: re-copy it from the superrepo and update `CONSUMER_SHA256` in

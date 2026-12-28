@@ -476,7 +476,8 @@ def _validate_inactive(plan, profile, entry):
     if (
         profile["id"] not in ("runtime", "testkit")
         or configure_entry is None
-        or identity["configuration"] != _key([plan["identity"]["config"], configure_entry])
+        or identity["configuration"]
+        != _key([plan["identity"]["config"], configure_entry])
         or entry["kind"] != "object"
         or output.suffix != ".o"
         or entry["notes"] != str(output.with_suffix(".gcno"))
@@ -491,8 +492,10 @@ def _validate_inactive(plan, profile, entry):
     if not isinstance(dependencies, dict) or str(source) not in dependencies:
         raise ValueError("missing independently declared inactive dependencies")
     probe = root / "src/ngx_http_cache_turbo_probe.c"
-    if source == probe:
-        if profile["id"] != "runtime" or not any(
+    presets = root / "src/ngx_http_cache_turbo_presets.c"
+    if source == probe and (
+        profile["id"] != "runtime"
+        or not any(
             p["id"] == "testkit"
             and any(
                 e["source"] == str(probe)
@@ -502,16 +505,22 @@ def _validate_inactive(plan, profile, entry):
                 for e in p["compiles"]
             )
             for p in plan["profiles"]
-        ):
-            raise ValueError(
-                "runtime inactive probe requires live testkit production probe"
-            )
+        )
+    ):
+        raise ValueError(
+            "runtime inactive probe requires live testkit production probe"
+        )
+    if source in (probe, presets):
         static = {i["path"]: i["sha256"] for i in plan["inputs"]}
         if (
             str(source) not in static
             or dependencies[str(source)] != static[str(source)]
+            or (source == presets and not any(
+                i["path"] == str(source) and "tracked" in i["roles"]
+                for i in plan["inputs"]
+            ))
         ):
-            raise ValueError("inactive probe lacks independently inventoried source")
+            raise ValueError("inactive source lacks independently inventoried source")
     elif (
         source.parent != Path(configure_entry["directory"]) / "objs"
         or source.name not in REGISTRATION_ORDERS
@@ -679,7 +688,9 @@ def _inactive_verify(directory, plan, phase, entry, proof):
     identity = entry["inactive_identity"]
     configure_entry = _configure_entry(plan, phase)
     receipt = (
-        directory / "records" / ("configure-" + _key([phase, configure_entry]) + ".json")
+        directory
+        / "records"
+        / ("configure-" + _key([phase, configure_entry]) + ".json")
     )
     if proof["configure_receipt"] != _hash(receipt) or os.path.lexists(
         entry["counters"]
@@ -689,9 +700,14 @@ def _inactive_verify(directory, plan, phase, entry, proof):
         macros = Path(proof["macros"]["stdout"]).read_text(encoding="utf-8")
         if re.search(r"^#\s*define\s+NGX_TEST_HARNESS\b", macros, re.MULTILINE):
             raise ValueError("inactive runtime probe has live testkit macro")
-        if "#ifdef NGX_TEST_HARNESS" not in Path(entry["source"]).read_text(encoding="utf-8"):
+        if "#ifdef NGX_TEST_HARNESS" not in Path(entry["source"]).read_text(
+            encoding="utf-8"
+        ):
             raise ValueError("inactive runtime probe guard missing")
-    else:
+    elif (
+        Path(entry["source"])
+        != Path(plan["source_root"]) / "src/ngx_http_cache_turbo_presets.c"
+    ):
         _registration_content(entry["source"])
     for field, macros in (("macros", True), ("preprocessed", False)):
         result = proof[field]

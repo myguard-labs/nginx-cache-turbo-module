@@ -29,8 +29,67 @@
 #include <zlib.h>
 #endif
 
+static size_t test_fail_alloc_size;
+static ngx_uint_t test_fail_parse_context;
+static void *test_inflated_buffer;
+static ngx_uint_t test_inflated_frees;
+
+static void *
+test_pnalloc(ngx_pool_t *pool, size_t size)
+{
+    void *p;
+
+    if (test_fail_alloc_size != 0 && size == test_fail_alloc_size) {
+        test_fail_alloc_size = 0;
+        return NULL;
+    }
+    p = ngx_pnalloc(pool, size);
+    if (size == NGX_HTTP_CACHE_TURBO_SITEMAP_MAX_INPUT + 1) {
+        test_inflated_buffer = p;
+    }
+    return p;
+}
+
+static ngx_int_t
+test_pfree(ngx_pool_t *pool, void *p)
+{
+    ngx_int_t   rc;
+    ngx_uint_t  tracked;
+
+    tracked = p != NULL && p == test_inflated_buffer;
+    if (tracked) {
+        test_inflated_buffer = NULL;
+    }
+    rc = ngx_pfree(pool, p);
+    if (tracked && rc == NGX_OK) {
+        test_inflated_frees++;
+    }
+    return rc;
+}
+
+static void *test_pcalloc(ngx_pool_t *pool, size_t size);
+
+#define ngx_pcalloc test_pcalloc
+#define ngx_pnalloc test_pnalloc
+#define ngx_pfree test_pfree
 #include "../../../src/ngx_http_cache_turbo_crawl.c"
+#undef ngx_pnalloc
+#undef ngx_pcalloc
+#undef ngx_pfree
 #undef ngx_http_cache_turbo_sitemap_parse_hosts
+
+static void *
+test_pcalloc(ngx_pool_t *pool, size_t size)
+{
+    if (test_fail_parse_context
+        && size == sizeof(ngx_http_cache_turbo_crawl_parse_t))
+    {
+        test_fail_parse_context = 0;
+        return NULL;
+    }
+    return ngx_pcalloc(pool, size);
+}
+
 #include "crawl_test_stubs.h"
 
 #include <stdio.h>
@@ -347,6 +406,9 @@ min_gap(ngx_uint_t from, ngx_uint_t to)
 typedef enum {
     TEST_SITEMAP_COMPLETE,
     TEST_SITEMAP_SUPERSEDE,
+    TEST_SITEMAP_ALLOC_FAIL,
+    TEST_SITEMAP_PARSE_CONTEXT_FAIL,
+    TEST_SITEMAP_EXITING,
     TEST_SITEMAP_GZIP_INDEX
 } test_sitemap_delivery_e;
 
@@ -403,6 +465,69 @@ gzip_document(u_char *doc, size_t len)
     }
 
     return body;
+}
+#endif
+
+
+#if (NGX_HTTP_CACHE_TURBO_GUNZIP)
+static void
+test_real_gzip_sitemap(ngx_uint_t fail_alloc)
+{
+    static u_char doc[] = "\r\n<urlset><url><loc>http://warm.test/p</loc>"
+                          "<lastmod><![CDATA[2026-12-28]]></lastmod>"
+                          "</url></urlset>\r\n";
+    ngx_str_t                            body;
+    ngx_http_cache_turbo_fetch_pt        handler;
+    ngx_http_cache_turbo_fetch_result_t  result;
+    ngx_http_cache_turbo_crawl_t        *crawl;
+    ngx_http_cache_turbo_crawl_url_t    *urls;
+
+    body = gzip_document(doc, sizeof(doc) - 1);
+    test_inflated_buffer = NULL;
+    test_inflated_frees = 0;
+    setup("real_gzip_sitemap", 1, 10, 0);
+    beat();
+    handler = sites[0].handler;
+    CHECK(handler != NULL, "sitemap fetch started");
+    if (handler == NULL) {
+        free(body.data);
+        teardown();
+        return;
+    }
+    sites[0].handler = NULL;
+    ngx_memzero(&result, sizeof(result));
+    result.outcome = NGX_HTTP_CACHE_TURBO_FETCH_OK;
+    result.body = body;
+    if (fail_alloc) {
+        test_fail_alloc_size = NGX_HTTP_CACHE_TURBO_SITEMAP_MAX_INPUT + 1;
+    }
+    handler(&result, sites[0].data);
+    if (fail_alloc) {
+        CHECK(test_fail_alloc_size == 0, "gzip output allocation attempted");
+        CHECK(units[0].crawl == NULL, "gzip allocation failure ended crawl");
+        CHECK(nstarts == 1, "gzip allocation failure started no page fetch");
+        free(body.data);
+        teardown();
+        return;
+    }
+    CHECK(test_inflated_frees == 1 && test_inflated_buffer == NULL,
+          "inline gzip successfully released its inflated buffer");
+    free(body.data);
+    run_posted();
+    crawl = units[0].crawl;
+    CHECK(crawl != NULL, "crawl remains for page");
+    if (crawl != NULL) {
+        CHECK(crawl->pages.nelts == 1, "real gzip sitemap delivered one URL");
+        if (crawl->pages.nelts == 1) {
+            urls = crawl->pages.elts;
+            CHECK(urls[0].uri.len == 2
+                  && ngx_memcmp(urls[0].uri.data, "/p", 2) == 0,
+                  "real sitemap URL bytes");
+        }
+    }
+    run_until(7000);
+    CHECK(nstarts == 2, "real sitemap starts one page fetch");
+    teardown();
 }
 #endif
 
@@ -478,9 +603,43 @@ test_sitemap_delivery(const char *name, ngx_uint_t entries, ngx_uint_t large,
               "gzip fixture was not smaller than a parse batch");
     }
 #endif
+    if (mode == TEST_SITEMAP_ALLOC_FAIL) {
+        test_fail_alloc_size = result.body.len;
+    } else if (mode == TEST_SITEMAP_PARSE_CONTEXT_FAIL) {
+        test_fail_parse_context = 1;
+    }
     handler(&result, sites[0].data);
     free(doc);
+    if (mode == TEST_SITEMAP_ALLOC_FAIL || mode == TEST_SITEMAP_PARSE_CONTEXT_FAIL) {
+        if (mode == TEST_SITEMAP_ALLOC_FAIL) {
+            CHECK(test_fail_alloc_size == 0, "large fetched body copy allocation attempted");
+            test_fail_alloc_size = 0;
+        } else {
+            CHECK(test_fail_parse_context == 0, "parse context allocation attempted");
+            test_fail_parse_context = 0;
+        }
+        CHECK(units[0].crawl == NULL, "allocation failure ended crawl");
+        CHECK(ngx_queue_empty(&ngx_posted_next_events),
+              "allocation failure left no continuation");
+        run_posted();
+        CHECK(nstarts == 1, "allocation failure started no page fetch");
+        teardown();
+        return;
+    }
     run_posted();
+
+    if (mode == TEST_SITEMAP_EXITING) {
+        CHECK(!ngx_queue_empty(&ngx_posted_next_events),
+              "exit starts with a posted parse continuation");
+        ngx_exiting = 1;
+        run_posted_next();
+        CHECK(units[0].crawl == NULL, "exiting worker ended its posted crawl");
+        CHECK(ngx_queue_empty(&ngx_posted_next_events),
+              "exiting worker left no posted parse continuation");
+        CHECK(nstarts == 1, "exiting worker started no page fetch");
+        teardown();
+        return;
+    }
 
     CHECK(probe.called == 1, "ordinary posted event did not run");
     if (large) {
@@ -892,6 +1051,141 @@ test_mark_handler(void)
 }
 
 
+static void
+test_short_non_gzip_body(void)
+{
+    u_char body[] = { 0x1f, ' ' };
+    ngx_http_cache_turbo_fetch_pt handler;
+    ngx_http_cache_turbo_fetch_result_t result;
+
+    setup("short_non_gzip_body", 1, 10, 0);
+    beat();
+    handler = sites[0].handler;
+    if (handler == NULL) {
+        TEST_UNREACHED("sitemap fetch not started");
+    }
+    sites[0].handler = NULL;
+    ngx_memzero(&result, sizeof(result));
+    result.outcome = NGX_HTTP_CACHE_TURBO_FETCH_OK;
+    result.body.data = body;
+    result.body.len = sizeof(body);
+    handler(&result, sites[0].data);
+    CHECK(units[0].crawl == NULL, "short non-gzip body refused");
+    CHECK(nstarts == 1, "short non-gzip body started no page fetch");
+    teardown();
+}
+
+
+static void
+test_nested_index_reuses_context(void)
+{
+    static const char index[] = "<sitemapindex><sitemap>"
+        "<loc>http://warm.test/child.xml</loc></sitemap></sitemapindex>";
+    size_t len = NGX_HTTP_CACHE_TURBO_CRAWL_PARSE_BATCH + 1;
+    u_char *doc = malloc(len);
+    ngx_http_cache_turbo_fetch_pt handler;
+    ngx_http_cache_turbo_fetch_result_t result;
+    ngx_http_cache_turbo_crawl_parse_t *parse;
+
+    if (doc == NULL) {
+        TEST_UNREACHED("index fixture allocation failed");
+    }
+    ngx_memcpy(doc, index, sizeof(index) - 1);
+    ngx_memset(doc + sizeof(index) - 1, ' ', len - sizeof(index) + 1);
+    setup("nested_index_reuses_context", 1, 10, 0);
+    sites[0].latency = 1000;
+    beat();
+    handler = sites[0].handler;
+    if (handler == NULL) {
+        TEST_UNREACHED("root index fetch not started");
+    }
+    sites[0].handler = NULL;
+    ngx_memzero(&result, sizeof(result));
+    result.outcome = NGX_HTTP_CACHE_TURBO_FETCH_OK;
+    result.body.data = doc;
+    result.body.len = len;
+    handler(&result, sites[0].data);
+    CHECK(units[0].crawl != NULL, "root index crawl remains live");
+    if (units[0].crawl == NULL) {
+        free(doc);
+        teardown();
+        return;
+    }
+    parse = units[0].crawl->parse;
+    CHECK(parse != NULL, "root index uses incremental context");
+    run_posted_next();
+    run_until(5100);
+    handler = sites[0].handler;
+    CHECK(handler != NULL && nstarts == 2, "child sitemap fetched");
+    if (handler != NULL) {
+        sites[0].handler = NULL;
+        handler(&result, sites[0].data);
+        CHECK(units[0].crawl != NULL && units[0].crawl->parse == parse,
+              "child index reuses incremental context");
+        run_posted_next();
+    }
+    free(doc);
+    run_until(7000);
+    CHECK(nstarts == 2, "nested index did not fetch its child");
+    teardown();
+}
+
+
+static ngx_int_t
+ordinary_sink(void *ctx, const u_char *url, size_t len)
+{
+    ngx_uint_t *count = ctx;
+
+    (*count)++;
+    return NGX_OK;
+}
+
+
+static void
+test_ordinary_xml(void)
+{
+    static const struct {
+        const char *doc;
+        ngx_int_t rc;
+        ngx_uint_t count;
+    } cases[] = {
+        { "<urlset/>", NGX_HTTP_CACHE_TURBO_SITEMAP_OK, 0 },
+        { "<sitemapindex></sitemapindex>", NGX_HTTP_CACHE_TURBO_SITEMAP_OK, 0 },
+        { "<urlset><extension>ignored</extension><url><metadata><nested/></metadata>"
+          "<loc>http://warm.test/p</loc></url></urlset>",
+          NGX_HTTP_CACHE_TURBO_SITEMAP_OK, 1 },
+        { "<urlset><url><loc/></url></urlset>",
+          NGX_HTTP_CACHE_TURBO_SITEMAP_OK, 0 },
+        { "<urlset></urlset><urlset/>", NGX_HTTP_CACHE_TURBO_SITEMAP_MALFORMED, 0 },
+        { "<urlset><url></urlset>", NGX_HTTP_CACHE_TURBO_SITEMAP_MALFORMED, 0 },
+        { "<other/>", NGX_HTTP_CACHE_TURBO_SITEMAP_ROOT, 0 },
+        { "<![CDATA[text]]><urlset/>", NGX_HTTP_CACHE_TURBO_SITEMAP_MALFORMED, 0 },
+        { "</urlset>", NGX_HTTP_CACHE_TURBO_SITEMAP_MALFORMED, 0 },
+        { "<urlset><foo><bar><baz>text</baz></bar></foo></urlset>",
+          NGX_HTTP_CACHE_TURBO_SITEMAP_OK, 0 },
+        { "<urlset><url><foo>text</foo></url></urlset>",
+          NGX_HTTP_CACHE_TURBO_SITEMAP_OK, 0 },
+        { "<urlset>", NGX_HTTP_CACHE_TURBO_SITEMAP_MALFORMED, 0 },
+        { "\n<urlset/>", NGX_HTTP_CACHE_TURBO_SITEMAP_OK, 0 },
+        { "\n<urlset>", NGX_HTTP_CACHE_TURBO_SITEMAP_MALFORMED, 0 }
+    };
+    ngx_uint_t i, count;
+    ngx_str_t host = ngx_string("warm.test");
+    ngx_int_t rc;
+    ngx_http_cache_turbo_sitemap_res_t res;
+
+    test_name = "ordinary_xml";
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        count = 0;
+        rc = ngx_http_cache_turbo_sitemap_parse((const u_char *) cases[i].doc,
+                                               strlen(cases[i].doc), &host,
+                                               ordinary_sink, &count, &res);
+        CHECK(rc == cases[i].rc, "ordinary XML result");
+        CHECK(count == cases[i].count, "ordinary XML URL count");
+    }
+}
+
+
 int
 main(void)
 {
@@ -910,11 +1204,21 @@ main(void)
     test_exiting_sends_nothing();
     test_mark_sent_with_pages_only();
     test_mark_handler();
+    test_ordinary_xml();
+    test_short_non_gzip_body();
+    test_nested_index_reuses_context();
     test_sitemap_delivery("sitemap_small_inline", 4, 0, TEST_SITEMAP_COMPLETE);
     test_sitemap_delivery("sitemap_large_yields", 4096, 1, TEST_SITEMAP_COMPLETE);
+    test_sitemap_delivery("sitemap_large_alloc_fail", 4096, 1,
+                          TEST_SITEMAP_ALLOC_FAIL);
+    test_sitemap_delivery("sitemap_parse_context_alloc_fail", 4096, 1,
+                          TEST_SITEMAP_PARSE_CONTEXT_FAIL);
+    test_sitemap_delivery("sitemap_large_exiting", 4096, 1, TEST_SITEMAP_EXITING);
     test_sitemap_delivery("sitemap_large_superseded", 4096, 1,
                           TEST_SITEMAP_SUPERSEDE);
 #if (NGX_HTTP_CACHE_TURBO_GUNZIP)
+    test_real_gzip_sitemap(0);
+    test_real_gzip_sitemap(1);
     test_sitemap_delivery("sitemap_gzip_index_yields", 4096, 1,
                           TEST_SITEMAP_GZIP_INDEX);
 #endif
