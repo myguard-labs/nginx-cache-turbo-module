@@ -22,7 +22,7 @@ from collections.abc import Iterator
 from test_runtime_base import *
 from test_runtime_base import PORT_OFFSETS, MemcachedServer, Nginx, RedisServer
 
-from areas.place import _PL_CROWD, _PlNode
+from areas.place import _PL_CROWD, _PlBackend, _PlNode
 
 _RF_PREFIX = "refusal-"
 _RF_VALID = 4           # seconds, for the sites with "stale" in the name
@@ -255,7 +255,36 @@ def test_refusal_head_page_stale_redis(ng: Nginx, redis: RedisServer) -> None:
     _rf_head_stale(ng, _rf_redis(redis))
 
 
-def _rf_login_crowd(ng: Nginx, l2: str = "") -> None:
+def _rf_trace(backend: _PlBackend, site: str):
+    """Record one site's bounded diagnostic events while backend.lock is held."""
+    events: list[tuple] = []
+    dropped = [0]
+
+    def observe(host: str, event: str, sequence: int) -> None:
+        if host != site:
+            return
+        if len(events) >= 512:
+            dropped[0] += 1
+            return
+        hits = (sum(1 for name, _ in backend.hits if name == site)
+                if not sequence else None)
+        events.append((event, time.monotonic(), sequence, backend.now[site],
+                       backend.peak[site], hits))
+
+    return observe, events, dropped
+
+
+def _rf_peak(backend: _PlBackend, site: str, event: str, trace: bool) -> int:
+    if trace:
+        with backend.lock:
+            peak = backend.peak[site]
+            if backend.observer is not None:
+                backend.observer(site, event, 0)
+            return peak
+    return backend.peak[site]
+
+
+def _rf_login_crowd(ng: Nginx, l2: str = "", *, trace: bool = False) -> None:
     """Visitors with a login, on a page they may not have. Their answers are
     not stored, so the limit is what a page that is not cached costs."""
     wrong: list[str] = []
@@ -265,14 +294,28 @@ def _rf_login_crowd(ng: Nginx, l2: str = "") -> None:
         _rf_from_l2(rf, l2)
         time.sleep(_RF_VALID + 0.5)
         for site in ("auth-fresh", "auth-stale"):
+            if trace:
+                observe, events, dropped = _rf_trace(rf.a, site)
+                with rf.a.lock:
+                    rf.a.observer = observe
             cold = rf.crowd(site, "/none", want=_PL_CROWD, **_RF_LOGIN)[0]
-            peak = rf.a.peak[site]
+            peak = _rf_peak(rf.a, site, "cold-sample", trace)
             print(f"{site} not cached: {cold} fetches, {peak} at the same time")
             _rf_crowd(rf, site, "/a/1", wrong, cold, **_RF_LOGIN)
             # with Redis some give up waiting at once; their number varies
-            if rf.a.peak[site] > peak + 2:
-                wrong.append(f"{site}: {rf.a.peak[site]} fetches at the same "
+            stale_peak = _rf_peak(rf.a, site, "stale-sample", trace)
+            overlap = stale_peak > peak + 2
+            if overlap:
+                wrong.append(f"{site}: {stale_peak} fetches at the same "
                              f"time, {peak} for a page that is not cached")
+            if trace:
+                with rf.a.lock:
+                    rf.a.observer = None
+                if overlap:
+                    print(f"{site} compared peaks: cold={peak}, stale={stale_peak}")
+                    print(f"{site} overlap trace (event, monotonic, "
+                          f"sequence, active, peak, hits): "
+                          f"{events}; dropped={dropped[0]}")
     assert not wrong, wrong
 
 
@@ -281,7 +324,7 @@ def test_refusal_login(ng: Nginx) -> None:
 
 
 def test_refusal_login_redis(ng: Nginx, redis: RedisServer) -> None:
-    _rf_login_crowd(ng, _rf_redis(redis))
+    _rf_login_crowd(ng, _rf_redis(redis), trace=True)
 
 
 def _rf_open_breaker(ng: Nginx, name: str, l2: str = "") -> None:
