@@ -14,6 +14,7 @@ ngx_uint_t  ngx_test_warning_calls;
 ngx_uint_t  ngx_test_debug_calls;
 ngx_uint_t  ngx_test_warning_level;
 ngx_int_t   ngx_test_store_bits;
+ngx_uint_t  ngx_test_store_local_only;
 ngx_uint_t  ngx_test_store_gen;
 time_t      ngx_test_store_ttl;
 time_t      ngx_test_store_retain_ttl;
@@ -40,6 +41,7 @@ reset_faults(void)
     ngx_test_debug_calls = 0;
     ngx_test_warning_level = 0;
     ngx_test_store_bits = 0;
+    ngx_test_store_local_only = 0;
     ngx_test_store_gen = 0;
     ngx_test_store_ttl = 0;
     ngx_test_store_retain_ttl = 0;
@@ -160,6 +162,8 @@ main(void)
                                                         20, 80);
     CHECK(rc == NGX_OK && ngx_test_marker_store_calls == 1,
           "successful marker resolution must retain the ordinary path");
+    CHECK(ngx_test_store_local_only == 1,
+          "a marker recovered from L2 must only be stored in L1");
     CHECK(ngx_test_store_bits == 3 && ngx_test_store_gen == 7
               && ngx_test_store_ttl == 20
               && ngx_test_store_retain_ttl == 80,

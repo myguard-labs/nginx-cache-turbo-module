@@ -3673,6 +3673,55 @@ def _spawn_node(ng: Nginx, name: str, port_offset: int) -> Nginx:
     return b
 
 
+def test_l2_memcached_variant_purge_refills(
+        ng: Nginx, origin: Origin, mc: MemcachedServer) -> None:
+    """Purge a varied URL and refill its variants on a peer sharing L2."""
+    path = "/mc/variant-purge-refill"
+    uri = f"{path}?v=al"
+    control = "/mc/variant-purge-control?v=al"
+    marker = l2_key(f"{path}\x1fvarymark", prefix="mc:")
+    en = {"Accept-Language": "en"}
+    languages = ("en", "de")
+    old: dict[str, bytes] = {}
+
+    for lang in languages:
+        headers = {"Accept-Language": lang}
+        status, old[lang], response = fetch(ng.port, uri, headers)
+        assert status == 200 and "x-cache" not in response
+        assert fetch(ng.port, uri, headers)[1] == old[lang]
+        obj = l2_key(f"{path}\x1fgen=0\x1flang2={lang}", prefix="mc:")
+        assert wait_for(lambda key=obj: mc.exists(key)), lang
+    assert old["en"] != old["de"]
+    assert wait_for(lambda: (mc.get(marker) or b"")[-1:] == b"\x00")
+    status, unaffected, _ = fetch(ng.port, control, en)
+    assert status == 200
+
+    status, reply, _ = fetch_raw(ng.port, uri, method="PURGE")
+    assert status == 200 and json.loads(reply) == {"purged": 1}, reply
+    assert wait_for(lambda: (mc.get(marker) or b"")[-1:] == b"\x01")
+
+    peer = _spawn_node(ng, "server-mc-variant-purge-refill",
+                       PORT_OFFSETS["l2_memcached_cold_reader"])
+    try:
+        origin_path = "/variant-purge-refill?v=al"
+        for lang in languages:
+            headers = {"Accept-Language": lang}
+            before = origin.hits_for(origin_path)
+            status, new, response = fetch(peer.port, uri, headers)
+            assert status == 200 and "x-cache" not in response
+            assert new != old[lang] and origin.hits_for(origin_path) == before + 1
+            status, cached, response = fetch(peer.port, uri, headers)
+            assert status == 200 and cached == new and response.get("x-cache") == "HIT"
+            assert origin.hits_for(origin_path) == before + 1
+        status, cached, response = fetch(ng.port, control, en)
+        assert status == 200 and cached == unaffected and response.get("x-cache") == "HIT"
+        assert (mc.get(marker) or b"")[-1:] == b"\x01"
+    finally:
+        peer.stop()
+        peer.assert_clean_logs()
+    drain_origin(origin)
+
+
 def test_l2_memcached_cold_purge_reports_incomplete(
         ng: Nginx, origin: Origin, mc: MemcachedServer) -> None:
     """A cold purger still sends the base DELETE, then reports uncertainty.
@@ -4060,7 +4109,7 @@ class _MarkerFaultMemcached:
     """A Memcached proxy in front of the real one that can answer the GETs of
     chosen keys with an error reply, while every other command passes through.
     `gets` logs (time.monotonic(), key) per GET and `sets` the key of every
-    SET that Memcached has answered. A GET of a key in `hold_keys` is answered
+    successful store. A GET of a key in `hold_keys` is answered
     only once `release` is set."""
 
     def __init__(self, upstream: int) -> None:
@@ -4110,7 +4159,7 @@ class _MarkerFaultMemcached:
                     if key in self.fail_keys:
                         conn.sendall(b"SERVER_ERROR injected\r\n")
                         continue
-                elif name in (b"set", b"add"):
+                elif name in (b"set", b"add", b"cas"):
                     payload += rd.read(int(args[4]) + 2)
                 up.sendall(payload)
                 reply = up_rd.readline()
@@ -4119,7 +4168,7 @@ class _MarkerFaultMemcached:
                     reply += up_rd.readline()
                 # Logged first: the value has landed even if nginx has given up
                 # on the reply.
-                if name == b"set":
+                if name in (b"set", b"add", b"cas") and reply == b"STORED\r\n":
                     self.sets.append(key)
                 conn.sendall(reply)
 
@@ -4190,11 +4239,7 @@ def _l3_node(ng: Nginx, mc: MemcachedServer, slug: str, directives: str = "",
 
 def _wait_marker_writes(proxy: _MarkerFaultMemcached, marker: str,
                         count: int) -> None:
-    """Wait until `count` writes of `marker` by node B have reached Memcached.
-
-    B writes the marker it reads from L2 back to L2, and writes it again with
-    every variant it stores; the client does not wait for either. Such a write
-    still has the old generation, so it must not land after A's PURGE."""
+    """Wait for the asynchronous shared marker writes from variant stores."""
     assert wait_for(lambda: proxy.sets.count(marker) >= count), (
         f"B's {count} writes of {marker} never reached L2: {proxy.sets}")
 
@@ -4246,7 +4291,7 @@ def _l3_purge_during_failed_check(
         assert headers.get("x-cache") == "HIT", headers
         if prime is not None:
             prime(b, uri)
-        _wait_marker_writes(proxy, marker, 1 if prime is None else 2)
+            _wait_marker_writes(proxy, marker, 1)
 
         log_start = _errlog_window_start(ng)
         status, reply, _ = fetch_raw(ng.port, uri, method="PURGE")
@@ -4526,7 +4571,6 @@ def _l3_checked_after_clock_step(
     with _l3_node(ng, mc, slug, directives, env=env) as (b, proxy):
         stored = time.monotonic()
         assert fetch(b.port, uri, hdr)[1] == old
-        _wait_marker_writes(proxy, marker, 1)
         status, reply, _ = fetch_raw(ng.port, uri, method="PURGE")
         assert status == 200 and json.loads(reply)["purged"] == 1, reply
         step(-back)
@@ -4654,13 +4698,14 @@ def test_L3_future_dated_marker_is_no_excuse_for_a_miss(
                   "cache_turbo_valid 1s; cache_turbo_stale_mult 8;",
                   env=env) as (b, proxy):
         old["l3aheadstale"] = get(b.port, "l3aheadstale", "fr")[0]
+        _wait_marker_writes(proxy, marker("l3aheadstale"), 1)
         step(7)
         for slug in old:
             get(b.port, slug, "nl")
             assert wait_for(lambda s=slug: get(b.port, s, "nl")[1] == "HIT"), \
                 f"{slug}: B never stored its variant"
             _wait_marker_writes(proxy, marker(slug),
-                                3 if slug == "l3aheadstale" else 2)
+                                2 if slug == "l3aheadstale" else 1)
         start = time.monotonic()
         for slug in old:
             status, reply, _ = fetch_raw(ng.port, f"/mc/{slug}?v=al",

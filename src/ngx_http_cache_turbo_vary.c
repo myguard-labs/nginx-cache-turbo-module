@@ -1145,9 +1145,10 @@ ngx_http_cache_turbo_variant_index_name(ngx_str_t *base, u_char *buf,
  * is mandatory and precedes the optional L2 write-through. The purge path uses
  * this entry point after preflighting every digest-derived key, so an EVP
  * failure cannot occur after it has deleted the base object. NGX_DECLINED
- * means L1 succeeded but the L2 SET could not be launched. NGX_ABORT, only with
+ * means L1 succeeded but the L2 write could not be launched. NGX_ABORT, only with
  * `guard` set: L1 holds a live marker of a newer purge generation, so neither
- * tier was written. A PURGE passes guard 0, so it is never refused. */
+ * tier was written. A guarded Memcached write also preserves a newer generation
+ * in L2, asynchronously. PURGE passes guard 0 and writes unconditionally. */
 ngx_int_t
 ngx_http_cache_turbo_marker_store_key(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf,
@@ -1208,26 +1209,21 @@ ngx_http_cache_turbo_marker_store_key(ngx_http_request_t *r,
         return rc == NGX_DECLINED ? NGX_ABORT : NGX_ERROR;
     }
 
-    /* P3-5: write the marker through to L2 too, keyed by marker_hash (the
-     * SAME key a marker-cold consult GETs -- see access_l2_marker_get()).
-     * The L1 store above is node-local by design; this is what lets a
-     * DIFFERENT node, cold for this
-     * marker (fresh boot, LRU-evicted marker node), still learn "this base
-     * URL has a classified variant" from L2 instead of falling straight
-     * through to an unpopulated base-key L2 GET. Fire-and-forget async SET,
-     * same as the L9 tag_add write-through a few lines below this call site
-     * in filters.c -- never on the request's blocking path, and NULL-safe
-     * (memcached's vtable has no atomic SADD/SMEMBERS for the variant
-     * index, but `set` IS implemented on both backends, so this write-through
-     * is not gated on backend->tag_add the way the variant index is). */
-    if (clcf->backend && clcf->backend->set && r != NULL
-        && clcf->backend->set(r, clcf, marker_key, blob, sizeof(blob),
-                              ttl, retain_ttl) != NGX_OK)
-    {
-        return NGX_DECLINED;
+    /* Publish the marker asynchronously so another node can resolve the
+     * variant. A marker recovered from L2 is stored locally (r is NULL). */
+    if (r == NULL || clcf->backend == NULL || clcf->backend->set == NULL) {
+        return NGX_OK;
     }
 
-    return NGX_OK;
+    if (guard && clcf->backend == &ngx_http_cache_turbo_memcached_backend) {
+        rc = ngx_http_cache_turbo_memcached_set_marker(clcf, marker_key, blob,
+                                                       retain_ttl);
+    } else {
+        rc = clcf->backend->set(r, clcf, marker_key, blob, sizeof(blob), ttl,
+                                retain_ttl);
+    }
+
+    return rc == NGX_OK ? NGX_OK : NGX_DECLINED;
 }
 
 

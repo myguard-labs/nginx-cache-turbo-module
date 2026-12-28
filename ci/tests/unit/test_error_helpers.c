@@ -172,6 +172,7 @@ reset_observations(void)
     ngx_test_redis_done_active = 0;
     ngx_test_redis_done_op = NULL;
     ngx_test_pnalloc_fails = 0;
+    ngx_test_pnalloc_fail_at = 0;
     ngx_test_pnalloc_used = 0;
     ngx_test_temp_buf_calls = 0;
     ngx_test_cleanup_add_fails = 0;
@@ -487,6 +488,274 @@ test_memcached_drain_ownership(void)
           "memcached drain first reply byte must clear, never arm, backoff state");
     CHECK(op.clean == 1 && ngx_test_mc_done_calls == 1,
           "memcached complete first reply must remain poolable and tear down once");
+    reset_observations();
+}
+
+static void
+test_memcached_marker_launch(void)
+{
+    static const struct {
+        int enabled, no_op, backoff, alloc_at, no_command;
+        ngx_int_t launch_rc, expected;
+        time_t ttl;
+    } cases[] = {
+        {0, 0, 0, 0, 0, NGX_OK, NGX_DECLINED, 60},
+        {1, 0, 0, 0, 0, NGX_OK, NGX_DECLINED, 0},
+        {1, 1, 0, 0, 0, NGX_OK, NGX_ERROR, 60},
+        {1, 0, 1, 0, 0, NGX_OK, NGX_ERROR, 60},
+        {1, 0, 0, 1, 0, NGX_OK, NGX_ERROR, 60},
+        {1, 0, 0, 2, 0, NGX_OK, NGX_ERROR, 60},
+        {1, 0, 0, 3, 0, NGX_OK, NGX_ERROR, 60},
+        {1, 0, 0, 0, 1, NGX_OK, NGX_ERROR, 60},
+        {1, 0, 0, 0, 0, NGX_ERROR, NGX_ERROR, 60},
+        {1, 0, 0, 0, 0, NGX_OK, NGX_OK, 60},
+        {1, 0, 0, 0, 0, NGX_OK, NGX_OK, 31 * 86400},
+    };
+    u_char key[32] = {1}, blob[NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE + 2] = {0};
+    ngx_http_cache_turbo_loc_conf_t clcf = {0};
+
+    clcf.redis_connect_backoff = 100;
+    clcf.redis_prefix = (ngx_str_t) {3, (u_char *) "ct:"};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        reset_observations();
+        clcf.redis_enable = cases[i].enabled;
+        ngx_test_mc_op_create_fails = cases[i].no_op;
+        ngx_test_set_armed = cases[i].backoff;
+        ngx_test_pnalloc_fail_at = cases[i].alloc_at;
+        ngx_test_temp_buf_fails = cases[i].no_command;
+        ngx_test_set_dispatch_result = cases[i].launch_rc;
+        ngx_test_set_dispatches = 0;
+
+        ngx_int_t rc = ngx_http_cache_turbo_memcached_set_marker(&clcf, key,
+                                    blob, cases[i].ttl);
+        CHECK(rc == cases[i].expected, "marker launch must report the admission or launch result");
+        CHECK(ngx_test_destroy_pool_calls == (rc == NGX_ERROR && !cases[i].no_op),
+              "marker launch must destroy exactly the abandoned operation pool");
+        CHECK(ngx_test_set_dispatches == (rc == NGX_OK || cases[i].launch_rc == NGX_ERROR),
+              "marker launch must dispatch only after all prerequisites pass");
+        if (rc == NGX_OK) {
+            time_t expiry = cases[i].ttl + (cases[i].ttl > 30 * 86400 ? ngx_time() : 0);
+            CHECK(ngx_test_mc_get_op.exptime == expiry && !ngx_test_mc_get_op.is_store,
+                  "marker launch must preserve retention and start with a read");
+            CHECK(ngx_test_mc_get_op.send->pos[0] == 'g', "marker launch must ask for a CAS field");
+        }
+    }
+    reset_observations();
+}
+
+static void
+test_memcached_marker_order(void)
+{
+    ngx_http_cache_turbo_mc_op_t op = {0};
+    u_char outgoing[] = {7, CR, LF};
+    u_char value[NGX_HTTP_CACHE_TURBO_L2ENV_LEN + NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE + 2] = {0};
+
+    op.marker = (ngx_str_t) {sizeof(outgoing), outgoing};
+    ngx_http_cache_turbo_l2env_write(value, op.key_hash);
+    value[sizeof(value) - 1] = 8;
+    ngx_test_blob_result = NGX_OK;
+    ngx_test_marker_header = (ngx_http_cache_turbo_blob_hdr_t) {0, 2};
+    CHECK(ngx_http_cache_turbo_mc_marker_newer(&op, value, sizeof(value)),
+          "a newer resident marker must be kept");
+    value[sizeof(value) - 1] = 7;
+    CHECK(!ngx_http_cache_turbo_mc_marker_newer(&op, value, sizeof(value)),
+          "the same generation may be refreshed");
+    value[sizeof(value) - 1] = 8;
+    CHECK(!ngx_http_cache_turbo_mc_marker_newer(&op, value, sizeof(value) - 1),
+          "an ordinary short value cannot carry a marker generation");
+    op.key_hash[0] = 1;
+    CHECK(!ngx_http_cache_turbo_mc_marker_newer(&op, value, sizeof(value)),
+          "a value bound to another key cannot carry this key's generation");
+    op.key_hash[0] = 0;
+    ngx_test_blob_result = NGX_ERROR;
+    CHECK(!ngx_http_cache_turbo_mc_marker_newer(&op, value, sizeof(value)),
+          "validation failure must reject the marker classification");
+    ngx_test_blob_result = NGX_OK;
+    ngx_test_marker_header.headers_len = 1;
+    CHECK(!ngx_http_cache_turbo_mc_marker_newer(&op, value, sizeof(value)),
+          "a cache object carrying headers is not a marker");
+    ngx_test_marker_header = (ngx_http_cache_turbo_blob_hdr_t) {0, 1};
+    CHECK(!ngx_http_cache_turbo_mc_marker_newer(&op, value, sizeof(value)),
+          "a marker must have both payload fields");
+    CHECK(ngx_http_cache_turbo_marker_gen_newer(1, 255)
+          && ngx_http_cache_turbo_marker_gen_newer(128, 1)
+          && !ngx_http_cache_turbo_marker_gen_newer(129, 1)
+          && ngx_http_cache_turbo_marker_gen_newer(1, 0)
+          && !ngx_http_cache_turbo_marker_gen_newer(0, 1),
+          "generation ordering must keep the wrap, half-range and initial-generation rules");
+}
+
+static void
+test_memcached_marker_token(void)
+{
+    static const char *fields[] = {" 17", " 18446744073709551615", "", " ",
+                                   " 100000000000000000000", " x", " /"};
+    ngx_http_cache_turbo_mc_op_t op = {0};
+    u_char header[64];
+
+    op.rbuf = header;
+    op.key.len = 1;
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+        int length = snprintf((char *) header, sizeof(header), "VALUE k 0 2%s\r\n", fields[i]);
+        ngx_str_t token = {0};
+        CHECK(length > 0 && (size_t) length < sizeof(header), "test header must fit");
+        ngx_int_t rc = ngx_http_cache_turbo_mc_cas_token(&op, header + length, &token);
+        CHECK(rc == (i < 2 ? NGX_OK : NGX_ERROR), "CAS field must be a nonempty bounded decimal");
+        if (rc == NGX_OK) {
+            CHECK(token.len == strlen(fields[i] + 1)
+                  && memcmp(token.data, fields[i] + 1, token.len) == 0,
+                  "CAS field must point to the exact digits in the reply");
+        }
+    }
+}
+
+static ssize_t
+marker_write_pending(ngx_connection_t *c, u_char *buf, size_t size)
+{
+    (void) c; (void) buf; (void) size;
+    return NGX_AGAIN;
+}
+
+static void
+test_memcached_marker_reader(void)
+{
+    static const struct {
+        ngx_int_t result;
+        ssize_t recv;
+        int timeout, alloc_fail, has_token;
+        u_char generation, command;
+        unsigned done, clean, prior_reason, reason;
+    } cases[] = {
+        {NGX_OK, NGX_AGAIN, 0, 0, 1, 7, 0, 0, 0, 0, 0},
+        {NGX_OK, NGX_ERROR, 0, 0, 1, 7, 0, 1, 0, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER},
+        {NGX_OK, 1, 1, 0, 1, 7, 0, 1, 0, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_TIMEOUT},
+        {NGX_OK, 1, 1, 0, 1, 7, 0, 1, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER,
+                                             NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER},
+        {NGX_AGAIN, 1, 0, 0, 1, 7, 0, 0, 0, 0, 0},
+        {NGX_ERROR, 1, 0, 0, 1, 7, 0, 1, 0, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL},
+        {NGX_ERROR, 1, 0, 0, 1, 7, 0, 1, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER,
+                                                NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER},
+        {NGX_OK, 1, 0, 0, 0, 7, 0, 1, 0, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL},
+        {NGX_OK, 1, 0, 0, 1, 8, 0, 1, 1, 0, 0},
+        {NGX_OK, 1, 0, 0, 1, 7, 'c', 0, 0, 0, 0},
+        {NGX_DECLINED, 1, 0, 0, 1, 7, 'a', 0, 0, 0, 0},
+        {NGX_DECLINED, 1, 0, 1, 1, 7, 0, 1, 0, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        ngx_http_cache_turbo_mc_op_t op = {0};
+        ngx_connection_t c = {0};
+        ngx_event_t read = {0}, write = {0};
+        ngx_pool_t pool = {0};
+        ngx_test_marker_log_t log = {cases[i].prior_reason ? NGX_LOG_ERR : NGX_LOG_INFO};
+        u_char reply[192] = {0}, buffer[192];
+        u_char marker[] = {7, CR, LF};
+        size_t value_len = NGX_HTTP_CACHE_TURBO_L2ENV_LEN
+                           + NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE + 2;
+        const char *token = cases[i].has_token ? " 17" : "";
+        int header_len = snprintf((char *) reply, sizeof(reply), "VALUE k 0 %zu%s\r\n",
+                                  value_len, token);
+        if (header_len <= 0 || (size_t) header_len + value_len > sizeof(reply)) {
+            CHECK(0, "marker read fixture must fit the buffer");
+            return;
+        }
+        ngx_http_cache_turbo_l2env_write(reply + header_len, op.key_hash);
+        reply[(size_t) header_len + value_len - 1] = cases[i].generation;
+
+        reset_observations();
+        op.peer.connection = &c;
+        op.pool = &pool;
+        op.rbuf = buffer;
+        op.rcap = sizeof(buffer);
+        op.key = (ngx_str_t) {1, (u_char *) "k"};
+        op.marker = (ngx_str_t) {sizeof(marker), marker};
+        op.timeout = cases[i].command == 'c' ? 100 : 0;
+        op.reason = cases[i].prior_reason;
+        c.data = &op;
+        c.log = &log;
+        c.read = &read;
+        c.write = &write;
+        c.recv = scripted_recv_once;
+        c.send = marker_write_pending;
+        read.data = write.data = &c;
+        read.timedout = cases[i].timeout;
+        read.timer_set = op.timeout != 0;
+        ngx_test_temp_buf_fails = cases[i].alloc_fail;
+        ngx_test_mc_parse_result = cases[i].result;
+        ngx_test_mc_value_offset = (size_t) header_len;
+        ngx_test_blob_result = NGX_OK;
+        ngx_test_marker_header = (ngx_http_cache_turbo_blob_hdr_t) {0, 2};
+        test_recv_data = reply;
+        test_recv_len = (size_t) header_len + value_len;
+        test_recv_result = cases[i].recv > 0 ? (ssize_t) test_recv_len : cases[i].recv;
+
+        ngx_http_cache_turbo_mc_read_marker(&read);
+        CHECK(ngx_test_mc_done_calls == cases[i].done && op.clean == cases[i].clean
+              && op.reason == cases[i].reason,
+              "marker reader must retain, await or terminate with the expected event state");
+        if (cases[i].alloc_fail) {
+            CHECK(!op.is_store, "marker allocation failure must not count as an issued store");
+        }
+        if (cases[i].timeout) {
+            CHECK(ngx_test_log_calls == (log.log_level >= NGX_LOG_INFO),
+                  "marker timeout must respect the connection's log threshold");
+        }
+        if (cases[i].command == 0) {
+            CHECK(op.send == NULL, "marker reader must not queue a write for this outcome");
+        } else {
+            CHECK(op.send && op.send->pos[0] == cases[i].command && op.is_store,
+                  "marker reader must queue the correct conditional command");
+            CHECK(read.handler == ngx_http_cache_turbo_mc_read_drain
+                  && ngx_test_del_timer_calls == (op.timeout != 0)
+                  && ngx_test_add_timer_calls == (op.timeout != 0),
+                  "marker writer must transfer the deadline and install its completion handler");
+        }
+        ngx_test_mc_done_op = NULL;
+    }
+    reset_observations();
+}
+
+static void
+test_memcached_marker_ack(void)
+{
+    enum { DELETE, SET, ADD, CAS };
+    static const struct {
+        const char *reply;
+        int cmd;
+        unsigned clean, reason;
+    } cases[] = {
+        {"STORED\r\n", CAS, 1, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE},
+        {"NOT_STORED\r\n", ADD, 1, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE},
+        {"NOT_STORED\r\n", CAS, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER},
+        {"NOT_FOUND\r\n", CAS, 1, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE},
+        {"NOT_FOUND\r\n", DELETE, 1, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE},
+        {"NOT_FOUND\r\n", SET, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER},
+        {"EXISTS\r\n", CAS, 1, NGX_HTTP_CACHE_TURBO_L2_REASON_NONE},
+        {"EXISTS\r\n", ADD, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER},
+        {"ERROR\r\n", CAS, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER},
+        /* In-memory tokens with the same initial byte and length as an ack. */
+        {"NOT_CACHED\r\n", ADD, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL},
+        {"NOT_READY\r\n", CAS, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL},
+        {"EXPIRE\r\n", CAS, 0, NGX_HTTP_CACHE_TURBO_L2_REASON_PROTOCOL},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        reset_observations();
+        ngx_http_cache_turbo_mc_op_t op = {0};
+        ngx_connection_t conn = { .data = &op, .recv = scripted_recv_once };
+        ngx_event_t read = { .data = &conn };
+
+        op.is_store = cases[i].cmd != DELETE;
+        op.is_add = cases[i].cmd == ADD;
+        op.is_cas = cases[i].cmd == CAS;
+        test_recv_data = (const u_char *) cases[i].reply;
+        test_recv_len = strlen(cases[i].reply);
+        test_recv_result = (ssize_t) test_recv_len;
+        ngx_http_cache_turbo_mc_read_drain(&read);
+        CHECK(ngx_test_mc_done_calls == 1 && op.clean == cases[i].clean,
+              "each status must complete exactly once and only matching commands can reuse the connection");
+        CHECK(op.reason == cases[i].reason,
+              "conditional losses, unsupported statuses and unrecognized words have distinct outcomes");
+    }
     reset_observations();
 }
 
@@ -3854,7 +4123,8 @@ finish_growth_fixture(void)
 {
     size_t  i;
 
-    for (i = 0; i < ngx_test_growth_allocs; i++) {
+    for (i = 0; i < sizeof(ngx_test_growth_allocations)
+                    / sizeof(ngx_test_growth_allocations[0]); i++) {
         free(ngx_test_growth_allocations[i].data);
         ngx_test_growth_allocations[i].data = NULL;
     }
@@ -4021,8 +4291,18 @@ test_P3_memcached_release_growth_buffers(void)
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
+    test_memcached_marker_launch();
+    test_memcached_marker_order();
+    test_memcached_marker_token();
+    test_memcached_marker_reader();
+    test_memcached_marker_ack();
+    if (argc == 2 && strcmp(argv[1], "--marker") == 0) {
+        (void) fprintf(stderr, "memcached marker: %d failures\n", failures);
+        return failures ? 1 : 0;
+    }
+
     test_warm_prerequisite_error();
     test_warm_schedule_error();
     test_warm_disabled_error();

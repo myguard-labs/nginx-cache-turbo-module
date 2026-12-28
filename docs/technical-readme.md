@@ -378,6 +378,10 @@ With L2 a known marker is checked there again, for fresh pages at most once
 per `cache_turbo_vary_marker_revalidate` seconds (default 2), so that a purge
 on one node reaches the others.
 
+A marker fetched from L2 repairs only the node's L1. An ordinary variant
+write publishes its marker to Memcached with `gets` followed by `cas` or
+`add`, which preserves a newer generation already held in Memcached.
+
 ### Why it works this way
 
 - **Raw URI by default.** Only the operator knows which arguments do not

@@ -1477,6 +1477,10 @@ ngx_int_t ngx_http_cache_turbo_variant_hash(ngx_http_request_t *r,
     NGX_HTTP_CACHE_TURBO_MUST_CHECK;
 ngx_int_t ngx_http_cache_turbo_marker_hash(ngx_str_t *base, u_char out[32])
     NGX_HTTP_CACHE_TURBO_MUST_CHECK;
+/* Publish a fixed-size marker blob without lowering its L2 generation. */
+ngx_int_t ngx_http_cache_turbo_memcached_set_marker(
+    ngx_http_cache_turbo_loc_conf_t *clcf, u_char *key_hash, u_char *blob,
+    time_t retain_ttl) NGX_HTTP_CACHE_TURBO_MUST_CHECK;
 ngx_int_t ngx_http_cache_turbo_marker_store_key(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf,
     ngx_http_cache_turbo_zone_t *z, u_char marker_key[32], ngx_int_t bits,

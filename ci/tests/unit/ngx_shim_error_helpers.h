@@ -35,6 +35,8 @@ typedef unsigned char  u_char;
 #define ngx_memcpy  memcpy
 #define ngx_memcmp(s1, s2, n)  memcmp(s1, s2, n)
 #define ngx_inline  inline
+#define ngx_log_debug0(level, log, err, msg) ((void) 0)
+#define ngx_str_null(s) do { (s)->len = 0; (s)->data = NULL; } while (0)
 #define ngx_strncmp(s1, s2, n) \
     strncmp((const char *) (s1), (const char *) (s2), (n))
 
@@ -300,6 +302,8 @@ typedef struct {
     unsigned                          accounted:1;
     /* CT-STATS-OUTCOMES-L2: mirrors the shipped op's SET-issue flag. */
     unsigned                          is_store:1;
+    unsigned                          is_add:1;
+    unsigned                          is_cas:1;
     ngx_http_cache_turbo_vhost_slot_t *vhost;
     /* GET-WRONG-KEY: the digest get_finish binds the value to. EXERCISED --
      * the envelope tests set it and assert the strip outcome. */
@@ -311,8 +315,47 @@ typedef struct {
     size_t                            rlen;
     size_t                            rcap;
     ngx_str_t                         key;
+    ngx_str_t                         marker;
+    time_t                            exptime;
+    ngx_peer_connection_t             peer;
     ngx_pool_cleanup_t               *req_cln;
 } ngx_http_cache_turbo_mc_op_t;
+
+#define NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE 92
+typedef struct {
+    size_t headers_len;
+    size_t body_len;
+} ngx_http_cache_turbo_blob_hdr_t;
+
+static ngx_int_t ngx_test_mc_parse_result;
+static size_t ngx_test_mc_value_offset;
+static ngx_int_t ngx_test_blob_result;
+static ngx_http_cache_turbo_blob_hdr_t ngx_test_marker_header;
+
+static ngx_int_t
+ngx_http_cache_turbo_mc_parse(ngx_http_cache_turbo_mc_op_t *op,
+    u_char **value, size_t *len, size_t *consumed)
+{
+    if (ngx_test_mc_parse_result == NGX_OK) {
+        *value = op->rbuf + ngx_test_mc_value_offset;
+        *len = op->rlen - ngx_test_mc_value_offset;
+        *consumed = op->rlen;
+    }
+    return ngx_test_mc_parse_result;
+}
+
+/* Marker decisions depend on the result of generic blob validation. */
+static ngx_int_t
+ngx_http_cache_turbo_blob_validate(const u_char *blob, size_t len,
+    ngx_http_cache_turbo_blob_hdr_t *out, const u_char **hdr_block,
+    const u_char **body, ngx_pool_t *pool, void *refs_out, void *refs_buf,
+    ngx_uint_t refs_cap)
+{
+    (void) blob; (void) len; (void) hdr_block; (void) body;
+    (void) pool; (void) refs_out; (void) refs_buf; (void) refs_cap;
+    *out = ngx_test_marker_header;
+    return ngx_test_blob_result;
+}
 
 typedef struct ngx_http_cache_turbo_redis_walk_s {
     ngx_int_t   status;
@@ -487,13 +530,27 @@ extern ngx_int_t   ngx_test_members_result;
         (str)->data = (u_char *) text;                                       \
     } while (0)
 
-#define ngx_log_error(level, log, err, fmt, ...)                             \
+#define ngx_test_log_error(level, log, err, fmt, ...)                        \
     do {                                                                     \
         ngx_test_log_calls++;                                                \
         ngx_test_log_level = (level);                                        \
         ngx_test_log_errno = (err);                                          \
         ngx_test_log = (log);                                                \
         ngx_test_log_format = (fmt);                                         \
+    } while (0)
+
+#define ngx_log_error ngx_test_log_error
+
+typedef struct {
+    ngx_uint_t log_level;
+} ngx_test_marker_log_t;
+
+/* Marker reader tests use a real threshold instead of an opaque log handle. */
+#define ngx_test_marker_log_error(level, log, ...)                            \
+    do {                                                                     \
+        if (((const ngx_test_marker_log_t *) (log))->log_level >= (level)) {  \
+            ngx_test_log_error(level, log, __VA_ARGS__);                      \
+        }                                                                    \
     } while (0)
 
 static void ngx_http_cache_turbo_mc_op_fail(
@@ -719,6 +776,7 @@ ngx_destroy_pool(ngx_pool_t *pool)
  * would fail a later test that checks reply or cursor CONTENT, and pass for the
  * wrong reason until then. `used` is reset by reset_observations. */
 static int     ngx_test_pnalloc_fails;
+static int     ngx_test_pnalloc_fail_at;
 static size_t  ngx_test_pnalloc_used;
 
 /* The growth fixtures use individually releasable allocations. Record their
@@ -764,6 +822,7 @@ ngx_pnalloc(ngx_pool_t *pool, size_t size)
     }
 
     if (ngx_test_pnalloc_fails
+        || (ngx_test_pnalloc_fail_at > 0 && --ngx_test_pnalloc_fail_at == 0)
         || size > sizeof(storage) - ngx_test_pnalloc_used)
     {
         return NULL;
@@ -1323,9 +1382,15 @@ ngx_sprintf(u_char *p, const char *fmt, ...)
     size_t format_len;
     int len;
 
-    /* Memcached uses this seam only for dispatch ordering. */
+    /* The real backend runtime tests cover command encoding. */
     if (strncmp(fmt, "set ", 4) == 0) {
         *p++ = 'x';
+        return p;
+    }
+    if (strncmp(fmt, "gets ", 5) == 0 || strncmp(fmt, "add ", 4) == 0
+        || strncmp(fmt, "cas ", 4) == 0)
+    {
+        *p++ = (u_char) fmt[0];
         return p;
     }
 

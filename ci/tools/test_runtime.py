@@ -37,7 +37,10 @@ from areas.hostile_l2_tls import *
 from areas.hostile_origin import *
 from areas.http import *
 from areas.l2 import *
-from areas.l2 import test_l2_memcached_cold_purge_reports_incomplete
+from areas.l2 import (
+    test_l2_memcached_cold_purge_reports_incomplete,
+    test_l2_memcached_variant_purge_refills,
+)
 from areas.place import *
 from areas.policy import *
 from areas.refusal import *
@@ -1012,6 +1015,7 @@ def run_all(ng: Nginx, origin: Origin,
             test_l2_shutdown_memcached_get_hit_http1(ng, origin, mc)  # CT-PARKED-SHUTDOWN
             test_l2_memcached_cross_instance_fill(ng, origin, mc)  # v13
             test_l2_memcached_cold_purge_reports_incomplete(ng, origin, mc)
+            test_l2_memcached_variant_purge_refills(ng, origin, mc)
             test_l2_memcached_restart_burst_never_serves_marker(ng, origin, mc)
             test_L3_throttled_miss_does_not_revive_purged_object(ng, origin, mc)
             test_L3_throttled_miss_does_not_undo_peer_purge(ng, origin, mc)
