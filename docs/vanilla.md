@@ -118,6 +118,8 @@ http {
     cache_turbo_zone name=ct 256m;
 
     map $request_uri $vanilla_private_route {
+        # Keep encoded or non-canonical paths outside this cache.
+        ~^[^?]*(%|//|/\.\.?(/|\?|$)) 1;
         default 0;
         ~^/(?:dashboard|entry|messages|post|api)(?:[/?]|$) 1;
     }
@@ -137,6 +139,8 @@ http {
             cache_turbo_backend       vanilla;
             # Preserve the original URL after try_files redirects to index.php.
             cache_turbo_key           $host$request_uri;
+            # These lists replace inherited predicates; repeat any custom
+            # parent cookie or access guards here as well.
             cache_turbo_bypass        $vanilla_private_route;
             cache_turbo_no_store      $vanilla_private_route;
 

@@ -146,6 +146,8 @@ http {
     # Apply original-route policy in the PHP location. Include deployed
     # mount prefixes and any private paths introduced by extensions.
     map $request_uri $shopware_private {
+        # Keep encoded or non-canonical paths outside this cache.
+        ~^[^?]*(%|//|/\.\.?(/|\?|$)) 1;
         default 0;
         ~^/(?:account|checkout|admin|api|store-api)(?:[/?]|$) 1;
     }
@@ -171,6 +173,8 @@ http {
             cache_turbo_preset        balanced;
 
             # Private routes skip lookup and storage in the PHP handler.
+            # These lists replace inherited predicates; repeat any custom
+            # parent cookie or access guards here as well.
             cache_turbo_bypass        $shopware_private;
             cache_turbo_no_store      $shopware_private;
 

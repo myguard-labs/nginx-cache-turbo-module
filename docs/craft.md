@@ -128,6 +128,8 @@ http {
     # Use the original path after try_files selects the PHP handler.
     # Edit these paths to match config/general.php.
     map $request_uri $craft_private_uri {
+        # Keep encoded or non-canonical paths outside this cache.
+        ~^[^?]*(%|//|/\.\.?(/|\?|$)) 1;
         default                                    0;
         ~*^/(?:admin|actions|login|logout)(?:[/?]|$) 1;
     }
@@ -152,6 +154,8 @@ http {
         location ~ \.php$ {
             cache_turbo               ct;
             cache_turbo_cache_control honor;
+            # These lists replace inherited predicates; repeat any custom
+            # parent cookie or access guards here as well.
             cache_turbo_bypass        $craft_private;
             cache_turbo_no_store      $craft_private;
 

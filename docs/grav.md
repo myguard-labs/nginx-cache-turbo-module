@@ -90,6 +90,8 @@ http {
 
     # Admin route from admin.yaml, preserved after the PHP redirect.
     map $request_uri $grav_admin_uri {
+        # Keep encoded or non-canonical paths outside this cache.
+        ~^[^?]*(%|//|/\.\.?(/|\?|$)) 1;
         default            0;
         ~*^/admin(?:[/?]|$) 1;
     }
@@ -119,6 +121,8 @@ http {
         location ~ \.php$ {
             cache_turbo               ct;
             cache_turbo_cache_control honor;
+            # These lists replace inherited predicates; repeat any custom
+            # parent cookie or access guards here as well.
             cache_turbo_bypass        $grav_private;
             cache_turbo_no_store      $grav_private;
 

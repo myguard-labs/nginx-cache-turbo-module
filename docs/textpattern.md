@@ -44,6 +44,8 @@ http {
     cache_turbo_zone name=ct 256m;
 
     map $request_uri $textpattern_private_route {
+        # Keep encoded or non-canonical paths outside this cache.
+        ~^[^?]*(%|//|/\.\.?(/|\?|$)) 1;
         default 0;
         ~^/(?:textpattern)(?:[/?]|$) 1;
     }
@@ -59,6 +61,8 @@ http {
         location ~ \.php$ {
             cache_turbo         ct;
             cache_turbo_backend textpattern;
+            # These lists replace inherited predicates; repeat any custom
+            # parent cookie or access guards here as well.
             cache_turbo_bypass        $textpattern_private_route;
             cache_turbo_no_store      $textpattern_private_route;
             cache_turbo_key     $host$request_uri;

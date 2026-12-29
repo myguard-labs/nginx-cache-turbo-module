@@ -52,6 +52,8 @@ http {
     cache_turbo_zone name=ct 256m;
 
     map $request_uri $spip_private_route {
+        # Keep encoded or non-canonical paths outside this cache.
+        ~^[^?]*(%|//|/\.\.?(/|\?|$)) 1;
         default 0;
         ~^/(?:ecrire)(?:[/?]|$) 1;
     }
@@ -67,6 +69,8 @@ http {
         location ~ \.php$ {
             cache_turbo         ct;
             cache_turbo_backend spip;
+            # These lists replace inherited predicates; repeat any custom
+            # parent cookie or access guards here as well.
             cache_turbo_bypass        $spip_private_route;
             cache_turbo_no_store      $spip_private_route;
             cache_turbo_key     $host$request_uri;

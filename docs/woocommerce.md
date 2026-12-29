@@ -123,6 +123,8 @@ http {
     # Apply the WooCommerce and WordPress route policy in the PHP location.
     # Include the deployed store slugs, REST prefix and site mount.
     map $request_uri $wc_private_route {
+        # Keep encoded or non-canonical paths outside this cache.
+        ~^[^?]*(%|//|/\.\.?(/|\?|$)) 1;
         default 0;
         ~^/(?:cart|checkout|my-account)(?:[/?]|$) 1;
         ~^/(?:wp-admin|wp-json)(?:[/?]|$)         1;
@@ -144,6 +146,8 @@ http {
             cache_turbo_backend       woocommerce;  # implies wordpress
             # Preserve the original URL after try_files redirects to index.php.
             cache_turbo_key           $host$request_uri;
+            # These lists replace inherited predicates; repeat any custom
+            # parent cookie or access guards here as well.
             cache_turbo_bypass        $wc_private_route;
             cache_turbo_no_store      $wc_private_route;
 

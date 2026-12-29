@@ -82,6 +82,8 @@ http {
     # Verify against your `meta` table: slugs are per-language and editable.
     # ADD YOUR RANDOMIZED ADMIN DIRECTORY HERE -- e.g. /admin3250jyr2e
     map $request_uri $ps_private_path {
+        # Keep encoded or non-canonical paths outside this cache.
+        ~^[^?]*(%|//|/\.\.?(/|\?|$)) 1;
         default                          0;
         "~*^/(cart|order|order-confirmation|order-follow|order-slip)(/|\?|$)"   1;
         "~*^/(history|identity|my-account|addresses|address)(/|\?|$)"           1;
@@ -120,6 +122,8 @@ http {
             # bypass = skip the lookup; no_store = also refuse to save it.
             # Bypass alone would still let a private page be STORED under the
             # shared key. Always pair them.
+            # These lists replace inherited predicates; repeat any custom
+            # parent cookie or access guards here as well.
             cache_turbo_bypass        $ps_private;
             cache_turbo_no_store      $ps_private;
 

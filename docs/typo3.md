@@ -135,6 +135,8 @@ http {
     cache_turbo_zone name=ct 256m;
 
     map $request_uri $typo3_private_route {
+        # Keep encoded or non-canonical paths outside this cache.
+        ~^[^?]*(%|//|/\.\.?(/|\?|$)) 1;
         default 0;
         ~^/(?:typo3)(?:[/?]|$) 1;
     }
@@ -153,6 +155,8 @@ http {
         location ~ \.php$ {
             cache_turbo         ct;
             cache_turbo_backend typo3;    # implies cache_control honor
+            # These lists replace inherited predicates; repeat any custom
+            # parent cookie or access guards here as well.
             cache_turbo_bypass        $typo3_private_route;
             cache_turbo_no_store      $typo3_private_route;
             # Preserve the original URL after try_files redirects to index.php.

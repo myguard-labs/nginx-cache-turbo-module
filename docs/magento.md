@@ -212,6 +212,8 @@ http {
     # Apply original-route policy in the PHP location. Replace your-admin-path
     # with the deployed admin path and include any store or mount prefixes.
     map $request_uri $magento_private {
+        # Keep encoded or non-canonical paths outside this cache.
+        ~^[^?]*(%|//|/\.\.?(/|\?|$)) 1;
         default 0;
         ~^/(?:checkout|customer|graphql|rest|soap|sales)(?:[/?]|$) 1;
         ~^/(?:newsletter|wishlist|paypal|review)(?:[/?]|$)        1;
@@ -241,6 +243,8 @@ http {
             cache_turbo_preset        balanced;
 
             # Private routes skip lookup and storage in the PHP handler.
+            # These lists replace inherited predicates; repeat any custom
+            # parent cookie or access guards here as well.
             cache_turbo_bypass        $magento_private;
             cache_turbo_no_store      $magento_private;
 

@@ -269,8 +269,20 @@ mounts, route aliases, localized paths and plugins when defining the policy.
 Keep the preset's cookie and query checks and honor the origin's private
 response policy as well.
 
-`$request_uri` is the original, unnormalized request URI. If you cannot
-establish which routes are public, keep the generic handler at
+`$request_uri` is the original, unnormalized request URI. Each guide's private
+path map also bypasses paths with percent escapes, repeated slashes or dot
+segments, so nginx's path normalization cannot change that decision. These
+requests still reach the application, but neither use nor populate this
+cache. Escapes in the query alone do not trigger this path rule. Keep any
+additional normalization or route aliases used by your application outside
+the cache too.
+
+Location-level `cache_turbo_bypass` and `cache_turbo_no_store` lists replace
+their respective inherited lists. Repeat every parent cookie or access
+predicate alongside the local route predicate in each handler; adding the
+route check alone does not retain those custom parent checks.
+
+If you cannot establish which routes are public, keep the generic handler at
 `cache_turbo off;` and enable caching only for verified public routes. Where
 routing changes location, carry the public-route decision to the handler that
 serves the response. See [XenForo](xenforo.md#public-routes-on-a-php-fpm-vhost).

@@ -45,6 +45,8 @@ points. See [private routes](README.md#keep-private-routes-outside-the-cache).
 
 ```nginx
 map $request_uri $mantisbt_private_route {
+    # Keep encoded or non-canonical paths outside this cache.
+    ~^[^?]*(%|//|/\.\.?(/|\?|$)) 1;
     default 0;
     ~^/(?:admin|api)(?:[/?]|$) 1;
 }
@@ -58,6 +60,8 @@ location / {
 location ~ \.php$ {
     cache_turbo         ct;
     cache_turbo_backend mantisbt;
+    # These lists replace inherited predicates; repeat any custom
+    # parent cookie or access guards here as well.
     cache_turbo_bypass  $mantisbt_private_route;
     cache_turbo_no_store $mantisbt_private_route;
     cache_turbo_key     $host$request_uri;

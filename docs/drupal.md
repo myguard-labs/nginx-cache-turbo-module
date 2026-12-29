@@ -181,6 +181,8 @@ http {
     cache_turbo_zone name=ct 256m;
 
     map $request_uri $drupal_private_route {
+        # Keep encoded or non-canonical paths outside this cache.
+        ~^[^?]*(%|//|/\.\.?(/|\?|$)) 1;
         default 0;
         ~^/(?:user|admin|node/add|system|jsonapi|oauth)(?:[/?]|$) 1;
     }
@@ -203,6 +205,8 @@ http {
         location ~ '\.php$|^/update.php' {
             cache_turbo               ct;
             cache_turbo_backend       drupal;   # implies cache_control honor
+            # These lists replace inherited predicates; repeat any custom
+            # parent cookie or access guards here as well.
             cache_turbo_bypass        $drupal_private_route;
             cache_turbo_no_store      $drupal_private_route;
             # Preserve the original URL after try_files redirects to index.php.
