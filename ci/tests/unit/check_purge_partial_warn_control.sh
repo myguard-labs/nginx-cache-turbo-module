@@ -10,6 +10,7 @@ BIN="$TMP_DIR/test_purge_digest_order"
 
 restore() {
 	CTRL_PURGE_NO_PARTIAL_WARN=0 CTRL_PURGE_IGNORE_MARKER_SET=0 \
+		CTRL_PURGE_VARY_FIRST_PAGE_503=0 \
 		bash "$DIR/extract_purge_digest_order.sh" >/dev/null
 	rm -rf "${TMP_DIR:?}"
 }
@@ -39,3 +40,5 @@ check_mutation CTRL_PURGE_NO_PARTIAL_WARN \
 	"partial purge failure must emit exactly one warning"
 check_mutation CTRL_PURGE_IGNORE_MARKER_SET \
 	"failed generation SET must report HTTP 500 and l2 incomplete"
+check_mutation CTRL_PURGE_VARY_FIRST_PAGE_503 \
+	"initial auto-Vary walk failure must answer 500 incomplete even when the base delete failed"

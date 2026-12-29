@@ -2240,12 +2240,14 @@ def _keyl2_missed(port: int, origin: Origin, uri: str, needle: str,
 
 
 def _keyl2_purge(port: int, uri: str) -> tuple[int, str]:
-    s, b, _ = fetch_raw(port, uri, method="PURGE")
+    s, b, h = fetch_raw(port, uri, method="PURGE")
+    assert h.get("cache-control") == "no-store", (s, b, h)
     return s, b
 
 
 def _keyl2_key(port: int, uri: str) -> tuple[int, str]:
-    s, b, _ = fetch(port, f"/_ok?key={uri}", method="POST")
+    s, b, h = fetch(port, f"/_ok?key={uri}", method="POST")
+    assert h.get("cache-control") == "no-store", (s, b, h)
     return s, b
 
 
@@ -2257,10 +2259,11 @@ def _keyl2_incomplete(reply: tuple[int, str]) -> None:
 def test_purge_l2_refused_redis(ng: Nginx, origin: Origin,
                                 redis: RedisServer) -> None:
     """CT1222W-PURGE-KEY-L2-FAIL: Redis refuses the delete (ACL without DEL),
-    or the AUTH or SELECT before it: 503 "l2 delete failed" from PURGE and
-    ?key=, L1 purged, the L2 copy still there. An auto-Vary PURGE whose
-    variant walk runs says "l2":"incomplete". The same node answers 200 once
-    the ACL allows DEL, with and without keepalive."""
+    a read-only replica, or the AUTH or SELECT before it: 503 "l2 delete failed"
+    from PURGE and ?key=, L1 purged, the L2 copy still there. An auto-Vary PURGE
+    whose variant walk completes or whose first SSCAN fails says
+    "l2":"incomplete". The same node answers 200 once writes are allowed,
+    with and without keepalive."""
     pfx, user = "ctref:", "ctnodel"
     tag = f"rf{time.time_ns()}"
     creds = f"db=3 user={user} password=aclpw"
@@ -2269,20 +2272,39 @@ def test_purge_l2_refused_redis(ng: Nginx, origin: Origin,
         redis.cli("ACL", "SETUSER", user, "reset", "on", ">aclpw", "~*",
                   "+@all", *rules)
 
+    def read_only(on: bool) -> None:
+        # Match the whole-zone replica fixture: retain keys and refuse writes.
+        if on:
+            redis.cli("REPLICAOF", "127.0.0.1",
+                      str(ng.port + PORT_OFFSETS["redis_dead"]))
+        else:
+            redis.cli("REPLICAOF", "NO", "ONE")
+
     def in_l2(uri: str) -> bool:
         return redis.cli("-n", "3", "EXISTS", l2_key(uri, pfx)) == "1"
+
+    def stored_keys() -> set[str]:
+        return set(redis.cli("-n", "3", "--scan",
+                             "--pattern", pfx + "*").splitlines())
 
     def stored(port: int, uri: str) -> None:
         _keyl2_prime(port, uri)
         assert wait_for(lambda: in_l2(uri)), f"{uri} not in L2"
 
-    def refused(port: int, label: str, rules: tuple[str, ...]) -> None:
+    def refused(port: int, label: str, rules: tuple[str, ...],
+                *, readonly: bool = False) -> None:
         for route, purge in (("p", _keyl2_purge), ("k", _keyl2_key)):
             uri = f"/c/{tag}-{label}-{route}"
             acl()
             stored(port, uri)
             acl(*rules)
-            got = purge(port, uri)
+            if readonly:
+                read_only(True)
+            try:
+                got = purge(port, uri)
+            finally:
+                if readonly:
+                    read_only(False)
             assert got == (503, _L2_FAILED), (label, route, got)
             assert in_l2(uri), f"{label}/{route}: L2 copy should be untouched"
             # L1 is gone: the refill from L2 is not a memory HIT of the old
@@ -2303,6 +2325,7 @@ def test_purge_l2_refused_redis(ng: Nginx, origin: Origin,
             with _keyl2_server(ng, "cache_turbo_redis", redis.port, pfx,
                                opts=creds + keepalive) as (port, _):
                 refused(port, f"{label}-del", ("-del",))
+                refused(port, f"{label}-readonly", (), readonly=True)
                 if not keepalive:
                     # without a pool every delete logs in again
                     refused(port, "auth", ("off",))
@@ -2339,7 +2362,36 @@ def test_purge_l2_refused_redis(ng: Nginx, origin: Origin,
                 _keyl2_variants(port, uri)
                 got = _keyl2_purge(port, uri)
                 assert got[0] == 200, (label, got)
+
+                # Both commands are refused, rather than a lost connection or
+                # a successful walk following a failed base delete.
+                uri = f"/v/{tag}-{label}-both?v=al"
+                index = pfx + "tag: " + l2_key(uri + "\x1fvaridx", prefix="")
+                kept = {index, l2_key(uri + "\x1fvarymark", pfx)}
+                kept.update(l2_key(f"{uri}\x1fgen=0\x1flang2={lang}", pfx)
+                            for lang in ("en", "fr"))
+                _keyl2_variants(port, uri)
+                assert wait_for(lambda kept=kept: kept <= stored_keys()), \
+                    f"{label}: combined-failure variants not in L2"
+                acl("-del", "-sscan")
+                got = _keyl2_purge(port, uri)
+                _keyl2_incomplete(got)
+                body = json.loads(got[1])
+                assert body.get("error") == "purge incomplete" \
+                    and body.get("complete") is False, got
+                assert kept <= stored_keys(), \
+                    f"{label}: combined command refusal removed L2 keys"
+                acl()
+                got = _keyl2_purge(port, uri)
+                assert got[0] == 200, (label, got)
+                assert wait_for(lambda kept=kept: not kept & stored_keys()), \
+                    f"{label}: healthy retry left variants in L2"
+                for lang in (_EN, _FR):
+                    assert _keyl2_missed(port, origin, uri,
+                                         f"{tag}-{label}-both?v=al", lang), \
+                        f"{label}: variant {lang} survived the healthy retry"
     finally:
+        read_only(False)
         redis.cli("ACL", "DELUSER", user)
 
 
