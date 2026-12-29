@@ -168,6 +168,13 @@ http {
             fastcgi_param  SCRIPT_FILENAME $document_root$fastcgi_script_name;
             fastcgi_pass   craft;
         }
+
+        # Match the configured private-route map; edit deployed route names.
+        # Keep this after the PHP regex so index.php uses that handler.
+        location ~* ^/(?:admin|actions|login|logout)(?:/|$) {
+            cache_turbo off;
+            try_files $uri /index.php?$query_string;
+        }
     }
 }
 ```
