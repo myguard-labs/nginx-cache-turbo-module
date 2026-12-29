@@ -76,4 +76,17 @@ if [ "${CTRL_PURGE_IGNORE_MARKER_SET:-0}" = 1 ]; then
 	sed -i "s/$result/return rc == NGX_DECLINED ? NGX_OK : NGX_ERROR;/" "$OUT"
 fi
 
+# Confusing an initial auto-Vary walk failure with a tag walk's unavailable
+# backend changes 500/incomplete into 503/unavailable. The initial-page cases
+# must reject that acknowledgement even when the base DEL also failed.
+if [ "${CTRL_PURGE_VARY_FIRST_PAGE_503:-0}" = 1 ]; then
+	guard='ngx_uint_t  down = !tp->is_auto_vary'
+	if [ "$(grep -cF "$guard" "$OUT")" -ne 1 ]; then
+		echo "✗ initial-walk mutation could not find the auto-Vary guard" >&2
+		rm -f "$OUT"
+		exit 1
+	fi
+	sed -i 's/!tp->is_auto_vary/1/' "$OUT"
+fi
+
 echo "✓ extracted PURGE digest-order path → $(basename "$OUT")"

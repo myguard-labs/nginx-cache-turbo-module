@@ -548,6 +548,52 @@ test_walk_terminal_base_failed(void)
     }
 }
 
+/* An initial SSCAN command error has no pages. Exercise the real base-delete
+ * acknowledgement and auto-Vary launch before feeding its terminal reply.
+ * NULL also covers transport loss, which must keep the same response shape. */
+static void
+test_walk_initial_failure(void)
+{
+    ngx_cache_turbo_l1_backend_t      l1 = { test_lookup, test_purge_key };
+    ngx_cache_turbo_backend_t         redis = { test_del, test_purge_tag,
+                                                 test_tagkey, test_del_cb };
+    ngx_http_cache_turbo_zone_t       zone = { 0 };
+    ngx_shm_zone_t                    shm_zone = { &zone };
+    ngx_http_cache_turbo_loc_conf_t   clcf;
+    ngx_http_request_t                request;
+    ngx_connection_t                  connection;
+    ngx_pool_t                        pool;
+    ngx_http_cache_turbo_tagpurge_t   *tp;
+    ngx_http_cache_turbo_redis_walk_t  walk = { NGX_ERROR, 0 };
+    ngx_uint_t                        base_failed, transport;
+    const char                       *want = INCOMPLETE("1");
+
+    for (base_failed = 0; base_failed < 2; base_failed++) {
+        for (transport = 0; transport < 2; transport++) {
+            reset_case(&request, &pool, &connection, &clcf, &l1, &redis,
+                       &shm_zone);
+            l2_answer = base_failed ? NGX_ERROR : NGX_OK;
+            (void) run_purge(&request, &clcf);
+            tp = l2_walk_data;
+            CHECK(tp != NULL && tp->base_failed == base_failed
+                      && tp->is_auto_vary && l2_del_cb_calls == 1
+                      && l2_purge_tag_calls == 1 && request.send_calls == 0,
+                  "initial walk failure must follow the base acknowledgement");
+            if (tp == NULL) {
+                continue;
+            }
+            (void) ngx_http_cache_turbo_tag_purge_terminal(&request, tp,
+                                                        transport ? NULL : &walk);
+            CHECK(request.send_calls == 1
+                      && request.sent_status == NGX_HTTP_INTERNAL_SERVER_ERROR
+                      && request.sent_body.len == strlen(want)
+                      && memcmp(request.sent_body.data, want, strlen(want)) == 0,
+                  "initial auto-Vary walk failure must answer 500 incomplete "
+                  "even when the base delete failed");
+        }
+    }
+}
+
 int
 main(void)
 {
@@ -690,6 +736,7 @@ main(void)
 
     check_l2_answers();
     test_walk_terminal_base_failed();
+    test_walk_initial_failure();
 
     /* Appended-case control: reset_case() must restore the configured backend
      * after the L1-only fixture above instead of leaking that case's mode. */
