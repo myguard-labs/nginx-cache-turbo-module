@@ -190,7 +190,7 @@ the one that decides everything.**
 | Framework | Session cookie | Stable name? | Set for a **guest**? | Origin sends `private`? |
 |---|---|---|---|---|
 | **Django** | `sessionid` | ✅ | **Conditional: only if something writes the session** — see below | No (only `Vary: Cookie`) |
-| **Laravel** | `<APP_NAME>_session` (11.x) / `<APP_NAME>-session` (12/13.x) | ❌ **env- & version-derived** | **Yes, always** | No |
+| **Laravel** | `<APP_NAME>_session` (11.x) / version-dependent in 12.x / `<APP_NAME>-session` (13.x) ([details](#why-there-is-no-framework-preset)) | ❌ **env- & version-derived** | **Yes, always** | No |
 | **Rails** | `_<appname>_session` | ❌ **per-app** | Lazy, but flash + CSRF usually trip it | Not guaranteed |
 | **Symfony** | `PHPSESSID` | ✅ (but collides — see below) | Conditional: lazy in theory | **Yes, on session start** |
 | **Flask** | `session` | ✅ (but dangerously generic) | Only if session written (`flash()` writes) | No (only `Vary: Cookie`) |
