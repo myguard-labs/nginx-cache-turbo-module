@@ -1,4 +1,4 @@
-# sync-sha: 41cbc146863562a0fbef886bd17b4c06e4aaf8c9665259710baa68f7d11e4050
+# sync-sha: fea0c09c658ed7a867c4141c329996b444a2c2011ba33de00dda2537e54067a0
 name: Static
 
 # Lane L-static (CI-L5): lint, validation, security scanners, fuzz smoke
@@ -218,13 +218,24 @@ jobs:
         run: ci/linter/run-all.sh
       # checksec is needed by ci/tests/test_check_hardening.py and by the
       # hardened-build check below; check-hardening.sh fails (never skips) without it.
-      - name: Install checksec and nginx
+      - name: Install checksec and extract nginx
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y checksec nginx
+          sudo apt-get install -y checksec
           checksec --version | sed -n '1p'
-          nginx -v
+          # Extract nginx locally so package scripts cannot start a host service.
+          nginx_dir="$(mktemp -d "$RUNNER_TEMP/craft-nginx.XXXXXX")"
+          cd "$nginx_dir"
+          apt-cache policy nginx
+          apt-get download nginx
+          for package in ./*.deb; do
+            dpkg-deb --field "$package" Package Version Architecture
+            dpkg-deb --extract "$package" root
+          done
+          nginx_bin="$nginx_dir/root/usr/sbin/nginx"
+          "$nginx_bin" -v
+          echo "CT_CRAFT_CONTROL_NGINX=$nginx_bin" >> "$GITHUB_ENV"
       - name: Python unit tests (ci/tests)
         # ci/tests/*.py (breadcrumb guard, abort-fixture accounting, pre-commit
         # selector) were run by no workflow. A venv keeps pytest off the system
@@ -240,6 +251,7 @@ jobs:
           python3 -m venv --system-site-packages "$RUNNER_TEMP/pytest-venv"
           "$RUNNER_TEMP/pytest-venv/bin/python" -m pip install --quiet \
             pytest==9.1.0 pytest-xdist==3.8.0 execnet==2.1.2 prometheus_client==0.26.0
+          "$RUNNER_TEMP/pytest-venv/bin/python" -m pytest -v -p no:cacheprovider ci/tests/test_craft_control_routing.py
           "$RUNNER_TEMP/pytest-venv/bin/python" -m pytest -q -n4 --dist=loadgroup --max-worker-restart=0 -p ci.tests.serial_group -p no:cacheprovider ci/tests/*.py
 
       - name: README metrics table matches the stats contract

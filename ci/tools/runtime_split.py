@@ -10,6 +10,7 @@ Refresh the times from a job log that has the "TIMING test_x 1.234s" lines:
     python3 ci/tools/runtime_split.py update debug build-test.log
 Show a cut:
     python3 ci/tools/runtime_split.py show debug 4
+    python3 ci/tools/runtime_split.py show single 3 --roster pr
 """
 
 import argparse
@@ -121,12 +122,19 @@ def main():
     parser.add_argument("action", choices=("update", "show"))
     parser.add_argument("profile", choices=PROFILES)
     parser.add_argument("value", help="the log to read, or the number of groups to show")
+    parser.add_argument("--roster", choices=("full", "pr"), default="full",
+                        help="roster tier to show (default: full)")
     args = parser.parse_args()
     if args.action == "update":
+        if args.roster != "full":
+            parser.error("--roster pr is only supported by show")
         print(f"{update(args.profile, args.value)} times recorded for {args.profile}")
         return 0
+    from ci_asan_observation import _expected_roots_of, _roster
+
     times = read_times(args.profile)
-    roots = _full_roster()
+    roots = _expected_roots_of(args.roster)
+    print(f"ROSTER {args.roster} {_roster(roots)['sha256']}")
     print(f"{len(roots)} tests, {sum(name not in times for name in roots)} without a time")
     for index, group in enumerate(split(roots, times, int(args.value)), 1):
         seconds = sum(times.get(name, 0) for name in group)

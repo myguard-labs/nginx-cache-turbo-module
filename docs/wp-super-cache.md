@@ -126,6 +126,12 @@ http {
         root /var/www/wordpress;
         index index.php;
 
+        # The purge hook sends PURGE for a page's own URL. Send it straight to
+        # the front controller: the $uri/ step below answers 405 for "/".
+        if ($request_method = PURGE) {
+            rewrite ^ /index.php last;
+        }
+
         location / {
             try_files $uri $uri/ /index.php?$args;
         }
@@ -137,6 +143,14 @@ http {
             cache_turbo_no_store      $wp_private_route;
             # Preserve the original URL after try_files redirects to index.php.
             cache_turbo_key           $host$request_uri;
+
+            # PURGE from this host only. Behind a proxy on this host, set up
+            # realip first, or every visitor counts as 127.0.0.1.
+            cache_turbo_purge         on;
+            limit_except GET POST PUT DELETE OPTIONS PATCH {
+                allow 127.0.0.1;
+                deny  all;
+            }
 
             cache_turbo_valid         60s;
             cache_turbo_valid         404 410 1m;   # negative caching
@@ -157,7 +171,7 @@ http {
         }
 
         location = /_cache {
-            cache_turbo_admin on;
+            cache_turbo_admin ct;
             allow 127.0.0.1;
             deny  all;
         }
@@ -171,17 +185,29 @@ WP Super Cache clears its own static files on publish via `wpsc_post_transition`
 (hooked on `transition_post_status`), plus `wp_cache_clear_cache_on_menu` on
 `wp_update_nav_menu`; both call the plugin's `wp_cache_clear_cache()` (confirmed
 in `wp-cache-phase2.php`, v3.1.1). With WP Super Cache's caching
-disabled, that hook has nothing to clear — wire the same trigger point to
-cache-turbo's admin endpoint instead:
+disabled, that hook has nothing to clear — send `PURGE` to the page's own URL
+instead. The vhost above routes it to the front controller and derives the same
+`$host$request_uri` cache key as a visitor's request without cookies. It accepts
+`PURGE` only from `127.0.0.1`:
 
 ```bash
-curl -X POST 'http://127.0.0.1/_cache?key=example.com/blog/my-post/'
-curl -X POST 'http://127.0.0.1/_cache?all=1'          # after a theme/plugin change
+curl --noproxy '*' --resolve example.com:443:127.0.0.1 \
+    -X PURGE 'https://example.com/blog/my-post/'
+# Whole-cache invalidation after a theme/plugin change:
+curl --noproxy '*' --resolve example.com:443:127.0.0.1 \
+    -X POST 'https://example.com/_cache?all=1'
 ```
 
-Add this from a `save_post` mu-plugin, same as the stock WordPress recipe in
-[`wordpress.md`](wordpress.md#purging-on-publish) — purge the post URL, the
-front page, and the relevant category archive/feed keys.
+These commands connect to this host while preserving the site's hostname for
+vhost routing and TLS certificate verification. Use your site's hostname in
+both `--resolve` and the URL. The page's path and query belong in the URL;
+nginx builds the key rather than receiving it through an admin query argument.
+
+For a mu-plugin, use the page-URL request helper and `transition_post_status`
+hook in [WP Fastest Cache — Purging on
+publish](wp-fastest-cache.md#purging-on-publish).
+Also purge the front page and relevant category archive/feed URLs, or accept
+their TTL.
 
 ## Checking it works
 
