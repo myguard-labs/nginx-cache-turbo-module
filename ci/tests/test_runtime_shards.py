@@ -118,6 +118,76 @@ class Split(unittest.TestCase):
             with self.assertRaises(ValueError):
                 runtime_split.update("debug", log, path)
 
+    def _show(self, profile, count, *options):
+        output = io.StringIO()
+        with (mock.patch.object(sys, "argv", ["runtime_split.py", "show", profile,
+                                             str(count), *options]),
+              contextlib.redirect_stdout(output)):
+            self.assertEqual(runtime_split.main(), 0)
+        return output.getvalue().splitlines()
+
+    def test_show_pr_roster_matches_the_runtime_request(self):
+        args = types.SimpleNamespace(fault_injection=True, redis_server="redis",
+                                     memcached_server="mc", roster="pr")
+        roots = runtime._requested_roots(args)
+        for profile in ("single", "multi"):
+            with self.subTest(profile=profile):
+                lines = self._show(profile, 3, "--roster", "pr")
+                times = runtime_split.read_times(profile)
+                self.assertEqual(lines[0], f"ROSTER pr {observation._roster(roots)['sha256']}")
+                self.assertEqual(lines[1],
+                                 f"{len(roots)} tests, "
+                                 f"{sum(name not in times for name in roots)} without a time")
+                groups = runtime_split.split(roots, times, 3)
+                self.assertEqual(len(lines), 5)
+                for index, group in enumerate(groups, 1):
+                    self.assertTrue(lines[index + 1].startswith(f"{index}: {len(group)} tests,"))
+                    self.assertTrue(lines[index + 1].endswith(f"{group[0]} .. {group[-1]}"))
+
+    def test_show_default_keeps_full_roster_and_distinguishes_pr(self):
+        for profile in runtime_split.PROFILES:
+            with self.subTest(profile=profile):
+                default = self._show(profile, 1)
+                self.assertEqual(default, self._show(profile, 1, "--roster", "full"))
+                self.assertEqual(default[0],
+                                 f"ROSTER full {observation._roster(_roots())['sha256']}")
+                self.assertNotEqual(default, self._show(profile, 1, "--roster", "pr"))
+
+    def test_show_one_group_per_pr_test(self):
+        roots = _roots("pr")
+        lines = self._show("single", len(roots), "--roster", "pr")
+        self.assertEqual(len(lines), len(roots) + 2)
+        for index, name in enumerate(roots, 1):
+            self.assertTrue(lines[index + 1].startswith(f"{index}: 1 tests,"))
+            self.assertTrue(lines[index + 1].endswith(f"{name} .. {name}"))
+
+    def test_show_invalid_group_count_is_refused(self):
+        for count in (0, len(_roots("pr")) + 1):
+            with self.subTest(count=count), self.assertRaisesRegex(ValueError, "cannot split"):
+                self._show("single", count, "--roster", "pr")
+
+    def test_update_cli_keeps_existing_full_roster_path(self):
+        with (mock.patch.object(sys, "argv", ["runtime_split.py", "update", "single", "run.log"]),
+              mock.patch.object(runtime_split, "update", return_value=395) as update,
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(runtime_split.main(), 0)
+        update.assert_called_once_with("single", "run.log")
+        self.assertEqual(output.getvalue(), "395 times recorded for single\n")
+
+    def test_invalid_roster_and_pr_update_are_refused_before_writing(self):
+        for argv, message in ((["show", "single", "3", "--roster", "unknown"], "invalid choice"),
+                              (["update", "single", "absent.log", "--roster", "pr"],
+                               "--roster pr is only supported by show")):
+            with (self.subTest(argv=argv),
+                  mock.patch.object(sys, "argv", ["runtime_split.py", *argv]),
+                  mock.patch.object(runtime_split, "update") as update,
+                  contextlib.redirect_stderr(io.StringIO()) as stderr,
+                  self.assertRaises(SystemExit) as error):
+                runtime_split.main()
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn(message, stderr.getvalue())
+            update.assert_not_called()
+
 
 class OneGroup(unittest.TestCase):
     ARGV = ("test_runtime.py", "--nginx-binary", "nginx", "--port", "20000")
