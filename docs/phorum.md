@@ -57,6 +57,10 @@ hierarchy), so the dynamic surface is a set of script-name prefixes, not
 
 ## Vhost
 
+The preset classifies Phorum’s stock private PHP entry points. If your
+site uses clean aliases, include their original paths in the PHP
+handler’s [private-route policy](README.md#keep-private-routes-outside-the-cache).
+
 ```nginx
 load_module modules/ngx_http_cache_turbo_module.so;
 

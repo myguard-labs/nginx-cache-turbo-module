@@ -104,22 +104,10 @@ The prefix comes from the official `vanilla` organisation's current client
 the former `github.com/vanilla/vanilla` repository no longer exists. There is
 no release to cite.
 
-The row sees `r->uri`. If the front controller internally redirects the API
-request to `/index.php` (the vhost below does, with `try_files`), the URI the
-rule sees in the PHP location is `/index.php` and the row does not match there.
-In that layout classify the original request URI, as below, and keep the
-`/api/` row for a location that serves the API directly:
-
-```nginx
-map $request_uri $vanilla_api {
-    default              0;
-    ~^/api(?:[/?]|$)     1;
-}
-
-# In the cache-enabled PHP location:
-cache_turbo_bypass   $vanilla_api;
-cache_turbo_no_store $vanilla_api;
-```
+The API and the other preset URI rows evaluate the current normalized URI.
+The vhost classifies the original API, dashboard, account, messaging and
+posting paths in its PHP handler. Update the map for the routes used by your
+installation. See [private routes](README.md#keep-private-routes-outside-the-cache).
 
 ## Vhost
 
@@ -129,9 +117,9 @@ load_module modules/ngx_http_cache_turbo_module.so;
 http {
     cache_turbo_zone name=ct 256m;
 
-    map $request_uri $vanilla_api {
-        default          0;
-        ~^/api(?:[/?]|$) 1;
+    map $request_uri $vanilla_private_route {
+        default 0;
+        ~^/(?:dashboard|entry|messages|post|api)(?:[/?]|$) 1;
     }
 
     server {
@@ -149,8 +137,8 @@ http {
             cache_turbo_backend       vanilla;
             # Preserve the original URL after try_files redirects to index.php.
             cache_turbo_key           $host$request_uri;
-            cache_turbo_bypass        $vanilla_api;
-            cache_turbo_no_store      $vanilla_api;
+            cache_turbo_bypass        $vanilla_private_route;
+            cache_turbo_no_store      $vanilla_private_route;
 
             cache_turbo_valid         60s;
             cache_turbo_valid         404 410 1m;

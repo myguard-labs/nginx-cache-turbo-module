@@ -24,11 +24,10 @@ cache_turbo_backend wordpress;
 
 That is the preset portion. In the `try_files` vhost below, the explicit
 `$host$request_uri` key preserves the original permalink after nginx internally
-redirects to `/index.php`. The preset
-auto-skips `/wp-admin/`, `/wp-login.php`, `/wp-cron.php`, `/xmlrpc.php` and
-`/wp-json/`, plus any request carrying a logged-in / password-protected-post /
-comment-author cookie, and any `?preview=` request. Site search (`?s=`) is
-**cached**, not bypassed — see below.
+redirects to `/index.php`. The vhost map keeps admin and API routes outside the
+cache in the PHP handler. The preset also checks login, password-protected post
+and comment-author cookies, plus the `preview` and `rest_route` arguments.
+Anonymous site search (`?s=`) remains eligible for caching.
 
 `cache_turbo_backend wordpress;` activates the WordPress rules and does not
 imply WooCommerce or Joomla. If the site runs WooCommerce, add its preset too:
@@ -104,11 +103,22 @@ that varies on a cookie, add that one cookie to `cache_turbo_key`.
 
 ## Vhost: page cache only
 
+The PHP handler uses the original request to keep these routes outside the
+cache after `try_files`. Include your site mount, REST prefix and plugin
+private routes in the map.
+See [private routes](README.md#keep-private-routes-outside-the-cache).
+
 ```nginx
 load_module modules/ngx_http_cache_turbo_module.so;
 
 http {
     cache_turbo_zone name=ct 256m;
+
+    map $request_uri $wp_private_route {
+        default 0;
+        ~^/(?:wp-admin|wp-json)(?:[/?]|$) 1;
+        ~^/(?:wp-login\.php|wp-cron\.php|xmlrpc\.php)(?:[/?]|$) 1;
+    }
 
     # $cookie_NAME is an EXACT-name lookup, and WordPress suffixes its cookie
     # names with an md5 of the site URL. $cookie_wordpress_logged_in_ is
@@ -132,6 +142,8 @@ http {
         location ~ \.php$ {
             cache_turbo               ct;
             cache_turbo_backend       wordpress;
+            cache_turbo_bypass        $wp_private_route;
+            cache_turbo_no_store      $wp_private_route;
             # Preserve the original URL after try_files redirects to index.php.
             cache_turbo_key           $host$request_uri;
 
@@ -343,35 +355,14 @@ their variants, never into a bypass rule:
 | BuddyPress | `bp-activity-oldestpage`, `bp-activity-filter`, `bp-activity-scope`, `bp-messages-last-check` |
 | BuddyBoss | `bp-activity-scope`, `bp-activity-filter`, `bp-activity-oldestpage`, `bp-better-messages-open-threads` |
 
-What these plugins **do** add is front-end URI surface the stock `wordpress`
-preset's admin/login-only URI list doesn't know about — regular front-end
-pages that are per-user dynamic content, not `/wp-admin/`. Bypass these
-explicitly:
+Inspect the community plugin's deployed member, group, activity, notification
+and messaging routes. Add the private paths to `$wp_private_route` so that
+the PHP handler applies both the lookup and storage guards. Keep the existing
+WordPress admin and API rows.
 
-```nginx
-cache_turbo         ct;
-cache_turbo_backend wordpress;
-
-# Forum/community plugin surfaces the stock preset doesn't cover:
-cache_turbo_bypass_uri
-    /members/          # BuddyPress/BuddyBoss profiles
-    /groups/           # BuddyPress/BuddyBoss groups — see note below
-    /activity/         # BuddyPress/BuddyBoss activity feed
-    /notifications/    # BuddyPress/BuddyBoss
-    /messages/;         # BuddyPress/BuddyBoss private messages
-
-# All plugin AJAX rides admin-ajax.php, which the wordpress preset's
-# /wp-admin/ prefix already bypasses wholesale — no extra rule needed for
-# bbp-*, wpforo_*, bp-*/activity_*/messages_*/groups_* action names.
-```
-
-**Private BuddyPress/BuddyBoss groups are a special case worth calling out
-explicitly:** membership in a specific private group lives in the WP database
-(`bp_groups_members` table), not in any cookie. There is no cookie signal for
-"is this viewer a member of THIS group" — bypassing by cookie cannot express
-it. If you run private groups, either exclude `/groups/` from caching entirely
-(`cache_turbo off` in a nested `location`) or accept that a private group's
-activity feed must never be cached keyed on cookies alone.
+**Private BuddyPress and BuddyBoss groups.** Group membership is stored in
+WordPress. Keep the groups route outside the cache when it can show private
+content. Apply that policy in the handler that serves the group page.
 
 `/forums/` topic and reply **submission** is a normal WP `POST` to the
 topic/forum permalink (not a separate URI) — already excluded by the general

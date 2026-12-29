@@ -86,11 +86,21 @@ caveat class as any other admin-configurable name in this registry.
 
 ## Vhost
 
+The PHP handler uses the original request to keep these routes outside the
+cache after `try_files`. Use the deployed control-panel paths and add your
+release’s private clean routes.
+See [private routes](README.md#keep-private-routes-outside-the-cache).
+
 ```nginx
 load_module modules/ngx_http_cache_turbo_module.so;
 
 http {
     cache_turbo_zone name=ct 256m;
+
+    map $request_uri $vbulletin_private_route {
+        default 0;
+        ~^/(?:admincp|modcp)(?:[/?]|$) 1;
+    }
 
     server {
         listen 443 ssl http2;
@@ -105,6 +115,8 @@ http {
         location ~ \.php$ {
             cache_turbo               ct;
             cache_turbo_backend       vbulletin;
+            cache_turbo_bypass        $vbulletin_private_route;
+            cache_turbo_no_store      $vbulletin_private_route;
             # Preserve the original URL after try_files redirects to index.php.
             cache_turbo_key           $host$request_uri;
 
@@ -246,12 +258,9 @@ vBulletin-specific things that bite around a full-page cache:
   admin/moderator surfaces (the admin session rides a separate `bbcpsessionhash`
   cookie — again prefix + base name, so `bb_cpsessionhash` on a `bb_`-prefixed
   install). The preset has an `/admincp/` URI row but no `/modcp/` row; the
-  ordinary member cookies should still bypass a logged-in moderator, but add a
-  `$request_uri`-based bypass/no-store map for the actual CP paths as a separate
-  route guard. The front-controller warning in [docs/README.md](README.md#two-traps-these-guides-keep-pointing-at)
-  explains why a PHP-location `cache_turbo_bypass_uri /modcp;` may see only
-  `/index.php`. Apply the same treatment to login/register and private-message /
-  UCP flows if your current vBulletin release routes them through clean URLs.
+  vhost map covers both control panels in the PHP handler. Apply the same
+  treatment to login, registration, private messaging and user control-panel
+  routes if your release serves them through clean URLs.
 - **vBulletin's datastore is not the nginx layer.** vB caches its own settings,
   permissions, usergroups, and phrases in an internal *datastore* (DB rows or
   memcached). That is unrelated to the nginx full-page cache and does **not**

@@ -209,14 +209,14 @@ http {
 
     upstream fastcgi_backend { server unix:/run/php/php-fpm.sock; }
 
-    # The preset's URI rules match $uri, which try_files has already rewritten
-    # to /index.php by the time the module runs, so the preset's uris[] can
-    # never fire on a Magento vhost. Gate the private surfaces on $request_uri
-    # instead -- the ORIGINAL request line, which an internal redirect does not
-    # touch -- and apply the result inside the .php location below.
+    # Apply original-route policy in the PHP location. Replace your-admin-path
+    # with the deployed admin path and include any store or mount prefixes.
     map $request_uri $magento_private {
-        default                                          0;
-        "~^/(checkout|customer|sales|wishlist)([/?]|$)"   1;
+        default 0;
+        ~^/(?:checkout|customer|graphql|rest|soap|sales)(?:[/?]|$) 1;
+        ~^/(?:newsletter|wishlist|paypal|review)(?:[/?]|$)        1;
+        ~^/(?:page_cache/block/esi|health_check\.php)(?:[/?]|$)   1;
+        ~^/your-admin-path(?:[/?]|$)                              1;
     }
 
     server {
@@ -234,24 +234,13 @@ http {
             cache_turbo_backend       magento;   # implies cache_control honor
                                                   # and value-keys X-Magento-Vary
 
-            # try_files has rewritten $uri to /index.php. The configured default
-            # key uses $uri, so it would collapse the WHOLE storefront onto one
-            # entry. $request_uri preserves the original request line.
+            # Preserve the original URL after try_files redirects to index.php.
             cache_turbo_key           $host$request_uri;
             cache_turbo_valid         300s;      # catalog tolerates a long TTL
             cache_turbo_valid         404 410 1m;
             cache_turbo_preset        balanced;
 
-            # Cart / account / order / wishlist: never serve from cache, and
-            # never store either. Both directives are required -- bypass alone
-            # still stores, which would write a logged-in customer's page into
-            # the zone under the original URL.
-            #
-            # Do NOT try to do this with `location ^~ /checkout { cache_turbo
-            # off; }` instead. try_files internally redirects to /index.php,
-            # nginx then re-runs the location search, and THIS block's config is
-            # what governs the response -- the `cache_turbo off` set in the
-            # /checkout block is discarded before the module ever runs.
+            # Private routes skip lookup and storage in the PHP handler.
             cache_turbo_bypass        $magento_private;
             cache_turbo_no_store      $magento_private;
 
@@ -405,15 +394,10 @@ and [outage handling](../README.md#what-outage-handling-cannot-do).
   those pages. The cap is a deliberate DoS bound: the tag list is upstream-controlled
   and each tag costs its own Redis round trip, so an unbounded list would let one
   response fire a connection storm.
-- **`/admin` is deliberately not in the preset.** Magento randomises the admin path
-  at install (`admin_` + 7 random base36 characters —
-  `Framework/Setup/BackendFrontnameGenerator`), so no shippable prefix could match
-  it. It does not need one: the admin panel always sends `no-store, no-cache`,
-  which `honor` already refuses. If you want belt-and-braces, give your actual
-  admin path its own location:
-  ```nginx
-  location /admin_k3f9x2q/ { cache_turbo off; }
-  ```
+- **The admin path varies by installation.** Set it in the vhost's route map
+  and keep `Cache-Control` handling enabled. See
+  [private routes](README.md#keep-private-routes-outside-the-cache) for how to
+  restrict caching to confirmed public routes.
 - **Strip marketing params from the key.** Magento's VCL removes `utm_*`, `gclid`,
   `fbclid`, `msclkid`, `mc_*`, `srsltid`, `gad_*`, `_gl`, `dclid`, `wbraid`,
   `gbraid` and friends from the URL before hashing, so a hundred ad-tagged

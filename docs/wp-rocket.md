@@ -139,6 +139,10 @@ Same structure as the stock WordPress vhost in
 extra in the vhost once its own page-cache feature is switched off in its
 admin settings:
 
+Define the [WordPress private-route map](wordpress.md#vhost-page-cache-only)
+in `http` before using this example. Include the private routes used by
+your plugins in that map.
+
 ```nginx
 load_module modules/ngx_http_cache_turbo_module.so;
 
@@ -173,6 +177,8 @@ http {
         location ~ \.php$ {
             cache_turbo               ct;
             cache_turbo_backend       wordpress;
+            cache_turbo_bypass        $wp_private_route;
+            cache_turbo_no_store      $wp_private_route;
             # Preserve the original URL after try_files redirects to index.php.
             cache_turbo_key           $host$request_uri;
 

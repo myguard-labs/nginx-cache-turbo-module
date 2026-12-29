@@ -42,9 +42,19 @@ for those visitors and cannot let a client steer a shared cache bucket.
 
 ## Vhost core
 
+The PHP handler uses the original request to keep these routes outside the
+cache after `try_files`. Use the deployed private-area path, including any
+mount prefix.
+See [private routes](README.md#keep-private-routes-outside-the-cache).
+
 ```nginx
 http {
     cache_turbo_zone name=ct 256m;
+
+    map $request_uri $spip_private_route {
+        default 0;
+        ~^/(?:ecrire)(?:[/?]|$) 1;
+    }
 
     server {
         server_name example.com;
@@ -57,6 +67,8 @@ http {
         location ~ \.php$ {
             cache_turbo         ct;
             cache_turbo_backend spip;
+            cache_turbo_bypass        $spip_private_route;
+            cache_turbo_no_store      $spip_private_route;
             cache_turbo_key     $host$request_uri;
             cache_turbo_valid   120s;
             cache_turbo_preset  balanced;

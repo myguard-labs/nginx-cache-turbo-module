@@ -94,11 +94,21 @@ uncached endpoint. Most sites should just accept the miss.
 
 ## Vhost
 
+The PHP handler uses the original request to keep these routes outside the
+cache after `try_files`. Use the deployed Panel path, including any mount
+prefix.
+See [private routes](README.md#keep-private-routes-outside-the-cache).
+
 ```nginx
 load_module modules/ngx_http_cache_turbo_module.so;
 
 http {
     cache_turbo_zone name=ct 256m;
+
+    map $request_uri $kirby_private_route {
+        default 0;
+        ~^/(?:panel)(?:[/?]|$) 1;
+    }
 
     server {
         listen 443 ssl http2;
@@ -113,6 +123,8 @@ http {
         location ~ \.php$ {
             cache_turbo         ct;
             cache_turbo_backend kirby;     # implies cache_control honor
+            cache_turbo_bypass        $kirby_private_route;
+            cache_turbo_no_store      $kirby_private_route;
             # Preserve the original URL after try_files redirects to index.php.
             cache_turbo_key           $host$request_uri;
 

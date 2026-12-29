@@ -253,20 +253,31 @@ This key needs a `try_files` that passes the query on, such as
 arguments are gone after the redirect, and pages that differ only in the query
 share one entry.
 
-The preset URI tier also evaluates the post-redirect `$uri`, **and so does
-`cache_turbo_bypass_uri`** — it matches `r->uri` through the same matcher. That
-matters more than it looks: `cache_turbo_bypass_uri` is the storage guard, the
-one recommended below for a private route, and behind a front controller
-`cache_turbo_bypass_uri /members/;` matches nothing, so the private page is
-cached and served to strangers. Cookies, dynamic
-query arguments, `Set-Cookie`, and honoured origin cache-control still apply,
-but a clean-path rule such as `/checkout` cannot fire after the redirect. When
-that route rule is load-bearing, classify `$request_uri` with a `map` and feed
-the result to both `cache_turbo_bypass` and `cache_turbo_no_store`; the
-[Magento](magento.md#vhost) and [Shopware](shopware6.md#vhost) guides show the
-pattern.
+### Keep private routes outside the cache
 
-**"Session" in a cookie name does not mean "logged in."** XenForo's `xf_session`,
+Preset URI rules and `cache_turbo_bypass_uri` evaluate the current normalized
+URI. A `cache_turbo_backend_prefix` rebases that URI for the preset. The
+location selected by an internal redirect has its own cache settings, so
+apply the private-route policy in the PHP location that handles the request.
+
+For known private paths, use an `http`-level `map` on `$request_uri` as in the
+[WordPress](wordpress.md#vhost-page-cache-only) and
+[Shopware](shopware6.md#vhost) examples. Pass the result to both
+`cache_turbo_bypass` and `cache_turbo_no_store` in each cache-enabled handler.
+The first skips lookup, and the second prevents storage. Include deployed
+mounts, route aliases, localized paths and plugins when defining the policy.
+Keep the preset's cookie and query checks and honor the origin's private
+response policy as well.
+
+`$request_uri` is the original, unnormalized request URI. If you cannot
+establish which routes are public, keep the generic handler at
+`cache_turbo off;` and enable caching only for verified public routes. Where
+routing changes location, carry the public-route decision to the handler that
+serves the response. See [XenForo](xenforo.md#public-routes-on-a-php-fpm-vhost).
+
+### Session cookies and login state
+
+XenForo's `xf_session`,
 Discourse's `_forum_session`, phpBB's `_sid` and MediaWiki's `<prefix>_session`
 are all handed to *anonymous* visitors. Putting one in a bypass list drops most of
 your traffic out of the cache — a performance bug wearing the costume of a safety

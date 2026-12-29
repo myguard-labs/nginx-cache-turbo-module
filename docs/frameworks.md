@@ -386,6 +386,11 @@ subdirectory silently mis-matches. `cache_turbo_bypass_uri` gives the explicit
 boundary behaviour, but its literals are not rebased: supply the app's deployed
 path (for example, `/shop/admin` for an app mounted at `/shop/`).
 
+After an internal redirect, this directive sees the normalized URI in the
+destination location. For private front-controller routes, use the
+[original-request policy](README.md#keep-private-routes-outside-the-cache)
+in the handler that serves the response.
+
 Prefixes must start with `/`. It works with or without a `cache_turbo_backend`
 preset — in pure manual mode it is your whole URI-bypass surface.
 
