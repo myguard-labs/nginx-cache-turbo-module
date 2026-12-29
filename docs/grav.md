@@ -62,12 +62,17 @@ opaque session id. There is no plaintext login cookie.
 [`grav-plugin-admin/admin.yaml`](https://github.com/getgrav/grav-plugin-admin/blob/develop/admin.yaml)
 and operators change it. It is a good default to bypass, not a guarantee.
 
-## Reverse-proxy vhost core
+## FastCGI vhost core
 
 The one thing we *can* key on: with `session.split` at its default, the
 `…-admin`-suffixed cookie exists only for admin sessions, which only exist behind
 the admin route. Matching it with a regex absorbs the unknown install hash while
 staying login-only.
+
+Include the deployed admin route and any locale or mount prefixes in the
+original-request map. Apply it in the final PHP handler. See
+[private routes](README.md#keep-private-routes-outside-the-cache) for how to
+restrict caching to confirmed public routes.
 
 ```nginx
 http {
@@ -83,11 +88,12 @@ http {
         "~*(^|;\s*)grav-site[-\w]*-admin=" 1;
     }
 
-    # Admin route (`route:` in admin.yaml -- edit if you renamed it) and the
-    # state-mutating task/nonce parameters.
-    map $uri $grav_admin_uri {
-        default          0;
-        "~*^/admin(/|$)" 1;
+    # Admin route from admin.yaml, preserved after the PHP redirect.
+    map $request_uri $grav_admin_uri {
+        # Keep encoded or non-canonical paths outside this cache.
+        ~^[^?]*(%|//|/\.\.?(/|\?|$)) 1;
+        default            0;
+        ~*^/admin(?:[/?]|$) 1;
     }
 
     map $arg_task $grav_task {
@@ -109,13 +115,14 @@ http {
         root /var/www/grav;
 
         location / {
+            try_files $uri $uri/ /index.php$is_args$args;
+        }
+
+        location ~ \.php$ {
             cache_turbo               ct;
-
-            # No preset applies -- enable the origin backstop by hand.
             cache_turbo_cache_control honor;
-
-            # bypass skips the lookup; no_store also refuses to save it.
-            # Bypass alone would still store the admin page under the shared key.
+            # These lists replace inherited predicates; repeat any custom
+            # parent cookie or access guards here as well.
             cache_turbo_bypass        $grav_private;
             cache_turbo_no_store      $grav_private;
 
@@ -124,24 +131,9 @@ http {
             cache_turbo_valid         404 410 1m;
             cache_turbo_preset        balanced;
 
-            try_files $uri $uri/ /index.php$is_args$args;
-        }
-
-        location ~ \.php$ {
-            cache_turbo               ct;
-            cache_turbo_cache_control honor;
-            cache_turbo_bypass        $grav_private;
-            cache_turbo_no_store      $grav_private;
-
             include        fastcgi_params;
             fastcgi_param  SCRIPT_FILENAME $document_root$fastcgi_script_name;
             fastcgi_pass   grav;
-        }
-
-        # Belt and braces. Edit the literal if you renamed the admin route.
-        location ^~ /admin {
-            cache_turbo off;
-            try_files $uri $uri/ /index.php$is_args$args;
         }
     }
 }
@@ -173,18 +165,16 @@ curl -s -o /dev/null -D- -H 'Cookie: grav-site-a1b2c3d=x' \
   `grav-site[-\w]*-admin`. If you set `session.name: mysite`, the wire name
   becomes `mysite-<hash>-admin` and the rule never fires. Adjust the pattern to
   your hyphenized name, and re-run the third curl above to prove it matches.
-- **`session.split: false` breaks it harder.** With splitting off, the admin
-  session shares the frontend cookie name and the `-admin` discriminator does not
-  exist. There is then *no* usable cookie signal at all — fall back to the
-  `/admin` URI bypass alone and rely on `honor`.
-- **A renamed admin route breaks the URI rule.** Edit both the `map` and the
-  `location`.
+- **`session.split: false` shares the frontend session name.** Keep the admin
+  route excluded and honor private origin responses. Enable caching only for
+  routes you have confirmed serve shared public content.
+- **A renamed admin route needs the deployed path in the map.**
 - **Logged-in *frontend* users (the login plugin) are protected only by
   `honor`.** They carry the same cookie as guests. If your theme renders
   per-user content on public pages, verify the origin sends `private`; if it does
   not, those pages are not cacheable.
-- **`?task=` and nonce parameters mutate state** and are bypassed above. Grav's
-  own nonce parameters ride alongside `task`, so the single check covers them.
+- **Requests with a nonempty `task` stay outside the cache.** Keep any
+  deployment-specific state-changing routes outside it as well.
 - **Language is a URL prefix, not a cookie.** `languages.session_store_active`
   defaults to `false`, so `/en/…` and `/fr/…` are distinct keys via
   `$request_uri` already. If you enable session-stored language, per-language

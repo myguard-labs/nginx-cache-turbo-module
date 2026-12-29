@@ -143,14 +143,13 @@ http {
 
     upstream fastcgi_backend { server unix:/run/php/php-fpm.sock; }
 
-    # The preset's URI rules match $uri, which try_files has already rewritten
-    # to /index.php by the time the module runs, so the preset's uris[] can
-    # never fire on a Shopware vhost. Gate the private surfaces on $request_uri
-    # instead -- the ORIGINAL request line, which an internal redirect does not
-    # touch -- and apply the result inside the .php location below.
+    # Apply original-route policy in the PHP location. Include deployed
+    # mount prefixes and any private paths introduced by extensions.
     map $request_uri $shopware_private {
-        default                                    0;
-        "~^/(account|checkout|admin|api)([/?]|$)"  1;
+        # Keep encoded or non-canonical paths outside this cache.
+        ~^[^?]*(%|//|/\.\.?(/|\?|$)) 1;
+        default 0;
+        ~^/(?:account|checkout|admin|api|store-api)(?:[/?]|$) 1;
     }
 
     server {
@@ -167,24 +166,15 @@ http {
             cache_turbo_backend       shopware6;  # implies cache_control honor
                                                     # and value-keys sw-cache-hash
 
-            # try_files has rewritten $uri to /index.php. The configured default
-            # key uses $uri, so it would collapse the WHOLE storefront onto one
-            # entry. $request_uri preserves the original request line.
+            # Preserve the original URL after try_files redirects to index.php.
             cache_turbo_key           $host$request_uri;
             cache_turbo_valid         300s;
             cache_turbo_valid         404 410 1m;
             cache_turbo_preset        balanced;
 
-            # Account / cart / admin / Store-API: never serve from cache, and
-            # never store either. Both directives are required -- bypass alone
-            # still stores, which would write a logged-in customer's page into
-            # the zone under the original URL.
-            #
-            # Do NOT try to do this with `location ^~ /account { cache_turbo
-            # off; }` instead. try_files internally redirects to /index.php,
-            # nginx then re-runs the location search, and THIS block's config is
-            # what governs the response -- the `cache_turbo off` set in the
-            # /account block is discarded before the module ever runs.
+            # Private routes skip lookup and storage in the PHP handler.
+            # These lists replace inherited predicates; repeat any custom
+            # parent cookie or access guards here as well.
             cache_turbo_bypass        $shopware_private;
             cache_turbo_no_store      $shopware_private;
 
@@ -317,15 +307,10 @@ and [outage handling](../README.md#what-outage-handling-cannot-do).
   `Vary` axis, `sw-context-token` included, still refuses the store.
 - **`/admin` here means Shopware's own administration SPA path**, distinct from
   the storefront. Unlike Magento, Shopware does not randomise this path.
-- **Prefer not to set `cache_turbo_cache_control ignore`.** It overrides the
-  `honor` that `cache_turbo_backend` implies, so you stop obeying the `no-store`
-  Shopware already sends on its private pages, and the URI rules become your only
-  defence there. It does **not**, however, weaken the vary-transition race: that
-  is guarded by the unconditional "never store a `Set-Cookie` response" floor,
-  which is checked *before* and *outside* the `Cache-Control` handling and so
-  survives `ignore` (see [magento's writeup](magento.md#the-transition-race)).
-  That floor is what stops a guest's first cart-add — the response that *sets*
-  `sw-cache-hash` — from poisoning the anonymous bucket.
+- **Keep `cache_turbo_cache_control honor`.** Cache Turbo then respects
+  Shopware's private response policy alongside the vhost route map. The
+  independent `Set-Cookie` storage check also covers the cart response that
+  sets `sw-cache-hash`. See [the transition race](magento.md#the-transition-race).
 - **A wide vary key range can grow the cache.** Every distinct `sw-cache-hash`
   value is its own full set of cache entries — logged-in customer groups,
   non-default currencies, active promotion rule sets each fork the key space.
@@ -359,10 +344,10 @@ Generic FPM pool tuning is out of scope.
   event-driven storefront purges, that is Varnish/Fastly territory, run in front
   of (or instead of) this preset, not a job this preset does.
 
-- **`SHOPWARE_HTTP_CACHE_ENABLED=1`** in `.env` is what turns on Shopware's HTTP
-  cache and the `Cache-Control` / `no-store` headers this preset honors. With it
-  off, Shopware stops emitting those headers and the URI rules
-  (`/account`, `/checkout`, …) become your only defence on private pages.
+- **`SHOPWARE_HTTP_CACHE_ENABLED=1`** in `.env` turns on Shopware's HTTP cache
+  and its cache response headers. If you disable it, keep caching off for
+  handlers whose public response policy you cannot establish. See
+  [private routes](README.md#keep-private-routes-outside-the-cache).
 
 - **opcache — size it for Symfony's class count.** Set
   `opcache.memory_consumption` high (256–512 MB) and `opcache.max_accelerated_files`

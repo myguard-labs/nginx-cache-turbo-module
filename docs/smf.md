@@ -82,6 +82,11 @@ member's cookie as guest-shaped.
 
 ## Vhost
 
+The SMF preset classifies private actions by query argument. Keep the
+arguments on the redirect to PHP. If you add clean routes, confirm they
+produce the expected action argument or add them to the PHP handler’s
+[private-route policy](README.md#keep-private-routes-outside-the-cache).
+
 ```nginx
 load_module modules/ngx_http_cache_turbo_module.so;
 

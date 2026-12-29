@@ -45,7 +45,7 @@ import sys
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-import test_runtime as T  # noqa: E402
+from test_runtime_base import _start_tls_fixtures  # noqa: E402
 
 
 class _FakeTLSServer:
@@ -96,7 +96,7 @@ def main() -> int:
         skips.append((name, reason))
 
     # Drive the SHIPPED function, not a reimplementation of its logic.
-    result = T._start_tls_fixtures(first, second, None, _skip)
+    result = _start_tls_fixtures(first, second, None, _skip)
 
     assert result == (None, None, None), (
         f"expected all three fixtures disabled after a mid-sequence "

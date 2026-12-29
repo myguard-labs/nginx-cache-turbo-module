@@ -39,6 +39,19 @@ response-side protection.
 
 ## Vhost core
 
+Place this map in `http` and include the deployed admin and API paths, with
+any mount prefix. The preset's script rules still apply to direct PHP entry
+points. See [private routes](README.md#keep-private-routes-outside-the-cache).
+
+```nginx
+map $request_uri $mantisbt_private_route {
+    # Keep encoded or non-canonical paths outside this cache.
+    ~^[^?]*(%|//|/\.\.?(/|\?|$)) 1;
+    default 0;
+    ~^/(?:admin|api)(?:[/?]|$) 1;
+}
+```
+
 ```nginx
 location / {
     try_files $uri $uri/ /index.php$is_args$args;
@@ -47,6 +60,10 @@ location / {
 location ~ \.php$ {
     cache_turbo         ct;
     cache_turbo_backend mantisbt;
+    # These lists replace inherited predicates; repeat any custom
+    # parent cookie or access guards here as well.
+    cache_turbo_bypass  $mantisbt_private_route;
+    cache_turbo_no_store $mantisbt_private_route;
     cache_turbo_key     $host$request_uri;
     cache_turbo_valid   30s;
     cache_turbo_preset  conservative;

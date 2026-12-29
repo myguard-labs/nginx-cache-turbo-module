@@ -51,6 +51,8 @@ http {
     # Keep the original clean route visible after try_files internally redirects
     # PHP traffic to /index.php. cache_turbo_backend's URI tier sees $uri.
     map $request_uri $dotclear_private_route {
+        # Keep encoded or non-canonical paths outside this cache.
+        ~^[^?]*(%|//|/\.\.?(/|\?|$)) 1;
         default                                      0;
         ~^/(?:admin|preview|pagespreview)(?:/|\?|$)  1;
     }
@@ -69,6 +71,8 @@ http {
             cache_turbo_key     $host$request_uri;
             cache_turbo_valid   300s;
             cache_turbo_preset  balanced;
+            # These lists replace inherited predicates; repeat any custom
+            # parent cookie or access guards here as well.
             cache_turbo_bypass  $dotclear_private_route;
             cache_turbo_no_store $dotclear_private_route;
 

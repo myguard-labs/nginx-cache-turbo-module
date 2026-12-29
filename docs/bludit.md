@@ -41,6 +41,8 @@ http {
     # /admin is a clean route rewritten to /index.php. Preserve the original
     # request classification across that internal redirect.
     map $request_uri $bludit_private_route {
+        # Keep encoded or non-canonical paths outside this cache.
+        ~^[^?]*(%|//|/\.\.?(/|\?|$)) 1;
         default                     0;
         ~^/admin(?:/|\?|$)          1;
     }
@@ -59,6 +61,8 @@ http {
             cache_turbo_key     $host$request_uri;
             cache_turbo_valid   300s;
             cache_turbo_preset  balanced;
+            # These lists replace inherited predicates; repeat any custom
+            # parent cookie or access guards here as well.
             cache_turbo_bypass  $bludit_private_route;
             cache_turbo_no_store $bludit_private_route;
 

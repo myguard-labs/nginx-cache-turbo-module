@@ -82,11 +82,23 @@ will drift. Note it also needs PCRE, which the module's own matcher does not.
 
 ## Vhost
 
+The PHP handler uses the original request to keep these routes outside the
+cache after `try_files`. Use the deployed administration path and add any
+private extension routes.
+See [private routes](README.md#keep-private-routes-outside-the-cache).
+
 ```nginx
 load_module modules/ngx_http_cache_turbo_module.so;
 
 http {
     cache_turbo_zone name=ct 256m;
+
+    map $request_uri $phpbb_private_route {
+        # Keep encoded or non-canonical paths outside this cache.
+        ~^[^?]*(%|//|/\.\.?(/|\?|$)) 1;
+        default 0;
+        ~^/(?:adm)(?:[/?]|$) 1;
+    }
 
     server {
         listen 443 ssl http2;
@@ -101,6 +113,10 @@ http {
         location ~ \.php$ {
             cache_turbo               ct;
             cache_turbo_backend       phpbb;
+            # These lists replace inherited predicates; repeat any custom
+            # parent cookie or access guards here as well.
+            cache_turbo_bypass        $phpbb_private_route;
+            cache_turbo_no_store      $phpbb_private_route;
             # Preserve the original URL after try_files redirects to index.php.
             cache_turbo_key           $host$request_uri;
             # The preset carries the _u != 1 value predicate: logged-in members

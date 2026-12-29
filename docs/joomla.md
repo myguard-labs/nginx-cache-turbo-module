@@ -149,11 +149,23 @@ where Joomla issues a session to guests too, prefer the explicit cookie name.
 
 ## Vhost
 
+The PHP handler uses the original request to keep these routes outside the
+cache after `try_files`. Include the deployed administrator and API paths,
+with the site mount if used.
+See [private routes](README.md#keep-private-routes-outside-the-cache).
+
 ```nginx
 load_module modules/ngx_http_cache_turbo_module.so;
 
 http {
     cache_turbo_zone name=ct 256m;
+
+    map $request_uri $joomla_private_route {
+        # Keep encoded or non-canonical paths outside this cache.
+        ~^[^?]*(%|//|/\.\.?(/|\?|$)) 1;
+        default 0;
+        ~^/(?:administrator|api)(?:[/?]|$) 1;
+    }
 
     map $http_cookie $joomla_session {
         default          "";
@@ -173,6 +185,10 @@ http {
         location ~ \.php$ {
             cache_turbo               ct;
             cache_turbo_backend       joomla;
+            # These lists replace inherited predicates; repeat any custom
+            # parent cookie or access guards here as well.
+            cache_turbo_bypass        $joomla_private_route;
+            cache_turbo_no_store      $joomla_private_route;
             # Preserve the original URL after try_files redirects to index.php.
             cache_turbo_key           $host$request_uri;
 
@@ -264,13 +280,9 @@ surfaces as extra URI-prefix bypasses — these are unauthenticated-cookie-
 invisible actions that must never be served from cache regardless of cookie
 state:
 
-**`cache_turbo_bypass_uri` cannot do this.** It matches a prefix of `r->uri`,
-which nginx has already stripped of the query string, so a needle containing
-`?option=…` is longer than the `/index.php` it is compared against and can never
-match. It passes the leading-slash config check, so a rule written that way
-loads clean and silently caches Kunena PMs. With SEF URLs **off**, every Kunena
-view lives at the same `/index.php` path and the distinguishing state is entirely
-in the query string — match on `$args`:
+With SEF URLs disabled, every Kunena view uses `/index.php`. Classify private
+views by their query arguments with `map $args` and apply both cache directives
+in the PHP handler.
 
 ```nginx
 # Three maps rather than one regex: query-string argument order is arbitrary,
@@ -301,10 +313,10 @@ server {
 }
 ```
 
-With SEF URLs **on** those views get real paths, and `cache_turbo_bypass_uri`
-becomes the right tool — point it at your site's actual routed prefixes (e.g.
-`/forum/user/messages`), not at the `index.php?option=` form. Moderation actions
-under `/administrator/` are already covered by the preset's admin-URI rule.
+With SEF URLs enabled, add the deployed private Kunena paths to the vhost's
+`$request_uri` map. Keep both route directives and the Kunena query checks in
+the PHP handler when the deployment recognises both URL forms. The vhost map
+also covers the administration path.
 
 ## Origin failure: stale-if-error
 

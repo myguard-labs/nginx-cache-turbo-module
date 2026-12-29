@@ -76,11 +76,24 @@ outright), so a browsing guest never acquires it and stays cacheable.
 
 ## Vhost
 
+The PHP handler uses the original request to keep these routes outside the
+cache after `try_files`. Update the map for the admin and account paths used
+by your install.
+See [private routes](README.md#keep-private-routes-outside-the-cache).
+
 ```nginx
 load_module modules/ngx_http_cache_turbo_module.so;
 
 http {
     cache_turbo_zone name=ct 256m;
+
+    map $request_uri $punbb_private_route {
+        # Keep encoded or non-canonical paths outside this cache.
+        ~^[^?]*(%|//|/\.\.?(/|\?|$)) 1;
+        default 0;
+        ~^/(?:admin|login|register)(?:[/?]|$) 1;
+        ~^/(?:login|register)\.html(?:\?|$)   1;
+    }
 
     server {
         listen 443 ssl http2;
@@ -95,6 +108,10 @@ http {
         location ~ \.php$ {
             cache_turbo               ct;
             cache_turbo_backend       punbb;
+            # These lists replace inherited predicates; repeat any custom
+            # parent cookie or access guards here as well.
+            cache_turbo_bypass        $punbb_private_route;
+            cache_turbo_no_store      $punbb_private_route;
             # Preserve the original URL after try_files redirects to index.php.
             cache_turbo_key           $host$request_uri;
 
@@ -238,8 +255,7 @@ PunBB-specific only; generic PHP-FPM tuning lives in the other backend guides.
 - **There is no PM row, because PunBB core has no PM.** Private messaging is a
   third-party extension; core's user-to-user surfaces are the email-a-user and
   report-a-post forms inside `misc.php`, which the list already covers. If your
-  board runs a PM extension, add its own path yourself:
-  `cache_turbo_bypass_uri /pm/;` (or whatever the extension routes on).
+  board runs a PM extension, add its deployed private paths to the vhost map.
 - **1.2-era boards get no admin URI rule.** The list matches `admin/`, the
   1.4.x layout. PunBB 1.2 put `admin_index.php`, `admin_users.php`, … at the
   document root, and the URI matcher requires a `/` or `.` immediately after the

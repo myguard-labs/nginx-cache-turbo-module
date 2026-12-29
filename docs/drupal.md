@@ -169,11 +169,23 @@ which is exactly what the shipped preset cannot express with a plain substring.
 
 ## Vhost
 
+The PHP handler uses the original request to keep these routes outside the
+cache after `try_files`. Include any translated, mounted or site-specific
+private routes in the map.
+See [private routes](README.md#keep-private-routes-outside-the-cache).
+
 ```nginx
 load_module modules/ngx_http_cache_turbo_module.so;
 
 http {
     cache_turbo_zone name=ct 256m;
+
+    map $request_uri $drupal_private_route {
+        # Keep encoded or non-canonical paths outside this cache.
+        ~^[^?]*(%|//|/\.\.?(/|\?|$)) 1;
+        default 0;
+        ~^/(?:user|admin|node/add|system|jsonapi|oauth)(?:[/?]|$) 1;
+    }
 
     map $http_cookie $drupal_session {
         default                "";
@@ -193,6 +205,10 @@ http {
         location ~ '\.php$|^/update.php' {
             cache_turbo               ct;
             cache_turbo_backend       drupal;   # implies cache_control honor
+            # These lists replace inherited predicates; repeat any custom
+            # parent cookie or access guards here as well.
+            cache_turbo_bypass        $drupal_private_route;
+            cache_turbo_no_store      $drupal_private_route;
             # Preserve the original URL after try_files redirects to index.php.
             cache_turbo_key           $host$request_uri;
 

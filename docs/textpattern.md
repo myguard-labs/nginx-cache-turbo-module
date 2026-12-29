@@ -26,23 +26,29 @@ cleared on logout. Public rendering checks `txp_login_public` in
 so it is the load-bearing frontend rule. Anonymous article reads do not receive
 either cookie.
 
-`/textpattern` is the stock admin directory. Textpattern allows that directory
-to be renamed. If you renamed it to `/control`, add the real path:
-
-```nginx
-cache_turbo_bypass_uri /control;
-```
-
-The login cookie still protects a signed-in editor on public pages; the extra
-URI rule protects login and admin requests before a cookie exists.
+`/textpattern` is the stock admin directory. If you rename it, put the actual
+path in the vhost map. The route guard also applies before a login cookie is
+present.
 
 ## Vhost core
+
+The PHP handler uses the original request to keep these routes outside the
+cache after `try_files`. Use the deployed admin path, including any mount
+prefix.
+See [private routes](README.md#keep-private-routes-outside-the-cache).
 
 ```nginx
 load_module modules/ngx_http_cache_turbo_module.so;
 
 http {
     cache_turbo_zone name=ct 256m;
+
+    map $request_uri $textpattern_private_route {
+        # Keep encoded or non-canonical paths outside this cache.
+        ~^[^?]*(%|//|/\.\.?(/|\?|$)) 1;
+        default 0;
+        ~^/(?:textpattern)(?:[/?]|$) 1;
+    }
 
     server {
         server_name example.com;
@@ -55,6 +61,10 @@ http {
         location ~ \.php$ {
             cache_turbo         ct;
             cache_turbo_backend textpattern;
+            # These lists replace inherited predicates; repeat any custom
+            # parent cookie or access guards here as well.
+            cache_turbo_bypass        $textpattern_private_route;
+            cache_turbo_no_store      $textpattern_private_route;
             cache_turbo_key     $host$request_uri;
             cache_turbo_valid   120s;
             cache_turbo_preset  balanced;

@@ -120,11 +120,15 @@ http {
         "~*(^|;\s*)wp_woocommerce_session_[0-9a-f]{32}=" 1;
     }
 
-    # The preset sees /index.php after try_files. Preserve its clean-route tier
-    # against the original request URL; replace these slugs on translated shops.
+    # Apply the WooCommerce and WordPress route policy in the PHP location.
+    # Include the deployed store slugs, REST prefix and site mount.
     map $request_uri $wc_private_route {
-        default                                  0;
+        # Keep encoded or non-canonical paths outside this cache.
+        ~^[^?]*(%|//|/\.\.?(/|\?|$)) 1;
+        default 0;
         ~^/(?:cart|checkout|my-account)(?:[/?]|$) 1;
+        ~^/(?:wp-admin|wp-json)(?:[/?]|$)         1;
+        ~^/(?:wp-login\.php|wp-cron\.php|xmlrpc\.php)(?:[/?]|$) 1;
     }
 
     server {
@@ -142,6 +146,8 @@ http {
             cache_turbo_backend       woocommerce;  # implies wordpress
             # Preserve the original URL after try_files redirects to index.php.
             cache_turbo_key           $host$request_uri;
+            # These lists replace inherited predicates; repeat any custom
+            # parent cookie or access guards here as well.
             cache_turbo_bypass        $wc_private_route;
             cache_turbo_no_store      $wc_private_route;
 
@@ -271,34 +277,18 @@ and [outage handling](../README.md#what-outage-handling-cannot-do).
   install time. An admin can rename them afterwards, and the
   `woocommerce_create_pages` filter can replace the set outright.
 
-  **Do not treat the URI tier as the guard here.** It is a convenience for the
-  default-locale majority. What holds on a translated store is the cookie tier
-  plus the implied `wordpress` preset. That implication is what makes this safe:
-  before it existed, `cache_turbo_backend woocommerce;` used **alone** on a
-  translated store served a logged-in customer with an *empty* cart — no Woo
-  cookie, no URI match, no `wordpress` preset — a cached `/mein-konto`. Naming
-  `woocommerce` now enables the WordPress login-cookie rule automatically, so that
-  request is caught by the login cookie even when the locale slug is not.
-
-  Locale slugs are deliberately not enumerated in the preset (the set is
-  unbounded). Put the actual slugs in the vhost's `$request_uri` map:
+  The implied WordPress preset supplies the login-cookie check. Add the actual
+  cart, checkout and account paths to the vhost map so they stay outside the
+  cache before a session exists as well. For example, on a German storefront,
+  add this row alongside the WordPress rows and any other served locales.
 
   ```nginx
-  map $request_uri $wc_private_route {
-      default                                        0;
-      ~^/(?:warenkorb|kasse|mein-konto)(?:[/?]|$)    1;
-  }
-
-  # In the cache-enabled PHP location:
-  cache_turbo_bypass   $wc_private_route;
-  cache_turbo_no_store $wc_private_route;
+  ~^/(?:warenkorb|kasse|mein-konto)(?:[/?]|$) 1;
   ```
 
-- **A store on a subdirectory** shifts these URIs (`/fr/panier`), and the preset
-  will not match them. Add a `map`-driven
-  `cache_turbo_bypass` — plus a matching `cache_turbo_no_store`, since the
-  bypass only skips the lookup — for the translated paths; the *cookie* half of the preset
-  is path-independent and keeps protecting you regardless.
+- **A store in a subdirectory** needs its full deployed paths in the map.
+  Keep the map connected to both directives in the PHP location. See
+  [private routes](README.md#keep-private-routes-outside-the-cache).
 - **Cart fragments — the preset now covers this, and it is the reason the arg rule
   exists.** WooCommerce refreshes the cart widget over AJAX, and its endpoints have
   **no path of their own**: `get_endpoint()` builds `currentpageurl?wc-ajax=name`,

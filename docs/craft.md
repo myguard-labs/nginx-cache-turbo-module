@@ -81,7 +81,12 @@ docs actively recommend changing it, and it can be `null` for a headless install
 `/actions` is `actionTrigger`. `loginPath` and `logoutPath` are configurable too.
 A preset shipping those literals would be right by luck.
 
-## Reverse-proxy vhost core
+## FastCGI vhost core
+
+Keep the configured control panel, action, login and logout paths in the
+original-request map. Apply its result in the PHP handler that serves them.
+See [private routes](README.md#keep-private-routes-outside-the-cache) for how
+to restrict caching to confirmed public routes.
 
 ```nginx
 http {
@@ -120,11 +125,13 @@ http {
         "00"    0;
     }
 
-    # cpTrigger / actionTrigger / loginPath / logoutPath are ALL configurable.
-    # Edit these literals to match your config/general.php.
-    map $uri $craft_private_uri {
-        default                                 0;
-        "~*^/(admin|actions|login|logout)(/|$)" 1;
+    # Use the original path after try_files selects the PHP handler.
+    # Edit these paths to match config/general.php.
+    map $request_uri $craft_private_uri {
+        # Keep encoded or non-canonical paths outside this cache.
+        ~^[^?]*(%|//|/\.\.?(/|\?|$)) 1;
+        default                                    0;
+        ~*^/(?:admin|actions|login|logout)(?:[/?]|$) 1;
     }
 
     map "$craft_identity$craft_preview$craft_private_uri" $craft_private {
@@ -141,41 +148,33 @@ http {
         root /var/www/craft/web;
 
         location / {
-            cache_turbo               ct;
-
-            # No preset applies -- enable the origin backstop by hand.
-            cache_turbo_cache_control honor;
-
-            # bypass skips the lookup; no_store also refuses to save it.
-            # Bypass alone would still store a previewed draft under the
-            # public key -- which is exactly the leak this page is about.
-            cache_turbo_bypass        $craft_private;
-            cache_turbo_no_store      $craft_private;
-
-            # CRAFT_CSRF_TOKEN is NOT in the key. Keying on it would give one
-            # entry per visitor and put authenticated HTML in a shared cache.
-            cache_turbo_key           $scheme$host$request_uri;
-            cache_turbo_valid         120s;
-            cache_turbo_valid         404 410 1m;
-            cache_turbo_preset        conservative;
-
             try_files $uri $uri/ /index.php?$query_string;
         }
 
         location ~ \.php$ {
             cache_turbo               ct;
             cache_turbo_cache_control honor;
+            # These lists replace inherited predicates; repeat any custom
+            # parent cookie or access guards here as well.
             cache_turbo_bypass        $craft_private;
             cache_turbo_no_store      $craft_private;
+
+            cache_turbo_key           $scheme$host$request_uri;
+            cache_turbo_valid         120s;
+            cache_turbo_valid         404 410 1m;
+            cache_turbo_preset        conservative;
 
             include        fastcgi_params;
             fastcgi_param  SCRIPT_FILENAME $document_root$fastcgi_script_name;
             fastcgi_pass   craft;
         }
 
-        # Belt and braces. EDIT THESE if you changed cpTrigger/actionTrigger.
-        location ^~ /admin   { cache_turbo off; try_files $uri /index.php?$query_string; }
-        location ^~ /actions { cache_turbo off; try_files $uri /index.php?$query_string; }
+        # Match the configured private-route map; edit deployed route names.
+        # Keep this after the PHP regex so index.php uses that handler.
+        location ~* ^/(?:admin|actions|login|logout)(?:/|$) {
+            cache_turbo off;
+            try_files $uri /index.php?$query_string;
+        }
     }
 }
 ```
@@ -210,15 +209,12 @@ curl -s -o /dev/null -D- \
 # Expect a normal MISS/HIT here, not BYPASS.
 ```
 
-- **`cpTrigger` and `tokenParam` renames require editing this config.** Craft's
-  own hardening advice is to change `cpTrigger`; if you followed it, `/admin`
-  above matches nothing and your control panel is cacheable. Likewise a custom
-  `tokenParam` makes the preview bypass a no-op — and that failure silently
-  publishes drafts. Grep `config/general.php` for `cpTrigger`, `actionTrigger`,
-  `tokenParam`, `loginPath`, `logoutPath` and reconcile every literal.
-- **A headless install may have `cpTrigger => null`.** Then there is no control
-  panel on this host and the `/admin` rules are harmless dead weight — but
-  `/actions` and `token` still matter.
+- **Use the deployed paths and preview argument.** Match `cpTrigger`,
+  `actionTrigger`, `loginPath` and `logoutPath` in the path map and `tokenParam`
+  in the query map. Include mount or locale prefixes where configured.
+- **A headless install may have `cpTrigger => null`.** Keep the action route
+  and preview policy aligned with the deployment even when the control panel
+  is disabled.
 - **`CraftSessionId` is included in the bypass above as a conservative
   choice.** It is guest-issued, so including it costs hit rate on any page that
   starts a PHP session. If your front end is genuinely session-free for guests,

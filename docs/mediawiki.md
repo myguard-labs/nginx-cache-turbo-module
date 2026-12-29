@@ -79,8 +79,8 @@ unpredictable, and precisely on the two names above.
 
 ## What is dynamic is the query arg, not the path
 
-With the default configuration, `/wiki/<Title>` is the **cacheable read path** and
-`/index.php?...` is the dynamic entry point. A path-prefix rule can't separate a
+With short URLs enabled, `/wiki/<Title>` is the **public read path** and
+`/index.php` handles the request. A path-prefix rule can't separate a
 cacheable article from an uncacheable `Special:` page — they share the `/wiki/`
 prefix, and `Special:` is *localised* (`Spezial:`, `Spécial:`) so it isn't
 reliably matchable either. The work happens in the args.
@@ -164,6 +164,11 @@ every article and the whole wiki collapses onto a single cache entry. This
 vhost keys on `$host$request_uri` instead.
 
 ## Vhost
+
+Use this example for a public wiki. Keep the handlers for a private wiki or
+access-controlled namespaces uncached unless you have an explicit policy that
+admits only shared public responses. See
+[private routes](README.md#keep-private-routes-outside-the-cache).
 
 ```nginx
 load_module modules/ngx_http_cache_turbo_module.so;
