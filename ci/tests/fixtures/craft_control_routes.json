@@ -1,0 +1,36 @@
+{
+  "directories": ["admin", "actions", "login", "logout", "administrator", "actions-extra", "login-help", "logoutside", "downloads"],
+  "files": {
+    "index.php": "php-file-marker",
+    "admin/report.php": "php-file-marker",
+    "admin/manual.txt": "craft-control-manual",
+    "assets/logo.txt": "craft-public-asset",
+    "downloads/index.html": "craft-public-directory"
+  },
+  "cases": [
+    {"path": "/blog/hello", "status": 200, "body": "/index.php|"},
+    {"path": "/blog/hello?page=2&sort=title", "status": 200, "body": "/index.php|page=2&sort=title"},
+    {"path": "/assets/logo.txt", "status": 200, "body": "craft-public-asset"},
+    {"path": "/downloads", "status": 301, "location": "http://localhost/downloads/"},
+    {"path": "/downloads/", "status": 200, "body": "craft-public-directory"},
+    {"path": "/admin", "status": 200, "body": "/index.php|"},
+    {"path": "/admin/", "status": 200, "body": "/index.php|"},
+    {"path": "/admin?page=2&sort=title", "status": 200, "body": "/index.php|page=2&sort=title"},
+    {"path": "/admin/settings?tab=general", "status": 200, "body": "/index.php|tab=general"},
+    {"path": "/actions", "status": 200, "body": "/index.php|"},
+    {"path": "/actions/", "status": 200, "body": "/index.php|"},
+    {"path": "/actions/search?page=3", "status": 200, "body": "/index.php|page=3"},
+    {"path": "/login", "status": 200, "body": "/index.php|"},
+    {"path": "/login/", "status": 200, "body": "/index.php|"},
+    {"path": "/logout", "status": 200, "body": "/index.php|"},
+    {"path": "/logout/", "status": 200, "body": "/index.php|"},
+    {"path": "/administrator", "status": 301, "location": "http://localhost/administrator/"},
+    {"path": "/actions-extra", "status": 301, "location": "http://localhost/actions-extra/"},
+    {"path": "/login-help", "status": 301, "location": "http://localhost/login-help/"},
+    {"path": "/logoutside", "status": 301, "location": "http://localhost/logoutside/"},
+    {"path": "/admin/manual.txt", "status": 200, "body": "craft-control-manual"},
+    {"path": "/admin/report.php?view=full", "status": 200, "body": "/admin/report.php|view=full"},
+    {"path": "/index.php?page=4", "status": 200, "body": "/index.php|page=4"},
+    {"path": "/admin/missing.php", "status": 200, "body": "/admin/missing.php|"}
+  ]
+}
