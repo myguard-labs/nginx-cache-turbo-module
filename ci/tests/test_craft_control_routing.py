@@ -18,6 +18,7 @@ import time
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 DOC = ROOT / "docs/craft.md"
@@ -117,10 +118,11 @@ class CraftControlExtraction(unittest.TestCase):
             routing_locations(DOC.read_text().replace(r"location ~ \.php$", "location /php"))
 
 
-@unittest.skipUnless(NGINX, "nginx required for Craft routing runtime controls")
 class CraftControlRouting(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if not NGINX:
+            raise RuntimeError("nginx is required for Craft routing runtime controls")
         cls.fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
         cls.document = DOC.read_text(encoding="utf-8")
 
@@ -176,6 +178,13 @@ class CraftControlRouting(unittest.TestCase):
                         if c["path"] == "/admin/report.php?view=full")
             with self.assertRaisesRegex(AssertionError, "php-file-marker"):
                 self.check_case(listener, case)
+
+
+class CraftControlDependency(unittest.TestCase):
+    def test_missing_nginx_fails_explicitly(self):
+        with (patch(f"{__name__}.NGINX", None),
+              self.assertRaisesRegex(RuntimeError, "nginx is required")):
+            CraftControlRouting.setUpClass()
 
 
 if __name__ == "__main__":

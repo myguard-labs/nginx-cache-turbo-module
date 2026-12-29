@@ -1,4 +1,4 @@
-# sync-sha: b2542c4655fcd18de7b9e6ebf0fb7d280325700d064fe5a6cd91f2249e1598f3
+# sync-sha: 41cbc146863562a0fbef886bd17b4c06e4aaf8c9665259710baa68f7d11e4050
 name: Static
 
 # Lane L-static (CI-L5): lint, validation, security scanners, fuzz smoke
@@ -218,12 +218,13 @@ jobs:
         run: ci/linter/run-all.sh
       # checksec is needed by ci/tests/test_check_hardening.py and by the
       # hardened-build check below; check-hardening.sh fails (never skips) without it.
-      - name: Install checksec
+      - name: Install checksec and nginx
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y checksec
+          sudo apt-get install -y checksec nginx
           checksec --version | sed -n '1p'
+          nginx -v
       - name: Python unit tests (ci/tests)
         # ci/tests/*.py (breadcrumb guard, abort-fixture accounting, pre-commit
         # selector) were run by no workflow. A venv keeps pytest off the system
