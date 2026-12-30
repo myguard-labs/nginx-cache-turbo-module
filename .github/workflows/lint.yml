@@ -1,4 +1,4 @@
-# sync-sha: abcfcf5c52be1335df2dcb9f7fa502c60343583faa544087282b3da28722b5e8
+# sync-sha: bf82907ea9cbcd5069983f08f55fd06d9e8f39aa99b15c26e9dfe2d1afd0b64b
 name: Lint
 
 # The ci/linter/ scripts that a developer runs locally, the tests of the CI tooling and
@@ -93,6 +93,10 @@ jobs:
           python3 -m venv --system-site-packages "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet \
             pytest==9.1.0 pytest-xdist==3.8.0 execnet==2.1.2 prometheus_client==0.26.0
+
+      # Some tests run the linters themselves.
+      - name: Install linters
+        run: ci/linter/install-linters.sh
 
       - name: Check out nginx core CI helpers
         uses: ./.github/actions/nginx-core # zizmor: ignore[self-repository] -- actionlint rejects $/

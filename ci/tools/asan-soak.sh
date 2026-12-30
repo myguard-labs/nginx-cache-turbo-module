@@ -35,16 +35,17 @@ for run in $(seq 1 "$times"); do
         fuser -k -TERM "$port/tcp" 2>/dev/null || true
     done
     dir="$PWD/ci-hang-artifacts/run-$run"
+    log="$dir/runtime-suite.log"
     mkdir -p "$dir"
     # One shell around the command and tee: see observed-suite.sh.
     # shellcheck disable=SC2016 # expanded by the inner shell
     CT_TEST_BREADCRUMB="$dir/current-test.txt" CT_HANG_HARD_SECONDS=$((soft + 300)) \
-        bash ci/tools/ci-hang-guard.sh "$soft" "$dir" -- \
-        bash -c 'set -o pipefail; log="$1"; shift; "$@" 2>&1 | tee "$log"' suite "$dir/runtime-suite.log" \
+        ci/tools/ci-hang-guard.sh "$soft" "$dir" -- \
+        bash -c 'set -o pipefail; log="$1"; shift; "$@" 2>&1 | tee "$log"' suite "$log" \
         "$@" --outcome-dir "$dir" --timings --fault-injection \
         --nginx-binary "$SERVER_BINARY" "${flags[@]}" \
         --redis-server /usr/bin/redis-server --memcached-server /usr/bin/memcached
     # A fixture that did not start skips its tests and leaves the suite green.
-    bash ci/tools/assert-fixtures.sh "$dir/runtime-suite.log"
+    bash ci/tools/assert-fixtures.sh "$log"
 done
 echo "asan-soak: $times of $times runs clean"
