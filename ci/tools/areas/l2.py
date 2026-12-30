@@ -1566,44 +1566,9 @@ def test_l2_stale_refetch_does_not_stall_on_lock(ng: Nginx, origin: Origin,
     drain_origin(origin)
 
 
-def test_l2_unserveable_giveup_still_single_flights(
-        ng: Nginx, origin: Origin, redis: RedisServer) -> None:
-    """V-HANG-2 guard rail: the give-up must not defeat cold-miss single-flight.
-
-    The V-HANG-2 fix lets a cold-miss waiter stop parking once it sees the key
-    PRESENT in L2 but past its stored stale window -- the fill it was waiting
-    for has already landed, so further polling only burns lock_timeout.
-
-    ⚠ That inference is valid ONLY on a cold-wait RE-POLL. The set site
-    (module.c, the L2-hit-but-expired branch) fires on ANY L2 lookup, including
-    the very first one. If the give-up is gated on `ctx->waiting`, it guards
-    nothing: cold_wait() sets `waiting = 1` a few lines ABOVE the check, so it
-    is unconditionally true on first entry too. A CLAIM_LOSER then reads the
-    same expired blob on its FIRST pass -- before the winner has written
-    anything -- gives up immediately, and goes straight to the origin. Every
-    loser in a burst does the same, so the whole burst stampedes.
-
-    Hence the real gate is `ctx->wait_polled`, set at the park site only after
-    the timer is armed.
-
-    ⚠ It deliberately does NOT reuse /l2sie/. That location sets
-    cache_turbo_valid 1s, so a regenerated entry is stale again within the
-    burst and 40 origin fetches is CORRECT behaviour there -- verified by
-    running this exact burst against stock: identical counts (40 regens, 40
-    lock_waits). A stampede assertion on /l2sie/ would fail on fixed and stock
-    alike and prove nothing.
-
-    /sfgu/ instead has fresh_ttl 30s with stale_mult 1, so once the primed entry
-    is unserveable, any regen stays fresh for the whole burst -- every extra
-    origin fetch is then a genuine single-flight failure. The entry is aged by
-    rewriting the blob's `created` field (i64 at offset 24) rather than by
-    sleeping 30s.
-
-    Negative control: relax the gate back to `ctx->waiting` in cold_wait
-    (module.c) and the `regens` assertion below fails, while
-    test_l2_stale_refetch_does_not_stall_on_lock above still passes -- the two
-    tests pin opposite edges of the same branch."""
-    uri = "/sfgu/sfgu-k1"
+def _expired_l2_burst_leg(
+        ng: Nginx, origin: Origin, redis: RedisServer, uri: str) -> None:
+    """Burst of 40 on a key whose L2 object is present but too old to serve."""
     key = l2_key(uri)
     redis.cli("DEL", key)
 
@@ -1686,15 +1651,15 @@ def test_l2_unserveable_giveup_still_single_flights(
 
     # A regen here stays fresh for 30s, so after the first one every other
     # reader can be served: extra origin fetches are genuine single-flight
-    # failures, not re-expiry. The give-up may still legitimately cost a few
-    # (a waiter that re-polls and finds the blob unserveable regenerates), so
-    # the bound is loose -- but with the gate wrongly on ctx->waiting all 40
-    # bypass the wait loop and reach the origin.
+    # failures, not re-expiry. The bound is loose for a reader that arrives after
+    # a claim ended -- but with the gate wrongly on ctx->waiting all 40 bypass
+    # the wait loop and reach the origin.
     regens = origin.hits - base
     assert regens <= 5, (
         f"expired-L2 burst stampeded: {regens} origin fetches for 40 readers. "
-        f"The V-HANG-2 give-up fired on the FIRST pass instead of on a re-poll, "
-        f"so every cold-miss loser bypassed the wait loop.")
+        f"The V-HANG-2 give-up fired for requests that lost the claim on this "
+        f"box, on the first pass or on a re-poll, instead of only for one that "
+        f"lost the cross-node lock.")
 
     # ...and it must collapse VIA the wait path, not by luck: at least one
     # request has to have actually parked. Without this the assertion above
@@ -1703,6 +1668,58 @@ def test_l2_unserveable_giveup_still_single_flights(
         "no requests waited — single-flight did not engage on the expired-L2 burst"
 
     drain_origin(origin)
+
+
+def test_l2_unserveable_giveup_still_single_flights(
+        ng: Nginx, origin: Origin, redis: RedisServer) -> None:
+    """V-HANG-2 guard rail: the give-up must not defeat cold-miss single-flight.
+
+    The V-HANG-2 fix lets a cold-miss waiter stop parking once it sees the key
+    PRESENT in L2 but past its stored stale window -- the fill it was waiting
+    for has already landed, so further polling only burns lock_timeout.
+
+    ⚠ That inference is valid ONLY on a cold-wait RE-POLL. The set site
+    (module.c, the L2-hit-but-expired branch) fires on ANY L2 lookup, including
+    the very first one. If the give-up is gated on `ctx->waiting`, it guards
+    nothing: cold_wait() sets `waiting = 1` a few lines ABOVE the check, so it
+    is unconditionally true on first entry too. A CLAIM_LOSER then reads the
+    same expired blob on its FIRST pass -- before the winner has written
+    anything -- gives up immediately, and goes straight to the origin. Every
+    loser in a burst does the same, so the whole burst stampedes.
+
+    Hence the real gate is `ctx->wait_polled`, set at the park site only after
+    the timer is armed.
+
+    ⚠ It deliberately does NOT reuse /l2sie/. That location sets
+    cache_turbo_valid 1s, so a regenerated entry is stale again within the
+    burst and 40 origin fetches is CORRECT behaviour there -- verified by
+    running this exact burst against stock: identical counts (40 regens, 40
+    lock_waits). A stampede assertion on /l2sie/ would fail on fixed and stock
+    alike and prove nothing.
+
+    /sfgu/ instead has fresh_ttl 30s with stale_mult 1, so once the primed entry
+    is unserveable, any regen stays fresh for the whole burst -- every extra
+    origin fetch is then a genuine single-flight failure. The entry is aged by
+    rewriting the blob's `created` field (i64 at offset 24) rather than by
+    sleeping 30s.
+
+    Negative control: relax the gate back to `ctx->waiting` in cold_wait
+    (module.c) and the `regens` assertion below fails, while
+    test_l2_stale_refetch_does_not_stall_on_lock above still passes -- the two
+    tests pin opposite edges of the same branch.
+
+    The burst runs twice. With the suite's 50 ms origin the winner is done before
+    the first L2 re-poll (100 ms), so a waiter never sees the old blob again. With
+    a 600 ms origin every waiter re-polls while the winner is still fetching and
+    finds the aged blob each time. Negative control for that leg: drop `lock_done`
+    from the give-up condition in cold_wait()."""
+    _expired_l2_burst_leg(ng, origin, redis, "/sfgu/sfgu-k1")
+
+    origin.delay = 0.6
+    try:
+        _expired_l2_burst_leg(ng, origin, redis, "/sfgu/sfgu-slow")
+    finally:
+        origin.reset_delay()
 
     _cold_wait_late_timer_leg(ng, origin, redis)
     _cold_wait_takeover_leg(ng, origin, redis)

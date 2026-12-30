@@ -4894,7 +4894,7 @@ ngx_http_cache_turbo_cold_wait(ngx_http_request_t *r,
     }
 
     /* V-HANG-2: a previous re-poll already found the key PRESENT in L2 but past
-     * its stored stale window. The winner's fill has landed; it is simply not
+     * its stored stale window. The other node's fill has landed; it is simply not
      * serveable to us. Polling again can only re-read the same blob, so stop
      * waiting and regenerate now instead of burning the rest of lock_timeout.
      *
@@ -4915,8 +4915,14 @@ ngx_http_cache_turbo_cold_wait(ngx_http_request_t *r,
      * have actually parked once — on the first pass a CLAIM_LOSER can reach this
      * with the flag set by its own initial L2 lookup, before the winner has
      * written anything, and giving up there stampedes the origin with every
-     * loser. Do not relax this back to ctx->waiting. */
-    if (ctx->wait_polled && ctx->l2_present_unserveable) {
+     * loser. Do not relax this back to ctx->waiting.
+     *
+     * Only for a waiter that lost the cross-node lock (lock_done). One that lost
+     * the claim on this box waits for a request that is fetching the page right
+     * now, and L2 still holds the object which that fetch replaces: with an
+     * origin slower than one re-poll, all of them went to the origin. When that
+     * fetch ends without an object, the next pass claims it. */
+    if (ctx->lock_done && ctx->wait_polled && ctx->l2_present_unserveable) {
         ctx->waiting = 0;
         (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->misses, 1);
         if (clcf->vhost_binding != NULL
