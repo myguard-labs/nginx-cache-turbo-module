@@ -31,7 +31,7 @@ class TestBreadcrumbExported(unittest.TestCase):
         for path in paths:
             code = "\n".join(line for line in path.read_text(encoding="utf-8").splitlines()
                              if not line.lstrip().startswith("#"))
-            if "bash ci/tools/ci-hang-guard.sh" in code:
+            if re.search(r'ci/tools/ci-hang-guard\.sh ["$\d]', code):
                 callers[path.name] = re.search(VAR + r'="\$dir/', code) is not None
         # The workflows start the suite through these two; more callers need a look here.
         self.assertEqual(callers, {"observed-suite.sh": True, "asan-soak.sh": True})
