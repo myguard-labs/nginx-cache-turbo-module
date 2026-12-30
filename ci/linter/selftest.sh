@@ -920,9 +920,9 @@ staged_() {
 }
 mkdir -p "$stagedroot/ci/linter"
 cp ci/linter/lib.sh ci/linter/lint-ci-inputs.sh ci/linter/workflow_policy.py "$stagedroot/ci/linter/"
-cp -r ci/linter/fixtures/policy/inputs-number-as-text/.github "$stagedroot/"
+cp -R ci/linter/fixtures/policy/inputs-number-as-text/.github "$stagedroot/"
 if (unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE && cd "$stagedroot" && git init -q && git add -A); then
-    cp -r ci/linter/fixtures/policy/inputs-number-ok/.github "$stagedroot/"
+    cp -R ci/linter/fixtures/policy/inputs-number-ok/.github "$stagedroot/"
     staged_ 1 "staged: the index has the finding" staged
     staged_ 0 "all: the files are repaired" all
 else

@@ -1,4 +1,4 @@
-# sync-sha: 353b637a0355726074ad540e33067871300aedcc902e33cc39f861d3e409b8ab
+# sync-sha: be965901c6c87ce8e9c310a098883ae211b11266479985e997217124a0a8753b
 name: ASan and UBSan
 
 # The runtime suite on a build with AddressSanitizer, UndefinedBehaviorSanitizer and
@@ -82,7 +82,7 @@ jobs:
         run: ABORT=1 ABORT_PORT_BASE="$TEST_BASE_PORT" bash ci/tools/soak.sh "$SERVER_BINARY" 90
 
       - name: Whole runtime suite, repeated
-        if: ${{ inputs.iterations > 0 }}
+        if: ${{ inputs.iterations != 0 }}
         env:
           MODE: ${{ inputs.mode }}
           ITERATIONS: ${{ inputs.iterations }}

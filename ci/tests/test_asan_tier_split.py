@@ -154,7 +154,7 @@ class Tiers(unittest.TestCase):
         self.assertIn("matrix.mode == 'single' && '1' || github.event_name == 'schedule' && '8'",
                       job["with"]["iterations"])
         step = _step("asan.yml", "asan", "asan-soak.sh")
-        self.assertEqual(step["if"], "${{ inputs.iterations > 0 }}")
+        self.assertEqual(step["if"], "${{ inputs.iterations != 0 }}")
         self.assertNotIn("--roster", step["run"])
         self.assertNotIn("--roster", (ROOT / "ci/tools/asan-soak.sh").read_text())
 

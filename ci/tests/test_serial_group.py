@@ -148,4 +148,4 @@ def test_workflow_keeps_the_serial_group_on_one_worker():
     command, = [step["run"] for step in jobs["tooling-tests"]["steps"]
                 if " -m pytest " in step.get("run", "")]
     needed = {"-n4", "--dist=loadgroup", "--max-worker-restart=0", "ci.tests.serial_group"}
-    assert needed <= set(shlex.split(command))
+    assert needed <= set(shlex.split(command, comments=True))

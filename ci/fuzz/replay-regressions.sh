@@ -59,7 +59,7 @@ names="$(bash targets.sh names)" || { echo "::error::cannot list fuzz targets"; 
 mapfile -t bins <<<"$names"
 # A directory that no target reads would never be replayed.
 for dir in regressions/*/; do
-  grep -qxF "$(basename "$dir")" <<<"$names" || {
+  grep -qxF -- "$(basename "$dir")" <<<"$names" || {
     echo "❌ $dir belongs to no target of targets.tsv"
     failed=$((failed + 1))
   }

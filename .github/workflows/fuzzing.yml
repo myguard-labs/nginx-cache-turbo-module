@@ -1,4 +1,4 @@
-# sync-sha: 10a4453762e64b7c2dab16de0d4d1e9b26826e73f5b73f5b0b43d0c9eb5b386a
+# sync-sha: cd7270153c044dfbbe78ec63bdc7878a4733e459b591cc72aa6d4116e58de9bd
 name: Fuzzing
 
 # CI calls this for source changes: replay the seeds and the inputs that crashed
@@ -22,14 +22,14 @@ permissions:
 
 jobs:
   fuzz:
-    name: ${{ inputs.fuzz_seconds > 0 && 'Fuzz' || 'Replay' }} (${{ matrix.part }})
+    name: ${{ inputs.fuzz_seconds != 0 && 'Fuzz' || 'Replay' }} (${{ matrix.part }})
     runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
     timeout-minutes: 330
     strategy:
       fail-fast: false
       matrix:
         # Each part has at most three targets, which fuzz at the same time.
-        part: ${{ fromJSON(inputs.fuzz_seconds > 0 && '["a", "b", "c", "d"]' || '["all"]') }}
+        part: ${{ fromJSON(inputs.fuzz_seconds != 0 && '["a", "b", "c", "d"]' || '["all"]') }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
@@ -63,7 +63,7 @@ jobs:
         run: bash ci/fuzz/replay-regressions.sh
 
       - name: Fuzz
-        if: ${{ inputs.fuzz_seconds > 0 }}
+        if: ${{ inputs.fuzz_seconds != 0 }}
         env:
           FUZZ_SECS: ${{ inputs.fuzz_seconds }}
           PART: ${{ matrix.part }}
@@ -87,7 +87,7 @@ jobs:
           retention-days: 30
 
       - name: Upload the minimized corpus
-        if: ${{ inputs.fuzz_seconds > 0 }}
+        if: ${{ inputs.fuzz_seconds != 0 }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-corpus-${{ matrix.part }}
