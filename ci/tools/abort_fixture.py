@@ -142,17 +142,42 @@ class _Sighting:
     seen: threading.Event = dataclasses.field(default_factory=threading.Event)
     replied: threading.Event = dataclasses.field(
         default_factory=threading.Event)
-    seen_at: float = 0.0      # time.monotonic() the request reached the proxy
-    reply_at: float = 0.0     # time.monotonic() the first reply is released
+    seen_at: float = 0.0      # time.monotonic() of the first matching request
+    last_seen_at: float = 0.0  # latest matching request, including repeats
+    reply_at: float = 0.0     # scheduled release of the first reply
+    delivered_at: float = 0.0  # actual proxy write of the latest reply
     count: int = 0            # times the request was sent
     reply_head: bytes = b""   # first bytes of that first reply
     # DelayProxy.hold(): the reply is released this many seconds after the
     # backend sent it, instead of the proxy's delay. None: the proxy's delay.
     hold: float | None = None
+    min_reply_age: float = 0.0  # minimum interval from request to reply
     # nginx closed (FIN or RST) the connection the request first crossed on.
     closed: threading.Event = dataclasses.field(
         default_factory=threading.Event)
     closed_at: float = 0.0    # time.monotonic() the proxy saw that close
+
+    def observe(self, now: float,
+                here: dict[int, _Sighting] | None) -> _PendingReply:
+        self.last_seen_at = now
+        if not self.count:
+            self.seen_at = now
+            self.seen.set()
+            if here is not None:
+                here[id(self)] = self
+        self.count += 1
+        return _PendingReply(self, now + self.min_reply_age)
+
+
+@dataclasses.dataclass(frozen=True)
+class _PendingReply:
+    """The release floor belongs to this request, even if its marker repeats."""
+    sighting: _Sighting
+    earliest: float
+
+    def reply_due(self, now: float) -> float:
+        """A slow backend already accounts for part or all of the minimum."""
+        return max(now + (self.sighting.hold or 0.0), self.earliest)
 
 
 # Bytes of a watched reply the proxy keeps, enough to tell a hit from a miss.
@@ -672,7 +697,7 @@ class DelayProxy:
             time.sleep(min(remaining, deadline - now))
 
     def _note_request(self, data: bytes, old: int, now: float,
-                      pending: collections.deque[_Sighting | None],
+                      pending: collections.deque[_PendingReply | None],
                       here: dict[int, _Sighting] | None = None) -> None:
         """Note the markers in `data`, whose first `old` bytes are the tail of
         the previous read, carried over so a marker split across two reads is
@@ -689,16 +714,10 @@ class DelayProxy:
                     hits.append((at, s))
                 at = data.find(marker, at + 1)
         for _, s in sorted(hits, key=lambda hit: hit[0]):
-            if not s.count:
-                s.seen_at = now
-                s.seen.set()
-                if here is not None:
-                    here[id(s)] = s
-            s.count += 1
-            pending.append(s)
+            pending.append(s.observe(now, here))
 
     def _note_command(self, cmd: bytes, now: float,
-                      pending: collections.deque[_Sighting | None],
+                      pending: collections.deque[_PendingReply | None],
                       here: dict[int, _Sighting] | None = None) -> None:
         """Queue exactly one entry for one framed command: its sighting when it
         carries a marker, else a placeholder (None), so an unwatched command
@@ -714,16 +733,10 @@ class DelayProxy:
             pending.append(None)
             return
         s = first[1]
-        if not s.count:
-            s.seen_at = now
-            s.seen.set()
-            if here is not None:
-                here[id(s)] = s
-        s.count += 1
-        pending.append(s)
+        pending.append(s.observe(now, here))
 
     def _feed_request(self, tail: bytes, data: bytes, now: float,
-                      pending: collections.deque[_Sighting | None],
+                      pending: collections.deque[_PendingReply | None],
                       here: dict[int, _Sighting] | None = None) -> bytes:
         """Scan one nginx-to-backend read; return the tail to carry into the
         next one. The tail is cut from the previous tail plus this read, so a
@@ -755,7 +768,7 @@ class DelayProxy:
 
     async def _relay(self, cr, cw, ur, uw) -> None:
         loop = asyncio.get_running_loop()
-        pending: collections.deque[_Sighting | None] = collections.deque()
+        pending: collections.deque[_PendingReply | None] = collections.deque()
 
         splitter = CommandSplitter()
         last_due = 0.0
@@ -774,11 +787,16 @@ class DelayProxy:
             timer = loop.call_at(due, fire)
             self._timers.add(timer)
 
-        def deliver(data: bytes, due: float) -> None:
+        def deliver(data: bytes, due: float,
+                    taken: list[tuple[_PendingReply, bytes]]) -> None:
             if not cw.is_closing():
                 # Before the write: a reader that has the reply already sees it.
                 self._landed_at = due
                 cw.write(data)
+                if taken:
+                    now = time.monotonic()
+                    for reply, _ in taken:
+                        reply.sighting.delivered_at = now
 
         # Ids of the sightings whose first crossing was on this connection:
         # nginx closing it is what wait_closed() reports for them.
@@ -823,32 +841,34 @@ class DelayProxy:
                 # One sighting per complete reply, not per read: two replies
                 # coalesced in one read each take their own, and a reply split
                 # across reads takes its sighting only when it completes.
-                taken: list[tuple[_Sighting | None, bytes]] = []
+                taken: list[tuple[_PendingReply, bytes]] = []
                 for head in counter.feed(data):
                     if not pending:
                         break
-                    taken.append((pending.popleft(), head))
+                    reply = pending.popleft()
+                    if reply is not None:
+                        taken.append((reply, head))
                 # loop.time() is time.monotonic() on Unix, so reply_at compares
                 # directly with the time the test aborts at. A held reply
                 # holds the whole read it arrived in.
-                delay = max([self.delay, *(s.hold for s, _ in taken
-                                           if s is not None
-                                           and s.hold is not None)])
+                now = loop.time()
                 # Never ahead of an earlier, held read: replies keep their order.
                 # Strictly after it, too: asyncio's timer heap does not keep
                 # insertion order among equal deadlines.
-                due = max(loop.time() + delay, last_due + REPLY_ORDER_EPS)
+                due = max(now + self.delay, last_due + REPLY_ORDER_EPS,
+                          *(reply.reply_due(now) for reply, _ in taken))
                 last_due = due
                 self._busy_until = max(self._busy_until, due)
-                for s, head in taken:
+                for reply, head in taken:
+                    s = reply.sighting
                     # A marker sent more than once (a walk's SELECT, one per
                     # op connection) keeps its first reply: that is the one
                     # ending the first park.
-                    if s is not None and not s.replied.is_set():
+                    if not s.replied.is_set():
                         s.reply_at = due
                         s.reply_head = head
                         s.replied.set()
-                schedule(due, deliver, data, due)
+                schedule(due, deliver, data, due, taken)
             schedule(max(loop.time() + self.delay,
                          last_due + REPLY_ORDER_EPS), self._close_client, cw)
             close_scheduled = True
@@ -2834,6 +2854,9 @@ WALK_TIMEOUT_ARMS = ("own_timeout", "reply")
 # The site's L2 timeout, seconds before sanitizer scaling (the caller builds
 # the site with walk_timeout_ms()). Past the reload plus the shutdown timer.
 WALK_OP_TIMEOUT = 1.0
+# Keep SELECT outstanding past nginx's 300 ms NGX_TIMER_LAZY_DELAY so
+# sending UNLINK replaces the SELECT timer even on a fast local backend.
+WALK_SELECT_MIN_AGE = 0.350
 # How long the backend sits on the UNLINK reply in the reply arm, as a share
 # of that timeout.
 WALK_REPLY_SHARE = 0.5
@@ -2891,6 +2914,55 @@ def run_walk_timeout_test(ng: Nginx, site: AbortSite) -> None:
         _walk_timeout_arm(ng, site, arm)
 
 
+def _walk_timeout_problem(own: bool, timeout: float, preamble: _Sighting,
+                          page: _Sighting, unlink: _Sighting,
+                          late: list[str], old: set[int],
+                          freed_at: float | None) -> str | None:
+    # Each connection starts with SELECT. The second SELECT reply enables
+    # UNLINK. By the time the proxy reads UNLINK, nginx may already have
+    # spent part of its renewed read timeout.
+    # Require the full interval from that write, and independent evidence
+    # that the walk closed together with the timed-out op.
+    earliest = preamble.last_seen_at + WALK_SELECT_MIN_AGE
+    if ((preamble.count, page.count, unlink.count) != (2, 1, 1)
+            or not 0 < page.delivered_at <= preamble.last_seen_at
+            or not earliest <= preamble.delivered_at <= unlink.seen_at):
+        return "ambiguous page, SELECT and UNLINK sequence"
+    deadline = preamble.delivered_at + timeout
+    if freed_at is None:
+        return ("the shutdown timer never closed the client: the parked "
+                "request was not terminated")
+    if freed_at >= min(deadline, unlink.reply_at):
+        return (f"fixture: the request was freed {freed_at - unlink.seen_at:.3f}s "
+                "after the UNLINK left, not while the walk was suspended, so "
+                "this arm proves nothing")
+    if not page.closed_at:
+        return "nginx never closed the suspended walk's connection"
+    timer = deadline - WALK_TIMER_SLACK
+    if own:
+        # Only the page's UNLINK is awaiting an ordinary Redis read here.
+        # SCAN, SSCAN, write and preamble timeouts have distinct messages.
+        match = re.search(
+            r"\[info\] (\d+)#\d+: cache_turbo: redis read timed out(?: \(|$)",
+            late[0]) if len(late) == 1 else None
+        if not match or int(match[1]) not in old:
+            return f"expected one UNLINK read timeout in the old worker, got {late!r}"
+        if unlink.delivered_at:
+            return "the held UNLINK reply was written before teardown"
+        if not timer <= page.closed_at < unlink.reply_at:
+            return f"walk close {page.closed_at} outside [{timer}, {unlink.reply_at})"
+        if not (timer <= unlink.closed_at < unlink.reply_at
+                and abs(unlink.closed_at - page.closed_at) <= WALK_TIMER_SLACK):
+            return f"UNLINK close {unlink.closed_at} not paired with walk close {page.closed_at}"
+    else:
+        if late:
+            return f"an op ended by its own timer: {late!r}"
+        if not unlink.reply_at <= unlink.delivered_at <= page.closed_at < timer:
+            return (f"walk close {page.closed_at} must follow UNLINK reply "
+                    f"{unlink.delivered_at} and precede timer {timer}")
+    return None
+
+
 def _walk_timeout_arm(ng: Nginx, site: AbortSite, arm: str) -> None:
     scale = sanitizer_time_scale()
     timeout = WALK_OP_TIMEOUT * scale
@@ -2904,7 +2976,9 @@ def _walk_timeout_arm(ng: Nginx, site: AbortSite, arm: str) -> None:
         assert rig.node.process is not None and not rig.node.single_process
         uri, fresh = rig.uris
         anchor = rig.anchor(uri)
-        page, unlink = anchor.commands[-2], anchor.commands[-1]
+        assert isinstance(anchor, WalkAnchor)
+        preamble, page, unlink = anchor.commands
+        rig.proxy.sighting(preamble).min_reply_age = WALK_SELECT_MIN_AGE
         rig.proxy.hold(unlink, hold)
         old = rig.node.worker_pids()
         h1 = Http1Client(rig.node.port, site.request_target(uri), site.method)
@@ -2915,39 +2989,15 @@ def _walk_timeout_arm(ng: Nginx, site: AbortSite, arm: str) -> None:
         freed_at = _wait_peer_closed(h1.sock, hold + 5.0 * scale)
         h1.sock.close()
         replied_at = rig.proxy.wait_replied(unlink)
-        walk_open = not rig.proxy.sighting(page).closed.is_set()
-        if freed_at is None:
-            problems.append("the shutdown timer never closed the client: the "
-                            "parked request was not terminated")
-        elif freed_at >= min(sent_at + timeout, replied_at):
-            problems.append(
-                f"fixture: the request was freed {freed_at - sent_at:.3f}s "
-                "after the UNLINK left, not while the walk was suspended, so "
-                "this arm proves nothing")
-        elif not walk_open:
+        if rig.proxy.sighting(page).closed.is_set():
             problems.append("the walk connection closed with its request, "
                             "while its UNLINK was in flight: the walk did not "
                             "outlive the request")
         closed_at = rig.proxy.wait_closed(page, hold + timeout + 5.0 * scale)
-        timer_at = sent_at + timeout - WALK_TIMER_SLACK
-        if closed_at is None:
-            problems.append("nginx never closed the walk's connection: the "
-                            "suspended walk was not torn down")
-        elif own and not timer_at <= closed_at < replied_at:
-            problems.append(
-                f"the walk closed {closed_at - sent_at:.3f}s after its UNLINK, "
-                f"wanted on the UNLINK's own {timeout:.3f}s timer, before the "
-                f"reply at {replied_at - sent_at:.3f}s")
-        elif not own and not replied_at <= closed_at < timer_at:
-            problems.append(
-                f"the walk closed {closed_at - sent_at:.3f}s after its UNLINK, "
-                f"wanted on the reply at {replied_at - sent_at:.3f}s, before "
-                f"the {timeout:.3f}s timer")
         # Both closes can land in one proxy loop pass in either order.
         unlink_closed = rig.proxy.wait_closed(unlink, WALK_CLOSE_PAIR_WAIT * scale)
-        if own and (unlink_closed is None or unlink_closed >= replied_at):
-            problems.append("the UNLINK connection outlived the UNLINK's own "
-                            "timeout")
+        if closed_at is None or (own and unlink_closed is None):
+            problems.append("timed out waiting for walk teardown")
         exited_at: float | None = None
         if wait_for(lambda: not (rig.node.worker_pids() & old),
                     timeout=hold + 5.0 * scale, interval=0.02):
@@ -2967,12 +3017,11 @@ def _walk_timeout_arm(ng: Nginx, site: AbortSite, arm: str) -> None:
               f"closed {rel(closed_at)}, old worker exited {rel(exited_at)}, "
               f"reply {rel(replied_at)}, timer {timeout:.3f}s, {len(late)} op "
               "timeout lines", flush=True)
-        if own and not late:
-            problems.append("no op timeout line: the UNLINK did not end on "
-                            "its own timer")
-        if not own:
-            problems.extend(f"an op ended by its own timer: {ln[:160]}"
-                            for ln in late)
+        problem = _walk_timeout_problem(
+            own, timeout, rig.proxy.sighting(preamble), rig.proxy.sighting(page),
+            rig.proxy.sighting(unlink), late, old, freed_at)
+        if problem:
+            problems.append(problem)
         # A fresh purge and a GET are served once the walk is gone. The fresh
         # walk's UNLINK carries the same bytes, so stop holding them first.
         rig.proxy.watch([])
