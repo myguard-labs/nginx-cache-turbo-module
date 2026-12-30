@@ -715,7 +715,7 @@ class DeepLanes(unittest.TestCase):
         """Each copy is the asan-soak group with only its name and its
         complementary iteration selector changed."""
         original = soak_group("asan-soak")
-        self.assertEqual(len(original), 9)
+        self.assertEqual(len(original), 10)
 
         def normalized(step, group):
             step = json.loads(json.dumps(step))

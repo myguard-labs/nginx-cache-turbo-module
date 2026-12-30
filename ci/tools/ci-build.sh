@@ -75,6 +75,15 @@ case "$FLAVOR" in
         ;;
 esac
 
+# Only these builds need the skeleton checkout. Locally set CT_NGINX_CORE
+# to its ci/nginx-core directory. Verify it before touching the build tree.
+if [[ $FLAVOR == nginx && ( $VERSION == 1.22.1 || $MODE == asan ) ]]; then
+    core_tmp=$(mktemp -d)
+    core_tmp=$(realpath "$core_tmp")
+    trap 'rm -rf -- "$core_tmp"' EXIT
+    CORE_TOOLS=$(python3 "$MODULE_DIR/ci/tools/nginx_core.py" --stage "$core_tmp")
+fi
+
 mkdir -p "$ROOT"
 bash "$MODULE_DIR/.github/scripts/fetch-verify.sh" \
     "$URL" "$EXPECTED_SHA256" "$ROOT/${DIR}.tar.gz"
@@ -85,26 +94,24 @@ fi
 # Only the disposable legacy CI build needs these core corrections. Both
 # helpers reject source drift and safely recognize an already-patched cache.
 if [ "$FLAVOR" = nginx ] && [ "$VERSION" = 1.22.1 ]; then
-    python3 "$MODULE_DIR/ci/tools/legacy_tls_errors.py" "$ROOT/$DIR"
-    python3 "$MODULE_DIR/ci/tools/check_legacy_tls_errors.py" "$ROOT/$DIR"
-    python3 "$MODULE_DIR/ci/tools/legacy_http2_order.py" "$ROOT/$DIR"
+    python3 -B "$CORE_TOOLS/legacy_tls_errors.py" "$ROOT/$DIR"
+    python3 -B "$CORE_TOOLS/check_legacy_tls_errors.py" "$ROOT/$DIR"
+    python3 -B "$CORE_TOOLS/legacy_http2_order.py" "$ROOT/$DIR"
 fi
 
-# ASan CI build only: close nginx core's single-process check->wait signal
-# window, which loses a SIGTERM handled just before epoll_wait(-1) and hangs
-# the --single-process suite's stop (CT-ASAN-SP-SIGTERM-STOP-HANG; rationale
-# and the non-epoll guard in ci/tools/single_process_sigmask.py). Every other
-# nginx mode must build stock core, so a shared BUILD_ROOT tree that an asan
-# build already transformed is refused instead of silently reused. Angie
-# trees are never transformed.
+# The ASan single-process signal fix must never leak into a stock build
+# through a shared BUILD_ROOT. Keep the same source-wide marker check even
+# when the skeleton is absent. A source read error must also stop the build.
 if [ "$FLAVOR" = nginx ]; then
     if [ "$MODE" = asan ]; then
-        python3 "$MODULE_DIR/ci/tools/single_process_sigmask.py" "$ROOT/$DIR"
-        python3 "$MODULE_DIR/ci/tools/check_single_process_sigmask.py" \
+        python3 -B "$CORE_TOOLS/single_process_sigmask.py" "$ROOT/$DIR"
+        python3 -B "$CORE_TOOLS/check_single_process_sigmask.py" \
             --expect patched "$ROOT/$DIR"
-    else
-        python3 "$MODULE_DIR/ci/tools/check_single_process_sigmask.py" \
+    elif [ "$VERSION" = 1.22.1 ]; then
+        python3 -B "$CORE_TOOLS/check_single_process_sigmask.py" \
             --expect pristine "$ROOT/$DIR"
+    else
+        python3 "$MODULE_DIR/ci/tools/nginx_core.py" --stock "$ROOT/$DIR"
     fi
 fi
 

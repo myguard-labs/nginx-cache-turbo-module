@@ -1,19 +1,15 @@
 """The ASan single-process sigmask correction is exact, idempotent and checked."""
 
-import importlib.util
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from nginx_core_fixture import ROOT, TOOLS, load_helper
 
-ROOT = Path(__file__).resolve().parents[2]
-HELPER = ROOT / "ci/tools/single_process_sigmask.py"
-CHECK = ROOT / "ci/tools/check_single_process_sigmask.py"
-SPEC = importlib.util.spec_from_file_location("single_process_sigmask", HELPER)
-assert SPEC is not None and SPEC.loader is not None
-sp = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(sp)
+HELPER = TOOLS / "single_process_sigmask.py"
+CHECK = TOOLS / "check_single_process_sigmask.py"
+sp = load_helper("single_process_sigmask")
 
 # Minimal sources around the exact upstream anchors (nginx 1.31.3 text); the
 # asan CI build applies the helper to the real pinned tarball and fails there
@@ -65,7 +61,7 @@ def snapshot(root):
 
 def run_check(root, expect):
     return subprocess.run(
-        [sys.executable, str(CHECK), "--expect", expect, str(root)],
+        [sys.executable, "-B", str(CHECK), "--expect", expect, str(root)],
         capture_output=True, text=True, check=False,
     )
 
@@ -272,14 +268,14 @@ def test_cli_exit_codes(tree):
     assert ok.stdout.strip() == "single-process sigmask correction: applied"
     assert helper(str(tree)).stdout.strip().endswith("already patched")
     assert run_check(tree / "absent", "pristine").returncode == 1
-    usage = subprocess.run([sys.executable, str(CHECK), str(tree)],
+    usage = subprocess.run([sys.executable, "-B", str(CHECK), str(tree)],
                            capture_output=True, text=True, check=False)
     assert usage.returncode == 2
 
 
-HELPER_CALL = "single_process_sigmask.py /build/nginx"
-PATCHED_CALL = "check_single_process_sigmask.py --expect patched"
-PRISTINE_CALL = "check_single_process_sigmask.py --expect pristine"
+HELPER_CALL = "/shared/tools/single_process_sigmask.py /build/nginx"
+PATCHED_CALL = "/shared/tools/check_single_process_sigmask.py --expect patched"
+PRISTINE_CALL = "/module/ci/tools/nginx_core.py --stock /build/nginx"
 
 
 @pytest.mark.parametrize("flavor,mode,expected", [
@@ -295,8 +291,9 @@ def test_build_invocation_is_mode_and_flavor_limited(flavor, mode, expected):
     start = text.index('if [ "$FLAVOR" = nginx ]; then\n    if [ "$MODE" = asan ]')
     snippet = text[start:text.index("\nfi\n", start) + 3]
     result = subprocess.run(
-        ["bash", "-c", 'python3() { printf "%s\\n" "${1##*/} $2 $3"; }; '
-         "MODULE_DIR=/module; ROOT=/build; DIR=nginx; "
+        ["bash", "-c", 'python3() { if [ "$1" = -B ]; then shift; fi; echo "$*"; }; '
+         'MODULE_DIR=/module; '
+         "CORE_TOOLS=/shared/tools; ROOT=/build; DIR=nginx; VERSION=1.31.3; "
          f"FLAVOR={flavor}; MODE={mode}; " + snippet],
         capture_output=True, text=True, check=True,
     )

@@ -13,6 +13,10 @@
       "sha256": "8923a14cfc877af8a648138b1fbfb461110395f704e9ede8c69880bee5501996"
     },
     {
+      "name": "Check out nginx core CI helpers",
+      "sha256": "a05a71938713c8c7f98fdfb1b7570ac28653a8347776638067fe014aaf548a80"
+    },
+    {
       "name": "Build with sanitizers",
       "sha256": "d4f91ec856389eb8c78b1b3fc73b7600f353f0e5216eb33a4ebfe1b87de8b33d"
     },
@@ -143,6 +147,10 @@
     {
       "name": "Restore build caches",
       "sha256": "8923a14cfc877af8a648138b1fbfb461110395f704e9ede8c69880bee5501996"
+    },
+    {
+      "name": "Check out nginx core CI helpers",
+      "sha256": "a05a71938713c8c7f98fdfb1b7570ac28653a8347776638067fe014aaf548a80"
     },
     {
       "name": "Build with sanitizers",
@@ -385,6 +393,10 @@
       "sha256": "f266235a6846cb16c3b107cf5867613ffc5ec56354a16f50e61fc45385489658"
     },
     {
+      "name": "Check out nginx core CI helpers",
+      "sha256": "a05a71938713c8c7f98fdfb1b7570ac28653a8347776638067fe014aaf548a80"
+    },
+    {
       "name": "Build module against legacy nginx",
       "sha256": "efbc37fcce80066f09203bd2f916afd3cee5d7afbe951f3517af6df0e1714701"
     },
@@ -398,7 +410,7 @@
     },
     {
       "name": "Run runtime suite against legacy nginx",
-      "sha256": "efe7e3392a4d27561ac5a9e6a16b740307272922ae38c152ba5bf3e1da87a0a5"
+      "sha256": "be72676fa2c0166c08ffddefd323c6a203f5f2f50f180096367ca694b04479bf"
     },
     {
       "name": "Compile module against oldstable nginx",

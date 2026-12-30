@@ -1,32 +1,17 @@
 """Exact legacy admission and focused protocol control contracts."""
 
 import hashlib
-import importlib.util
 import subprocess
-import sys
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from nginx_core_fixture import ROOT, load_helper
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "ci/tools"))
-
-CHECK_SPEC = importlib.util.spec_from_file_location(
-    "check_legacy_http2_order", ROOT / "ci/tools/check_legacy_http2_order.py"
-)
-assert CHECK_SPEC is not None and CHECK_SPEC.loader is not None
-checker = importlib.util.module_from_spec(CHECK_SPEC)
-CHECK_SPEC.loader.exec_module(checker)
-
-SPEC = importlib.util.spec_from_file_location(
-    "legacy_http2_order", ROOT / "ci/tools/legacy_http2_order.py"
-)
-assert SPEC is not None and SPEC.loader is not None
-legacy = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(legacy)
+checker = load_helper("check_legacy_http2_order")
+legacy = load_helper("legacy_http2_order")
 
 
 class FakeProcess:
@@ -198,8 +183,8 @@ def test_build_is_version_and_flavor_limited(flavor, version, expected):
         [
             "bash",
             "-c",
-            'python3() { printf "%s\\n" "$1"; }; '
-            "MODULE_DIR=/module; ROOT=/build; DIR=nginx; "
+            'python3() { test "$1" = -B && printf "%s\\n" "$2"; }; '
+            "CORE_TOOLS=/shared/tools; ROOT=/build; DIR=nginx; "
             f"FLAVOR={flavor}; VERSION={version}; " + snippet,
         ],
         capture_output=True,
@@ -207,7 +192,7 @@ def test_build_is_version_and_flavor_limited(flavor, version, expected):
         check=True,
     )
     assert result.stdout.splitlines().count(
-        "/module/ci/tools/legacy_http2_order.py"
+        "/shared/tools/legacy_http2_order.py"
     ) == expected
 
 

@@ -9,6 +9,7 @@ no nginx, no Redis. The deadline checks feed a fake anchor.
 
 import ast
 import asyncio
+import collections
 import contextlib
 import inspect
 import os
@@ -36,41 +37,45 @@ class ScriptedUpstream:
 
     def __init__(self, expect: int, steps: list[tuple[float, bytes]]) -> None:
         self.expect, self.steps = expect, steps
-        self.loop = asyncio.new_event_loop()
         self.port = 0
         ready = threading.Event()
 
-        def run() -> None:
-            asyncio.set_event_loop(self.loop)
-            srv = self.loop.run_until_complete(
-                asyncio.start_server(self.handle, "127.0.0.1", 0))
+        async def serve() -> None:
+            self.loop = asyncio.get_running_loop()
+            self.stopped = asyncio.Event()
+            srv = await asyncio.start_server(self.handle, "127.0.0.1", 0)
             self.port = srv.sockets[0].getsockname()[1]
-            self.srv = srv
             ready.set()
-            self.loop.run_forever()
+            await self.stopped.wait()
+            srv.close()
 
-        self.thread = threading.Thread(target=run, daemon=True)
+        # asyncio.run cancels and drains handlers still waiting after a reply.
+        self.thread = threading.Thread(target=asyncio.run, args=(serve(),), daemon=True)
         self.thread.start()
         assert ready.wait(5)
 
     async def handle(self, r: asyncio.StreamReader,
                      w: asyncio.StreamWriter) -> None:
-        got = 0
-        while got < self.expect:
-            chunk = await r.read(65536)
-            if not chunk:
-                return
-            got += len(chunk)
-        for delay, data in self.steps:
-            await asyncio.sleep(delay)
-            w.write(data)
-            await w.drain()
-        await asyncio.sleep(0.5)
-        w.close()
+        try:
+            got = 0
+            while got < self.expect:
+                chunk = await r.read(65536)
+                if not chunk:
+                    return
+                got += len(chunk)
+            for delay, data in self.steps:
+                await asyncio.sleep(delay)
+                w.write(data)
+                await w.drain()
+            await asyncio.sleep(0.5)
+        finally:
+            w.close()
+            await w.wait_closed()
 
     def stop(self) -> None:
-        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.loop.call_soon_threadsafe(self.stopped.set)
         self.thread.join(5)
+        assert not self.thread.is_alive()
 
 
 class ProxyCase(unittest.TestCase):
@@ -151,6 +156,128 @@ class ProxyCase(unittest.TestCase):
         self.send(proxy, [(0.0, get[:9]), (0.05, get[9:])])
         proxy.wait_replied(marker, timeout=2.0)
         self.assertEqual(proxy.sighting(marker).count, 1)
+
+    def test_select_floor_restarts_on_each_connection(self) -> None:
+        select = b"*2\r\n$6\r\nSELECT\r\n$1\r\n0\r\n"
+        proxy, _ = self.rig(len(select), [(0.0, b"+OK\r\n")], [select])
+        s = proxy.sighting(select)
+        s.min_reply_age = af.WALK_SELECT_MIN_AGE
+        for count in (1, 2):
+            sock = self.send(proxy, [(0.0, select)])
+            sock.settimeout(3)
+            with sock.makefile("rb") as stream:
+                self.assertEqual(stream.readline(), b"+OK\r\n")
+            self.assertEqual(s.count, count)
+            self.assertGreaterEqual(time.monotonic(), s.last_seen_at + 0.350)
+            if count == 1:
+                first = s.seen_at, s.reply_at
+                self.assertEqual(s.last_seen_at, s.seen_at)
+            else:
+                self.assertEqual((s.seen_at, s.reply_at), first)
+                self.assertGreaterEqual(s.last_seen_at, s.reply_at)
+
+
+class WalkTimeoutCase(unittest.TestCase):
+    def setUp(self) -> None:
+        # nginx sends UNLINK on the second SELECT reply at 10.0. The proxy
+        # only reads it 35 ms later. Both FINs arrive on the one-second timer.
+        self.select = af._Sighting(count=2, last_seen_at=9.19, delivered_at=10.0)
+        self.page = af._Sighting(count=1, delivered_at=9.19, closed_at=11.0)
+        self.unlink = af._Sighting(count=1, seen_at=10.035, reply_at=11.535,
+                                   closed_at=11.001)
+        self.line = ("[info] 42#42: cache_turbo: redis read timed out "
+                     "(110: Connection timed out)")
+
+    def problem(self, own=True, late=None, freed_at=10.235):
+        if late is None:
+            late = [self.line] if own else []
+        return af._walk_timeout_problem(own, 1.0, self.select, self.page,
+                                        self.unlink, late, {42}, freed_at)
+
+    def test_select_floor_is_not_added_to_backend_delay(self) -> None:
+        s = af._Sighting(min_reply_age=af.WALK_SELECT_MIN_AGE)
+        reply = s.observe(10.0, None)
+        for now, expected in ((10.060, 10.350), (10.350, 10.350), (10.810, 10.810)):
+            with self.subTest(now=now):
+                self.assertEqual(reply.reply_due(now), expected)
+        s.hold = 0.5
+        self.assertEqual(reply.reply_due(10.25), 10.75)
+
+    def test_outstanding_selects_keep_their_own_deadlines(self) -> None:
+        proxy = af.DelayProxy(0, 0)
+        proxy.watch([b"SELECT"])
+        s = proxy.sighting(b"SELECT")
+        s.min_reply_age = af.WALK_SELECT_MIN_AGE
+        pending: collections.deque[af._PendingReply | None] = collections.deque()
+        proxy._note_command(b"SELECT", 10.0, pending)
+        proxy._note_command(b"SELECT", 10.2, pending)
+        self.assertEqual((s.seen_at, s.last_seen_at), (10.0, 10.2))
+        first, second = pending
+        assert first is not None and second is not None
+        self.assertEqual(first.reply_due(10.25), 10.350)
+        self.assertAlmostEqual(second.reply_due(10.25), 10.550)
+
+    def test_second_select_must_clear_the_floor_before_unlink(self) -> None:
+        self.select.last_seen_at = 9.65
+        self.assertIsNone(self.problem())
+        self.select.last_seen_at = 9.651
+        self.assertIn("ambiguous", self.problem())
+        self.select.delivered_at = 10.036
+        self.assertIn("ambiguous", self.problem())
+
+    def test_client_must_close_before_both_timeout_and_reply(self) -> None:
+        self.assertIn("never closed", self.problem(freed_at=None))
+        self.assertIsNone(self.problem(freed_at=10.999))
+        self.assertIn("suspended", self.problem(freed_at=11.0))
+        self.unlink.reply_at = 10.535
+        self.unlink.delivered_at = self.page.closed_at = 10.54
+        self.assertIsNone(self.problem(own=False, freed_at=10.534))
+        self.assertIn("suspended", self.problem(own=False, freed_at=10.535))
+
+    def test_proxy_read_lag_does_not_move_the_timer(self) -> None:
+        self.assertIsNone(self.problem())
+        self.page.closed_at = self.unlink.closed_at = 10.980
+        self.assertIsNone(self.problem())
+        self.page.closed_at = self.unlink.closed_at = 10.979
+        self.assertIn("walk close", self.problem())
+
+    def test_early_walk_cannot_borrow_a_later_unlink_timeout(self) -> None:
+        self.unlink.seen_at = 10.1
+        self.unlink.closed_at = 11.1
+        self.assertIn("not paired", self.problem())
+        self.unlink.closed_at = 10.979
+        self.assertIn("not paired", self.problem())
+        self.page.closed_at = self.unlink.closed_at = self.unlink.reply_at
+        self.assertIn("walk close", self.problem())
+
+    def test_ambiguous_evidence_is_not_a_pass(self) -> None:
+        for late in ([], [self.line] * 2, [self.line.replace("42#", "43#")],
+                     [self.line.replace("read", "SCAN")],
+                     [self.line.replace("read", "write")],
+                     [self.line, "other op timed out"]):
+            with self.subTest(late=late):
+                self.assertIn("one UNLINK read timeout", self.problem(late=late))
+        self.select.delivered_at = 9.18  # Only the first SELECT was delivered.
+        self.assertIn("ambiguous", self.problem())
+        self.select.delivered_at = 10.0
+        self.unlink.count = 2
+        self.assertIn("ambiguous", self.problem())
+        self.unlink.count = 1
+        self.unlink.delivered_at = 10.9
+        self.assertIn("held UNLINK", self.problem())
+
+    def test_reply_must_land_before_close_and_earliest_deadline(self) -> None:
+        self.unlink.reply_at = 10.535
+        self.unlink.delivered_at = 10.54
+        self.page.closed_at = 10.55
+        self.assertIsNone(self.problem(own=False))
+        self.assertIn("own timer", self.problem(own=False, late=[self.line]))
+        self.page.closed_at = 10.537  # Scheduled, not written yet.
+        self.assertIn("walk close", self.problem(own=False))
+        self.unlink.delivered_at = self.page.closed_at = 10.979
+        self.assertIsNone(self.problem(own=False))
+        self.unlink.delivered_at = self.page.closed_at = 10.980
+        self.assertIn("walk close", self.problem(own=False))
 
 
 class ReplyGapCase(ProxyCase):

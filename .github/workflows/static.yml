@@ -1,4 +1,4 @@
-# sync-sha: b2542c4655fcd18de7b9e6ebf0fb7d280325700d064fe5a6cd91f2249e1598f3
+# sync-sha: 75d58ce91ff347a465e1a01333d105347b7a57affcd1d0a4e859858a6b53cb7a
 name: Static
 
 # Lane L-static (CI-L5): lint, validation, security scanners, fuzz smoke
@@ -224,6 +224,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y checksec
           checksec --version | sed -n '1p'
+      - name: Check out nginx core CI helpers
+        uses: ./.github/actions/nginx-core  # zizmor: ignore[self-repository] -- $/ not yet accepted by actionlint
+
       - name: Python unit tests (ci/tests)
         # ci/tests/*.py (breadcrumb guard, abort-fixture accounting, pre-commit
         # selector) were run by no workflow. A venv keeps pytest off the system
