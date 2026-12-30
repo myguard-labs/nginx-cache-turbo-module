@@ -34,7 +34,7 @@ class WorkflowOutcomeTest(unittest.TestCase):
 
     def test_asan_budgets_cover_all_steps(self):
         workflow = yaml.safe_load((ROOT / '.github/workflows/asan.yml').read_text())
-        for name, expected_other in (('asan-single', 37), ('asan-multi', 42)):
+        for name, expected_other in (('asan-single', 40), ('asan-multi', 45)):
             with self.subTest(job=name):
                 job = workflow['jobs'][name]
                 steps = job['steps']

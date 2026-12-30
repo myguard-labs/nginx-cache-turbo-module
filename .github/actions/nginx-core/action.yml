@@ -1,0 +1,18 @@
+# sync-sha: 657eac225e01d9aa663f81b296d877aa313af843f4923c570c21af55cb75dc7c
+name: Check out nginx core CI helpers
+description: Supply the pinned skeleton helpers for legacy, ASan and their tests.
+runs:
+  using: composite
+  steps:
+    - name: Check out skeleton helpers
+      uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+      with:
+        repository: myguard-labs/nginx-skeleton-module
+        ref: 788594309c3b0adad62fa8de1e893f2dfbffadfc
+        path: .build/skeleton
+        sparse-checkout: /ci/nginx-core/
+        sparse-checkout-cone-mode: false
+        persist-credentials: false
+    - name: Select shared helpers
+      shell: bash
+      run: echo 'CT_NGINX_CORE=.build/skeleton/ci/nginx-core' >> "$GITHUB_ENV"

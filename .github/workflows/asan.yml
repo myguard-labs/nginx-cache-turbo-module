@@ -1,4 +1,4 @@
-# sync-sha: 641c1fa497e771cbf5ff48942f9cf7deae34b2c8670db46f669052a1bc29a970
+# sync-sha: eb7dff66b40e3c6df0a3270b44b8535de2b8a658e3ee56a6b9f364915793ee85
 name: ASan and UBSan
 
 # Dedicated ASan+UBSan workflow, PATH-GATED: only runs when a PR/push touches
@@ -53,7 +53,7 @@ jobs:
     runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
     # The suite plus the CT-RESUME-FINALIZE-UAF abort/re-entry arms (~18 min of
     # them alone under ASan) no longer fits 30 min / a 1200s hang guard.
-    # 32m setup + 50m guard + 5m checks/upload + 5m runner overhead.
+    # 35m setup + 50m guard + 5m checks/upload + 5m runner overhead.
     timeout-minutes: 95
     # AUD-CIPORT1: own port bands, 64 wide for each of the three groups of
     # the suite, distinct from every other
@@ -84,6 +84,10 @@ jobs:
         with:
           mode: asan
           nginx-version: ${{ env.NGINX_VERSION }}
+
+      - name: Check out nginx core CI helpers
+        timeout-minutes: 3
+        uses: ./.github/actions/nginx-core  # zizmor: ignore[self-repository] -- $/ not yet accepted by actionlint
 
       - name: Build with sanitizers
         timeout-minutes: 10
@@ -222,7 +226,7 @@ jobs:
     runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
     # The suite plus the CT-RESUME-FINALIZE-UAF abort/re-entry arms (~18 min of
     # them alone under ASan) no longer fits 30 min / a 1200s hang guard.
-    # 37m setup/soak + 50m guard + 5m checks/upload + 5m runner overhead.
+    # 40m setup/soak + 50m guard + 5m checks/upload + 5m runner overhead.
     timeout-minutes: 100
     # AUD-CIPORT1: own port bands, 64 wide for each of the three groups of
     # the suite, distinct from every other
@@ -253,6 +257,10 @@ jobs:
         with:
           mode: asan
           nginx-version: ${{ env.NGINX_VERSION }}
+
+      - name: Check out nginx core CI helpers
+        timeout-minutes: 3
+        uses: ./.github/actions/nginx-core  # zizmor: ignore[self-repository] -- $/ not yet accepted by actionlint
 
       - name: Build with sanitizers
         timeout-minutes: 10

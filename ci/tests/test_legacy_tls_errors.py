@@ -1,18 +1,12 @@
 """Legacy build admission is exact, atomic, idempotent, and version limited."""
 
 import hashlib
-import importlib.util
 import subprocess
-from pathlib import Path
 
 import pytest
+from nginx_core_fixture import ROOT, load_helper
 
-ROOT = Path(__file__).resolve().parents[2]
-SPEC = importlib.util.spec_from_file_location(
-    "legacy_tls_errors", ROOT / "ci/tools/legacy_tls_errors.py")
-assert SPEC is not None and SPEC.loader is not None
-legacy = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(legacy)
+legacy = load_helper("legacy_tls_errors")
 
 
 @pytest.fixture(name="tree")
@@ -109,14 +103,14 @@ def test_build_invocation_is_version_and_flavor_limited(flavor, version, expecte
     start = text.index('if [ "$FLAVOR" = nginx ] && [ "$VERSION" = 1.22.1 ]; then')
     snippet = text[start:text.index("\nfi", start) + 3]
     result = subprocess.run(
-        ["bash", "-c", 'python3() { printf "%s\\n" "$1"; }; '
-         'MODULE_DIR=/module; ROOT=/build; DIR=nginx; '
+        ["bash", "-c", 'python3() { test "$1" = -B && printf "%s\\n" "$2"; }; '
+         'CORE_TOOLS=/shared/tools; ROOT=/build; DIR=nginx; '
          f"FLAVOR={flavor}; VERSION={version}; " + snippet],
         capture_output=True, text=True, check=True,
     )
     tls_calls = [line for line in result.stdout.splitlines()
                  if "legacy_tls_errors.py" in line]
     assert tls_calls == [
-        "/module/ci/tools/legacy_tls_errors.py",
-        "/module/ci/tools/check_legacy_tls_errors.py",
+        "/shared/tools/legacy_tls_errors.py",
+        "/shared/tools/check_legacy_tls_errors.py",
     ][:expected]
