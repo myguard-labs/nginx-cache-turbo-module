@@ -102,14 +102,12 @@ class GateTests(unittest.TestCase):
             self.execute()
 
     def test_workflow_wiring(self):
-        static = (ROOT / ".github/workflows/static.yml").read_text()
-        deep = (ROOT / ".github/workflows/ci-deep.yml").read_text()
+        workflows = ROOT / ".github/workflows"
+        scanners = (workflows / "security-scanners.yml").read_text()
         self.assertEqual(len(list((ROOT / "src").glob("*.c"))), 20)
-        self.assertIn("python3 ci/tools/fanalyzer_gate.py", static)
-        self.assertIn("python3 ci/tests/unit/test_fanalyzer_gate.py", static)
-        self.assertNotIn("gcc -fanalyzer (advisory)", static)
-        self.assertIn("scanners / gcc -fanalyzer (advisory)", deep)
-        self.assertIn("python3 ci/tools/record_compile.py --merge", deep)
+        self.assertIn("python3 ci/tools/fanalyzer_gate.py", scanners)
+        self.assertIn("python3 ci/tests/unit/test_fanalyzer_gate.py",
+                      (workflows / "lint.yml").read_text())
         baseline = gate.baseline(ROOT / "ci/tools/fanalyzer-baseline.json")
         for item in baseline:
             self.assertTrue((ROOT / item[1]).is_file())

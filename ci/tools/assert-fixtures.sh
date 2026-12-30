@@ -8,9 +8,7 @@
 # silently skip -- that would mean ~80 L2/TLS tests, including the AUD-TLS1
 # negative-verification tests, never ran while the suite still exited 0.
 #
-# Shared by every workflow that captures a runtime-suite log (build-test.yml,
-# asan.yml single-process and multi-worker) so the check and its rationale
-# live in exactly one place instead of being copy-pasted per workflow.
+# Called by ci_asan_observation.py for each group of the suite, and by asan-soak.sh.
 #
 # Usage: ci/tools/assert-fixtures.sh <logfile>
 set -eu

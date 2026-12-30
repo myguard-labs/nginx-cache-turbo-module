@@ -759,13 +759,13 @@ injection define, which this script sets.
 | Pin in `versions.env` | Where CI uses it |
 | --- | --- |
 | nginx mainline, the default | every pull request and CI Deep |
-| nginx stable | CI Deep; control build of the probe scenarios |
-| legacy nginx | CI Deep: full runtime suite |
+| nginx stable | CI Deep |
+| legacy nginx | CI Deep: runtime suite, no preset files |
 | old stable nginx | CI Deep: compile only |
 | Angie | CI Deep only |
 
-No pull request job compiles with Angie. CI Deep's `D-compat` job checks the
-Angie build on the monthly schedule and when CI Deep is run manually.
+No pull request job compiles with Angie. CI Deep does, monthly and when it is
+started by hand.
 
 The old stable step exists because nginx releases between the two ages have the
 header lists of the newer core but not all of its fields and function
@@ -789,11 +789,10 @@ normal build compiles no probe code.
 
 ### Compiler warnings
 
-The Build&Test job compiles a listed set of sources with gcc and clang with
-extra warnings as errors. A second gate keeps the count of stricter warnings in
-the parser files from growing. Both lists are written by hand, so a new source
-file is not covered until it is added. The hardened build of the Static job
-must show full RELRO, a stack canary, a non-executable stack, fortified calls
+The Build&Test job compiles every source with gcc and clang with extra warnings
+as errors. A second gate keeps the count of stricter warnings in the parser files
+from growing; its list is written by hand, so a new parser file is not covered
+until it is added. The hardened build of the security scanners must show full RELRO, a stack canary, a non-executable stack, fortified calls
 and no segment that is both writable and executable.
 
 ## Tests
@@ -813,11 +812,11 @@ A new behaviour gets its test in `ci/`.
 | Python checks | `ci/tests/` | a broken harness, gate or pin |
 | Runtime suite | `ci/tools/test_runtime.py`, `ci/tools/areas/` | end to end |
 | Preset files | `ci/t/` | what one preset configuration does |
-| ASan and UBSan | A/UBSan workflow, CI Deep | memory and UB errors |
-| Valgrind | CI Deep and two Valgrind workflows | uninitialised reads |
+| ASan and UBSan | `asan.yml` | memory and UB errors |
+| Valgrind | CI Deep | uninitialised reads |
 | Fuzz | `ci/fuzz/` | malformed bytes against the parsers |
 | Probe scenarios | `ci/prober-scenarios/` | allocation and fd growth |
-| Static analysis | Static, CodeQL | defects without running code |
+| Static analysis | security scanners, CodeQL | defects without running code |
 | Module linters | `ci/linter/` | invariants in the source text |
 
 The unit tests compile code cut out of the shipped sources by the
@@ -838,7 +837,7 @@ not run cannot pass.
 The number of tests in each roster and a hash of their names are written down
 in `ci/tests/test_asan_observation.py`, `ci/tests/test_asan_tier_split.py` and
 `ci/tests/test_runtime_caller_outcome.py`. Adding, removing or moving a test
-turns the Static job red until these are updated. That is deliberate: a test
+turns the Lint job red until these are updated. That is deliberate: a test
 cannot disappear from a roster without a line in the diff.
 
 To add a runtime test:
@@ -878,122 +877,10 @@ setup is described in [CONTRIBUTING](../CONTRIBUTING.md).
 
 ## Continuous integration
 
-A pull request starts one workflow, CI. It works out which checks the change
-can affect, calls them as reusable workflows and folds their results into one
-job named `gate`. Slow checks run on a schedule or by hand and do not gate a
-pull request. No workflow runs on push.
-
-```mermaid
-flowchart LR
-    pr["pull request"] --> changes["changes:<br/>which lanes?"]
-    changes --> asan["A/UBSan"]
-    changes --> bt["Build&Test"]
-    changes --> st["Static (always)"]
-    changes --> ql["CodeQL lifetime"]
-    changes --> ss["Stats scrapers"]
-    asan --> gate
-    bt --> gate
-    st --> gate
-    ql --> gate
-    ss --> gate
-    month["monthly"] --> deep["CI Deep"]
-    month --> codeql["CodeQL"]
-    weekly["weekly"] --> tv["Testkit Valgrind"]
-    weekly --> bump["Bump versions"]
-    bump -- "opens" --> pr
-    hand["by hand"] --> vg["Valgrind"]
-```
-
-### How lanes are chosen
-
-The `changes` job runs `ci/tools/ci_impact.py` on the files of the merge commit
-and sets one flag per kind of check. A change under `src/` or to the workflows
-selects everything; documentation selects nothing, and then only Static runs.
-A path that the script does not know is an error, so a new directory must be
-mapped before it can merge. A change to the CI policy files themselves must run
-every lane. A run started by hand selects all of them.
-
-### Workflows and jobs
-
-Jobs marked "gate" are part of a pull request's result. "Gate, if selected"
-means the lane may be skipped when the change cannot affect it; the `gate` job
-fails if a selected lane did not succeed or if results and flags disagree.
-
-| Workflow and job | When | Proves | Why | Gating |
-| --- | --- | --- | --- | --- |
-| [ci.yml](../.github/workflows/ci.yml) `changes` | pull request, hand | which lanes the diff affects | run only what matters | gate |
-| ci.yml `asan`, `build-test`, `static`, `lifetime`, `stats-scrapers` | called by CI | the called workflows below | one entry point, one run per change | see below |
-| ci.yml `gate` | always | every selected lane passed | one stable check name | the result |
-| [asan.yml](../.github/workflows/asan.yml) `asan-single`, `asan-multi` | selected by CI or run directly by hand | ASan/UBSan checks in one process and with several workers, plus a multi-worker abort soak | covers single-process and cross-worker failures | CI gate when selected |
-| [build-test.yml](../.github/workflows/build-test.yml) `build` | selected by CI or run directly by hand | builds, unit ASan and TSan, strict compile, runtime suite, preset files | the module works as built | CI gate when selected |
-| [static.yml](../.github/workflows/static.yml) `static` | every CI run or run directly by hand | linters, analyzers, secrets, unit tests, hardening, fuzz smoke, probes | a finding can come from any file | CI gate |
-| [codeql-lifetime.yml](../.github/workflows/codeql-lifetime.yml) `lifetime` | selected | own CodeQL queries find no new use of a released request | that defect happened before | gate, if selected |
-| [stats-scrapers.yml](../.github/workflows/stats-scrapers.yml) `stats-scrapers` | selected | pinned monitoring agents read the statistics | formats stay compatible | gate, if selected |
-| [ci-deep.yml](../.github/workflows/ci-deep.yml) `D-soak` | monthly, hand | repeated ASan suite, abort soak, long memcheck soak | too slow for a pull request | no |
-| ci-deep.yml `D-fuzz-a` | monthly, hand | a part of the fuzz targets, coverage report, single-process ASan | long input search | no |
-| ci-deep.yml `D-fuzz-b` | monthly, hand | more fuzzing, hit ratio bench, `clang --analyze`, ASan repeats | long input search | no |
-| ci-deep.yml `D-compat` | monthly, hand | mainline, stable, legacy, old stable and Angie, probes, full scanners, more fuzzing | versions no pull request builds | no |
-| ci-deep.yml `D-fuzz-d` | monthly, hand | remaining fuzz targets and ASan repeats | long input search | no |
-| [codeql.yml](../.github/workflows/codeql.yml) `analyze` | monthly, hand | standard CodeQL security queries | overlaps the pull request scanners | no |
-| [valgrind.yml](../.github/workflows/valgrind.yml) `memcheck-lite` | hand | a short memcheck soak of one branch | ASan and the deep soak cover pull requests | no |
-| [testkit-valgrind.yml](../.github/workflows/testkit-valgrind.yml) `prober-memcheck` | weekly, hand | probe scenarios under memcheck | many times slower than native | no |
-| [bump.yml](../.github/workflows/bump.yml) `bump` | weekly, hand | opens a signed pull request with new version pins | keeps the pins current | no |
-
-In CI Deep every step continues after a failure so that one finding does not
-hide the next; each lane ends with a verdict step that fails unless every
-listed step succeeded. `ci/tools/test_deep_lanes.py` holds the list of checks.
-
-The bump workflow takes a new digest from the file it downloads; it checks no
-upstream signature. The pull request it opens changes the pins, which selects
-every lane.
-
-### What stops a skip from looking like a pass
-
-- The `gate` job accepts `skipped` only for a lane whose flag is off.
-- A runtime fixture that did not start fails the job.
-- The probe scenarios must assert on a prepared tree and must skip on a plain
-  one; both directions are checked.
-- A missing linter tool is a failure, not a skip.
-
-Each job builds for itself; only the compiler cache and the upstream archives
-are cached, and every download is checked against a SHA-256 digest.
-
-### Reading a red run
-
-Open the log of `gate` first: it names each lane whose result differs from the
-expected one. Then open the first failing step of that lane.
-
-| Failure | Look at | Reproduce with |
-| --- | --- | --- |
-| `changes` | the unmapped path | add it to `ci/tools/ci_impact.py` |
-| Static, linters | the "Run linters" step | `ci/linter/run-all.sh` |
-| Static, Python tests or pins | the failing test | `python3 -m pytest <file>` |
-| Static, scanners | `security-reports` artifact | the step's command |
-| Unit tests | the step log | `ci/tests/unit/run.sh` |
-| Strict compile | the compiler message | the step's loop |
-| Runtime suite | group logs, hang artifacts | `ci/tools/run_named.py` |
-| ASan or UBSan | first report in the group log | an `asan` build |
-| Preset files | `prove` output | `prove -r ci/t/` |
-| Fuzz | crash artifact | `ci/fuzz/build.sh`, then the target |
-| Probe scenarios | TAP output | `testkit-stage.sh`, `testkit-run.sh` |
-| CodeQL lifetime | SARIF artifact | the queries in `ci/codeql/` |
-
-### Why it is built this way
-
-Pull request CI supplies the checks for merging to the default branch. Before
-merging, compare the proposed merge tree with the tree tested by CI and
-recheck if a base-branch update changed it. Separate pull request triggers
-per workflow ran everything twice. The full CodeQL run and the short
-memcheck soak moved to separate workflows with overlapping pull request
-coverage in the remaining lanes.
-
-### Rules for workflows
-
-- A called workflow must never carry its own `push` or `pull_request` trigger.
-- `pull_request_target` must never be used.
-- Each job that opens ports must have its own port range and check it first.
-- Every workflow must be listed in the README and in this file
-  (`ci/linter/lint-docs-drift.sh`).
+A pull request gets quick checks of what it changes, on nginx mainline, and one result
+named `gate`. Everything slow and every other server runs in CI Deep, monthly and by
+hand. [.github/CI.md](../.github/CI.md) has the table of checks, the way to read a red
+run and the rules for workflows.
 
 ## Performance
 
@@ -1060,8 +947,8 @@ outcome.
 | Preset matching or defaults | [Presets](#presets) and the affected application guide | Bypass of private routes and precedence of explicit settings | Affected preset and configuration tests |
 | Freshness, claims, purge or L2 | [Life of a cache entry](#life-of-a-cache-entry), [Protecting the origin](#protecting-the-origin) and [Purge, tags and generations](#purge-tags-and-generations) | Eligibility of fallback copies and the reported scope of invalidation | Relevant runtime cases with the affected cache tiers |
 | Admin formats or warming | [Admin, statistics and warming](#admin-statistics-and-warming) and the [statistics contract](admin-stats-contract.md) | Published reply formats and the distinction between scheduled work and stored pages | Admin runtime cases and scraper checks when formats change |
-| Workflows or lane selection | [Continuous integration](#continuous-integration) and `ci/tools/ci_impact.py` | Coverage of affected changes and accurate gate results | `ci/tests/test_ci_impact.py` and the docs drift check |
+| Workflows or what a change selects | [CI](../.github/CI.md) and `ci/tools/ci-changes.sh` | Coverage of affected changes and accurate gate results | `ci/tests/tools/test-ci-changes.sh` and the docs drift check |
 
-`ci/linter/lint-docs-drift.sh` checks that the guide names every workflow
-and source file and flags named paths that have disappeared. Review the
+`ci/linter/lint-docs-drift.sh` checks that the guide names every source file and
+[.github/CI.md](../.github/CI.md) every workflow, and flags named paths that have disappeared. Review the
 descriptions of changed behaviour alongside that inventory check.

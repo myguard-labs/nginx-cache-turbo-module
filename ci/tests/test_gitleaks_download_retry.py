@@ -1,4 +1,4 @@
-"""Exercise the workflow's curl download against transient HTTP failures."""
+"""Exercise the installer's curl download against transient HTTP failures."""
 import contextlib
 import http.server
 import pathlib
@@ -9,7 +9,7 @@ import tempfile
 import threading
 import unittest
 
-WORKFLOW = pathlib.Path(__file__).resolve().parents[2] / ".github/workflows/static.yml"
+INSTALLER = pathlib.Path(__file__).resolve().parents[1] / "linter/install-linters.sh"
 BODY = b"verified download payload\n"
 
 
@@ -30,9 +30,9 @@ class DownloadRetry(unittest.TestCase):
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
-        source = WORKFLOW.read_text(encoding="utf-8")
-        match = re.search(r'(?m)^\s*(curl -fsSL .*?\n\s*"https://github\.com/gitleaks/[^\n]+")',
-                          source, re.DOTALL)
+        source = INSTALLER.read_text(encoding="utf-8")
+        match = re.search(r'^\s*(curl -fsSL (?:[^\n]*\\\n)+\s*"https://github\.com/gitleaks/[^"\n]+")',
+                          source, re.MULTILINE)
         if match is None:
             raise AssertionError("gitleaks curl invocation missing")
         command = shlex.split(match.group(1).replace("\\\n", " "))
@@ -44,7 +44,8 @@ class DownloadRetry(unittest.TestCase):
             stack.callback(server.shutdown)
             directory = stack.enter_context(tempfile.TemporaryDirectory())
             output = pathlib.Path(directory) / "archive"
-            command = [str(output) if arg == "$archive" else arg for arg in command]
+            values = {"$tmp/gl.tgz": str(output), "$HTTP_CONNECT_TIMEOUT": "10", "$HTTP_MAX_TIME": "20"}
+            command = [values.get(arg, arg) for arg in command]
             command[-1] = f"http://127.0.0.1:{server.server_port}/archive"
             result = subprocess.run(command, capture_output=True, timeout=20, check=False)
             return result, seen, output.read_bytes() if output.exists() else b""

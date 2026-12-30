@@ -72,6 +72,12 @@ run_one() {
     } > "$LOGDIR/$bin.log" 2>&1
 }
 
+# The artifacts of a target that fail the run.
+artifacts() {
+    find . -maxdepth 1 \( -name "crash-$1-crash-*" -o -name "crash-$1-leak-*" \
+        -o -name "crash-$1-timeout-*" -o -name "crash-$1-oom-*" \) -type f 2>/dev/null | sort
+}
+
 running=0
 for i in "${!bins[@]}"; do
     while [ "$running" -ge "$JOBS" ]; do
@@ -94,8 +100,7 @@ for i in "${!bins[@]}"; do
     elif [ "$rc" != 0 ]; then
         bad="exit $rc"
     fi
-    arts="$(find . -maxdepth 1 \( -name "crash-${bin}-crash-*" -o -name "crash-${bin}-leak-*" \
-        -o -name "crash-${bin}-timeout-*" -o -name "crash-${bin}-oom-*" \) -type f 2>/dev/null | sort)"
+    arts="$(artifacts "$bin")"
     if [ -n "$arts" ]; then
         bad="${bad:+$bad, }artifact(s): $(echo "$arts" | tr '\n' ' ')"
     fi
@@ -110,7 +115,9 @@ for i in "${!bins[@]}"; do
     echo "OK $bin: no crashes in ${FUZZ_SECS}s"
     if [ "$MERGE" = 1 ]; then
         mkdir -p "${corp}-min"
-        if "./$bin" -merge=1 "${corp}-min/" "$corp/" >> "$LOGDIR/$bin.log" 2>&1; then
+        # A merge skips an input that crashes and still exits 0.
+        if "./$bin" -merge=1 "-artifact_prefix=crash-${bin}-" "${corp}-min/" "$corp/" \
+            >> "$LOGDIR/$bin.log" 2>&1 && [ -z "$(artifacts "$bin")" ]; then
             echo "merged $corp: $(find "${corp}-min" -type f | wc -l) units"
         else
             failed=$((failed + 1))

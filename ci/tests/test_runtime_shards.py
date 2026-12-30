@@ -457,9 +457,9 @@ python3 ci/tools/test_runtime.py --outcome-dir artifacts/group-@GROUP@ \
   2>&1 | tee artifacts/group-@GROUP@/suite.log > /dev/null
 """
 MODES = {
-    "debug": ("build", "--module module.so", ("--module", "module.so")),
-    "single": ("asan-single", "--single-process", ()),
-    "multi": ("asan-multi", "--sanitizer", ()),
+    "debug": ("build-test", "--module module.so", ("--module", "module.so")),
+    "single": ("asan", "--single-process", ()),
+    "multi": ("asan", "--sanitizer", ()),
 }
 
 

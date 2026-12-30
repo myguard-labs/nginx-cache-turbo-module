@@ -1,49 +1,34 @@
-# sync-sha: 6014418f499b66bac99a6a684b0809518fa014c605a174b462c4f783e400ebda
+# sync-sha: 0e19569c2254468ec721ef6e7e05577bfa44d5f5772b61814b8dadef954080cb
 name: Build cache
 description: >-
-  Restore the ccache + upstream-tarball caches for one build. Hybrid by design:
-  the ccache directory lives under the job's own temp dir (never the runner
-  home, which may be read-only or shared) and actions/cache repopulates it,
-  together with the tarball. See "Why hybrid" below.
+  Keep the source archive of a server between runs, give the job its own tool and
+  cache directories, and install mold and eatmydata for a faster build.
+
+# No compiler cache: restoring and saving one takes longer than the build. No cache of
+# the build tree either: every mode of ci-build.sh writes to the same tree, so an ASan
+# job could get objects without instrumentation and check nothing.
 
 inputs:
-  mode:
-    description: "Build mode (debug | nginx | asan | module | coverage). Namespaces the ccache key."
-    required: true
-  nginx-version:
-    description: "upstream version, e.g. 1.31.1 (nginx) or 1.12.0 (angie)"
+  version:
+    description: "Version of the server, such as 1.31.1"
     required: true
   flavor:
-    description: "nginx (default) | angie -- MUST match the ci-build.sh arg."
+    description: "nginx or angie, the same as for ci-build.sh"
     required: false
     default: "nginx"
-  ccache:
-    description: >-
-      "true" (default) caches + installs ccache. Set "false" for the CodeQL job:
-      its build tracer must see every real compiler invocation, and a ccache hit
-      serves an object without running cc -> "no source seen during build".
-    required: false
-    default: "true"
 
 runs:
   using: composite
   steps:
-    # Every cache and user-tool path goes under $RUNNER_TEMP, exported through
-    # GITHUB_ENV for the rest of the job. Nothing may depend on the runner's
-    # home directory: a pool slot can have it read-only or shared with another
-    # job, and the first write there fails the compile. ccache: "false" also
-    # exports CT_NO_CCACHE=1, which ci-build.sh honours by using the plain
-    # compiler (the CodeQL tracer must see every real compiler invocation).
+    # The home directory of a self-hosted runner can be read-only or shared by jobs.
     - name: Private cache and tool directories
       shell: bash
-      env:
-        CT_CCACHE_ON: ${{ inputs.ccache }}
       run: |
         set -euo pipefail
         base="$RUNNER_TEMP/ci-cache"
-        mkdir -p "$base/ccache" "$base/xdg" "$base/pyuser" "$base/pip" "$base/pipx" "$base/pipx-bin"
+        mkdir -p "$base"/{xdg,pyuser,pip,pipx,pipx-bin}
         {
-          echo "CCACHE_DIR=$base/ccache"
+          echo "CT_NO_CCACHE=1"
           echo "XDG_CACHE_HOME=$base/xdg"
           echo "PYTHONUSERBASE=$base/pyuser"
           echo "PIP_CACHE_DIR=$base/pip"
@@ -51,75 +36,23 @@ runs:
           echo "PIPX_MAN_DIR=$base/pipx-man"
           echo "PIPX_BIN_DIR=$base/pipx-bin"
         } >> "$GITHUB_ENV"
-        if [ "$CT_CCACHE_ON" != "true" ]; then
-          echo "CT_NO_CCACHE=1" >> "$GITHUB_ENV"
-        fi
 
-    # Why actions/cache and not the runner's own disk:
-    #   Persistent runners used to keep a warm ccache in the home directory
-    #   between jobs. That is a property of one runner topology, and it breaks
-    #   when a slot has a read-only or shared home, so the cache now lives in the
-    #   job's temp dir and actions/cache is the only thing carrying it from job
-    #   to job.
-    #
-    # No build-tree cache here, on purpose. ci-build.sh writes EVERY mode into
-    # the SAME tree path (.build/<flavor>-<version>); debug/asan/module objects
-    # are not interchangeable, so caching that shared tree would risk handing a
-    # sanitizer job a debug (non-instrumented) core -> a green ASan job that
-    # checks nothing. ccache gives the compile win WITHOUT that hazard: it is
-    # keyed by CONTENT (CCACHE_COMPILERCHECK=content in ci-build.sh), so an asan
-    # object and a debug object have different hashes and never collide. A stale
-    # ccache can only ever MISS, never serve a wrong object.
-    #
-    # BEFORE YOU "FIX" A CACHE MISS ON A PR -- read this.
-    #   GitHub scopes caches BY REF. A PR run writes to refs/pull/N/merge, an
-    #   isolated scope; only caches on the DEFAULT branch are inherited by other
-    #   refs. So the FIRST run of a new PR always misses until main has populated
-    #   a scope. That is correct and expected, not a broken cache.
-
-    # github.sha is deliberately in the primary key even though it can never hit
-    # on the run that writes it: actions/cache only SAVES when the primary key
-    # missed, so a stable primary key would freeze the cache at its first
-    # contents. A per-commit primary + a restore-keys ladder is the documented
-    # way to get a rolling cache that folds in newly-compiled objects.
-    - name: Restore ccache
-      if: inputs.ccache == 'true'
+    # No restore-keys: the archive of another version is the wrong one. ci-build.sh
+    # verifies the archive, also when it came from this cache.
+    - name: Cache source archive
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: ${{ runner.temp }}/ci-cache/ccache
-        key: ccache-${{ runner.os }}-${{ inputs.mode }}-${{ inputs.flavor }}-${{ inputs.nginx-version }}-${{ github.sha }}
-        restore-keys: |
-          ccache-${{ runner.os }}-${{ inputs.mode }}-${{ inputs.flavor }}-${{ inputs.nginx-version }}-
-          ccache-${{ runner.os }}-${{ inputs.mode }}-${{ inputs.flavor }}-
+        path: .build/${{ inputs.flavor }}-${{ inputs.version }}.tar.gz
+        key: src-${{ inputs.flavor }}-${{ inputs.version }}
 
-    # The upstream tarball never changes for a given version -- key on version
-    # alone, no restore-keys ladder (a "close" tarball is the wrong tarball).
-    # ci-build.sh skips the download when this file is already present.
-    - name: Cache source tarball
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: .build/${{ inputs.flavor }}-${{ inputs.nginx-version }}.tar.gz
-        key: src-${{ inputs.flavor }}-${{ inputs.nginx-version }}
-
-    - name: Ensure ccache, mold and eatmydata are present
+    - name: Install mold and eatmydata
       shell: bash
-      env:
-        CT_CCACHE_ON: ${{ inputs.ccache }}
       run: |
         set -euo pipefail
-        # Present on the builder runners already; installed only on a hosted
-        # runner (codeql.yml, fork PRs). Cheap to check, and it keeps the
-        # workflows portable to a fresh runner image.
         need=()
-        if [ "$CT_CCACHE_ON" = "true" ]; then
-          command -v ccache >/dev/null || need+=(ccache)
-        fi
-        command -v mold      >/dev/null || need+=(mold)
+        command -v mold >/dev/null || need+=(mold)
         command -v eatmydata >/dev/null || need+=(eatmydata)
-        if [ ${#need[@]} -gt 0 ]; then
-          sudo apt-get update
-          sudo apt-get install -y "${need[@]}"
-        fi
-        if [ "$CT_CCACHE_ON" = "true" ]; then
-          ccache --version | head -1
-        fi
+        [ "${#need[@]}" -eq 0 ] || {
+          sudo apt-get -o DPkg::Lock::Timeout=120 update
+          sudo apt-get -o DPkg::Lock::Timeout=120 install -y "${need[@]}"
+        }

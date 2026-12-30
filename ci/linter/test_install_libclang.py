@@ -60,7 +60,7 @@ ctypes.CDLL = load
             self.stub(name, "exit 0")
         self.stub("id", "echo 0")
         self.stub("sudo", 'echo "unexpected sudo invocation" >&2; exit 99')
-        self.stub("actionlint", "echo 1.7.7")
+        self.stub("actionlint", "echo 1.7.12")
         self.stub(
             "clang",
             'case "$1" in -dumpversion) echo 91.2.3;; *) echo libclang.so.1;; esac',

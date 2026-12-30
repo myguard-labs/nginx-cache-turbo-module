@@ -372,8 +372,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--timings", action="store_true",
                         help="report elapsed time for each runtime test")
     parser.add_argument("--outcome-dir", help="write a private outcome journal under this directory")
-    # c1274: PR ASan runs the run_all prefix before its `if full_roster:` block;
-    # every other caller, including CI Deep, keeps the full roster.
+    # The ASan job of a pull request runs run_all up to its `if full_roster:`
+    # block; every other caller, including CI Deep, keeps the full roster.
     parser.add_argument("--roster", choices=("full", "pr"), default="full",
                         help="runtime roster tier (default: full)")
     # One group of the roster. Its ports are the I-th 64-port band after --port,
@@ -1101,13 +1101,14 @@ class Nginx:
     def _observation_worker_count(self, master_pid: int) -> int:
         # Unlike reload's child set, the observation ignores cache helpers
         # and workers that have not entered (or have left) the worker role.
-        title = b"nginx: worker process\0"
+        # Angie adds the number of the configuration.
+        title = re.compile(rb"nginx: worker process\0|angie: worker process #\d+\0")
         count = 0
         for pid in self.worker_pids():
             proc = pathlib.Path("/proc") / str(pid)
             try:
                 with (proc / "cmdline").open("rb") as cmdline:
-                    if cmdline.read(len(title)) != title:
+                    if not title.match(cmdline.read(64)):
                         continue
                 # stat's comm field may contain spaces and parentheses.
                 state, ppid, *_ = (proc / "stat").read_text().rsplit(")", 1)[-1].split()
@@ -2144,8 +2145,8 @@ def lock_key(uri: str, prefix: str = "ct:") -> str:
 # see [[feedback-widening-shared-timeout-disables-oracle]]) but a band that
 # scales ONLY when a sanitizer is actually instrumenting this run.
 #
-# .github/workflows/asan.yml sets ASAN_OPTIONS in the env of both runtime
-# steps and no other workflow does, so its presence in os.environ is a
+# .github/workflows/asan.yml sets ASAN_OPTIONS for its job and no other
+# workflow runs this suite with it, so its presence in os.environ is a
 # reliable, already-existing signal that needs no workflow change.
 # Kept modest (not larger): test_l2_stale_refetch_does_not_stall_on_lock
 # asserts a request completes well UNDER the 5s lock_timeout bug window

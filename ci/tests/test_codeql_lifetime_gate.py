@@ -3,14 +3,12 @@
 import hashlib
 import json
 import os
-import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 GATE = ROOT / "ci/tools/codeql-lifetime-gate.py"
@@ -285,64 +283,41 @@ class Gate(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
 
 
-class FixtureStep(unittest.TestCase):
-    def test_workflow_fixture_step_is_new_never_out_of_range(self):
-        # The workflow gates the query fixture's own SARIF (its results point
-        # into the fixture file, read from the checkout) against an empty
-        # baseline. Replay that shape: any in-range line gives NEW/rc=1 and no
-        # src/ edit can reach it; the step passes no baseline-line dependency.
-        uri = "ci/codeql/nginx-lifetime/test/UseAfterRequestRelease/test.c"
-        last = len((ROOT / uri).read_text().splitlines())
+class LifetimeControl(unittest.TestCase):
+    """lifetime-control.sh with a CodeQL command that only copies a SARIF file."""
+
+    URI = "ci/codeql/nginx-lifetime/test/UseAfterRequestRelease/test.c"
+    CODEQL = """#!/bin/sh
+[ "$1 $2" = "database analyze" ] || exit 0
+for word; do case "$word" in --output=*) cp "$SARIF" "${word#--output=}" ;; esac; done
+"""
+
+    def control(self, rows):
+        with tempfile.TemporaryDirectory() as temp:
+            codeql, report = Path(temp, "codeql"), Path(temp, "report.sarif")
+            codeql.write_text(self.CODEQL)
+            codeql.chmod(0o755)
+            report.write_text(json.dumps(sarif(rows)))
+            return subprocess.run(["bash", str(ROOT / "ci/tools/lifetime-control.sh")],
+                                  env=dict(os.environ, CODEQL=str(codeql), SARIF=str(report)),
+                                  capture_output=True, text=True, check=False)
+
+    def test_a_finding_at_any_line_of_the_fixture_is_enough(self):
+        # So an edit of the fixture or of src/ needs no change here.
+        last = len((ROOT / self.URI).read_text().splitlines())
         self.assertGreaterEqual(last, 1)
-        workflow = (ROOT / ".github/workflows/codeql-lifetime.yml").read_text()
-        self.assertIn("lifetime-empty-baseline.json", workflow)
         for line in (1, last):
             with self.subTest(line=line):
-                proc = run(sarif([result(uri=uri, line=line)]), [], "--expect-rule", FIRST,
-                           root=ROOT)
-                self.assertEqual(proc.returncode, 1)
+                proc = self.control([result(uri=self.URI, line=line)])
+                self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertIn("NEW 1 " + FIRST, proc.stdout)
-        # a fixture shrunk below the SARIF line is the only rc=2 path: it is
-        # an incomplete-evidence error, not a NEW row
-        self.assertEqual(run(sarif([result(uri=uri, line=last + 1000)]), [],
-                             root=ROOT).returncode, 2)
 
-
-class ImpactFilter(unittest.TestCase):
-    def test_version_inputs_trigger_and_docs_skip(self):
-        impact_for_path = runpy.run_path(str(ROOT / "ci/tools/ci_impact.py"))["impact_for_path"]
-        for path, required in ((b".github/versions.env", True),
-                               (b".github/scripts/load-versions.sh", True),
-                               (b"src/a.c", True), (b"README.md", False)):
-            with self.subTest(path=path):
-                self.assertEqual("lifetime" in impact_for_path(path), required)
-
-    def test_runtime_path_still_selects_lifetime_with_many_docs(self):
-        select = runpy.run_path(str(ROOT / "ci/tools/ci_impact.py"))["select"]
-        base, head, merge = "0" * 40, "1" * 40, "2" * 40
-        paths = b"src/a.c\0" + b"".join(f"docs/guide-{n}.md\0".encode() for n in range(20000))
-        with mock.patch.object(subprocess, "check_output",
-                               side_effect=[f"{merge} {base} {head}\n", paths]):
-            self.assertIn("lifetime", select("pull_request", base, head, merge))
-
-
-class FixtureOracle(unittest.TestCase):
-    def test_requires_expected_new_row_and_finding_status(self):
-        workflow = (ROOT / ".github/workflows/codeql-lifetime.yml").read_text()
-        start = workflow.index('          test "$status" -eq 1')
-        end = workflow.index("      - name: Upload lifetime SARIF", start)
-        with tempfile.TemporaryDirectory() as temp:
-            report = Path(temp) / "lifetime-fixture-gate.txt"
-            cases = ((1, "NEW 1 " + FIRST + " file 1 1 message\n", 0),
-                     (1, "NEW 1 " + SECOND + " file 1 1 message\n", 1),
-                     (1, "", 1), (2, "NEW 1 " + FIRST + " file 1 1 message\n", 1))
-            for status, content, expected in cases:
-                with self.subTest(status=status, content=content):
-                    report.write_text(content)
-                    script = 'status=$1\n' + workflow[start:end]
-                    proc = subprocess.run(["bash", "-e", "-c", script, "oracle", str(status)],
-                                          env=dict(os.environ, RUNNER_TEMP=temp), check=False)
-                    self.assertEqual(proc.returncode, expected)
+    def test_everything_else_fails(self):
+        last = len((ROOT / self.URI).read_text().splitlines())
+        for name, rows in (("no result", []), ("other query", [result(SECOND, uri=self.URI)]),
+                           ("line outside the file", [result(uri=self.URI, line=last + 1000)])):
+            with self.subTest(name):
+                self.assertNotEqual(self.control(rows).returncode, 0)
 
 
 if __name__ == "__main__":

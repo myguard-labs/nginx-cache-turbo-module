@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 #
 # Single reader/validator of the fuzz target registry ci/fuzz/targets.tsv.
-# Consumers: ci/fuzz/build.sh, ci/fuzz/run-concurrent.sh and the static.yml /
-# ci-deep.yml fuzz steps. A target added to the registry is therefore built,
-# replayed on every PR and long-fuzzed in Deep with no other edit.
+# Consumers: ci/fuzz/build.sh, ci/fuzz/run-concurrent.sh and fuzzing.yml. A target
+# added to the registry is therefore built, replayed for every pull request and
+# fuzzed in CI Deep with no other edit.
 #
 # Registry: tab-separated, first line is a header. Columns:
 #   name  source  corpus  dict  extract
@@ -17,9 +17,8 @@
 #                   all (default), a (first k = ceil(n/4) rows), b (the next k),
 #                   c (the k after that) or d (the rest). Four parts of at most
 #                   3 targets (up to 12 registry rows) run as one FUZZ_JOBS=3
-#                   wave each, so every part fits one fuzz_seconds;
-#                   ci/tools/test_deep_lanes.py fails a part that needs a
-#                   second wave.
+#                   wave each, so every part fits one fuzz_seconds. A part that
+#                   needs a second wave is an error: add a part to fuzzing.yml.
 #   rows            name<TAB>source<TAB>corpus<TAB>dict<TAB>extract (dict "-" if none;
 #                   a tab-IFS read would collapse an empty field)
 # Env: FUZZ_TARGETS_TSV overrides the registry path (tests).
@@ -123,6 +122,10 @@ targets_specs() {
     rows="$(targets_rows)" || return 1
     total="$(printf '%s\n' "$rows" | wc -l)"
     k=$(((total + 3) / 4))
+    if [ "$part" != all ] && [ "$k" -gt 3 ]; then
+        echo "targets: $total targets need more than four parts of three" >&2
+        return 1
+    fi
     while IFS=$'\t' read -r name _s corpus dict _e; do
         i=$((i + 1))
         [ "$dict" = "-" ] && dict=""

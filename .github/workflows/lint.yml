@@ -1,0 +1,115 @@
+# sync-sha: abcfcf5c52be1335df2dcb9f7fa502c60343583faa544087282b3da28722b5e8
+name: Lint
+
+# The ci/linter/ scripts that a developer runs locally, the tests of the CI tooling and
+# the search for secrets. Runs on every pull request, on hosted runners, and in CI Deep,
+# where gitleaks reads the whole history.
+
+on:
+  workflow_call: {}
+
+concurrency:
+  group: lint-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  linters:
+    name: Linters
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      AST_GREP_ESSENTIALS: ${{ github.workspace }}/.essentials
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # gitleaks reads the history
+
+      - name: No conflict markers or whitespace errors
+        if: github.event_name == 'pull_request'
+        run: git diff --check HEAD^1 HEAD -- . ':!*.patch'
+
+      - name: Load version pins
+        run: bash .github/scripts/load-versions.sh
+
+      - name: Check out the ast-grep essentials pack
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          repository: myguard-labs/ast-grep-essentials
+          ref: c0d39c8a6823f187fcc04f9adc1e774b1434c1b1
+          path: .essentials
+          persist-credentials: false
+
+      - name: Install linters
+        run: ci/linter/install-linters.sh
+
+      - name: Verify the toolchain is complete
+        run: ci/linter/install-linters.sh --check
+
+      # The commits of a pull request, otherwise the whole history.
+      - name: Search for secrets
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash ci/tools/gitleaks-scan.sh
+
+      # The gate must still be able to say no.
+      - name: Selftest the gate
+        run: ci/linter/selftest.sh
+
+      # carve-init reads structures of nginx itself.
+      - name: Configure an nginx tree
+        run: |
+          tree="$(BUILD_ROOT="$PWD/.carve-tree" bash ci/tools/ci-build.sh nginx "" configure | sed -n 's/^tree=//p')"
+          echo "NGX_SRC_TREE=${tree:?ci-build.sh printed no tree= line}" >> "$GITHUB_ENV"
+
+      # Every checker except "c", which security-scanners.yml runs.
+      - name: Run linters
+        env:
+          LINT_ONLY: nginx astgrep astgrep-essentials sh python perl yaml spelling semgrep-pin ci-runners ci-ports ci-cadence ci-inputs ci-secrets sync-stamp docs-drift shm-lock stripe-seam atomic-ordering carve-init suite-docs resume-order park-contract
+        run: ci/linter/run-all.sh
+
+      - name: Lint scripts, suite and documentation
+        run: bash ci/tools/lint-suite.sh
+
+  tooling-tests:
+    name: Tooling tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get -o DPkg::Lock::Timeout=120 update
+          sudo apt-get -o DPkg::Lock::Timeout=120 install -y \
+            build-essential checksec clang clang-tidy curl dwarves gnupg jq libpcre2-dev libssl-dev \
+            memcached psmisc python3-venv python3-yaml redis-server zlib1g-dev
+          python3 -m venv --system-site-packages "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet \
+            pytest==9.1.0 pytest-xdist==3.8.0 execnet==2.1.2 prometheus_client==0.26.0
+
+      - name: Check out nginx core CI helpers
+        uses: ./.github/actions/nginx-core # zizmor: ignore[self-repository] -- actionlint rejects $/
+
+      - name: Tests of ci/tests
+        run: >-
+          "$RUNNER_TEMP/venv/bin/python" -m pytest -q -n4 --dist=loadgroup
+          --max-worker-restart=0 -p ci.tests.serial_group -p no:cacheprovider ci/tests/*.py
+
+      # The version bump runs weekly with write access, and nobody watches it.
+      - name: Tests of the CI scripts
+        run: bash ci/tests/tools/run.sh
+
+      - name: The static analyzers still find a defect
+        run: |
+          bash ci/tools/test-analysis-controls.sh
+          python3 ci/tests/unit/test_compile_capture.py
+          python3 ci/tests/unit/test_fanalyzer_gate.py
+          python3 ci/tests/unit/test_warning_baseline_gate.py
+          bash ci/fuzz/test_run_concurrent.sh

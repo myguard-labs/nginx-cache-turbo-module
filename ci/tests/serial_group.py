@@ -1,6 +1,6 @@
 """Which ci/tests may run side by side under pytest-xdist.
 
-A pytest plugin, loaded by the Static job with -p ci.tests.serial_group. It is
+A pytest plugin, loaded by lint.yml with -p ci.tests.serial_group. It is
 not a conftest.py, so it does not touch the pytest runs of other CI lanes.
 The job runs this directory with several workers and --dist=loadgroup.
 Every test matched by SERIAL goes to one xdist group, so one worker runs them
@@ -20,6 +20,7 @@ SERIAL = {
     "test_hang_guard_capture.py": "signals to real processes, cleanup deadlines",
     "test_nginx_group_kill.py": "kills process groups and reads /proc for members",
     "test_precommit_tests.py::AreaShards": "signals shard process groups, bounded stop",
+    "test_precommit_tests.py::PortFence": "binds fixed ports, kills the group of its own script",
     "test_stats_vhost_registry_fixture.py": "real process group leader, group probes",
 }
 
@@ -43,7 +44,6 @@ PARALLEL = {
     "test_phase_accounting.py::_free_port": (1, "binds port 0"),
     "test_precommit_tests.py": (6, "text of launchers that AreaShards runs"),
     "test_precommit_tests.py::RunNamedShardTmp": (1, "binds port 0"),
-    "test_precommit_tests.py::SiblingFenceSteps": (2, "kills the group of its own step"),
     "test_runtime_shards.py": (2, "planted code: its own run kills itself or its child"),
     "test_runtime_shards.py::GroupedRun": (1, "send_signal is a mock"),
     "test_shutdown_capture.py::ShutdownCapture": (3, "killpg is a mock"),

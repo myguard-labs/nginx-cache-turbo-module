@@ -151,16 +151,16 @@ policy_ 0 clean docs
 # Deliberately NO `policy_ 0 clean cadence`: the clean fixture has no
 # workflow_call member, so that line would assert green over an empty set --
 # vacuous, and indistinguishable from the check being broken. The green control
-# for cadence is member-with-push-ok below, which has a member to clear.
+# for cadence is member-called-only below, which has a member to clear.
 
 # A `.yaml` workflow was invisible to every check: unchecked runner, unchecked
 # ports, undocumented gate.
 policy_ 1 bypass-yaml-extension runners
-policy_msg_ bypass-yaml-extension docs 'probe\.yaml .*README\.md'
+policy_msg_ bypass-yaml-extension docs 'probe\.yaml is not named in \.github/CI\.md'
 
-# docs/technical-readme.md: a workflow or a source file it does not name, and a
-# file it names that is gone. `clean docs` above is the green control.
-policy_msg_ techdoc-no-workflow docs 'valgrind\.yml is not named'
+# .github/CI.md: a workflow it does not name. docs/technical-readme.md: a source file
+# it does not name, and a file it names that is gone. `clean docs` above is the green control.
+policy_msg_ techdoc-no-workflow docs '^[ ]+scan\.yml is not named in \.github/CI\.md'
 policy_msg_ techdoc-no-source docs 'ngx_http_cache_turbo_two\.h is not named'
 policy_msg_ techdoc-dead-path docs 'names ci/gone\.sh, which does not exist'
 policy_msg_ techdoc-dead-path docs 'links to missing contract\.md, which does not exist'
@@ -220,8 +220,8 @@ MARKDOWN
     if [ "$1" = workflow ] || [ "$1" = workflow-file ]; then
         git -C "$docs_fixture" rm --cached -q .github/workflows/ci.yml
         sed -i '/^Workflow:/d' "$docs_fixture/README.md"
-        sed -i 's/^\[ci.yml\](\.\.\/\.github\/workflows\/ci.yml), //' "$docs_fixture/docs/guide.md"
-        git -C "$docs_fixture" add README.md docs/guide.md
+        sed -i '/ci\.yml/d' "$docs_fixture/.github/CI.md"
+        git -C "$docs_fixture" add README.md .github/CI.md
         if [ "$1" = workflow-file ]; then
             mv "$docs_fixture/.github/workflows" "$docs_fixture/previous-workflows"
             printf 'This is a file.\n' > "$docs_fixture/.github/workflows"
@@ -900,14 +900,36 @@ policy_ 1 prove-only-binder-exempt ports
 # pass-through guard is keyed on starts_runtime, so it never covered `prove`.
 policy_ 1 prove-band-not-passed-through ports
 
-# A workflow_call member carrying its own `push:` runs twice per change and BOTH
-# runs are green, so nothing else in the toolchain notices. Every member here is
-# correct today, but only a per-file comment says so, and a comment does not
-# survive the next workflow copied in. These run as a PAIR: the -ok fixture is
-# the same file with `schedule:` (the intended shape), and without it the red
-# above is equally consistent with "any second trigger is flagged".
+# A workflow_call member with a trigger of its own runs twice, or beside CI Deep, and
+# both runs are green.
 policy_ 1 member-with-push cadence
-policy_ 0 member-with-push-ok cadence
+policy_ 1 member-with-schedule cadence
+policy_ 0 member-called-only cadence
+
+# A manual run passes numbers as text, and the called workflow then never starts.
+policy_msg_ inputs-number-as-text inputs '2 finding'
+policy_ 0 inputs-number-ok inputs
+
+# In the git hook the policy checks judge the index, not the files beside it.
+stagedroot="$(mktemp -d)" || exit 2
+staged_() {
+    # shellcheck disable=SC2016 # $1 and $2 expand in the child shell
+    case_ "$1" "ci-inputs $2" env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE \
+        -u WORKFLOW_POLICY_ROOT LINT_MODE="$3" \
+        bash -c 'cd "$1" && bash ci/linter/lint-ci-inputs.sh' _ "$stagedroot"
+}
+mkdir -p "$stagedroot/ci/linter"
+cp ci/linter/lib.sh ci/linter/lint-ci-inputs.sh ci/linter/workflow_policy.py "$stagedroot/ci/linter/"
+cp -r ci/linter/fixtures/policy/inputs-number-as-text/.github "$stagedroot/"
+if (unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE && cd "$stagedroot" && git init -q && git add -A); then
+    cp -r ci/linter/fixtures/policy/inputs-number-ok/.github "$stagedroot/"
+    staged_ 1 "staged: the index has the finding" staged
+    staged_ 0 "all: the files are repaired" all
+else
+    echo "FAIL ci-inputs staged: cannot build the fixture repository" >&2
+    rc=1
+fi
+rm -rf "${stagedroot:?}"
 
 # The three ways a secret goes missing between a caller and a member, none of
 # which fails anything at the time it is introduced. `inherit` is green and
@@ -1006,20 +1028,18 @@ case_ 0 "Semgrep engine/rule/consumer mutations are all red" \
 
 # run-all.sh dispatches by glob, so a checker that is not executable, or is
 # named outside the lint-*.sh pattern, is silently not run.
-# Every glob-discovered checker is named in static.yml's LINT_ONLY.
+# Every glob-discovered checker is named in lint.yml's LINT_ONLY.
 #
 # run-all.sh picks checkers up by glob, but CI narrows the run to an explicit
 # allowlist, and nothing connected the two: a checker added to ci/linter/ ran
 # locally and in the pre-commit hook while being silently absent from every PR.
-# That is not a hypothetical -- ci-cadence shipped in 2026-08-06 and had never
-# run remotely when this control was written. A gate that runs everywhere except
+# A gate that runs everywhere except
 # the merge path is the one place it is load-bearing.
 missing=""
-only="$(sed -n 's/^ *LINT_ONLY: *//p' .github/workflows/static.yml)"
+only="$(sed -n 's/^ *LINT_ONLY: *//p' .github/workflows/lint.yml)"
 for s in ci/linter/lint-*.sh; do
     n="${s#ci/linter/lint-}"; n="${n%.sh}"
-    # "c" is deliberately excluded in CI (see static.yml's header): the src/
-    # scanners run in static.yml instead.
+    # "c" is deliberately excluded: security-scanners.yml runs its tools.
     [ "$n" = "c" ] && continue
     # In-process membership. `printf | grep -qx` can invert its verdict when
     # grep -q exits early and printf's write hits EPIPE -- same defect that
@@ -1031,9 +1051,9 @@ for s in ci/linter/lint-*.sh; do
     [ -n "$found" ] || missing="$missing $n"
 done
 if [ -z "$missing" ]; then
-    echo "ok   every checker is named in static.yml LINT_ONLY"
+    echo "ok   every checker is named in lint.yml LINT_ONLY"
 else
-    echo "FAIL checkers absent from static.yml LINT_ONLY:$missing" >&2
+    echo "FAIL checkers absent from lint.yml LINT_ONLY:$missing" >&2
     echo "       | they run locally and in the hook, but never on a PR" >&2
     rc=1
 fi
@@ -1262,7 +1282,7 @@ for tool in actionlint zizmor; do
     cat > "$listroot/bin/$tool" <<'WORKFLOWEOF'
 #!/usr/bin/env bash
 if [ "${1:-}" = -version ]; then
-    echo 1.7.7
+    echo 1.7.12
     exit 0
 fi
 [ -z "${YAML_REJECT_WORKFLOW_TOOLS:-}" ] || exit 99
@@ -1281,6 +1301,7 @@ lint_file_wrappers=(
     ci/linter/lint-c.sh
     ci/linter/lint-carve-init.sh
     ci/linter/lint-ci-cadence.sh
+    ci/linter/lint-ci-inputs.sh
     ci/linter/lint-ci-ports.sh
     ci/linter/lint-ci-runners.sh
     ci/linter/lint-ci-secrets.sh
@@ -1424,8 +1445,8 @@ case_ 2 "lint-astgrep.sh: a failing rule-id producer is exit 2" \
 # workflow linters, while an ordinary YAML path must not call either one.
 case_ 0 "lint-yaml.sh: a workflow path reaches the workflow linters" \
     env PATH="$listroot/bin:$PATH" REAL_GIT="$(command -v git)" \
-    YAML_EXPECT_WORKFLOW=.github/workflows/static.yml \
-    ci/linter/lint-yaml.sh .github/workflows/static.yml
+    YAML_EXPECT_WORKFLOW=.github/workflows/lint.yml \
+    ci/linter/lint-yaml.sh .github/workflows/lint.yml
 case_ 0 "lint-yaml.sh: a non-workflow YAML path leaves WF empty" \
     env PATH="$listroot/bin:$PATH" REAL_GIT="$(command -v git)" \
     YAML_REJECT_WORKFLOW_TOOLS=1 \
@@ -1438,7 +1459,7 @@ case_ 1 "lint-yaml.sh: subset grep failure cannot become empty-clean" \
     env PATH="$listroot/bin:$PATH" REAL_GIT="$(command -v git)" \
     REAL_GREP="$(command -v grep)" GREP_FAIL_YAML_SUBSET=1 \
     YAML_REJECT_WORKFLOW_TOOLS=1 \
-    ci/linter/lint-yaml.sh .github/workflows/static.yml
+    ci/linter/lint-yaml.sh .github/workflows/lint.yml
 
 # NUL transport controls. One actual tracked path carries both a space and a
 # newline byte; explicit, all-tracked, and staged selection must each return it
@@ -2874,8 +2895,6 @@ case_ 1 "carve-init: a member vanishing from the struct fails the pin even thoug
 patch_expected_count 2
 case_ 0 "carve-init: count pin restored to the true count is clean again" pin_lint
 
-# Deep lane control flow and retained check inventory are cheap static controls.
-case_ 0 "Deep lanes: inventory and failure continuation" env PYTHONUTF8=1 python3 "$ROOT/ci/tools/test_deep_lanes.py"
 case_ 0 "Zipfbench port selection" env PYTHONUTF8=1 python3 "$ROOT/ci/tools/test_zipfbench_ports.py"
 case_ 0 "Abort soak workflow commands" env PYTHONUTF8=1 python3 "$ROOT/ci/tools/test_abort_ci.py"
 

@@ -132,7 +132,7 @@ def discover(root):
                 fd = os.pidfd_open(pid)
                 path = PROC / str(pid)
                 if (process_stat(path / 'stat') != snapshot[pid]
-                        or (path / 'comm').read_text(encoding='ascii').strip() != 'nginx'):
+                        or (path / 'comm').read_text(encoding='ascii').strip() not in ('nginx', 'angie')):
                     continue
                 parent = pid
                 while parent != root:
@@ -206,7 +206,7 @@ def error_logs(processes):
                 # live pidfd prove that it is the discovered one, not a reused PID.
                 directory = os.open(PROC / str(pid), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
                 if (parse_stat(read_at(directory, 'stat'))[1] != identity[1]
-                        or read_at(directory, 'comm').strip() != b'nginx'
+                        or read_at(directory, 'comm').strip() not in (b'nginx', b'angie')
                         or exited(fd)):
                     continue
                 descriptors = os.open('fd', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,

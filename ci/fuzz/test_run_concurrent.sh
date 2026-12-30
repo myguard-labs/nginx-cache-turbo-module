@@ -6,6 +6,7 @@
 #                crash-<bin>-* artifact kept, the others still complete
 #   exit-only  : a target exits non-zero without an artifact -> non-zero
 #   stale-art  : a leftover crash-<bin>-* from a clean run still fails (closed)
+#   merge      : a crash that only the corpus merge meets -> non-zero, artifact kept
 # Needs clang with libFuzzer. Usage: bash ci/fuzz/test_run_concurrent.sh
 # shellcheck disable=SC2016,SC2317,SC2329  # bash -c bodies are single-quoted on purpose; helpers are called via chk
 set -uo pipefail
@@ -30,8 +31,13 @@ mk t_a "$clean"; mk t_b "$clean"; mk t_c "$clean"; mk t_d "$clean"
 mk t_crash 'int LLVMFuzzerTestOneInput(const uint8_t*d,size_t n){if(n>=1&&d[0]==0x42)abort();return 0;}'
 mk t_exit 'int LLVMFuzzerTestOneInput(const uint8_t*d,size_t n){(void)d;(void)n;return 0;}
 __attribute__((constructor)) static void early(void){ if(getenv("TOY_EXIT")) _Exit(7); }'
-for c in ca cb cc cd ccrash cexit; do mkdir -p "$W/$c"; echo seed > "$W/$c/s"; done
+# Crashes on "B" only while merging, as an input does that fuzzing did not reach.
+mk t_merge 'static int merging; int LLVMFuzzerInitialize(int*c,char***v){for(int i=1;i<*c;i++)
+if(!__builtin_strncmp((*v)[i],"-merge",6))merging=1;return 0;}
+int LLVMFuzzerTestOneInput(const uint8_t*d,size_t n){if(merging&&n>=1&&d[0]==0x42)abort();return 0;}'
+for c in cmerge ca cb cc cd ccrash cexit; do mkdir -p "$W/$c"; echo seed > "$W/$c/s"; done
 printf 'B' > "$W/ccrash/seed"   # seeded crashing input
+printf 'B' > "$W/cmerge/seed"
 
 run() { # name env... -- specs...; leaves output in $W/out.<name>
     local n="$1"; shift
@@ -84,6 +90,15 @@ chk "report names the artifact" has 'FAIL t_a: artifact' "$W/out.stale"
     && FUZZ_SECS=2 FUZZ_LOGDIR="$W/logs-slow" FUZZ_MERGE=0 bash "$RUN" t_a:ca: ) > "$W/out.slow" 2>&1
 echo $? > "$W/rc.slow"
 chk "slow-unit-* alone does not fail a clean target" rc_zero slow
+
+# crash during the merge, and a clean merge next to it
+( cd "$W" && rm -f crash-* && FUZZ_SECS=2 FUZZ_LOGDIR="$W/logs-merge" bash "$RUN" t_a:ca: t_merge:cmerge: ) \
+    > "$W/out.merge" 2>&1
+echo $? > "$W/rc.merge"
+chk "crash during the merge fails the run" rc_nonzero merge
+chk "report names the merge" has '^FAIL t_merge: corpus merge failed' "$W/out.merge"
+chk "clean target still merged" has '^merged ca: ' "$W/out.merge"
+chk "artifact of the merge kept" bash -c 'compgen -G "$1/crash-t_merge-crash-*" >/dev/null' _ "$W"
 
 # bad config
 chk "non-numeric FUZZ_SECS rejected (exit 2)" bash -c 'FUZZ_SECS=x bash "$1" t_a:ca: >/dev/null 2>&1; [ $? = 2 ]' _ "$RUN"

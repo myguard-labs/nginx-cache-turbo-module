@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Shared pin for the installer and the workflow linter.
-ACTIONLINT_VERSION=1.7.7
+ACTIONLINT_VERSION=1.7.12
 
 actionlint_version_ok() {
     local output
@@ -8,7 +8,9 @@ actionlint_version_ok() {
         echo "actionlint: missing or version command failed" >&2
         return 1
     fi
-    if [ "${output%%$'\n'*}" != "$ACTIONLINT_VERSION" ]; then
+    output="${output%%$'\n'*}"
+    # A build from source prints "v1.7.12", the release archive "1.7.12".
+    if [ "${output#v}" != "$ACTIONLINT_VERSION" ]; then
         echo "actionlint: expected version $ACTIONLINT_VERSION" >&2
         return 1
     fi

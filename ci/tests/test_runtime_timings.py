@@ -2,13 +2,10 @@
 import contextlib
 import io
 import pathlib
-import shlex
 import sys
 import types
 import unittest
 from unittest import mock
-
-import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tools"))
 import test_runtime
@@ -61,23 +58,12 @@ class RuntimeTimings(unittest.TestCase):
             test_runtime._print_timings([])
         self.assertEqual(output.getvalue(), "TIMING TOP 20\n")
 
-    def test_cli_opt_in_and_workflow(self):
+    def test_cli_opt_in(self):
         argv = ["test_runtime.py", "--nginx-binary", "nginx"]
         with mock.patch.object(sys, "argv", argv):
             self.assertFalse(base.parse_args().timings)
         with mock.patch.object(sys, "argv", [*argv, "--timings"]):
             self.assertTrue(base.parse_args().timings)
-        workflow = pathlib.Path(__file__).resolve().parents[2] / ".github/workflows/build-test.yml"
-        data = yaml.safe_load(workflow.read_text())
-        commands = [step["run"] for step in data["jobs"]["build"]["steps"]
-                    if "test_runtime.py" in step.get("run", "")]
-        self.assertEqual(len(commands), 1)
-        outer = shlex.split(commands[0], comments=True)
-        script = outer[outer.index("-c") + 1]
-        args = shlex.split(script, comments=True)
-        runtime = args.index("ci/tools/test_runtime.py")
-        self.assertEqual(args[runtime - 1], "python3")
-        self.assertIn("--timings", args[runtime + 1:args.index("|", runtime)])
 
     def test_clock_regression_is_nonnegative(self):
         timings = []

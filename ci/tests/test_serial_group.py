@@ -12,6 +12,7 @@ from collections import Counter
 from pathlib import Path
 
 import pytest
+import yaml
 from serial_group import FIXED, PARALLEL, SERIAL, serial_key
 
 TESTS = Path(__file__).resolve().parent
@@ -121,7 +122,7 @@ def test_serial_key():
     assert serial_key("test_precommit_tests.py", "AreaShards")
     assert serial_key("test_guard_lifecycle.py", "GuardLifecycleTests")
     assert serial_key("test_precommit_tests.py", "PortBands") is None
-    assert serial_key("test_ci_impact.py", "") is None
+    assert serial_key("test_coverage_parse.py", "") is None
 
 
 def test_xdist_puts_listed_tests_in_the_serial_group(tmp_path):
@@ -140,12 +141,11 @@ def test_xdist_puts_listed_tests_in_the_serial_group(tmp_path):
     assert "test_other.py::test_one@" not in run.stdout, run.stdout
 
 
-def test_static_job_keeps_the_serial_group_on_one_worker():
+def test_workflow_keeps_the_serial_group_on_one_worker():
     # Without the plugin or --dist=loadgroup the group is ignored without a word.
     # Without --max-worker-restart=0 a crashed worker can hang a loadgroup run.
-    text = (ROOT / ".github/workflows/static.yml").read_text(encoding="utf-8")
-    command, = [line for line in text.splitlines()
-                if " -m pytest " in line and not line.strip().startswith("#")]
-    words = shlex.split(command, comments=True)
+    jobs = yaml.safe_load((ROOT / ".github/workflows/lint.yml").read_text(encoding="utf-8"))["jobs"]
+    command, = [step["run"] for step in jobs["tooling-tests"]["steps"]
+                if " -m pytest " in step.get("run", "")]
     needed = {"-n4", "--dist=loadgroup", "--max-worker-restart=0", "ci.tests.serial_group"}
-    assert needed <= set(words)
+    assert needed <= set(shlex.split(command))

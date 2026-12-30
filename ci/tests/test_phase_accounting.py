@@ -205,10 +205,10 @@ class TestPhaseDisabled(_Base):
                          if n.startswith("test_") and getattr(ns[n], "_ct_instrumented", False))
         self.assertEqual(wrapped, ["test_a", "test_b"])
 
-    def test_workflow_runtime_step_turns_timings_on(self):
-        # PHASE rides on --timings; the runtime step's tee'd log is the profile.
-        text = (REPO / ".github" / "workflows" / "build-test.yml").read_text(encoding="utf-8")
-        self.assertRegex(text, r"(?s)ci/tools/test_runtime\.py.*?--timings.*?runtime-suite\.log")
+    def test_ci_turns_timings_on(self):
+        # PHASE rides on --timings; the log of a group is the profile.
+        text = (REPO / "ci/tools/observed-suite.sh").read_text(encoding="utf-8")
+        self.assertRegex(text, r'(?m)^    "\$@" --shard .* --timings ')
 
 
 class TestPhaseError(_Base):

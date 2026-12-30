@@ -1,17 +1,16 @@
-# sync-sha: 2cbc7e57d06ce703ebba1f9557fdc62abf70574e2ac9e6743cba68b05ed56139
+# sync-sha: 945e432165c2cb782c24de14772499a736e94667ea90b1a85226093e783f67a0
 name: CI
 
-# Single entry point for the PR suite. The checks below used to be independent
-# workflows, each carrying its own push/pull_request trigger, so a PR asked for
-# all of them at once.
+# The only workflow that a pull request starts: quick checks of what the change
+# touches, on nginx mainline. Every other server, the long ASan runs, Valgrind, timed
+# fuzzing, CodeQL and coverage run in CI Deep (monthly and by hand).
 #
-# One runner per lane except ASan/UBSan, which has single- and multi-worker
-# jobs. Static always performs lint and security checks. Reusable jobs select
-# only affected work from the same Git diff. Timed fuzz exploration and long
-# soaks run in CI Deep; sanitizer smoke stays on PRs.
-
-# No `push:` trigger, by repo policy: CI runs on the PR, and the merge commit is
-# identical to the tested PR head, so re-running it on merge buys nothing.
+# `code` is false for a documentation change, `source` also for a change that cannot
+# affect the module or its tests, `stats` is true for the statistics that collectors
+# read (ci/tools/ci-changes.sh). `gate` is the one check to require in branch
+# protection: it is red when a selected job did not pass.
+#
+# No push trigger: the merge commit is the tree that was tested here.
 
 on:
   pull_request:
@@ -19,11 +18,8 @@ on:
   workflow_dispatch: {}
 
 concurrency:
-  # "orchestrator-", not "ci-": build-test.yml already uses
-  # ci-${{ github.workflow }}-${{ github.ref }}, and a called workflow inherits
-  # the caller's github.workflow/github.ref -- so an identical group string
-  # would make the member cancel its own caller and kill the lane before it
-  # starts a single job. The prefix is what keeps the two apart.
+  # A called workflow has the same github.workflow. Its group needs another prefix,
+  # or it would cancel this run.
   group: orchestrator-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
@@ -31,138 +27,76 @@ permissions:
   contents: read
 
 jobs:
-  # --- changed-files gate --------------------------------------------------
   changes:
-    name: Detect relevant changes
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
+    name: Changes
+    runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      contents: read
     outputs:
-      asan: ${{ steps.filter.outputs.asan }}
-      build: ${{ steps.filter.outputs.build }}
-      fuzz: ${{ steps.filter.outputs.fuzz }}
-      code: ${{ steps.filter.outputs.code }}
-      testkit: ${{ steps.filter.outputs.testkit }}
-      width: ${{ steps.filter.outputs.width }}
-      lifetime: ${{ steps.filter.outputs.lifetime }}
-      stats: ${{ steps.filter.outputs.stats }}
+      code: ${{ steps.changes.outputs.code }}
+      source: ${{ steps.changes.outputs.source }}
+      stats: ${{ steps.changes.outputs.stats }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
-          # The event merge and both of its parents must be available.
-          fetch-depth: 0
-      - id: filter
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: python3 ci/tools/ci_impact.py
+          fetch-depth: 2 # the merge commit and its base
+      - id: changes
+        run: ci/tools/ci-changes.sh
 
-  # --- lane L-asan: two self-contained sanitizer jobs (CI-L4) ----------------
-  # asan.yml holds asan-single and asan-multi; each builds for itself (shared
-  # `asan` ccache key, no artifact hop) and runs its suite on its own port band.
-  asan:
-    name: A/UBSan
-    needs: changes
-    if: ${{ needs.changes.outputs.asan == 'true' }}
-    permissions:
-      contents: read
-    uses: ./.github/workflows/asan.yml  # zizmor: ignore[self-repository] -- $/ not yet accepted by actionlint
+  lint:
+    name: Lint
+    uses: ./.github/workflows/lint.yml # zizmor: ignore[self-repository] -- actionlint rejects $/
 
-  # --- lane L-build: build, units, strict compile, runtime, presets (CI-L3) --
   build-test:
     name: Build&Test
     needs: changes
-    if: ${{ needs.changes.outputs.build == 'true' }}
-    permissions:
-      contents: read
-    uses: ./.github/workflows/build-test.yml  # zizmor: ignore[self-repository] -- $/ not yet accepted by actionlint
+    if: ${{ needs.changes.outputs.code == 'true' }}
+    uses: ./.github/workflows/build-test.yml # zizmor: ignore[self-repository] -- actionlint rejects $/
 
-  # --- lane L-static: lint, validation, scanners, fuzz smoke, testkit (CI-L5) -
-  # One job of sequential steps (static.yml). Each section is gated by the
-  # matching `changes` output; lint and the security scanners run on every PR
-  # (a scanner finding can come from any file, so they are not path-gated).
-  # Keep lint and scanners available even when selection is inconclusive.
-  # The required gate still rejects failed selection or missing flags.
-  static:
-    name: Static
+  security-scanners:
+    name: Security scanners
     needs: changes
-    if: ${{ !cancelled() }}
-    permissions:
-      contents: read
-    uses: ./.github/workflows/static.yml  # zizmor: ignore[self-repository] -- $/ not yet accepted by actionlint
-    with:
-      code: ${{ needs.changes.outputs.code == 'true' }}
-      fuzz: ${{ needs.changes.outputs.fuzz == 'true' }}
-      testkit: ${{ needs.changes.outputs.testkit == 'true' }}
-      width: ${{ needs.changes.outputs.width == 'true' }}
+    if: ${{ needs.changes.outputs.code == 'true' }}
+    uses: ./.github/workflows/security-scanners.yml # zizmor: ignore[self-repository] -- actionlint rejects $/
 
-  lifetime:
-    name: CodeQL lifetime
+  asan:
+    name: ASan and UBSan
     needs: changes
-    if: ${{ needs.changes.outputs.lifetime == 'true' }}
-    permissions:
-      contents: read
-    uses: ./.github/workflows/codeql-lifetime.yml  # zizmor: ignore[self-repository] -- actionlint does not accept $/
+    if: ${{ needs.changes.outputs.source == 'true' }}
+    uses: ./.github/workflows/asan.yml # zizmor: ignore[self-repository] -- actionlint rejects $/
 
-  # Pinned-collector scrape of the captured stats fixtures (Docker, digest pins).
+  fuzz-replay:
+    name: Fuzz replay
+    needs: changes
+    if: ${{ needs.changes.outputs.source == 'true' }}
+    uses: ./.github/workflows/fuzzing.yml # zizmor: ignore[self-repository] -- actionlint rejects $/
+
+  testkit:
+    name: Testkit
+    needs: changes
+    if: ${{ needs.changes.outputs.source == 'true' }}
+    uses: ./.github/workflows/testkit.yml # zizmor: ignore[self-repository] -- actionlint rejects $/
+
   stats-scrapers:
     name: Stats scrapers
     needs: changes
     if: ${{ needs.changes.outputs.stats == 'true' }}
-    permissions:
-      contents: read
-    uses: ./.github/workflows/stats-scrapers.yml  # zizmor: ignore[self-repository] -- actionlint does not accept $/
+    uses: ./.github/workflows/stats-scrapers.yml # zizmor: ignore[self-repository] -- actionlint rejects $/
 
-  # --- result gate -----------------------------------------------------------
-  # One stable check ("CI / gate") summarising every lane above, so branch
-  # protection can require a single name and lanes can be added, merged or
-  # renamed without touching it. `always()` makes it run even when a needed job
-  # failed or was cancelled; without it a failed lane would leave the gate
-  # skipped, which GitHub reports as passing for a required check.
-  #
-  # Missing flags, skipped selected jobs and failed dependencies are red.
-  # Keep `needs` equal to every other job; ci/tests/test_ci_gate_verdict.py
-  # asserts it.
   gate:
     name: gate
-    needs: [changes, asan, build-test, static, lifetime, stats-scrapers]
+    needs: [changes, lint, build-test, security-scanners, asan, fuzz-replay, testkit, stats-scrapers]
     if: ${{ always() }}
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      contents: read
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
-          fetch-depth: 2
-      # Keep this assertion in the workflow so an edited selector or verdict
-      # helper cannot certify its own skipped lanes. Workflow edits themselves
-      # still require review under the project's existing trust boundary. The
-      # first parent is the base commit GitHub merged onto; the event can name
-      # an older one, which this checkout does not have.
-      - name: Require all checks for CI policy edits
-        if: ${{ github.event_name == 'pull_request' }}
-        env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
-          ALL_SELECTED: >-
-            ${{ needs.changes.outputs.asan == 'true' && needs.changes.outputs.build == 'true' &&
-                needs.changes.outputs.code == 'true' && needs.changes.outputs.fuzz == 'true' &&
-                needs.changes.outputs.lifetime == 'true' && needs.changes.outputs.stats == 'true' &&
-                needs.changes.outputs.testkit == 'true' && needs.changes.outputs.width == 'true' }}
-        run: |
-          set -euo pipefail
-          policy=$(git diff --name-only --no-renames "$GITHUB_SHA^1" "$GITHUB_SHA" -- \
-            .gitattributes .github/workflows/ci.yml ci/tools/ci_impact.py ci/tools/ci-gate-verdict.py)
-          if [[ -n "$policy" && ( "$RESULTS" != 'success success success success success success' ||
-                                  "$ALL_SELECTED" != true ) ]]; then
-            echo '::error::CI policy changes must run every PR check'
-            exit 1
-          fi
-      - name: Evaluate lane results
+      - name: Every selected job passed
         env:
           NEEDS: ${{ toJSON(needs) }}
-        run: printf '%s' "$NEEDS" | python3 ci/tools/ci-gate-verdict.py
+        run: >-
+          printf '%s' "$NEEDS" | ci/tools/ci-gate.py
+          build-test=code security-scanners=code asan=source fuzz-replay=source
+          testkit=source stats-scrapers=stats

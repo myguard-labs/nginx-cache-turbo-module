@@ -1,8 +1,9 @@
-"""Check the Build runtime command transports the outcome directory."""
+"""Check how the workflows start the runtime suite and what becomes of its status."""
 
 import json
 import math
 import os
+import re
 import shlex
 import subprocess
 import tempfile
@@ -12,179 +13,186 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
+SUITE = ROOT / 'ci/tools/observed-suite.sh'
+SOAK = ROOT / 'ci/tools/asan-soak.sh'
 
-
-class WorkflowOutcomeTest(unittest.TestCase):
-    def test_asan_preserves_capture_with_finite_existing_job_bound(self):
-        workflow = yaml.safe_load((ROOT / '.github/workflows/asan.yml').read_text())
-        checked = 0
-        for job in workflow['jobs'].values():
-            for step in job.get('steps', []):
-                command = step.get('run', '')
-                if 'ci-hang-guard.sh 2700' in command:
-                    checked += 1
-                    args = [arg for arg in shlex.split(command, comments=True) if arg != '\n']
-                    self.assertEqual(args[:5], ['CT_HANG_HARD_SECONDS=3000', 'exec', 'python3',
-                                                'ci/tools/ci_asan_observation.py', 'run'])
-                    # PR jobs run the run_all prefix; the tail moved to CI Deep.
-                    self.assertIn(args[5], ('single', 'multi'))
-                    self.assertEqual(args[6:10], ['--roster', 'pr', '--shards', '3'])
-                    self.assertEqual(args[12:15], ['bash', 'ci/tools/ci-hang-guard.sh', '2700'])
-        self.assertEqual(checked, 2)
-
-    def test_asan_budgets_cover_all_steps(self):
-        workflow = yaml.safe_load((ROOT / '.github/workflows/asan.yml').read_text())
-        for name, expected_other in (('asan-single', 40), ('asan-multi', 45)):
-            with self.subTest(job=name):
-                job = workflow['jobs'][name]
-                steps = job['steps']
-                guard = next(i for i, step in enumerate(steps)
-                             if 'ci-hang-guard.sh 2700' in step.get('run', ''))
-                upload = next(step for step in steps[guard + 1:]
-                              if step.get('name', '').startswith('Upload hang-capture'))
-                self.assertEqual(upload['if'], 'always()')
-                # Every executable step outside the guarded command has a bound.
-                other_steps = steps[:guard] + steps[guard + 1:]
-                self.assertTrue(all(isinstance(step.get('timeout-minutes'), int)
-                                    and step['timeout-minutes'] > 0 for step in other_steps))
-                setup_and_after = sum(step['timeout-minutes'] for step in other_steps)
-                self.assertEqual(setup_and_after, expected_other)
-                args = shlex.split(steps[guard]['run'], comments=True)
-                guard_minutes = math.ceil(float(args[0].split('=', 1)[1]) / 60)
-                # Five minutes is an allowance for runner/action post-step overhead.
-                self.assertGreaterEqual(job['timeout-minutes'],
-                                        setup_and_after + guard_minutes + 5)
-
-    def test_build_capture_preserves_measured_healthy_and_diagnostic_margins(self):
-        workflow = yaml.safe_load((ROOT / '.github/workflows/build-test.yml').read_text())
-        step = next(step for step in workflow['jobs']['build']['steps']
-                    if step.get('name') == 'Run runtime suite')
-        args = shlex.split(step['run'], comments=True)
-        hard = int(args[0].split('=', 1)[1])
-        soft = float(args[args.index('ci/tools/ci-hang-guard.sh') + 1])
-        # CI 44673532243 completed all 594 tests: timings sum 826.770740s,
-        # with normal teardown below 828s from the first test's start.
-        # The earlier 588-test maximum of 761s excludes six hostile matrices.
-        # The observed capture bound was 7.342588s, rounded up to eight.
-        healthy_max = 828
-        capture_window = math.ceil(7.342588)
-        cleanup_at = hard - 2 * min(2., hard / 5)  # Owner reserves TERM/KILL grace.
-        self.assertGreater(soft, healthy_max, 'capture overlaps a measured healthy run')
-        self.assertEqual(soft, 2100, 'preserve the original hang watchdog')
-        self.assertEqual(hard, soft + 300, 'preserve the finite observer cleanup bound')
-        self.assertGreaterEqual(cleanup_at - soft, capture_window,
-                                'capture loses its measured diagnostic window')
-
-    def test_build_watchdog_fits_existing_job(self):
-        workflow = yaml.safe_load((ROOT / '.github/workflows/build-test.yml').read_text())
-        job = workflow['jobs']['build']
-        step = next(step for step in job['steps']
-                    if step.get('name') == 'Run runtime suite')
-        args = shlex.split(step['run'], comments=True)
-        guard_minutes = math.ceil(int(args[0].split('=', 1)[1]) / 60)
-        self.assertEqual(job['timeout-minutes'], 75)
-        # Preserve the documented build (~3m), preset (15m) and five-minute
-        # action overhead allowances; the remaining time covers other steps.
-        self.assertGreaterEqual(job['timeout-minutes'], guard_minutes + 3 + 15 + 5)
-
-    def test_build_soft_capture_is_passive_with_original_hard_bound(self):
-        workflow = yaml.safe_load((ROOT / '.github/workflows/build-test.yml').read_text())
-        step = next(step for step in workflow['jobs']['build']['steps']
-                    if step.get('name') == 'Run runtime suite')
-        self.assertEqual(step['env']['CT_HANG_QUIT'], '0')
-        args = shlex.split(step['run'], comments=True)
-        self.assertEqual(args[:6], ['CT_HANG_HARD_SECONDS=2400', 'exec', 'python3',
-                                   'ci/tools/ci_asan_observation.py', 'run', 'debug'])
-        guard = args.index('ci/tools/ci-hang-guard.sh')
-        self.assertEqual(args[guard - 1:guard + 2], ['bash', 'ci/tools/ci-hang-guard.sh', '2100'])
-        self.assertEqual(workflow['jobs']['build']['timeout-minutes'], 75)
-
-    def test_build_runtime_outcome_and_status(self):
-        workflow = yaml.safe_load((ROOT / '.github/workflows/build-test.yml').read_text())
-        steps = workflow['jobs']['build']['steps']
-        commands = [s['run'] for s in steps if 'test_runtime.py' in s.get('run', '')]
-        self.assertEqual(len(commands), 1)
-        command = commands[0]
-        self.assertIn('set -o pipefail', command)
-        self.assertIn('--outcome-dir "$GITHUB_WORKSPACE/ci-hang-artifacts/group-@GROUP@"',
-                      command)
-        # Run one group's guard command, as the observer would start it.
-        command = command[command.index('bash ci/tools/ci-hang-guard.sh'):].replace('@GROUP@', '2')
-        with tempfile.TemporaryDirectory(prefix='workflow outcome ') as tmp:
-            workspace = Path(tmp)
-            tools_dir = workspace / 'ci/tools'
-            tools_dir.mkdir(parents=True)
-            (tools_dir / 'ci-hang-guard.sh').symlink_to(ROOT / 'ci/tools/ci-hang-guard.sh')
-            bindir = workspace / 'bin'
-            bindir.mkdir()
-            producer = bindir / 'python3'
-            producer.write_text('''#!/usr/bin/env python3
+# Stands in for python3. As the observer it starts the guarded command of group 2,
+# as the suite it records its arguments and ends with PRODUCER_STATUS.
+PRODUCER = '''#!/usr/bin/python3
 import json, os, pathlib, sys
 args = sys.argv[1:]
-if pathlib.Path(args[0]).name == 'ci_child_observer.py':
+name = pathlib.Path(args[0]).name
+if name == 'ci_child_observer.py':
     os.execv(sys.executable, [sys.executable, *args])
-assert args[0] == 'ci/tools/test_runtime.py'
-assert args.count('--outcome-dir') == 1
-parent = args[args.index('--outcome-dir') + 1]
-assert parent and pathlib.Path(parent).is_dir()
-assert parent == os.path.join(os.environ['GITHUB_WORKSPACE'], 'ci-hang-artifacts', 'group-2')
-assert args[args.index('--shard') + 1] == '2/4'
-pathlib.Path(os.environ['ARG_CAPTURE']).write_text(json.dumps(args))
+record = pathlib.Path(os.environ['RECORDS'], name + '.json')
+record.write_text(json.dumps([args[1:], os.environ.get('CT_HANG_QUIT'),
+                              os.environ.get('CT_ALLOC_SWEEP')]))
+if name == 'ci_asan_observation.py':
+    if args[1] == 'gate':
+        sys.exit(int(os.environ['PRODUCER_STATUS']))
+    child = [arg.replace('@GROUP@', '2') for arg in args[args.index('bash'):]]
+    os.makedirs('ci-hang-artifacts/group-2', exist_ok=True)
+    os.environ['CT_TEST_BREADCRUMB'] = os.environ['CT_TEST_BREADCRUMB'].replace('@GROUP@', '2')
+    os.execvp(child[0], child)
+assert name == 'test_runtime.py', args
+assert pathlib.Path(args[args.index('--outcome-dir') + 1]).is_dir()
+print('suite output')
 sys.exit(int(os.environ['PRODUCER_STATUS']))
-''')
-            # Avoid resolving the stub again through its own PATH.
-            producer.write_text(
-                producer.read_text().replace('#!/usr/bin/env python3', '#!/usr/bin/python3')
-            )
-            producer.chmod(0o755)
-            env = dict(os.environ, GITHUB_WORKSPACE=str(workspace), TEST_BASE_PORT='1234',
-                       NGINX_VERSION='test', PATH=f'{bindir}:' + os.environ['PATH'],
-                       ARG_CAPTURE=str(workspace / 'args.json'))
-            for status in (0, 23):
-                with self.subTest(status=status):
-                    env['PRODUCER_STATUS'] = str(status)
-                    result = subprocess.run(['bash', '-c', command], cwd=workspace, env=env,
-                                            capture_output=True, timeout=20, check=False)
-                    self.assertEqual(result.returncode, status, result.stderr.decode())
-                    captured = json.loads((workspace / 'args.json').read_text())
-                    self.assertIn('--timings', captured)
-                    self.assertIn('--fault-injection', captured)
-                    self.assertIn('--redis-server', captured)
-                    self.assertIn('--memcached-server', captured)
+'''
 
-    def test_run_and_gate_of_each_job_ask_for_the_same_roster_and_groups(self):
-        for filename, name, mode, shards in (
-            ('build-test.yml', 'build', 'debug', '4'),
-            ('asan.yml', 'asan-single', 'single', '3'),
-            ('asan.yml', 'asan-multi', 'multi', '3'),
+
+def value(args, flag):
+    return args[args.index(flag) + 1] if flag in args else None
+
+
+def steps_of(filename, job):
+    workflow = yaml.safe_load((ROOT / '.github/workflows' / filename).read_text())
+    return workflow['jobs'][job], workflow['jobs'][job]['steps']
+
+
+def constant(path, pattern):
+    found, = re.findall(pattern, path.read_text(), re.MULTILINE)
+    return int(found)
+
+
+class Budgets(unittest.TestCase):
+    soft = constant(SUITE, r'ci-hang-guard\.sh (\d+) ')
+    hard = constant(SUITE, r'^export CT_HANG_HARD_SECONDS=(\d+)$')
+
+    def test_capture_starts_after_a_healthy_run_and_has_time_to_finish(self):
+        # The slowest healthy group: a quarter of the whole list took 828 s once.
+        self.assertGreater(self.soft, 828)
+        # A capture took 7.4 s, and the guard keeps some time for TERM and KILL.
+        grace = 2 * min(2., self.hard / 5)
+        self.assertGreaterEqual(self.hard - grace - self.soft, 8)
+
+    def test_jobs_outlive_the_guard(self):
+        # Otherwise the runner kills the job and the hang captures are lost.
+        job, steps = steps_of('asan.yml', 'asan')
+        runtime, = [step for step in steps if step.get('id') == 'runtime']
+        self.assertGreater(runtime['timeout-minutes'] * 60, self.hard)
+        self.assertGreater(job['timeout-minutes'], runtime['timeout-minutes'] + 15)
+        job, _ = steps_of('build-test.yml', 'build-test')
+        # Build and units, presets, post steps.
+        self.assertGreaterEqual(job['timeout-minutes'], math.ceil(self.hard / 60) + 10 + 10 + 5)
+
+    def test_logs_are_kept_after_a_failure(self):
+        for filename, job in (('asan.yml', 'asan'), ('build-test.yml', 'build-test')):
+            _, steps = steps_of(filename, job)
+            upload, = [step for step in steps
+                       if step.get('with', {}).get('path') == 'ci-hang-artifacts/']
+            self.assertEqual(upload['if'], 'always()', filename)
+
+
+class Wiring(unittest.TestCase):
+    def test_run_and_gate_ask_for_the_same_list_and_groups(self):
+        for filename, name, want in (
+            ('build-test.yml', 'build-test', ['debug', '--shards', '8']),
+            ('asan.yml', 'asan', ['multi', '--roster', 'pr', '--shards', '8']),
         ):
             with self.subTest(job=name):
-                workflow = yaml.safe_load((ROOT / '.github/workflows' / filename).read_text())
-                steps = workflow['jobs'][name]['steps']
-                run, = [step for step in steps if step.get('id') == 'runtime']
-                gate, = [step for step in steps
-                         if step.get('name', '').startswith('Assert the requested')]
+                _, steps = steps_of(filename, name)
+                run, gate = [step for step in steps if 'observed-suite.sh' in step.get('run', '')]
+                self.assertEqual(run['id'], 'runtime')
                 self.assertEqual(gate['env']['CT_ASAN_RUNTIME'],
                                  '${{ steps.runtime.outputs.observation }}')
-                words = [word for word in shlex.split(run['run'], comments=True) if word != '\n']
-                start = words.index('ci/tools/ci_asan_observation.py') + 1
-                observer = words[start:words.index('bash', start)]
-                body = [word for word in
-                        shlex.split(words[words.index('-c') + 1], comments=True) if word != '\n']
-                checker = shlex.split(gate['run'])
-                checker = checker[checker.index('ci/tools/ci_asan_observation.py') + 1:]
-                self.assertEqual(observer[:2], ['run', mode])
-                # Same --roster, --shards, --module, binary and log in both steps.
-                self.assertEqual(checker, ['gate', *observer[1:]])
-                value = lambda args, flag: (args[args.index(flag) + 1]
-                                            if flag in args else None)
-                self.assertEqual(value(observer, '--shards'), shards)
-                self.assertEqual(value(body, '--shard'), '@GROUP@/' + shards)
-                self.assertEqual(value(body, '--roster'), value(observer, '--roster'))
-                self.assertEqual(value(body, '--module'), value(observer, '--module'))
-                self.assertEqual(value(body, '--module') is not None, mode == 'debug')
-                self.assertEqual(value(body, '--nginx-binary'), observer[-2])
-                self.assertIn(observer[-1], body)
+                # A gate that is skipped when the suite says nothing would be green.
+                self.assertEqual(gate.get('if'), run.get('if'))
+                words = shlex.split(run['run'])
+                self.assertEqual(words[:3], ['bash', 'ci/tools/observed-suite.sh', 'run'])
+                self.assertEqual(words[3:words.index('--')], want)
+                self.assertEqual(shlex.split(gate['run'])[2:], ['gate', *want])
+
+
+class Wrappers(unittest.TestCase):
+    def setUp(self):
+        self.workspace = Path(self.enterContext(
+            tempfile.TemporaryDirectory(prefix='workflow outcome ')))
+        tools = self.workspace / 'ci/tools'
+        tools.mkdir(parents=True)
+        for name in ('ci-hang-guard.sh', 'assert-fixtures.sh'):
+            (tools / name).symlink_to(ROOT / 'ci/tools' / name)
+        bindir = self.workspace / 'bin'
+        bindir.mkdir()
+        (bindir / 'python3').write_text(PRODUCER)
+        (bindir / 'fuser').write_text('#!/bin/sh\nexit 1\n')
+        for path in bindir.iterdir():
+            path.chmod(0o755)
+        self.env = dict(os.environ, PATH=f'{bindir}:' + os.environ['PATH'],
+                        RECORDS=str(self.workspace), SERVER_BINARY='/s/nginx',
+                        SERVER_MODULE='/s/module.so', TEST_BASE_PORT='1234', PRODUCER_STATUS='0')
+        for name in ('CT_HANG_QUIT', 'CT_ALLOC_SWEEP'):
+            self.env.pop(name, None)
+
+    def call(self, script, *args, **env):
+        return subprocess.run(['bash', str(script), *args], cwd=self.workspace,
+                              env={**self.env, **env}, capture_output=True, text=True,
+                              timeout=20, check=False)
+
+    def record(self, name):
+        return json.loads((self.workspace / f'{name}.json').read_text())
+
+    def test_groups_get_the_options_that_the_observer_expects(self):
+        for mode, roster in (('debug', []), ('multi', ['--roster', 'pr']), ('single', [])):
+            with self.subTest(mode=mode):
+                select = [mode, *roster, '--shards', '4']
+                result = self.call(SUITE, 'run', *select, '--', 'python3',
+                                   'ci/tools/test_runtime.py', '--port', '1234')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                observer, quit_, _ = self.record('ci_asan_observation.py')
+                body, _, _ = self.record('test_runtime.py')
+                self.assertEqual(observer[:len(select) + 1], ['run', *select])
+                self.assertEqual(value(body, '--shard'), '2/4')
+                self.assertEqual(value(body, '--port'), '1234')
+                self.assertEqual(value(body, '--roster'), value(select, '--roster'))
+                self.assertEqual(value(body, '--module'),
+                                 '/s/module.so' if mode == 'debug' else None)
+                self.assertEqual('--sanitizer' in body, mode == 'multi')
+                self.assertEqual('--single-process' in body, mode == 'single')
+                self.assertEqual(value(body, '--nginx-binary'), '/s/nginx')
+                for flag in ('--timings', '--fault-injection', '--redis-server',
+                             '--memcached-server'):
+                    self.assertIn(flag, body)
+                # Only the debug build is slow enough to lose nginx to a SIGQUIT.
+                self.assertEqual(quit_, '0' if mode == 'debug' else None)
+                log = self.workspace / 'ci-hang-artifacts/group-2/runtime-suite.log'
+                self.assertEqual(log.read_text(), 'suite output\n')
+                result = self.call(SUITE, 'gate', *select)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                gate, _, _ = self.record('ci_asan_observation.py')
+                self.assertEqual(gate, ['gate', *observer[1:observer.index('bash')]])
+
+    def test_status_of_the_suite_and_the_gate_comes_through(self):
+        run = ('run', 'debug', '--shards', '4', '--', 'python3', 'ci/tools/test_runtime.py')
+        for args in (run, ('gate', 'debug', '--shards', '4')):
+            self.assertEqual(self.call(SUITE, *args, PRODUCER_STATUS='23').returncode, 23)
+
+    def test_bad_usage(self):
+        for args in ((), ('run', 'debug', '--shards', '4'), ('run', 'debug', '--shards', '4', '--'),
+                     ('gate', 'debug', '--shards', '4', '--', 'true'), ('gate', 'debug', '4', '4'),
+                     ('gate', 'other', '--shards', '4')):
+            with self.subTest(args=args):
+                self.assertEqual(self.call(SUITE, *args).returncode, 2)
+
+    def test_soak_runs_the_whole_list_and_stops_at_a_failure(self):
+        command = ('--', 'python3', 'ci/tools/test_runtime.py', '--port', '1234')
+        for mode, flag, sweep in (('multi', '--sanitizer', 'full'),
+                                  ('single', '--single-process', None)):
+            with self.subTest(mode=mode):
+                result = self.call(SOAK, mode, '2', *command)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                body, _, got = self.record('test_runtime.py')
+                self.assertIn(flag, body)
+                self.assertEqual(got, sweep)
+                self.assertIn('--fault-injection', body)
+                self.assertNotIn('--roster', body)
+                self.assertNotIn('--shard', body)
+                self.assertIn('run 2 of 2', result.stdout)
+        result = self.call(SOAK, 'multi', '2', *command, PRODUCER_STATUS='23')
+        self.assertEqual(result.returncode, 23)
+        self.assertNotIn('run 2 of 2', result.stdout)
+        for times in ('0', '13', 'x'):
+            self.assertEqual(self.call(SOAK, 'multi', times, *command).returncode, 2)
 
 
 if __name__ == '__main__':

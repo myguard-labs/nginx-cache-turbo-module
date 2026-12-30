@@ -93,6 +93,13 @@ class ReplayRegressionsTest(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("regressions directory", r.stdout)
 
+    def test_directory_of_no_target_fails(self):
+        d = self.make({"fuzz_a": {"u1": "ok"}, "fuzz_b": {"u2": "ok"}})
+        (d / "regressions/fuzz_old").mkdir()
+        r = self.run_script(d)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("regressions/fuzz_old/ belongs to no target", r.stdout)
+
     def test_missing_binary_fails(self):
         d = self.make({"fuzz_a": {"u1": "ok"}})
         (d / "fuzz_a").unlink()

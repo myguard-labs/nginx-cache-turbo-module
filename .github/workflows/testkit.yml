@@ -1,0 +1,69 @@
+# sync-sha: b1d5d792a737acb1af65724b20aa24decb7acbe2c304a728e54e54cdb7723d42
+name: Testkit
+
+# Scenarios of nginx-module-testkit, which reads the shared memory of a running server
+# and compares it with what the module reports. CI runs the plain build, CI Deep also
+# ASan, Valgrind and Angie.
+
+on:
+  workflow_call:
+    inputs:
+      variant:
+        description: plain, sanitizer, valgrind or angie
+        type: string
+        default: plain
+
+concurrency:
+  group: testkit-${{ inputs.variant }}-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  testkit:
+    name: Testkit (${{ inputs.variant }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      TEST_BASE_PORT: 19584
+      TESTKIT_ROOT: ${{ github.workspace }}/.testkit
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+
+      - name: Load version pins
+        run: bash .github/scripts/load-versions.sh
+
+      - name: Check out nginx-module-testkit
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          repository: myguard-labs/nginx-module-testkit
+          ref: 27f724082e16f6d9bd8a2a0ee944ef9dd551ab7e
+          path: .testkit
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get -o DPkg::Lock::Timeout=120 update
+          sudo apt-get -o DPkg::Lock::Timeout=120 install -y \
+            build-essential curl libpcre2-dev libssl-dev psmisc redis-server redis-tools \
+            valgrind zlib1g-dev
+
+      - name: Restore build caches
+        uses: ./.github/actions/build-cache # zizmor: ignore[self-repository] -- actionlint rejects $/
+        with:
+          flavor: ${{ inputs.variant == 'angie' && 'angie' || 'nginx' }}
+          version: ${{ inputs.variant == 'angie' && env.ANGIE_VERSION || env.NGINX_VERSION }}
+
+      - name: Build and run the scenarios
+        env:
+          VARIANT: ${{ inputs.variant }}
+        run: |
+          for p in $(seq "$TEST_BASE_PORT" $((TEST_BASE_PORT + 63))); do
+            fuser -k -TERM "${p}/tcp" 2>/dev/null || true
+          done
+          sleep 1
+          ci/tools/max-port.sh "$TEST_BASE_PORT"
+          bash ci/tools/testkit-variant.sh "$VARIANT"

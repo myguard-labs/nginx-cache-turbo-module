@@ -107,7 +107,5 @@ fi
 [ "$guard_rc" -eq 2 ] || fail "unreadable process data did not fail closed"
 chmod 600 "$tmp/unreadable/7/cmdline"
 
-# Selection coverage lives in ci/tests/test_ci_gate_verdict.py.
-
 printf 'testkit contract: %d scenarios and host guard verified\n' \
     "${#TESTKIT_SCENARIOS_ALL[@]}"

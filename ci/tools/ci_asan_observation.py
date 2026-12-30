@@ -40,9 +40,9 @@ GROUP = "@GROUP@"
 BREADCRUMB = "CT_TEST_BREADCRUMB"
 # mode: (job, workflow). "debug" is the plain build with the module as a file.
 MODES = {
-    "single": ("asan-single", "asan.yml"),
-    "multi": ("asan-multi", "asan.yml"),
-    "debug": ("build", "build-test.yml"),
+    "single": ("asan", "asan.yml"),
+    "multi": ("asan", "asan.yml"),
+    "debug": ("build-test", "build-test.yml"),
 }
 
 

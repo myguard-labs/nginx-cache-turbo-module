@@ -19,6 +19,7 @@ import io
 import os
 import pathlib
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -2345,64 +2346,62 @@ class RunNamedShardTmp(unittest.TestCase):
                       self.log.read_text(), r.stderr)
 
 
-class SiblingFenceSteps(unittest.TestCase):
-    """The workflow's own band-derive and fence steps, run as bash -e."""
+class PortFence(unittest.TestCase):
+    """fence-ports.sh on a tree of its own."""
 
-    WORKFLOW = REPO / ".github/workflows/build-test.yml"
-    DERIVE = "Derive sibling port bands from the workflow files"
-    FENCE = "Fence sibling port bands off from RANDOMIZE"
-
-    def step(self, name):
-        steps = yaml.safe_load(self.WORKFLOW.read_text())["jobs"]["build"]["steps"]
-        return next(step for step in steps if step.get("name") == name)
-
-    def run_step(self, name, root):
-        step = self.step(name)
-        env = clean_git_env()
-        env.update({key: str(value) for key, value in step["env"].items()})
+    def fence(self, tmp, *args, workflow="", holders=()):
+        root = pathlib.Path(tmp)
+        (root / "ci/tools").mkdir(parents=True)
+        (root / ".github/workflows").mkdir(parents=True)
+        for name in ("fence-ports.sh", "port_bands.py"):
+            shutil.copy(REPO / "ci/tools" / name, root / "ci/tools")
+        (root / ".github/workflows/w.yml").write_text(workflow)
         with tempfile.TemporaryFile("w+") as out:
-            proc = subprocess.Popen(["bash", "-e", "-c", step["run"]], cwd=root, env=env,
+            proc = subprocess.Popen(["bash", "ci/tools/fence-ports.sh", *args], cwd=root,
+                                    env={**clean_git_env(), "TMPDIR": tmp},
                                     stdout=out, stderr=out, start_new_session=True)
             try:
                 status = proc.wait(timeout=90)
+                self.held = []
+                for port in holders:
+                    with socket.socket() as probe:
+                        try:
+                            probe.bind(("127.0.0.1", port))
+                        except OSError:
+                            self.held.append(port)
             finally:
-                # The fence leaves its binder running; take the group with it.
+                # The holder stays behind on purpose; take the group with it.
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGKILL)
             out.seek(0)
             return status, out.read()
 
-    def test_derive_lists_the_sibling_bands_of_the_real_workflows(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            (root / ".github").symlink_to(REPO / ".github")
-            (root / "ci").symlink_to(REPO / "ci")
-            status, out = self.run_step(self.DERIVE, root)
-            self.assertEqual(status, 0, out)
-            bases = [int(x) for x in (root / "sibling-bands.txt").read_text().split()]
-            self.assertTrue(bases, out)
-            self.assertNotIn(self.step(self.DERIVE)["env"]["TEST_BASE_PORT"], bases)
+    @staticmethod
+    def job(name, base):
+        return f"  {name}:\n    env:\n      TEST_BASE_PORT: {base}\n"
 
-    def test_derive_fails_when_there_is_no_sibling_band(self):
+    def test_holds_the_bands_of_the_other_jobs_only(self):
+        own, _, _ = PortBands().bands()
         with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            (root / "ci").symlink_to(REPO / "ci")
-            status, out = self.run_step(self.DERIVE, root)
-            self.assertNotEqual(status, 0, out)
+            workflow = "jobs:\n" + self.job("a", own) + self.job("b", own + 64)
+            status, out = self.fence(tmp, str(own), workflow=workflow,
+                                     holders=(own + 63, own + 64, own + 127, own + 128))
+        self.assertEqual(status, 0, out)
+        self.assertEqual(self.held, [own + 64, own + 127])
+        self.assertIn("64 ports in 1 bands", out)
 
-    def test_fence_fails_on_an_empty_or_missing_list(self):
-        for content in ("", None):
-            with self.subTest(content=content), tempfile.TemporaryDirectory() as tmp:
-                if content is not None:
-                    (pathlib.Path(tmp) / "sibling-bands.txt").write_text(content)
-                status, out = self.run_step(self.FENCE, tmp)
+    def test_no_other_band_or_no_argument_fails(self):
+        for args, workflow in ((("19264",), "jobs:\n" + self.job("a", 19264)),
+                               (("19264",), ""), ((), "jobs:\n" + self.job("a", 19264))):
+            with self.subTest(args=args, workflow=workflow), tempfile.TemporaryDirectory() as tmp:
+                status, out = self.fence(tmp, *args, workflow=workflow)
                 self.assertNotEqual(status, 0, out)
-                self.assertIn("no sibling bands", out)
 
     def test_inline_python_imports_the_modules_it_uses(self):
         """A heredoc that reads sys.x without importing sys dies at run time."""
         seen = 0
-        for path in sorted((REPO / ".github/workflows").glob("*.y*ml")):
+        for path in sorted([*(REPO / ".github/workflows").glob("*.y*ml"),
+                            *(REPO / "ci/tools").glob("*.sh")]):
             for block in re.findall(r"<<'(PY|PYTHON)'[^\n]*\n(.*?)\n[ \t]*\1\b",
                                     path.read_text(), re.DOTALL):
                 tree = ast.parse(textwrap.dedent(block[1]))

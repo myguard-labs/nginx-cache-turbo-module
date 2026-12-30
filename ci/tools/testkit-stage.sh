@@ -376,9 +376,8 @@ fi
 # Flag derivation is DELIBERATELY the same spelling ci-build.sh's `debug` mode
 # uses (ci-build.sh:91, the MODE default), not a second one invented here --
 # same one-spelling-per-mode reason as the sanitizer and coverage blocks
-# above. This is also the exact build ci-deep.yml's existing memcheck/helgrind
-# soaks already run under valgrind (`ci-build.sh nginx "$NGINX_VERSION"
-# debug`), so a finding here and a finding there are the same build, not two
+# above. This is also the exact build that valgrind.yml runs the soak on
+# (`ci-build.sh nginx "$NGINX_VERSION" debug`), so a finding here and a finding there are the same build, not two
 # builds that merely sound alike.
 #
 # NGX_DEBUG_PALLOC=1 turns on nginx's own pool poisoner/logging, which is

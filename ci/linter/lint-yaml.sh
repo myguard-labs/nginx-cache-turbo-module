@@ -8,7 +8,7 @@
 # here that reads them as GitHub Actions rather than as YAML.
 #
 #   -ignore 'label ".+" is unknown'
-#       actionlint 1.7.7 carries a FIXED list of runner images and flags newer
+#       actionlint 1.7.12 carries a FIXED list of runner images and flags newer
 #       ones (ubuntu-26.04, ubuntu-26.04-arm) as unknown. Every such report is
 #       about the linter's age, not the workflow. Drop the ignore once
 #       actionlint is new enough to know the labels this repo targets.
@@ -34,7 +34,7 @@
 # with the reason -- never a blanket rule disable in zizmor.yml.
 #
 # `self-repository` (zizmor 1.30+, `uses: $/...` over `uses: ./...`) is ignored
-# per line on every local `uses:`: actionlint 1.7.7 rejects `$/...` as an
+# per line on every local `uses:`: actionlint 1.7.12 rejects `$/...` as an
 # invalid action reference and workflow_policy.py keys on `./.github/workflows/`.
 # Revisit when actionlint is bumped. zizmor is pinned in install-linters.sh.
 #

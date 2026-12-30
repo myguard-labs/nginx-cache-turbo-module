@@ -5,10 +5,11 @@
 
     ci/linter/workflow_policy.py runners     runner trust boundary + pool labels
     ci/linter/workflow_policy.py ports       per-job test port bands
-    ci/linter/workflow_policy.py docs        README and technical readme <-> tree drift
-    ci/linter/workflow_policy.py cadence     one PR entry point per member
+    ci/linter/workflow_policy.py docs        CI.md, README and technical readme <-> tree drift
+    ci/linter/workflow_policy.py cadence     ci.yml and ci-deep.yml start every member
     ci/linter/workflow_policy.py secrets     typed per-member secrets, no inherit
     ci/linter/workflow_policy.py home        no runner-home cache/tool paths
+    ci/linter/workflow_policy.py inputs      numbers of a manual run reach a member as numbers
 
 Each subcommand is wrapped by a ci/linter/lint-*.sh so run-all.sh picks it up by
 glob and a human can select it with LINT_ONLY. Exit: 0 clean, 1 findings,
@@ -66,11 +67,12 @@ class PolicyError(Exception):
     """Could not run the check (exit 2) -- never confused with "clean"."""
 
 
-# The pool label belongs in the POOL repository variable, while the checked-in
-# expression keeps a safe hosted fallback for repos where the variable is unset.
-# Fork execution is gated by GitHub's all_external_contributors approval policy;
-# pull_request_target remains forbidden below because that event bypasses it.
-APPROVED_SELECTOR = "${{ fromJSON(vars.POOL || '[\"ubuntu-latest\"]') }}"
+# The pool label lives in the POOL variable, with a hosted fallback where it is not
+# set. A pull request from a fork gets a hosted runner, as long as it leaves the
+# workflows alone: GitHub runs its copy of them. So the approval setting for fork
+# pull requests must be "all external contributors", and a reviewer reads the
+# workflow changes before approving. `pull_request_target` stays forbidden below.
+APPROVED_SELECTOR = "${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '[\"ubuntu-latest\"]') }}"
 SELF_HOSTED_ALLOWED = True
 
 HOSTED = re.compile(r"ubuntu-(?:latest|[0-9]+\.[0-9]+)")
@@ -619,6 +621,7 @@ def check_ports() -> int:
 
 
 TECHNICAL_README = "docs/technical-readme.md"
+CI_GUIDE = ".github/CI.md"
 # A path under one of these four directories. The lookbehind skips URLs and
 # longer paths; a leading ./ or ../ (a markdown link from docs/) is allowed.
 REPO_PATH_PREFIX = r"(?:\.{1,2}/)*((?:\.github/workflows|src|ci|docs)/"
@@ -727,20 +730,22 @@ def resolve_staged_path(
     return resolved
 
 
-def technical_readme_findings(
+def guide_findings(
+    guide: str,
     text: str | None,
+    required: set[str],
     workflow_names: set[str],
     sources: set[str],
     path_exists: Callable[[pathlib.PurePosixPath, bool], bool],
 ) -> list[str]:
-    """The technical readme names every workflow and source file, none gone."""
+    """The guide names every required file, and no file that is gone."""
     if text is None:
-        return [f"{TECHNICAL_README} is missing"]
+        return [f"{guide} is missing"]
     errors: list[str] = []
     markdown = visible_markdown(text.replace("\r\n", "\n"))
 
-    for name in sorted(workflow_names | sources):
-        # Whole names only: valgrind.yml is also the end of testkit-valgrind.yml.
+    for name in sorted(required):
+        # Whole names only: scan.yml is also the end of security-scan.yml.
         prefix = ""
         if name in workflow_names:
             prefix = r"(?:\.github/workflows/)?"
@@ -748,7 +753,7 @@ def technical_readme_findings(
             prefix = r"(?:src/)?"
         reference = rf"(?<![\w./+-])(?:\.[.]?/)*{prefix}{re.escape(name)}(?![\w/+-]|\.\w)"
         if not re.search(reference, markdown):
-            errors.append(f"{name} is not named in {TECHNICAL_README}")
+            errors.append(f"{name} is not named in {guide}")
 
     prose = LOCAL_DOC_REFERENCE.sub("", LOCAL_DOC_LINK.sub("", markdown))
     code_paths = set(CODE_SPAN_PATH.findall(prose))
@@ -756,22 +761,22 @@ def technical_readme_findings(
     for ref in sorted(code_paths | prose_paths):
         # A glob or a placeholder is not the name of one file.
         if not set(ref) & set("*{}<>") and not path_exists(pathlib.PurePosixPath(ref), requires_directory(ref)):
-            errors.append(f"{TECHNICAL_README} names {ref}, which does not exist")
+            errors.append(f"{guide} names {ref}, which does not exist")
     root_sources = {name for name in sources if "/" not in name}
     for name in sorted(set(NAMED_SOURCE.findall(prose)) - root_sources):
-        errors.append(f"{TECHNICAL_README} names {name}, which is not in src/")
+        errors.append(f"{guide} names {name}, which is not in src/")
     workflow_rows = {
         name for table in WORKFLOW_TABLE.findall(markdown) for name in BARE_WORKFLOW_ROW.findall(table)
     }
     for name in sorted(workflow_rows - workflow_names):
-        errors.append(f"{TECHNICAL_README} names {name}, which is not in .github/workflows/")
-    doc_dir = pathlib.PurePosixPath(TECHNICAL_README).parent
+        errors.append(f"{guide} names {name}, which is not in .github/workflows/")
+    doc_dir = pathlib.PurePosixPath(guide).parent
     link_text = INLINE_CODE.sub("", markdown)
     local_targets = set(LOCAL_DOC_LINK.findall(link_text)) | set(LOCAL_DOC_REFERENCE.findall(link_text))
     for destination in sorted(local_targets):
         target = destination.strip("<>").partition("#")[0]
         if not path_exists(doc_dir / target, requires_directory(target)):
-            errors.append(f"{TECHNICAL_README} links to {target}, which does not exist")
+            errors.append(f"{guide} links to {target}, which does not exist")
     return errors
 
 
@@ -779,10 +784,10 @@ def check_docs() -> int:
     """Every workflow is documented, and every documented workflow exists.
 
     The drift this catches is silent in both directions and neither direction
-    fails anything else: a workflow added without a README row is a gate nobody
-    knows exists (so nobody notices when it is later removed), and a README row
-    for a deleted workflow is a badge that 404s and a claim of coverage the repo
-    does not have. Structural facts only -- deliberately NOT exact job counts or
+    fails anything else: a workflow added without a row in .github/CI.md is a gate
+    nobody knows exists (so nobody notices when it is later removed), and a row or
+    badge for a deleted workflow is a dead link and a claim of coverage the repo
+    does not have. The technical readme does the same for the source files. Structural facts only -- deliberately NOT exact job counts or
     durations, which are the brittle claims that get a drift check deleted.
     """
     errors: list[str] = []
@@ -833,7 +838,7 @@ def check_docs() -> int:
         }
         path_exists = index_path_exists
         text = read_staged_doc("README.md")
-        guide = read_staged_doc(TECHNICAL_README)
+        guides = {name: read_staged_doc(name) for name in (CI_GUIDE, TECHNICAL_README)}
     else:
         def working_path_exists(path: pathlib.PurePosixPath, directory: bool) -> bool:
             candidate = ROOT / path
@@ -855,17 +860,11 @@ def check_docs() -> int:
         }
         path_exists = working_path_exists
         text = read_working_doc("README.md")
-        guide = read_working_doc(TECHNICAL_README)
+        guides = {name: read_working_doc(name) for name in (CI_GUIDE, TECHNICAL_README)}
     if text is None:
         print("lint-docs-drift: no README.md", file=sys.stderr)
         return 2
 
-    for name in sorted(names):
-        if name not in text:
-            errors.append(
-                f"{name} exists under .github/workflows/ but is not mentioned "
-                "in README.md -- an undocumented gate"
-            )
     # Only PATH-QUALIFIED references. A bare "ci.yml" in prose could mean any
     # file; ".github/workflows/ci.yml" is unambiguously a claim that this repo
     # has that workflow, which is the claim worth checking.
@@ -875,11 +874,12 @@ def check_docs() -> int:
                 f"README.md references .github/workflows/{ref}, which does not "
                 "exist -- a dead link or a stale badge"
             )
-    errors += technical_readme_findings(guide, names, sources, path_exists)
+    for guide, required in ((CI_GUIDE, names), (TECHNICAL_README, sources)):
+        errors += guide_findings(guide, guides[guide], required, names, sources, path_exists)
     return report(
         "lint-docs-drift",
         errors,
-        f"{len(names)} workflow(s), all documented in README.md and {TECHNICAL_README}",
+        f"{len(names)} workflow(s) documented in {CI_GUIDE}, {len(sources)} source(s) in {TECHNICAL_README}",
     )
 
 
@@ -890,39 +890,25 @@ def check_docs() -> int:
 def check_cadence() -> int:
     """A `workflow_call` member carries no second entry point of its own.
 
-    `workflow_call` does not suppress a member's own triggers. A member reached
-    from ci.yml that ALSO carries `push:` runs twice per change: once on the PR,
-    once on the merge commit, against a tree identical to the PR head that
-    already passed. The two runs get different concurrency keys, so
-    `cancel-in-progress` does not collapse them, and BOTH are green -- the only
-    symptoms are the bill and a README that no longer describes what runs when.
-
-    Nothing else catches this. Every member here is correct today, but that
-    correctness is asserted only by a comment in each file ("No push/pull_request
-    trigger here on purpose"), and a comment does not survive the next workflow
-    copied in from a repo with a different topology. Downstream this cost five
-    stray post-merge runs across six of seven members before review caught it.
-
-    `schedule:` is explicitly allowed: codeql.yml and ci-deep.yml are reachable
-    both from ci.yml and on their own cadence, which is the intended shape and
-    not a duplicate run of the same tree.
+    `workflow_call` does not suppress a member's own triggers. With `push:` or
+    `pull_request:` it runs twice per change, on two concurrency keys that cannot
+    cancel each other, and both runs are green. With `schedule:` it runs beside
+    CI Deep, outside its verdict, and nobody notices when it is red.
     """
     errors: list[str] = []
     for path in workflows():
         trigger = events(load(path))
         if "workflow_call" not in trigger:
             continue
-        for dupe in sorted(trigger & {"push", "pull_request"}):
+        for dupe in sorted(trigger - {"workflow_call"}):
             errors.append(
                 f"{path.name} is a workflow_call member and also carries "
-                f"`{dupe}:` -- it would run twice per change, on two "
-                "concurrency keys that cannot cancel each other. Reach it "
-                "from ci.yml only (schedule: is allowed)"
+                f"`{dupe}:` -- let ci.yml or ci-deep.yml call it instead"
             )
     return report(
         "lint-ci-cadence",
         errors,
-        "every workflow_call member has ci.yml as its only PR entry point",
+        "every workflow_call member is started by a caller only",
     )
 
 
@@ -1124,12 +1110,61 @@ def check_home() -> int:
     )
 
 
+def check_inputs() -> int:
+    """A number from `workflow_dispatch` reaches a member through fromJSON().
+
+    GitHub hands the inputs of a manual run over as strings, `type: number`
+    included. A member that declares the input as a number then refuses to
+    start: the run shows no job and no log for that call.
+
+    One shape only, a single fromJSON() around the whole value, also where an
+    input is just a condition: an expression is not worth parsing here.
+    """
+    errors: list[str] = []
+    numbers: dict[str, set[str]] = {}
+
+    for path in workflows():
+        node = (data := load(path)).get("on", data.get(True))
+        call = node.get("workflow_call") if isinstance(node, dict) else None
+        inputs = call.get("inputs") if isinstance(call, dict) else None
+        numbers[path.name] = {
+            name
+            for name, spec in (inputs or {}).items()
+            if isinstance(spec, dict) and spec.get("type") == "number"
+        }
+
+    for path in workflows():
+        data = load(path)
+        if "workflow_dispatch" not in events(data):
+            continue
+        for job, spec in jobs(data):
+            uses = spec.get("uses")
+            if not isinstance(uses, str) or not uses.startswith("./"):
+                continue
+            passed = spec.get("with") or {}
+            for name in sorted(
+                numbers.get(uses.rsplit("/", 1)[1], set()) & set(passed)
+            ):
+                value = str(passed[name])
+                wrapped = re.fullmatch(r"\$\{\{\s*fromJSON\([^()]*\)\s*\}\}", value)
+                if re.search(r"\binputs\b", value) and not wrapped:
+                    errors.append(
+                        f"{path.name} job `{job}` passes `{name}` as text -- "
+                        "wrap the whole expression in fromJSON()"
+                    )
+
+    return report(
+        "lint-ci-inputs", errors, "every number of a manual run goes through fromJSON"
+    )
+
+
 COMMANDS = {
     "runners": check_runners,
     "ports": check_ports,
     "docs": check_docs,
     "cadence": check_cadence,
     "secrets": check_secrets,
+    "inputs": check_inputs,
     "home": check_home,
 }
 

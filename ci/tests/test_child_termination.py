@@ -255,9 +255,9 @@ print(json.dumps({'decision': decision, 'status': str(status), 'pid': os.getpid(
 
     def test_workflow_enables_outer_observation(self):
         text = (REPO / ".github/workflows/build-test.yml").read_text()
-        step = text.split("      - name: Run runtime suite\n", 1)[1].split("      - name:", 1)[0]
+        step = text.split("      - name: Runtime suite\n", 1)[1].split("      - name:", 1)[0]
         self.assertIn('CT_OUTCOME_OBSERVE: "1"', step)
-        self.assertIn('--outcome-dir "$GITHUB_WORKSPACE/ci-hang-artifacts/group-@GROUP@"', step)
+        self.assertIn("observed-suite.sh run", step)
 
 
 class StandaloneDeadlineTests(unittest.TestCase):

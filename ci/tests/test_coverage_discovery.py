@@ -1,4 +1,4 @@
-"""Check the static lane's coverage test selection and collection."""
+"""Check that lint.yml selects and collects the coverage tests."""
 
 import os
 import subprocess
@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 FILES = ("parse", "evaluate", "consumer", "seal", "capture")
@@ -76,9 +77,10 @@ def selected_paths(root, selector=SELECTOR):
     return result.stdout.splitlines()
 
 
-def test_static_workflow_selects_existing_coverage_tests():
-    workflow = (ROOT / ".github/workflows/static.yml").read_text()
-    selected = set(selected_paths(ROOT, workflow_selector(workflow)))
+def test_workflow_selects_existing_coverage_tests():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/lint.yml").read_text())
+    commands = "\n".join(step.get("run", "") for step in workflow["jobs"]["tooling-tests"]["steps"])
+    selected = set(selected_paths(ROOT, workflow_selector(commands)))
     paths = [f"ci/tests/test_coverage_{name}.py" for name in FILES]
     assert set(paths) <= selected
     nodes = selected_nodes(ROOT, paths)

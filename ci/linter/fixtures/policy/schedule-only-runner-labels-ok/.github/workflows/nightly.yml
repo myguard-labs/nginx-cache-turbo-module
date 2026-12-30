@@ -10,6 +10,6 @@ on:
 permissions: {}
 jobs:
   soak:
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
     steps:
       - run: echo soak

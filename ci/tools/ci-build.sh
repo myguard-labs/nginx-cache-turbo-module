@@ -124,8 +124,8 @@ fi
 CC="${CC:-cc}"
 # CT_NO_CCACHE=1 forces the plain compiler even when ccache is installed: the
 # CodeQL build tracer must see every real compiler invocation, and a ccache hit
-# serves an object without running cc. The build-cache action exports it when
-# its `ccache` input is "false".
+# serves an object without running cc. The build-cache action exports it, because
+# saving and restoring that cache takes longer than the compile.
 if [ "${CT_NO_CCACHE:-}" != 1 ] && command -v ccache >/dev/null 2>&1; then
     WITH_CC="ccache $CC"
     # Key ccache objects by compiler CONTENT, not mtime/size. Without this a
@@ -303,8 +303,8 @@ fi
 # is understood by both gcc and clang.
 #
 # SKIPPED under asan (and coverage, which links the same sanitizer-adjacent
-# runtime): the sanitizer runtimes want the toolchain's own linker, and asan.yml
-# installs mold for the other layers, so without this guard the ASan binary is
+# runtime): the sanitizer runtimes want the toolchain's own linker, and the
+# build-cache action installs mold, so without this guard the ASan binary is
 # silently linked by mold. Speed on a job whose whole purpose is instrumentation
 # fidelity is the wrong trade -- keep the default linker there.
 case "$MODE" in

@@ -30,4 +30,4 @@ lint_files_into FILES '^\.github/workflows/.*\.ya?ml$' "$@"
 need python3 "apt-get install python3"
 # Whole-tree by nature: the check pairs callers with the members they call, so
 # the file list only decides whether this checker is relevant.
-exec python3 "$(git rev-parse --show-toplevel)/ci/linter/workflow_policy.py" secrets
+lint_workflow_policy secrets
