@@ -143,10 +143,12 @@ class RepoTests(unittest.TestCase):
             self.assertTrue((ROOT / name).is_file(), name)
 
     def test_workflow_wiring(self):
-        static = (ROOT / ".github/workflows/static.yml").read_text()
-        self.assertIn("python3 ci/tools/warning_baseline_gate.py", static)
-        self.assertIn("python3 ci/tests/unit/test_warning_baseline_gate.py", static)
-        self.assertIn("ci/tools/warning-baseline.json", static)
+        workflows = ROOT / ".github/workflows"
+        scanners = (workflows / "security-scanners.yml").read_text()
+        self.assertIn("python3 ci/tools/warning_baseline_gate.py", scanners)
+        self.assertIn("ci/tools/warning-baseline.json", scanners)
+        self.assertIn("python3 ci/tests/unit/test_warning_baseline_gate.py",
+                      (workflows / "lint.yml").read_text())
 
 
 if __name__ == "__main__":

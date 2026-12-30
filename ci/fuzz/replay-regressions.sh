@@ -4,9 +4,8 @@
 #
 # Replay every recorded regression unit (ci/fuzz/regressions/<target>/) and
 # every checked-in corpus seed (the `corpus` column of targets.tsv, the tracked
-# NN_* files) through its already-built fuzz binary. Shared by the Static
-# "Replay recorded regressions" step, the Deep fuzz lanes and the commit hook's
-# @fuzz-replay so they cannot drift: a seeded crash, or a seed that starts
+# NN_* files) through its already-built fuzz binary. Shared by
+# fuzzing.yml and the commit hook's @fuzz-replay so they cannot drift: a seeded crash, or a seed that starts
 # trapping after a parser change, is caught before a long fuzz budget loads the
 # corpus at startup and dies on it.
 #
@@ -58,6 +57,13 @@ bash targets.sh validate
 names="$(bash targets.sh names)" || { echo "::error::cannot list fuzz targets"; exit 1; }
 [ -n "$names" ] || { echo "::error::no fuzz targets in the registry"; exit 1; }
 mapfile -t bins <<<"$names"
+# A directory that no target reads would never be replayed.
+for dir in regressions/*/; do
+  grep -qxF -- "$(basename "$dir")" <<<"$names" || {
+    echo "❌ $dir belongs to no target of targets.tsv"
+    failed=$((failed + 1))
+  }
+done
 for bin in "${bins[@]}"; do
   dir="regressions/$bin/"
   [ -d "$dir" ] || { echo "❌ $bin: regressions directory $dir is missing"; failed=$((failed + 1)); continue; }

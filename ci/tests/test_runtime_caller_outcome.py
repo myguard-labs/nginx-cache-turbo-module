@@ -217,7 +217,7 @@ class CallerOutcomeTests(unittest.TestCase):
                     self.assertIn("OUTCOME UNKNOWN", output.getvalue())
 
     def test_missing_outcome_parent_is_created(self):
-        """CI passes a not-yet-existing outcome dir (Deep ASan lanes): create it."""
+        """CI passes a not-yet-existing outcome dir (asan-soak.sh): create it."""
         ng = types.SimpleNamespace(fault_injection=False)
         refs = (None,) * 6
         with (

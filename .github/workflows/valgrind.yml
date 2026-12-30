@@ -1,30 +1,17 @@
-# sync-sha: 1be0c528674f85bb1d0f206bb9b6a1695927e7db177674b7395ed2ebfc1eb6ab
+# sync-sha: 39e67904bb7c3fcd8218716d60f19fae8bc22f84c49c0bc723a2b5a2c4f07ad1
 name: Valgrind
 
-# Valgrind memcheck lite soak (60s @ 4 conc) — ON-DEMAND ONLY.
-#
-# This is NO LONGER part of the PR gate. It was removed from ci.yml when the
-# runner pool was sized at 4 concurrent slots: at that width the gate is
-# work-bound (total work / 4 > critical path), so its 158s of work cost real
-# wall-clock on every PR, and dropping this one job alone recovered 6-slot
-# makespan at 4 slots. It was the cheapest cut available because it is a strict
-# subset of coverage that runs elsewhere:
-#
-#   - ASan/UBSan still runs on every PR and covers memory errors on that leg;
-#   - ci-deep.yml runs the full 600s `memcheck` soak monthly.
-#
-# Kept (rather than deleted) as a workflow_dispatch entry point: a 60s soak is
-# the right tool for a quick manual check on a suspect branch without waiting
-# for a full ci-deep run.
-#
-# Action pins (keep in sync with build-test.yml header):
-# actions/checkout@v5        -> 93cb6efe18208431cddfb8368fd83d5badbf9bfd
-
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+# Memcheck over a soak of mixed traffic with Redis and memcached behind the cache.
+# CI Deep calls this. No Helgrind: the module has no threads, and Helgrind does not see
+# races between processes.
 
 on:
-  workflow_dispatch: {}
+  workflow_call:
+    inputs:
+      soak_seconds:
+        description: Length of the soak, at most 7200
+        type: number
+        default: 600
 
 concurrency:
   group: valgrind-${{ github.workflow }}-${{ github.ref }}
@@ -34,13 +21,14 @@ permissions:
   contents: read
 
 jobs:
-  memcheck-lite:
-    name: Memcheck lite (60s soak)
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
-    timeout-minutes: 15
+  memcheck:
+    name: Memcheck
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
+    timeout-minutes: 150
+    env:
+      TEST_BASE_PORT: 19328
     steps:
-      - name: Checkout module
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
 
@@ -49,24 +37,36 @@ jobs:
 
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential ccache curl eatmydata libpcre2-dev libssl-dev mold pkg-config \
-            valgrind zlib1g-dev
+          sudo apt-get -o DPkg::Lock::Timeout=120 update
+          sudo apt-get -o DPkg::Lock::Timeout=120 install -y \
+            build-essential curl libpcre2-dev libssl-dev memcached netcat-openbsd psmisc \
+            redis-server redis-tools valgrind zlib1g-dev
 
       - name: Restore build caches
-        uses: ./.github/actions/build-cache  # zizmor: ignore[self-repository] -- $/ not yet accepted by actionlint
+        uses: ./.github/actions/build-cache # zizmor: ignore[self-repository] -- actionlint rejects $/
         with:
-          mode: debug
-          nginx-version: ${{ env.NGINX_VERSION }}
+          version: ${{ env.NGINX_VERSION }}
 
-      - name: Build debug nginx + cache-turbo module
+      - name: Build
         run: bash ci/tools/ci-build.sh nginx "$NGINX_VERSION" debug
 
-      - name: Memcheck soak (60s @ 4 conc, WITH suppressions)
+      # The soak fails when the module stored nothing in one of the two.
+      - name: Start Redis and memcached
+        run: |
+          for p in $(seq "$TEST_BASE_PORT" $((TEST_BASE_PORT + 63))); do
+            fuser -k -TERM "${p}/tcp" 2>/dev/null || true
+          done
+          sleep 1
+          ci/tools/max-port.sh "$TEST_BASE_PORT"
+          bash ci/tools/start-l2-backends.sh "$TEST_BASE_PORT" $((TEST_BASE_PORT + 1))
+
+      - name: Soak
         env:
           USE_VALGRIND: "1"
+          SOAK_SECONDS: ${{ inputs.soak_seconds }}
         run: |
-          B="$GITHUB_WORKSPACE/.build/nginx-${NGINX_VERSION}/objs"
-          MODULE="$B/ngx_http_cache_turbo_module.so" \
-            bash ci/tools/soak.sh "$B/nginx" 60 4
+          [ "$SOAK_SECONDS" -le 7200 ] # more does not fit in the time limit of this job
+          objs="$PWD/.build/nginx-$NGINX_VERSION/objs"
+          REDIS="127.0.0.1:$TEST_BASE_PORT" MEMCACHED="127.0.0.1:$((TEST_BASE_PORT + 1))" \
+            MODULE="$objs/ngx_http_cache_turbo_module.so" \
+            bash ci/tools/soak.sh "$objs/nginx" "$SOAK_SECONDS" 4

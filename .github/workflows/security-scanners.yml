@@ -1,0 +1,115 @@
+# sync-sha: 5860051318bfd738285ba3e426b102c8ee21daad4fc423e739ec9601ff67b0d0
+name: Security scanners
+
+# Static analysis of src/, and the hardening of a release build. Every tool blocks.
+# CI Deep adds the full set of clang checkers. The reports are an artifact; code
+# scanning gets the results of CodeQL (codeql.yml).
+
+on:
+  workflow_call:
+    inputs:
+      clang_analyze:
+        description: Also run clang --analyze over every source
+        type: boolean
+        default: false
+
+concurrency:
+  group: security-scanners-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  scanners:
+    name: Security scanners
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash # with pipefail, so `| tee` does not hide a finding
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+
+      - name: Load version pins
+        run: bash .github/scripts/load-versions.sh
+
+      - name: Restore build caches
+        uses: ./.github/actions/build-cache # zizmor: ignore[self-repository] -- actionlint rejects $/
+        with:
+          version: ${{ env.NGINX_VERSION }}
+
+      # Without --force an older semgrep in a kept venv stays, with exit 0.
+      - name: Install dependencies
+        run: |
+          sudo apt-get -o DPkg::Lock::Timeout=120 update
+          sudo apt-get -o DPkg::Lock::Timeout=120 install -y \
+            build-essential checksec clang clang-tidy cppcheck curl flawfinder pipx psmisc \
+            libpcre2-dev libssl-dev zlib1g-dev
+          pipx install --force --quiet 'semgrep==1.169.0'
+          echo "$PIPX_BIN_DIR" >> "$GITHUB_PATH"
+
+      - name: Build and record the compiler flags
+        run: bash ci/tools/compile-database.sh
+
+      - name: cppcheck
+        run: |
+          cppcheck --enable=warning,performance,portability --error-exitcode=1 \
+            --suppress=missingIncludeSystem --suppress=normalCheckLevelMaxBranches \
+            --suppress=unusedFunction --suppress=unusedStructMember \
+            -I src -DNGX_PTR_SIZE=8 src/*.c 2>&1 | tee cppcheck.log
+
+      # Prints level 3, fails on 4 and up.
+      - name: flawfinder
+        run: flawfinder --minlevel=3 --error-level=4 src/*.c 2>&1 | tee flawfinder.log
+
+      - name: semgrep
+        run: ci/linter/run-semgrep.sh "$GITHUB_WORKSPACE/src/" 2>&1 | tee semgrep.log
+
+      - name: clang-tidy
+        run: >-
+          printf '%s\0' src/*.c |
+          xargs -0 -n1 -P4 clang-tidy -p "$GITHUB_WORKSPACE" 2>&1 | tee clang-tidy.log
+
+      - name: gcc -fanalyzer, against the accepted findings
+        run: >-
+          python3 ci/tools/fanalyzer_gate.py "$GITHUB_WORKSPACE" compile_commands.json
+          ci/tools/fanalyzer-baseline.json 2>&1 | tee fanalyzer.log
+
+      - name: gcc and clang warnings, against the accepted ones
+        run: >-
+          python3 ci/tools/warning_baseline_gate.py "$GITHUB_WORKSPACE" compile_commands.json
+          ci/tools/warning-baseline.json 2>&1 | tee warning-baseline.log
+
+      - name: clang --analyze
+        if: ${{ inputs.clang_analyze }}
+        run: bash ci/tools/clang-analyze.sh 2>&1 | tee clang-analyze.log
+
+      - name: Build and test with the hardening flags of a release
+        env:
+          TEST_BASE_PORT: 19456
+        run: |
+          for p in $(seq "$TEST_BASE_PORT" $((TEST_BASE_PORT + 63))); do
+            fuser -k -TERM "${p}/tcp" 2>/dev/null || true
+          done
+          sleep 1
+          ci/tools/max-port.sh "$TEST_BASE_PORT"
+          BUILD_ROOT="$RUNNER_TEMP/hardened" bash ci/tools/ci-build.sh nginx "$NGINX_VERSION" hardened
+          objs="$RUNNER_TEMP/hardened/nginx-$NGINX_VERSION/objs"
+          python3 ci/tools/run_named.py --nginx-binary "$objs/nginx" \
+            --module "$objs/ngx_http_cache_turbo_module.so" --port "$TEST_BASE_PORT" --fault-injection \
+            test_miss_then_hit test_post_passthrough_uncached test_surrogate_key_emit_on_miss_and_hit
+          bash ci/tools/check-hardening.sh "$objs/ngx_http_cache_turbo_module.so"
+
+      - name: Builds without zlib and without gunzip
+        run: bash ci/tools/check-warm-sitemap-nozlib.sh
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-reports
+          path: "*.log"
+          retention-days: 14

@@ -31,8 +31,14 @@ class ActionlintVersionTest(unittest.TestCase):
         )
 
     def test_correct(self):
-        self.executable(self.first, "printf '1.7.7\\nextra information\\n'")
+        self.executable(self.first, "printf '1.7.12\\nextra information\\n'")
         self.assertEqual(self.check().returncode, 0)
+
+    def test_built_from_source(self):
+        self.executable(self.first, "echo v1.7.12")
+        self.assertEqual(self.check().returncode, 0)
+        self.executable(self.first, "echo v1.7.8")
+        self.assertNotEqual(self.check().returncode, 0)
 
     def test_absent(self):
         self.assertNotEqual(self.check().returncode, 0)
@@ -42,12 +48,12 @@ class ActionlintVersionTest(unittest.TestCase):
         self.assertNotEqual(self.check().returncode, 0)
 
     def test_failure(self):
-        self.executable(self.first, "echo 1.7.7; exit 1")
+        self.executable(self.first, "echo 1.7.12; exit 1")
         self.assertNotEqual(self.check().returncode, 0)
 
     def test_shadowed(self):
         self.executable(self.first, "echo 1.7.8")
-        self.executable(self.second, "echo 1.7.7")
+        self.executable(self.second, "echo 1.7.12")
         self.assertNotEqual(self.check().returncode, 0)
 
 

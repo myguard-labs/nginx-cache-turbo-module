@@ -11,9 +11,6 @@ nothing is slower, and the duplicate is visible only in the runner bill and in
 a README that has quietly stopped describing what runs when. Downstream this
 shape reached six of seven members before review caught it.
 
-`cadence` must go red here. Its pair, `member-with-push-ok`, is the same file
-with `schedule:` instead -- without that twin, this red would be equally
-consistent with "any member carrying a second trigger is flagged", which is not
-the rule.
+`cadence` must go red here. `member-called-only` is the same file without `push:`.
 
 Workflow: `.github/workflows/build-test.yml`.

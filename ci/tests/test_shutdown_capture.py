@@ -135,12 +135,6 @@ class ShutdownCapture(unittest.TestCase):
                 server._capture_shutdown()
             self.assertEqual((root / "out" / "shutdown-123.txt").read_text(), "pid=123\n")
 
-    def test_single_process_upload_runs_on_failure(self):
-        workflow = (pathlib.Path(__file__).resolve().parents[2] / ".github/workflows/asan.yml").read_text()
-        upload = workflow.split("- name: Upload hang-capture artifacts", 1)[1].split("\n  asan-multi:", 1)[0]
-        self.assertIn("if: always()", upload)
-        self.assertIn("path: ci-hang-artifacts/", upload)
-
 
 if __name__ == "__main__":
     unittest.main()

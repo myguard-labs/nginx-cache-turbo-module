@@ -138,7 +138,7 @@ rc=0
 
 # Reports a tool AND fails the check when it is absent. Printing MISSING
 # without touching rc left `--check` exiting 0 with every executable tool gone,
-# which made static.yml's "verify completeness" step incapable of failing for the
+# which made lint.yml's "verify completeness" step incapable of failing for the
 # thing it verifies -- a green step over an incomplete toolchain. The python
 # module loop below already sets rc this way; this brings the executables in
 # line with it.
@@ -176,7 +176,7 @@ if [ "$CHECK" -eq 1 ]; then
     report zizmor
     report ast-grep
     # gitleaks: this repo's secret gate (see install_gitleaks below). A tool
-    # installed but absent from --check is invisible to static.yml's verify step,
+    # installed but absent from --check is invisible to lint.yml's verify step,
     # which is how a gate goes missing without anything going red.
     report gitleaks
     for e in "${PY_MODULES[@]}"; do
@@ -276,7 +276,7 @@ install_actionlint() {
     # does it: a version must not be able to move while its digest stays behind.
     # From the upstream release's actionlint_<ver>_checksums.txt.
     local ver="$ACTIONLINT_VERSION"
-    local sha="023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757"
+    local sha="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
     local tmp
     tmp="$(mktemp -d)"
     curl -fsSL --connect-timeout "$HTTP_CONNECT_TIMEOUT" --max-time "$HTTP_MAX_TIME" -o "$tmp/al.tgz" \
@@ -367,7 +367,8 @@ install_gitleaks() {
     local sha="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
     local tmp
     tmp="$(mktemp -d)"
-    curl -fsSL --connect-timeout "$HTTP_CONNECT_TIMEOUT" --max-time "$HTTP_MAX_TIME" -o "$tmp/gl.tgz" \
+    curl -fsSL --retry 3 --retry-delay 1 --retry-max-time 30 \
+        --connect-timeout "$HTTP_CONNECT_TIMEOUT" --max-time "$HTTP_MAX_TIME" -o "$tmp/gl.tgz" \
         "https://github.com/gitleaks/gitleaks/releases/download/v${ver}/gitleaks_${ver}_linux_x64.tar.gz" || { rm -rf "${tmp:?}"; return 1; }
     if ! printf '%s  %s\n' "$sha" "$tmp/gl.tgz" | sha256sum -c - >/dev/null 2>&1; then
         echo "gitleaks ${ver}: sha256 mismatch" >&2

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# Sustained mixed cache-traffic soak for cache-turbo. LOCAL ONLY — not
-# wired into CI (CI's single-shot suite never churns the shm slab). Drives
-# a real nginx (ideally an ASAN/UBSAN build, optionally under valgrind):
+# Sustained mixed cache-traffic soak for cache-turbo. CI Deep runs it under
+# memcheck and, with ABORT=1, on the ASan build. The runtime suite never churns
+# the shm slab. Drives a real nginx (ideally an ASAN/UBSAN build, optionally under valgrind):
 # an origin server with a short max-age behind a cache_turbo edge, hit
 # with varied keys and sizes for minutes so the memory-heavy paths run:
 #   - L1 shm store + LRU eviction (small zone, huge key space)
@@ -62,6 +62,7 @@ set -euo pipefail
 
 NGINX="${1:?usage: soak.sh <nginx-binary> [duration] [concurrency]}"
 DURATION="${2:-120}"
+[[ "$DURATION" =~ ^[1-9][0-9]*$ ]] || { echo "FAIL: the duration must be 1 second or more: $DURATION" >&2; exit 2; }
 CONC="${3:-8}"
 EDGE=18345
 ORIGIN=18335
@@ -272,7 +273,7 @@ elif [ "${USE_HELGRIND:-0}" = "1" ]; then
     # Data-race / lock-order checking under helgrind (shm locks + shared state).
     # error-exitcode=99 so a detected race fails the job, not just log grep.
     #
-    # RETIRED FROM CI (S22): no workflow drives USE_HELGRIND any more. This
+    # No workflow uses USE_HELGRIND, on purpose. This
     # module has zero threads in src/ -- all shared state is cross-PROCESS
     # POSIX shm under ngx_shmtx (atomic-CAS), never a pthread_mutex -- and
     # helgrind's happens-before engine only models pthread sync primitives
@@ -318,7 +319,9 @@ worker() {
     # shellcheck disable=SC2206  # deliberate word-split: L2_PATHS is a list
     local paths=(/tiny /medium /large $L2_PATHS)
     local i=0
-    while [ "$(date +%s)" -lt "$END" ]; do
+    # The time is checked after a request: in whole seconds a soak of 1 s can be
+    # over before the first one.
+    while :; do
         # 70%: small hot key set (HIT/STALE/SWR + single-flight).
         # 30%: huge key space (MISS + LRU eviction).
         if [ $((RANDOM % 10)) -lt 7 ]; then
@@ -343,6 +346,7 @@ worker() {
              "http://127.0.0.1:$EDGE$p?k=$k" 2>/dev/null \
              | grep -i '^X-Cache:' | tr -d '\r' | awk '{print $2}' || true)
         case "$xc" in HIT|STALE) : > "$saw_hit";; esac
+        [ "$(date +%s)" -lt "$END" ] || break
     done
 }
 
@@ -493,6 +497,17 @@ for _f in "$WORK"/logs/valgrind.* "$WORK"/logs/helgrind.*; do
         _vglogs+=("$_f")
     fi
 done
+if [ "${USE_VALGRIND:-0}" = "1" ] || [ "${USE_HELGRIND:-0}" = "1" ]; then
+    # A log without a summary is one of a tool that died: it found nothing because it
+    # never finished.
+    if [ "${#_vglogs[@]}" -eq 0 ]; then
+        echo "FAIL: valgrind wrote no log"; problems=1
+    fi
+    for _vglog in ${_vglogs[@]+"${_vglogs[@]}"}; do
+        grep -q 'ERROR SUMMARY: ' "$_vglog" && continue
+        echo "FAIL: no ERROR SUMMARY in $_vglog:"; tail -n 20 "$_vglog"; problems=1
+    done
+fi
 if [ "${#_vglogs[@]}" -gt 0 ]; then
     if grep -qE 'ERROR SUMMARY: [1-9]|definitely lost: [1-9]' \
             "${_vglogs[@]}" 2>/dev/null; then

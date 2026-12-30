@@ -73,6 +73,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -417,9 +418,18 @@ H2_KNOWN_RED: dict[str, frozenset[str]] = {}
 # Rows only a UBSan build observes (gated on `nginx -V`, as HARD-R1).
 H2_KNOWN_RED_UBSAN: dict[str, frozenset[str]] = {}
 
+# nginx before 1.31.3 serves such a request, and Angie follows it; the legacy build
+# carries a patch. When an older version starts to reject it, the row is an xpass.
+H2_KNOWN_RED_BEFORE_1_31_3: dict[str, frozenset[str]] = {
+    "H2-PSEUDO-AFTER-REGULAR": frozenset({"P1-reaction"}),
+}
 
-def known_red(ubsan: bool) -> dict[str, frozenset[str]]:
-    return {**H2_KNOWN_RED, **(H2_KNOWN_RED_UBSAN if ubsan else {})}
+
+def known_red(ubsan: bool, version_text: str = "") -> dict[str, frozenset[str]]:
+    core = re.search(r"nginx/(\d+)\.(\d+)\.(\d+)", version_text)
+    old = core is not None and (1, 23, 0) <= tuple(map(int, core.groups())) < (1, 31, 3)
+    return {**H2_KNOWN_RED, **(H2_KNOWN_RED_UBSAN if ubsan else {}),
+            **(H2_KNOWN_RED_BEFORE_1_31_3 if old else {})}
 
 
 CONTROL_EXPECTED: dict[str, frozenset[str]] = {
@@ -966,7 +976,7 @@ def run_matrix(ng: Nginx, only: set[str] | None = None) -> list[Result]:
         results.append(skip)
         _print(skip)
         return results
-    known = known_red("undefined" in hh.sanitizers_of(vtext))
+    known = known_red("undefined" in hh.sanitizers_of(vtext), vtext)
     rig = _Rig(ng, style)
     rig.start()
     try:

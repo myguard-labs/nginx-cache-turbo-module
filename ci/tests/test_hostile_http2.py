@@ -264,6 +264,17 @@ def test_known_red_ubsan_gating() -> None:
         h2.H2_KNOWN_RED_UBSAN)
 
 
+def test_known_red_before_nginx_1_31_3() -> None:
+    row = h2.H2_KNOWN_RED_BEFORE_1_31_3
+    for text, old in (("nginx/1.30.9", True), ("nginx/1.31.3", False), ("nginx/1.31.11", False),
+                      ("nginx/1.22.1", False), ("", False),
+                      ("Angie version: Angie/1.12.7\nnginx version: nginx/1.31.2\n", True)):
+        assert bool(row.keys() & h2.known_red(False, text).keys()) is old, text
+    for case_id, props in row.items():
+        assert h2.classify(case_id, props, row) == "known-red"
+        assert h2.classify(case_id, set(), row) == "xpass"
+
+
 def test_h3_skip_reason() -> None:
     assert "without" in h2.h3_skip_reason("configure arguments: "
                                           "--with-http_v2_module")

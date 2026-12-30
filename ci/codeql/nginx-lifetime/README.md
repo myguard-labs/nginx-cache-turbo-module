@@ -73,9 +73,9 @@ test). The fixtures use `//` comments because the expectation parser reads
 only those; the extractor is the only compiler that sees these files. Tested
 with CodeQL CLI 2.26.4 and `codeql/cpp-all` 12.0.3.
 
-## PR gate
+## Gate
 
-The CI lifetime lane builds the module database once, runs both queries, and
+The lifetime job of `codeql.yml`, in CI Deep, builds the module database once, runs both queries, and
 uploads `codeql-lifetime-sarif` even when findings fail the gate. The baseline
 contains exactly the four reviewed initializer-copy findings from current-main
 SARIF. These reads precede the check and are accepted as existing findings;
@@ -92,5 +92,5 @@ The gate accepts query inventories in the SARIF driver or extensions and
 rejects ambiguous references,
 missing or malformed results, a missing query, analysis errors, and any
 additional finding. The fixture tests and a separate fixture database exercise
-the 9c32123 shape and require the gate to reject it. The monthly `codeql.yml`
-security scan remains separate.
+the 9c32123 shape and require the gate to reject it. The standard
+security queries run in a job of their own.

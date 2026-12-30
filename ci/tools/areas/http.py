@@ -2738,7 +2738,9 @@ class _CapBackend:
     release(), or never when its connection closes first. `peak` is the highest
     number of requests open at the same time since the last reset(); a request
     ends just before its last byte, so that nginx cannot start the next one
-    while the old one still counts. A path in
+    while the old one still counts. A path in `refuse` gets a 403, and that
+    request ends before its first byte: nginx asks for the error page as soon
+    as it has read the header. A path in
     `tagged` has an ETag, and its 304 omits it, so that 304 renews nothing.
     A path in `drop` gets no answer, only a closed connection."""
 
@@ -2783,7 +2785,8 @@ class _CapBackend:
                     self.wfile.write(last)
 
             def answer(self, serial: int) -> bytes:
-                """Send the answer without its last byte, which is returned."""
+                """Send the answer, except the end that must not arrive while
+                this request still counts: return that part."""
                 tagged = self.path in backend.tagged
                 if tagged and self.headers.get("If-None-Match"):
                     backend.not_modified.append(self.path)
@@ -2793,8 +2796,11 @@ class _CapBackend:
                     return head[-1:]
                 size = 900000 if self.path.startswith("/big") else 2000
                 data = f"page {serial} ".encode("ascii").ljust(size, b"x")
-                self.send_response(
-                    403 if self.path in backend.refuse else 200)
+                if self.path in backend.refuse:
+                    head = (f"{self.protocol_version} 403 Forbidden\r\n"
+                            f"Content-Length: {len(data)}\r\n\r\n")
+                    return head.encode("ascii") + data
+                self.send_response(200)
                 if tagged:
                     self.send_header("ETag", '"v"')
                 self.send_header("Content-Length", str(len(data)))

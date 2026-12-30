@@ -133,62 +133,18 @@ a checkout of `myguard-labs/ast-grep-essentials` (default
 `/opt/myguard/labs/ast-grep-essentials`; a missing pack is exit 2, not a pass).
 The pack blocks on severity `error` only; warnings and info are printed.
 
-Bypass in an emergency with `git commit --no-verify`, and expect the Static job
-(`static.yml`) to catch on the PR what you skipped locally — it runs the same `run-all.sh`.
+Bypass in an emergency with `git commit --no-verify`, and expect the Lint job
+(`lint.yml`) to catch on the PR what you skipped locally — it runs the same `run-all.sh`.
 
 ## How CI works here
 
-Every PR runs one workflow, `ci.yml`, which calls the rest. It is the single
-`pull_request:` entry point — no member carries a `pull_request:` or `push:`
-trigger of its own, so each runs exactly once per change rather than twice (once
-on the PR and again on the merge commit, against an identical tree). There is
-deliberately no `push:` trigger anywhere: the merge commit is the tree the PR
-already tested.
+A pull request starts one workflow, `ci.yml`, with quick checks of what the change
+touches. Everything slow, and every other server, runs in `ci-deep.yml`, monthly and by
+hand. [.github/CI.md](.github/CI.md) has the table of checks, the way to read a red run
+and the rules for workflows.
 
-A member may still keep its own *cadence*. `codeql.yml` and `ci-deep.yml` carry
-a `schedule:`, which is independent of the PR lane and is why
-`ci/linter/lint-ci-cadence.sh` allows `schedule:` while failing the build on a
-member that grows a second PR-facing entry point.
-
-The gates it calls, and the classes of bug they exist to catch:
-
-- **Lint** (`static.yml`, Static job) — the same `ci/linter/run-all.sh` your commit hook
-  runs, so a clone that never enabled the hook still cannot land a regression.
-  The fastest feedback in the suite.
-- **Build & Test** (`build-test.yml`) builds the module, runs native unit tests,
-  and runs the runtime driver and preset suite. **Static** (`static.yml`) runs
-  the selected 32-bit unit checks. **A/UBSan** (`asan.yml`) runs the sanitized
-  nginx runtime checks.
-  AddressSanitizer and UndefinedBehaviorSanitizer are compiler
-  instrumentation that make memory bugs (use-after-free, buffer overflows,
-  signed overflow) crash loudly at the exact line instead of corrupting
-  memory silently. If ASan complains, the bug is real — fix it, don't
-  suppress it.
-- **Security scanners** (`static.yml`, Static job) — flawfinder, clang-tidy
-  (tracked `cert-*`/`clang-analyzer-security.*` policy), the selected GCC
-  `-fanalyzer` diagnostics gate, and semgrep over the module sources.
-  CI Deep runs a separate advisory GCC analyzer job.
-- **Fuzzing** (`static.yml` and `ci-deep.yml`) — affected PRs build the
-  sanitizer-backed targets and check absent and empty Cookie headers. Scheduled
-  and manual CI Deep runs own recorded replay and timed exploration.
-
-Two other checks run outside the required PR workflow:
-
-- **Valgrind** (`valgrind.yml`) — a short Memcheck soak, now
-  `workflow_dispatch` only. ASan/UBSan already covers memory errors on the PR
-  leg, and `ci-deep.yml` runs the full 600s Memcheck soak. Dispatch it by hand
-  for a quick check on a suspect branch.
-- **CodeQL** (`codeql.yml`) — semantic analysis over the module's own
-  translation units, publishing to the repository's code-scanning alerts. It
-  keeps its own monthly `schedule:` and is no longer called from `ci.yml`,
-  where it overlapped the security-scanners job.
-
-The expensive versions of these — hours-long fuzzing per target, a full
-600s Memcheck soak, and the nginx/angie compatibility matrix — run monthly
-and on manual dispatch in
-`ci-deep.yml`, not on your PR. The badge row and the `## CI` table at the top
-of the README list the full set, and `ci/linter/lint-docs-drift.sh` fails the
-build if that table and `.github/workflows/` ever disagree.
+If AddressSanitizer or UndefinedBehaviorSanitizer complains, the bug is real: fix it,
+do not suppress it.
 
 Your PR merges when **all** checks are green. If a gate fails and you
 believe the gate is wrong, say so in the PR — with evidence, not vibes.
@@ -198,12 +154,12 @@ believe the gate is wrong, say so in the PR — with evidence, not vibes.
 | Lens | Reachable surface and evidence | Deliberate limit |
 |---|---|---|
 | ASan + UBSan | nginx request/runtime suites plus extracted production units; regression fixtures and mutation controls prove the targeted paths execute | does not model cross-process shared-memory races |
-| 32-bit unit run | the width-sensitive production TTL/SWR math, Cache-Control parser, Vary generation/encoding, and exact shipped TTL macro with 32-bit pointers, `size_t`, `long`, and `time_t`; catches width-only truncation and overflow | no 32-bit live nginx or crypto-linked integration leg |
-| libFuzzer | affected PRs build registered targets and run sanitizer smoke | scheduled or manually dispatched CI Deep runs recorded replay and timed exploration |
-| Memcheck | on-demand short soak and monthly 600-second deep soak | slower than sanitizers, so not duplicated on every PR |
+| 32-bit unit run | CI Deep: the width-sensitive production TTL/SWR math, Cache-Control parser, Vary generation/encoding, and exact shipped TTL macro with 32-bit pointers, `size_t`, `long`, and `time_t`; catches width-only truncation and overflow | no 32-bit live nginx or crypto-linked integration leg |
+| libFuzzer | affected PRs build the registered targets and replay the seeds and past crashes | timed exploration only in CI Deep |
+| Memcheck | 600-second soak in CI Deep | slower than sanitizers, so not duplicated on every PR |
 | clang-tidy | every `src/*.c` through the real captured compile database; checks are pinned in `.clang-tidy` | module translation units only, not upstream nginx |
-| GCC `-fanalyzer` | every `src/*.c` through the captured compile database; Static gates selected diagnostics against a tracked baseline | the separate CI Deep analyzer job is advisory |
-| CodeQL | monthly/manual semantic scan of every module translation unit | not duplicated on the PR lane |
+| GCC `-fanalyzer` | every `src/*.c` through the captured compile database; selected diagnostics are compared with a tracked baseline | module translation units only |
+| CodeQL | CI Deep: semantic scan of every module translation unit | not on pull requests |
 | TSan / Helgrind / DRD | not applicable to the principal shared-memory race model: nginx workers are separate processes using `ngx_shmtx`, while these tools model pthread-style in-process synchronization | concurrency invariants use focused multiprocess stress, mutation controls, and lock-seam checks instead |
 
 Every active lens above has a reachable source surface. A new parser, source
@@ -242,14 +198,8 @@ arbitrary base commit, artifacts expire, runner image updates move the
 compiler between runs (that would fail closed, but routinely), and trusting
 another run's bytes needs separate run provenance.
 
-Cost against the 125-minute CI Deep target: the current instrumented
-build-and-suite step took 982 s (scheduled run 47519320963) and 985 s (manual
-run 47338317924) in D-fuzz-a. One more such step would bring that job to
-about 5871 s and 5875 s of job time. The last jobs in those runs ended at
-7378 s (D-soak) and 7686 s (D-compat), so D-fuzz-a stays off the critical
-path with roughly 1500 s to spare. A capture run disables ccache and records
-every step, so its own time is not measured yet; the step that wires the base
-build into Deep must measure it.
+The coverage job of CI Deep takes about 21 minutes. A comparison adds one more
+instrumented build and suite run to it.
 
 Before pushing a parser or fuzz-harness change, fuzz locally first:
 `ci/fuzz/build.sh` builds every target registered in `ci/fuzz/targets.tsv`, so a stale
@@ -334,7 +284,8 @@ logs of the ASan jobs).
 - **Update the README in the same PR** when behaviour, directives, or
   defaults change. The README must never lag the default branch.
 - **Update [the technical readme](docs/technical-readme.md) in the same PR**
-  when behaviour, architecture, defaults or CI change.
+  when behaviour, architecture or defaults change, and
+  [.github/CI.md](.github/CI.md) when CI changes.
 - The default branch is protected by convention: changes land via PR with
   green CI, not direct push.
 

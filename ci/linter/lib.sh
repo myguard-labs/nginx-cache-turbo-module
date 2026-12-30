@@ -10,6 +10,8 @@
 #                        and an explicit file list passed in "$@" by run-all.sh.
 #   lint_files_into <array> <regex> [files...]
 #                        load lint_files output without losing its exit status
+#   lint_workflow_policy <check>
+#                        run one check of workflow_policy.py, on the index when staged
 #   need <tool> <hint>   hard-fail with an install hint when a linter is absent
 #   say / warn / die     consistent output
 #
@@ -28,6 +30,23 @@ die()  { printf 'ERROR: %s\n' "$*" >&2; exit 2; }
 need() {
     command -v "$1" >/dev/null 2>&1 && return 0
     die "$1 not found. Install it: $2   (or run ci/linter/install-linters.sh)"
+}
+
+# Run a workflow_policy.py check. In staged mode it reads a copy of the index,
+# so a workflow removed only there is missing, as it is in the commit.
+lint_workflow_policy() {
+    local root tmp
+    root=$(repo_root)
+    if [ "${LINT_MODE:-all}" != staged ] || [ -n "${WORKFLOW_POLICY_ROOT:-}" ]; then
+        exec python3 "$root/ci/linter/workflow_policy.py" "$1"
+    fi
+    tmp=$(mktemp -d) || die "mktemp failed"
+    # shellcheck disable=SC2064  # tmp is local: expand it now
+    trap "rm -rf -- '$tmp'" EXIT
+    git -C "$root" ls-files -z -- .github ci/tools \
+        | git -C "$root" checkout-index -z --stdin --prefix="$tmp/" \
+        || die "cannot read the index"
+    WORKFLOW_POLICY_ROOT="$tmp" python3 "$root/ci/linter/workflow_policy.py" "$1"
 }
 
 # Paths never linted: byte-exact fuzz inputs, vendored trees, build output.

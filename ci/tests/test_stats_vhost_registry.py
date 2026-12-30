@@ -86,7 +86,7 @@ def children(master):
     for child in path.read_text(encoding="utf-8").split():
         process = Path(f"/proc/{child}/cmdline")
         try:
-            if b"nginx: worker process" in process.read_bytes():
+            if process.read_bytes().startswith((b"nginx: worker process", b"angie: worker process")):
                 result.add(int(child))
         except FileNotFoundError:
             continue  # A child may retire between the children and cmdline reads.

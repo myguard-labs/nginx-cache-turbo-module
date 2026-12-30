@@ -4,9 +4,8 @@
 # The clang-tidy check set, pinned in the tree rather than passed on a CI
 # command line.
 #
-# Why this file exists: the check list used to live only in
-# .github/workflows/static.yml (the clang-tidy step). That made the lens unreproducible
-# off the runner -- anyone running clang-tidy by hand, in an editor, or from a
+# Why this file exists: the check list used to live only in a workflow. That made
+# the lens unreproducible off the runner -- anyone running clang-tidy by hand, in an editor, or from a
 # future local hook got upstream's DEFAULT checks, which are a different set
 # entirely. "clang-tidy is clean" then meant two different things depending on
 # who ran it. clang-tidy reads this file by walking up from each translation

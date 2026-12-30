@@ -17,8 +17,7 @@ set -euo pipefail
 FUZZ_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CC="${CC:-clang}"
 
-# ccache the fuzz-target compiles when available (auto-detected on PATH), so the
-# CI ccache cache persisted by .github/actions/build-cache covers these too. Not
+# ccache the fuzz-target compiles when available (auto-detected on PATH). Not
 # wrapped under OSS-Fuzz (it sets its own CC/engine and drives its own caching).
 # Content-keyed so a mismatch can only miss, never serve a wrong object.
 if [ -z "${LIB_FUZZING_ENGINE:-}" ] && command -v ccache >/dev/null 2>&1 \

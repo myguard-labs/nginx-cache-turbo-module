@@ -719,14 +719,3 @@ def test_ci_run_id_option_is_validated():
     assert cli("--ci-run-id", "bad id").returncode == ss.EXIT_USAGE
     assert cli("--ci-run-id", "$(x)").returncode == ss.EXIT_USAGE
     assert ss.ci_run_id("12345-2") == "12345-2"
-
-
-def test_workflow_removes_only_this_runs_labelled_containers_even_on_cancel():
-    text = (ROOT / ".github/workflows/stats-scrapers.yml").read_text()
-    assert text.count("${{ github.run_id }}-${{ github.run_attempt }}") == 2
-    assert '--ci-run-id "$STATS_CI_RUN_ID"' in text
-    step = text.split("Remove this run's containers", 1)[1]
-    assert "if: ${{ always() }}" in step.split("run:", 1)[0]
-    assert '--filter "label=myguard.ci-run=${STATS_CI_RUN_ID}"' in step
-    assert "xargs -r docker rm -fv" in step
-    assert "docker ps -aq --filter" in step and "docker ps -a |" not in step

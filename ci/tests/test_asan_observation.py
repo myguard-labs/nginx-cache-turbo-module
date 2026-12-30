@@ -492,16 +492,15 @@ class AsanWorkflowObservation(unittest.TestCase):
         shim.write_text(f"#!{sys.executable}\n" + PROBE)
         shim.chmod(0o700)
         env = dict(os.environ, GITHUB_WORKSPACE=directory, GITHUB_SHA=self.head,
-                   GITHUB_JOB="build" if mode == "debug" else f"asan-{mode}", GITHUB_RUN_ID="1114", GITHUB_RUN_ATTEMPT="2",
-                   RUNNER_NAME="local-control", NGINX_VERSION="test",
-                   TEST_BASE_PORT=str(_free_bands(4) - base.PORT_OFFSETS["origin"]),
+                   GITHUB_JOB="build-test" if mode == "debug" else "asan", GITHUB_RUN_ID="1114", GITHUB_RUN_ATTEMPT="2",
+                   RUNNER_NAME="local-control", SERVER_BINARY=str(binary),
+                   SERVER_MODULE=str(binary.with_name("ngx_http_cache_turbo_module.so")),
+                   TEST_BASE_PORT=str(_free_bands(8) - base.PORT_OFFSETS["origin"]),
                    GITHUB_OUTPUT=str(workspace / "output"),
                    OBS_TEST_TOOLS=str(TOOLS), OBS_TEST_CONTROL=control,
                    PATH=f"{directory}:{os.environ['PATH']}", PYTHONDONTWRITEBYTECODE="1")
         env.pop("CT_ASAN_RUNTIME", None)
-        log = workspace / "ci-hang-artifacts/group-1" / {
-            "single": "runtime-suite-single.log", "multi": "runtime-suite-multiworker.log",
-            "debug": "runtime-suite.log"}[mode]
+        log = workspace / "ci-hang-artifacts/group-1/runtime-suite.log"
         if control == "tee fails":
             log.mkdir(parents=True)
         return env, workspace, log
@@ -515,18 +514,21 @@ class AsanWorkflowObservation(unittest.TestCase):
         jobs = self.jobs
         if mode == "debug":
             jobs = yaml.safe_load((ROOT / ".github/workflows/build-test.yml").read_text())["jobs"]
-        steps = jobs["build" if mode == "debug" else f"asan-{mode}"]["steps"]
-        guard, = [step["run"] for step in steps if step.get("id") == "runtime"]
-        gate, = [step for step in steps if step["name"].startswith("Assert the requested")]
-        self.assertNotIn("if", gate)  # GitHub's default successful-step dependency.
+        steps = jobs["build-test" if mode == "debug" else "asan"]["steps"]
+        guard, = [step for step in steps if step.get("id") == "runtime"]
+        gate, = [step for step in steps if step.get("name", "").startswith("Every group ran")]
+        # The gate has no condition of its own, so it needs a successful run step.
+        self.assertEqual(gate.get("if"), guard.get("if"))
         self.assertEqual(gate["env"]["CT_ASAN_RUNTIME"], "${{ steps.runtime.outputs.observation }}")
-        return guard, gate["run"]
+        commands = guard["run"], gate["run"]
+        # CI has groups for multi only; the wrapper and the observer take both.
+        return tuple(c.replace(" multi ", f" {mode} ") for c in commands)
 
-    def _runtime(self, command, env, workspace, code, guard=0, groups=3):
+    def _runtime(self, command, env, workspace, code, guard=0, groups=8):
         """Run the step: it ends with code, and a guard that ended with guard."""
         result = self._execute(command, env, workspace)
         self.assertEqual(result.returncode, code, result.stdout[-3000:] + result.stderr[-3000:])
-        label = "RUNTIME" if env["GITHUB_JOB"] == "build" else "ASAN"
+        label = "RUNTIME" if env["GITHUB_JOB"] == "build-test" else "ASAN"
         waits = re.findall(rf"{label} GUARD group=\d/{groups} wait=(-?\d+)", result.stdout)
         self.assertEqual(len(waits), groups, result.stdout[-3000:])
         if guard:
@@ -545,7 +547,7 @@ class AsanWorkflowObservation(unittest.TestCase):
                 env, workspace, _ = self._workspace(directory, mode, "success")
                 runtime, gate = self._commands(mode)
                 self._runtime(runtime, env, workspace, 0)
-                self._check_receipt(env, workspace, mode, ROSTER_PR, 3)
+                self._check_receipt(env, workspace, mode, ROSTER_PR, 8)
                 first = json.loads(env["CT_ASAN_RUNTIME"])
                 self.assertNotIn("fixture_gate_wait", first)
                 result = self._execute(gate, env, workspace)
@@ -575,8 +577,8 @@ class AsanWorkflowObservation(unittest.TestCase):
             env, workspace, _ = self._workspace(directory, "debug", "success")
             (workspace / ".build/nginx-test/objs/ngx_http_cache_turbo_module.so").write_bytes(b"m")
             runtime, gate = self._commands("debug")
-            self._runtime(runtime, env, workspace, 0, groups=4)
-            self._check_receipt(env, workspace, "debug", ROSTERS["full"], 4)
+            self._runtime(runtime, env, workspace, 0)
+            self._check_receipt(env, workspace, "debug", ROSTERS["full"], 8)
             result = self._execute(gate, env, workspace)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("RUNTIME OBSERVED ", result.stdout)
@@ -630,18 +632,20 @@ class AsanWorkflowObservation(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertNotIn("ASAN OBSERVED", result.stdout)
 
-    def _tiered(self, command, script, tier):
-        """Select a roster tier on the one call of script in a workflow command."""
-        self.assertEqual(command.count(script), 1, script)
-        return command if tier == "full" else command.replace(script, f"{script} --roster pr")
-
     def _tier_commands(self, mode, observed, child, gated=None):
-        runtime, gate = (re.sub(r"--roster pr[ \t]*(\\\n[ \t]*)?", "", command)
-                         for command in self._commands(mode))
-        self.assertNotIn("--roster", runtime + gate)  # asan.yml carries pr; start untiered
-        runtime = self._tiered(runtime, "ci/tools/ci_asan_observation.py", observed)
-        runtime = self._tiered(runtime, "ci/tools/test_runtime.py", child)
-        return runtime, self._tiered(gate, "ci/tools/ci_asan_observation.py", gated or observed)
+        """The commands of the workflow with another roster. The wrapper gives the child
+        the roster of the observer, so only a pr child of a full observer can differ."""
+        runtime, gate = (command.replace("--roster pr ", "") for command in self._commands(mode))
+        self.assertNotIn("--roster", runtime + gate)
+        select = lambda command, tier: (command if tier == "full" else
+                                        command.replace(f" {mode} ", f" {mode} --roster pr "))
+        runtime = select(runtime, observed)
+        if child != observed:
+            self.assertEqual((observed, child), ("full", "pr"))
+            script = "ci/tools/test_runtime.py"
+            self.assertEqual(runtime.count(script), 1)
+            runtime = runtime.replace(script, f"{script} --roster pr")
+        return runtime, select(gate, gated or observed)
 
     def test_both_modes_complete_each_roster_tier(self):
         for mode in ("single", "multi"):
@@ -661,18 +665,17 @@ class AsanWorkflowObservation(unittest.TestCase):
     def test_both_modes_reject_a_roster_tier_mismatch(self):
         marker = "fixture, roster, runtime or child observation mismatch"
         for mode in ("single", "multi"):
-            for observed, child in (("pr", "full"), ("full", "pr")):
-                with (self.subTest(mode=mode, observed=observed, child=child),
-                      tempfile.TemporaryDirectory() as directory):
-                    env, workspace, _ = self._workspace(directory, mode, "success")
-                    runtime, gate = self._tier_commands(mode, observed, child)
-                    result = self._runtime(runtime, env, workspace, 1)
-                    self.assertIn("ASAN OBSERVATION incomplete: group 1: ASan " + marker,
-                                  result.stderr)
-                    self.assertNotIn("CT_ASAN_RUNTIME", env)
-                    result = self._execute(gate, env, workspace)
-                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                    self.assertNotIn("ASAN OBSERVED", result.stdout)
+            with (self.subTest(mode=mode, observed="full", child="pr"),
+                  tempfile.TemporaryDirectory() as directory):
+                env, workspace, _ = self._workspace(directory, mode, "success")
+                runtime, gate = self._tier_commands(mode, "full", "pr")
+                result = self._runtime(runtime, env, workspace, 1)
+                self.assertIn("ASAN OBSERVATION incomplete: group 1: ASan " + marker,
+                              result.stderr)
+                self.assertNotIn("CT_ASAN_RUNTIME", env)
+                result = self._execute(gate, env, workspace)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertNotIn("ASAN OBSERVED", result.stdout)
             # A full receipt cannot pass a pr gate: the gate re-derives its roster.
             with (self.subTest(mode=mode, observed="full", gated="pr"),
                   tempfile.TemporaryDirectory() as directory):
@@ -1013,15 +1016,15 @@ class FixtureOwners(unittest.TestCase):
             server.observe_ready()
 
     @contextmanager
-    def _nginx_process(self, single, roles=()):
+    def _nginx_process(self, single, roles=(), server="nginx"):
         # A harmless process substitutes for nginx so the fixture observer
         # still exercises real pid files, executable and /proc child ownership.
         hold = """
 import subprocess, sys, time
 children = []
 try:
-    for role in sys.argv[1:]:
-        children.append(subprocess.Popen([f"nginx: {role}", "20"], executable="/bin/sleep"))
+    for title in sys.argv[1:]:
+        children.append(subprocess.Popen([title, "20"], executable="/bin/sleep"))
     # Popen returns during exec, a moment before /proc shows the new title.
     for child in children:
         while child.poll() is None and not open(f"/proc/{child.pid}/cmdline", "rb").read():
@@ -1040,7 +1043,7 @@ finally:
             config.write_text("cache_turbo_test_restore_alloc_fail on;\n")
             ng = base.Nginx(Path(sys.executable), None, root, 0, 0, "", single)
             with subprocess.Popen(
-                [sys.executable, "-c", hold, *roles],
+                [sys.executable, "-c", hold, *(f"{server}: {role}" for role in roles)],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
             ) as process:
                 try:
@@ -1057,6 +1060,15 @@ finally:
             self.assertEqual(len(ng.worker_pids()), 6)  # Legacy reload sees all direct children.
             with mock.patch.object(base.time, "monotonic", side_effect=[0, 5]):
                 self.assertEqual(ng.observe_ready(), ng.process.pid)
+
+    def test_angie_workers_have_a_number(self):
+        for last, ready in (("worker process #1", True),
+                            ("worker process is shutting down #1", False)):
+            with self.subTest(last), \
+                    self._nginx_process(False, ["worker process #1"] * 3 + [last],
+                                        "angie") as (ng, pid_file, _config):
+                pid_file.write_text(str(ng.process.pid))
+                self.assertEqual(ng._observation_worker_count(ng.process.pid), 3 + ready)
 
     def test_nginx_cache_helper_cannot_fill_missing_worker_slot(self):
         roles = ["worker process"] * 3 + ["cache manager process"]

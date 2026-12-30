@@ -157,14 +157,12 @@ unasserted feeder.
 
 `targets.tsv` is the single list of fuzz targets (tab-separated, header row,
 columns `name source corpus dict extract`; `dict` is `-` when none). `build.sh`,
-`run-concurrent.sh` (no-arg default) and the four Deep fuzz partitions read it
+`run-concurrent.sh` (no-arg default) and the four CI Deep parts read it
 through `targets.sh`, so a new target needs one registry row (plus its harness,
-slicer and corpus). Static builds the registered targets on affected PRs.
-Deep lanes split the rows into quarters `a|b|c|d`, each `ceil(n/4)` rows except
-the last: `D-fuzz-a` runs part `a`, `D-fuzz-b` part `b`, `D-compat` runs part
-`c` first, and `D-fuzz-d` runs part `d` only. Every part is at most three
-targets, one `FUZZ_JOBS=3` wave of `fuzz_seconds`, so each lane keeps its
-budget; `ci/tools/test_deep_lanes.py` fails a part that needs a second wave.
+slicer and corpus). A pull request that changes the module builds and replays all of them. CI Deep
+splits the rows into quarters `a|b|c|d`, each `ceil(n/4)` rows except the last,
+one job for each. A part has at most three targets, which fuzz at the same
+time; `ci/tests/test_fuzz_targets_registry.py` fails when a part gets a fourth.
 `targets.sh validate` fails naming the first bad row (missing source, corpus,
 dict or slicer, wrong column count, empty/duplicate name, a name that is not
 `fuzz_` plus lowercase letters, digits or `_`, or a `:` in the corpus or dict
@@ -172,9 +170,8 @@ field, which would break the `name:corpus:dict` spec); line 1 is skipped only
 when it is the complete header. It is covered by
 `ci/tests/test_fuzz_targets_registry.py`.
 
-A registry row is only part of the CI Deep contract. Each Deep fuzz lane's
-"Replay recorded regressions" step runs before timed exploration and calls
-`replay-regressions.sh`. It needs `regressions/<target>/` to hold at least one
+A registry row is only part of the contract. `fuzzing.yml` calls
+`replay-regressions.sh` on pull requests and before timed fuzzing. It needs `regressions/<target>/` to hold at least one
 recorded unit (a file other than `README.md`) that replays clean with
 `./<target> -runs=1`; a missing directory or one holding only `README.md` fails
 the step. Add the directory and a first pin (see `regressions/README.md`) in the
@@ -285,13 +282,10 @@ A crash drops a `crash-*` reproducer; re-run it with
 
 ## CI
 
-On affected PRs, `.github/workflows/static.yml` builds the sanitizer-backed
-fuzz targets and checks absent and empty Cookie headers. Recorded replay and
-timed exploration run in `ci-deep.yml` on its schedule or by manual dispatch.
-The `D-fuzz-a`, `D-fuzz-b`, `D-compat` and `D-fuzz-d` jobs partition the same
-registry, with a default of
-3600 seconds per target. Build & Test and the two ASan/UBSan runtime jobs
-remain PR checks.
+`.github/workflows/fuzzing.yml` builds the targets, checks absent and empty Cookie
+headers, and replays the seeds and past crashes on every pull request that changes the
+module. CI Deep also fuzzes each target, 3600 seconds by default
+(`-f part=fuzz -f fuzz_seconds=N` for one run by hand).
 
 ## Findings
 

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # ci/linter/lint-c.sh -- C static analysis for src/*.[ch].
 #
-# Mirrors .github/workflows/static.yml exactly:
+# Has the thresholds of .github/workflows/security-scanners.yml:
 #   flawfinder  gate at >=4   (below 4 is risky-API grep noise; gating on it
 #                              trains everyone to --no-verify)
 #   semgrep     gate at >=WARNING with immutable pinned C rule URLs
-# plus cppcheck, which CI does not run and which is cheap enough locally.
+# plus cppcheck, which CI runs too.
 #
 # If a threshold moves in that workflow, move it here in the SAME commit --
 # otherwise local-green stops predicting remote-green, which is the only

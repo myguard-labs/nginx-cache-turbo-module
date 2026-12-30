@@ -1,6 +1,6 @@
 # Copyright (C) 2026 Thijs Eilander
 # SPDX-License-Identifier: BSD-2-Clause
-"""Inert compiler controls for the shipped make capture and workflow steps."""
+"""Inert compiler controls for the shipped make capture and compile-database.sh."""
 
 import concurrent.futures
 import json
@@ -12,17 +12,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import yaml
-
 ROOT = Path(__file__).resolve().parents[3]
 RECORDER = ROOT / "ci/tools/record_compile.py"
 BUILD = (ROOT / "ci/tools/ci-build.sh").read_text()
-WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/static.yml").read_text())
-STEPS = [step for job in WORKFLOW["jobs"].values() for step in job.get("steps", [])]
-
-
-def step_run(name):
-    return next(step["run"] for step in STEPS if step.get("name") == name)
 
 
 class CaptureTests(unittest.TestCase):
@@ -132,11 +124,12 @@ class CaptureTests(unittest.TestCase):
         )
         self.assertFalse((self.root / "db.json").exists())
 
-    def prepare_workflow(self):
-        """Use shipped compiler selection, flags, make calls and YAML shell."""
+    def prepare_module(self):
+        """Use the shipped compiler selection, flags, make calls and script."""
         tools = self.root / "ci/tools"
         tools.mkdir(parents=True)
         shutil.copyfile(RECORDER, tools / RECORDER.name)
+        shutil.copy(ROOT / "ci/tools/compile-database.sh", tools)
         source_dir = self.root / "src"
         source_dir.mkdir()
         sources = sorted((ROOT / "src").glob("*.c"))
@@ -189,9 +182,9 @@ class CaptureTests(unittest.TestCase):
             CT_NO_CCACHE="1",
         )
 
-    def run_workflow(self, env):
+    def run_script(self, env):
         return subprocess.run(
-            ["bash", "-c", step_run("Build module and capture the real compile flags")],
+            ["bash", "ci/tools/compile-database.sh"],
             cwd=self.root,
             env=env,
             capture_output=True,
@@ -199,9 +192,9 @@ class CaptureTests(unittest.TestCase):
             check=False,
         )
 
-    def test_workflow_actual_flags_coverage_and_missing_source_control(self):
-        env = self.prepare_workflow()
-        result = self.run_workflow(env)
+    def test_actual_flags_coverage_and_missing_source_control(self):
+        env = self.prepare_module()
+        result = self.run_script(env)
         self.assertEqual(result.returncode, 0, result.stderr)
         db_path = self.root / "compile_commands.json"
         db = json.loads(db_path.read_text())
@@ -212,31 +205,17 @@ class CaptureTests(unittest.TestCase):
             self.assertIn("-DNGX_HTTP_CACHE_TURBO_TEST_FAULTS=1", entry["arguments"])
             self.assertIn("-DNGX_DEBUG_PALLOC=1", entry["arguments"])
             self.assertIn("-O0", entry["arguments"])
-        validator = step_run("Verify compilation database covers src/")
-
-        def validate():
-            return subprocess.run(
-                ["bash", "-c", validator],
-                cwd=self.root,
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-
-        self.assertEqual(validate().returncode, 0)
-        db_path.write_text(json.dumps(db[1:]))
-        red = validate()
+        self.assertIn("all %d sources recorded" % len(db), result.stdout)
+        # A source that make does not compile.
+        (self.root / "src/not_built.c").touch()
+        red = self.run_script(env)
         self.assertNotEqual(red.returncode, 0)
-        self.assertIn("compile_commands.json missing:", red.stderr)
-        print("negative control missing-source: " + red.stderr.strip())
-        db_path.write_text(json.dumps(db))
-        self.assertEqual(validate().returncode, 0)
+        self.assertIn("not recorded: not_built.c", red.stderr)
 
-    def test_workflow_compiler_failure_stops_merge(self):
-        env = self.prepare_workflow()
+    def test_compiler_failure_stops_merge(self):
+        env = self.prepare_module()
         env["COMPILER_STATUS"] = "37"
-        result = self.run_workflow(env)
+        result = self.run_script(env)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.root / "compile_commands.json").exists())
 
