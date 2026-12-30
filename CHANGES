@@ -1,5 +1,9 @@
 Changes with the nginx-cache-turbo-module (unreleased)
 
+    *) Bugfix: when the shared cache still held an expired copy of a page and
+       the origin needed more than about 100 ms, every waiting visitor went to
+       the origin. They now wait for the one request that fetches the page.
+
     *) Bugfix: reading a shared auto-Vary marker now repairs only the local
        cache. A variant store preserves a newer purge generation in memcached.
 
