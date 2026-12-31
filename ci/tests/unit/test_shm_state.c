@@ -1369,6 +1369,8 @@ mk_live_sie_entry(int keyn, int live)
 
     blob = ngx_http_cache_turbo_blob_alloc(&g_zone, CTB5_HDR_LEN, 1, NULL);
     if (blob == NULL) {
+        ngx_rbtree_delete(&g_sh.rbtree, &ctn->node);
+        ngx_slab_free_locked(&g_pool, ctn);
         tests_run++;
         tests_failed++;
         report_error("  ✗ mk_live_sie_entry: blob_alloc failed (fatal)\n"
@@ -1393,6 +1395,48 @@ mk_live_sie_entry(int keyn, int live)
     g_sh.n_entries++;
 
     return ctn;
+}
+
+static void
+test_sie_fixture_cleanup(void)
+{
+    ngx_uint_t live, attempts;
+    int failures;
+
+    zone_reset();
+    live = ngx_test_slab_live;
+    attempts = ngx_test_slab_attempts;
+    failures = tests_failed;
+    ngx_test_slab_budget = 1;
+    CHECK(mk_live_sie_entry(7, 1) == NULL, "fixture: blob allocation must fail");
+    ngx_test_slab_budget = -1;
+    if (tests_failed == failures + 1) {
+        tests_failed--; /* Account for the helper's expected diagnostic. */
+    } else {
+        CHECK(0, "fixture: expected one allocation diagnostic");
+    }
+    CHECK(ngx_test_slab_attempts == attempts + 2,
+          "fixture: node allocation succeeded and blob allocation was attempted");
+    CHECK(g_sh.rbtree.root == g_sh.rbtree.sentinel, "fixture: failed blob leaves empty tree");
+    CHECK(ngx_test_slab_live == live, "fixture: failed blob releases node");
+    REQUIRE(mk_live_sie_entry(7, 1) != NULL, "fixture: successful constructor");
+}
+
+static void
+test_sie_deeper_victim(void)
+{
+    ngx_http_cache_turbo_node_t *tail, *victim;
+
+    zone_reset();
+    tail = mk_live_sie_entry(5, 1);
+    REQUIRE(tail != NULL, "fixture: tail created");
+    victim = mk_live_sie_entry(6, 1);
+    REQUIRE(victim != NULL, "fixture: deeper victim created");
+    victim->sie_spared = 1;
+    g_sh.breaker_state = NGX_HTTP_CACHE_TURBO_BREAKER_OPEN;
+    CHECK(ngx_http_cache_turbo_shm_evict_one(&g_zone) == 1, "deeper victim eviction succeeds");
+    CHECK(find(5) != NULL, "unspared tail survives deeper victim selection");
+    CHECK(find(6) == NULL, "pre-spared deeper victim is evicted");
 }
 
 /* COR-5(b): lru_insert_new() must clear varidx_pending, like sie_spared.
@@ -2414,6 +2458,35 @@ test_hash_crc32_invariant_check(void)
     ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, NULL, mkkey(4), bogus_hash, 60);
     CHECK(g_sh.test_hash_crc32_mismatch == 1,
           "l2_neg_set() constructor did not report hash mismatch");
+}
+
+static void
+test_hash_correct_constructors(void)
+{
+    ngx_http_cache_turbo_node_t *ctn;
+    uint32_t hash;
+    uint64_t owner;
+    u_char body[] = "correct-hash";
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        zone_reset();
+        hash = ngx_crc32_short(mkkey(i), 32);
+        owner = 0;
+        if (i == 0) {
+            CHECK(ngx_http_cache_turbo_shm_count_miss(&g_zone, NULL, mkkey(i), hash, 1, 0) == NGX_OK, "correct hash count_miss");
+        } else if (i == 1) {
+            CHECK(ngx_http_cache_turbo_shm_claim(&g_zone, NULL, mkkey(i), hash, 5, &owner) == NGX_HTTP_CACHE_TURBO_CLAIM_WINNER, "correct hash claim");
+        } else if (i == 2) {
+            CHECK(ngx_http_cache_turbo_shm_store_locked(&g_zone, NULL, mkkey(i), hash, body, sizeof(body), 60, 0, 0, NULL, NULL, 1) == NGX_OK, "correct hash store");
+        } else {
+            ngx_http_cache_turbo_shm_l2_neg_set(&g_zone, NULL, mkkey(i), hash, 60);
+        }
+        CHECK(g_sh.test_hash_crc32_mismatch == 0, "correct hash leaves mismatch counter unchanged");
+        ctn = find(i);
+        REQUIRE(ctn != NULL, "correct hash constructor created node");
+        CHECK(ctn->hash_crc32 == hash, "correct hash constructor stores hash");
+    }
 }
 
 /* A page that was made at another place counts as absent for claim_place(),
@@ -9927,6 +10000,15 @@ main(void)
     memset(&g_sh, 0, sizeof(g_sh));
     zone_reset();
 
+    if (getenv("CT_SHM_FIXTURE_ONLY") != NULL) {
+        const char *selected = getenv("CT_SHM_FIXTURE_ONLY");
+        if (strcmp(selected, "cleanup") == 0) test_sie_fixture_cleanup();
+        else if (strcmp(selected, "eviction") == 0) test_sie_deeper_victim();
+        else if (strcmp(selected, "hash") == 0) test_hash_correct_constructors();
+        else { tests_failed++; report_error("unknown CT_SHM_FIXTURE_ONLY value\n"); }
+        goto finished;
+    }
+
     if (getenv("CT_ADMISSION_FAIL_OPEN_ONLY") != NULL) {
         test_p4_1b_fails_open_three_ways();
         goto finished;
@@ -9978,6 +10060,8 @@ main(void)
     test_purge_all_zero_snapshot_detects_queue_skew();
     test_purge_all_snapshot_bounds_concurrent_refill();
     test_lru_insert_new_clears_bitfield_unit();
+    test_sie_fixture_cleanup();
+    test_sie_deeper_victim();
     test_evict_blind_second_chance_unit();
     test_evict_blind_expired_sie_no_spare();
     test_evict_blind_insert_new_zeroes_spared_bit();
@@ -9995,6 +10079,7 @@ main(void)
     test_count_miss_window_restarts();
     test_count_miss_window_with_l2_memo();
     test_hash_crc32_invariant_check();
+    test_hash_correct_constructors();
     test_resolve_miss_merged();
     test_c4_crc32_collision_separates_on_widened_key();
     test_l2_neg_never_on_entry();
