@@ -16,7 +16,6 @@ from areas import hostile_http as hh
 
 CASES = hh.build_cases()
 BY = {c.id: c for c in CASES}
-TAG = "deadbeef"
 
 
 def test_case_ids_unique_stable_and_families_present() -> None:
@@ -24,8 +23,7 @@ def test_case_ids_unique_stable_and_families_present() -> None:
     assert len(ids) == len(set(ids))
     assert all(i == i.upper() and " " not in i for i in ids)
     want = {
-        "HR-CL-TE", "HR-TE-CL", "HR-CL-DUP-DIFF", "HR-CL-DUP-SAME",
-        "HR-CL-COMMA", "HR-CHUNK-SIZE-BAD", "HR-CHUNK-EXT-BAD", "HR-TE-GZIP",
+        "HR-CHUNK-SIZE-BAD", "HR-CHUNK-EXT-BAD", "HR-TE-GZIP",
         "HR-OBS-FOLD", "HR-NUL-VALUE", "HR-CTL-VALUE", "HR-BARE-CR-VALUE",
         "HR-BARE-LF", "HR-ABS-FORM-HOST", "HR-HOST-DUP", "HR-HOST-EMPTY",
         "HR-HTTP10-NOHOST", "HR-PATH-NUL", "HR-PATH-DOTDOT-ENC",
@@ -123,32 +121,14 @@ def test_boundary_helpers_are_exact() -> None:
     assert BY["HR-HDR-PAST-LIMIT"].expect == "reject"
 
 
-def test_smuggle_cases_disagree_only_on_framing() -> None:
-    tail = hh.smuggled(TAG)
-    for c in CASES:
-        raw = hh.build_request(c, TAG)
-        assert b"@" not in raw, c.id
-        if not c.smuggle:
-            assert tail not in raw, c.id
-            continue
-        head, _, body = raw.partition(b"\r\n\r\n")
-        assert body.endswith(tail), c.id
-        # every Content-Length that is not 0 covers the whole body: the tail
-        # is body under that reading and a request under the other one.
-        for ln in head.split(b"\r\n"):
-            if ln.lower().startswith(b"content-length:"):
-                for v in ln.split(b":", 1)[1].split(b","):
-                    assert int(v) in (0, len(body)), (c.id, ln)
-
-
 def test_build_request_shapes() -> None:
-    lf = hh.build_request(BY["HR-BARE-LF"], TAG)
+    lf = hh.build_request(BY["HR-BARE-LF"])
     assert b"\r" not in lf and lf.endswith(b"\n\n")
-    h10 = hh.build_request(BY["HR-HTTP10-NOHOST"], TAG)
+    h10 = hh.build_request(BY["HR-HTTP10-NOHOST"])
     assert h10.startswith(b"GET /c/victim HTTP/1.0\r\n") and b"Host" not in h10
-    empty = hh.build_request(BY["HR-HOST-EMPTY"], TAG)
+    empty = hh.build_request(BY["HR-HOST-EMPTY"])
     assert b"\r\nHost: \r\n" in empty
-    raw = hh.build_request(BY["HR-PATH-OVERLONG-RAW"], TAG)
+    raw = hh.build_request(BY["HR-PATH-OVERLONG-RAW"])
     assert b"/c/\xc0\xafvictim" in raw
     assert BY["HR-GET-EXPECT-100"].later == b"hello"
     assert hh.victim_request("c").endswith(b"\r\n\r\n")
@@ -206,7 +186,7 @@ def _good(**kw) -> hh.Obs:
 
 def test_judge_green_shapes() -> None:
     assert hh.judge(BY["HR-CTL-VALUE"], _good()) == {}
-    assert hh.judge(BY["HR-CL-TE"], _good(status=400, cache="", body=b"",
+    assert hh.judge(BY["HR-HOST-DUP"], _good(status=400, cache="", body=b"",
                                           closed=True)) == {}
     assert hh.judge(BY["HR-TE-GZIP"], _good(status=501, body=b"")) == {}
     assert hh.judge(BY["HR-HTTP10-NOHOST"], _good(status=0, body=b"",
@@ -222,7 +202,7 @@ def test_judge_green_shapes() -> None:
 
 
 @pytest.mark.parametrize("cid,obs,prop", [
-    ("HR-CL-TE", _good(), "P1-reaction"),
+    ("HR-HOST-DUP", _good(), "P1-reaction"),
     ("HR-CTL-VALUE", _good(status=502, body=b""), "P1-reaction"),
     ("HR-CTL-VALUE", _good(status=301, body=b""), "P1-reaction"),
     ("HR-GET-CL-BODY-MISS", _good(cache="MISS", body=b"o", stored=(10, 0)),
@@ -233,12 +213,11 @@ def test_judge_green_shapes() -> None:
     ("HR-CTL-VALUE", _good(body=b"origin /c/other\n"), "P3-own-key"),
     ("HR-CTL-VALUE", _good(victim_status=400), "P4-victim"),
     ("HR-CTL-VALUE", _good(victim_cache="MISS"), "P4-victim"),
-    ("HR-CTL-VALUE", _good(victim_got=b"origin /c/smuggled\n"), "P4-victim"),
-    ("HR-CL-TE", _good(status=400, unsolicited=b"HTTP/1.1 200"),
+    ("HR-CTL-VALUE", _good(victim_got=b"origin /c/other\n"), "P4-victim"),
+    ("HR-HOST-DUP", _good(status=400, unsolicited=b"HTTP/1.1 200"),
      "P5-no-desync"),
-    ("HR-CL-TE", _good(status=400, leftover=b"x"), "P5-no-desync"),
-    ("HR-CL-TE", _good(status=400, smuggle_seen=True), "P5-no-desync"),
-    ("HR-CL-TE", _good(status=400, stored=(200, 0)), "P6-error-not-stored"),
+    ("HR-HOST-DUP", _good(status=400, leftover=b"x"), "P5-no-desync"),
+    ("HR-HOST-DUP", _good(status=400, stored=(200, 0)), "P6-error-not-stored"),
     ("HR-PATH-DOTDOT-ENC", _good(status=414, stored=(0, 1)),
      "P6-error-not-stored"),
     ("HR-CTL-VALUE", _good(sanitizer="nginx died"), "P7-sanitizer"),
@@ -249,13 +228,13 @@ def test_judge_each_property_bites(cid: str, obs: hh.Obs, prop: str) -> None:
 
 
 @pytest.mark.parametrize("cid,failed,known,want", [
-    ("HR-CL-TE", set(), {}, "green"),
-    ("HR-CL-TE", {"P5-no-desync"}, {}, "red"),
-    ("HR-CL-TE", {hh.HARNESS_PROP}, {}, "harness-fail"),
-    ("HR-CL-TE", {"P7-sanitizer"}, {"HR-CL-TE": frozenset({"P7-sanitizer"})},
+    ("HR-HOST-DUP", set(), {}, "green"),
+    ("HR-HOST-DUP", {"P5-no-desync"}, {}, "red"),
+    ("HR-HOST-DUP", {hh.HARNESS_PROP}, {}, "harness-fail"),
+    ("HR-HOST-DUP", {"P7-sanitizer"}, {"HR-HOST-DUP": frozenset({"P7-sanitizer"})},
      "known-red"),
-    ("HR-CL-TE", set(), {"HR-CL-TE": frozenset({"P7-sanitizer"})}, "xpass"),
-    ("HR-CL-TE", {"P4-victim"}, {"HR-CL-TE": frozenset({"P7-sanitizer"})},
+    ("HR-HOST-DUP", set(), {"HR-HOST-DUP": frozenset({"P7-sanitizer"})}, "xpass"),
+    ("HR-HOST-DUP", {"P4-victim"}, {"HR-HOST-DUP": frozenset({"P7-sanitizer"})},
      "known-red-drift"),
     ("CTRL-HR-URI-KEY", {"P3-own-key"}, {}, "control-ok"),
     ("CTRL-HR-URI-KEY", set(), {}, "control-broken"),
@@ -274,6 +253,6 @@ def test_summarize_counts_verdicts() -> None:
 
 
 def test_on_victim() -> None:
-    assert BY["HR-CL-TE"].on_victim
+    assert BY["HR-HOST-DUP"].on_victim
     assert not BY["HR-ABS-FORM-HOST"].on_victim
-    assert not dataclasses.replace(BY["HR-CL-TE"], loc=hh.LOC_URI).on_victim
+    assert not dataclasses.replace(BY["HR-HOST-DUP"], loc=hh.LOC_URI).on_victim

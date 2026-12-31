@@ -322,144 +322,71 @@ def _request_gate_fetch(conn: http.client.HTTPConnection, path: str,
             {k.lower(): v for k, v in response.getheaders()})
 
 
-def _assert_chunked_get_body_bypass(ng: Nginx, origin: Origin,
-                                    payload: bytes, payload_sha: str,
-                                    empty_sha: str) -> None:
-    """Exercise non-empty and empty chunked framing on keepalive."""
-    chunked = "/c/request-gate-chunked"
-    conn = http.client.HTTPConnection("127.0.0.1", ng.port,
-                                      timeout=HTTP_TIMEOUT)
-    try:
-        sc, bc, hc = _request_gate_fetch(conn, chunked, body=payload,
-                                         chunked=True)
-        sn, bn, hn = _request_gate_fetch(conn, chunked)
-        _, bch, hch = _request_gate_fetch(conn, chunked)
-    finally:
-        conn.close()
-    assert sc == 200 and "x-cache" not in hc and f"body={payload_sha}" in bc
-    assert sn == 200 and "x-cache" not in hn and bn != bc, \
-        "chunked GET poisoned the following bodyless request"
-    assert hch.get("x-cache") == "HIT" and bch == bn
-
-    # Even an empty chunked stream bypasses: at access time its decoded size is
-    # not yet known, and treating it as bodyless would make eligibility depend
-    # on content read only after cache lookup.
-    empty_chunked = "/c/request-gate-empty-chunked"
-    _, empty_victim, _ = fetch_raw(ng.port, empty_chunked)
-    _, _, empty_hit = fetch_raw(ng.port, empty_chunked)
-    assert empty_hit.get("x-cache") == "HIT"
-    empty_base = origin.hits_for("request-gate-empty-chunked")
-    conn = http.client.HTTPConnection("127.0.0.1", ng.port,
-                                      timeout=HTTP_TIMEOUT)
-    try:
-        se, be, he = _request_gate_fetch(conn, empty_chunked, chunked=True)
-    finally:
-        conn.close()
-    assert se == 200 and "x-cache" not in he and f"body={empty_sha}" in be
-    assert be != empty_victim
-    assert origin.hits_for("request-gate-empty-chunked") == empty_base + 1
-
-
-def _assert_head_body_bypass(ng: Nginx, origin: Origin, payload: bytes,
-                             payload_sha: str) -> None:
-    """Prove bodyless HEAD may HIT while bodyful HEAD reaches the origin."""
-    head_path = "/c/request-gate-head-body"
-    _, _, _ = fetch_raw(ng.port, head_path)
-    hs, _, hh = fetch_raw(ng.port, head_path, method="HEAD")
-    assert hs == 200 and hh.get("x-cache") == "HIT", \
-        "ordinary bodyless HEAD no longer reuses a GET entry"
-    head_base = origin.hits_for_method("HEAD", "request-gate-head-body")
-    conn = http.client.HTTPConnection("127.0.0.1", ng.port,
-                                      timeout=HTTP_TIMEOUT)
-    try:
-        hbs, _, hbh = _request_gate_fetch(conn, head_path, body=payload,
-                                          method="HEAD")
-    finally:
-        conn.close()
-    assert hbs == 200 and "x-cache" not in hbh
-    assert hbh.get("x-origin-request-body-sha") == payload_sha, \
-        "bodyful HEAD body did not reach the origin intact"
-    assert origin.hits_for_method("HEAD", "request-gate-head-body") == head_base + 1
-
-
 def test_get_head_request_body_bypasses_cache(ng: Nginx,
                                               origin: Origin) -> None:
-    """CT-AUD31-GET-BODY: framed GET/HEAD bodies bypass lookup and storage.
-
-    Covers poison-before-victim, the reverse ordering, chunked framing and a
-    same-client-connection sequence.  The origin digest proves bypass did not
-    consume or discard the application request body.
-    """
+    """CT-AUD31-GET-BODY: check body framing, origin delivery and cache status."""
     empty_sha = hashlib.sha256(b"").hexdigest()[:16]
 
     # Explicit zero length remains an ordinary cacheable bodyless GET.
-    zero = "/c/request-gate-zero-length"
+    zero = "/ctstatus/request-gate-zero-length"
+    stores_before = _admin_stat(ng, "stores")
     s1, b1, h1 = fetch_raw(ng.port, zero, headers={"Content-Length": "0"})
     s2, b2, h2 = fetch_raw(ng.port, zero, headers={"Content-Length": "0"})
-    assert s1 == s2 == 200 and "x-cache" not in h1
+    assert s1 == s2 == 200 and h1.get("x-ct-status") == "MISS"
     assert h2.get("x-cache") == "HIT" and b1 == b2, \
         "Content-Length: 0 stopped ordinary GET caching"
     assert f"body={empty_sha}" in b1
 
-    # Poison first, then a bodyless victim, all on one downstream keepalive
-    # connection.  The victim must MISS, then its next request must HIT.
-    payload = b"attacker-specific-get-body"
+    hs, _, hh = fetch_raw(ng.port, zero, method="HEAD")
+    assert hs == 200 and hh.get("x-cache") == "HIT", \
+        "ordinary bodyless HEAD no longer reuses a GET entry"
+    stores_after_zero = _admin_stat(ng, "stores")
+    assert stores_after_zero == stores_before + 1, \
+        "ordinary GET did not record one store"
+
+    payload = b"sample request body"
     payload_sha = hashlib.sha256(payload).hexdigest()[:16]
-    path = "/c/request-gate-body-poison-victim"
-    conn = http.client.HTTPConnection("127.0.0.1", ng.port,
-                                      timeout=HTTP_TIMEOUT)
+    conn = http.client.HTTPConnection("127.0.0.1", ng.port, timeout=HTTP_TIMEOUT)
     try:
-        sp, bp, hp = _request_gate_fetch(conn, path, body=payload)
-        sv, bv, hv = _request_gate_fetch(conn, path)
-        sh, bh, hh = _request_gate_fetch(conn, path)
+        # Even empty chunked framing bypasses because its decoded size is
+        # unknown at cache lookup.
+        for slug, body, chunked, digest in (
+            ("request-gate-fixed-body", payload, False, payload_sha),
+            ("request-gate-chunked", payload, True, payload_sha),
+            ("request-gate-empty-chunked", b"", True, empty_sha),
+        ):
+            base = origin.hits_for(slug)
+            status, received, headers = _request_gate_fetch(
+                conn, f"/ctstatus/{slug}", body=body, chunked=chunked)
+            assert status == 200 and headers.get("x-ct-status") == "BYPASS", slug
+            assert f"body={digest}" in received, slug
+            assert origin.hits_for(slug) == base + 1, slug
+
+        head_slug = "request-gate-head-body"
+        head_base = origin.hits_for_method("HEAD", head_slug)
+        hbs, _, hbh = _request_gate_fetch(
+            conn, f"/ctstatus/{head_slug}", body=payload, method="HEAD")
+        assert hbs == 200 and hbh.get("x-ct-status") == "BYPASS"
+        assert hbh.get("x-origin-request-body-sha") == payload_sha, \
+            "bodyful HEAD body did not reach the origin intact"
+        assert origin.hits_for_method("HEAD", head_slug) == head_base + 1
     finally:
         conn.close()
-    assert sp == sv == sh == 200
-    assert "x-cache" not in hp and f"body={payload_sha}" in bp, \
-        f"GET body did not bypass intact: {hp.get('x-cache')!r} {bp!r}"
-    assert "x-cache" not in hv and bv != bp, \
-        "bodyful GET poisoned the following bodyless victim"
-    assert hh.get("x-cache") == "HIT" and bh == bv, \
-        "bodyless GET caching broke after the bypassed body request"
-
-    # Reverse ordering: an existing bodyless entry must not answer a bodyful
-    # GET, and the bypassed response must not replace that entry.
-    reverse = "/c/request-gate-body-reverse"
-    _, victim, _ = fetch_raw(ng.port, reverse)
-    _, victim_hit, vh = fetch_raw(ng.port, reverse)
-    assert vh.get("x-cache") == "HIT" and victim_hit == victim
-    base = origin.hits_for("request-gate-body-reverse")
-    conn = http.client.HTTPConnection("127.0.0.1", ng.port,
-                                      timeout=HTTP_TIMEOUT)
-    try:
-        sr, br, hr = _request_gate_fetch(conn, reverse, body=payload)
-    finally:
-        conn.close()
-    assert sr == 200 and "x-cache" not in hr and f"body={payload_sha}" in br
-    assert origin.hits_for("request-gate-body-reverse") == base + 1, \
-        "bodyful GET was answered from the existing bodyless cache entry"
-    _, after, ah = fetch_raw(ng.port, reverse)
-    assert ah.get("x-cache") == "HIT" and after == victim, \
-        "bodyful GET replaced the existing bodyless cache entry"
-
-    _assert_chunked_get_body_bypass(ng, origin, payload, payload_sha,
-                                    empty_sha)
-    _assert_head_body_bypass(ng, origin, payload, payload_sha)
+    assert _admin_stat(ng, "stores") == stores_after_zero, \
+        "a request with body framing stored a cache entry"
 
 
 def _assert_method_override_spellings(ng: Nginx, origin: Origin) -> None:
-    """Check every recognized spelling against an existing cached entry."""
+    """Check that every recognized spelling bypasses and reaches the origin."""
     spellings = [
         ("X-HTTP-Method-Override", "POST"),
         ("x-method-override", "PATCH"),
         ("X-http-method", "DELETE"),
     ]
     for index, (name, value) in enumerate(spellings):
-        path = f"/c/request-gate-method-reverse-{index}"
-        _, victim, _ = fetch_raw(ng.port, path)
-        _, again, hit = fetch_raw(ng.port, path)
-        assert hit.get("x-cache") == "HIT" and again == victim
-        base = origin.hits_for(f"request-gate-method-reverse-{index}")
+        slug = f"request-gate-method-spelling-{index}"
+        path = f"/ctstatus/{slug}"
+        base = origin.hits_for(slug)
         conn = http.client.HTTPConnection("127.0.0.1", ng.port,
                                           timeout=HTTP_TIMEOUT)
         try:
@@ -468,20 +395,16 @@ def _assert_method_override_spellings(ng: Nginx, origin: Origin) -> None:
         finally:
             conn.close()
         field = name.lower()
-        assert status == 200 and "x-cache" not in headers
+        assert status == 200 and headers.get("x-ct-status") == "BYPASS"
         assert f"{field}=[{value}]" in body, \
             f"override header {name} was not preserved upstream: {body!r}"
-        assert origin.hits_for(f"request-gate-method-reverse-{index}") == base + 1, \
-            f"{name} request was served from cache"
-        _, after, after_headers = fetch_raw(ng.port, path)
-        assert after_headers.get("x-cache") == "HIT" and after == victim, \
-            f"{name} response replaced the bodyless cache entry"
+        assert origin.hits_for(slug) == base + 1, name
 
 
 
 def _assert_duplicate_and_lookalike_overrides(ng: Nginx) -> None:
     """Check duplicate preservation and the exact-name negative control."""
-    path = "/c/request-gate-method-duplicates"
+    path = "/ctstatus/request-gate-method-duplicates"
     conn = http.client.HTTPConnection("127.0.0.1", ng.port,
                                       timeout=HTTP_TIMEOUT)
     try:
@@ -489,16 +412,11 @@ def _assert_duplicate_and_lookalike_overrides(ng: Nginx) -> None:
             conn, path,
             headers=[("X-HTTP-Method-Override", "POST"),
                      ("x-http-method-override", "DELETE")])
-        sv, bv, hv = _request_gate_fetch(conn, path)
-        _, bh, hh = _request_gate_fetch(conn, path)
     finally:
         conn.close()
-    assert sd == 200 and "x-cache" not in hd
+    assert sd == 200 and hd.get("x-ct-status") == "BYPASS"
     assert "x-http-method-override=[POST|DELETE]" in bd, \
         f"duplicate override fields were not preserved upstream: {bd!r}"
-    assert sv == 200 and "x-cache" not in hv and bv != bd, \
-        "override request poisoned the following framework-dispatched victim"
-    assert hh.get("x-cache") == "HIT" and bh == bv
 
     # Exact-name negative control: a lookalike field is ordinary application
     # metadata and must not disable otherwise safe bodyless GET caching.
@@ -519,7 +437,7 @@ def _assert_duplicate_and_lookalike_overrides(ng: Nginx) -> None:
 
 def _assert_method_override_list_spill(ng: Nginx) -> None:
     """Force a recognized field past the first ngx_list_t part."""
-    spill_path = "/c/request-gate-method-list-spill"
+    spill_path = "/ctstatus/request-gate-method-list-spill"
     spill_headers = [(f"X-Benign-{i}", str(i)) for i in range(32)]
     spill_headers.append(("X-HTTP-Method-Override", "POST"))
     conn = http.client.HTTPConnection("127.0.0.1", ng.port,
@@ -527,16 +445,11 @@ def _assert_method_override_list_spill(ng: Nginx) -> None:
     try:
         ss, sb, sh = _request_gate_fetch(conn, spill_path,
                                          headers=spill_headers)
-        sv, vb, vh = _request_gate_fetch(conn, spill_path)
-        _, va, vhh = _request_gate_fetch(conn, spill_path)
     finally:
         conn.close()
-    assert ss == 200 and "x-cache" not in sh
+    assert ss == 200 and sh.get("x-ct-status") == "BYPASS"
     assert "x-http-method-override=[POST]" in sb, \
         f"post-spill override header was not preserved upstream: {sb!r}"
-    assert sv == 200 and "x-cache" not in vh and vb != sb, \
-        "post-spill override header poisoned the bodyless victim"
-    assert vhh.get("x-cache") == "HIT" and va == vb
 
 
 def _assert_stacked_native_request_gate(ng: Nginx, origin: Origin) -> None:

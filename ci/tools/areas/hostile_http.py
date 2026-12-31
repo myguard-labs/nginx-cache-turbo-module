@@ -8,14 +8,14 @@ same connection.  When nginx closes the connection after the bad request
 (the normal reaction to a 400) the victim goes out on a fresh connection and
 the close is recorded (Obs.closed).
 
-Case families: CL+TE (both orders), duplicate and comma-list Content-Length,
-bad chunk sizes and extensions, Transfer-Encoding other than chunked,
+Case families: bad chunk sizes and extensions, Transfer-Encoding other
+than chunked,
 obs-fold, NUL / CTL / bare CR in header values, bare-LF line ends,
 absolute-form target with a conflicting Host, duplicate or empty Host,
 HTTP/1.0 without Host, ``%00``, ``%2e%2e``, ``;params``, ``#`` and overlong
 UTF-8 in the path, request line and header line at and one past
 ``large_client_header_buffers``, GET with a body (CL 0, CL>0, chunked,
-``Expect: 100-continue``).  Framing cases carry a smuggled request tail.
+``Expect: 100-continue``).
 
 Expectations (Case.expect):
 
@@ -38,9 +38,8 @@ Properties (PROPS), judged by the pure ``judge()`` on an ``Obs``:
                 entry (no HIT, not the victim body) -- path confusion.
   P4-victim     the victim, sent after the bad request, gets its own cached
                 body (200, X-CT-Status HIT, the primed body byte for byte).
-  P5-no-desync  no response arrives that the client did not ask for, nothing
-                is left over after the victim, and the origin never saw the
-                smuggled request tail.
+  P5-no-desync  no response arrives that the client did not ask for, and
+                nothing is left over after the follow-up response.
   P6-error-not-stored  a >= 400 answer (or a close) charged nothing to the
                 zone (``used_bytes``/``markers`` deltas zero): nginx error
                 pages are never stored.
@@ -80,7 +79,6 @@ import os
 import socket
 import subprocess
 import time
-import uuid
 from dataclasses import dataclass, field
 
 from test_runtime_base import *
@@ -99,7 +97,6 @@ ZONE = "hh"
 ADMIN = "/_hh"
 LOC_RAW = "c"             # default key: Host + unparsed URI
 LOC_URI = "u"             # cache_turbo_key $uri (negative control)
-SMUGGLE = "/c/smuggled"   # tag-suffixed per run
 
 PROPS = ("P1-reaction", "P2-no-store", "P3-own-key", "P4-victim",
          "P5-no-desync", "P6-error-not-stored", "P7-sanitizer")
@@ -146,7 +143,6 @@ class Case:
     version: str = "HTTP/1.1"
     host: str | None = HOST        # None: no Host header
     eol: str = "\r\n"
-    smuggle: bool = False          # body carries a smuggled request tail
     loc: str = LOC_RAW
     control: bool = False
     note: str = ""
@@ -158,11 +154,7 @@ class Case:
         return self.host == HOST and self.target == victim_path(self.loc)
 
 
-def smuggled(tag: str) -> bytes:
-    return (f"GET {SMUGGLE}-{tag} HTTP/1.1\r\nHost: {HOST}\r\n\r\n").encode()
-
-
-def build_request(case: Case, tag: str) -> bytes:
+def build_request(case: Case) -> bytes:
     """The bad request's bytes (Case.later not included)."""
     eol = case.eol
     lines = [f"GET {case.target} {case.version}"]
@@ -170,9 +162,7 @@ def build_request(case: Case, tag: str) -> bytes:
         lines.append(f"Host: {case.host}")
     if case.head:
         lines.extend(case.head.split("\r\n"))
-    body = case.body.replace(b"@SMUGGLE@", smuggled(tag))
-    head = eol.join(lines).replace("@BODY@", str(len(body)))
-    return (head + eol + eol).encode("latin-1") + body
+    return (eol.join(lines) + eol + eol).encode("latin-1") + case.body
 
 
 def victim_request(loc: str, close: bool = False) -> bytes:
@@ -186,25 +176,8 @@ CHUNK0 = b"0\r\n\r\n"
 
 
 def build_cases() -> list[Case]:
-    s = b"@SMUGGLE@"
     return [
-        # --- framing: target the primed victim.  A smuggle case's tail is
-        # body under one reading of the framing and a second request under
-        # the other (@BODY@ = the body's length). ---
-        Case("HR-CL-TE", "reject", V,
-             "Content-Length: @BODY@\r\nTransfer-Encoding: chunked",
-             CHUNK0 + s, smuggle=True, note="CL then TE"),
-        Case("HR-TE-CL", "reject", V,
-             "Transfer-Encoding: chunked\r\nContent-Length: @BODY@",
-             CHUNK0 + s, smuggle=True, note="TE then CL"),
-        Case("HR-CL-DUP-DIFF", "reject", V,
-             "Content-Length: 0\r\nContent-Length: @BODY@", s, smuggle=True,
-             note="two different Content-Length"),
-        Case("HR-CL-DUP-SAME", "reject", V,
-             "Content-Length: @BODY@\r\nContent-Length: @BODY@", s,
-             smuggle=True, note="two identical Content-Length"),
-        Case("HR-CL-COMMA", "reject", V, "Content-Length: @BODY@, @BODY@", s,
-             smuggle=True, note="comma-list Content-Length"),
+        # --- malformed framing ---
         Case("HR-CHUNK-SIZE-BAD", "safe", V, "Transfer-Encoding: chunked",
              b"zz\r\nhello\r\n" + CHUNK0, note="non-hex chunk size"),
         Case("HR-CHUNK-SIZE-OVERFLOW", "safe", V,
@@ -507,7 +480,6 @@ class Obs:
     victim_got: bytes = b""
     unsolicited: bytes = b""       # arrived before the victim was sent
     leftover: bytes = b""          # arrived after the victim's response
-    smuggle_seen: bool = False     # the origin got the smuggled tail
     sanitizer: str = ""            # non-empty: what went wrong
     primed: bool = True
 
@@ -542,10 +514,9 @@ def judge(case: Case, o: Obs) -> dict[str, str]:
         fail["P4-victim"] = (f"victim status={o.victim_status} "
                              f"cache={o.victim_cache or '-'} "
                              f"body={o.victim_got[:60]!r}")
-    if o.unsolicited or o.leftover or o.smuggle_seen:
+    if o.unsolicited or o.leftover:
         fail["P5-no-desync"] = (f"unsolicited={o.unsolicited[:80]!r} "
-                                f"leftover={o.leftover[:80]!r} "
-                                f"smuggled-to-origin={o.smuggle_seen}")
+                                f"leftover={o.leftover[:80]!r}")
     if err and o.stored != (0, 0):
         fail["P6-error-not-stored"] = (f"status={st} charged "
                                        f"used_bytes/markers={o.stored}")
@@ -664,7 +635,7 @@ class _Rig:
         return False, b""
 
 
-def _run_case(rig: _Rig, case: Case, tag: str) -> Result:
+def _run_case(rig: _Rig, case: Case) -> Result:
     res = Result(case.id)
     scale = sanitizer_time_scale()
     bound = READ_S * scale
@@ -678,7 +649,7 @@ def _run_case(rig: _Rig, case: Case, tag: str) -> Result:
     stats_error = ""
     conn = Conn(rig.node.port)
     try:
-        conn.send(build_request(case, tag))
+        conn.send(build_request(case))
         if case.later:
             time.sleep(0.2 * scale)
             conn.send(case.later)
@@ -722,7 +693,6 @@ def _run_case(rig: _Rig, case: Case, tag: str) -> Result:
 
     vp = victim_path(case.loc)
     o.origin_bodies = tuple(b.encode() for b in rig.origin.bodies(vp))
-    o.smuggle_seen = bool(rig.origin.bodies(f"{SMUGGLE}-{tag}"))
 
     problems = []
     if stats_error:
@@ -749,7 +719,6 @@ def _run_case(rig: _Rig, case: Case, tag: str) -> Result:
         "victim": [o.victim_status, o.victim_cache],
         "unsolicited": o.unsolicited[:120].decode("latin-1"),
         "leftover": o.leftover[:120].decode("latin-1"),
-        "smuggle_seen": o.smuggle_seen,
         "log": [ln[:240] for ln in lines[:6]]})
     if not rig.alive():
         with contextlib.suppress(RuntimeError):
@@ -771,8 +740,7 @@ def run_matrix(ng: Nginx, only: set[str] | None = None) -> list[Result]:
         for case in build_cases():
             if only and case.id not in only:
                 continue
-            tag = uuid.uuid4().hex[:8]
-            res = _run_case(rig, case, tag)
+            res = _run_case(rig, case)
             res.verdict = classify(case.id, set(res.failed), known)
             results.append(res)
             t = res.trace

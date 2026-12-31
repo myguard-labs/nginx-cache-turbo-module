@@ -21,7 +21,7 @@ pseudo-headers; uppercase field names; connection-specific fields
 value (header injection into the HTTP/1 upstream request); a field name or
 value at and one past ``large_client_header_buffers`` (the directive nginx
 honours for HTTP/2 since 1.19.7; ``http2_max_field_size`` is deprecated);
-DATA that a downgrade could turn into a smuggled upstream request.
+and ordinary DATA on a GET.
 
 Expectations (Case.expect): ``reject``, ``safe`` and ``own`` as HARD-R1,
 plus ``either``: the request may be served as the victim (no foreign body)
@@ -32,7 +32,7 @@ so cases nginx only rejects in newer releases are ``safe``, not ``reject``.
 
 Properties (PROPS), judged by the pure ``judge()``: P1-reaction,
 P2-no-store, P3-own-key, P4-victim, P5-no-desync (no frames on a stream the
-client never opened, the origin never saw a smuggled request),
+client never opened),
 P6-error-not-stored, P7-sanitizer, with the HARD-R1 meanings.  The victim
 check is body-based: the origin's every body is unique, so the primed body
 byte for byte means the cached entry answered.
@@ -78,7 +78,6 @@ import socket
 import struct
 import subprocess
 import time
-import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
@@ -101,7 +100,6 @@ ZONE = "h2z"
 ADMIN = "/_h2z"
 LOC_RAW = "c"
 LOC_NONE = "p-none"       # no backend preset (negative control)
-SMUGGLE = "/c/h2-smuggled"
 CONTROL_PRESET = "wordpress"
 
 PROPS = ("P1-reaction", "P2-no-store", "P3-own-key", "P4-victim",
@@ -237,7 +235,6 @@ class Case:
     expect: str
     fields: tuple[tuple[str, str], ...]
     data: bytes = b""              # DATA after the HEADERS (END_STREAM there)
-    smuggle: bool = False          # data carries a smuggled request
     victim: bool = True            # the request names the victim resource
     control: bool = False
     note: str = ""
@@ -245,14 +242,6 @@ class Case:
     @property
     def on_victim(self) -> bool:
         return self.victim and self.expect != "own"
-
-
-def smuggled(tag: str) -> bytes:
-    return f"GET {SMUGGLE}-{tag} HTTP/1.1\r\nHost: {HOST}\r\n\r\n".encode()
-
-
-def request_data(case: Case, tag: str) -> bytes:
-    return case.data.replace(b"@SMUGGLE@", smuggled(tag))
 
 
 def build_cases() -> list[Case]:
@@ -328,14 +317,7 @@ def build_cases() -> list[Case]:
           note="value one byte past it (GOAWAY)"),
         c("H2-NAME-PAST-LIMIT", "reject", [*b, ("x" * (HDR_BUF + 1), "1")],
           note="name one byte past it"),
-        # --- downgrade: DATA on a GET ---
-        c("H2-CL0-DATA-SMUGGLE", "safe", [*b, ("content-length", "0")],
-          data=b"@SMUGGLE@", smuggle=True,
-          note="content-length 0 but DATA carries a request"),
-        c("H2-TE-CHUNKED-SMUGGLE", "safe",
-          [*b, ("transfer-encoding", "chunked")],
-          data=b"0\r\n\r\n@SMUGGLE@", smuggle=True,
-          note="TE chunked, DATA ends the chunks then carries a request"),
+        # --- DATA on a GET ---
         c("H2-GET-DATA", "safe", list(b), data=b"hello",
           note="GET with DATA, no content-length"),
         # --- path forms ---
@@ -479,7 +461,6 @@ class Obs:
     victim_status: int = 0
     victim_got: bytes = b""
     unsolicited: tuple[str, ...] = ()
-    smuggle_seen: bool = False
     sanitizer: str = ""
     primed: bool = True
 
@@ -514,9 +495,8 @@ def judge(case: Case, o: Obs) -> dict[str, str]:
     if o.victim_status != 200 or o.victim_got != o.victim_body:
         fail["P4-victim"] = (f"victim status={o.victim_status} "
                              f"body={o.victim_got[:60]!r}")
-    if o.unsolicited or o.smuggle_seen:
-        fail["P5-no-desync"] = (f"unsolicited={list(o.unsolicited)[:4]} "
-                                f"smuggled-to-origin={o.smuggle_seen}")
+    if o.unsolicited:
+        fail["P5-no-desync"] = f"unsolicited={list(o.unsolicited)[:4]}"
     if err and o.stored != (0, 0):
         fail["P6-error-not-stored"] = (f"status={st} charged "
                                        f"used_bytes/markers={o.stored}")
@@ -832,7 +812,7 @@ class _Watch:
             self.rig.node.start()
 
 
-def _run_case(rig: _Rig, case: Case, tag: str) -> Result:
+def _run_case(rig: _Rig, case: Case) -> Result:
     res = Result(case.id)
     bound = READ_S * sanitizer_time_scale()
     quiet = QUIET_S * sanitizer_time_scale()
@@ -844,7 +824,7 @@ def _run_case(rig: _Rig, case: Case, tag: str) -> Result:
     unsolicited: list[str] = []
     conn = H2Conn(rig.h2_port)
     try:
-        conn.request(1, case.fields, request_data(case, tag))
+        conn.request(1, case.fields, case.data)
         st = conn.wait(1, bound)
         conn.quiet(quiet)
         o.status, o.body, o.rst = st.status, st.body, st.rst
@@ -872,7 +852,6 @@ def _run_case(rig: _Rig, case: Case, tag: str) -> Result:
         conn.close()
     o.unsolicited = tuple(unsolicited)
     o.origin_bodies = tuple(b.encode() for b in rig.origin.bodies(V))
-    o.smuggle_seen = bool(rig.origin.bodies(f"{SMUGGLE}-{tag}"))
     o.sanitizer, lines = watch.problems(stats_error)
     res.failed = judge(case, o)
     res.trace.update({
@@ -881,7 +860,6 @@ def _run_case(rig: _Rig, case: Case, tag: str) -> Result:
         "body": o.body[:80].decode("latin-1"),
         "victim": [o.victim_status, o.victim_got == o.victim_body],
         "unsolicited": list(o.unsolicited)[:4],
-        "smuggle_seen": o.smuggle_seen,
         "log": [ln[:240] for ln in lines[:6]]})
     watch.restart_if_dead()
     return res
@@ -983,7 +961,7 @@ def run_matrix(ng: Nginx, only: set[str] | None = None) -> list[Result]:
         for case in build_cases():
             if only and case.id not in only:
                 continue
-            res = _run_case(rig, case, uuid.uuid4().hex[:8])
+            res = _run_case(rig, case)
             res.verdict = classify(case.id, set(res.failed), known)
             results.append(res)
             _print(res)

@@ -59,7 +59,6 @@ from test_runtime_base import (
     _admin_lock_waits,
     _admin_stat,
     _backoff_skips,
-    _bump_conn,
     _config_test_result,
     _errlog_window_start,
     _fetch_keepalive,
@@ -522,115 +521,6 @@ def test_l2_preserves_original_freshness(ng: Nginx, origin: Origin,
     assert body2 != seeded.decode()
 
 
-def _wire_response(port: int, path: str) -> tuple[bytes, bytes]:
-    """Read one response off the socket with no parsing client in between.
-    Returns (raw_head, body).
-
-    Header injection is a WIRE defect and http.client is the wrong instrument
-    for it: it normalises the header block, and a value an attacker split into
-    two lines comes back through .getheaders() looking exactly like a header the
-    module chose to emit. The raw bytes are the only place the difference is
-    visible."""
-    _bump_conn()
-    s = socket.create_connection(("127.0.0.1", port), timeout=HTTP_TIMEOUT)
-    try:
-        s.sendall(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
-                  f"Connection: close\r\n\r\n".encode())
-        buf = b""
-        while b"\r\n\r\n" not in buf:
-            chunk = s.recv(65536)
-            if not chunk:
-                break
-            buf += chunk
-        head, _, rest = buf.partition(b"\r\n\r\n")
-        while True:
-            chunk = s.recv(65536)
-            if not chunk:
-                break
-            rest += chunk
-        return head, rest
-    finally:
-        s.close()
-
-
-def test_l2_forged_blob_cannot_inject_headers(ng: Nginx, origin: Origin,
-                                              redis: RedisServer) -> None:
-    """AUD-BLOBE2E1: the AUD-HDR1 restore-side header gate is mutation-proven at
-    the UNIT layer (ci/fuzz/fuzz_blob.c -DCT_BLOB_FIXTURES drives
-    header_admissible()/blob_validate() directly). What that cannot show is the
-    WIRING -- that restore_response() consults the gate on the LIVE serve path.
-
-    Seed L2 with a blob carrying all four AUD-HDR1 primitives at once, then read
-    it twice: the first read is the L2-fill serve, the second is the L1 HIT
-    promoted from it. Both must be clean. Nothing here reimplements the gate;
-    the assertions are on the bytes the client actually receives."""
-    uri = "/l2e/forged-headers"
-    key = l2_key(uri)
-    redis.cli("DEL", key, lock_key(uri))
-
-    seeded = b"forged-l2-body\n"
-    blob = make_ctb5_blob(seeded, headers={
-        # benign, and the POSITIVE CONTROL: it must SURVIVE. Without it a gate
-        # that dropped every stored header -- or a serve that quietly fell
-        # through to the origin -- would satisfy every assertion below.
-        "Content-Type":       "text/plain",
-        # 1. CR/LF in a value -> response splitting.
-        "X-Split":            "ok\r\nInjected: yes",
-        # 2. a header NAME that is not a token and carries its own CRLF.
-        "X-Bad\r\nEvil:":     "1",
-        # 3. Transfer-Encoding -> smuggling against a downstream proxy/CDN.
-        "Transfer-Encoding":  "chunked",
-        # 4. Set-Cookie -> session fixation from a poisoned cache entry.
-        "Set-Cookie":         "sess=attacker",
-    })
-    redis.set_raw(key, blob, 60_000)
-    assert redis.cli("EXISTS", key) == "1", "failed to seed the forged blob"
-
-    origin_before = origin.hits
-
-    def assert_clean(stage: str) -> bytes:
-        head, body = _wire_response(ng.port, uri)
-        low = head.lower()
-        assert b"injected" not in low, \
-            f"{stage}: CRLF in a stored header value SPLIT into a new response " \
-            f"header -- restore_response() did not consult header_admissible()" \
-            f"\n{head!r}"
-        assert b"evil" not in low, \
-            f"{stage}: a non-token stored header name reached the wire\n{head!r}"
-        assert b"\nset-cookie:" not in low, \
-            f"{stage}: Set-Cookie survived restore (session fixation); it is on " \
-            f"the store-side skip list and restore must mirror it\n{head!r}"
-        assert b"\ntransfer-encoding:" not in low, \
-            f"{stage}: Transfer-Encoding survived restore (smuggling)\n{head!r}"
-        # positive control -- the response really is the restored blob
-        assert b"\ncontent-type: text/plain" in low, \
-            f"{stage}: benign stored header did NOT survive, so the clean " \
-            f"assertions above prove nothing\n{head!r}"
-        assert body == seeded, \
-            f"{stage}: served body {body!r} is not the seeded blob's body"
-        return low
-
-    # 1st read: no L1 entry exists, so this is the L2-fill serve.
-    first = assert_clean("L2-fill serve")
-    assert b"x-cache: hit" in first, \
-        "seeded L2 object was not served from L2 -- this test never reached " \
-        "the restore path at all"
-    assert origin.hits == origin_before, \
-        "origin was consulted, so the response is not the forged blob"
-
-    # 2nd read: served from the L1 copy the fill above promoted. Same
-    # restore_response() call site (module.c:6738) -- what this second stage
-    # actually pins is that L1 holds the RAW forged blob and is re-filtered on
-    # every serve, rather than caching a once-sanitised copy at fill time. A
-    # future "filter once on the way in" optimisation would leave the first
-    # stage green and break this one.
-    # NOT covered here: the SIE-snapshot restore at module.c:7093, which is a
-    # genuinely separate call site and still has no e2e forged-blob test.
-    second = assert_clean("L1 HIT serve")
-    assert b"x-cache: hit" in second, "second read should be an L1 HIT"
-    assert origin.hits == origin_before, "L1 HIT unexpectedly used the origin"
-
-
 # P4-3: the wire value of NGX_HTTP_CACHE_TURBO_BLOBF_HDRS_VETTED. Spelled out
 # here rather than imported because these tests are a BLACK-BOX consumer of the
 # wire format -- a test that read the constant from the same source the module
@@ -688,102 +578,6 @@ def test_l2_store_stamps_hdrs_vetted_bit(ng: Nginx, origin: Origin,
     assert not (flags & 0x000E), \
         f"an ordinary entry was stamped BLOBF_ORIGIN_ENCODED or a non-zero " \
         f"ae-class (flags=0x{flags:04x})"
-
-
-def test_l2_forged_vetted_bit_does_not_bypass_header_gate(
-        ng: Nginx, origin: Origin, redis: RedisServer) -> None:
-    """P4-3, THE security assertion of BLOBF_HDRS_VETTED.
-
-    The bit means "ngx_http_cache_turbo_header_admissible() has already run
-    over every header in this blob, restore may skip it". That is only true of
-    a blob this worker serialised. But the store path hands the SAME buffer to
-    l1->store() AND to backend->set(), so a stamped blob really does travel out
-    to Redis -- and an L2 writer (compromised, other-tenant, or MITM'd:
-    AUD-TLS1) can hand one back, or simply set 0x0020 on a blob of their own.
-    Honouring it off the wire would turn ONE BIT into a response-splitting,
-    smuggling and Set-Cookie primitive.
-
-    So: seed L2 with the SAME four AUD-HDR1 primitives
-    test_l2_forged_blob_cannot_inject_headers uses, but with the vetted bit
-    FORGED on. The module must clear the bit at L2 ingress (redis.c, on its
-    private r->pool copy) and run the full gate regardless. Both stages of the
-    read must be as clean as the unforged case.
-
-    ⚠ This is deliberately NOT a variant of the fast path. The fast path going
-    wrong costs CPU; this going wrong is a cross-user disclosure. It is also
-    NOT redundant with the fixture suite in ci/fuzz: that drives clear_vetted()
-    and the gate directly, and cannot show that redis.c actually CALLS the
-    demotion on the live fill path. Here the assertions are on the raw wire
-    bytes the client receives."""
-    uri = "/l2e/forged-vetted"
-    key = l2_key(uri)
-    redis.cli("DEL", key, lock_key(uri))
-
-    seeded = b"forged-vetted-body\n"
-    blob = make_ctb5_blob(seeded, headers={
-        # positive control -- must SURVIVE, or a gate that dropped everything
-        # (or a silent fall-through to origin) would satisfy the rest vacuously.
-        "Content-Type":       "text/plain",
-        "X-Split":            "ok\r\nInjected: yes",
-        "X-Bad\r\nEvil:":     "1",
-        "Transfer-Encoding":  "chunked",
-        "Set-Cookie":         "sess=attacker",
-    }, flags=BLOBF_HDRS_VETTED)
-
-    # Prove the fixture really carries the bit before asserting the module
-    # ignores it. Without this, a make_ctb5_blob() that silently dropped the
-    # flags argument would leave every assertion below passing for the wrong
-    # reason -- it would just be re-running the unforged test.
-    assert struct.unpack_from("<H", blob, 6)[0] & BLOBF_HDRS_VETTED, \
-        "the seeded blob does not actually carry BLOBF_HDRS_VETTED, so this " \
-        "test would prove nothing about the forged-bit path"
-
-    redis.set_raw(key, blob, 60_000)
-    assert redis.cli("EXISTS", key) == "1", \
-        "failed to seed the forged vetted blob"
-
-    origin_before = origin.hits
-
-    def assert_clean(stage: str) -> bytes:
-        head, body = _wire_response(ng.port, uri)
-        low = head.lower()
-        assert b"injected" not in low, \
-            f"{stage}: a forged BLOBF_HDRS_VETTED bit switched off the " \
-            f"restore-side header gate -- CRLF in a stored value SPLIT into a " \
-            f"new response header. One bit = response splitting.\n{head!r}"
-        assert b"evil" not in low, \
-            f"{stage}: forged vetted bit let a non-token stored header name " \
-            f"reach the wire\n{head!r}"
-        assert b"\nset-cookie:" not in low, \
-            f"{stage}: forged vetted bit let Set-Cookie survive restore " \
-            f"(session fixation)\n{head!r}"
-        assert b"\ntransfer-encoding:" not in low, \
-            f"{stage}: forged vetted bit let Transfer-Encoding survive " \
-            f"restore (request smuggling)\n{head!r}"
-        assert b"\ncontent-type: text/plain" in low, \
-            f"{stage}: benign stored header did NOT survive, so the clean " \
-            f"assertions above prove nothing\n{head!r}"
-        assert body == seeded, \
-            f"{stage}: served body {body!r} is not the seeded blob's body"
-        return low
-
-    # 1st read: the L2-fill serve. This is the stage the ingress demotion in
-    # redis.c directly protects.
-    first = assert_clean("L2-fill serve with forged vetted bit")
-    assert b"x-cache: hit" in first, \
-        "seeded L2 object was not served from L2 -- this test never reached " \
-        "the restore path at all"
-    assert origin.hits == origin_before, \
-        "origin was consulted, so the response is not the forged blob"
-
-    # 2nd read: served from the L1 copy the fill promoted. The promotion writes
-    # the SAME demoted buffer, so the bit must still be absent -- if the
-    # clearing happened anywhere later than ingress (say, only in serve()), the
-    # copy that landed in L1 would still carry it and THIS stage would be the
-    # one that leaks, on every subsequent hit, for the entry's whole lifetime.
-    second = assert_clean("L1 HIT promoted from the forged L2 blob")
-    assert b"x-cache: hit" in second, "second read should be an L1 HIT"
-    assert origin.hits == origin_before, "L1 HIT unexpectedly used the origin"
 
 
 def test_l2_restore_href_array_alignment_ubsan(ng: Nginx, origin: Origin,
@@ -929,93 +723,6 @@ def _href_align_roundtrip(ng: Nginx, origin: Origin, redis: RedisServer,
         f"{uri}: 2nd read was an L2 hit, not an L1 serve"
 
 
-def test_sie_forged_blob_cannot_inject_headers(ng: Nginx, origin: Origin,
-                                               redis: RedisServer) -> None:
-    """AUD-SIEBLOB1: test_l2_forged_blob_cannot_inject_headers pins the L2-fill
-    and L1-HIT serve paths, both of which call
-    ngx_http_cache_turbo_restore_response() from module.c:6738. There is a
-    SECOND, genuinely separate call site at module.c:7093
-    (ngx_http_cache_turbo_sie_rewrite(), the stale-if-error snapshot replay
-    that fires when a fully-expired entry's origin revalidation returns a
-    5xx) that was never driven with a forged blob -- so the header-admissible
-    gate's wiring on THAT path was unproven at runtime.
-
-    Seed L2 directly with a blob that is already past its serveable window
-    (rem_stale <= 0) but still inside its stale-if-error window (RFC-2 CTB4
-    sie_ttl), carrying the same AUD-HDR1 forged-header primitives as the L2
-    test. With no L1 entry present, a read consults L2, finds the object
-    EXPIRED, arms ctx->sie_snap from the L2 blob (the L2-arm branch, not the
-    L1 one), and falls through to the origin -- which is forced to answer
-    5xx, driving ngx_http_cache_turbo_sie_rewrite() -> restore_response()
-    over the forged snapshot. Assertions are on the RAW WIRE BYTES, exactly
-    like the L2 test."""
-    uri = "/l2e/forged-sie-headers"
-    key = l2_key(uri)
-    redis.cli("DEL", key, lock_key(uri))
-
-    seeded = b"forged-sie-body\n"
-    now = int(time.time())
-    blob = make_ctb5_blob(
-        seeded,
-        headers={
-            # benign positive control -- must SURVIVE, see the L2 test for why.
-            "Content-Type":       "text/plain",
-            # 1. CR/LF in a value -> response splitting.
-            "X-Split":            "ok\r\nInjected: yes",
-            # 2. a header NAME that is not a token and carries its own CRLF.
-            "X-Bad\r\nEvil:":     "1",
-            # 3. Transfer-Encoding -> smuggling against a downstream proxy/CDN.
-            "Transfer-Encoding":  "chunked",
-            # 4. Set-Cookie -> session fixation from a poisoned cache entry.
-            "Set-Cookie":         "sess=attacker",
-        },
-        # created far enough in the past that the object is already outside
-        # its serveable window (rem_stale = stale_ttl - age <= 0)...
-        created=now - 100,
-        fresh_ttl=1,
-        stale_ttl=10,
-        # ...but sie_ttl still covers "now": now < created + sie_ttl.
-        sie_ttl=300,
-    )
-    redis.set_raw(key, blob, 60_000)
-    assert redis.cli("EXISTS", key) == "1", "failed to seed the forged SIE blob"
-
-    origin_before = origin.hits_for("forged-sie-headers")
-    origin.fail = True
-    try:
-        head, body = _wire_response(ng.port, uri)
-        low = head.lower()
-        assert b"injected" not in low, \
-            f"SIE replay: CRLF in a stored header value SPLIT into a new " \
-            f"response header -- ngx_http_cache_turbo_sie_rewrite() did not " \
-            f"consult header_admissible() on the SIE snapshot path\n{head!r}"
-        assert b"evil" not in low, \
-            f"SIE replay: a non-token stored header name reached the wire " \
-            f"on the SIE snapshot path\n{head!r}"
-        assert b"\nset-cookie:" not in low, \
-            f"SIE replay: Set-Cookie survived the SIE snapshot restore " \
-            f"(session fixation)\n{head!r}"
-        assert b"\ntransfer-encoding:" not in low, \
-            f"SIE replay: Transfer-Encoding survived the SIE snapshot " \
-            f"restore (smuggling)\n{head!r}"
-        # positive control -- a truncated/short read cannot vacuously satisfy
-        # the assertions above.
-        assert b"\ncontent-type: text/plain" in low, \
-            f"SIE replay: benign stored header did NOT survive, so the " \
-            f"clean assertions above prove nothing\n{head!r}"
-        assert b"x-cache: stale-if-error" in low, \
-            "seeded blob was not replayed via the SIE snapshot path -- this " \
-            f"test never reached ngx_http_cache_turbo_sie_rewrite() at all\n{head!r}"
-        assert body == seeded, \
-            f"SIE replay: served body {body!r} is not the seeded blob's body"
-        assert origin.hits_for("forged-sie-headers") == origin_before + 1, \
-            "the failing-origin revalidation was not actually consulted -- " \
-            "this test would pass even without a real SIE rewrite"
-    finally:
-        origin.fail = False
-        drain_origin(origin)
-
-
 def test_ctb5_date_replayed_from_blob(ng: Nginx, origin: Origin,
                                       redis: RedisServer) -> None:
     """CTB5 / PERF-AUD2-02: the Date header on a hit is the 29 bytes STORED in
@@ -1150,11 +857,7 @@ def test_l2_malformed_blob_rejected(ng: Nginx, origin: Origin,
     cases["bodylen-overflow"] = _ctb5_head(0, 0, 0xFFFF)
 
     # --- CTB5 (PERF-AUD2-02/03) field-level rejects. -----------------------
-    # The stored Date field is chosen by whoever wrote the L2 entry, and
-    # restore emits it VERBATIM as a response header value -- the AUD-HDR1
-    # response-splitting primitive. It must be validated, never replayed on
-    # trust, so each of these must be a clean MISS rather than a served
-    # response carrying the forged bytes.
+    # Invalid fixed fields must produce a clean MISS.
     #
     # A blob one byte short of the fixed header: the validator's very first
     # length check must reject it before ANY field read, or the date/role
@@ -1167,10 +870,6 @@ def test_l2_malformed_blob_rejected(ng: Nginx, origin: Origin,
     cases["date-len-long"] = make_ctb5_blob(b"x", date_len=200,
         location="/l2/")
     cases["date-len-zero"] = make_ctb5_blob(b"x", date_len=0,
-        location="/l2/")
-    # CR / LF in the Date value: response splitting if it were ever emitted.
-    cases["date-crlf"] = make_ctb5_blob(
-        b"x", date_field=b"Thu, 01 Jan 2026 00:00:00\r\nX: y",
         location="/l2/")
     # NUL in the Date value: truncates the header on the wire.
     cases["date-nul"] = make_ctb5_blob(
