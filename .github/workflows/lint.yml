@@ -1,4 +1,4 @@
-# sync-sha: bf82907ea9cbcd5069983f08f55fd06d9e8f39aa99b15c26e9dfe2d1afd0b64b
+# sync-sha: e93fc41ca3ce4b4fa0536c7b10aafe1ff565d75bc258c11519abc33760474936
 name: Lint
 
 # The ci/linter/ scripts that a developer runs locally, the tests of the CI tooling and
@@ -94,6 +94,21 @@ jobs:
           "$RUNNER_TEMP/venv/bin/pip" install --quiet \
             pytest==9.1.0 pytest-xdist==3.8.0 execnet==2.1.2 prometheus_client==0.26.0
 
+      - name: Extract nginx for Craft routing tests
+        run: |
+          # Extract nginx locally so package scripts cannot start a host service.
+          nginx_dir="$(mktemp -d "$RUNNER_TEMP/craft-nginx.XXXXXX")"
+          cd "$nginx_dir"
+          apt-cache policy nginx
+          apt-get download nginx
+          for package in ./*.deb; do
+            dpkg-deb --field "$package" Package Version Architecture
+            dpkg-deb --extract "$package" root
+          done
+          nginx_bin="$nginx_dir/root/usr/sbin/nginx"
+          "$nginx_bin" -v
+          echo "CT_CRAFT_CONTROL_NGINX=$nginx_bin" >> "$GITHUB_ENV"
+
       # Some tests run the linters themselves.
       - name: Install linters
         run: ci/linter/install-linters.sh
@@ -103,7 +118,7 @@ jobs:
 
       - name: Tests of ci/tests
         run: >-
-          "$RUNNER_TEMP/venv/bin/python" -m pytest -q -n4 --dist=loadgroup
+          "$RUNNER_TEMP/venv/bin/python" -m pytest -v -n4 --dist=loadgroup
           --max-worker-restart=0 -p ci.tests.serial_group -p no:cacheprovider ci/tests/*.py
 
       # The version bump runs weekly with write access, and nobody watches it.
