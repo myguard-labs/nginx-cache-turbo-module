@@ -386,8 +386,6 @@ test_l2_cross_instance_fill	1.44	-	-
 test_l2_db_select	0.07	-	-
 test_l2_dsn_auth_db	0.06	-	-
 test_l2_expired_consults_l2	1.38	-	-
-test_l2_forged_blob_cannot_inject_headers	0.04	-	-
-test_l2_forged_vetted_bit_does_not_bypass_header_gate	0.02	-	-
 test_l2_get_serialized_size_cap	0.55	-	-
 test_l2_keepalive_db_isolation	1.61	-	-
 test_l2_keepalive_no_auth_replay	1.70	-	-
@@ -397,7 +395,6 @@ test_l2_malformed_blob_rejected	1.10	-	-
 test_l2_marker_under_object_key_is_a_miss	0.14	-	-
 test_l2_memcached_cold_purge_reports_incomplete	1.19	-	-
 test_l2_memcached_cross_instance_fill	1.24	-	-
-test_l2_memcached_forged_vetted_bit_does_not_bypass_header_gate	0.00	-	-
 test_l2_memcached_purge_key_drops_l2	0.13	-	-
 test_l2_memcached_restart_burst_never_serves_marker	2.71	-	-
 test_l2_memcached_variant_purge_refills	1.33	-	-
@@ -748,7 +745,6 @@ test_serve_authorized_refuses_non_shareable_entry	0.11	0.11	0.14
 test_serve_reason_variable	7.02	7.02	7.01
 test_shm_refresh_under_pressure	13.13	-	-
 test_sie_added_on_304	3.40	3.37	3.36
-test_sie_forged_blob_cannot_inject_headers	0.68	-	-
 test_sie_identity_snapshot_clears_error_content_encoding	2.15	2.12	2.11
 test_sie_midbody_rescue	1.47	1.46	1.49
 test_sie_midbody_rescue_declines_on_length_mismatch	1.41	1.41	1.42

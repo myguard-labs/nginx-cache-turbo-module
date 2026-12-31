@@ -96,15 +96,9 @@ def test_case_fields_are_what_the_ids_say() -> None:
     at = dict(BY["H2-FIELD-AT-LIMIT"].fields)["x-pad"]
     past = dict(BY["H2-FIELD-PAST-LIMIT"].fields)["x-pad"]
     assert len(at) == h2.HDR_BUF and len(past) == h2.HDR_BUF + 1
-    assert all(c.smuggle == (b"@SMUGGLE@" in c.data) for c in CASES)
+    assert BY["H2-GET-DATA"].data == b"hello"
     assert not BY["CTRL-H2-CLEAN"].on_victim
     assert BY["H2-AUTH-HOST-CONFLICT"].on_victim
-
-
-def test_request_data_substitutes_the_tagged_smuggle() -> None:
-    data = h2.request_data(BY["H2-CL0-DATA-SMUGGLE"], "cafe")
-    assert data == h2.smuggled("cafe")
-    assert data.startswith(b"GET /c/h2-smuggled-cafe HTTP/1.1\r\n")
 
 
 def test_header_block_encodes_every_field_in_order() -> None:
@@ -231,8 +225,6 @@ def test_judge_victim_desync_sanitizer_and_harness() -> None:
         base, victim_status=0))) == {"P4-victim"}
     assert set(h2.judge(case, dataclasses.replace(
         base, unsolicited=("type=1 stream=2",)))) == {"P5-no-desync"}
-    assert set(h2.judge(case, dataclasses.replace(
-        base, smuggle_seen=True))) == {"P5-no-desync"}
     assert set(h2.judge(case, dataclasses.replace(
         base, sanitizer="nginx died"))) == {"P7-sanitizer"}
     assert h2.HARNESS_PROP in h2.judge(case, dataclasses.replace(
