@@ -195,7 +195,7 @@ static ngx_int_t ngx_http_cache_turbo_access_l1(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *c, ngx_http_cache_turbo_ctx_t *x,
     ngx_http_cache_turbo_zone_t *z, uint32_t *h, ngx_int_t *rc)
 {
-    if (phase_id == 0 && phase_result == 6) {
+    if (phase_id == 0 && phase_result == 7) {
         phase_calls++;
         return ngx_http_cache_turbo_access_l1_serve_fresh(r, c, x, z, &node, 0, *h, rc);
     }
@@ -427,7 +427,7 @@ static void routing(void)
             memset(slots, 0, sizeof(slots)); memset(&zone, 0, sizeof(zone));
             memset(&context, 0, sizeof(context));
             binding.slot = &slots[which]; phase_id = site;
-            phase_result = site == 0 ? 6 : site == 1 ? 7 : site == 3 ? 8 : -1;
+            phase_result = site == 0 ? 7 : site == 1 ? 8 : site == 3 ? 9 : -1;
             phase_rc = site == -1 || site == 5 ? NGX_AGAIN : NGX_OK;
             prologue_calls = acquires = touches = unlocks = reissues = serves = warms = 0;
             phase_calls = miss_accounts = 0;
@@ -1020,8 +1020,9 @@ int main(void)
 {
     blocks(); vhost_only(); routing(); places(); gates(); origin(); origin_retry(); l2_failed();
     after_xaccel_checks();
-    (void) printf("vhost cache accounting: %u checks passed; 20 sites, %d vhost-only sites, "
+    (void) printf("vhost cache accounting: %u checks passed; %d sites, %d vhost-only sites, "
                   "5 complete bodies, origin classifier\n", checks,
+                  (int) (sizeof(sites) / sizeof(sites[0])),
                   (int) (sizeof(vsites) / sizeof(vsites[0])));
     return 0;
 }

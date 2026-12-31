@@ -180,7 +180,23 @@ request flows through `proxy_cache` as usual, and cache-turbo just captures
 whatever comes back (disk-hit or origin) into its shm. So cache-turbo is an L0
 in front of proxy_cache's disk L1.
 
-Two sane patterns:
+For stacked `proxy_cache`, select the existing disk zone dynamically so
+origin-only preconditions disable native cache processing as well as storage.
+Define this map in `http {}` (here the existing zone is named `disk`):
+
+```nginx
+map $cache_turbo_origin_preconditions $ct_native_zone {
+    1       off;
+    default disk;
+}
+```
+
+This selects `off` when either field is present, including an empty value,
+and the same disk zone otherwise. The read-only presence variable works
+before access, during deliberate deferral, and with `cache_turbo off`.
+The dynamic selection below applies to `proxy_cache`.
+
+Two patterns using that map:
 
 ```nginx
 # A) split by content — shm for hot HTML, disk for big media
@@ -191,21 +207,44 @@ location / {
 }
 location /media/ {
     cache_turbo off;               # let the native disk cache handle bulk
-    proxy_cache disk;
+    proxy_cache $ct_native_zone;
     proxy_pass  http://app;
 }
 ```
 
 ```nginx
-# B) stack both on the same location — shm L0 over a big disk L1
+# B) prefer shm here; native disk can cache when cache-turbo defers
 location / {
     cache_turbo       ct;
     cache_turbo_valid 30s;
-    proxy_cache       disk;        # survives reloads, holds more than RAM
+    proxy_cache       $ct_native_zone;
+    cache_turbo_suppress_native on;
+    proxy_cache_bypass $cache_turbo_active;
+    proxy_no_cache     $cache_turbo_active;
     proxy_cache_valid 200 10m;
     proxy_pass        http://app;
 }
 ```
+
+To migrate an existing static `proxy_cache disk` location, add the map at
+`http` scope and replace that location's zone argument with `$ct_native_zone`.
+Use its actual existing zone name as the map's default value; keep the
+existing `proxy_cache_path`, keys, TTLs and cache-turbo suppression/bypass/
+no-cache policy. Replace any previous `$http_*` value-based map too: it
+cannot distinguish an absent header from present-empty `If-Match`, whose
+empty entity-tag list cannot match. This requires the module version that
+registers `$cache_turbo_origin_preconditions`. No cache directory change or
+purge is required. In example B, suppression disables native reads/writes
+while cache-turbo is engaged; ordinary native MISS/HIT applies when native
+caching is permitted, such as a deliberate cache-turbo deferral. Validate
+with `nginx -t`, reload, and check ordinary native MISS/HIT, then a conditional
+origin round trip and a subsequent ordinary native HIT on the same path.
+
+A static native zone with `proxy_cache_bypass` and `proxy_no_cache` alone can
+strip the preconditions upstream and apply native preconditions downstream.
+Explicit `proxy_set_header` for those fields alone also leaves downstream
+status evaluation active. Use the dynamic zone selection to preserve the
+origin's status and original field values when cache-turbo defers.
 
 **Things to know when stacking:**
 
@@ -625,8 +664,22 @@ present (RFC 7232). Anything else serves the full cached body. This is automatic
 own `if_modified_since` says: `exact` (the default) wants the same date,
 `before` also accepts a later one, and `off` ignores the date.
 
-`If-Match`, `If-Unmodified-Since` and `If-Range` are checked against the stored
-`ETag` and `Last-Modified` too, also without an origin round trip. nginx filters
+Requests carrying `If-Match` or `If-Unmodified-Since` go to the origin with
+both original field values unchanged, even when a fresh, stale or L2 copy
+exists. The origin evaluates these preconditions (RFC 9111 section 4.3.2);
+the shared cache does not choose a local precedence rule. This requires an
+origin round trip. After the initial Cache Turbo request eligibility gates,
+combining these preconditions with `Cache-Control: only-if-cached` gets `504`
+without contacting the origin, including on later CMS policy bypasses.
+Requests declined by the earlier gates, such as default `Authorization`
+exclusion or method-override header presence, follow ordinary nginx processing.
+Successful GET responses remain
+eligible for normal cache population; HEAD responses do not replace GET bodies.
+With stacked `proxy_cache`, use the dynamic zone selection in
+[Mixing with nginx's native cache](#mixing-with-nginxs-native-cache-proxy_cache).
+Without those origin-only preconditions, `If-None-Match`, `If-Modified-Since`,
+and `If-Range` retain their cache-local behavior. `If-Range` is checked against
+the stored `ETag` and `Last-Modified` without an origin round trip. nginx filters
 such as `expires`, `sub_filter` and `gzip` change the header fields of a cached
 page as they change those of the origin's own answer.
 
@@ -3164,6 +3217,7 @@ counter wraps the bound no longer holds; 64-bit counters do not wrap in practice
 | Variable | Value |
 | --- | --- |
 | `$cache_turbo_normalized_args` | The request's query string with tracking params stripped and the rest sorted by name (same name: request order; names that may be read as one: nothing is sorted), plus the optional Vary bucket (`cache_turbo_normalize_vary`). It affects cache identity only when selected by an explicit `cache_turbo_key`; the built-in key uses the raw request URI. |
+| `$cache_turbo_origin_preconditions` | Read-only `1` when If-Match or If-Unmodified-Since is present (even empty), else `0`; independent of location enablement and access-phase state. |
 | `$cache_turbo_active` | `1` when cache-turbo is engaged for this request (enabled, cacheable method, main request) **and** `cache_turbo_suppress_native on`; else `0`. Wire it into a stacked `proxy_cache` via `proxy_no_cache`/`proxy_cache_bypass` so the native cache defers. |
 | `$cache_turbo_beta` | The effective refresh `beta` ×1000 in force for this request (preset/explicit/autotuned). Handy for debugging/logging. |
 | `$cache_turbo_status` | The per-request serve outcome, for access logging. Tokens mirror nginx's `$upstream_cache_status` so the two graph together: `HIT` (served fresh), `STALE` (served stale while refreshing, incl. stale-if-error), `EXPIRED` (a cached entry was found past its serveable window and refetched from origin), `MISS` (no serveable entry anywhere → origin, or an only-if-cached request the cache couldn't satisfy → 504), `BYPASS` (`cache_turbo_bypass` or a CMS backend preset skipped to origin). `-` when cache-turbo never engaged. E.g. `log_format ct '$request "$cache_turbo_status" rt=$request_time';`. |
