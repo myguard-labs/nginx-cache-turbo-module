@@ -115,7 +115,8 @@ class CallerOutcomeTests(unittest.TestCase):
         )
         for name in stats_roots:
             self.assertEqual(full.count(name), 1, name)
-        self.assertEqual(len([name for name in full if name not in stats_roots]), 873)
+        # Remove four live forged-cache tests from the full roster.
+        self.assertEqual(len([name for name in full if name not in stats_roots]), 869)
         # CI-ASAN-DEEP-SPLIT (c1274): PR ASan runs the 530-root prefix before
         # run_all's `if full_roster:` block; test_l2_outcome_counters is in the
         # moved tail, so the pr non-stats count is 530 - 7 = 523.

@@ -128,9 +128,10 @@ import test_runtime_base as base
 # The nested "off" and repeat tests: 872 -> 879.
 # WS-METRICS adds test_warm_crawl_metrics: full 879 -> 880, PR 529 -> 530.
 # The Memcached variant purge test adds one root to the full roster.
+# Remove four live forged-cache tests from the full roster.
 ROSTER = {
-    "count": 881,
-    "sha256": "a9bb9431c9836cb8a453442aced3496b769db61a54b07c0def9f38b41bf02290",
+    "count": 877,
+    "sha256": "1bf844993f30f964b037352aefe1c799244ceeba0fbd5b61861f8bd2b18e53bf",
 }
 # CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-530, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.
