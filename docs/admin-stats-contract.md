@@ -674,7 +674,7 @@ read. A request with neither header is not affected.
 | `PURGE` | done, or nothing found | 200 | `{"purged":N}`; `N` includes the base entry |
 | `PURGE` | done, but auto-Vary index writes are still outstanding | 200 | `purged`, `complete:false` |
 | `PURGE` | L2 down, delete refused or not sent, except as in the next row | 503 | `error`, `complete:false` |
-| `PURGE` | auto-Vary: variants not all invalidated, or (Redis) the base delete failed although the variant walk ran | 500 | `purged`, `l2:"incomplete"`, `error`, `complete:false` |
+| `PURGE` | auto-Vary: variants not all invalidated, or (Redis) the base delete failed and the variant walk was dispatched, even if its first command failed | 500 | `purged`, `l2:"incomplete"`, `error`, `complete:false` |
 | any state change | sent by another website | 403 | `error`, `complete:false` |
 | any | refused by `allow`/`deny` or auth | 401/403 | nginx error page |
 | admin | method not allowed | 405 | nginx error page |
