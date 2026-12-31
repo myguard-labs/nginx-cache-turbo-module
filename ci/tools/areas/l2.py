@@ -2091,10 +2091,20 @@ def test_l2_tag_purge_sscan_reports_incomplete_when_backend_is_down(
     # 1. control: identical request shape, live backend
     _sscan_db(redis, "FLUSHDB")
     ctrl_tag = "sscandown-ctrl"
-    _sscan_fill(redis, ctrl_tag, 5)
+    ctrl_members = _sscan_fill(redis, ctrl_tag, 5)
+    assert all(_sscan_db(redis, "EXISTS", member) == "1"
+               for member in ctrl_members), \
+        "healthy purge fixture failed to materialise every seeded member"
     s_ok, ok = _sscan_purge(ng, "/_cache_sscan", ctrl_tag)
     assert s_ok == 200, f"control tag purge against a LIVE L2 failed: {s_ok} {ok}"
     assert "l2" not in ok, f"control tag purge reported an L2 problem: {ok}"
+    assert type(ok.get("purged")) is int and ok["purged"] == len(ctrl_members), \
+        f"healthy purge must report exactly {len(ctrl_members)} visited members: {ok}"
+    assert wait_for(
+        lambda: all(_sscan_db(redis, "EXISTS", member) == "0"
+                    for member in ctrl_members)
+        and _sscan_db(redis, "EXISTS", _sscan_tag_key(ctrl_tag)) == "0"), \
+        "healthy purge did not remove every seeded member and its tag"
     _sscan_db(redis, "FLUSHDB")
 
     # 2. the claim: L2 down, nothing walked
