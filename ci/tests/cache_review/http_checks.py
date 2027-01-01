@@ -1196,10 +1196,10 @@ class L2Renewal(CacheFixture):
         self.assertFalse(wait_for(lambda: get(l2_key(path)) is not None, timeout=0.25),
                          "the publication identity must fit the L2 cap")
 
-    def test_redis(self):
+    def test_H3_redis_renewal(self):
         self.exercise("redis")
 
-    def test_memcached(self):
+    def test_H3_memcached_renewal(self):
         self.exercise("memcached")
 
 

@@ -1,4 +1,4 @@
-# sync-sha: 2c8ac08bd99d9a65508a7227812af1e9e2a13682ac5939a5664c9b9d353f9477
+# sync-sha: 51bedf3321f3ed199a4ef54b6ab6fcd75e24c524d5e25a8a9a13312c8876bc9d
 name: Build & Test
 
 # One build of a server and the module, then every suite that uses it: unit tests,
@@ -147,8 +147,8 @@ jobs:
             http_checks.Responses.test_H3_breaker_respect \
             http_checks.Responses.test_H3_breaker_ignore \
             http_checks.Responses.test_H3_breaker_reentry \
-            http_checks.L2Renewal.test_redis \
-            http_checks.L2Renewal.test_memcached
+            http_checks.L2Renewal.test_H3_redis_renewal \
+            http_checks.L2Renewal.test_H3_memcached_renewal
 
       # The presets still run when the runtime suite failed.
       - name: Keep Test::Nginx away from the ports of other jobs

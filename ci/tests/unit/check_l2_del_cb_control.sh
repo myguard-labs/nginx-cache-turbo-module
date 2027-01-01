@@ -52,9 +52,9 @@ mutant 'Redis wants a count nobody waits for' '[redis UNLINK: no callback]' \
 mutant 'Redis does not read the digits' '[redis: first :bad,' \
 	's/next - 2, &count) != NGX_OK)))/next - 2, \&count) == NGX_AGAIN)))/'
 mutant 'memcached reports every end as success' '[memcached: SERVER_ERROR,' \
-	's/op->clean ? NGX_OK : NGX_ERROR/NGX_OK/'
+	's/op->clean && !op->drain_failed ? NGX_OK : NGX_ERROR/NGX_OK/'
 mutant 'memcached fires twice' '[memcached: DELETED,' \
-	's/^\( *\)\(op->drain_cb(op->drain_data, .*\)$/\1\2 \2/'
+	'/^[[:space:]]*op->drain_cb(op->drain_data,$/{N;p;}'
 mutant 'memcached refuses NOT_FOUND' '[memcached: NOT_FOUND,' \
 	's/"NOT_FOUND\\r\\n", line) == 0/"NOT_FOUND\\r\\n", line) != 0/'
 mutant 'the caller gets no data' '[redis: both :1,' \
