@@ -239,8 +239,9 @@ caching is permitted, such as a deliberate cache-turbo deferral. Validate
 with `nginx -t`, reload, and check ordinary native MISS/HIT, then a conditional
 origin round trip and a subsequent ordinary native HIT on the same path.
 
-A static native zone with `proxy_cache_bypass` and `proxy_no_cache` alone can
-strip the preconditions upstream and apply native preconditions downstream.
+A static `proxy_cache` zone with `proxy_cache_bypass` and `proxy_no_cache`
+alone can strip the preconditions upstream and apply native preconditions
+downstream.
 Explicit `proxy_set_header` for those fields alone also leaves downstream
 status evaluation active. Use the dynamic zone selection to preserve the
 origin's status and original field values when cache-turbo defers.
@@ -248,15 +249,27 @@ origin's status and original field values when cache-turbo defers.
 For `fastcgi_cache`, use the same map pattern with the existing
 `fastcgi_cache_path` zone as its default. If proxy and FastCGI use different
 zones in the same `http` block, give their maps distinct result variables.
-Keep the existing FastCGI cache key, TTLs and upstream parameters. In a
-FastCGI location that already suppresses native cache while cache-turbo is
-active, keep the suppression settings and change the zone argument.
+Keep the existing FastCGI cache key, TTLs and unrelated upstream parameters.
+In a FastCGI location that already suppresses native cache while cache-turbo
+is active, keep the suppression settings and change the zone argument.
 
 ```nginx
 fastcgi_cache        $ct_native_zone;
 fastcgi_cache_bypass $cache_turbo_active;
 fastcgi_no_cache     $cache_turbo_active;
 ```
+
+When the map selects `off`, nginx uses the non-cache FastCGI parameter table,
+which still includes configured `fastcgi_param` entries. An explicit
+`HTTP_IF_MATCH` or `HTTP_IF_UNMODIFIED_SINCE` overrides automatic forwarding
+for that field, even when `if_not_empty` omits the parameter.
+
+With `fastcgi_pass_request_headers on`, remove those overrides from the
+effective configuration where possible, including from included parameter
+files. If explicit forwarding is required, use a configuration that preserves
+both header presence and value. Verify at the origin that an absent header
+stays absent and a present header arrives with its exact value, including an
+empty value.
 
 **Things to know when stacking:**
 
@@ -687,7 +700,7 @@ Requests declined by the earlier gates, such as default `Authorization`
 exclusion or method-override header presence, follow ordinary nginx processing.
 Successful GET responses remain
 eligible for normal cache population; HEAD responses do not replace GET bodies.
-With stacked `proxy_cache`, use the dynamic zone selection in
+With stacked `proxy_cache` or `fastcgi_cache`, use the dynamic zone selection in
 [Mixing with nginx's native cache](#mixing-with-nginxs-native-cache-proxy_cache).
 Without those origin-only preconditions, `If-None-Match`, `If-Modified-Since`,
 and `If-Range` retain their cache-local behavior. `If-Range` is checked against
