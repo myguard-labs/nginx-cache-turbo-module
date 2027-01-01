@@ -485,7 +485,10 @@ the origin gave no `stale-if-error`; the origin's wish is not stretched.
 `must-revalidate` and `proxy-revalidate` remove both windows and prevent
 breaker fallback after the freshness deadline. An `s-maxage` that supplies
 the lifetime in `honor` mode has the same effect
-(`ngx_http_cache_turbo_response_windows`).
+(`ngx_http_cache_turbo_response_windows`). Cached entries written before this
+change can lack the revalidation flag. Those entries retain their previous
+stale-serving policy, including breaker eligibility, until they are replaced
+or purged.
 
 ### What is in a stored page
 
