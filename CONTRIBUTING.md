@@ -198,6 +198,44 @@ arbitrary base commit, artifacts expire, runner image updates move the
 compiler between runs (that would fail closed, but routinely), and trusting
 another run's bytes needs separate run provenance.
 
+#### Changed branches from mixed GCC builds
+
+`ci/coverage/gate/run.py` normally sends the gcovr profile directly to the
+vendored checker. When a mixed profile loses the identities of branch edges
+during a JSON round trip, use `--mode branch` with `--gcc-branch-proof`,
+`--gcc-branch-proof-sha256`, `--gcov` and `--gcov-dump`. The proof is an
+independently reviewed correspondence. Keep its digest separate from the
+file. Supply pinned GCC readers that support JSON v2. Each proof only covers
+the source revision, base, original report and changed gaps it identifies.
+
+A version 1 proof lists the complete retained file census for the runtime,
+unit and Testkit captures, plus any supplemental captures. A physical edge is
+identified by the capture and counter filename, function, source block and
+destination block. Source edges may share a decision outcome across builds
+when the reviewed correspondence verifies their identity. A decision needs
+a measured hit. An omitted or duplicated edge makes the proof unavailable.
+When no single capture covers all source outcomes at a site, a `blend` must
+identify one reviewed witness per outcome. It binds the origin and successor
+statements in an exact coverage-pass dump to the raw counter. Review the
+predicate and its destination before trusting a blend. Matching block numbers,
+branch order or fallthrough flags alone cannot establish source equivalence.
+Only the selected line or branch records are reconstructed. Other records,
+the normal source checks and the coverage policy still come from the usual
+checker.
+
+For `sanitizer` edges, retain a shadow compile's coverage-pass dump
+(`-fdump-ipa-profile-blocks-details`) and its notes. The proof checks that the
+notes reproduce the retained GCC 15 graph and source locations. It associates
+the precise terminal block with a compiler UBSan abort and verifies both
+edges of that guard. Review the shadow compile inputs against the original
+recipe. A `line_only` capture can supply a positive source-line witness while
+keeping its compiler branch layout out of the branch comparison. The named
+supported-state invariants require their committed source guards and a zero
+raw count in the reviewed production tree and compiler notes. See
+`ci/coverage/gate/branchproof.py` for the version 1 fields and the invariant
+scopes. Preserve the original reports and raw counters. Header declaration
+proofs bind the original report digest and must be checked on that report.
+
 The coverage job of CI Deep takes about 21 minutes. A comparison adds one more
 instrumented build and suite run to it.
 
