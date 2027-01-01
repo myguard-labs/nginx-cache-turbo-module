@@ -18,6 +18,7 @@ import json
 import os
 import re
 import socket
+import struct
 import subprocess
 from collections.abc import Callable, Iterator
 
@@ -9271,6 +9272,23 @@ def test_l2_memcached_restart_burst_never_serves_marker(
                    vary=False, mc=mc)
 
 
+def _l2_page_matches(blob: bytes | None, page: bytes, status: int) -> bool:
+    """Check the declared CTB6 body with or without a publication identity."""
+    if blob is None or len(blob) < 92:
+        return False
+    magic, version, _, stored_status, _, headers_len, body_len = \
+        struct.unpack_from("<IHHIIII", blob)
+    body_start = 92 + headers_len
+    body_end = body_start + body_len
+    if body_end > len(blob):
+        return False
+    trailer = blob[body_end:]
+    trailer_ok = not trailer or (len(trailer) == 20 and trailer.startswith(b"CTV1"))
+    return (magic == 0x43544236 and version == 6 and stored_status == status
+            and body_len == len(page) and blob[body_start:body_end] == page
+            and trailer_ok)
+
+
 def test_l2_marker_under_object_key_is_a_miss(
         ng: Nginx, origin: Origin, redis: RedisServer) -> None:
     """A marker found under a page's own key is not a page: the origin answers
@@ -9290,8 +9308,8 @@ def test_l2_marker_under_object_key_is_a_miss(
         assert status == 200 and page != "\x04\x00" \
             and "x-cache" not in headers, (status, page, headers)
         assert origin.hits_for("/marker-as-page") == before + 1
-        assert wait_for(lambda: (redis.get_raw(l2_key("/cor5/marker-as-page"))
-                                 or b"").endswith(page.encode())), \
+        assert wait_for(lambda: _l2_page_matches(
+            redis.get_raw(l2_key("/cor5/marker-as-page")), page.encode(), status)), \
             "the page did not replace the marker in L2"
         status, again, headers = fetch(ng.port, "/cor5/marker-as-page")
         assert (status, again, headers.get("x-cache")) == (200, page, "HIT")
