@@ -5,6 +5,9 @@ server. Cache Turbo keeps the identity body. AutoCompress negotiates the
 wire coding with each client, on both cache fills and hits. Either relative
 `load_module` order works with the integrated versions.
 
+See [Loading the modules together](#loading-the-modules-together) for the
+Rust WAF load order and optional WAF alert policy.
+
 ## WordPress, WooCommerce and JSON APIs
 
 Add the zone and server inside `http`. Point the backend addresses at the
@@ -71,3 +74,36 @@ cookie even when a named cookie exception lets the cache store them. Old
 entries and entries imported from L2 stay plain until an eligible origin
 fill on this server. Keep secrets out of public responses, especially when
 reflecting request input.
+
+## Loading the modules together
+
+For a deployment with [Rust WAF](https://github.com/myguard-labs/nginx-rust-waf),
+use this order at the top level, before `http`. Use paths for modules built
+against the same nginx or Angie configuration as the daemon.
+
+```nginx
+load_module /path/to/libngx_http_waf_module.so;
+load_module /path/to/libngx_http_autocompress_filter_module.so;
+load_module /path/to/ngx_http_cache_turbo_module.so;
+```
+
+Rust WAF inspects the request in preaccess, before Cache Turbo can serve a hit
+in precontent. On the way out, Cache Turbo captures the identity response
+before AutoCompress chooses a wire encoding. AutoCompress calls the Cache
+Turbo policy and conditional-response handlers registered for the current
+configuration cycle.
+
+With a Rust WAF build that exposes `$waf_request_alert`, add the predicates
+below to a proxied route with WAF inspection, caching and adaptive compression
+enabled. An alerted request goes to the origin and skips cache storage and
+adaptive compression.
+
+```nginx
+cache_turbo_bypass $waf_request_alert;
+cache_turbo_no_store $waf_request_alert;
+autocompress_bypass $waf_request_alert;
+```
+
+Keep existing predicates, such as those for credentials, alongside
+`$waf_request_alert`. Location-level bypass and no-store predicates replace
+their corresponding inherited lists.
