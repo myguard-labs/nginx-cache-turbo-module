@@ -963,6 +963,7 @@ class L2Renewal(CacheFixture):
             l2_key,
             l2_unwrap,
             wait_for,
+            wait_port,
         )
 
         if driver == "redis":
@@ -1180,6 +1181,9 @@ class L2Renewal(CacheFixture):
         self.assertTrue(wait_for(lambda: get(key) is not None), key)
         record = get(key)
         self.assertEqual(record[-20:-16], b"CTV1")
+        # A readiness response on the original listener can precede the old
+        # workers' shutdown. Only the capped generation owns this listener.
+        self.port = unused_port()
         capped = self.configure(
             f"{cache_config} cache_turbo_max_size {len(record) - 20};",
             default=True,
@@ -1187,7 +1191,8 @@ class L2Renewal(CacheFixture):
         )
         self.assertEqual(capped.returncode, 0, capped.stderr)
         subprocess.run([*self.cmd, "-s", "reload"], check=True)
-        self.assertTrue(wait_for(lambda: self.get("/size-check-ready")[0] == 204))
+        wait_port(self.port)
+        self.assertEqual(self.get("/size-check-ready")[0], 204)
 
         path = "/size-exact"
         self.prime(path)
