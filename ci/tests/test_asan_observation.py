@@ -48,8 +48,8 @@ import test_runtime_base as base
 # and test_nginx_generated_errors_never_cached: 615 -> 617.
 # HG-STATUS-3XX-DEFAULT registers
 # test_default_status_policy_never_stores_redirects: 617 -> 618.
-# HG-STATUS-REDIRECT-REFLECT registers
-# test_redirect_location_never_reflects_attacker_authority: 618 -> 619.
+# Redirect cache and trusted-hop coverage adds one root: 618 -> 619.
+# The current root is test_redirect_cache_and_trusted_hop_config.
 # HG-AUTHORITY-SCHEME-PORT registers test_authority_scheme_port_key: 619 -> 620.
 # HG-AUTHORITY-HOST-FORMS registers test_authority_host_forms_key_identity:
 # 620 -> 621.
@@ -131,13 +131,13 @@ import test_runtime_base as base
 # Remove four live forged-cache tests from the full roster.
 ROSTER = {
     "count": 877,
-    "sha256": "1bf844993f30f964b037352aefe1c799244ceeba0fbd5b61861f8bd2b18e53bf",
+    "sha256": "c13749d7855a0231e2179094988e1f1146d5a26167b06817a5290a83de0345b0",
 }
 # CI-ASAN-DEEP-SPLIT (c1274): the pr tier runs roots 1-530, the prefix before
 # run_all's `if full_roster:` block; CI Deep keeps the full roster above.
 ROSTER_PR = {
     "count": 530,
-    "sha256": "a8102ec4460570d9c20964c98f6e5ed1dc07b1bc0cc9cb59b67c7fe2a320fb31",
+    "sha256": "c1a3a2e5b46aac5ce0644245183e7d323e85983de9b8fa1d9a23c2e08753022c",
 }
 ROSTERS = {"full": ROSTER, "pr": ROSTER_PR}
 

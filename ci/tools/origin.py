@@ -440,12 +440,14 @@ class Origin:
 
             def _status_response(self, n: int) -> None:
                 """HG-STATUS-*: /sxdef/<code> and /sxpos/<code> answer exactly
-                <code> with a per-contact body; a 3xx carries a Location. The
+                <code> with a per-contact body. The Location on a 3xx is
+                per-contact for /sxdef/ and fixed by status for /sxpos/. The
                 code is the last dash-separated field of the final path
                 segment (path part only), so both /sxdef/404 and
                 /sxdef/err-<pid>-404 work; a field that is not a 3-digit
                 body-bearing status (1xx, 204, 205, 304 included) answers 400."""
-                last = self.path.split("?", 1)[0].rsplit("/", 1)[-1]
+                path = self.path.split("?", 1)[0]
+                last = path.rsplit("/", 1)[-1]
                 field = last.rsplit("-", 1)[-1]
                 code = int(field) if (len(field) == 3 and field.isascii()
                                       and field.isdigit()) else 400
@@ -455,24 +457,8 @@ class Origin:
                 self.send_response(code)
                 self.send_header("Content-Type", "text/plain; charset=utf-8")
                 if 300 <= code < 400:
-                    self.send_header("Location", f"/dest-{n}")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                try:
-                    self.wfile.write(body)
-                except BrokenPipeError:
-                    pass
-
-            def _reflect_redirect(self) -> None:
-                """HG-STATUS-REDIRECT-REFLECT: an origin that builds an
-                absolute Location from client-chosen authority: X-Forwarded-Host
-                when present, else Host. Always a cacheable-by-policy 301."""
-                authority = (self.headers.get("X-Forwarded-Host")
-                             or self.headers.get("Host", "-"))
-                body = f"moved to {authority}\n".encode()
-                self.send_response(301)
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
-                self.send_header("Location", f"http://{authority}/landing")
+                    suffix = code if path.startswith("/sxpos/") else n
+                    self.send_header("Location", f"/dest-{suffix}")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 try:
@@ -1610,9 +1596,6 @@ class Origin:
                     return
                 if self.path.startswith(("/sxdef/", "/sxpos/")):
                     self._status_response(n)
-                    return
-                if self.path.startswith("/sxrefl/"):
-                    self._reflect_redirect()
                     return
                 body = self._request_gate_observation(n)
                 if body is None:

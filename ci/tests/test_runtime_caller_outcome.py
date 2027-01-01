@@ -58,8 +58,8 @@ class CallerOutcomeTests(unittest.TestCase):
         # and test_original_target_headers_never_cross_served; HG-STATUS-ERR-DEFAULT
         # adds test_default_status_policy_never_stores_errors and
         # test_nginx_generated_errors_never_cached; HG-STATUS-3XX-DEFAULT adds
-        # test_default_status_policy_never_stores_redirects; HG-STATUS-REDIRECT-REFLECT
-        # adds test_redirect_location_never_reflects_attacker_authority;
+        # test_default_status_policy_never_stores_redirects; the redirect
+        # cache and trusted-hop slot now runs test_redirect_cache_and_trusted_hop_config;
         # HG-AUTHORITY-SCHEME-PORT adds test_authority_scheme_port_key and
         # HG-AUTHORITY-HOST-FORMS adds test_authority_host_forms_key_identity and
         # HG-ADMIN-AUTHN-TEST adds test_admin_behind_auth_basic and
@@ -121,6 +121,7 @@ class CallerOutcomeTests(unittest.TestCase):
         # run_all's `if full_roster:` block; test_l2_outcome_counters is in the
         # moved tail, so the pr non-stats count is 530 - 7 = 523.
         for roster in (full, pr):
+            self.assertEqual(roster.count("test_redirect_cache_and_trusted_hop_config"), 1)
             self.assertEqual(roster.count("test_warm_crawl_metrics"), 1)
         self.assertEqual(len(pr), 530)
         self.assertEqual(len([name for name in pr if name not in stats_roots]), 523)

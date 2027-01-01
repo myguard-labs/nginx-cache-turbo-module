@@ -5044,8 +5044,9 @@ def _conf_12(origin_port) -> str:
 
         # HG-STATUS-ERR-DEFAULT / HG-STATUS-3XX-DEFAULT: /sxdef/ has the
         # default status policy (cache_turbo + a 200 TTL only, no status-code
-        # line); /sxpos/ opts into 404 caching as the positive control. The
-        # origin answers /sxdef/<code> and /sxpos/<code> with exactly <code>.
+        # line); /sxpos/ opts into 301, 302 and 404 caching. For redirects it
+        # uses a fixed Location per status. The origin answers both locations
+        # with the status requested in the last path segment.
         location /sxdef/ {{
             cache_turbo            main;
             cache_turbo_valid      30s;
@@ -5055,20 +5056,8 @@ def _conf_12(origin_port) -> str:
         location /sxpos/ {{
             cache_turbo            main;
             cache_turbo_valid      30s;
-            cache_turbo_valid      404 1m;
+            cache_turbo_valid      301 302 404 1m;
             add_header             X-CT-Status $cache_turbo_status always;
-            proxy_pass http://127.0.0.1:{origin_port};
-        }}
-
-        # HG-STATUS-REDIRECT-REFLECT: opt-in redirect caching on a route whose
-        # origin builds Location from X-Forwarded-Host / Host. Default key, plus
-        # the README trusted-hop template (extracted verbatim at render time).
-        location /sxrefl/ {{
-            cache_turbo            main;
-            cache_turbo_valid      30s;
-            cache_turbo_valid      301 302 307 308 1m;
-            add_header             X-CT-Status $cache_turbo_status always;
-{trusted_hop_template()}
             proxy_pass http://127.0.0.1:{origin_port};
         }}
 

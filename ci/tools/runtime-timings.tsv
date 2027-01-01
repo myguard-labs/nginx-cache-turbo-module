@@ -634,7 +634,7 @@ test_range_on_sie_serve	2.02	2.05	2.02
 test_range_sie_bytes	3.07	3.10	2.95
 test_range_suffix_hit_matches_miss	0.11	0.11	0.12
 test_range_unsatisfiable_hit_matches_miss	0.05	0.06	0.06
-test_redirect_location_never_reflects_attacker_authority	0.43	0.45	0.41
+test_redirect_cache_and_trusted_hop_config	-	-	-
 test_redis_bad_db_rejected	0.07	0.26	0.20
 test_redis_connect_backoff_config_parse	0.61	1.15	0.28
 test_redis_connect_backoff_disabled_never_arms	0.19	0.18	0.15
