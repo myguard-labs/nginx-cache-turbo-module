@@ -20,12 +20,14 @@ extract_function() {
 	type="$2"
 	name="$3"
 
-	awk -v source_name="$file" -v type="$type" -v name="$name" '
+	awk -v source_name="$file" -v fixture_name="$OUT" -v fixture_line="${4:-0}" \
+		-v type="$type" -v name="$name" '
         $0 == type { pending = 1; start = NR; buf = $0 ORS; next }
         pending && $0 ~ "^" name "\\(" {
             capture = 1
             pending = 0
-            printf "#line %d \"%s\"\n", start, source_name
+            printf "#line %d \"%s\"\n", (fixture_line ? fixture_line : start),
+                (fixture_line ? fixture_name : source_name)
             printf "%s", buf
             print
             next
@@ -224,7 +226,15 @@ extract_l2env_defines() {
 	printf '\n'
 	extract_function "$MC_SRC" 'static ngx_uint_t' ngx_http_cache_turbo_mc_marker_newer
 	printf '\n'
-	extract_function "$BLOB_SRC" uint16_t ngx_http_cache_turbo_get_u16
+} >"$OUT"
+
+# UBSan instruments the signed promotion in this duplicate reader. Keep
+# those fixture-only branches off the native blob coverage report.
+fixture_line="$(( $(wc -l < "$OUT") + 2 ))"
+extract_function "$BLOB_SRC" uint16_t ngx_http_cache_turbo_get_u16 \
+	"$fixture_line" >>"$OUT"
+
+{
 	extract_function "$BLOB_SRC" uint32_t ngx_http_cache_turbo_get_u32
 	extract_function "$HDR_INT" 'static ngx_inline const u_char *' ngx_http_cache_turbo_publication
 	extract_function "$MC_SRC" 'static ngx_int_t' ngx_http_cache_turbo_mc_retire_matches
@@ -237,7 +247,7 @@ extract_l2env_defines() {
 	extract_function "$MC_SRC" 'ngx_int_t' ngx_http_cache_turbo_memcached_set_marker
 	printf '\n'
 	printf '#line 1 "%s"\n' "$DIR/test_error_helpers.c"
-} >"$OUT"
+} >>"$OUT"
 
 for define_name in \
 	NGX_HTTP_CACHE_TURBO_L2ENV_MAGIC \

@@ -608,7 +608,15 @@ extract_304_function() {
             print prev
             capture = 1
         }
-        capture { print }
+        # The SHM shim elides this debug call. Leave blank lines in its place
+        # so GCC attributes the preceding FRESH_ONLY store to its own line.
+        capture && name == "ngx_http_cache_turbo_response_windows" \
+            && prev ~ /\*out_flags = NGX_HTTP_CACHE_TURBO_BLOBF_FRESH_ONLY;/ \
+            && /^[[:space:]]*ngx_log_debug1\(/ { skip_debug = 1 }
+        capture {
+            print (skip_debug ? "" : $0)
+            if (skip_debug && /;[[:space:]]*$/) skip_debug = 0
+        }
         capture && /^}$/ { found++; capture = 0 }
         { prev = $0 }
         END { if (found != 1) exit 1 }

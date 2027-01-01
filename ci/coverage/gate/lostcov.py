@@ -19,9 +19,11 @@ Profile provenance and comparability stay with baseprofile.py and capture.py.
 """
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -53,13 +55,19 @@ def _reject(constant):
     raise ValueError(f'invalid JSON constant {constant}')
 
 
-def _profile(path, root, name):
-    """Parse the gcovr JSON at path with root as the current directory."""
+def _decode(data):
+    return json.loads(data.decode('utf-8'), object_pairs_hook=_object, parse_constant=_reject)
+
+
+def _read_profile(path, name):
     try:
-        with open(path, 'rb') as handle:
-            document = json.loads(handle.read().decode('utf-8'), object_pairs_hook=_object, parse_constant=_reject)
+        data = Path(path).read_bytes()
+        return hashlib.sha256(data).hexdigest(), _decode(data)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as err:
         raise ValueError(f'{name} profile unreadable: {path}') from err
+
+
+def _profile(document, root, name='phase'):
     here = os.getcwd()
     try:
         os.chdir(root)
@@ -79,11 +87,27 @@ def run(args):
     """Return (exit status, result document)."""
     base_root = os.path.realpath(args.base_root)
     candidate_root = os.path.realpath(args.candidate_root)
-    base_records = _profile(args.base_profile, base_root, 'base')
-    candidate_records = _profile(args.candidate_profile, candidate_root, 'candidate')
+    base_hash, base_doc = _read_profile(args.base_profile, 'base')
+    candidate_hash, candidate_doc = _read_profile(args.candidate_profile, 'candidate')
+    base_records = _profile(base_doc, base_root, 'base')
+    candidate_records = _profile(candidate_doc, candidate_root, 'candidate')
+    proof_args = (args.gcc_proof, args.gcc_proof_sha256, args.gcov, args.gcov_dump)
+    gcc_exit = None
+    if any(proof_args):
+        if not all(proof_args):
+            raise ValueError('GCC proof requires the inventory, its trusted digest and both GCC readers')
+        try:
+            gcc_exit = _load('gccexit').Proof(
+                *proof_args[:2], {'gcov': args.gcov, 'gcov-dump': args.gcov_dump},
+                ((base_hash, sitemap._records(base_records, base_root)),
+                 (candidate_hash, sitemap._records(candidate_records, candidate_root))),
+                _decode, _profile, sitemap._git, _load('capture').PROFILES,
+            )
+        except (KeyError, TypeError) as err:
+            raise ValueError('GCC proof invalid inventory or phase report') from err
     base, candidate = sitemap.map_sites(
         base_records, candidate_records, candidate_root=candidate_root, base_root=base_root,
-        base=args.base_rev, candidate=args.candidate_rev,
+        base=args.base_rev, candidate=args.candidate_rev, gcc_exit=gcc_exit,
     )
     if not base:
         raise ValueError('no comparable sites: an empty mapping proves nothing')
@@ -100,10 +124,14 @@ def main(argv=None):
     parser.add_argument('--candidate-root', required=True, help='checkout the candidate profile was captured in')
     parser.add_argument('--base-rev', help='base commit (default: HEAD of the clean base root)')
     parser.add_argument('--candidate-rev', help='candidate commit (default: HEAD of the clean candidate root)')
+    parser.add_argument('--gcc-proof', help='independently inventoried GCC stock inputs for both profiles')
+    parser.add_argument('--gcc-proof-sha256', help='trusted SHA-256 of the GCC proof inventory')
+    parser.add_argument('--gcov', help='absolute path to the pinned gcov executable')
+    parser.add_argument('--gcov-dump', help='absolute path to the pinned gcov-dump executable')
     args = parser.parse_args(argv)
     try:
         status, result = run(args)
-    except (OSError, ValueError) as err:
+    except (OSError, ValueError, subprocess.TimeoutExpired) as err:
         print(json.dumps({'status': 'unavailable', 'reason': str(err)}, indent=2))
         return 2
     print(json.dumps(result, indent=2))
