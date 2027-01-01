@@ -390,7 +390,7 @@ def run_all(ng: Nginx, origin: Origin,
     test_authority_scheme_port_key(ng, origin)                       # HG-AUTHORITY-SCHEME-PORT
     test_authority_host_forms_key_identity(ng, origin)               # HG-AUTHORITY-HOST-FORMS
     test_default_status_policy_never_stores_redirects(ng, origin)    # HG-STATUS-3XX-DEFAULT
-    test_redirect_location_never_reflects_attacker_authority(ng, origin)  # HG-STATUS-REDIRECT-REFLECT
+    test_redirect_cache_and_trusted_hop_config(ng, origin)
     test_original_target_headers_never_cross_served(ng, origin)      # HG-FWD-ORIGINAL-TARGET
     test_default_key_varies_by_host(ng)
     test_default_key_distinguishes_sessionids(ng)
