@@ -33,7 +33,8 @@ registered = list(dict.fromkeys(re.findall(
     r'ngx_string\("(cache_turbo(?:_[^"]+)?)"\)', module)))
 internal = {"cache_turbo_probe", "cache_turbo_normalized_args",
             "cache_turbo_active", "cache_turbo_status", "cache_turbo_serve_reason",
-            "cache_turbo_compression", "cache_turbo_compression_page"}
+            "cache_turbo_compression", "cache_turbo_compression_page",
+            "cache_turbo_origin_preconditions"}
 registered = [n for n in registered
               if not n.startswith("cache_turbo_test_") and n not in internal]
 synopsis = readme.split("## Directive synopsis", 1)[1].split("\n## ", 1)[0]

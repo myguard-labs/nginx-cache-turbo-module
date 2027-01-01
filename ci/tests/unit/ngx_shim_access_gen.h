@@ -39,6 +39,10 @@ typedef struct {
     void              *pool;
     ngx_str_t          uri;
     void              *module_ctx;
+    struct {
+        void  *if_match;
+        void  *if_unmodified_since;
+    } headers_in;
 } ngx_http_request_t;
 
 typedef struct {

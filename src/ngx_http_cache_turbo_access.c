@@ -743,6 +743,15 @@ ngx_http_cache_turbo_access_prologue(ngx_http_request_t *r,
 
     hash = ngx_crc32_short(ctx->key_hash, 32);
 
+    /* Origin-only preconditions cannot be answered under only-if-cached,
+     * even on a URL whose normal policy bypasses lookup below. */
+    if ((r->headers_in.if_match != NULL
+         || r->headers_in.if_unmodified_since != NULL)
+        && ngx_http_cache_turbo_request_only_if_cached(r, ctx))
+    {
+        return NGX_HTTP_GATEWAY_TIME_OUT;
+    }
+
     /* Auto-classify (cache_turbo auto / cache_turbo_backend): a curated union of
      * CMS cacheability heuristics. When the request matches a dynamic surface of
      * an active preset (login/session cookie, backend URI, dynamic arg) skip the
@@ -843,6 +852,26 @@ ngx_http_cache_turbo_access_prologue(ngx_http_request_t *r,
     ctx->req_only_if_cached = ngx_http_cache_turbo_request_only_if_cached(r, ctx);
     ctx->req_no_store = ngx_http_cache_turbo_request_no_store(r, ctx);
     ngx_http_cache_turbo_request_freshness_bounds(r, ctx);
+
+    /* These preconditions belong to the origin (RFC 9111 section 4.3.2).
+     * Decide before any lookup or breaker/stale fallback. Keep the original
+     * fields intact: neither a cached representation nor a local filter's
+     * interpretation may replace the origin's decision. Ordinary successful
+     * GET responses can still populate the cache; HEAD capture stays disabled. */
+    if (r->headers_in.if_match != NULL
+        || r->headers_in.if_unmodified_since != NULL)
+    {
+        (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->misses, 1);
+        if (clcf->vhost_binding != NULL
+            && clcf->vhost_binding->slot != NULL)
+        {
+            (void) ngx_atomic_fetch_add(&clcf->vhost_binding->slot->misses, 1);
+        }
+        if (ngx_http_cache_turbo_vary_local_gen(clcf, z, ctx) != NGX_OK) {
+            return NGX_ERROR;
+        }
+        return NGX_DECLINED;
+    }
 
     /* Request Cache-Control: no-cache / Pragma: no-cache / max-age=0 (RFC 9111
      * §5.2.1.1/§5.2.1.4): do not reuse a stored response without validation.
