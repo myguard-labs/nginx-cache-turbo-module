@@ -4001,7 +4001,7 @@ ngx_http_cache_turbo_access_cold(ngx_http_request_t *r,
      * serve it. cache_turbo_lock off restores the old straight-to-origin path. */
     if (clcf->lock) {
         time_t     lock_ttl = clcf->lock_ttl;
-        ngx_int_t  cl;
+        ngx_int_t  cl = NGX_DECLINED;
         uint64_t   claim_owner = 0;   /* CTXRDR-ADOPT-LEASE: set on CLAIM_WINNER */
         ngx_int_t  merge_min_uses = 0;
 
