@@ -233,8 +233,10 @@ keeping its compiler branch layout out of the branch comparison. The named
 supported-state invariants require their committed source guards and a zero
 raw count in the reviewed production tree and compiler notes. See
 `ci/coverage/gate/branchproof.py` for the version 1 fields and the invariant
-scopes. Preserve the original reports and raw counters. Header declaration
-proofs bind the original report digest and must be checked on that report.
+scopes. Preserve the original reports and raw counters. If declaration
+evidence is present, the checker verifies it against the original report
+first. Replay binds a private copy to the projected report and checks the
+same source identity and header digests again.
 
 The coverage job of CI Deep takes about 21 minutes. A comparison adds one more
 instrumented build and suite run to it.

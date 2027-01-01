@@ -10,10 +10,13 @@ import hashlib
 import importlib.util
 import json
 import os
+import runpy
 import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -134,6 +137,63 @@ def test_changed_branch_pass_and_gap(repo):
     report(repo, branch=0)
     result, code = check(repo, profile)
     assert code == 1 and any('src/a.c:2: branch 0' in gap for gap in result['gaps'])
+
+
+def _branch_projection(_root, _revisions, original, gaps, _inputs):
+    assert any('src/a.c:2: branch 0' in gap for gap in gaps)
+    data = json.loads(original.read_bytes())
+    data['files'][0]['lines'][1]['branches'][0]['count'] = 1
+    return data
+
+
+def _declaration_evidence(root, original, header, present):
+    identify = runpy.run_path(str(VENDORED))['source_identity']
+    declarations = {str(header.relative_to(root)): hashlib.sha256(header.read_bytes()).hexdigest()}
+    return {
+        'schema': 'changed-coverage-c-declarations-v1',
+        'source': identify(str(root), 'HEAD'),
+        'profile_sha256': hashlib.sha256(original).hexdigest(),
+        'declaration_headers': declarations if present else {},
+    }
+
+
+@host_consumer
+@pytest.mark.parametrize(('case', 'expected'), [
+    ('present', 0), ('missing', 1), ('wrong-source', 2),
+])
+def test_branch_replay_preserves_declaration_evidence(repo, monkeypatch, case, expected):
+    change(repo)
+    header = repo / 'src/decls.h'
+    header.write_text('extern int declaration;\n')
+    git(repo, 'add', str(header))
+    profile = report(repo, branch=0)
+    original = profile.read_bytes()
+    evidence = _declaration_evidence(repo, original, header, case != 'missing')
+    if case == 'wrong-source':
+        evidence['source']['head'] = '0' * 40
+    raw = json.dumps(evidence).encode()
+    proof = repo.parent / 'header-evidence.json'
+    proof.write_bytes(raw)
+    evidence_path = str(proof)
+    if case == 'present':
+        monkeypatch.chdir(repo.parent)
+        evidence_path = os.path.relpath(proof, repo)
+    monkeypatch.setenv('CHANGED_COVERAGE_HEADER_EVIDENCE', evidence_path)
+    monkeypatch.setenv('CHANGED_COVERAGE_HEADER_EVIDENCE_SHA256', hashlib.sha256(raw).hexdigest())
+    monkeypatch.setitem(sys.modules, 'branchproof', SimpleNamespace(
+        commit_id=lambda root, ref: git(root, 'rev-parse', ref),
+        ProofInputs=lambda *inputs: inputs,
+        rebuild=_branch_projection,
+    ))
+    args = SimpleNamespace(root=repo, base='HEAD', profile=profile, mode='branch')
+    result, code = runner.run_with_proof(args, ('plan', 'digest', 'gcov', 'gcov-dump'))
+    assert code == expected, result
+    if case == 'missing':
+        assert result['gaps'] == ['src/decls.h: executable file is absent from the report']
+    if case == 'wrong-source':
+        assert result['reason'] == 'declaration evidence: source identity mismatch'
+    assert profile.read_bytes() == original
+    assert proof.read_bytes() == raw
 
 
 @host_consumer
