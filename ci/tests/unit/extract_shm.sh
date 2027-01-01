@@ -797,6 +797,7 @@ printf '#line %d "%s"\n' "$(( $(wc -l < "$OUT") + 2 ))" "$OUT_CANON" >> "$OUT"
 ACCESSSRC="$UNIT_DIR/../../../src/ngx_http_cache_turbo_access.c"
 extract_304_function "$ACCESSSRC" ngx_http_cache_turbo_brk_ref_drop
 extract_304_function "$ACCESSSRC" ngx_http_cache_turbo_brk_expire
+printf '#line %d "%s"\n' "$(( $(wc -l < "$OUT") + 2 ))" "$OUT_CANON" >> "$OUT"
 if [ ! -f "$ACCESSSRC" ]; then
     echo "✗ cannot find $ACCESSSRC" >&2
     exit 1
