@@ -345,7 +345,13 @@ size_t ngx_http_cache_turbo_redis_tagkey(ngx_str_t *prefix, u_char *name,
  * NGX_DECLINED not attempted, NGX_ERROR dropped before the wire). */
 ngx_int_t ngx_http_cache_turbo_redis_set(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, u_char *key_hash,
-    u_char *blob, size_t blob_len, time_t fresh_ttl, time_t retain_ttl);
+    u_char *blob, size_t blob_len, time_t fresh_ttl, time_t retain_ttl,
+    const ngx_http_cache_turbo_l2_store_ack_t *ack);
+
+ngx_int_t ngx_http_cache_turbo_l2_track_store(ngx_pool_t *pool,
+    ngx_http_cache_turbo_l2_store_ack_t **copy,
+    const ngx_http_cache_turbo_l2_store_ack_t *ack);
+void ngx_http_cache_turbo_l2_store_done(void *data, ngx_int_t rc);
 
 /* Async fire-and-forget DEL <key>: drop an entry from L2 so a purge that
  * cleared L1 cannot be refilled from Redis (issue P6). Own pool, never blocks,
@@ -726,6 +732,8 @@ typedef struct {
     ngx_atomic_t             refs;       /* owners: node + in-flight servers */
     uint32_t                 detached;   /* owning node dropped this buffer  */
     uint32_t                 renew_declined; /* a 304 failed to renew it    */
+    uint32_t                 l2_store_state; /* initial L2 publication    */
+    uint64_t                 revision;   /* immutable local generation      */
     uint32_t                 tags_known; /* tags/tags_len are valid          */
     uint32_t                 tags_len;   /* bytes at tags, 0 = no tags       */
     u_char                  *tags;       /* own slab allocation, or NULL     */
@@ -1092,6 +1100,9 @@ typedef struct {
  * were reduced for storage. Old entries have no positive eligibility. */
 #define NGX_HTTP_CACHE_TURBO_BLOBF_COMPRESSIBLE  0x0400
 
+/* The governing policy requires revalidation once freshness expires. */
+#define NGX_HTTP_CACHE_TURBO_BLOBF_FRESH_ONLY  0x0800
+
 /* The bit that keeps a page with these flags from this request, or 0.
  * `breaker`: the page would be the breaker's fallback. serve() enforces this;
  * the lookups and the claims ask first, so that a page the request cannot have
@@ -1219,6 +1230,46 @@ ngx_int_t ngx_http_cache_turbo_blob_validate(const u_char *blob, size_t len,
 #define NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE 92
 /* Offset of `place`; its size is NGX_HTTP_CACHE_TURBO_PLACE_LEN. */
 #define NGX_HTTP_CACHE_TURBO_BLOB_PLACE_OFF 74
+
+/* An ordinary L2 publication has an opaque identity after the declared
+ * body. The object layout and marker layout are unchanged. Legacy objects
+ * have no identity, and a matching suffix inside a body is never a version. */
+#define NGX_HTTP_CACHE_TURBO_PUBLICATION_MAGIC "CTV1"
+#define NGX_HTTP_CACHE_TURBO_PUBLICATION_LEN 20
+
+#define NGX_HTTP_CACHE_TURBO_L2_STORE_PENDING  1
+#define NGX_HTTP_CACHE_TURBO_L2_STORE_UNKNOWN  2
+
+void ngx_http_cache_turbo_blob_publication_done(
+    ngx_http_cache_turbo_zone_t *z, u_char *key, const ngx_str_t *version,
+    ngx_int_t rc);
+
+static ngx_inline const u_char *
+ngx_http_cache_turbo_publication(const u_char *blob, size_t len)
+{
+    const u_char  *version;
+    size_t         remaining, headers, body;
+
+    if (len < NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE
+              + NGX_HTTP_CACHE_TURBO_PUBLICATION_LEN)
+    {
+        return NULL;
+    }
+
+    remaining = len - NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE
+                    - NGX_HTTP_CACHE_TURBO_PUBLICATION_LEN;
+    headers = ngx_http_cache_turbo_get_u32(blob + 16);
+    body = ngx_http_cache_turbo_get_u32(blob + 20);
+    version = blob + len - NGX_HTTP_CACHE_TURBO_PUBLICATION_LEN;
+
+    if (headers > remaining || body != remaining - headers
+        || ngx_memcmp(version, NGX_HTTP_CACHE_TURBO_PUBLICATION_MAGIC, 4) != 0)
+    {
+        return NULL;
+    }
+
+    return version;
+}
 
 /*
  * GET-WRONG-KEY: L2 key-binding envelope. Every value the module stores in
@@ -1753,6 +1804,8 @@ ngx_int_t ngx_http_cache_turbo_header_filter(ngx_http_request_t *r);
 ngx_int_t ngx_http_cache_turbo_body_filter(ngx_http_request_t *r,
     ngx_chain_t *in);
 ngx_int_t ngx_http_cache_turbo_filter_chain_init(void);
+ngx_http_cache_turbo_zone_t *ngx_http_cache_turbo_warm_defer_outcome(
+    ngx_http_request_t *r);
 ngx_uint_t ngx_http_cache_turbo_304_renewable(
     const ngx_http_cache_turbo_loc_conf_t *clcf, ngx_uint_t flags,
     ngx_uint_t tags_known);

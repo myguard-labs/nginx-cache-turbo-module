@@ -1,4 +1,4 @@
-# sync-sha: c6e0641bdb76972eb5e911707cc093ec71c0f78a030786a1c5ca8460ec59944d
+# sync-sha: 51bedf3321f3ed199a4ef54b6ab6fcd75e24c524d5e25a8a9a13312c8876bc9d
 name: Build & Test
 
 # One build of a server and the module, then every suite that uses it: unit tests,
@@ -129,6 +129,26 @@ jobs:
         run: >-
           python3 ci/tests/test_backend_outage_log.py --nginx-binary "$SERVER_BINARY"
           --module "$SERVER_MODULE" --output "$RUNNER_TEMP/backend-outage-log"
+
+      - name: Shared-cache revalidation and L2 renewal
+        if: ${{ inputs.server == 'NGINX_VERSION' }}
+        run: |
+          export CT_NGINX="$SERVER_BINARY" CT_MODULE="$SERVER_MODULE"
+          export PYTHONPATH="$GITHUB_WORKSPACE/ci/tools"
+          cd ci/tests/cache_review
+          python3 -B -m unittest -v \
+            http_checks.Responses.test_H3_expired \
+            http_checks.Responses.test_H3_outage \
+            http_checks.Responses.test_H3_renewal_outage \
+            http_checks.Responses.test_H3_ignore \
+            http_checks.Responses.test_H3_respect \
+            http_checks.Responses.test_H3_breaker_l1 \
+            http_checks.Responses.test_H3_breaker_l2 \
+            http_checks.Responses.test_H3_breaker_respect \
+            http_checks.Responses.test_H3_breaker_ignore \
+            http_checks.Responses.test_H3_breaker_reentry \
+            http_checks.L2Renewal.test_H3_redis_renewal \
+            http_checks.L2Renewal.test_H3_memcached_renewal
 
       # The presets still run when the runtime suite failed.
       - name: Keep Test::Nginx away from the ports of other jobs

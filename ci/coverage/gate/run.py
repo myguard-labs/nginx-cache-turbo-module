@@ -6,14 +6,20 @@ this file; coverage provenance is separate work. Unsafe Git names cannot be attr
 reliably by the consumer and therefore fail closed.
 """
 import argparse
+import hashlib
+import importlib
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 CONSUMER = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'vendor', 'changed-coverage')
 SAFE_PATH = re.compile(rb'[A-Za-z0-9_./-]+\Z')
+HEADER_EVIDENCE = 'CHANGED_COVERAGE_HEADER_EVIDENCE'
+HEADER_EVIDENCE_SHA256 = 'CHANGED_COVERAGE_HEADER_EVIDENCE_SHA256'
 # Inherited variables that make Git ignore `-C root` and select another
 # repository, index or object store (Git's own `rev-parse --local-env-vars`).
 REPOSITORY_ENV = (
@@ -26,8 +32,13 @@ REPOSITORY_ENV = (
 
 
 def run(root, base, profile, mode, consumer=CONSUMER):
+    return _run(root, base, profile, mode, (consumer, os.environ))
+
+
+def _run(root, base, profile, mode, execution):
     root = os.path.realpath(root)
-    env = {k: v for k, v in os.environ.items() if k not in REPOSITORY_ENV}
+    consumer, env = execution
+    env = {k: v for k, v in env.items() if k not in REPOSITORY_ENV}
     try:
         def git(*args):
             return subprocess.run(['git', '-C', root, *args], check=True, capture_output=True, env=env).stdout
@@ -69,14 +80,79 @@ def run(root, base, profile, mode, consumer=CONSUMER):
         return {'status': 'unavailable', 'reason': str(err)}, 2
 
 
+def _project_declaration_evidence(env, root, original, projection):
+    """Carry authenticated header declarations through the branch projection."""
+    if HEADER_EVIDENCE not in env and HEADER_EVIDENCE_SHA256 not in env:
+        return env
+    # The original consumer already validated these exact bytes, including
+    # their source identity. The next consumer checks that identity again.
+    raw = Path(root, env[HEADER_EVIDENCE]).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != env[HEADER_EVIDENCE_SHA256]:
+        raise ValueError('declaration evidence changed during GCC branch replay')
+    evidence = json.loads(raw)
+    if evidence['profile_sha256'] != hashlib.sha256(original.read_bytes()).hexdigest():
+        raise ValueError('declaration evidence does not identify the original branch report')
+    evidence['profile_sha256'] = hashlib.sha256(projection.read_bytes()).hexdigest()
+    derived = json.dumps(evidence).encode()
+    target = projection.with_name('declarations.json')
+    target.write_bytes(derived)
+    return {**env, HEADER_EVIDENCE: str(target),
+            HEADER_EVIDENCE_SHA256: hashlib.sha256(derived).hexdigest()}
+
+
+def run_with_proof(args, proof_inputs):
+    """Keep the original report immutable and recheck the audited projection."""
+    try:
+        if args.mode != 'branch' or not all(proof_inputs):
+            raise ValueError('GCC branch proof requires branch mode, a digest and both readers')
+        root = os.path.realpath(args.root)
+        branchproof = importlib.import_module('branchproof')
+        revisions = branchproof.commit_id(root, args.base), branchproof.commit_id(root, 'HEAD')
+        original = Path(args.profile).resolve(strict=True)
+        env = os.environ.copy()
+        with tempfile.TemporaryDirectory(prefix='ct-coverage-') as tmp:
+            snapshot = Path(tmp, 'original.json')
+            stamp = original.stat()
+            snapshot.write_bytes(original.read_bytes())
+            os.utime(snapshot, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            result, code = _run(root, revisions[0], snapshot, args.mode, (CONSUMER, env))
+            if code == 2:
+                return result, code
+            data = branchproof.rebuild(
+                root, revisions, snapshot, result['gaps'],
+                branchproof.ProofInputs(*proof_inputs),
+            )
+            profile = Path(tmp, 'profile.json')
+            profile.write_text(json.dumps(data), encoding='utf-8')
+            os.utime(profile, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            if branchproof.commit_id(root, 'HEAD') != revisions[1]:
+                raise ValueError('GCC branch proof source revision changed during replay')
+            result = _run(root, revisions[0], profile, args.mode,
+                          (CONSUMER, _project_declaration_evidence(env, root, snapshot, profile)))
+            if branchproof.commit_id(root, 'HEAD') != revisions[1]:
+                raise ValueError('GCC branch proof source revision changed during replay')
+            return result
+    except (OSError, ValueError, KeyError, TypeError,
+            RecursionError, subprocess.SubprocessError) as err:
+        return {'status': 'unavailable', 'reason': str(err)}, 2
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', required=True)
     parser.add_argument('--base', required=True)
     parser.add_argument('--profile', required=True)
     parser.add_argument('--mode', choices=('stable', 'branch'), required=True)
+    parser.add_argument('--gcc-branch-proof', help='reviewed GCC branch correspondence')
+    parser.add_argument('--gcc-branch-proof-sha256', help='trusted correspondence digest')
+    parser.add_argument('--gcov', help='absolute path to the pinned GCC v2 reader')
+    parser.add_argument('--gcov-dump', help='absolute path to the pinned GCC notes reader')
     args = parser.parse_args()
-    result, code = run(args.root, args.base, args.profile, args.mode)
+    proof_args = args.gcc_branch_proof, args.gcc_branch_proof_sha256, args.gcov, args.gcov_dump
+    if any(value is not None for value in proof_args):
+        result, code = run_with_proof(args, proof_args)
+    else:
+        result, code = run(args.root, args.base, args.profile, args.mode)
     print(json.dumps(result, indent=2))
     return code
 

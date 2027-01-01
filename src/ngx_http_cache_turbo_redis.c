@@ -165,6 +165,8 @@ typedef struct {
      * keys removed (":0" included) or an error. Any other reply is refused as
      * malformed, because it does not say that the keys are gone. */
     unsigned                     drain_integers:1;
+    unsigned                     drain_set:1;  /* tracked SET needs +OK */
+    unsigned                     drain_retire:1;
 
     /* COR5-PURGE-VARIDX-RACE: this op incremented the zone's varidx_inflight
      * counter before launch and owes it a decrement in op_done. Only the
@@ -1363,7 +1365,8 @@ ngx_http_cache_turbo_redis_op_create(ngx_http_cache_turbo_loc_conf_t *clcf)
 ngx_int_t
 ngx_http_cache_turbo_redis_set(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, u_char *key_hash,
-    u_char *blob, size_t blob_len, time_t fresh_ttl, time_t retain_ttl)
+    u_char *blob, size_t blob_len, time_t fresh_ttl, time_t retain_ttl,
+    const ngx_http_cache_turbo_l2_store_ack_t *ack)
 {
     static const char  head[] = "*5\r\n$3\r\nSET\r\n$%uz\r\n";
     static const char  value[] = "\r\n$%uz\r\n";
@@ -1373,6 +1376,7 @@ ngx_http_cache_turbo_redis_set(ngx_http_request_t *r,
     ngx_http_cache_turbo_redis_op_t  *op;
     size_t                            len, key_len, value_len, ms_len;
     u_char                           *p, ms[NGX_INT64_LEN];
+    ngx_http_cache_turbo_l2_store_ack_t *receipt;
 
     if (!clcf->redis_enable) {
         return NGX_DECLINED;
@@ -1391,10 +1395,20 @@ ngx_http_cache_turbo_redis_set(ngx_http_request_t *r,
     pool = op->pool;
     op->is_store = 1;
 
-    /* Account an armed backoff before allocating the SET payload. */
+    /* Account an armed backoff before allocating the SET payload or receipt. */
     if (ngx_http_cache_turbo_redis_check_backoff(op, clcf) != NGX_OK) {
         ngx_destroy_pool(pool);
         return NGX_ERROR;
+    }
+
+    if (ack != NULL) {
+        if (ngx_http_cache_turbo_l2_track_store(pool, &receipt, ack) != NGX_OK) {
+            ngx_destroy_pool(pool);
+            return NGX_ERROR;
+        }
+        op->drain_data = receipt;
+        op->drain_cb = ngx_http_cache_turbo_l2_store_done;
+        op->drain_set = 1;
     }
 
     /* Bound the whole frame before adding either variable input length.
@@ -1476,6 +1490,80 @@ ngx_http_cache_turbo_redis_fire_argv(ngx_http_cache_turbo_loc_conf_t *clcf,
     }
 
     return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_cache_turbo_redis_retire(ngx_http_cache_turbo_loc_conf_t *clcf,
+    u_char *key_hash, const ngx_str_t *version, const ngx_str_t *legacy,
+    void (*done)(void *data, ngx_int_t rc), void *data)
+{
+    /* Treat older unversioned values as exact bytes, apart from the two
+     * local header hints stripped on L2 ingress. Modern writes compare only
+     * their key binding and opaque version, independent of body size. */
+    static const ngx_str_t script = ngx_string(
+        "local v=redis.call('GET',KEYS[1]) "
+        "if not v or v:sub(1,36)~=ARGV[1] then return 0 end "
+        "local old=ARGV[2] "
+        "if ARGV[3]=='1' then "
+            "local function u32(i) "
+                "local a,b,c,d=v:byte(i,i+3) "
+                "return a+256*b+65536*c+16777216*d end "
+            "if #v<148 or u32(53)+u32(57)~=#v-128-#old then return 2 end "
+            "local tail=v:sub(-#old) "
+            "if tail:sub(1,4)~=old:sub(1,4) then return 2 end "
+            "if tail~=old then return 0 end "
+        "else "
+            "local b=v:sub(37) "
+            "if #b~=#old or b:sub(1,6)~=old:sub(1,6) "
+               "or b:sub(9)~=old:sub(9) "
+               "or bit.band(bit.bxor(b:byte(7),old:byte(7)),223)~=0 "
+               "or bit.band(bit.bxor(b:byte(8),old:byte(8)),251)~=0 "
+            "then return 2 end "
+        "end "
+        "return redis.call('DEL',KEYS[1])");
+
+    ngx_str_t                         argv[7];
+    u_char                            envelope[NGX_HTTP_CACHE_TURBO_L2ENV_LEN];
+    ngx_http_cache_turbo_redis_op_t  *op;
+
+    op = ngx_http_cache_turbo_redis_op_create(clcf);
+    if (op == NULL) {
+        return NGX_ERROR;
+    }
+
+    ngx_str_set(&argv[0], "EVAL");
+    argv[1] = script;
+    ngx_str_set(&argv[2], "1");
+    argv[3].data = ngx_pnalloc(op->pool, clcf->redis_prefix.len + 64);
+    if (argv[3].data == NULL) {
+        goto failed;
+    }
+    argv[3].len = ngx_http_cache_turbo_redis_key(&clcf->redis_prefix,
+                                                  key_hash, argv[3].data);
+    (void) ngx_http_cache_turbo_l2env_write(envelope, key_hash);
+    argv[4].data = envelope;
+    argv[4].len = sizeof(envelope);
+    argv[5] = version->len != 0 ? *version : *legacy;
+    argv[6].data = version->len != 0 ? (u_char *) "1" : (u_char *) "0";
+    argv[6].len = 1;
+
+    op->send = ngx_http_cache_turbo_redis_encode(op->pool, argv, 7);
+    op->drain_cb = done;
+    op->drain_data = data;
+    op->drain_integers = 1;
+    op->drain_retire = 1;
+    if (op->send == NULL
+        || ngx_http_cache_turbo_redis_launch(op, clcf,
+                ngx_http_cache_turbo_redis_read_drain) != NGX_OK)
+    {
+        goto failed;
+    }
+    return NGX_OK;
+
+failed:
+    ngx_destroy_pool(op->pool);
+    return NGX_ERROR;
 }
 
 
@@ -3256,6 +3344,7 @@ ngx_http_cache_turbo_redis_read_drain(ngx_event_t *rev)
         err_reply = 0;
         p = op->recv;
         last = op->recv + op->recv_len;
+        count = 0;
         while (seen < expected) {
             rc = ngx_http_cache_turbo_redis_frame(p, last,
                      sizeof(op->recv) - (size_t) (p - op->recv), 0, &next);
@@ -3274,6 +3363,10 @@ ngx_http_cache_turbo_redis_read_drain(ngx_event_t *rev)
                     && ngx_http_cache_turbo_redis_error_reason(p,
                            (size_t) (next - p))
                        != NGX_HTTP_CACHE_TURBO_L2_REASON_OTHER)
+                || (op->drain_set && *p != '-'
+                    && (next - p != sizeof("+OK\r\n") - 1
+                        || ngx_strncmp(p, "+OK\r\n", sizeof("+OK\r\n") - 1)
+                           != 0))
                 || (op->drain_integers && *p != '-'
                     && (*p != ':'
                         || ngx_http_cache_turbo_redis_resp_len_line(p,
@@ -3302,6 +3395,10 @@ ngx_http_cache_turbo_redis_read_drain(ngx_event_t *rev)
                 ngx_log_error(NGX_LOG_INFO, c->log, 0,
                               "cache_turbo: redis command error: %*s",
                               (size_t) (next - p > 64 ? 64 : next - p), p);
+            } else if (op->drain_retire && count > 1) {
+                /* An unmatched legacy blob can still be the same publication
+                 * after an earlier L1-only renewal. Absence is unproven. */
+                op->drain_failed = 1;
             }
             seen++;
             p = next;
@@ -6068,6 +6165,7 @@ ngx_cache_turbo_backend_t  ngx_http_cache_turbo_redis_backend = {
     ngx_http_cache_turbo_redis_lock,
     ngx_http_cache_turbo_redis_unlock,
     ngx_http_cache_turbo_redis_del_cb,
+    ngx_http_cache_turbo_redis_retire,
 };
 
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \

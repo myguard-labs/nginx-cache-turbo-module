@@ -105,6 +105,7 @@ struct ngx_connection_s {
  * src/core/ngx_core.h and src/core/ngx_string.h. */
 #define CRLF  "\r\n"
 #define ngx_memcmp(s1, s2, n)  memcmp(s1, s2, n)
+#define ngx_strncmp(s1, s2, n) strncmp((const char *) (s1), (const char *) (s2), n)
 
 typedef struct {
     int  fuzz_unused;

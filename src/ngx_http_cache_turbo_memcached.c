@@ -62,6 +62,7 @@
  * trailing "\r\nEND\r\n" — a comfortable slab over MAX_VALUE. */
 #define NGX_HTTP_CACHE_TURBO_MC_MAX_REPLY  (NGX_HTTP_CACHE_TURBO_MC_MAX_VALUE \
                                             + 4096)
+#define NGX_HTTP_CACHE_TURBO_MC_RETIRED    "CTV0"
 
 
 /*
@@ -86,10 +87,11 @@ typedef struct {
     ngx_pool_cleanup_t               *req_cln;
     void                            (*read_handler)(ngx_event_t *);
 
-    /* del_cb only: mc_op_done calls drain_cb once with drain_data (from
+    /* mc_op_done calls drain_cb once with drain_data (from
      * op->pool, may be NULL) and the outcome. */
     void                            (*drain_cb)(void *data, ngx_int_t rc);
     void                             *drain_data;
+    unsigned                          drain_failed:1;
 
     u_char                           *rbuf;     /* GET: growable reply buffer  */
     ngx_str_t                         key;      /* GET: requested key; the
@@ -125,8 +127,11 @@ typedef struct {
     unsigned                          is_cas:1; /* conditional marker store */
     ngx_http_cache_turbo_vhost_slot_t *vhost;
 
-    /* Guarded marker publication owns this payload across both commands. */
+    /* A conditional write owns this payload across both commands. */
     ngx_str_t                         marker;
+    ngx_str_t                         expected;
+    unsigned                          retire:1;
+    unsigned                          versioned:1;
     time_t                            exptime;
 } ngx_http_cache_turbo_mc_op_t;
 
@@ -627,13 +632,15 @@ ngx_http_cache_turbo_mc_op_create(ngx_http_cache_turbo_loc_conf_t *clcf)
 static ngx_int_t
 ngx_http_cache_turbo_memcached_set(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, u_char *key_hash,
-    u_char *blob, size_t blob_len, time_t fresh_ttl, time_t retain_ttl)
+    u_char *blob, size_t blob_len, time_t fresh_ttl, time_t retain_ttl,
+    const ngx_http_cache_turbo_l2_store_ack_t *ack)
 {
     ngx_pool_t                    *pool;
     ngx_buf_t                     *b;
     ngx_http_cache_turbo_mc_op_t  *op;
     u_char                        *keybuf, *p;
     size_t                         keylen, hdr;
+    ngx_http_cache_turbo_l2_store_ack_t *receipt;
 
     if (!clcf->redis_enable) {
         return NGX_DECLINED;
@@ -668,10 +675,19 @@ ngx_http_cache_turbo_memcached_set(ngx_http_request_t *r,
     pool = op->pool;
     op->is_store = 1;
 
-    /* Account an armed backoff before allocating the SET payload. */
+    /* Account an armed backoff before allocating the SET payload or receipt. */
     if (ngx_http_cache_turbo_mc_check_backoff(op, &clcf->redis_addr) != NGX_OK) {
         ngx_destroy_pool(pool);
         return NGX_ERROR;
+    }
+
+    if (ack != NULL) {
+        if (ngx_http_cache_turbo_l2_track_store(pool, &receipt, ack) != NGX_OK) {
+            ngx_destroy_pool(pool);
+            return NGX_ERROR;
+        }
+        op->drain_data = receipt;
+        op->drain_cb = ngx_http_cache_turbo_l2_store_done;
     }
 
     keybuf = ngx_pnalloc(pool, clcf->redis_prefix.len + 64);
@@ -786,6 +802,73 @@ ngx_http_cache_turbo_memcached_set_marker(
     }
 
     return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_cache_turbo_memcached_retire(ngx_http_cache_turbo_loc_conf_t *clcf,
+    u_char *key_hash, const ngx_str_t *version, const ngx_str_t *legacy,
+    void (*done)(void *data, ngx_int_t rc), void *data)
+{
+    ngx_http_cache_turbo_mc_op_t  *op;
+    const ngx_str_t               *expected;
+    ngx_buf_t                     *b;
+    u_char                        *p;
+
+    op = ngx_http_cache_turbo_mc_op_create(clcf);
+    if (op == NULL) {
+        return NGX_ERROR;
+    }
+    if (ngx_http_cache_turbo_mc_check_backoff(op, &clcf->redis_addr) != NGX_OK) {
+        goto failed;
+    }
+
+    op->retire = 1;
+    op->versioned = version->len != 0;
+    op->drain_cb = done;
+    op->drain_data = data;
+    expected = op->versioned ? version : legacy;
+    op->expected.len = expected->len;
+    op->expected.data = ngx_pnalloc(op->pool, expected->len);
+    op->key.data = ngx_pnalloc(op->pool, clcf->redis_prefix.len + 64);
+    op->rcap = ngx_pagesize * 4;
+    op->rbuf = ngx_pnalloc(op->pool, op->rcap);
+    op->marker.len = NGX_HTTP_CACHE_TURBO_L2ENV_LEN
+                     + sizeof(NGX_HTTP_CACHE_TURBO_MC_RETIRED "\r\n") - 1;
+    op->marker.data = ngx_pnalloc(op->pool, op->marker.len);
+    if (op->expected.data == NULL || op->key.data == NULL
+        || op->rbuf == NULL || op->marker.data == NULL)
+    {
+        goto failed;
+    }
+
+    /* CAS replaces the exact item with a short-lived non-object. An
+     * ordinary refill may replace it immediately. */
+    op->exptime = 1;
+    ngx_memcpy(op->key_hash, key_hash, sizeof(op->key_hash));
+    ngx_memcpy(op->expected.data, expected->data, expected->len);
+    p = ngx_http_cache_turbo_l2env_write(op->marker.data, key_hash);
+    ngx_memcpy(p, NGX_HTTP_CACHE_TURBO_MC_RETIRED "\r\n",
+               sizeof(NGX_HTTP_CACHE_TURBO_MC_RETIRED "\r\n") - 1);
+    op->key.len = ngx_http_cache_turbo_redis_key(&clcf->redis_prefix, key_hash,
+                                                 op->key.data);
+    b = ngx_create_temp_buf(op->pool, sizeof("gets ") - 1 + op->key.len + 2);
+    if (b == NULL) {
+        goto failed;
+    }
+
+    b->last = ngx_sprintf(b->last, "gets %V\r\n", &op->key);
+    op->send = b;
+    if (ngx_http_cache_turbo_mc_connect_impl(op, &clcf->redis_addr,
+            ngx_http_cache_turbo_mc_read_marker, 1) != NGX_OK)
+    {
+        goto failed;
+    }
+    return NGX_OK;
+
+failed:
+    ngx_destroy_pool(op->pool);
+    return NGX_ERROR;
 }
 
 
@@ -1293,6 +1376,9 @@ ngx_http_cache_turbo_mc_read_drain(ngx_event_t *rev)
 
         if (ack) {
             op->clean = 1;
+            if (op->retire && op->recv[0] == 'E') {
+                op->drain_failed = 1;      /* lost CAS: revalidation unproven */
+            }
         } else {
             /* Bytes past the line are a framing violation (PROTOCOL). A
              * single framed error line or failure status (SERVER_ERROR,
@@ -1642,6 +1728,46 @@ ngx_http_cache_turbo_mc_marker_newer(ngx_http_cache_turbo_mc_op_t *op,
 }
 
 
+static ngx_int_t
+ngx_http_cache_turbo_mc_retire_matches(ngx_http_cache_turbo_mc_op_t *op,
+    u_char *blob, size_t len)
+{
+    const u_char  *version, *old = op->expected.data;
+    uint16_t       difference;
+
+    if (ngx_http_cache_turbo_l2env_strip(op->key_hash, &blob, &len) != NGX_OK) {
+        return NGX_DECLINED;
+    }
+
+    if (len == sizeof(NGX_HTTP_CACHE_TURBO_MC_RETIRED) - 1
+        && ngx_memcmp(blob, NGX_HTTP_CACHE_TURBO_MC_RETIRED, len) == 0)
+    {
+        return NGX_DECLINED;
+    }
+
+    if (op->versioned) {
+        version = ngx_http_cache_turbo_publication(blob, len);
+        if (version == NULL) {
+            return len >= NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE
+                   ? NGX_ERROR : NGX_DECLINED;
+        }
+        return ngx_memcmp(version, old, NGX_HTTP_CACHE_TURBO_PUBLICATION_LEN)
+               == 0 ? NGX_OK : NGX_DECLINED;
+    }
+
+    if (len != op->expected.len) {
+        return NGX_ERROR;
+    }
+
+    difference = ngx_http_cache_turbo_get_u16(blob + 6)
+                 ^ ngx_http_cache_turbo_get_u16(old + 6);
+    return (difference & ~(NGX_HTTP_CACHE_TURBO_BLOBF_HDRS_VETTED
+                            | NGX_HTTP_CACHE_TURBO_BLOBF_COMPRESSIBLE)) == 0
+        && ngx_memcmp(blob, old, 6) == 0
+        && ngx_memcmp(blob + 8, old + 8, len - 8) == 0 ? NGX_OK : NGX_ERROR;
+}
+
+
 /* The <cas> field of a VALUE line that mc_parse() accepted; `data` is the value
  * behind it. NGX_ERROR: no such field, or not a decimal of 1 to 20 digits. */
 static ngx_int_t
@@ -1766,14 +1892,20 @@ ngx_http_cache_turbo_mc_read_marker(ngx_event_t *rev)
 
     if (rc == NGX_OK) {
         rc = ngx_http_cache_turbo_mc_cas_token(op, blob, &token);
-        if (rc == NGX_OK
-            && ngx_http_cache_turbo_mc_marker_newer(op, blob, blob_len))
-        {
+        if (rc == NGX_OK) {
+            if (op->retire) {
+                rc = ngx_http_cache_turbo_mc_retire_matches(op, blob, blob_len);
+            } else if (ngx_http_cache_turbo_mc_marker_newer(op, blob, blob_len)) {
+                rc = NGX_DECLINED;
+            }
+        }
+        if (rc == NGX_DECLINED || (op->retire && rc == NGX_ERROR
+                                  && token.len != 0)) {
             ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, 0,
-                           "cache_turbo: memcached has a newer vary marker, "
-                           "not stored");
+                           "cache_turbo: memcached conditional write declined");
             /* mc_parse() refuses bytes behind the reply: a reply boundary. */
             op->clean = 1;
+            op->drain_failed = (rc == NGX_ERROR);
             ngx_http_cache_turbo_mc_op_done(op);
             return;
         }
@@ -1783,6 +1915,12 @@ ngx_http_cache_turbo_mc_read_marker(ngx_event_t *rev)
         ngx_http_cache_turbo_l2_reason(op,
             ngx_http_cache_turbo_mc_error_reason(op->rbuf, op->rlen));
         ngx_http_cache_turbo_mc_op_fail(op);
+        return;
+    }
+
+    if (op->retire && rc == NGX_DECLINED) {
+        op->clean = 1;
+        ngx_http_cache_turbo_mc_op_done(op);
         return;
     }
 
@@ -1877,7 +2015,8 @@ ngx_http_cache_turbo_mc_op_done(ngx_http_cache_turbo_mc_op_t *op)
      * DELETED or NOT_FOUND sets op->clean. Before the pool goes: drain_data
      * lives in it. */
     if (op->drain_cb != NULL) {
-        op->drain_cb(op->drain_data, op->clean ? NGX_OK : NGX_ERROR);
+        op->drain_cb(op->drain_data,
+                     op->clean && !op->drain_failed ? NGX_OK : NGX_ERROR);
     }
 
     if (c) {
@@ -2038,6 +2177,7 @@ ngx_cache_turbo_backend_t  ngx_http_cache_turbo_memcached_backend = {
     NULL,   /* lock      — no atomic NX  */
     NULL,   /* unlock                    */
     ngx_http_cache_turbo_memcached_del_cb,
+    ngx_http_cache_turbo_memcached_retire,
 };
 
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \

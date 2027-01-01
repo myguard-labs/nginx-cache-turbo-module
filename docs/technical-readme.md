@@ -482,8 +482,13 @@ served stale during a refresh, and until when it may replace an error of the
 origin. The origin can set the last two with `stale-while-revalidate` and
 `stale-if-error`. `cache_turbo_keep_stale` (default 24 hours) applies only if
 the origin gave no `stale-if-error`; the origin's wish is not stretched.
-`must-revalidate` and `proxy-revalidate` remove both windows
-(`ngx_http_cache_turbo_response_windows`).
+`must-revalidate` and `proxy-revalidate` remove both windows and prevent
+breaker fallback after the freshness deadline. An `s-maxage` that supplies
+the lifetime in `honor` mode has the same effect
+(`ngx_http_cache_turbo_response_windows`). Cached entries written before this
+change can lack the revalidation flag. Those entries retain their previous
+stale-serving policy, including breaker eligibility, until they are replaced
+or purged.
 
 ### What is in a stored page
 
@@ -613,8 +618,12 @@ stateDiagram-v2
 
 An eligible replacement starts a new lifetime. A matching 304 can renew the
 existing body when `ngx_http_cache_turbo_304_renew` accepts its validator and
-updated response policy. It renews only the copy it checked. If refresh
-fails, the old copy keeps its existing deadlines. A copy past the ordinary
+updated response policy. It renews only the copy it checked. When the
+updated policy requires revalidation on expiry and L2 is enabled, the cache
+confirms retirement of the superseded L2 publication before renewing the
+matching L1 copy. A page that fits the size cap only without its L2
+publication identity stays in L1. If refresh fails, the old copy keeps its
+existing deadlines. A copy past the ordinary
 stale window may still serve as a fallback for an eligible origin error
 within its stale-if-error window. See [How long a page lives](#how-long-a-page-lives).
 

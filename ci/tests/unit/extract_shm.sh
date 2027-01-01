@@ -608,7 +608,15 @@ extract_304_function() {
             print prev
             capture = 1
         }
-        capture { print }
+        # The SHM shim elides this debug call. Leave blank lines in its place
+        # so GCC attributes the preceding FRESH_ONLY store to its own line.
+        capture && name == "ngx_http_cache_turbo_response_windows" \
+            && prev ~ /\*out_flags = NGX_HTTP_CACHE_TURBO_BLOBF_FRESH_ONLY;/ \
+            && /^[[:space:]]*ngx_log_debug1\(/ { skip_debug = 1 }
+        capture {
+            print (skip_debug ? "" : $0)
+            if (skip_debug && /;[[:space:]]*$/) skip_debug = 0
+        }
         capture && /^}$/ { found++; capture = 0 }
         { prev = $0 }
         END { if (found != 1) exit 1 }
@@ -617,7 +625,8 @@ extract_304_function() {
 extract_304_defines "$HDR_INT" BLOBF_BREAKER_ONLY BLOBF_HEAD_DERIVED \
     BLOBF_AE_CLASS_MASK BLOBF_AE_CLASS_SHIFT AE_CLASS_IDENTITY AE_CLASS_GZIP \
     AE_CLASS_BR AE_CLASS_ZSTD BLOBF_AUTH_SHAREABLE BLOBF_ORIGIN_ENCODED \
-    BLOBF_HDRS_VETTED BLOBF_POLICY_KNOWN BLOBF_COMPRESSIBLE
+    BLOBF_HDRS_VETTED BLOBF_POLICY_KNOWN BLOBF_COMPRESSIBLE BLOBF_FRESH_ONLY \
+    PUBLICATION_MAGIC PUBLICATION_LEN L2_STORE_PENDING
 awk '
     /^typedef struct \{$/ { buf = ""; capture = 1 }
     capture { buf = buf $0 ORS }
@@ -633,6 +642,7 @@ for fn in ngx_http_cache_turbo_get_u16 ngx_http_cache_turbo_get_u32; do
         "$fn"
 done
 extract_304_function "$HDR_INT" ngx_http_cache_turbo_entry_refused
+extract_304_function "$HDR_INT" ngx_http_cache_turbo_publication
 
 # --- slice the function bodies in source order.
 # nginx style: a definition is a bare return-type line (`void`, `ngx_int_t`,
@@ -758,15 +768,18 @@ awk '
     /^typedef struct \{$/ { buf = ""; capture = 1 }
     capture { buf = buf $0 ORS }
     capture && /^}/ {
-        if ($0 == "} ngx_http_cache_turbo_tags_t;") { printf "%s", buf; found++ }
+        if ($0 == "} ngx_http_cache_turbo_tags_t;" || $0 == "} ngx_http_cache_turbo_304_pending_t;") {
+            printf "%s", buf; found++
+        }
         capture = 0
     }
-    END { if (found != 1) exit 1 }
+    END { if (found != 2) exit 1 }
 ' "$FILTERSRC" >> "$OUT"
 for fn in ngx_http_cache_turbo_tags_indexable ngx_http_cache_turbo_tags_vary \
           ngx_http_cache_turbo_tag_too_long \
           ngx_http_cache_turbo_body_filter_tag_split ngx_http_cache_turbo_tags_collect \
-          ngx_http_cache_turbo_tags_join ngx_http_cache_turbo_tags_index \
+          ngx_http_cache_turbo_tags_join ngx_http_cache_turbo_tags_index_at \
+          ngx_http_cache_turbo_tags_index \
           ngx_http_cache_turbo_header_role ngx_http_cache_turbo_304_matches \
           ngx_http_cache_turbo_304_validator ngx_http_cache_turbo_304_name_is \
           ngx_http_cache_turbo_304_connection_scan ngx_http_cache_turbo_304_connection_field \
@@ -774,6 +787,8 @@ for fn in ngx_http_cache_turbo_tags_indexable ngx_http_cache_turbo_tags_vary \
           ngx_http_cache_turbo_304_reserve ngx_http_cache_turbo_write_header_pair \
           ngx_http_cache_turbo_304_policy_field ngx_http_cache_turbo_304_headers \
           ngx_http_cache_turbo_response_windows ngx_http_cache_turbo_304_renewable \
+          ngx_http_cache_turbo_304_result ngx_http_cache_turbo_304_complete \
+          ngx_http_cache_turbo_304_copy ngx_http_cache_turbo_304_retire \
           ngx_http_cache_turbo_304_renew ngx_http_cache_turbo_l2_unlock_failed \
           ngx_http_cache_turbo_304_declined \
           ngx_http_cache_turbo_header_filter_freshen_304; do
@@ -788,6 +803,9 @@ printf '#line %d "%s"\n' "$(( $(wc -l < "$OUT") + 2 ))" "$OUT_CANON" >> "$OUT"
 # breaker predicates it calls still live in module.c's UNIT-EXTRACT block and
 # are still sliced from there, unchanged.
 ACCESSSRC="$UNIT_DIR/../../../src/ngx_http_cache_turbo_access.c"
+extract_304_function "$ACCESSSRC" ngx_http_cache_turbo_brk_ref_drop
+extract_304_function "$ACCESSSRC" ngx_http_cache_turbo_brk_expire
+printf '#line %d "%s"\n' "$(( $(wc -l < "$OUT") + 2 ))" "$OUT_CANON" >> "$OUT"
 if [ ! -f "$ACCESSSRC" ]; then
     echo "✗ cannot find $ACCESSSRC" >&2
     exit 1

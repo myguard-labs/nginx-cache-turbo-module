@@ -31,9 +31,10 @@ ngx_http_cache_turbo_vhost_slot_t *ngx_test_shm_vhost;
 static ngx_int_t
 test_l2_set(ngx_http_request_t *r, ngx_http_cache_turbo_loc_conf_t *clcf,
     u_char key[32], u_char *blob, size_t blob_len, time_t ttl,
-    time_t retain_ttl)
+    time_t retain_ttl, const ngx_http_cache_turbo_l2_store_ack_t *ack)
 {
     (void) r;
+    CHECK(ack == NULL, "variant marker must remain separate from ordinary publication tracking");
     (void) clcf;
     CHECK(blob_len == sizeof(ngx_test_l2_blob),
           "L2 marker wire length must remain byte-compatible");
@@ -59,7 +60,7 @@ ngx_http_cache_turbo_memcached_set_marker(ngx_http_cache_turbo_loc_conf_t *clcf,
 {
     guarded_l2_calls++;
     return test_l2_set(NULL, clcf, key, blob, sizeof(ngx_test_l2_blob), 37,
-                       retain_ttl);
+                       retain_ttl, NULL);
 }
 
 static void

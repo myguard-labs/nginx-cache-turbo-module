@@ -12,6 +12,7 @@ import os
 import pathlib
 import re
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
@@ -36,8 +37,29 @@ RENEWAL_POLICY = {
     "/renew-no-store": ("max-age=1", "no-store, max-age=60"),
     "/renew-expired": (None, None),
     "/renew-background": ("max-age=1", "max-age=1"),
+    "/renew-l2-legacy": ("max-age=2, stale-if-error=20", "max-age=2, must-revalidate"),
+    "/renew-l2-legacy-altered": ("max-age=2, stale-if-error=20", "max-age=2, must-revalidate"),
+    "/renew-l2-legacy-retired": ("max-age=2, stale-if-error=20", "max-age=2, must-revalidate"),
+    "/renew-l2-newer": ("max-age=2, stale-if-error=20", "max-age=2, must-revalidate"),
+    "/renew-l2-missing": ("max-age=2, stale-if-error=20", "max-age=2, proxy-revalidate"),
+    "/renew-l2-cas-raced": ("max-age=2, stale-if-error=20", "max-age=2, must-revalidate"),
+    "/renew-l2-raced": ("max-age=2, stale-if-error=20", "max-age=2, must-revalidate"),
+    "/renew-l2-background": ("max-age=2, stale-while-revalidate=12", "max-age=2, must-revalidate"),
 }
 ROOT = pathlib.Path(__file__).resolve().parents[3]
+H3_RENEWAL_POLICY = {
+    "/renew-policy/must": ("max-age=2, must-revalidate", None),
+    "/renew-policy/proxy": ("max-age=2, proxy-revalidate", None),
+    "/renew-policy/shared": ("s-maxage=2, max-age=40", None),
+    "/renew-policy/cdn": (None, "s-maxage=2, max-age=40"),
+    "/renew-policy/superseded": ("s-maxage=40, stale-if-error=20", "max-age=2"),
+}
+
+
+def unused_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
 class Origin(http.server.BaseHTTPRequestHandler):
@@ -45,10 +67,14 @@ class Origin(http.server.BaseHTTPRequestHandler):
         pass
 
     def policy(self, count, status):
+        if self.path == "/renew-l2-legacy-altered" and count == 2 and status == 304:
+            return "max-age=2, stale-if-error=21"
         if self.path in RENEWAL_POLICY:
             return RENEWAL_POLICY[self.path][status == 304]
         policy = "public, max-age=60"
-        if self.path == "/renew-omitted" and count == 1:
+        if (
+            self.path == "/renew-omitted" or self.path in H3_RENEWAL_POLICY
+        ) and count == 1:
             policy = "public, max-age=1, stale-if-error=20"
         elif (self.path == "/changed" or self.path.startswith("/renew")) and count == 1:
             policy = "public, max-age=1"
@@ -58,14 +84,24 @@ class Origin(http.server.BaseHTTPRequestHandler):
             policy = "max-age=60"
         elif self.path.startswith("/strict"):
             policy = "public, max-age=1, must-revalidate"
-        elif self.path.startswith("/shared"):
-            policy = "public, s-maxage=1"
+        elif self.path == "/shared":
+            policy = "public, s-maxage=2, max-age=40"
+        elif self.path == "/shared-cdn":
+            policy = "public, max-age=40"
+        elif self.path.startswith("/shared-breaker/"):
+            policy = "public, s-maxage=4, max-age=40"
+        elif self.path in ("/shared-superseded", "/shared-cdn-superseded"):
+            policy = "public, s-maxage=40"
         elif self.path == "/ordinary":
-            policy = "public, max-age=1"
+            policy = "public, max-age=2"
         elif self.path == "/age-header":
             policy = "public, max-age=3600"
         elif self.path == "/aged":
             policy = "public, max-age=56"
+        if self.path.startswith("/shared") or self.path == "/ordinary":
+            policy += ", stale-if-error=20"
+            if self.server.swr:
+                policy += ", stale-while-revalidate=20"
         return policy
 
     def burst_ready(self, state, count):
@@ -129,7 +165,7 @@ class Origin(http.server.BaseHTTPRequestHandler):
             self.send_error(504, "Timed out waiting for overlapping requests")
             return
         body = "A"
-        if self.path == "/changed" and count > 1:
+        if (self.path == "/changed" and count > 1) or (self.path == "/renew-l2-raced" and count > 2):
             body = "B"
         if self.path.startswith("/lang"):
             body = self.headers.get("Accept-Language", "")
@@ -148,8 +184,21 @@ class Origin(http.server.BaseHTTPRequestHandler):
         if status != 503:
             self.send_header("ETag", tag)
             self.send_header("Last-Modified", LAST)
-            if policy is not None and (self.path != "/renew-omitted" or status != 304):
+            if status == 304 and self.path in H3_RENEWAL_POLICY:
+                replacement, targeted = H3_RENEWAL_POLICY[self.path]
+                if replacement is not None:
+                    self.send_header("Cache-Control", replacement)
+                if targeted is not None:
+                    self.send_header("CDN-Cache-Control", targeted)
+            elif policy is not None and (self.path != "/renew-omitted" or status != 304):
                 self.send_header("Cache-Control", policy)
+            if self.path == "/shared-cdn":
+                self.send_header("CDN-Cache-Control", "s-maxage=2, max-age=40")
+            if self.path == "/shared-superseded":
+                self.send_header("CDN-Cache-Control", "max-age=2")
+            if self.path == "/shared-cdn-superseded":
+                self.send_header("CDN-Cache-Control", "s-maxage=40")
+                self.send_header("Surrogate-Control", "max-age=2")
             if self.path in ("/age-header", "/aged"):
                 self.send_header("Age", "55")
             if self.path.startswith("/lang"):
@@ -162,6 +211,8 @@ class Origin(http.server.BaseHTTPRequestHandler):
 
 
 class CacheFixture(unittest.TestCase):
+    log_level = "error"
+
     def setUp(self):
         self.home = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.nginx = pathlib.Path(os.environ["CT_NGINX"]).resolve(strict=True)
@@ -173,13 +224,12 @@ class CacheFixture(unittest.TestCase):
         self.origin.full = collections.Counter()
         self.origin.validators = collections.defaultdict(set)
         self.origin.down = False
+        self.origin.swr = False
         self.origin.lock = threading.Lock()
         self.origin.overlap = threading.Event()
         self.origin.release_fill = threading.Event()
         self.addCleanup(self.origin.server_close)
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            self.port = sock.getsockname()[1]
+        self.port = unused_port()
         self.cmd = [str(self.nginx), "-p", str(self.home), "-c", "nginx.conf"]
 
     def configure(self, extra="", default=False, server=""):
@@ -187,6 +237,7 @@ class CacheFixture(unittest.TestCase):
         config = f"""
         load_module "{self.module}";
         worker_processes 2;
+        error_log logs/error.log {self.log_level};
         events {{ worker_connections 512; }}
         http {{
             access_log off;
@@ -579,11 +630,15 @@ class Responses(CacheFixture):
         self.assertEqual(self.origin.calls["/renew-opt-in-confirmed"], 2)
 
     def test_H3_expired(self):
-        self.start()
-        for key in ("/strict", "/shared"):
+        self.start("cache_turbo_breaker off;")
+        self.origin.swr = True
+        keys = ("/shared", "/shared-cdn")
+        for key in (*keys, "/strict"):
             self.prime(key)
-        time.sleep(2)
-        for key in ("/strict", "/shared"):
+        for key in keys:
+            self.assertEqual(self.get(key)[2]["X-Cache"], "HIT")
+        time.sleep(3)
+        for key in (*keys, "/strict"):
             with self.subTest(key=key):
                 status, body, headers = self.get(key)
                 self.assertEqual(
@@ -592,19 +647,238 @@ class Responses(CacheFixture):
                 )
 
     def test_H3_outage(self):
-        self.start("cache_turbo_stale_mult 1;")
-        for key in ("/ordinary", "/strict", "/shared"):
+        self.start("cache_turbo_stale_mult 1; cache_turbo_breaker off;")
+        strict = ("/strict", "/shared", "/shared-cdn")
+        fallbacks = ("/ordinary", "/shared-superseded", "/shared-cdn-superseded")
+        for key in (*strict, *fallbacks):
+            self.prime(key)
+        time.sleep(3)
+        self.origin.down = True
+        for key in strict:
+            with self.subTest(key=key):
+                status, body, headers = self.get(key)
+                self.assertEqual(
+                    (status, body, headers["X-Cache"], self.origin.calls[key]),
+                    (503, b"", None, 2),
+                )
+        for key in fallbacks:
+            with self.subTest(key=key):
+                self.assert_H3_error_fallback(key)
+
+    def test_H3_renewal_outage(self):
+        self.start("cache_turbo_stale_mult 1; cache_turbo_breaker off;")
+        for key in H3_RENEWAL_POLICY:
             self.prime(key)
         time.sleep(2)
+        for key in H3_RENEWAL_POLICY:
+            with self.subTest(renew=key):
+                status, body, _ = self.get(key, **{"If-None-Match": '"A"'})
+                self.assertEqual((status, body, self.origin.calls[key]), (304, b"", 2))
+                status, body, headers = self.get(key)
+                self.assertEqual(
+                    (status, body, headers["X-Cache"], self.origin.calls[key]),
+                    (200, b"A", "HIT", 2),
+                )
+                self.assertIsNone(headers["CDN-Cache-Control"])
+
+        time.sleep(3)
         self.origin.down = True
-        status, body, headers = self.get("/ordinary")
+        for key in H3_RENEWAL_POLICY:
+            with self.subTest(outage=key):
+                status, body, headers = self.get(key)
+                expected = (
+                    (200, b"A", "STALE-IF-ERROR", 3)
+                    if key == "/renew-policy/superseded"
+                    else (503, b"", None, 3)
+                )
+                self.assertEqual(
+                    (status, body, headers["X-Cache"], self.origin.calls[key]),
+                    expected,
+                )
+
+    def assert_H3_error_fallback(self, key):
+        status, body, headers = self.get(key)
         self.assertEqual(
-            (status, body, headers["X-Cache"]), (200, b"A", "STALE-IF-ERROR")
+            (status, body, headers["X-Cache"], self.origin.calls[key]),
+            (200, b"A", "STALE-IF-ERROR", 2),
         )
-        for key in ("/strict", "/shared"):
+
+    def test_H3_ignore(self):
+        self.start(
+            "cache_turbo_cache_control ignore; cache_turbo_valid 2s; "
+            "cache_turbo_stale_mult 1; cache_turbo_keep_stale 20s; "
+            "cache_turbo_breaker off;",
+            default=True,
+        )
+        self.prime("/shared")
+        time.sleep(3)
+        self.origin.down = True
+        self.assert_H3_error_fallback("/shared")
+
+    def test_H3_respect(self):
+        self.start(
+            "cache_turbo_cache_control respect; cache_turbo_valid 2s; "
+            "cache_turbo_stale_mult 1; cache_turbo_breaker off;",
+            default=True,
+        )
+        keys = ("/shared", "/shared-cdn")
+        for key in keys:
+            self.prime(key)
+        time.sleep(3)
+        self.origin.down = True
+        for key in keys:
             with self.subTest(key=key):
-                self.assertEqual(self.get(key)[0], 503)
-                self.assertEqual(self.origin.calls[key], 2)
+                self.assert_H3_error_fallback(key)
+
+    def start_H3_breaker(self, extra="", default=False):
+        self.start(
+            "cache_turbo_breaker on; cache_turbo_breaker_threshold 1; "
+            "cache_turbo_stale_mult 1; cache_turbo_lock off; " + extra,
+            default=default,
+        )
+
+    def trip_H3_breaker(self):
+        self.origin.down = True
+        self.assertEqual(self.get("/trip")[0], 503)
+        self.assertEqual(self.origin.calls["/trip"], 1)
+        self.assertEqual(json.loads(self.get("/stats")[1])["breaker_state"], "open")
+
+    def assert_H3_breaker_reply(self, key, expected, only=False, body=b"A"):
+        request = {"Cache-Control": "only-if-cached"} if only else {}
+        status, payload, headers = self.get(key, **request)
+        actual = (status, headers["X-Cache"], self.origin.calls[key])
+        self.assertEqual(actual, (*expected, 1))
+        if status == 200:
+            self.assertEqual(payload, body)
+
+    def test_H3_breaker_l1(self):
+        self.start_H3_breaker()
+        strict = ("/shared", "/shared-cdn", "/strict")
+        ordinary = ("/ordinary", "/shared-superseded", "/shared-cdn-superseded")
+        for key in (*ordinary, *strict):
+            self.prime(key)
+        self.trip_H3_breaker()
+        for key in strict[:2]:
+            self.assert_H3_breaker_reply(key, (200, "HIT"))
+        time.sleep(3)
+        for only in (False, True):
+            for key in strict:
+                with self.subTest(key=key, only=only):
+                    error = (504, None) if only else (503, "BREAKER-503")
+                    self.assert_H3_breaker_reply(key, error, only)
+            for key in ordinary:
+                with self.subTest(key=key, only=only):
+                    self.assert_H3_breaker_reply(key, (200, "STALE-BREAKER"), only)
+
+    def check_H3_breaker_static_ttl(self, mode):
+        self.start_H3_breaker(f"cache_turbo_cache_control {mode}; cache_turbo_valid 2s;", default=True)
+        self.prime("/shared")
+        self.trip_H3_breaker()
+        time.sleep(3)
+        self.assert_H3_breaker_reply("/shared", (200, "STALE-BREAKER"))
+
+    def test_H3_breaker_respect(self):
+        self.check_H3_breaker_static_ttl("respect")
+
+    def test_H3_breaker_ignore(self):
+        self.check_H3_breaker_static_ttl("ignore")
+
+    def start_H3_redis(self):
+        from test_runtime_base import RedisServer
+
+        redis = RedisServer(pathlib.Path("/usr/bin/redis-server"), self.home / "redis", unused_port())
+        self.addCleanup(redis.stop)
+        redis.start()
+        return redis
+
+    def prime_H3_redis(self, redis, path):
+        from test_runtime_base import l2_key, wait_for
+
+        key = l2_key(path)
+        self.prime(path)
+        self.assertTrue(wait_for(lambda: redis.cli("EXISTS", key) == "1"), key)
+        blob = redis.get_raw(key)
+        self.assertIsNotNone(blob)
+        return key, blob
+
+    def test_H3_breaker_l2(self):
+        from test_runtime_base import wait_for_l2_absent
+
+        redis = self.start_H3_redis()
+        self.start_H3_breaker(
+            f"cache_turbo_redis 127.0.0.1:{redis.port}; cache_turbo_key $uri; "
+            "cache_turbo_purge on; cache_turbo_auto_vary off; cache_turbo_l2_negative_ttl 0;"
+        )
+        strict = ("/shared", "/shared-cdn")
+        ordinary = ("/ordinary", "/shared-cdn-superseded")
+        records = {path: self.prime_H3_redis(redis, path) for path in (*strict, *ordinary)}
+        for path, (key, blob) in records.items():
+            self.assertEqual(self.get(path, method="PURGE")[0], 200)
+            wait_for_l2_absent(redis, key, what=path)
+            if path == strict[0]:
+                redis.set_raw(key, blob, 60_000)
+                self.assert_H3_breaker_reply(path, (200, "HIT"))
+                self.assertEqual(json.loads(self.get("/stats")[1])["l2_hits"], 1)
+                self.assertEqual(self.get(path, method="PURGE")[0], 200)
+                wait_for_l2_absent(redis, key, what=path)
+            # Keep the fixture in Redis beyond the stamped freshness window.
+            aged = blob[:24] + struct.pack("<q", int(time.time()) - 90) + blob[32:]
+            redis.set_raw(key, aged, 60_000)
+            self.assertEqual(redis.get_raw(key), aged)
+
+        self.trip_H3_breaker()
+        for only in (False, True):
+            for key in strict:
+                with self.subTest(key=key, only=only):
+                    error = (504, None) if only else (503, "BREAKER-503")
+                    self.assert_H3_breaker_reply(key, error, only)
+            for key in ordinary:
+                with self.subTest(key=key, only=only):
+                    self.assert_H3_breaker_reply(key, (200, "STALE-BREAKER"), only)
+
+    def test_H3_breaker_reentry(self):
+        from abort_fixture import DelayProxy
+        from test_runtime_base import wait_for_l2_absent
+
+        redis = self.start_H3_redis()
+        proxy = DelayProxy(unused_port(), redis.port)
+        self.addCleanup(proxy.stop)
+        proxy.start()
+        self.start_H3_breaker(
+            f"cache_turbo_redis 127.0.0.1:{proxy.port} timeout=7s; cache_turbo_key $uri; "
+            "cache_turbo_auto_vary off; cache_turbo_l2_negative_ttl 0; "
+            "cache_turbo_bypass_stale_uri /shared-breaker;"
+        )
+        _, ordinary = self.prime_H3_redis(redis, "/ordinary")
+        expired = "/shared-breaker/expired"
+        replaced = "/shared-breaker/replaced"
+        records = {path: self.prime_H3_redis(redis, path) for path in (expired, replaced)}
+        for key, _ in records.values():
+            redis.cli("DEL", key)
+            wait_for_l2_absent(redis, key, what=key)
+
+        self.trip_H3_breaker()
+        self.assert_H3_breaker_reply(expired, (200, "STALE-BREAKER"), only=True)
+        replacement = ordinary[:24] + struct.pack("<q", int(time.time()) - 90) + ordinary[32:]
+        headers_len, body_len = struct.unpack_from("<II", replacement, 16)
+        body_at = 92 + headers_len
+        self.assertEqual(body_len, 1)
+        replacement = replacement[:body_at] + b"B" + replacement[body_at + body_len:]
+        redis.set_raw(records[replaced][0], replacement, 60_000)
+        markers = {path: (key + "\r\n").encode() for path, (key, _) in records.items()}
+        proxy.watch(list(markers.values()))
+        for marker in markers.values():
+            proxy.hold(marker, 4.25)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            no_body = pool.submit(self.assert_H3_breaker_reply, expired, (504, None), True)
+            use_l2 = pool.submit(self.assert_H3_breaker_reply, replaced, (200, "STALE-BREAKER"), False, b"B")
+            for path, marker in markers.items():
+                proxy.wait_seen(marker)
+                created, ttl = struct.unpack_from("<qI", records[path][1], 24)
+                self.assertLess(time.time(), created + ttl, f"{path} did not park while fresh")
+            no_body.result()
+            use_l2.result()
 
     def test_H4_age(self):
         self.start()
@@ -675,6 +949,263 @@ class Responses(CacheFixture):
                         body, b"A" if method == "GET" and expected == 200 else b""
                     )
         self.assertEqual(self.origin.calls["/conditional"], 1)
+
+
+class L2Renewal(CacheFixture):
+    log_level = "warn"
+
+    def exercise(self, driver):
+        from abort_fixture import DelayProxy
+        from test_runtime_base import (
+            MemcachedServer,
+            RedisServer,
+            l2_envelope,
+            l2_key,
+            l2_unwrap,
+            wait_for,
+            wait_port,
+        )
+
+        if driver == "redis":
+            remote = RedisServer(
+                pathlib.Path("/usr/bin/redis-server"), self.home / "redis", unused_port()
+            )
+            get = remote.get_raw
+            retire_marker = b"local v=redis.call('GET',KEYS[1])"
+
+            def put(key, blob):
+                remote.set_raw(key, blob, 30_000)
+
+            def remove(key):
+                remote.cli("DEL", key)
+        else:
+            remote = MemcachedServer(pathlib.Path("/usr/bin/memcached"), unused_port())
+
+            def get(key):
+                value = remote.get(key)
+                return l2_unwrap(key, value) if value is not None else None
+
+            def put(key, blob):
+                value = l2_envelope(key, blob)
+                frame = f"set {key} 0 30 {len(value)}\r\n".encode() + value + b"\r\n"
+                self.assertEqual(remote.command(frame), b"STORED\r\n")
+
+            def remove(key):
+                self.assertEqual(remote.command(f"delete {key}\r\n".encode()), b"DELETED\r\n")
+
+        self.addCleanup(remote.stop)
+        remote.start()
+        proxy = DelayProxy(unused_port(), remote.port)
+        self.addCleanup(proxy.stop)
+        proxy.start()
+        cache_config = (
+            f"cache_turbo_{driver} 127.0.0.1:{proxy.port} prefix=ct: timeout=5s; "
+            "cache_turbo_key $request_uri; cache_turbo_lock off; cache_turbo_stale_mult 1; "
+            "cache_turbo_breaker off; cache_turbo_auto_vary off; cache_turbo_purge on; "
+            "cache_turbo_background_update on; cache_turbo_cache_control respect; "
+            "cache_turbo_valid 2s; cache_turbo_beta 100000;"
+        )
+        self.start(cache_config, default=True)
+
+        pending, retiring, newer, missing = (
+            "/renew-policy/must", "/renew-policy/proxy",
+            "/renew-l2-newer", "/renew-l2-missing",
+        )
+        pending_key = l2_key(pending).encode()
+        store_marker = (b"$3\r\nSET\r\n$67\r\n" + pending_key if driver == "redis"
+                        else b"set " + pending_key)
+        if driver == "memcached":
+            retire_marker = b"cas " + l2_key(retiring).encode()
+        proxy.watch([store_marker, retire_marker])
+        proxy.hold(store_marker, 4)
+        proxy.hold(retire_marker, 0.75)
+
+        records = {}
+        for path in (pending, retiring, newer, missing):
+            self.prime(path)
+            key = l2_key(path)
+            self.assertTrue(wait_for(lambda key=key: get(key) is not None), key)
+            records[path] = get(key)
+        self.assertEqual(records[retiring][-20:-16], b"CTV1")
+        proxy.wait_seen(store_marker)
+
+        def renew(path):
+            self.assertEqual(self.get(path, **{"If-None-Match": '"A"'})[:2], (304, b""))
+            self.assertEqual(self.origin.calls[path], 2)
+
+        def stats():
+            return json.loads(self.ok("/stats")[1])
+
+        def refreshes():
+            return stats()["refreshes"]
+
+        time.sleep(2.1)
+        renew(pending)
+        self.assertEqual(refreshes(), 0, "a pending initial SET cannot authorize a 304 renewal")
+        self.assertEqual(get(l2_key(pending)), records[pending])
+
+        renew(retiring)
+        release = proxy.wait_replied(retire_marker)
+        self.assertLess(time.monotonic(), release, "fixture did not observe a held retirement ACK")
+        self.assertEqual(refreshes(), 0, "strict L1 renewal became visible before the L2 ACK")
+        self.assertTrue(wait_for(lambda: refreshes() == 1), "strict L1 renewal did not complete")
+        self.assertNotEqual(get(l2_key(retiring)), records[retiring], "old L2 publication survived")
+        self.assertEqual(self.ok(retiring)[2]["X-Cache"], "HIT")
+
+        key = l2_key(newer)
+        peer = records[newer][:-1] + bytes([records[newer][-1] ^ 1])
+        put(key, peer)
+        renew(newer)
+        self.assertTrue(wait_for(lambda: refreshes() == 2), "peer publication was not recognized")
+        self.assertEqual(get(key), peer, "strict renewal retired a newer publication")
+
+        remove(l2_key(missing))
+        renew(missing)
+        self.assertTrue(wait_for(lambda: refreshes() == 3), "missing publication prevented renewal")
+
+        self.ok(retiring, **{"Cache-Control": "no-cache"})
+        self.assertTrue(wait_for(lambda: get(l2_key(retiring)) not in (None, b"CTV0")),
+                        "an ordinary refill did not replace the retired publication")
+        self.assertNotEqual(get(l2_key(retiring)), records[retiring])
+        proxy.wait_replied(store_marker)
+
+        legacy, altered = "/renew-l2-legacy", "/renew-l2-legacy-altered"
+        retired = "/renew-l2-legacy-retired"
+        legacy_paths = (legacy, altered, retired) if driver == "memcached" else (legacy, altered)
+        for path in legacy_paths:
+            self.prime(path)
+            key = l2_key(path)
+            self.assertTrue(wait_for(lambda key=key: get(key) is not None), key)
+            raw = get(key)
+            self.assertEqual(raw[-20:-16], b"CTV1")
+            self.assertEqual(self.get(f"/stats?key={path}", method="POST")[0], 200)
+            # Simulate the pre-token wire value from an older writer. This
+            # request imports it and clears the local header trust hints.
+            records[path] = raw[:-20]
+            put(key, records[path])
+            self.assertEqual(self.ok(path)[2]["X-Cache"], "HIT")
+            self.assertEqual(self.origin.calls[path], 1)
+
+        time.sleep(2.1)
+        renew(legacy)
+        self.assertTrue(wait_for(lambda: refreshes() == 4), "exact legacy copy was not retired")
+        self.assertNotEqual(get(l2_key(legacy)), records[legacy])
+
+        renew(altered)
+        self.assertEqual(refreshes(), 5)
+        self.assertEqual(get(l2_key(altered)), records[altered])
+        time.sleep(2.1)
+        self.assertEqual(self.get(altered, **{"If-None-Match": '"A"'})[0], 304)
+        self.assertEqual(self.origin.calls[altered], 3)
+        log = self.home / "logs" / "error.log"
+        self.assertTrue(wait_for(lambda: "304 L2 retirement unconfirmed" in log.read_text()),
+                        "changed legacy source did not report an unconfirmed retirement")
+        self.assertEqual(refreshes(), 5, "inconclusive legacy comparison counted a strict renewal")
+        self.assertEqual(get(l2_key(altered)), records[altered])
+
+        if driver == "memcached":
+            key = l2_key(retired)
+            put(key, b"CTV0")
+            renew(retired)
+            self.assertTrue(wait_for(lambda: refreshes() == 6),
+                            "an already retired legacy copy must permit L1 renewal")
+            self.assertEqual(get(key), b"CTV0")
+            self.assertEqual(self.ok(retired)[2]["X-Cache"], "HIT")
+
+        before_race = refreshes()
+        raced = "/renew-l2-raced"
+        self.prime(raced)
+        key = l2_key(raced)
+        self.assertTrue(wait_for(lambda: get(key) is not None), key)
+        old = get(key)
+        if driver == "memcached":
+            retire_marker = b"cas " + key.encode()
+        proxy.watch([retire_marker])
+        proxy.hold(retire_marker, 0.75)
+        time.sleep(2.1)
+        renew(raced)
+        release = proxy.wait_replied(retire_marker)
+        self.assertLess(time.monotonic(), release, "fixture did not hold the late ACK")
+        self.assertEqual(self.ok(raced, **{"Cache-Control": "no-cache"})[1], b"B")
+        proxy.wait_quiet(0.05)
+        self.assertEqual(refreshes(), before_race, "late retirement ACK renewed a displaced L1 generation")
+        self.assertEqual(self.ok(raced)[1], b"B")
+        self.assertNotEqual(get(key), old)
+
+        if driver == "memcached":
+            raced = "/renew-l2-cas-raced"
+            self.prime(raced)
+            key = l2_key(raced)
+            self.assertTrue(wait_for(lambda: get(key) is not None), key)
+            old = get(key)
+            peer = old[:-1] + bytes([old[-1] ^ 1])
+            gets_marker = b"gets " + key.encode() + b"\r\n"
+            proxy.watch([gets_marker])
+            proxy.hold(gets_marker, 1)
+            time.sleep(2.1)
+
+            before = refreshes()
+            message = "304 L2 retirement unconfirmed"
+            failures = log.read_text().count(message)
+            renew(raced)
+            self.assertLess(time.monotonic(), proxy.wait_replied(gets_marker))
+            put(key, peer)
+            self.assertTrue(wait_for(lambda: log.read_text().count(message) > failures),
+                            "a peer write must make the retirement CAS fail")
+            self.assertEqual(refreshes(), before, "a lost CAS must leave L1 unrenewed")
+            self.assertEqual(get(key), peer, "the CAS must preserve the peer publication")
+
+        background = "/renew-l2-background"
+        self.prime(background)
+        key = l2_key(background)
+        self.assertTrue(wait_for(lambda: get(key) is not None), key)
+        if driver == "memcached":
+            retire_marker = b"cas " + key.encode()
+        proxy.watch([retire_marker])
+        proxy.hold(retire_marker, 0.75)
+        # The refresh dice has a zero threshold at the exact fresh deadline.
+        # At one second into this stale window the configured beta guarantees it.
+        time.sleep(3.1)
+        before = stats()
+        self.assertEqual(self.ok(background)[2]["X-Cache"], "STALE")
+        proxy.wait_replied(retire_marker)
+        self.assertEqual(stats()["refresh_successes"], before["refresh_successes"])
+        self.assertEqual(stats()["refresh_failures"], before["refresh_failures"])
+        self.assertTrue(wait_for(lambda: stats()["refresh_successes"] == before["refresh_successes"] + 1))
+        self.assertEqual(stats()["refresh_failures"], before["refresh_failures"])
+        self.assertEqual(self.origin.full[background], 1)
+
+        reference = "/size-reference"
+        self.prime(reference)
+        key = l2_key(reference)
+        self.assertTrue(wait_for(lambda: get(key) is not None), key)
+        record = get(key)
+        self.assertEqual(record[-20:-16], b"CTV1")
+        # A readiness response on the original listener can precede the old
+        # workers' shutdown. Only the capped generation owns this listener.
+        self.port = unused_port()
+        capped = self.configure(
+            f"{cache_config} cache_turbo_max_size {len(record) - 20};",
+            default=True,
+            server="location = /size-check-ready { return 204; }",
+        )
+        self.assertEqual(capped.returncode, 0, capped.stderr)
+        subprocess.run([*self.cmd, "-s", "reload"], check=True)
+        wait_port(self.port)
+        self.assertEqual(self.get("/size-check-ready")[0], 204)
+
+        path = "/size-exact"
+        self.prime(path)
+        self.assertEqual(self.ok(path)[2]["X-Cache"], "HIT")
+        self.assertEqual(self.origin.calls[path], 1)
+        self.assertFalse(wait_for(lambda: get(l2_key(path)) is not None, timeout=0.25),
+                         "the publication identity must fit the L2 cap")
+
+    def test_H3_redis_renewal(self):
+        self.exercise("redis")
+
+    def test_H3_memcached_renewal(self):
+        self.exercise("memcached")
 
 
 class Settings(CacheFixture):

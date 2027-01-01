@@ -80,6 +80,10 @@ static ngx_int_t ngx_http_cache_turbo_tags_join(ngx_http_request_t *r,
 static void ngx_http_cache_turbo_tags_index(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *z,
     u_char *key, time_t retain_ttl, ngx_http_cache_turbo_tags_t *tags);
+static void ngx_http_cache_turbo_tags_index_at(ngx_log_t *log, ngx_str_t *uri,
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *z,
+    u_char *key, time_t retain_ttl, ngx_http_cache_turbo_tags_t *tags,
+    ngx_uint_t tag_fault);
 
 
 #if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
@@ -1312,7 +1316,7 @@ ngx_http_cache_turbo_write_header_pair(u_char *w, const u_char *name,
 static ngx_int_t ngx_http_cache_turbo_response_windows(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_uint_t status,
     const ngx_http_cache_turbo_response_policy_t *policy, time_t *out_ttl,
-    time_t *out_stale_window, time_t *out_sie_window);
+    time_t *out_stale_window, time_t *out_sie_window, uint32_t *out_flags);
 
 
 /* Borrow incoming 304 fields and retained fields from request-owned wire. */
@@ -1586,6 +1590,233 @@ ngx_http_cache_turbo_304_renewable(const ngx_http_cache_turbo_loc_conf_t *clcf,
 }
 
 
+/* An operation receipt outlives the originating request and its body. */
+ngx_int_t
+ngx_http_cache_turbo_l2_track_store(ngx_pool_t *pool,
+    ngx_http_cache_turbo_l2_store_ack_t **copy,
+    const ngx_http_cache_turbo_l2_store_ack_t *ack)
+{
+    *copy = ngx_palloc(pool, sizeof(**copy) + ack->version.len);
+    if (*copy == NULL) {
+        return NGX_ERROR;
+    }
+
+    **copy = *ack;
+    (*copy)->version.data = (u_char *) (*copy + 1);
+    ngx_memcpy((*copy)->version.data, ack->version.data, ack->version.len);
+    return NGX_OK;
+}
+
+
+void
+ngx_http_cache_turbo_l2_store_done(void *data, ngx_int_t rc)
+{
+    ngx_http_cache_turbo_l2_store_ack_t  *ack = data;
+
+    ngx_http_cache_turbo_blob_publication_done(ack->clcf->shm_zone->data,
+                                               ack->key, &ack->version, rc);
+}
+
+
+typedef struct {
+    ngx_pool_t                      *pool;
+    ngx_http_cache_turbo_zone_t     *zone, *outcomes;
+    ngx_http_cache_turbo_loc_conf_t *clcf, *parent_clcf;
+    ngx_http_cache_turbo_tags_t      tags;
+    ngx_str_t                       headers, keep, uri;
+    time_t                          now, fresh_ttl, stale_ttl, retain_ttl;
+    uint64_t                        revision, lease;
+    uint32_t                        hash, lock_owner;
+    size_t                          body_offset, body_len;
+    u_char                          key[32], parent_key[32];
+    unsigned                        keep_tags:1;
+    unsigned                        release_lock:1;
+    unsigned                        tag_fault:1;
+} ngx_http_cache_turbo_304_pending_t;
+
+
+static void
+ngx_http_cache_turbo_304_result(ngx_http_cache_turbo_zone_t *z,
+    ngx_log_t *log, ngx_str_t *uri)
+{
+    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, log, 0,
+                   "cache_turbo: 304 freshened \"%V\"", uri);
+    (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->refreshes, 1);
+}
+
+
+static void
+ngx_http_cache_turbo_304_complete(void *data, ngx_int_t rc)
+{
+    ngx_http_cache_turbo_304_pending_t  *pending = data;
+    ngx_http_cache_turbo_zone_t         *z = pending->zone;
+    ngx_http_cache_turbo_node_t         *ctn;
+    u_char                             *blob = NULL;
+    ngx_http_cache_turbo_ctx_t           lock;
+
+    /* The backend operation owns no request pointer or shared reference.
+     * Re-pin only the original local revision, even if a slab address has
+     * been reused while waiting for the reply. */
+    ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
+    ctn = pending->clcf->l1->lookup(z, pending->key, pending->hash);
+    if (ctn != NULL && ctn->kind == NGX_HTTP_CACHE_TURBO_NODE_ENTRY
+        && ctn->len != 0 && CT_BLOBREF(ctn->data)->revision == pending->revision)
+    {
+        blob = ctn->data;
+        ngx_http_cache_turbo_blob_acquire(blob);
+    }
+    ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
+
+    if (rc == NGX_OK && blob != NULL) {
+        rc = pending->clcf->l1->freshen(z, pending->key, pending->hash, blob,
+                 &pending->headers, blob + pending->body_offset,
+                 pending->body_len, pending->now, pending->fresh_ttl,
+                 pending->stale_ttl, pending->keep_tags ? &pending->keep : NULL);
+    } else {
+        if (rc == NGX_ERROR) {
+            ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+                          "cache_turbo: 304 L2 retirement unconfirmed");
+        }
+        rc = NGX_DECLINED;
+    }
+
+    if (rc == NGX_OK) {
+        ngx_http_cache_turbo_304_result(z, ngx_cycle->log, &pending->uri);
+        ngx_http_cache_turbo_tags_index_at(ngx_cycle->log, &pending->uri,
+            pending->clcf, z, pending->key, pending->retain_ttl, &pending->tags,
+            pending->tag_fault);
+
+    } else if (pending->parent_clcf != NULL) {
+        if (pending->release_lock) {
+            ngx_memzero(&lock, sizeof(lock));
+            ngx_memcpy(lock.key_hash, pending->parent_key, sizeof(lock.key_hash));
+            lock.lock_done = 1;
+            lock.lock_result = NGX_OK;
+            lock.lock_owner_rand = pending->lock_owner;
+            ngx_http_cache_turbo_l2_unlock_failed(pending->parent_clcf, &lock);
+        }
+        if (blob != NULL) {
+            ngx_http_cache_turbo_shm_decline_renewal(
+                pending->parent_clcf->shm_zone->data, pending->parent_key,
+                ngx_crc32_short(pending->parent_key, 32), blob, pending->lease);
+        }
+    }
+
+    if (pending->outcomes != NULL) {
+        ngx_http_cache_turbo_shctx_t  *sh =
+            ngx_http_cache_turbo_zone_sh(pending->outcomes);
+        (void) ngx_atomic_fetch_add(rc == NGX_OK ? &sh->refresh_successes
+                                               : &sh->refresh_failures, 1);
+    }
+    if (blob != NULL) {
+        ngx_http_cache_turbo_blob_release(z, blob);
+    }
+
+    ngx_destroy_pool(pending->pool);
+}
+
+
+static ngx_int_t
+ngx_http_cache_turbo_304_copy(ngx_pool_t *pool, ngx_str_t *out,
+    const ngx_str_t *in)
+{
+    out->len = in->len;
+    if (in->len != 0) {
+        out->data = ngx_pnalloc(pool, in->len);
+        if (out->data == NULL) {
+            return NGX_ERROR;
+        }
+        ngx_memcpy(out->data, in->data, in->len);
+    }
+    return NGX_OK;
+}
+
+
+/* Publish a strict renewal after the backend confirms retirement or absence
+ * of the exact old publication. Forward the origin 304 normally. */
+static ngx_int_t
+ngx_http_cache_turbo_304_retire(ngx_http_request_t *r,
+    ngx_http_cache_turbo_ctx_t *ctx, ngx_http_cache_turbo_304_pending_t *plan,
+    u_char *blob, size_t len, uint32_t l2_state)
+{
+    ngx_pool_t                         *pool;
+    ngx_http_cache_turbo_304_pending_t  *pending;
+    ngx_http_cache_turbo_ctx_t          *parent;
+    ngx_str_t                           version, legacy;
+    ngx_uint_t                          i;
+
+    /* Absence seen before a pending SET settles is not evidence that the
+     * old value cannot appear later. A lost ACK leaves the same uncertainty.
+     * The existing declined-304 path requests an unconditional refill. */
+    if (l2_state != 0) {
+        return NGX_DECLINED;
+    }
+
+    pool = ngx_create_pool(NGX_DEFAULT_POOL_SIZE, ngx_cycle->log);
+    if (pool == NULL) {
+        return NGX_DECLINED;
+    }
+    pending = ngx_palloc(pool, sizeof(*pending));
+    if (pending == NULL) {
+        goto failed;
+    }
+    *pending = *plan;
+    pending->pool = pool;
+    if (ngx_http_cache_turbo_304_copy(pool, &pending->headers, &plan->headers)
+            != NGX_OK
+        || ngx_http_cache_turbo_304_copy(pool, &pending->keep, &plan->keep)
+            != NGX_OK
+        || ngx_http_cache_turbo_304_copy(pool, &pending->uri, &r->uri) != NGX_OK)
+    {
+        goto failed;
+    }
+    for (i = 0; i < plan->tags.n; i++) {
+        if (ngx_http_cache_turbo_304_copy(pool, &pending->tags.tag[i],
+                                        &plan->tags.tag[i]) != NGX_OK)
+        {
+            goto failed;
+        }
+    }
+
+    if (ctx->warm && ctx->refresh_blob != NULL
+        && (ctx->refresh_conditional
+            || !ngx_http_cache_turbo_blob_renew_declined(ctx->refresh_blob)))
+    {
+        parent = ngx_http_get_module_ctx(r->parent, ngx_http_cache_turbo_module);
+        if (parent != NULL) {
+            pending->parent_clcf = ngx_http_get_module_loc_conf(
+                                      r->parent, ngx_http_cache_turbo_module);
+            ngx_memcpy(pending->parent_key, parent->key_hash,
+                       sizeof(pending->parent_key));
+            pending->lease = parent->swr_owner;
+            pending->release_lock = parent->lock_done
+                && parent->lock_result == NGX_OK && !parent->lock_released;
+            pending->lock_owner = parent->lock_owner_rand;
+        }
+    }
+
+    ngx_str_null(&version);
+    if (ngx_http_cache_turbo_publication(blob, len) != NULL) {
+        version.len = NGX_HTTP_CACHE_TURBO_PUBLICATION_LEN;
+        version.data = blob + len - version.len;
+    }
+    legacy.data = blob;
+    legacy.len = len;
+    if (pending->clcf->backend->retire(pending->clcf, pending->key, &version,
+                         &legacy, ngx_http_cache_turbo_304_complete, pending)
+        != NGX_OK)
+    {
+        goto failed;
+    }
+    pending->outcomes = ngx_http_cache_turbo_warm_defer_outcome(r);
+    return NGX_AGAIN;
+
+failed:
+    ngx_destroy_pool(pool);
+    return NGX_DECLINED;
+}
+
+
 static ngx_int_t
 ngx_http_cache_turbo_304_renew(ngx_http_request_t *r,
     ngx_http_cache_turbo_ctx_t *ctx, ngx_http_cache_turbo_loc_conf_t *clcf,
@@ -1599,11 +1830,13 @@ ngx_http_cache_turbo_304_renew(ngx_http_request_t *r,
     u_char                            *blob;
     size_t                             len;
     ngx_int_t                          rc;
+    uint32_t                           flags, l2_state;
     ngx_uint_t                         role, tags_known, indexable;
     ngx_str_t                          headers, kept, joined, *keep;
     time_t                             now, fresh_ttl, stale_ttl, sie_ttl;
     ngx_http_cache_turbo_tags_t        tags;
     ngx_http_cache_turbo_response_policy_t policy;
+    ngx_http_cache_turbo_304_pending_t plan;
 
     validator = ngx_http_cache_turbo_304_validator(r, &role);
     if (validator == NULL) {
@@ -1624,6 +1857,7 @@ ngx_http_cache_turbo_304_renew(ngx_http_request_t *r,
     len = ctn->len;
     ngx_http_cache_turbo_blob_acquire(blob);
     tags_known = ngx_http_cache_turbo_blob_tags(blob, &kept);
+    l2_state = CT_BLOBREF(blob)->l2_store_state;
     ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
 
     rc = NGX_DECLINED;
@@ -1640,7 +1874,7 @@ ngx_http_cache_turbo_304_renew(ngx_http_request_t *r,
         if (ngx_http_cache_turbo_304_headers(r, clcf, &bh, refs, &headers,
                                              &policy) != NGX_OK
             || ngx_http_cache_turbo_response_windows(r, clcf, bh.status,
-                       &policy, &fresh_ttl, &stale_ttl, &sie_ttl) != NGX_OK)
+                       &policy, &fresh_ttl, &stale_ttl, &sie_ttl, &flags) != NGX_OK)
         {
             goto release;
         }
@@ -1667,10 +1901,45 @@ ngx_http_cache_turbo_304_renew(ngx_http_request_t *r,
 
         now = ngx_time();
         bh.created = now;
+        bh.flags = (bh.flags & ~(uint32_t) NGX_HTTP_CACHE_TURBO_BLOBF_FRESH_ONLY)
+                   | flags;
         bh.fresh_ttl = (uint32_t) fresh_ttl;
         bh.stale_ttl = (uint32_t) stale_ttl;
         bh.sie_ttl = (uint32_t) sie_ttl;
         ngx_http_cache_turbo_blob_hdr_write(headers.data, &bh);
+        if ((flags & NGX_HTTP_CACHE_TURBO_BLOBF_FRESH_ONLY)
+            && clcf->backend != NULL && clcf->redis_enable)
+        {
+            ngx_memzero(&plan, sizeof(plan));
+            plan.zone = z;
+            plan.clcf = clcf;
+            ngx_memcpy(plan.key, ctx->key_hash, sizeof(plan.key));
+            plan.hash = hash;
+            plan.revision = CT_BLOBREF(blob)->revision;
+            plan.body_offset = (size_t) (body_start - blob);
+            plan.body_len = bh.body_len;
+            plan.headers = headers;
+            plan.now = now;
+            plan.fresh_ttl = fresh_ttl;
+            plan.stale_ttl = stale_ttl;
+            plan.retain_ttl = ngx_max(stale_ttl, sie_ttl);
+            if (indexable) {
+                plan.tags = tags;
+            }
+            if (keep != NULL) {
+                plan.keep = *keep;
+                plan.keep_tags = 1;
+            }
+#if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
+    && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
+            plan.tag_fault = clcf->test_varidx_fail
+                             && ngx_http_cache_turbo_test_varidx_drop_requested(r);
+#endif
+            rc = ngx_http_cache_turbo_304_retire(r, ctx, &plan, blob, len,
+                                                 l2_state);
+            goto release;
+        }
+
         rc = clcf->l1->freshen(z, ctx->key_hash, hash, blob, &headers,
                                body_start, bh.body_len, now, fresh_ttl,
                                stale_ttl, keep);
@@ -1754,9 +2023,7 @@ ngx_http_cache_turbo_header_filter_freshen_304(ngx_http_request_t *r,
         rc = ngx_http_cache_turbo_304_renew(r, ctx, clcf, z, hash);
 
         if (rc == NGX_OK) {
-            ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                           "cache_turbo: 304 freshened \"%V\"", &r->uri);
-            (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->refreshes, 1);
+            ngx_http_cache_turbo_304_result(z, r->connection->log, &r->uri);
 
             /* CT-STATS-OUTCOMES-STORE-REFRESH: a warm subrequest that
              * freshened the resident entry is a successful background
@@ -1764,7 +2031,7 @@ ngx_http_cache_turbo_header_filter_freshen_304(ngx_http_request_t *r,
             if (ctx->warm) {
                 ctx->refresh_outcome = 1;
             }
-        } else {
+        } else if (rc != NGX_AGAIN) {
             ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                            "cache_turbo: 304 did not renew \"%V\"", &r->uri);
             ngx_http_cache_turbo_304_declined(r, ctx);
@@ -2680,12 +2947,12 @@ ngx_http_cache_turbo_body_filter_capture(ngx_http_request_t *r,
  * All inputs belong to the response snapshot, outside the zone mutex.
  *
  * Returns NGX_DECLINED when the status is not cacheable at all (the caller
- * must delegate downstream); NGX_OK with the three out-params set. */
+ * must delegate downstream); NGX_OK with the windows and policy flags set. */
 static ngx_int_t
 ngx_http_cache_turbo_response_windows(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_uint_t status,
     const ngx_http_cache_turbo_response_policy_t *policy, time_t *out_ttl,
-    time_t *out_stale_window, time_t *out_sie_window)
+    time_t *out_stale_window, time_t *out_sie_window, uint32_t *out_flags)
 {
     time_t  ttl, stale_window, sie_window = 0;
 
@@ -2750,9 +3017,10 @@ ngx_http_cache_turbo_response_windows(ngx_http_request_t *r,
      * ignore_cc (see the swr block above — the whole upstream Cache-Control
      * is inert, so an upstream must-revalidate must not collapse the
      * operator-configured stale window). */
-    if (ttl > 0 && !clcf->ignore_cc && policy->must_revalidate)
-    {
+    *out_flags = 0;
+    if (!clcf->ignore_cc && policy->must_revalidate) {
         stale_window = ttl;
+        *out_flags = NGX_HTTP_CACHE_TURBO_BLOBF_FRESH_ONLY;
         ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                        "cache_turbo: must-revalidate \"%V\" -> no stale window",
                        &r->uri);
@@ -2827,8 +3095,9 @@ static ngx_int_t
 ngx_http_cache_turbo_body_filter_windows(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
     time_t *out_ttl, time_t *out_stale_window, time_t *out_sie_window,
-    ngx_uint_t *policy_known)
+    uint32_t *out_flags)
 {
+    ngx_int_t                               rc;
     ngx_http_cache_turbo_response_policy_t  policy = { 0 };
 
     if (!clcf->ignore_cc) {
@@ -2844,10 +3113,13 @@ ngx_http_cache_turbo_body_filter_windows(ngx_http_request_t *r,
         return NGX_DECLINED;
     }
 
-    *policy_known = !clcf->ignore_cc && !policy.targeted_ttl;
+    rc = ngx_http_cache_turbo_response_windows(r, clcf, ctx->capture_status,
+             &policy, out_ttl, out_stale_window, out_sie_window, out_flags);
+    if (rc == NGX_OK && !clcf->ignore_cc && !policy.targeted_ttl) {
+        *out_flags |= NGX_HTTP_CACHE_TURBO_BLOBF_POLICY_KNOWN;
+    }
 
-    return ngx_http_cache_turbo_response_windows(r, clcf, ctx->capture_status,
-                        &policy, out_ttl, out_stale_window, out_sie_window);
+    return rc;
 }
 
 
@@ -3093,8 +3365,8 @@ static void
 ngx_http_cache_turbo_body_filter_blob_write(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
     ngx_list_t *headers, u_char *blob, ngx_str_t *ct, size_t hdr_bytes,
-    uint32_t nheaders,
-    time_t ttl, time_t stale_window, time_t sie_window, ngx_uint_t policy_known,
+    uint32_t nheaders, uint32_t flags,
+    time_t ttl, time_t stale_window, time_t sie_window,
     ngx_http_cache_turbo_hdr_verdicts_t *verdicts)
 {
     ngx_http_cache_turbo_blob_hdr_t   bhw;
@@ -3128,8 +3400,10 @@ ngx_http_cache_turbo_body_filter_blob_write(ngx_http_request_t *r,
      * that IS origin-pre-compressed would let the serve chokepoint hand it
      * to a client whose Accept-Encoding cannot decode it (the exact failure
      * mode the class exists to prevent, vary.c:196-201). */
-    bhw.flags = ctx->brk_only
-                ? NGX_HTTP_CACHE_TURBO_BLOBF_BREAKER_ONLY : 0;
+    bhw.flags = flags;
+    if (ctx->brk_only) {
+        bhw.flags |= NGX_HTTP_CACHE_TURBO_BLOBF_BREAKER_ONLY;
+    }
     if (ctx->origin_encoded_capture) {
         bhw.flags |= NGX_HTTP_CACHE_TURBO_BLOBF_ORIGIN_ENCODED;
         bhw.flags |= ((uint32_t) ctx->origin_encoded_class
@@ -3179,9 +3453,6 @@ ngx_http_cache_turbo_body_filter_blob_write(ngx_http_request_t *r,
      * ingress points), which is what keeps an untrusted L2 writer from
      * setting it themselves. */
     bhw.flags |= NGX_HTTP_CACHE_TURBO_BLOBF_HDRS_VETTED;
-    if (policy_known) {
-        bhw.flags |= NGX_HTTP_CACHE_TURBO_BLOBF_POLICY_KNOWN;
-    }
 
     ngx_http_cache_turbo_blob_hdr_write(blob, &bhw);
 
@@ -3673,6 +3944,24 @@ ngx_http_cache_turbo_tags_index(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *z,
     u_char *key, time_t retain_ttl, ngx_http_cache_turbo_tags_t *tags)
 {
+    ngx_uint_t tag_fault = 0;
+
+#if defined(NGX_HTTP_CACHE_TURBO_TEST_FAULTS) \
+    && NGX_HTTP_CACHE_TURBO_TEST_FAULTS
+    tag_fault = clcf->test_varidx_fail
+                && ngx_http_cache_turbo_test_varidx_drop_requested(r);
+#endif
+    ngx_http_cache_turbo_tags_index_at(r->connection->log, &r->uri, clcf, z,
+                                      key, retain_ttl, tags, tag_fault);
+}
+
+
+static void
+ngx_http_cache_turbo_tags_index_at(ngx_log_t *log, ngx_str_t *uri,
+    ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_zone_t *z,
+    u_char *key, time_t retain_ttl, ngx_http_cache_turbo_tags_t *tags,
+    ngx_uint_t tag_fault)
+{
     ngx_int_t   tagidx_rc;
     ngx_uint_t  k;
 
@@ -3705,9 +3994,7 @@ ngx_http_cache_turbo_tags_index(ngx_http_request_t *r,
          * (X-Cache-Turbo-Test-Varidx-Drop: 1) so the 4-worker runner
          * cannot smear the fault across requests. A second directive and
          * header for an identical fault class would be pure duplication. */
-        if (clcf->test_varidx_fail
-            && ngx_http_cache_turbo_test_varidx_drop_requested(r))
-        {
+        if (tag_fault) {
             tagidx_rc = NGX_ERROR;
         } else
 #endif
@@ -3732,10 +4019,10 @@ ngx_http_cache_turbo_tags_index(ngx_http_request_t *r,
 
         if (tagidx_rc != NGX_OK) {
             (void) ngx_atomic_fetch_add(&ngx_http_cache_turbo_zone_sh(z)->tag_index_drops, 1);
-            ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+            ngx_log_error(NGX_LOG_WARN, log, 0,
                 "cache_turbo: tag index write dropped for \"%V\" "
                 "(L2 unreachable) -- a purge of its tag(s) will NOT "
-                "invalidate this entry", &r->uri);
+                "invalidate this entry", uri);
         }
     }
 
@@ -3760,13 +4047,13 @@ ngx_http_cache_turbo_tags_index(ngx_http_request_t *r,
          * purge reply can report "complete":false for this fault class too. */
         (void) ngx_atomic_fetch_add(
             &ngx_http_cache_turbo_zone_sh(z)->tag_cap_drops, 1);
-        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+        ngx_log_error(NGX_LOG_WARN, log, 0,
             "cache_turbo: tag list truncated at %ui tags for "
             "\"%V\" -- the remaining tags are NOT indexed and a "
             "purge of them will NOT invalidate this entry "
             "(raise NGX_HTTP_CACHE_TURBO_MAX_TAGS or emit fewer "
             "tags)", (ngx_uint_t) NGX_HTTP_CACHE_TURBO_MAX_TAGS,
-            &r->uri);
+            uri);
     }
 }
 
@@ -3931,21 +4218,24 @@ static ngx_int_t
 ngx_http_cache_turbo_body_filter_store_tail(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx)
 {
-    uint32_t                      hash, nheaders = 0;
+    uint32_t                      hash, nheaders = 0, flags;
     u_char                       *blob;
     u_char                        store_key[32];
     u_char                       *stored_data;
+    u_char                        version[NGX_HTTP_CACHE_TURBO_PUBLICATION_LEN];
     size_t                        hdr_bytes = 0, blob_len = 0;
+    size_t                        version_len = 0;
     ngx_str_t                     ct;
     time_t                        ttl, stale_window, sie_window;
     time_t                        retain_ttl;
     ngx_int_t                     rc;
-    ngx_uint_t                    stored, policy_known;
+    ngx_uint_t                    stored;
     ngx_http_cache_turbo_zone_t  *z;
     ngx_http_cache_turbo_hdr_verdicts_t  verdicts;
+    ngx_http_cache_turbo_l2_store_ack_t  ack;
 
     if (ngx_http_cache_turbo_body_filter_windows(r, clcf, ctx, &ttl,
-                                &stale_window, &sie_window, &policy_known)
+                                &stale_window, &sie_window, &flags)
         == NGX_DECLINED)
     {
         return NGX_DECLINED;
@@ -3960,6 +4250,17 @@ ngx_http_cache_turbo_body_filter_store_tail(ngx_http_request_t *r,
                                                      &ctx->capture_headers,
                                                      &ct, &hdr_bytes,
                                                      &nheaders, &verdicts);
+
+    if (clcf->backend != NULL && clcf->redis_enable) {
+        ngx_memcpy(version, NGX_HTTP_CACHE_TURBO_PUBLICATION_MAGIC, 4);
+        if (getentropy(version + 4, sizeof(version) - 4) == 0) {
+            version_len = sizeof(version);
+        } else {
+            ngx_log_error(NGX_LOG_WARN, r->connection->log, ngx_errno,
+                          "cache_turbo: cannot allocate L2 publication identity");
+            ngx_http_cache_turbo_l2_unlock_failed(clcf, ctx);
+        }
+    }
 
     /* STAB-5: headers_len and body_len are uint32 in the blob header. Refuse
      * to store (rather than write a header that lies about the layout) if a
@@ -3982,7 +4283,12 @@ ngx_http_cache_turbo_body_filter_store_tail(ngx_http_request_t *r,
         if (clcf->max_size > 0 && blob_len > clcf->max_size) {
             blob = NULL;
         } else {
-            blob = ngx_pnalloc(r->pool, blob_len);
+            /* Leave a page that fits without the L2 identity in L1. */
+            if (clcf->max_size > 0 && version_len > clcf->max_size - blob_len) {
+                version_len = 0;
+                ngx_http_cache_turbo_l2_unlock_failed(clcf, ctx);
+            }
+            blob = ngx_pnalloc(r->pool, blob_len + version_len);
             if (blob == NULL) {
                 ngx_http_cache_turbo_l2_unlock_failed(clcf, ctx);
             }
@@ -3995,9 +4301,13 @@ ngx_http_cache_turbo_body_filter_store_tail(ngx_http_request_t *r,
 
     ngx_http_cache_turbo_body_filter_blob_write(r, clcf, ctx,
                                                 &ctx->capture_headers, blob,
-                                                &ct, hdr_bytes, nheaders, ttl,
-                                                stale_window, sie_window,
-                                                policy_known, &verdicts);
+                                                &ct, hdr_bytes, nheaders, flags,
+                                                ttl, stale_window, sie_window,
+                                                &verdicts);
+    if (version_len != 0) {
+        ngx_memcpy(blob + blob_len, version, version_len);
+        blob_len += version_len;
+    }
 
     /* The L2 retention window, used for the object key AND for every L2
      * index that points at it (variant index, tag index). stale_window
@@ -4146,11 +4456,20 @@ ngx_http_cache_turbo_body_filter_store_tail(ngx_http_request_t *r,
      * means this winner will never write L2, so a cross-node lock it holds
      * guards nothing: release it by owner, or every other node's cold miss
      * waits lock_timeout for a fill that is not coming. */
-    if (clcf->backend
-        && clcf->backend->set(r, clcf, store_key,
-                              blob, blob_len, ttl, retain_ttl) == NGX_ERROR)
-    {
-        ngx_http_cache_turbo_l2_unlock_failed(clcf, ctx);
+    if (version_len != 0) {
+        ack.clcf = clcf;
+        ngx_memcpy(ack.key, store_key, sizeof(ack.key));
+        ack.version.data = version;
+        ack.version.len = version_len;
+
+        rc = clcf->backend->set(r, clcf, store_key, blob, blob_len, ttl,
+                                retain_ttl, &ack);
+        if (rc != NGX_OK) {
+            ngx_http_cache_turbo_l2_store_done(&ack, NGX_DECLINED);
+        }
+        if (rc == NGX_ERROR) {
+            ngx_http_cache_turbo_l2_unlock_failed(clcf, ctx);
+        }
     }
 
     if (ngx_http_cache_turbo_tags_indexable(clcf)) {

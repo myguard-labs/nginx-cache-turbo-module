@@ -9,6 +9,8 @@ MC_SRC="$SRC_DIR/ngx_http_cache_turbo_memcached.c"
 REDIS_SRC="$SRC_DIR/ngx_http_cache_turbo_redis.c"
 PURGE_SRC="$SRC_DIR/ngx_http_cache_turbo_purge.c"
 SHM_SRC="$SRC_DIR/ngx_http_cache_turbo_shm.c"
+FILTER_SRC="$SRC_DIR/ngx_http_cache_turbo_filters.c"
+BLOB_SRC="$SRC_DIR/ngx_http_cache_turbo_blob.c"
 HDR_SRC="$SRC_DIR/ngx_http_cache_turbo_module.h"
 HDR_INT="$SRC_DIR/ngx_http_cache_turbo_internal.h"
 OUT="$DIR/generated_error_helpers.inc"
@@ -18,12 +20,14 @@ extract_function() {
 	type="$2"
 	name="$3"
 
-	awk -v source_name="$file" -v type="$type" -v name="$name" '
+	awk -v source_name="$file" -v fixture_name="$OUT" -v fixture_line="${4:-0}" \
+		-v type="$type" -v name="$name" '
         $0 == type { pending = 1; start = NR; buf = $0 ORS; next }
         pending && $0 ~ "^" name "\\(" {
             capture = 1
             pending = 0
-            printf "#line %d \"%s\"\n", start, source_name
+            printf "#line %d \"%s\"\n", (fixture_line ? fixture_line : start),
+                (fixture_line ? fixture_name : source_name)
             printf "%s", buf
             print
             next
@@ -60,7 +64,7 @@ extract_struct() {
 # real header, so the extracted get_finish strips exactly the shipped layout.
 extract_l2env_defines() {
 	awk -v source_name="$HDR_INT" '
-        /^#define NGX_HTTP_CACHE_TURBO_L2ENV_(MAGIC|MAGIC_LEN|LEN)[[:space:]]/ {
+        /^#define NGX_HTTP_CACHE_TURBO_(L2ENV_(MAGIC|MAGIC_LEN|LEN)|PUBLICATION_(MAGIC|LEN)|BLOBF_(HDRS_VETTED|COMPRESSIBLE))[[:space:]]/ {
             printf "#line %d \"%s\"\n", NR, source_name
             print
         }
@@ -107,7 +111,7 @@ extract_l2env_defines() {
 		printf '\n'
 	done
 	awk -v source_name="$MC_SRC" '
-        /^#define NGX_HTTP_CACHE_TURBO_MC_MAX_(VALUE|REPLY)[[:space:]]/ {
+        /^#define NGX_HTTP_CACHE_TURBO_MC_(MAX_VALUE|MAX_REPLY|RETIRED)[[:space:]]/ {
             printf "#line %d \"%s\"\n", NR, source_name
             emit = 1
         }
@@ -210,6 +214,8 @@ extract_l2env_defines() {
 	printf '#pragma GCC diagnostic push\n#pragma GCC diagnostic ignored "-Wunused-parameter"\n#define NGX_HTTP_CACHE_TURBO_TEST_FAULTS 1\n'
 	extract_function "$REDIS_SRC" 'static ngx_int_t' ngx_http_cache_turbo_redis_check_backoff
 	printf '\n'
+	extract_struct "$HDR_SRC" ngx_http_cache_turbo_l2_store_ack_t
+	extract_function "$FILTER_SRC" ngx_int_t ngx_http_cache_turbo_l2_track_store
 	extract_function "$REDIS_SRC" 'ngx_int_t' ngx_http_cache_turbo_redis_set
 	printf '\n'
 	extract_function "$MC_SRC" 'static ngx_int_t' ngx_http_cache_turbo_mc_check_backoff
@@ -220,6 +226,18 @@ extract_l2env_defines() {
 	printf '\n'
 	extract_function "$MC_SRC" 'static ngx_uint_t' ngx_http_cache_turbo_mc_marker_newer
 	printf '\n'
+} >"$OUT"
+
+# UBSan instruments the signed promotion in this duplicate reader. Keep
+# those fixture-only branches off the native blob coverage report.
+fixture_line="$(( $(wc -l < "$OUT") + 2 ))"
+extract_function "$BLOB_SRC" uint16_t ngx_http_cache_turbo_get_u16 \
+	"$fixture_line" >>"$OUT"
+
+{
+	extract_function "$BLOB_SRC" uint32_t ngx_http_cache_turbo_get_u32
+	extract_function "$HDR_INT" 'static ngx_inline const u_char *' ngx_http_cache_turbo_publication
+	extract_function "$MC_SRC" 'static ngx_int_t' ngx_http_cache_turbo_mc_retire_matches
 	extract_function "$MC_SRC" 'static ngx_int_t' ngx_http_cache_turbo_mc_cas_token
 	printf '\n'
 	extract_function "$MC_SRC" 'static void' ngx_http_cache_turbo_mc_store_marker
@@ -229,7 +247,7 @@ extract_l2env_defines() {
 	extract_function "$MC_SRC" 'ngx_int_t' ngx_http_cache_turbo_memcached_set_marker
 	printf '\n'
 	printf '#line 1 "%s"\n' "$DIR/test_error_helpers.c"
-} >"$OUT"
+} >>"$OUT"
 
 for define_name in \
 	NGX_HTTP_CACHE_TURBO_L2ENV_MAGIC \

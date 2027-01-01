@@ -16,8 +16,9 @@ identical in both commits is not diffed, so it maps line for line identically
 whatever its content (binary included). Its sites cannot shift, and any record
 mismatch on it still fails closed as drift below. An unchanged
 line that is executable in one profile but not the other, or whose branch
-count differs, raises ValueError naming the site: such drift means the
-profiles were not built comparably, and skipping it could hide a loss.
+count differs, raises ValueError naming the site. The optional GCC verifier
+can establish that a standalone function-ending brace is a synthetic exit
+site for which GCC changed only the line attribution.
 
 What the result does NOT prove:
 - An empty mapping, or an empty lost_coverage() result over it, does not show
@@ -209,7 +210,27 @@ def _shift(line, hunks, side):
     return line + delta
 
 
-def map_sites(base_records, candidate_records, *, candidate_root, base_root=None, base=None, candidate=None):
+def _synthetic_exit(proof, root, revisions, path, lines, changes):
+    blobs = tuple(_git(root, 'show', f'{rev}:{path}') for rev in revisions)
+    for blob, line in zip(blobs, lines, strict=True):
+        source = blob.split(b'\n')
+        if line > len(source) or source[line - 1].strip() != b'}':
+            return False
+    starts = proof(root, revisions, path, blobs, lines)
+    if starts is None:
+        return False
+    old_start, new_start = starts
+    old_end, new_end = lines
+    return _shift(old_start, changes, 0) == new_start and any(
+        old_start <= old < old_end and new_start <= new < new_end
+        for old, _, new, _ in changes
+    )
+
+
+def map_sites(
+    base_records, candidate_records, *, candidate_root, base_root=None, base=None,
+    candidate=None, gcc_exit=None,
+):
     """Return (base, candidate) Site -> count mappings with identical keys.
 
     base_root defaults to candidate_root. A missing commit defaults to the HEAD
@@ -246,10 +267,19 @@ def map_sites(base_records, candidate_records, *, candidate_root, base_root=None
             site = (path, line, None)
             if _shift(source, changes, 0) != line:
                 raise ValueError(f'inconsistent line mapping at {site}')
-            if (source in before['lines']) != (line in after['lines']):
-                raise ValueError(f'executability drift at {site} (base line {source})')
             old_branches = before['branches'].get(source, [])
             new_branches = after['branches'].get(line, [])
+            present_lines = (source in before['lines'], line in after['lines'])
+            if present_lines[0] != present_lines[1]:
+                if (
+                    gcc_exit is not None and changes and path in old and path in new
+                    and not old_branches and not new_branches
+                    and _synthetic_exit(
+                        gcc_exit, candidate_root, (base, candidate), path, (source, line), changes,
+                    )
+                ):
+                    continue
+                raise ValueError(f'executability drift at {site} (base line {source})')
             if len(old_branches) != len(new_branches):
                 raise ValueError(f'branch count drift at {site} (base line {source})')
             base_sites[site] = before['lines'][source]

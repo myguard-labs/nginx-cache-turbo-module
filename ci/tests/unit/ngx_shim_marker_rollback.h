@@ -2,6 +2,7 @@
 #ifndef NGX_CACHE_TURBO_UNIT_SHIM_MARKER_ROLLBACK_H
 #define NGX_CACHE_TURBO_UNIT_SHIM_MARKER_ROLLBACK_H
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <string.h>
@@ -22,7 +23,10 @@ typedef unsigned long  ngx_atomic_t;
 #define NGX_HTTP_INTERNAL_SERVER_ERROR  500
 #define NGX_LOG_WARN  4
 #define NGX_LOG_DEBUG_HTTP  0x100
-#define NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE  64
+#define NGX_HTTP_CACHE_TURBO_BLOB_HDR_WIRE  92
+#define NGX_HTTP_CACHE_TURBO_PUBLICATION_MAGIC "CTV1"
+#define NGX_HTTP_CACHE_TURBO_PUBLICATION_LEN 20
+#define ngx_errno errno
 
 typedef struct {
     size_t   len;
@@ -67,8 +71,15 @@ struct ngx_http_cache_turbo_loc_conf_s;
 typedef struct ngx_http_cache_turbo_loc_conf_s  ngx_http_cache_turbo_loc_conf_t;
 
 typedef struct {
+    ngx_http_cache_turbo_loc_conf_t  *clcf;
+    u_char                           key[32];
+    ngx_str_t                        version;
+} ngx_http_cache_turbo_l2_store_ack_t;
+
+typedef struct {
     ngx_int_t (*set)(ngx_http_request_t *r, ngx_http_cache_turbo_loc_conf_t *clcf,
-        u_char *key, u_char *blob, size_t len, time_t ttl, time_t retain);
+        u_char *key, u_char *blob, size_t len, time_t ttl, time_t retain,
+        const ngx_http_cache_turbo_l2_store_ack_t *ack);
     void      (*tag_add)(void);
 } ngx_http_cache_turbo_backend_t;
 
@@ -80,6 +91,7 @@ struct ngx_http_cache_turbo_loc_conf_s {
     ngx_cache_turbo_l1_backend_t    *l1;
     size_t                           max_size;
     ngx_uint_t                       auto_vary;
+    ngx_int_t                        redis_enable;
     ngx_http_cache_turbo_backend_t  *backend;
     void                            *tag;
     ngx_shm_zone_t                  *shm_zone;
@@ -165,10 +177,8 @@ ngx_http_cache_turbo_blob_release(ngx_http_cache_turbo_zone_t *z,
     ngx_test_released_data = data;
 }
 
-/* store_tail surface: the sliced body_filter_store_tail() runs against these
- * stubs. The test drives the three outcome-bearing collaborators (L1 store,
- * auto-Vary marker/index store, compare-and-delete rollback target) through
- * the globals below; everything else is inert. */
+/* Controls and observations for the extracted store tail's L1 store,
+ * marker/index store, and compare-and-delete rollback. */
 extern ngx_int_t  ngx_test_store_rc;
 extern ngx_uint_t ngx_test_store_stored;
 extern u_char    *ngx_test_store_data;
@@ -222,7 +232,7 @@ static ngx_int_t
 ngx_http_cache_turbo_body_filter_windows(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
     time_t *out_ttl, time_t *out_stale_window, time_t *out_sie_window,
-    ngx_uint_t *policy_known)
+    uint32_t *flags)
 {
     (void) r;
     (void) clcf;
@@ -230,7 +240,7 @@ ngx_http_cache_turbo_body_filter_windows(ngx_http_request_t *r,
     *out_ttl = 60;
     *out_stale_window = 120;
     *out_sie_window = 0;
-    *policy_known = 1;
+    *flags = 0;
     return NGX_OK;
 }
 
@@ -253,13 +263,13 @@ static void
 ngx_http_cache_turbo_body_filter_blob_write(ngx_http_request_t *r,
     ngx_http_cache_turbo_loc_conf_t *clcf, ngx_http_cache_turbo_ctx_t *ctx,
     ngx_list_t *headers, u_char *blob, ngx_str_t *ct, size_t hdr_bytes,
-    uint32_t nheaders, time_t ttl, time_t stale_window, time_t sie_window,
-    ngx_uint_t policy_known,
+    uint32_t nheaders, uint32_t flags, time_t ttl, time_t stale_window,
+    time_t sie_window,
     ngx_http_cache_turbo_hdr_verdicts_t *verdicts)
 {
     (void) r; (void) clcf; (void) ctx; (void) headers; (void) blob;
     (void) ct; (void) hdr_bytes; (void) nheaders; (void) ttl;
-    (void) stale_window; (void) sie_window; (void) policy_known; (void) verdicts;
+    (void) stale_window; (void) sie_window; (void) flags; (void) verdicts;
 }
 
 static void
@@ -268,6 +278,23 @@ ngx_http_cache_turbo_l2_unlock_failed(ngx_http_cache_turbo_loc_conf_t *clcf,
 {
     (void) clcf;
     (void) ctx;
+}
+
+static int
+ngx_test_getentropy(void *buf, size_t size)
+{
+    memset(buf, 0x5a, size);
+    return 0;
+}
+
+#define getentropy ngx_test_getentropy
+
+/* The transport double accepts writes. Completion is exercised by L2Renewal. */
+static void
+ngx_http_cache_turbo_l2_store_done(void *data, ngx_int_t rc)
+{
+    (void) data;
+    (void) rc;
 }
 
 static ngx_int_t
