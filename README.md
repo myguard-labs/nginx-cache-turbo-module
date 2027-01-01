@@ -348,6 +348,11 @@ ignoring the 60s browser TTL. Semantics:
 
 - **TTL precedence** — the highest-priority present header wins (table above).
   Only active under `cache_turbo_cache_control honor`.
+- **Shared-cache revalidation** — when `s-maxage` supplies the TTL in `honor`
+  mode, cache-turbo requires revalidation on expiry and never serves that
+  response stale, even during an origin outage. The restriction is recorded
+  when a response is stored or renewed. Entries already present at upgrade
+  retain their previous policy until they are replaced or purged.
 - **`no-store` veto** — a targeted `no-store`/`private`/`max-age=0` refuses the
   shared store the same way a plain `Cache-Control: no-store` does. An origin
   can
@@ -3653,7 +3658,7 @@ logs in with. Each listed command is used for one job:
 | `SADD`, `EXPIRE` | Tag index: add the object to its tag set and bound the set's lifetime (`EXPIRE ... NX`/`GT`, Redis 7.0+). |
 | `SSCAN`, `SREM` | Tag purge walks the tag set and drops the members it has deleted. |
 | `SCAN` | `?all=1` purge walks the keyspace with `MATCH <prefix>*`. |
-| `EVAL` | Releases the cross-node lock after a failed store (compare-and-delete). Optional: without it the module logs a warning (`redis did not confirm a cross-node lock release`) and the lock simply waits for its `PX` expiry. The script calls `GET` and `DEL` as this user, so both must stay on the list. |
+| `EVAL` | Releases the cross-node lock after a failed store and retires the superseded L2 copy before accepting a 304 that requires revalidation on expiry. Without it, a failed store's lock waits for its `PX` expiry and a restrictive 304 cannot renew the cached copy. The scripts call `GET` and `DEL` as this user, so both must stay on the list. |
 | `SELECT` | Only needed when `db=` is above `0`; drop it otherwise. |
 
 ### Deployment hardening

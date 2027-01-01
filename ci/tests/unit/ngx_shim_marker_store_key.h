@@ -40,10 +40,13 @@ typedef struct {
     uint32_t  stale_ttl;
 } ngx_http_cache_turbo_blob_hdr_t;
 
+typedef struct ngx_test_l2_ack_s ngx_http_cache_turbo_l2_store_ack_t;
+
 typedef struct {
     ngx_int_t (*set)(ngx_http_request_t *r,
         ngx_http_cache_turbo_loc_conf_t *clcf, u_char key[32],
-        u_char *blob, size_t blob_len, time_t ttl, time_t retain_ttl);
+        u_char *blob, size_t blob_len, time_t ttl, time_t retain_ttl,
+        const ngx_http_cache_turbo_l2_store_ack_t *ack);
 } ngx_cache_turbo_backend_t;
 
 extern ngx_cache_turbo_backend_t ngx_http_cache_turbo_memcached_backend;

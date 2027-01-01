@@ -1068,9 +1068,9 @@ typedef struct ngx_http_cache_turbo_shctx_s {
      * cache_turbo_lock is off. Observability for the single-flight working. */
     ngx_atomic_t             lock_waits;
 
-    /* CTXRDR-ADOPT-LEASE: monotonic source of single-flight owner tokens for
-     * this zone (node->refresh_owner). Pre-incremented under shpool->mutex by
-     * claim(), so the first token issued is 1 and 0 is always "no owner" --
+    /* Monotonic source of single-flight owner tokens and blob revisions for
+     * this zone. Pre-increment under shpool->mutex so the first token is 1.
+     * Zero remains the sentinel for an ownerless node or unpublished blob:
      * a zeroed or freshly-slab-allocated node can never impersonate a holder.
      *
      * ⚠ NOT an ngx_atomic_t and must not become one: it is only ever read and
@@ -3483,9 +3483,9 @@ typedef struct {
     /* P6/O4.3 circuit-breaker fallback snapshot. Taken at the SAME two
      * fall-through sites that arm SIE (L1 past its stale window, L2 blob past
      * rem_stale), but under a DIFFERENT and much wider rule: SIE is armed only
-     * inside `created + sie_ttl`, whereas the breaker serves a body of ANY age
-     * once the origin is known to be down. Serving a week-old page beats
-     * serving 503, and the operator opted in by enabling the breaker.
+     * inside `created + sie_ttl`, whereas the breaker can serve older bodies
+     * once the origin is known to be down. An entry that requires origin
+     * revalidation on expiry must still be fresh.
      *
      * ⚠ Deliberately a SEPARATE snapshot rather than widening sie_armed. The
      * SIE window is a response-driven RFC 5861 contract consumed by the header
@@ -3494,10 +3494,8 @@ typedef struct {
      * breaker config silently widen stale-if-error for responses that never
      * asked for it.
      *
-     * Both point into r->pool (a copy taken under the zone mutex), so no shm
-     * reference is held and ngx_http_cache_turbo_serve() is called with
-     * ref_data = NULL. Only taken when the breaker is actually enabled --
-     * threshold == 0 skips the memcpy entirely, so "breaker off" stays free. */
+     * L1 owns one slab pin via brk_cln, and L2 reuses the request's GET buffer.
+     * Both call ngx_http_cache_turbo_serve() with ref_data = NULL. */
     unsigned                 brk_armed:1;     /* a breaker fallback is stashed  */
 
     /* P6/O4.3-c: arming was ATTEMPTED, independent of whether the fallback is
@@ -3506,12 +3504,12 @@ typedef struct {
      * and a PASS request does not stop there -- it falls through to claim() and
      * cold_wait(), whose every re-poll re-enters this handler from the top.
      * Guarding on brk_armed alone would then re-register a pool cleanup and
-     * re-acquire the blob on each poll, for the whole lock_timeout. This latch
-     * is cleared only together with brk_consulted, for a waiter that finds the
-     * breaker no longer CLOSED. */
+     * re-acquire the blob on each poll, for the whole lock_timeout. Re-arm
+     * after the snapshot expires or a waiter finds the breaker has opened. */
     unsigned                 brk_arm_done:1;  /* arming already attempted       */
-    u_char                  *brk_snap;        /* blob bytes, any age            */
+    u_char                  *brk_snap;        /* blob bytes                     */
     size_t                   brk_snap_len;
+    time_t                   brk_fresh_until; /* 0 permits ordinary stale use   */
     /* PERF: when non-NULL, brk_snap points into the shm slab and this holds the
      * pinned blob for ngx_http_cache_turbo_serve()'s ref_data (the pool cleanup
      * drops the reference once the response drains). NULL means brk_snap is an
@@ -4124,6 +4122,13 @@ extern ngx_cache_turbo_l1_backend_t  ngx_http_cache_turbo_shm_backend;
  * Memcached provides object storage and leaves these optional hooks NULL.
  * Callers check the relevant hook before invoking an optional operation.
  */
+typedef struct {
+    ngx_http_cache_turbo_loc_conf_t       *clcf;
+    u_char                                key[32];
+    ngx_str_t                             version;
+} ngx_http_cache_turbo_l2_store_ack_t;
+
+
 struct ngx_cache_turbo_backend_s {
     ngx_str_t   name;
 
@@ -4146,7 +4151,8 @@ struct ngx_cache_turbo_backend_s {
      * cross-node lock releases it by owner on NGX_ERROR only. */
     ngx_int_t  (*set)(ngx_http_request_t *r,
         ngx_http_cache_turbo_loc_conf_t *clcf, u_char *key_hash,
-        u_char *blob, size_t blob_len, time_t fresh_ttl, time_t retain_ttl);
+        u_char *blob, size_t blob_len, time_t fresh_ttl, time_t retain_ttl,
+        const ngx_http_cache_turbo_l2_store_ack_t *ack);
     /* Same NGX_OK/NGX_ERROR launch contract as tag_add: NGX_OK = the object
      * DEL (and, on Redis, the lock DEL) was HANDED TO the transport (still
      * fire-and-forget, not an acknowledgement); NGX_ERROR = a DEL was
@@ -4218,6 +4224,16 @@ struct ngx_cache_turbo_backend_s {
     ngx_int_t  (*del_cb)(ngx_http_cache_turbo_loc_conf_t *clcf,
         u_char *key_hash, void (*done)(void *data, ngx_int_t rc),
         size_t done_data_size, void **done_data);
+
+    /* Retire only the named ordinary publication. A versioned publication
+     * needs just its version, and a legacy publication needs the old blob.
+     * The transport copies the identity and key before returning. NGX_OK
+     * transfers the completion data to the operation, which calls done once,
+     * asynchronously, with NGX_OK for confirmed retirement or absence.
+     * A failed launch leaves completion data with the caller. */
+    ngx_int_t  (*retire)(ngx_http_cache_turbo_loc_conf_t *clcf,
+        u_char *key_hash, const ngx_str_t *version, const ngx_str_t *legacy,
+        void (*done)(void *data, ngx_int_t rc), void *data);
 };
 
 

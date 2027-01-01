@@ -3944,7 +3944,8 @@ test_set_backoff_order(void)
     ngx_http_cache_turbo_vhost_slot_t vhost;
     struct {
         ngx_int_t (*set)(ngx_http_request_t *, ngx_http_cache_turbo_loc_conf_t *,
-                         u_char *, u_char *, size_t, time_t, time_t);
+                         u_char *, u_char *, size_t, time_t, time_t,
+                         const ngx_http_cache_turbo_l2_store_ack_t *);
         ngx_atomic_t *vhost_backoff;
         ngx_atomic_t *driver_skips;
     } cases[] = {
@@ -3954,6 +3955,10 @@ test_set_backoff_order(void)
           &ngx_http_cache_turbo_mc_test_backoff_skips }
     };
     u_char key[32] = {0}, blob[8] = {0};
+    u_char version[20] = "CTV1";
+    ngx_http_cache_turbo_l2_store_ack_t receipt = {
+        .clcf = &clcf, .version = { sizeof(version), version },
+    };
     ngx_int_t rc;
     int mc;
 
@@ -3975,7 +3980,9 @@ test_set_backoff_order(void)
         ngx_test_set_armed = 1;
         ngx_test_set_dispatches = 0;
         ngx_test_set_dispatch_result = NGX_OK;
-        rc = cases[mc].set(NULL, &clcf, key, blob, sizeof(blob), 1, 1);
+        ngx_test_pnalloc_fails = 1;
+        rc = cases[mc].set(NULL, &clcf, key, blob, sizeof(blob), 1, 1, &receipt);
+        ngx_test_pnalloc_fails = 0;
         CHECK(rc == NGX_ERROR && ngx_test_pnalloc_used == 0
               && ngx_test_temp_buf_calls == 0 && ngx_test_set_dispatches == 0,
               "armed SET must skip payload allocation and dispatch");
@@ -3987,7 +3994,7 @@ test_set_backoff_order(void)
               && *cases[mc].driver_skips == 1,
               "armed SET must count one driver and vhost backoff");
         ngx_test_set_armed = 0;
-        rc = cases[mc].set(NULL, &clcf, key, blob, sizeof(blob), 1, 1);
+        rc = cases[mc].set(NULL, &clcf, key, blob, sizeof(blob), 1, 1, NULL);
         CHECK(rc == NGX_OK
               && (ngx_test_pnalloc_used != 0 || ngx_test_temp_buf_calls == 1)
               && ngx_test_set_dispatches == 1,
@@ -3995,7 +4002,7 @@ test_set_backoff_order(void)
         ngx_test_set_armed = 1;
         clcf.redis_connect_backoff = 0;
         ngx_test_set_dispatch_result = NGX_ERROR;
-        rc = cases[mc].set(NULL, &clcf, key, blob, sizeof(blob), 1, 1);
+        rc = cases[mc].set(NULL, &clcf, key, blob, sizeof(blob), 1, 1, NULL);
         CHECK(rc == NGX_ERROR && ngx_test_set_dispatches == 2
               && ngx_test_destroy_pool_calls == 2,
               "zero backoff must dispatch and failed launch must free pool");
@@ -4043,7 +4050,7 @@ test_redis_set_wire(void)
         p = ngx_cpymem(p, tail, sizeof(tail) - 1);
 
         rc = ngx_http_cache_turbo_redis_set(NULL, &clcf, key, blob,
-                                          cases[i].len, 3, 17);
+                                          cases[i].len, 3, 17, NULL);
         memset(key, 0xff, sizeof(key));
         memset(blob, 0xff, sizeof(blob));
         send = ngx_test_scan_op.send;
@@ -4054,6 +4061,7 @@ test_redis_set_wire(void)
               && memcmp(send->pos, expected, (size_t) (p - expected)) == 0,
               "Redis SET must retain exact binary RESP bytes after inputs change");
     }
+    memset(&ngx_test_scan_op, 0, sizeof(ngx_test_scan_op));
 }
 
 static void
@@ -4080,7 +4088,7 @@ test_redis_set_frame_errors(void)
     ngx_int_t rc;
 
     clcf.redis_prefix.data = (u_char *) "ct:";
-    rc = ngx_http_cache_turbo_redis_set(NULL, &clcf, key, blob, 1, 1, 1);
+    rc = ngx_http_cache_turbo_redis_set(NULL, &clcf, key, blob, 1, 1, 1, NULL);
     CHECK(rc == NGX_DECLINED, "disabled Redis must decline SET");
     clcf.redis_enable = 1;
 
@@ -4091,7 +4099,7 @@ test_redis_set_frame_errors(void)
         ngx_test_temp_buf_fails = cases[i].frame_fails;
         clcf.redis_prefix.len = cases[i].prefix_len;
         rc = ngx_http_cache_turbo_redis_set(NULL, &clcf, key, blob,
-                                          cases[i].blob_len, 1, cases[i].ttl);
+                                          cases[i].blob_len, 1, cases[i].ttl, NULL);
         CHECK(rc == cases[i].result && ngx_test_set_dispatches == 0
               && ngx_test_destroy_pool_calls == cases[i].destroys
               && ngx_test_temp_buf_calls == (size_t) cases[i].frame_fails,
@@ -4101,7 +4109,7 @@ test_redis_set_frame_errors(void)
     reset_observations();
     if (sizeof(time_t) >= sizeof(int64_t)) {
         rc = ngx_http_cache_turbo_redis_set(NULL, &clcf, key, blob, 1, 1,
-                                          (time_t) (INT64_MAX / 1000 + 1));
+                                          (time_t) (INT64_MAX / 1000 + 1), NULL);
         CHECK(rc == NGX_ERROR && ngx_test_set_dispatches == 0
               && ngx_test_destroy_pool_calls == 1 && ngx_test_temp_buf_calls == 0,
               "Redis SET must reject a TTL outside the signed millisecond range");

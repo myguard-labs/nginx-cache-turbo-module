@@ -26,6 +26,7 @@ const char        *ngx_test_warning_format;
 static u_char       blob_a[1];
 static u_char       blob_b[1];
 static u_char       variant_key[32];
+static unsigned     l2_set_calls;
 static pthread_barrier_t marker_failed;
 static pthread_barrier_t replacement_done;
 
@@ -37,6 +38,30 @@ static pthread_barrier_t replacement_done;
             failures++;                                                      \
         }                                                                    \
     } while (0)
+
+static ngx_int_t
+test_l2_set(ngx_http_request_t *request, ngx_http_cache_turbo_loc_conf_t *clcf,
+    u_char *key, u_char *blob, size_t len, time_t ttl, time_t retain,
+    const ngx_http_cache_turbo_l2_store_ack_t *ack)
+{
+    (void) request;
+    (void) ttl;
+    (void) retain;
+    l2_set_calls++;
+    CHECK(memcmp(key, variant_key, sizeof(variant_key)) == 0,
+          "the ordinary L2 store must use the final variant key");
+    CHECK(ack != NULL && ack->clcf == clcf
+          && memcmp(ack->key, key, sizeof(ack->key)) == 0
+          && ack->version.data != NULL
+          && ack->version.len == NGX_HTTP_CACHE_TURBO_PUBLICATION_LEN
+          && len >= ack->version.len
+          && memcmp(ack->version.data, NGX_HTTP_CACHE_TURBO_PUBLICATION_MAGIC,
+                    sizeof(NGX_HTTP_CACHE_TURBO_PUBLICATION_MAGIC) - 1) == 0
+          && memcmp(blob + len - ack->version.len, ack->version.data,
+                    ack->version.len) == 0,
+          "the ordinary L2 acknowledgement must identify the stored publication");
+    return NGX_OK;
+}
 
 typedef struct {
     ngx_http_request_t              *request;
@@ -139,6 +164,7 @@ store_tail_scenario(ngx_http_cache_turbo_zone_t *zone,
     ngx_test_varidx_rc = varidx_rc;
     ngx_test_varidx_calls = 0;
     ngx_test_tag_index_calls = 0;
+    l2_set_calls = 0;
 }
 
 static void
@@ -151,6 +177,7 @@ test_store_tail_stores(ngx_http_request_t *request,
     ngx_http_cache_turbo_loc_conf_t   clcf;
     ngx_http_cache_turbo_ctx_t        ctx;
     ngx_int_t                         rc;
+    ngx_http_cache_turbo_backend_t    backend = { .set = test_l2_set };
 
     memset(&zone, 0, sizeof(zone));
     memset(&clcf, 0, sizeof(clcf));
@@ -222,7 +249,10 @@ test_store_tail_stores(ngx_http_request_t *request,
           "a refused overwrite must not count stores");
 
     /* auto-Vary: object stored plus its marker -> exactly one count */
+    clcf.backend = &backend;
+    clcf.redis_enable = 1;
     store_tail_scenario(&zone, &sh, &clcf, &ctx, NGX_OK, 1, 1, NGX_OK);
+    ctx.key_hash[0] ^= 1;
     ngx_test_release_calls = 0;
     rc = ngx_http_cache_turbo_body_filter_store_tail(request, &clcf, &ctx);
     CHECK(rc == NGX_OK && ngx_test_varidx_calls == 1,
@@ -231,6 +261,7 @@ test_store_tail_stores(ngx_http_request_t *request,
           "the Vary marker store must not add a second stores count");
     CHECK(zone.present && zone.drops == 0 && ngx_test_release_calls == 1,
           "a committed auto-Vary store keeps its entry and drops the pin");
+    CHECK(l2_set_calls == 1, "a committed variant must be published to L2");
 
     /* auto-Vary marker/index failure: rolled back, so unchanged */
     store_tail_scenario(&zone, &sh, &clcf, &ctx, NGX_OK, 1, 1,
@@ -242,6 +273,7 @@ test_store_tail_stores(ngx_http_request_t *request,
     CHECK(!zone.present && zone.drops == 1,
           "the marker failure must roll back the stored variant");
     CHECK(sh.stores == 0, "a rolled-back store must not count stores");
+    CHECK(l2_set_calls == 0, "a rolled-back variant must not be published to L2");
     CHECK(ctx.refresh_outcome == 0,
           "a rolled-back warm store must not mark its refresh successful");
 
@@ -291,6 +323,7 @@ test_store_tail_stores(ngx_http_request_t *request,
           "a store lost to a purge must not warn");
     CHECK(sh.stores == 0 && ctx.refresh_outcome == 0,
           "a store lost to a purge must count neither store nor refresh");
+    CHECK(l2_set_calls == 0, "a purged variant must not be published to L2");
 
     (void) pthread_mutex_destroy(&zone.mutex);
 }

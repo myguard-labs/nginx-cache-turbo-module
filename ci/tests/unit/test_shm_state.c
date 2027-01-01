@@ -232,6 +232,7 @@ typedef struct {
     ngx_uint_t          n_protected;
     ngx_uint_t          n_entries;
     ngx_atomic_t        hits, misses, stale_serves, refreshes, evictions;
+    ngx_atomic_t        refresh_successes, refresh_failures;
     /* C3: read/written by the sliced evict_one()'s two take sites. */
     ngx_atomic_t        markers;
     /* HG-CARD-TELEMETRY: written by lru_insert_new(), entry_removed() and the
@@ -319,7 +320,9 @@ ngx_http_cache_turbo_zone_stripe(ngx_http_cache_turbo_zone_t *z)
 typedef struct {
     ngx_atomic_t             refs;       /* owners: node + in-flight servers */
     uint32_t                 detached;   /* owning node dropped this buffer  */
-    uint32_t                 renew_declined; /* a 304 failed to renew it    */
+    uint32_t                 renew_declined;
+    uint32_t                 l2_store_state;
+    uint64_t                 revision;
     uint32_t                 tags_known; /* tags/tags_len are valid          */
     uint32_t                 tags_len;   /* bytes at tags, 0 = no tags       */
     u_char                  *tags;       /* own slab allocation, or NULL     */
@@ -366,7 +369,7 @@ typedef struct {
     ngx_uint_t honor_cc, ignore_cc;
     const struct test_l2_s *backend;
     const ngx_http_complex_value_t *tag;
-    ngx_uint_t test_varidx_fail;
+    ngx_uint_t test_varidx_fail, redis_enable;
 } ngx_http_cache_turbo_loc_conf_t;
 
 /* P4-1a: the sketch constants live in ngx_http_cache_turbo_shm.c, not a
@@ -476,12 +479,16 @@ typedef struct {
     } headers_in;
 } ngx_http_upstream_t;
 
+typedef struct { void *log; } ngx_test_http_connection_t;
+static ngx_test_http_connection_t test_connection;
+
 typedef struct ngx_http_request_s {
     struct ngx_http_request_s          *parent;
     void                               *ctx, *loc_conf;
     ngx_http_upstream_t                *upstream;
-    struct { void *log; }              *connection;
+    ngx_test_http_connection_t         *connection;
     ngx_http_cache_turbo_blob_href_t   *pool;
+    ngx_str_t                           uri;
     struct {
         struct { ngx_list_part_t part; } headers;
         ngx_str_t content_type;
@@ -491,12 +498,20 @@ typedef struct ngx_http_request_s {
 typedef struct {
     u_char         key_hash[32];
     const u_char  *refresh_blob;
+    u_char        *brk_ref;
+    u_char        *brk_snap;
+    void          *brk_cln;
+    size_t         brk_snap_len;
+    time_t         brk_fresh_until;
+    unsigned       brk_armed:1;
+    unsigned       brk_arm_done:1;
     unsigned       warm:1;
     unsigned       refresh_outcome:1;
     unsigned       refresh_conditional:1;
     unsigned       lock_done:1;
     unsigned       lock_released:1;
     uint64_t       swr_owner;
+    uint32_t       lock_owner_rand;
     ngx_int_t      lock_result;
 } ngx_http_cache_turbo_ctx_t;
 
@@ -507,10 +522,18 @@ struct test_l2_s {
                          u_char *, size_t, time_t);
     ngx_int_t (*tag_add_many)(ngx_http_cache_turbo_loc_conf_t *, u_char *,
                               ngx_str_t *, ngx_uint_t, time_t);
+    ngx_int_t (*retire)(ngx_http_cache_turbo_loc_conf_t *, u_char *,
+                         const ngx_str_t *, const ngx_str_t *,
+                         void (*)(void *, ngx_int_t), void *);
 };
 
 #define ngx_http_get_module_ctx(r, module)       ((r)->ctx)
 #define ngx_http_get_module_loc_conf(r, module)  ((r)->loc_conf)
+
+typedef struct {
+    ngx_http_cache_turbo_zone_t  *z;
+    u_char                      *data;
+} ngx_http_cache_turbo_blob_cln_t;
 
 typedef struct {
     uint32_t  nheaders;
@@ -771,6 +794,25 @@ ngx_http_cache_turbo_blob_hdr_write(u_char *dst,
 {
     memcpy(dst, bh, sizeof(*bh));
 }
+
+/* The sliced L1/SHM tests do not start an L2 transport. The operation-pool
+ * and acknowledgement path runs with both real drivers in L2Renewal. */
+typedef void ngx_pool_t;
+typedef void ngx_log_t;
+#define NGX_DEFAULT_POOL_SIZE 16384
+#define ngx_palloc(pool, bytes) ((void *) ngx_pnalloc((pool), (bytes)))
+#define ngx_create_pool(size, log) ((ngx_pool_t *) NULL)
+#define ngx_destroy_pool(pool) ((void) (pool))
+
+static ngx_http_cache_turbo_zone_t *
+ngx_http_cache_turbo_warm_defer_outcome(ngx_http_request_t *r)
+{
+    (void) r;
+    return NULL;
+}
+
+void ngx_http_cache_turbo_l2_unlock_failed(ngx_http_cache_turbo_loc_conf_t *,
+    ngx_http_cache_turbo_ctx_t *);
 
 #include "generated_shm.inc"
 
@@ -7908,7 +7950,7 @@ test_304_renewal_inputs(void)
     ngx_http_cache_turbo_ctx_t ctx = { 0 };
     ngx_http_cache_turbo_node_t *ctn;
     ngx_http_upstream_t u = { 0 };
-    ngx_http_request_t r = { 0 };
+    ngx_http_request_t r = { .connection = &test_connection };
     ngx_table_elt_t headers[] = {
         { { 4, (u_char *) "ETag" }, { 4, (u_char *) "\"id\"" }, 1 },
         { { 13, (u_char *) "Last-Modified" },
@@ -8076,7 +8118,8 @@ test_H2_declined_304(void)
     ngx_http_cache_turbo_ctx_t ctx = { .warm = 1 };
     ngx_http_request_t parent = { .ctx = &pctx, .loc_conf = &clcf };
     ngx_http_upstream_t u = { 0 };
-    ngx_http_request_t r = { .parent = &parent, .upstream = &u };
+    ngx_http_request_t r = { .parent = &parent, .upstream = &u,
+                             .connection = &test_connection };
     ngx_http_cache_turbo_node_t *ctn, *counter;
     ngx_str_t piece = { 1, (u_char *) "a" };
     u_char *old;
@@ -8222,7 +8265,8 @@ test_H2_second_declined_304(void)
     ngx_http_cache_turbo_ctx_t ctx = { .warm = 1 };
     ngx_http_request_t parent = { .ctx = &pctx, .loc_conf = &clcf };
     ngx_http_upstream_t u = { 0 };
-    ngx_http_request_t r = { .parent = &parent, .upstream = &u, .pool = &etag };
+    ngx_http_request_t r = { .parent = &parent, .upstream = &u,
+                             .pool = &etag, .connection = &test_connection };
     ngx_http_cache_turbo_node_t *ctn;
     u_char *blob;
     uint32_t hash;
@@ -8333,7 +8377,7 @@ test_H2_merge_refusals(void)
     ngx_http_cache_turbo_loc_conf_t clcf = { .max_size = 512 };
     ngx_http_cache_turbo_blob_hdr_t bh = { .body_len = 2 };
     ngx_http_upstream_t u = { 0 };
-    ngx_http_request_t r = { .upstream = &u };
+    ngx_http_request_t r = { .upstream = &u, .connection = &test_connection };
     ngx_table_elt_t connection = {
         ngx_string("Connection"), ngx_string(" ,\t X-Hop \t, keep-alive"), 1,
     };
@@ -8473,7 +8517,7 @@ test_H2_window_rebase(void)
         NGX_HTTP_CACHE_TURBO_HROLE_ETAG,
     };
     ngx_http_upstream_t u = { 0 };
-    ngx_http_request_t r = { .upstream = &u };
+    ngx_http_request_t r = { .upstream = &u, .connection = &test_connection };
     ngx_http_cache_turbo_blob_hdr_t renewed;
     ngx_http_cache_turbo_node_t *ctn;
     uint32_t hash;
@@ -8482,9 +8526,12 @@ test_H2_window_rebase(void)
     static const struct {
         time_t upstream_ttl, sie;
         uint32_t fresh_ttl, stale_ttl, sie_ttl;
+        ngx_uint_t strict, ignore;
     } cases[] = {
-        { -1, 5, 7, 9, 12 }, { -1, 0, 7, 9, 7 },
-        { -1, -1, 7, 9, 0 }, { 0, 5, 0, 0, 0 },
+        { -1, 5, 7, 9, 12, 0, 0 }, { -1, 0, 7, 9, 7, 0, 0 },
+        { -1, -1, 7, 9, 0, 0, 0 }, { 0, 5, 0, 0, 0, 0, 0 },
+        { 7, 5, 7, 7, 0, 1, 0 }, { 0, 5, 0, 0, 0, 1, 0 },
+        { 2, 5, 7, 14, 0, 1, 1 },
     };
 
     zone_reset();
@@ -8519,6 +8566,8 @@ test_H2_window_rebase(void)
         renew_policy.upstream_ttl = cases[i].upstream_ttl;
         renew_policy.swr = 2;
         renew_policy.sie = cases[i].sie;
+        renew_policy.must_revalidate = cases[i].strict;
+        clcf.ignore_cc = cases[i].ignore;
         REQUIRE(ngx_http_cache_turbo_304_renew(&r, &ctx, &clcf, &g_zone, hash)
                 == NGX_OK, "a matching validator permits metadata replacement");
         memcpy(&renewed, ctn->data, sizeof(renewed));
@@ -8529,6 +8578,9 @@ test_H2_window_rebase(void)
               && ctn->fresh_until == ngx_time() + cases[i].fresh_ttl
               && ctn->stale_until == ngx_time() + cases[i].stale_ttl,
               "all windows rebase and an immediate deadline stays finite");
+        CHECK(!!(renewed.flags & NGX_HTTP_CACHE_TURBO_BLOBF_FRESH_ONLY)
+              == (cases[i].strict && !cases[i].ignore),
+              "strict renewal persists the fresh-only policy unless ignored");
     }
     renew_policy = saved;
     renew_flags = 0;
@@ -8951,8 +9003,10 @@ test_304_renew_tags(void)
     static const struct test_l1_s l1_purged = {
         ngx_http_cache_turbo_shm_lookup, freshen_after_purge,
     };
-    static const struct test_l2_s l2 = { NULL, index_one, NULL };
-    static const struct test_l2_s l2_many = { NULL, index_one, index_many };
+    static const struct test_l2_s l2 = { .tag_add = index_one };
+    static const struct test_l2_s l2_many = {
+        .tag_add = index_one, .tag_add_many = index_many
+    };
     static const char sixteen[] =
         "t0 t1 t2 t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13 t14 t15";
     static char longtag[NGX_HTTP_CACHE_TURBO_MAX_TAG_LEN + 4];
@@ -9980,6 +10034,42 @@ test_slab_alloc_lock_contract(void)
 }
 
 static void
+test_H3_breaker_deadline(void)
+{
+    ngx_http_cache_turbo_ctx_t       ctx = { 0 };
+    ngx_http_cache_turbo_blob_cln_t  cleanup = { .z = &g_zone };
+    ngx_http_cache_turbo_node_t     *node;
+
+    zone_reset();
+    node = mk_charged_entry(0, 64);
+    REQUIRE(node != NULL, "fixture: insert a representation");
+    ngx_http_cache_turbo_blob_acquire(node->data);
+    cleanup.data = node->data;
+    ctx.brk_ref = node->data;
+    ctx.brk_snap = node->data;
+    ctx.brk_snap_len = node->len;
+    ctx.brk_cln = &cleanup;
+    ctx.brk_armed = ctx.brk_arm_done = 1;
+    ctx.brk_fresh_until = ngx_time() + 1;
+
+    ngx_http_cache_turbo_brk_expire(&ctx, &g_zone);
+    CHECK(ctx.brk_armed && CT_BLOBREF(node->data)->refs == 2,
+          "the last fresh second keeps the fallback and its pin");
+
+    ngx_test_advance_time(1);
+    ngx_http_cache_turbo_brk_expire(&ctx, &g_zone);
+    CHECK(!ctx.brk_armed && !ctx.brk_arm_done && ctx.brk_snap == NULL
+          && ctx.brk_ref == NULL && ctx.brk_snap_len == 0 && ctx.brk_fresh_until == 0,
+          "at the exact deadline the snapshot expires and replacement is allowed");
+    CHECK(cleanup.data == NULL && CT_BLOBREF(node->data)->refs == 1,
+          "deadline expiry drops the pin and disarms pool cleanup");
+
+    ngx_http_cache_turbo_brk_expire(&ctx, &g_zone);
+    CHECK(CT_BLOBREF(node->data)->refs == 1, "reentry cannot drop the pin again");
+}
+
+
+static void
 test_304_renewal(void)
 {
     test_304_validator_matches();
@@ -9992,6 +10082,7 @@ test_304_renewal(void)
     test_H2_immutable_publication();
     test_304_freshen_tags();
     test_304_renew_tags();
+    test_H3_breaker_deadline();
 }
 
 int
@@ -10018,6 +10109,7 @@ main(void)
         test_H2_merge_refusals();
         test_H2_window_rebase();
         test_H2_immutable_publication();
+        test_H3_breaker_deadline();
         goto finished;
     }
     if (getenv("CT_FRESHEN_ONLY") != NULL) {

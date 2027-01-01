@@ -879,6 +879,8 @@ ngx_http_cache_turbo_blob_alloc(ngx_http_cache_turbo_zone_t *z, size_t len,
     ref->refs = 1;                       /* C1: the owning node's reference */
     ref->detached = 0;
     ref->renew_declined = 0;
+    ref->l2_store_state = 0;
+    ref->revision = ++ngx_http_cache_turbo_zone_sh(z)->owner_seq;
     ref->tags_known = 0;
     ref->tags_len = 0;
     ref->tags = NULL;
@@ -2223,6 +2225,16 @@ ngx_http_cache_turbo_shm_store_locked(ngx_http_cache_turbo_zone_t *z,
     u_char                            *body;
     time_t                             now;
     ngx_http_cache_turbo_candidate_t   cand;
+    uint32_t                           l2_store_state = 0;
+
+    /* Only locally captured, versioned blobs have an initial SET pending.
+     * An L2 promotion clears the vetted bit before storing its copy. */
+    if (ngx_http_cache_turbo_publication(data, len) != NULL
+        && (ngx_http_cache_turbo_get_u16(data + 6)
+             & NGX_HTTP_CACHE_TURBO_BLOBF_HDRS_VETTED))
+    {
+        l2_store_state = NGX_HTTP_CACHE_TURBO_L2_STORE_PENDING;
+    }
 
     /* fresh_ttl may be <= 0 (object already stale on an L2 fill) — fresh_until
      * then lands in the past and the node is served via the stale path. stale_ttl
@@ -2268,6 +2280,7 @@ ngx_http_cache_turbo_shm_store_locked(ngx_http_cache_turbo_zone_t *z,
         }
 
         ngx_memcpy(body, data, len);
+        CT_BLOBREF(body)->l2_store_state = l2_store_state;
         if (ctn->data) {
             /* PERF-7: the old blob may have an in-flight zero-copy server; this
              * detaches it and frees only if no serve holds it (else the server's
@@ -2357,6 +2370,7 @@ ngx_http_cache_turbo_shm_store_locked(ngx_http_cache_turbo_zone_t *z,
     }
 
     ngx_memcpy(body, data, len);
+    CT_BLOBREF(body)->l2_store_state = l2_store_state;
 
     ctn->node.key = ngx_http_cache_turbo_shm_key64(key_hash);
     ngx_memcpy(ctn->key, key_hash, 32);
@@ -2656,9 +2670,18 @@ ngx_http_cache_turbo_shm_freshen(ngx_http_cache_turbo_zone_t *z,
 {
     ngx_http_cache_turbo_node_t  *ctn;
     u_char                       *replacement;
+    const u_char                 *version;
     size_t                        len;
 
     len = headers->len + body_len;
+    /* The caller pins a fully validated blob. Use its recorded slab length
+     * to distinguish a publication trailer from a legacy body suffix. */
+    version = ngx_http_cache_turbo_publication(validated_blob,
+        CT_BLOBREF(validated_blob)->bytes
+        - sizeof(ngx_http_cache_turbo_blobref_t));
+    if (version != NULL) {
+        len += NGX_HTTP_CACHE_TURBO_PUBLICATION_LEN;
+    }
     ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
     replacement = ngx_http_cache_turbo_blob_alloc(z, len, 0, NULL);
     if (replacement != NULL && tags != NULL
@@ -2675,6 +2698,10 @@ ngx_http_cache_turbo_shm_freshen(ngx_http_cache_turbo_zone_t *z,
 
     ngx_memcpy(replacement, headers->data, headers->len);
     ngx_memcpy(replacement + headers->len, body, body_len);
+    if (version != NULL) {
+        ngx_memcpy(replacement + headers->len + body_len, version,
+                   NGX_HTTP_CACHE_TURBO_PUBLICATION_LEN);
+    }
 
     ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
     ctn = ngx_http_cache_turbo_shm_lookup(z, key_hash, hash);
@@ -2689,6 +2716,7 @@ ngx_http_cache_turbo_shm_freshen(ngx_http_cache_turbo_zone_t *z,
         return NGX_DECLINED;
     }
 
+    CT_BLOBREF(replacement)->l2_store_state = CT_BLOBREF(ctn->data)->l2_store_state;
     ngx_http_cache_turbo_blob_node_release(z, ctn->data);
     ctn->data = replacement;
     ctn->len = len;
@@ -2703,6 +2731,31 @@ ngx_http_cache_turbo_shm_freshen(ngx_http_cache_turbo_zone_t *z,
     ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
 
     return NGX_OK;
+}
+
+
+/* A store completion owns no shared reference. It can settle only the
+ * publication still resident under this key. An eviction, a different
+ * publication and a worker dying before receipt cannot authorize a 304. */
+void
+ngx_http_cache_turbo_blob_publication_done(ngx_http_cache_turbo_zone_t *z,
+    u_char *key, const ngx_str_t *version, ngx_int_t rc)
+{
+    ngx_http_cache_turbo_node_t  *ctn;
+    const u_char                *resident;
+
+    ngx_shmtx_lock(ngx_http_cache_turbo_zone_mutex(z));
+    ctn = ngx_http_cache_turbo_shm_lookup(z, key, ngx_crc32_short(key, 32));
+    if (ctn != NULL && ctn->kind == NGX_HTTP_CACHE_TURBO_NODE_ENTRY) {
+        resident = ngx_http_cache_turbo_publication(ctn->data, ctn->len);
+        if (resident != NULL && ngx_memcmp(resident, version->data,
+                            NGX_HTTP_CACHE_TURBO_PUBLICATION_LEN) == 0)
+        {
+            CT_BLOBREF(ctn->data)->l2_store_state = rc == NGX_ERROR
+                ? NGX_HTTP_CACHE_TURBO_L2_STORE_UNKNOWN : 0;
+        }
+    }
+    ngx_shmtx_unlock(ngx_http_cache_turbo_zone_mutex(z));
 }
 
 

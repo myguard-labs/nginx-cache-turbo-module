@@ -1220,7 +1220,7 @@ ngx_http_cache_turbo_marker_store_key(ngx_http_request_t *r,
                                                        retain_ttl);
     } else {
         rc = clcf->backend->set(r, clcf, marker_key, blob, sizeof(blob), ttl,
-                                retain_ttl);
+                                retain_ttl, NULL);
     }
 
     return rc == NGX_OK ? NGX_OK : NGX_DECLINED;

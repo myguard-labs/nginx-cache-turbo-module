@@ -304,6 +304,10 @@ typedef struct {
     unsigned                          is_store:1;
     unsigned                          is_add:1;
     unsigned                          is_cas:1;
+    unsigned                          retire:1, versioned:1, drain_failed:1;
+    ngx_str_t                         expected;
+    void                            (*drain_cb)(void *, ngx_int_t);
+    void                             *drain_data;
     ngx_http_cache_turbo_vhost_slot_t *vhost;
     /* GET-WRONG-KEY: the digest get_finish binds the value to. EXERCISED --
      * the envelope tests set it and assert the strip outcome. */
@@ -425,7 +429,7 @@ typedef struct {
     void                                  *drain_data;
     unsigned                               drain_done:1;
     unsigned                               drain_failed:1;
-    unsigned                               drain_integers:1;
+    unsigned                               drain_integers:1, drain_set:1, drain_retire:1;
     unsigned                               suspended:1;
     unsigned                               resume_doomed:1;
     /* CT-SSCAN-TERMINATE-LEAK: the request-teardown detach state. EXERCISED --
@@ -1447,6 +1451,13 @@ ngx_http_cache_turbo_mc_connect_impl(ngx_http_cache_turbo_mc_op_t *op,
         ngx_test_set_dispatches++;
     }
     return ngx_test_set_dispatch_result;
+}
+
+#define ngx_palloc ngx_pnalloc
+static void ngx_http_cache_turbo_l2_store_done(void *data, ngx_int_t rc)
+{
+    (void) data;
+    (void) rc;
 }
 
 #endif
