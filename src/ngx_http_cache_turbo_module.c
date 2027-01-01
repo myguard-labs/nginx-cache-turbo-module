@@ -5885,6 +5885,28 @@ ngx_http_cache_turbo_beta_variable(ngx_http_request_t *r,
 }
 
 
+/* Header presence is available before access, without a cache location/ctx. */
+static ngx_str_t  ngx_http_cache_turbo_origin_preconditions_name =
+    ngx_string("cache_turbo_origin_preconditions");
+
+static ngx_int_t
+ngx_http_cache_turbo_origin_preconditions_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    ngx_uint_t  present;
+
+    present = r->headers_in.if_match != NULL
+              || r->headers_in.if_unmodified_since != NULL;
+    v->len = 1;
+    v->data = (u_char *) (present ? "1" : "0");
+    v->valid = 1;
+    v->no_cacheable = 1;
+    v->not_found = 0;
+
+    return NGX_OK;
+}
+
+
 static ngx_int_t
 ngx_http_cache_turbo_active_variable(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data)
@@ -6089,6 +6111,15 @@ ngx_http_cache_turbo_add_variables(ngx_conf_t *cf)
     }
 
     var->get_handler = ngx_http_cache_turbo_beta_variable;
+
+    var = ngx_http_add_variable(cf,
+                                &ngx_http_cache_turbo_origin_preconditions_name,
+                                NGX_HTTP_VAR_NOCACHEABLE);
+    if (var == NULL) {
+        return NGX_ERROR;
+    }
+
+    var->get_handler = ngx_http_cache_turbo_origin_preconditions_variable;
 
     var = ngx_http_add_variable(cf, &ngx_http_cache_turbo_active_name, 0);
     if (var == NULL) {

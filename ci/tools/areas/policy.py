@@ -12,7 +12,10 @@ from __future__ import annotations
 # Underscore-prefixed names are NOT re-exported by `import *`, so the
 # private helpers this module actually calls are imported explicitly.
 import contextlib
+import datetime
 import email.utils
+import socketserver
+import struct
 
 from nginx_config import php_fpm_template, trusted_hop_template
 from test_runtime_base import *
@@ -1916,6 +1919,24 @@ def test_range_on_sie_serve(ng: Nginx, origin: Origin) -> None:
         drain_origin(origin)
 
 
+def _page_precondition_status(fields: dict[str, str | None]) -> int:
+    match = fields["If-Match"]
+    if match is not None:
+        tags = [part.strip(" \t") for part in match.split(",")]
+        return 200 if match == "*" or '"t"' in tags else 412
+    unmodified = fields["If-Unmodified-Since"]
+    if unmodified is not None:
+        try:
+            date = email.utils.parsedate_to_datetime(unmodified)
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=datetime.timezone.utc)
+            if date < email.utils.parsedate_to_datetime(_VF_DATE):
+                return 412
+        except (TypeError, ValueError):
+            pass
+    return 200
+
+
 class _PageOrigin:
     """/p<n> serves n distinct bytes; /cc?<value> sends it as Cache-Control.
     `mode` makes it fail: "503" answers an error page, "drop" hangs up; "404"
@@ -1924,7 +1945,7 @@ class _PageOrigin:
     ETag gets a 304. `body_delay` is a pause in the middle of the body. A path
     in `hold` gets every answer after its first only once its event is set."""
 
-    def __init__(self, port: int) -> None:
+    def __init__(self, port: int, *, fastcgi: bool = False) -> None:
         import collections
         import http.server
         import threading
@@ -1936,6 +1957,9 @@ class _PageOrigin:
         self.error_headers: list[tuple[str, str]] = []
         self.by_path: dict[str, dict[str, str]] = {}
         self.not_modified = collections.Counter()
+        self.preconditions = False
+        self.requests = collections.defaultdict(list)
+        self.statuses = collections.defaultdict(list)
         self.body_delay = 0.0
         self.hold: dict[str, threading.Event] = {}
         outer = self
@@ -1944,7 +1968,19 @@ class _PageOrigin:
             def log_message(self, *args) -> None:
                 pass
 
+            def send_response(self, code, message=None):
+                outer.statuses[self.path].append(code)
+                super().send_response(code, message)
+
+            def do_HEAD(self) -> None:
+                self.do_GET()
+
             def do_GET(self) -> None:
+                fields = {
+                    name: self.headers.get(name)
+                    for name in ("If-Match", "If-Unmodified-Since")
+                }
+                outer.requests[self.path].append((self.command, fields))
                 outer.hits[self.path] += 1
                 if outer.mode == "drop":
                     self.close_connection = True
@@ -1956,10 +1992,12 @@ class _PageOrigin:
                 extra = (list((outer.headers | more).items())
                          if isinstance(outer.headers, dict)
                          else [*outer.headers, *more.items()])
+                if outer.preconditions and status == 200:
+                    status = _page_precondition_status(fields)
                 tag = self.headers.get("If-None-Match")
                 if outer.mode == "503":
                     status, extra, body = 503, outer.error_headers, b"x" * 5000
-                elif tag and ("ETag", tag) in extra:
+                elif status == 200 and tag and ("ETag", tag) in extra:
                     outer.not_modified[self.path] += 1
                     self.send_response(304)
                     for name, value in extra:
@@ -1980,6 +2018,8 @@ class _PageOrigin:
                 for name, value in extra:
                     self.send_header(name, value)
                 self.end_headers()
+                if self.command == "HEAD":
+                    return
                 if outer.body_delay:
                     half = len(body) // 2
                     self.wfile.write(body[:half])
@@ -1987,9 +2027,70 @@ class _PageOrigin:
                     body = body[half:]
                 self.wfile.write(body)
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", port),
-                                                      Handler)
+        if fastcgi:
+            self.server = self._fastcgi_server(port)
+        else:
+            self.server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def _fastcgi_server(self, port):
+        """One loopback responder for bodyless GET and HEAD fixture requests."""
+        outer = self
+        record = struct.Struct("!BBHHBB")
+
+        class Server(socketserver.TCPServer):
+            allow_reuse_address = True
+
+        class Handler(socketserver.StreamRequestHandler):
+            def _params(self):
+                data = bytearray()
+                while True:
+                    version, kind, rid, size, padding, _ = record.unpack(
+                        self.rfile.read(record.size))
+                    assert version == rid == 1
+                    body = self.rfile.read(size)
+                    assert len(body) == size and len(self.rfile.read(padding)) == padding
+                    if kind == 5:  # FCGI_STDIN is empty for both methods.
+                        assert not body
+                        break
+                    if kind == 4:  # FCGI_PARAMS, including the empty end record.
+                        data.extend(body)
+                        assert len(data) <= 4096
+                    else:
+                        assert kind == 1  # FCGI_BEGIN_REQUEST
+                params = {}
+                offset = 0
+                while offset < len(data):
+                    name_len, value_len = data[offset:offset + 2]
+                    assert name_len < 128 and value_len < 128, "fixture uses short parameters"
+                    start = offset + 2
+                    value = start + name_len
+                    offset = value + value_len
+                    assert offset <= len(data)
+                    params[data[start:value].decode("ascii")] = data[value:offset].decode("latin-1")
+                return params
+
+            def handle(self):
+                self.request.settimeout(HTTP_TIMEOUT)
+                params = self._params()
+                method, path = params["REQUEST_METHOD"], params["REQUEST_URI"]
+                assert method in ("GET", "HEAD")
+                fields = {name: params.get("HTTP_" + name.upper().replace("-", "_"))
+                          for name in ("If-Match", "If-Unmodified-Since")}
+                status = _page_precondition_status(fields)
+                outer.hits[path] += 1
+                outer.requests[path].append((method, fields))
+                outer.statuses[path].append(status)
+                status_text = "200 OK" if status == 200 else "412 Precondition Failed"
+                header = (f"Status: {status_text}\r\nContent-Type: text/plain\r\n"
+                          f"Content-Length: 200\r\nETag: \"t\"\r\n"
+                          f"Last-Modified: {_VF_DATE}\r\n\r\n")
+                response = header.encode("ascii") + (_page(200) if method == "GET" else b"")
+                self.wfile.write(record.pack(1, 6, 1, len(response), 0, 0) + response)
+                self.wfile.write(record.pack(1, 6, 1, 0, 0, 0))
+                self.wfile.write(record.pack(1, 3, 1, 8, 0, 0) + bytes(8))
+
+        return Server(("127.0.0.1", port), Handler)
 
     def close(self) -> None:
         self.server.shutdown()
@@ -2003,11 +2104,12 @@ def _page(size: int) -> bytes:
 
 @contextlib.contextmanager
 def _page_node(ng: Nginx, location: str, redis_port: int | None = None,
-               more: dict[str, str] | None = None):
+               more: dict[str, str] | None = None, http_extra=None, enabled=True,
+               *, fastcgi=False):
     """Two private one-worker nginx nodes in front of one _PageOrigin. Yields
     (origin, port_a, port_b, root_a). Same config on each, own zone, so b
     fills from L2 what a stored. `more` maps a location name to what it has
-    on top of `location`."""
+    on top of `location`. `http_extra(root)` supplies per-node HTTP directives."""
     import pathlib
     import tempfile
 
@@ -2016,6 +2118,12 @@ def _page_node(ng: Nginx, location: str, redis_port: int | None = None,
     ports = [ng.port + PORT_OFFSETS[k]
              for k in ("range_node_a", "range_node_b")]
     origin_port = ng.port + PORT_OFFSETS["range_origin"]
+    if fastcgi:
+        upstream = ("fastcgi_param REQUEST_METHOD $request_method; "
+                    "fastcgi_param REQUEST_URI $request_uri; "
+                    f"fastcgi_pass 127.0.0.1:{origin_port};")
+    else:
+        upstream = f"proxy_pass http://127.0.0.1:{origin_port};"
     load = f"load_module {ng.module};\n" if ng.module else ""
     l2 = (f"cache_turbo_redis 127.0.0.1:{redis_port} prefix=rng:;\n"
           if redis_port else "")
@@ -2023,7 +2131,7 @@ def _page_node(ng: Nginx, location: str, redis_port: int | None = None,
             contextlib.ExitStack() as cleanup:
         base = pathlib.Path(directory)
         base.chmod(0o755)
-        origin = _PageOrigin(origin_port)
+        origin = _PageOrigin(origin_port, fastcgi=fastcgi)
         cleanup.callback(origin.close)
         roots = []
         for name, port in zip(("a", "b"), ports, strict=True):
@@ -2032,11 +2140,11 @@ def _page_node(ng: Nginx, location: str, redis_port: int | None = None,
             roots.append(root)
             places = "".join(f"""
         location {where} {{
-            cache_turbo z{name};
+            cache_turbo {f"z{name}" if enabled else "off"};
             cache_turbo_key $request_uri;
             {l2}{location}
             {extra}
-            proxy_pass http://127.0.0.1:{origin_port};
+            {upstream}
         }}""" for where, extra in ({"/": ""} | (more or {})).items())
             conf = f"""{load}pid {root}/nginx.pid;
 daemon off;
@@ -2046,6 +2154,7 @@ events {{}}
 http {{
     access_log off;
     cache_turbo_zone name=z{name} 16m;
+    {http_extra(root) if http_extra else ""}
     server {{
         listen 127.0.0.1:{port};{places}
         location = /_cache {{
@@ -2217,20 +2326,12 @@ _VF_PART = {"Range": "bytes=2-5"}
 
 # (request headers, status) for a stored page with ETag "t" and _VF_DATE.
 _VF_MATCH: list[tuple[dict[str, str], int]] = [
-    ({"If-Match": '"t"'}, 200),
-    ({"If-Match": '"x", "t"'}, 200),
-    ({"If-Match": "*"}, 200),
-    ({"If-Match": '"x"'}, 412),
-    ({"If-Match": 'W/"t"'}, 412),
-    ({"If-Unmodified-Since": _VF_DATE}, 200),
-    ({"If-Unmodified-Since": _VF_LATER}, 200),
-    ({"If-Unmodified-Since": _VF_EARLIER}, 412),
     (_VF_PART, 206),
+    ({"Range": "bytes=900-"}, 416),
     ({"If-Range": '"t"'} | _VF_PART, 206),
     ({"If-Range": '"x"'} | _VF_PART, 200),
     ({"If-Range": _VF_DATE} | _VF_PART, 206),
     ({"If-Range": _VF_EARLIER} | _VF_PART, 200),
-    ({"If-Match": '"t"', "Range": "bytes=900-"}, 416),
 ]
 # The same page while it is fresh: the cache may answer 304.
 _VF_FRESH: list[tuple[dict[str, str], int]] = [
@@ -2241,13 +2342,11 @@ _VF_FRESH: list[tuple[dict[str, str], int]] = [
     ({"If-Modified-Since": _VF_EARLIER}, 200),
     ({"If-None-Match": '"t"', "If-Modified-Since": _VF_EARLIER}, 304),
     ({"If-None-Match": '"x"', "If-Modified-Since": _VF_DATE}, 200),
-    ({"If-None-Match": '"t"', "If-Match": '"t"'}, 304),
-    ({"If-None-Match": '"t"', "If-Match": '"x"'}, 304),
     ({"If-None-Match": '"t"'} | _VF_PART, 304),
 ]
 # While it is stale the cache cannot say "not modified": the whole page.
 _VF_STALE = [(headers, 200 if status == 304 else status)
-             for headers, status in _VF_FRESH[:-2]]
+             for headers, status in _VF_FRESH[:-1]]
 
 
 def _vf_get(port: int, path: str, method: str = "GET",
@@ -2293,13 +2392,229 @@ def _vf_check(port: int, path: str, cases, state: str) -> list[str]:
     return wrong
 
 
+_VF_ORIGIN = [
+    ({"If-Match": '"t"'}, 200),
+    ({"If-Match": ""}, 412),
+    ({"If-Match": "*"}, 200),
+    ({"If-Match": '"x"'}, 412),
+    ({"If-Match": '"x", "t"'}, 200),
+    ({"If-Match": '"x","t"'}, 200),
+    ({"If-Match": 'W/"t"'}, 412),
+    ({"If-Unmodified-Since": _VF_DATE}, 200),
+    ({"If-Unmodified-Since": _VF_LATER}, 200),
+    ({"If-Unmodified-Since": _VF_EARLIER}, 412),
+    ({"If-Unmodified-Since": "Tue Oct 20 07:28:00 2015"}, 412),
+    ({"If-Unmodified-Since": "yesterday"}, 200),
+    ({"If-Match": '"t"', "If-Unmodified-Since": _VF_EARLIER}, 200),
+    ({"If-Match": '"x"', "If-Unmodified-Since": _VF_LATER}, 412),
+]
+
+
+def _vf_assert_forward(before, after, seen, method, fields):
+    assert after == before + 1, "origin-only precondition was not forwarded once"
+    expected = {name: fields.get(name)
+                for name in ("If-Match", "If-Unmodified-Since")}
+    assert seen == (method, expected), "origin precondition values were changed"
+
+
+def _vf_forward_check(origin, port, path, method, fields, want):
+    before = origin.hits[path]
+    status, body, got = _vf_get(port, path, method, fields)
+    _vf_assert_forward(before, origin.hits[path], origin.requests[path][-1],
+                       method, fields)
+    assert status == want, (path, method, fields, status, want)
+    assert body == (b"" if method == "HEAD" else _page(200)), (path, body)
+    assert got.get("x-cache") not in (["HIT"], ["STALE"]), got
+
+
+def _vf_origin_asctime_control():
+    """The origin must treat an older asctime HTTP-date as UTC."""
+    origin = _PageOrigin(0)
+    try:
+        origin.headers, origin.preconditions = _VF_BOTH, True
+        for method in ("GET", "HEAD"):
+            _vf_forward_check(origin, origin.server.server_address[1],
+                              "/p200-asctime-utc", method,
+                              {"If-Unmodified-Since": "Tue Oct 20 07:28:00 2015"},
+                              412)
+    finally:
+        origin.close()
+
+
+def _vf_forward_early_exclusions(ng):
+    """Early request exclusions precede the origin-only only-if-cached guard."""
+    with _page_node(ng, "cache_turbo_valid 60s;") as node:
+        origin, port, _, _ = node
+        origin.headers, origin.preconditions = _VF_BOTH, True
+        for name, extra, want, contacts in (
+            ("eligible", {}, 504, 0),
+            ("authorization", {"Authorization": "Bearer fixture-only"}, 200, 1),
+            ("method-override", {"X-HTTP-Method-Override": "GET"}, 200, 1),
+        ):
+            path = f"/p200-early-{name}"
+            assert _vf_get(port, path)[0] == 200
+            assert _vf_get(port, path, headers={
+                "Cache-Control": "only-if-cached"})[2].get("x-cache") == ["HIT"]
+            assert origin.hits[path] == 1, (name, "warm qualification reached origin")
+            fields = {"If-Match": '"t"', "Cache-Control": "only-if-cached"} | extra
+            before = origin.hits[path]
+            status, body, got = _vf_get(port, path, headers=fields)
+            assert status == want, (name, status, want)
+            assert origin.hits[path] == before + contacts, (name, "origin contacts")
+            if contacts:
+                _vf_assert_forward(before, origin.hits[path], origin.requests[path][-1],
+                                   "GET", fields)
+                assert body == _page(200), (name, body)
+                assert got.get("x-cache") not in (["HIT"], ["STALE"]), (name, got)
+
+
+def _vf_forward_local_states(ng):
+    import threading
+
+    # Separate paths for each request: a successful forwarded GET can refresh
+    # the entry. Qualify every warmed/stale copy before the conditional request.
+    for state in ("MISS", "HIT", "STALE"):
+        valid = "1s" if state == "STALE" else "60s"
+        with _page_node(ng, f"cache_turbo_valid {valid}; "
+                           "cache_turbo_stale_mult 8; "
+                           "cache_turbo_breaker off; cache_turbo_background_update_max 1;",
+                        more={"/": "cache_turbo_beta 10;",
+                              "/hold/": "cache_turbo_beta 1000000;"}) as node:
+            origin, port, _, _ = node
+            origin.headers, origin.preconditions = _VF_BOTH, True
+            paths = [(f"/p200-forward-{i}-{method}", method, fields, want)
+                     for i, (fields, want) in enumerate(_VF_ORIGIN)
+                     for method in ("GET", "HEAD")]
+            for path, method, fields, want in paths:
+                if state != "MISS":
+                    assert _vf_get(port, path)[0] == 200
+                    assert _vf_get(port, path, headers={
+                        "Cache-Control": "only-if-cached"})[2].get("x-cache") == ["HIT"]
+                release = None
+                try:
+                    if state == "STALE":
+                        # Age each path immediately before its check so earlier
+                        # cases cannot consume this copy's supported stale window.
+                        hold = "/hold" + path
+                        assert _vf_get(port, hold)[0] == 200
+                        release = origin.hold[hold] = threading.Event()
+                        time.sleep(2.3)
+                        assert _vf_get(port, hold)[2].get("x-cache") == ["STALE"]
+                        for _ in range(100):
+                            if origin.hits[hold] == 2:
+                                break
+                            time.sleep(0.02)
+                        assert origin.hits[hold] == 2 and origin.not_modified[hold] == 0
+                        assert _vf_get(port, path, headers={
+                            "Cache-Control": "only-if-cached"})[2].get("x-cache") == ["STALE"]
+                        assert origin.hits[path] == 1, "stale qualification refreshed"
+                    _vf_forward_check(origin, port, path, method, fields, want)
+                    count = origin.hits[path]
+                    status, _, _ = _vf_get(port, path, method,
+                                           fields | {"Cache-Control": "only-if-cached"})
+                    assert status == 504 and origin.hits[path] == count
+
+                finally:
+                    if release is not None:
+                        release.set()
+
+
+def _vf_forward_l2(ng, redis):
+    with _page_node(ng, "cache_turbo_valid 60s;", redis.port) as node:
+        origin, a, b, _ = node
+        origin.headers, origin.preconditions = _VF_BOTH, True
+        for i, (fields, want) in enumerate(_VF_ORIGIN):
+            for method in ("GET", "HEAD"):
+                path = f"/p200-origin-l2-{i}-{method}"
+                assert _vf_get(a, path)[0] == 200
+                for _ in range(100):
+                    if redis.cli("EXISTS", l2_key(path, prefix="rng:")).strip() == "1":
+                        break
+                    time.sleep(0.05)
+                assert redis.cli("EXISTS", l2_key(path, prefix="rng:")).strip() == "1"
+                # b has no L1 copy; the shared entry exists but must not answer
+                # the origin-only conditional request. Local L2 fills are
+                # independently qualified by the caller's existing cases.
+                _vf_forward_check(origin, b, path, method, fields, want)
+
+
+
+def _vf_stacked_http(root, cache):
+    return f"""{cache}_cache_path {root}/disk keys_zone=native:1m;
+    map $cache_turbo_origin_preconditions $ct_native_zone {{
+        1 off;
+        default native;
+    }}"""
+
+
+def _vf_stacked_origin_preconditions(ng, *, fastcgi=False):
+    # The wordpress cookie makes CT defer while native disk still caches.
+    # Static zone + bypass/no-cache is an independently observed red control:
+    # it strips the origin fields and sends 412 for the origin's combined 200.
+    cache = "fastcgi" if fastcgi else "proxy"
+    native = ("cache_turbo_backend wordpress; cache_turbo_suppress_native on; "
+              f"{cache}_cache $ct_native_zone; {cache}_cache_valid 200 60s; "
+              f"{cache}_no_cache $cache_turbo_active; "
+              f"{cache}_cache_bypass $cache_turbo_active; "
+              "set $pre_access_presence $cache_turbo_origin_preconditions; "
+              "add_header X-Origin-Preconditions $pre_access_presence always; "
+              "add_header X-CT-Probe $cache_turbo_status always; "
+              "add_header X-Native-Probe $upstream_cache_status always;")
+    if fastcgi:
+        native += "fastcgi_cache_key $request_uri;"
+    cases = [
+        ({"If-Match": '"t"', "If-Unmodified-Since": _VF_EARLIER}, 200),
+        ({"If-Match": '"x"', "If-Unmodified-Since": _VF_LATER}, 412),
+        ({"If-Match": '"t"'}, 200),
+        ({"If-Match": ""}, 412),
+        ({"If-Match": '"x"'}, 412),
+        ({"If-Unmodified-Since": _VF_DATE}, 200),
+        ({"If-Unmodified-Since": _VF_EARLIER}, 412),
+    ]
+    cookie = {"Cookie": "wordpress_logged_in_fixture=active"}
+    modes = (True,) if fastcgi else (True, False)
+    for enabled in modes:
+        with _page_node(ng, "cache_turbo_valid 60s;",
+                        more={"/stack/": native},
+                        http_extra=lambda root: _vf_stacked_http(root, cache),
+                        enabled=enabled, fastcgi=fastcgi) as node:
+            origin, port, _, _ = node
+            origin.headers, origin.preconditions = _VF_BOTH, True
+            for i, (fields, want) in enumerate(cases):
+                for method in ("GET", "HEAD"):
+                    path = f"/stack/p200-{i}-{method}"
+                    hit_method = method if fastcgi else "GET"
+                    for state, ordinary in (("MISS", "GET"), ("HIT", hit_method)):
+                        status, body, got = _vf_get(port, path, ordinary, cookie)
+                        assert status == 200 and body == (b"" if ordinary == "HEAD" else _page(200))
+                        assert got.get("x-origin-preconditions") == ["0"], got
+                        if enabled:
+                            assert got.get("x-ct-probe") == ["BYPASS"], got
+                        assert got.get("x-native-probe") == [state], got
+                        assert origin.hits[path] == 1
+                    status, body, got = _vf_get(port, path, method, cookie | fields)
+                    _vf_assert_forward(1, origin.hits[path], origin.requests[path][-1],
+                                       method, fields)
+                    assert origin.statuses[path][-1] == want, origin.statuses[path]
+                    assert status == origin.statuses[path][-1], (status, got)
+                    assert body == (b"" if method == "HEAD" else _page(200))
+                    assert got.get("x-native-probe") is None, got
+                    assert got.get("x-origin-preconditions") == ["1"], got
+                    if enabled and not fastcgi:
+                        status, _, got = _vf_get(
+                            port, path, method,
+                            cookie | fields | {"Cache-Control": "only-if-cached"})
+                        assert status == 504 and origin.hits[path] == 2
+                        assert got.get("x-native-probe") is None, got
+                    status, body, got = _vf_get(port, path, headers=cookie)
+                    assert (status, body) == (200, _page(200))
+                    assert got.get("x-native-probe") == ["HIT"], got
+                    assert origin.hits[path] == 2
+
+
 def test_conditional_fields_hit(ng: Nginx) -> None:
-    """If-Match, If-Unmodified-Since and If-Range see the stored ETag and
-    Last-Modified, and none of these requests reaches the origin."""
+    """Local validators use stored metadata while origin preconditions pass through."""
     no_page = [
-        ({"If-Match": '"t"'}, 412),
-        ({"If-Match": "*"}, 200),
-        ({"If-Unmodified-Since": _VF_LATER}, 412),
         ({"If-Modified-Since": _VF_LATER}, 200),
         ({"If-None-Match": '"t"'}, 200),
         ({"If-None-Match": "*"}, 304),
@@ -2309,8 +2624,6 @@ def test_conditional_fields_hit(ng: Nginx) -> None:
     weak = [
         ({"If-None-Match": '"t"'}, 304),
         ({"If-None-Match": 'W/"t"'}, 304),
-        ({"If-Match": '"t"'}, 412),
-        ({"If-Match": "*"}, 200),
         ({"If-Range": '"t"'} | _VF_PART, 200),
     ]
     pages = (
@@ -2332,6 +2645,11 @@ def test_conditional_fields_hit(ng: Nginx) -> None:
                     wrong.append(f"{path}: {name} is {got.get(name.lower())}")
             assert origin.hits[path] == 1, f"{path}: {origin.hits[path]}"
     assert not wrong, "\n".join(wrong)
+    _vf_origin_asctime_control()
+    _vf_forward_early_exclusions(ng)
+    _vf_forward_local_states(ng)
+    _vf_stacked_origin_preconditions(ng)
+    _vf_stacked_origin_preconditions(ng, fastcgi=True)
 
 
 def test_conditional_fields_other_status(ng: Nginx) -> None:
@@ -2341,8 +2659,7 @@ def test_conditional_fields_other_status(ng: Nginx) -> None:
         origin, port, _, _ = node
         origin.headers, origin.mode = _VF_BOTH, "404"
         assert _vf_get(port, "/p200")[0] == 404
-        for headers in ({}, {"If-Match": '"x"'}, {"If-None-Match": '"t"'},
-                        {"If-Unmodified-Since": _VF_EARLIER},
+        for headers in ({}, {"If-None-Match": '"t"'},
                         {"If-Modified-Since": _VF_DATE}, _VF_PART):
             status, body, got = _vf_get(port, "/p200", headers=headers)
             assert (status, body) == (404, _page(200)), (headers, status)
@@ -2448,7 +2765,7 @@ def test_conditional_fields_filters_hit_matches_miss(ng: Nginx) -> None:
 
 
 def test_conditional_fields_stale_and_renewed(ng: Nginx) -> None:
-    """A stale page judges If-Match, If-Unmodified-Since and If-Range by its
+    """A stale page judges local validators and If-Range by its
     own fields but never answers 304. After a background 304 the page is fresh
     again, with the same fields. A crowd on a stale page starts one refresh;
     the origin holds its answer so that the page stays stale for the checks."""
@@ -2553,6 +2870,7 @@ def test_conditional_fields_l2_fill(ng: Nginx, redis: RedisServer) -> None:
                 wrong.append(f"{path}: Cache-Control {got}")
             assert origin.hits[path] == 1, f"{path} was not filled from L2"
     assert not wrong, "\n".join(wrong)
+    _vf_forward_l2(ng, redis)
 
 
 def test_cache_control_malformed_refused(ng: Nginx) -> None:

@@ -30,7 +30,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 SITES = (
     ("veto_request", "misses"),
-    *(("access_prologue", "misses"),) * 5,
+    *(("access_prologue", "misses"),) * 6,
     ("access_l1_serve_fresh", "hits"),
     ("access_l2_promote_serve", "hits"),
     ("access_breaker_gate", "misses"),
